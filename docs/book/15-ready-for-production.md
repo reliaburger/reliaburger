@@ -460,6 +460,15 @@ we had? `soak-identity` was the only multi-instance soak app, and rolling it eve
 would have changed its certificate serials, which is exactly what the identity-rotation gate
 counts. A rollout would have hidden a rotation that had stopped.
 
+That apply sends the apps and nothing else. The soak's workload file carries policies, and
+once the features came, a feature could bring a job too: `observe` has a cron job that fails
+on purpose. The API refuses policies and jobs in one manifest, so the fourth fast pass's ten
+rollouts all failed before they started, and the record had no app start or rolling update
+to judge. The other applies already split the policies into their own manifest; this one
+now leaves both out. The policies are in force and haven't changed, a job applied again
+would run again, and `relish apply` removes nothing a manifest leaves out. A test builds
+every apply's manifest with all the real features in and checks that none holds both.
+
 The app start number was wrong for a while, and the harness wasn't to blame. Every record
 from 0.2.4 to 0.2.8 shows an app start p99 of 1 ms, because each node wrote its history
 entry's start and completion with the same clock read at the end of the deploy
@@ -549,6 +558,717 @@ stops if it reads the terminal, so the child swaps a terminal standard input for
 `/dev/null`; a piped one still gets through, which `gsh_in` needs to hand the guest its
 script. The test runs a shell that ignores `SIGALRM` and `SIGTERM` and leaves a grandchild
 holding standard output, and expects status 124 within the deadline.
+
+### One feature, one set of files
+
+By December 2026 the soak proved the cluster stayed up, kept its data and renewed its
+certificates. It said nothing about most of what the cluster can *do*. Forty-odd rows in
+`docs/features.toml` sat at Beta for one reason: nothing in the release gate touched them.
+Sidecars, egress allowlists, secret rotation, blue-green deploys, WebSockets. The plan to
+fix that (the soak coverage plan, [#2646](https://github.com/reliaburger/reliaburger/issues/2646)) splits the work into a
+dozen pull requests for agents working in parallel, and almost every one of them wanted to
+edit the same three files: the harness, the checker and the workload manifest. Eight PRs
+rewriting one 2,400-line Bash script at once is a week of merge conflicts.
+
+So the first PR changes nothing the gate checks. It gives every feature its own files, all
+under `scripts/release`:
+
+- `sustained/features/NAME.toml`: the feature's apps, namespaces and
+  policies. The harness appends them, in name order, after `soak-workloads.toml` every time
+  it applies the workloads, and the existing split sends `[policy.*]` tables to the policy
+  manifest.
+- `sustained/features/NAME.sh`: hooks. The harness calls
+  `feature_NAME_configure NODE` while it writes each `node.toml`, `feature_NAME_want` and
+  `feature_NAME_applied` around the first deploy, `feature_NAME_cycle INDEX` in a slot at
+  the end of each cycle, `feature_NAME_collect DIR KIND` at every settle and heavy check,
+  and `feature_NAME_finish` once at the end. Each is optional.
+- `soak_features/NAME.py`: the checker's side. `findings` judges each
+  snapshot, `required` adds items to the execution inventory, and `gates` adds rows to a new
+  record section, "Feature coverage (gated)".
+
+There's no list of features anywhere. The directories are the list: a name becomes a
+feature by having a file, and `feature_names` sorts and checks the names, since each one
+ends up inside a shell function name and a Python module name. We thought about an
+environment variable to point the harness at another features directory, for the tests.
+We didn't add one: a gate that a stray variable can reconfigure is a gate you have to
+audit before you trust its record. The tests copy `scripts/release` into a temporary
+directory and drop a test feature in there instead.
+
+The `configure` hook shows a Bash habit worth knowing. Bash variables are dynamically
+scoped: a function sees the `local` variables of whoever called it. So the harness keeps
+its `node.toml` settings in a `local settings=(...)` array, calls each feature's hook, and
+the hook just writes `settings+=('section.key=value')`. No return values, no temporary
+files. The setup's wait for running instances works the same way: the counts it used to
+hard-code in a Python dictionary are now a `want` array that `feature_NAME_want` appends
+`APP=COUNT` to. It's convenient, and it's also why every hook name carries its feature's
+name: one flat namespace, shared by everything the harness sources.
+
+The Python side had its own small puzzle. A feature module wants `finding()` and `read()`
+from `sustained_check.py`, so it imports `sustained_check`. But the harness runs the checker
+as a script, and a script is the module `__main__`. An `import sustained_check` from inside
+it would load the file a second time, as a separate module with its own state. One line
+near the top fixes it: `sys.modules.setdefault("sustained_check", sys.modules[__name__])`
+tells Python that the module it's looking for is already loaded.
+
+Two more decisions came from the maintainer. A brand-new check in its first gate is on
+probation: a module that sets `PROBATION = True` records its failures (as warnings, as
+`FAIL (probation)` rows and as `MISSING (probation)` inventory items) without failing the
+release. The feature just stays at Beta. A check that finds a bug in a Ready feature
+doesn't get that grace. And because every feature adds a few containers to VMs of 2 GiB,
+the record now shows each node's lowest `MemAvailable` outside fault windows, read from
+the heavy checks' memory reports. It's recorded, not gated: a fast pass below 384 MiB
+means cutting workloads before the final, not a failed release.
+
+Probation turned out to need a second half. The first fast soak with every feature in it
+stopped seven minutes in: the ingress feature's `applied` hook deploys two apps of its own,
+a product bug made one rollout fail (#2689), and the layer treated any setup failure as the
+end of the soak. One new check, on probation, had thrown away the whole run. So a setup
+failure now asks the same question a finding does. If the feature's module sets
+`PROBATION = True` (the shell greps for that line, the same one the checker reads), the
+harness drops the feature instead of stopping. It records a failure of class `probation`,
+takes the name out of the `soak_features` array, so none of its hooks runs again and the
+core's applies leave its TOML out, and lists it in the metadata's `dropped_features`. The
+checker then skips its findings, owes its inventory items on probation and gives it one
+row: "feature dropped at setup", with the reason, as `FAIL (probation)`.
+
+Dropping a feature mid-setup leaves something behind: the apps it already applied. A
+half-deployed app is exactly what `relish wtf` and the soak's own checks complain about,
+so a dropped feature would fail the run by the back door. Each feature that applies
+anything now has a `feature_NAME_teardown` hook, which calls `feature_delete` with the apps
+and jobs it owns. Each feature's tests run that hook against a fake `relish` and compare
+what it deleted with what its manifests apply, and that comparison found a bug straight
+away: the capacity teardown named `soak-autoscale` in the quota namespace, where it isn't.
+The configure stage is simpler, since nothing runs yet. The hook's settings for that node
+are taken back, which is another use of dynamic scoping: the layer saves the caller's
+`settings` array, and if the hook fails it assigns the saved copy back.
+
+Sometimes we know before the run starts that a feature can't pass. The kitchen's sidecar
+is the example: on published 0.3.5, a Bun restart on a node that runs a sidecar leaves the
+node unable to start anything again
+([#2693](https://github.com/reliaburger/reliaburger/issues/2693)), and the soak restarts
+Bun on purpose every cycle. Dropping the feature at setup wouldn't help, because its setup
+succeeds; the damage comes later and takes the whole node with it. So the harness takes
+`--skip-features kitchen` (or `SOAK_SKIP_FEATURES=kitchen` from a driver script). The layer's
+`feature_skip` takes each name out of `soak_features` before the hooks are even sourced, so
+nothing of the feature runs, and `--plan` says `plan: skipped features kitchen (by
+request)`. A name that isn't a feature stops the run before it starts, since a typo that
+skips nothing would be worse than no option at all.
+
+Skipping is honest, but it mustn't be quiet. The metadata lists the names in
+`skipped_features`, the record's feature section says which features were skipped by
+request, and the execution inventory owes each one an item, `feature:NAME`, that never
+completes. It shows as `MISSING (skipped)`. A fast tier only records its inventory, so it
+passes; a final gates on it, so a final with a skipped feature fails. We thought about a
+`--rehearsal` flag that would let a final pass anyway, and decided against it: a final that
+skipped a feature hasn't proved what the release claims, and the record should say so.
+
+The staged install got the same treatment in miniature. After the burger step it sources
+each `staged/NN-NAME.sh` under `scripts/release` in name order. A step file runs commands with the
+tour's own `step` helper, which adds a Tour row, and reports each thing it proves with
+`feature_check FEATURE CHECK PASS|FAIL`, which adds a row to a "Feature steps" table and
+fails the install on a FAIL.
+
+The first real step file is `staged/20-agent.sh`, and it's the agent's side of the tour.
+Everything an AI agent meets gets tried on the candidate's own cluster: a read-only agent
+token that reads but can't apply, and a deployer one that can't either; `relish agent`'s
+envelope from five commands; `relish mcp` through a client; a bug report drafted against
+`gate-leaky`, an app that logs a token and keeps a made-up API key in its environment;
+`relish agent setup` in a throwaway `HOME`; a proposal to scale `frontend`, approved, then
+undone; a Smoker kill that the timeline has to explain; and one gym scenario with the
+scripted baseline. No model runs, and nothing costs money.
+
+Two choices there are worth a sentence each. The MCP client is a page of standard-library
+Python (`staged_mcp_client.py`), not an SDK: MCP over stdio is JSON-RPC with one message a
+line, and a client we wrote ourselves can't paper over a protocol slip the way a forgiving
+library might. And the tokens never appear on a command line. The step passes them in
+`RELIABURGER_TOKEN`, because the Tour table copies each command line into a record that
+ends up in `docs/qualification/`, and a secret in a public repository is the kind of leak
+that doesn't come back. The step also puts the cluster back as it found it (tokens
+revoked, `frontend` at three, `gate-leaky` gone), so a `--keep` run still hands the soak
+the cluster it expects.
+
+The second, `30-ui.sh`, checks the features a person drives by hand: the terminal
+UI, the browser dashboard and the manual. A pseudo-terminal from `script` makes them think
+a person is typing, and the first run drew nothing at all. With its input piped in, `script`
+gives the program a window of 0 rows by 0 columns, and a full-screen program fits nothing
+into that. It exits 0, so a check that only read the exit code would have passed. The step
+now runs `stty rows 40 cols 160` before the program starts, and passes only if the screen
+names the `frontend` app and every node.
+
+The second surprise was exit 141, which is 128 plus SIGPIPE's 13. The keys are typed by a
+small loop that pauses between them. When the UI quit on one `q`, the loop's next `q` had
+nowhere to go, and the loop died of SIGPIPE. Under `pipefail` that became the pipeline's
+status. Bash keeps every stage's status in `PIPESTATUS`, so the step reports the program's
+own (`${PIPESTATUS[1]}`) and ignores the typist's.
+
+The test that matters most here is the dullest one: with no feature files, everything is as
+it was. The workloads the harness applies are byte for byte the template's, `--plan` prints
+the same lines, and the record has no new section. Features may only add.
+
+### The soak kitchen
+
+The first feature to use those files is a kitchen: two small BusyBox apps that between
+them use six features the rest of the soak never touched. `soak-kitchen` runs one instance
+per node with a sidecar, `helper`, that serves a random nonce on `127.0.0.1:8081`. It
+stops with a `pre_stop` hook, `SIGUSR1` and a 10-second grace, and asks for three runtime
+knobs: `CAP_IPC_OWNER`, `net.core.somaxconn = 1234` and `/dev/fuse`. It mounts a host
+path, `/srv/soak-kitchen`, where the harness leaves a token naming the node. `soak-pantry`
+has an init container. Both come out of one `[template.soak-kitchen]`, so templates get
+exercised too.
+
+The plan asked for `CAP_NET_RAW`, and the first thing writing it down showed was that it
+can't work. Bun creates a container's network namespace before runc starts the container,
+so the node's user namespace owns it, and the kernel checks the network capabilities
+against the namespace's owner. Bun refuses `NET_RAW` at parse time for exactly that reason.
+`CAP_IPC_OWNER` is one the container's own user namespace does honour, and it isn't in the
+default set, so seeing its bit in `CapEff` proves the knob was applied.
+
+How do you prove that a stop went the way the app asked? The obvious witness is the
+app's log, but the soak's spammer writes 200 lines a second into a log store capped at
+8 MiB, so a stop from an hour ago is long gone. The kitchen keeps a journal on its host
+path instead. Each start appends `START <nonce> gen=<g>`, the `pre_stop` hook appends
+`PRESTOP`, and the `SIGUSR1` trap appends `SIGNAL <nonce> USR1`, waits 2 seconds and
+appends `EXIT`. The harness reads the file as root on the node, which depends on neither
+the API nor the log store. The checker then knows which instances a roll replaced (the
+next start on that node has a newer generation) and demands all three lines from each, in
+order, inside the grace. A start at the same generation is a restart, after a power-off
+say, and nobody promised it a `pre_stop`.
+
+Nonces do the same job for the sidecar. The app writes its own nonce at start, and the
+sidecar picks one too. At every heavy check, the harness reads both in each instance,
+and the node report adds Bun's `MainPID`. If Bun's PID changed and both nonces didn't, Bun
+restarted under a running instance and adopted its sidecar. If the sidecar's nonce changed
+and the app's didn't, the sidecar restarted on its own, which is a failure. `relish apps`
+says the same thing through each sidecar's `restart_count`, and the checker reads that as
+well. Two witnesses that agree are worth more than one that's never been doubted.
+
+The read goes through each node's own `/v1/exec`, never `relish exec`. The first version
+used `relish exec soak-kitchen` sent to each node in turn, and the seventh fast soak
+reported 36 wrong host-path reads out of 56: node 2 and node 3 kept "seeing" node 1's
+token. That looked like a host-path mount leaking across nodes, but it was the harness.
+`relish exec` picks the instance itself, the lowest-named node that has one (#2682), so
+every read was node 1's instance. A node's own `/v1/exec` runs only its local instances,
+which is the question the check means to ask, so the kitchen now posts the probe there, as
+the secrets feature already did.
+
+The sidecar also tripped one of the soak's oldest checks. The leak checker compares each
+node's runc containers with the cluster's instances, and any container without an instance
+is a leak. Bun names a sidecar's container `{instance}__sidecar-{name}`
+(`sidecar_instance_id` in `src/grill/oci.rs`), and `relish apps` lists sidecars inside their
+instance, not as instances of their own. So the second fast soak reported
+`default__soak-kitchen-0__sidecar-helper has no instance` on every node. The fix is a single
+helper, `sidecar_owner`, that splits the name at the last `__sidecar-` the way Bun does. A
+sidecar container counts as its instance's, if that instance is live on the same node.
+An orphan sidecar, whose instance has gone, is still a leak.
+
+The generation was the fiddly part. The soak's own `SOAK_GENERATION` rolls in the
+deploy-kill slot, with Bun killed under the deploy on purpose. That's the wrong moment to
+judge a stop hook. So the kitchen has a generation of its own, rolled only in its cycle
+slot, outside fault windows. But the harness re-applies every feature's TOML at every soak
+generation, and a file with `generation = 1` in it would undo the kitchen's roll each time.
+The template solves it. `kitchen.toml` declares the template and no `[use.*]`, which
+expands to nothing, so the core's applies carry it harmlessly. `kitchen.sh` appends the
+`use` with the current generation and applies that itself. The generation lives in the
+run's metadata, so a resumed run carries on where it stopped.
+
+The init container got its own app for a reason with an issue number. A single
+unanswered state read during an init container's wait fails the whole deploy
+([#2293](https://github.com/reliaburger/reliaburger/issues/2293)), and the soak's load
+makes unanswered reads likely. If the init lived in `soak-kitchen`, one such failure would
+stall the kitchen's roll and take the stop-signal evidence with it. In `soak-pantry` it
+fails alone. Like the host-path row, which waits on the symlink race of
+[#2644](https://github.com/reliaburger/reliaburger/issues/2644), it stays Beta until its fix
+lands, whatever the soak shows.
+
+Everything the kitchen checks is on probation in 0.4.0's gate. Its six rows (Sidecars,
+Stop signals and pre-stop, Runtime knobs, Templates, Init containers and Host-path
+volumes) land in the record either way, and a FAIL keeps its row at Beta instead of
+failing the release.
+
+### Quotas and autoscaling, under load and on schedule
+
+The first features through the new door were namespace quotas and autoscaling (the
+`capacity` feature). The plan said: put a quota on a namespace, park an over-quota app in it
+for the whole soak, and burn CPU in an autoscaled app with `relish fault cpu`. Both halves
+fell over as soon as we read the code.
+
+The over-quota app first. `relish apply` accepts an app that doesn't fit its namespace's
+quota; the scheduler just doesn't place it, and `relish wtf` raises a `quota-blocked`
+warning. The soak fails on any warning that lasts ten minutes. A permanently blocked app
+would have failed every soak, on purpose. So the over-quota app lives for a minute: once a
+cycle the harness applies `soak-quota-over` (three replicas into a namespace with room for
+two), samples until the council says the quota blocks it, looks once more to be sure the
+next scheduling pass didn't place it, then deletes it. Its sibling `soak-quota-fits`, one
+replica, runs the whole soak, and every settle and heavy check makes sure it's running and
+that nothing in `soak-quota` runs more than two instances. An over-quota instance fails the
+check even inside a fault window: a quota that leaks while a leader dies is exactly the bug
+we're looking for.
+
+Then the CPU fault. `relish fault cpu web 50%` sounds like "burn half a core in `web`", and
+the chaos chapter of the manual says "burn CPU in the cgroup". It doesn't burn anything.
+Smoker lowers the cgroup's `cpu.max`, so the app gets *less* CPU. That's a fine fault (a
+starved app) and a useless load generator: an autoscaler that sees less usage scales down,
+if anything. So the app makes its own load. `soak-autoscale` idles until a file called
+`/tmp/burn` appears, then spins for four minutes, and the harness creates the file with
+`relish exec soak-autoscale touch /tmp/burn`.
+
+Where it spins matters. The first version ran `timeout 240 sh -c 'while :; do :; done'`,
+and in the fourth fast pass it burned the CPU and never scaled. The autoscaler reads
+`process_cpu_percent`, which Mayo's collector takes from the instance's main process, not
+from its cgroup, and the spin ran in a grandchild while the main shell waited for it. So
+the spin now runs in the main shell itself, a counting loop of shell builtins that forks
+`date` once a round to know when four minutes are up. That an app whose work runs in child
+processes (a shell wrapper, a pre-forking server) never autoscales on CPU is a product gap
+with its own issue.
+
+The numbers are chosen so the right answer is exactly one scale-up. The app asks for 50
+millicores and is limited to the same, so the spinning replica runs at 100% of its request.
+With one replica the average is 100%; with two it's 50%. The target is 60%: one replica is
+over it, so the autoscaler wants `ceil(1 × 100 / 60) = 2`. Two replicas are under it, but a
+scale-down needs the average below 80% of the target (48%), so two stay two. When the spin
+stops, the average drops to nothing and the app goes back to one. A third replica, or a
+two-one-two while it spins, is a flap, and the checker counts every rise that follows a
+fall. A spin at 5% of one core costs the 2 GiB VMs nothing, which matters when eight
+features share them.
+
+The slot waits for all this with the harness's own `wait_until`, which keeps the heavy
+checks and the certificate rotations on schedule while the probe sleeps, and writes what it
+saw to a timeline file, one JSON object a line. The shell decides nothing: it knows when to
+stop waiting, and that's all. The finished timeline moves into the next snapshot, where
+`soak_features/capacity.py` judges it once (up within five minutes of the spin starting,
+back to one within fifteen of it ending) and counts it for the record's four rows. A
+compressed run does an autoscale episode every other cycle, since each one takes about
+seven minutes of a ten-minute cycle; the hourly schedule does one every cycle.
+
+One wrinkle for the record: `relish apps` shows an autoscaled app's `desired` as the file's
+`replicas`, not the autoscaler's count, so the checker reads `scheduled_replicas` from
+`/v1/diagnostics/apps` instead. That's where the council keeps what it actually placed.
+
+### Checking what the soak already does
+
+Three Beta rows needed almost nothing new running: the pull-through cache, the event
+stream, and alerts. The soak already pulls BusyBox, Redis and podinfo from upstream, already
+injects nine kinds of chaos, and already drives the CPUs hard enough to fire `cpu_throttle`.
+Nobody was looking. The `observe` feature looks.
+
+The cache check reads each node's `/v1/images` at every heavy check and wants every pinned
+upstream image the soak applied under `cache/<registry>/…`, with the layers of the platform
+that node pulls (it asks each guest `uname -m` once). The other platforms may be index
+entries only: the cache stores a platform's layers when a node of that architecture first
+pulls it. The list of images isn't written down anywhere: the hook greps the workloads
+the harness just wrote, so an image another feature adds gets checked too.
+
+The events check runs at the settle after each fault. It finds the harness's own record of
+the fault in `events.jsonl` and asks `relish events -o json` what the cluster recorded: a
+`fault` event for the right app and fault type after a chaos fault, a `deploy` event for
+`soak-identity` after a deploy-kill. For a Bun kill or a power-off it can only ask that
+every node answers, because the cluster records no event for either, and a restarted
+node's in-memory ring starts empty. That's a gap in the product, not in the check.
+
+Alerts needed a listener. `soak_alert_receiver.py` is a couple of hundred lines of
+standard-library Python that runs as a systemd unit on each guest. It verifies
+`X-Mayo-Signature-256`, writes one line per delivery and calls `fsync` before it answers,
+because the soak cuts power to these machines on purpose and a delivery Bun was told had
+arrived mustn't vanish. Each node posts to all three receivers, its own first. Why that
+order? Bun posts to its destinations one after another, three attempts each, so a
+powered-off receiver at the head of the list would hold every other delivery back by half a
+minute. A node's own receiver is up whenever the node is.
+
+Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
+minutes, and every failed run in its history must reach a receiver as `job_run_failed`
+within 5 minutes. A run that ended within two minutes of a fault window is excused: a new
+leader doesn't announce runs that finished before it took over, and the leader-kill slot
+makes a new leader every cycle. The job campaign had to learn one rule for it. The drained
+cluster must hold no job's resources, so the drain disables `soak-observe-fail` alongside
+the campaign's own cron fixtures. And at the very last heavy check, once the drain has
+taken the load away, the hook waits up to 5 minutes for every firing alert to send its
+resolve.
+
+Matching deliveries took one more idea. Three receivers and three retries mean a single
+transition can arrive six times or more. The checker groups deliveries by sender, rule and
+labels, sorts them by the timestamp the sender stamped, and collapses repeats of the same
+status. What's left is the alert's real history, and its last word has to be `resolved`.
+
+### Secrets the record never sees
+
+The secrets feature was the first to need something the layer doesn't hand it: a
+manifest that can't exist until the cluster does. An `ENC[AGE:...]` value is sealed to
+*this* cluster's public key, and the cluster's key is born at `relish init`. So
+`features/secrets.toml` holds only the namespace (`[namespace.soak-secret]` with
+`secret_key = true`), and the `applied` hook writes the two apps itself. `soak-secret` runs
+one instance per node in `default`, with `SOAK_SECRET` sealed to the cluster key and
+`SOAK_PROVIDED = "PROVIDER[soak:value]"`, which a little shell script on each node answers
+from a root-only file. `soak-secret-ns` runs in the opted-in namespace, sealed to its key.
+
+The awkward part is proving a secret arrived without writing it down. The record is a
+public document, and the evidence directory gets copied around. So the plaintexts are
+random hex the harness keeps in the isolated home, outside the evidence, and nothing
+that crosses the API is ever a value. Each read is an exec that hashes the environment of
+the instance's first process (`/proc/1/environ`) and prints digests, the node's `boot_id`
+and the generation. The checker compares the digests with `secrets/expected.json`.
+
+Those reads go to each node's own `/v1/exec`, not through `relish exec`. That's on
+purpose. `relish exec` asks every node which instances it runs and execs on the first one,
+by name, that has the app. For an app with an instance everywhere, that's always node 1,
+whichever node's endpoint you gave it. Fine for a person; useless for "every instance".
+
+Then the feature makes the values move. Every cycle slot gives all three values new
+plaintexts, writes the provider's file on each node, rolls both apps and times how long
+the new digests take to reach every instance (300 s at most). Once a tier it rotates the
+cluster key and the namespace's key together, finalises too early (refused, and the
+refusal has to name the app), re-seals the same plaintexts, rolls, finalises and rolls
+again, so the last start happens with only the new keys left. Once a tier it checks the
+other direction: a value sealed for one namespace mustn't start in the other, a read-only
+token mustn't exec, and a deployer token for `default` mustn't exec in `soak-secret`.
+That last check has a control. The same token must be able to exec in `default`, or a
+refusal proves nothing.
+
+At the end it reads the apps back through the API as an admin, then searches for every
+plaintext it ever made: in every file of the evidence (gzip files decompressed) and in
+each node's Bun journal. The scan reports paths, never what it found. The guest gets the
+values on standard input and keeps them in a root-only file under `/run`, because a
+command-line argument shows up in anyone's `ps`.
+
+All of it is on probation in 0.4.0's gate. A setup that fails leaves a note and failing
+rows, not a stopped soak.
+
+### Traffic that has to keep flowing
+
+Ingress traffic was one of the first features to move in: WebSockets, streaming and
+blue-green deploys. They share a problem the rest of the soak doesn't have. A writer that
+loses a line leaves a hole in a file you can read later. A WebSocket that hangs for ten
+seconds leaves nothing at all, unless something was on the other end, watching.
+
+So the feature runs a client. `soak_ingress_probe.py` lives on the Mac, beside the
+harness, and goes through the same Lima port forward to node 1's ingress that a user's
+browser would. One thread holds a WebSocket to podinfo's `/ws/echo` and sends a counter
+every second; each echo has to come back, in order, within ten seconds. Another asks a
+tiny blue-green app which version it is, once a second, or five times a second while the
+harness is switching it. A third fetches podinfo's `/chunked/5` every two minutes, which
+sends its headers, waits five seconds and then sends the body: the headers have to arrive
+first, or the ingress is buffering what it claims to stream. It's all standard-library
+Python, so the WebSocket handshake and framing are written out by hand, a page of code,
+including the rule people forget: a client must mask every frame it sends, with a fresh
+four-byte key.
+
+The probe writes an event only when something happens (a close, a reconnect, a version
+change, a run of failed requests), never one per request, so eight hours fit in a few
+hundred lines. Each event carries the fault window that was open at that moment, which it
+reads from the checker's `state.json`. That's how `soak_features/ingress.py` tells a
+WebSocket that died because we powered off node 1 from one that died for no reason. A
+close during a `soak-ws` roll has to be a Close frame with code 1001 (Going Away), and the
+socket has to be back within ten seconds. A close anywhere else, outside a fault, fails
+the check. A wrong echo fails it whatever was going on.
+
+A process that outlives the soak is worse than one that never started: it keeps
+hammering a cluster that's gone, and the next run's probe finds it there. So the probe
+holds the harness's PID and quits within a second of it vanishing, however the harness
+died. The harness stops it by PID at the end, and it checks first that the PID still
+belongs to the probe, with `ps`, because a PID the kernel has handed to something else is
+not ours to kill.
+
+Two decisions came out of reading how deploys actually work. The feature's apps aren't in
+a `features/ingress.toml`, though that's what the file layout is for, because the soak
+applies those files again at every generation. After a `relish rollback`, the next apply
+would quietly roll the app forward again, and inside the deploy-kill window it would roll
+both apps while a node was being killed. So these two get their own manifests, applied
+only by the feature's cycle slot, outside fault windows. And both blue-green replicas run
+on one node. A cluster rolls a new spec out one node at a time, so with replicas on two
+nodes, two versions serve for as long as one node's rollout takes. That's by design, but
+it would turn "the version switches once and never flips back" into noise. On one node,
+the only overlap is the moment between publishing green and draining blue. The record
+shows how long that was, and the check fails only if blue answers after the switch is
+over.
+
+Every check here is new, so it's on probation in its first gate. If the soak finds, say,
+that a WebSocket to an instance on another node ends without its 1001, the record says so,
+the feature stays Beta, and we have a bug report with timestamps.
+
+The fourth fast pass found exactly that. Each soak-ws roll that closed a socket to node 1's
+own instance sent the 1001; each one to an instance on node 2 ended with a bare EOF. Node 1
+drains a remote backend's sockets for up to 30 s, but node 2 stops the container after the
+app's own 5 s drain, so the backend goes first. The same pass found the blue-green switches
+failing requests for three reasons that had nothing to do with each other: a rollout that
+retried after a slow runtime read, a two-second gap at one cut-over, and a five-minute
+outage of every cross-node route that no switch was running in. So the row now says how
+many failed requests fell during a switch and how many outside any, and each of the three
+has its own issue.
+
+### Who may connect, every five seconds
+
+The first feature to use those files is `network`: namespace isolation with `allow_from`,
+egress allowlists, and mutual TLS between two workloads. All three are rules about who may
+talk to whom, so they share one idea. Something tries every five seconds, from every node,
+and logs what happened.
+
+`soak-net-target` lives in namespace `soak-net` and lets one app in from outside it,
+`soak-callers/soak-net-allowed`. Two busybox callers in `soak-callers`, one per node, dial
+`soak-net-target.soak-net.internal:8080` with `wget` and log a verdict: `ok`, `eperm`,
+`refused`, `dns`, `timeout`, `http` or `other`. The allowed caller has to get through.
+The denied one has to get `eperm`, the error the connect hook returns when it refuses a
+connection on purpose. That distinction matters more than it looks. A denied caller that
+fails because DNS is down hasn't shown isolation working; it has shown nothing. So the
+record counts the EPERMs, and a run with too few of them fails the row, even if nothing
+ever connected.
+
+Egress took a detour. The plan said to list the target's VIP in the probe's allowlist and
+check that an unlisted VIP was refused. Reading `onion_connect.bpf.c` first saved us from
+writing a check that could only fail: the connect hook applies the allowlist to every
+destination *except* a VIP. A VIP is namespace isolation's business. So `soak-egress`
+dials its own container address instead, where it runs two listeners. Port 8080 is on its
+list (`10.0.0.0/8:8080`) and 8081 isn't. Both are its own, which isolation always allows,
+so whatever refuses 8081 can only be the allowlist. It also dials `1.1.1.1:443`, which it
+doesn't list. The hook refuses that at `connect()`, before a packet leaves, so the check
+doesn't need the internet. And it resolves a name each round, because an allowlist always
+lets the workload reach the node's DNS responder.
+
+The mTLS pair was the most interesting to build, because it's the first thing in the soak
+that uses a workload certificate the way a user would. Reliaburger puts a SPIFFE identity
+in `/run/reliaburger/identity/`: `cert.pem` and `key.pem` to present, `ca.pem` to verify
+the peer. The identity is the certificate's URI SAN, `spiffe://CLUSTER/ns/NS/app/NAME`,
+and there's no DNS name in it. That rules out the obvious tools. `curl` checks a host
+name, and won't check a URI. nginx can verify an upstream's name with `proxy_ssl_name`,
+but cuts the name at its first colon, as if it were a port, so `spiffe://…` becomes
+`spiffe`. Python's `ssl` module gets it right: verify the chain, turn host name checking
+off, and compare the peer's URI SAN from `getpeercert()` with the identity you expect.
+
+So `soak-mtls-a` (one per node) and `soak-mtls-b` (one) run the same short Python script.
+Each serves TLS on 8443 and admits only the other. Each round it makes three connections:
+to its peer with its certificate, which must answer `OK`; to its peer with no certificate,
+which must be refused; and to itself over loopback with its own certificate. That last one
+is a valid cluster identity, just not the one it admits, so it must answer `FORBIDDEN`. The
+script builds a new TLS context for every connection, reading the files as they are at
+that moment. A renewed certificate, or a trust bundle holding two Workload CAs during a CA
+rotation, is used at once, with nothing to reload. The server answers `OK` with the serial
+of the certificate it saw, so when that serial changes inside one run of the client, a
+renewal has gone through under live mTLS. The record counts those renewals.
+
+The checker's side has two jobs that sound simple. The first is not counting a line twice.
+The harness reads each probe's lines at every heavy check, with `relish logs --since` from
+two minutes before the last read, so the reads overlap on purpose. Every line carries a
+random run id (one per start) and a sequence number, so the checker keeps the highest
+sequence it has seen per run, skips anything at or below it, and counts a jump as missed
+lines. The second is "for more than 60 seconds outside fault windows". The checker only
+sees a window at its own checks, so the module keeps windows as intervals: from the last
+check before it saw one open until the harness's `window_closed_at`. A window that opened
+and closed between two checks shows up only as a newer `window_closed_at`, and becomes an
+interval too. A failure streak is then judged by the longest stretch of it that no window
+covers. A denied caller that connects, or a peer admitted without the right identity, gets
+no such grace: it fails at once, inside a window or not.
+
+The tests run the workloads' own scripts on the host. The busybox probes run with stand-in
+`wget`, `ip` and `httpd` commands, and a `sleep` that ends the loop after one round, and the
+mTLS script runs against a throwaway PKI shaped like the cluster's: a root, a Workload CA,
+leaves with only a URI SAN. They check the pair completes mutual TLS, refuses a peer signed
+by a CA outside the bundle and a server with the wrong identity, and picks up a renewed
+certificate from a second CA without a restart. The pulse also runs `relish test`'s
+`firewall` group now, which checks a listed and an unlisted caller, a changed list and a
+caller on another node at every pulse. Like every new check in 0.4.0's gate, the feature is on probation.
+
+### Breaking a node the way Smoker does
+
+The soak had broken nodes for months: SIGKILL on Bun, power cuts, netem delay, a full disk,
+throttled fsync. None of those went through Smoker. The harness did them itself, with
+`limactl` and `tc` and `systemctl`, so the gate said nothing about whether `relish fault
+node-kill` does what the manual says. Smoker's node and disk faults sat at Beta for exactly
+that reason. The fix is the obvious one: make the soak use them.
+
+So every cycle now has a Smoker slot after the chaos slot, and it takes the four kinds in
+turn: `disk-io` on the volume writer, then `node-pressure`, `node-drain` and `node-kill` on
+a follower. Four cycles of the compressed schedule reach all four, and the final's eight
+reach each twice. The plan asked for two a cycle on the compressed schedule; one is enough,
+because the harness always finishes at least four compressed cycles, and a fast tier that
+waits less is a fast tier that stays fast. Node faults never aim at the leader. Smoker's
+own rail refuses that without `--include-leader`, and the leader-kill slot already covers
+losing it.
+
+Injecting a fault proves very little. A refused request would show up, but a fault that's
+accepted and then does nothing wouldn't. So each kind is read back from the node while it's
+held. A disk throttle shows up as a byte rate in some cgroup's `io.max`. Node pressure leaves
+its helper's cgroup under `/sys/fs/cgroup/reliaburger-chaos`. A killed node has to be seen
+by the others as something other than `alive`, so the harness asks another node's API every
+five seconds. A drained node must take no new instance: the harness lists every instance
+when the drain starts and again during it, and a new instance id on the drained node is a
+failure. (A restart keeps its id, so only a placement counts.) Each reading becomes an
+`effect:` event, which lands in the record's "Observed fault effects" table.
+
+Then the fault is cleared by its id, not left to expire, and the cluster has to settle
+under the soak's ordinary rules. That's the real test. A node that comes back from
+`node-kill` has been declared dead by its peers, which may have replaced its instances; the
+writer's data checks, the Redis counter and the policy checks all have to hold through
+that, exactly as they do after a power cut. The harness registers each instance on the
+killed node as a restart it may cause, so a crash-loop finding doesn't blame the product
+for the harness's own fault.
+
+The job campaign got its own faults. Until now nothing in the gate targeted a job: faults
+hit nodes, and jobs suffered along with everything else. In the jobs tiers, after each node
+fault, the harness picks a long work run from the controller's snapshot and either kills
+two of its running attempts or pauses it for 30 seconds. A kill goes to a run in a reusable
+executor, where a killed command is a failed attempt that retries under `max_attempts`. A
+runc run killed would become `Unknown` and wait for an operator's replay, which the power
+cuts already exercise. The harness writes a line to `jobs/job-faults.jsonl`, the
+controller attaches it to the run along with the run's retry count, and when the run
+drains the controller reads every one of its results, not the usual sample, and checks
+each task is there exactly once, from one grant, with a retry after every kill. The
+record's Jobs section says how many faults hit, how many runs were checked task by task and
+how many retries followed.
+
+The snapshot is a few seconds old by the time the fault lands, and the seventh fast soak
+of the 0.4.0 train caught what that costs: the run it picked had finished its last commands,
+and Bun refused the pause with `no running instances`. That's the harness aiming at a
+target that has gone, not a refusal, so the slot now prefers a run with commands running
+over one only holding executors, and when Bun answers `no running instances` it moves to
+another run, up to three tries, passing the gone ones to `fault-target --exclude`. Any
+other refusal still fails the fault. If all three runs had ended, the fault is `skipped`,
+and the inventory still owes its `fault:job-*` items, so a slot that never lands one shows
+there.
+
+All of it is new to 0.4.0's gate, so all of it starts on probation, the same rule the
+feature layer follows. The new inventory items show as `MISSING (probation)` rather than
+`MISSING`, and an effect that isn't seen, a fault that can't be injected or a problem in a
+faulted run's accounting is a failure of class `probation`: it's in the record, with its
+evidence bundle, and it fails nothing. What isn't on probation is the settle and the data
+checks. If a node that `node-kill` let back loses the writer's data, that's a bug in a
+feature we already call Ready, and the gate should stop on it.
+
+Some of this can only be judged in a real soak. Whether Lima's guests throttle a virtio
+disk through `io.max`, whether a node-kill's clear reaches the quiesced node through
+another node's API, and how long gossip takes to call a quiesced node dead are all facts
+about the running system, not the harness. The unit tests stub `relish` and the guests and
+check the slots ask for the right things in the right order; the first fast tier answers
+the rest.
+
+### Changing the locks while people are inside
+
+Renewing a certificate is routine: the cluster does it every half hour. Replacing the CA
+that signs it is not. Between `relish ca rotate` and its finalise, two Workload CAs are
+trusted at once, `ca.pem` holds both, and every verifier has to accept a peer from either.
+Signing-key rotation for workload JWTs has the same shape: for 75 minutes the JWKS serves
+two keys, and a token from before the rotation has to keep verifying. Both had unit tests
+and a manual page, and the gate had never run either. That's why their rows sat at Beta.
+
+The `rotation` feature adds no workloads, because chunk B had already built the hard
+part. The mTLS pair reads its identity files for every connection, so a two-CA bundle is
+in use the moment Bun writes it. All this feature has to do is change the trust under
+them and watch. Once a tier, in a cycle slot, it rotates the JWT signing key, then the
+Workload CA, then the Node CA. (A final does the Node CA second, as the plan has it; a
+fast tier does the Workload CA second, because workloads renew every half hour, and its
+new certificates have to show up before the hour is out.) Each rotation runs on the
+council leader, signed with the root CA backup and age identity the quickstart wrote and
+printed. That's the backup a user is told to move offline, so the soak proves it can
+actually be used, and the staged install checks it with `relish ca verify` first.
+
+The clocks decide what each tier can show. The Node CA finalises in about a minute: the
+council knows every node's leaf, so it can tell when they've all moved. The Workload CA
+can't be finalised for an hour, because workload leaves aren't tracked one by one and
+the council waits until any leaf the old CA signed must have expired. The old JWT key
+retires after 75 minutes. A 60-minute fast tier gets the Node CA rotated and finalised,
+the Workload CA and the signing key rotated, and that's all. Only a final sees a
+Workload CA finalise and a key retire, so only a final owes them.
+
+Every observation goes into one file, `rotation/observations.log`, a line each:
+`ROTATE`, `FINALISE`, the certificate each node's API serves (`NODECERT`), each mTLS
+instance's certificate with the CA in its own `ca.pem` that signed it (`WORKLOADCERT`),
+each token and whether it verified (`TOKEN`), each node's JWKS, and what each node said
+to an API token from before the JWT rotation (`OLDTOKEN`). The checker keeps a byte
+offset into the file and reads only whole lines past it, so a line the harness is halfway
+through writing waits for the next check. That one decision made the checker easy to
+test: every case in `test_soak_feature_rotation.py` is a handful of lines written into a
+file.
+
+"Issued after the rotation" took a second look. A leaf's `notBefore` isn't when it was
+issued: Bun backdates every leaf five minutes, so a verifier whose clock runs a little
+slow still accepts it. A check that compared `notBefore` with the rotation time would
+have called every certificate issued in the five minutes after it "from before", and
+excused one from the wrong CA. So the checker adds the backdate back, and allows 30
+seconds on top for the host's clock and the guests' to disagree.
+
+Finding which CA signed what needs no trust in the files' order. The harness hands
+`openssl verify -partial_chain` each CA in the instance's `ca.pem` in turn as the only
+anchor, and the one that verifies the leaf is its issuer. For a node, the API serves the
+leaf and its Node CA together, so the second certificate in the handshake is the CA, and
+`openssl verify` with the root as the anchor proves the chain. Tokens are checked the way
+an outside verifier would: take the `kid`, find that key in the same node's JWKS, and
+check the Ed25519 signature with OpenSSL. The API never sees `token`, which is for
+services outside the cluster, so nothing else would notice a bad one.
+
+One check is weaker than it sounds, and the record says so. "Tokens signed with the old
+key are refused after the overlap" can't be told apart from "tokens expire": a token
+lives an hour, and the overlap is that hour plus 15 minutes of margin, by design. So the
+pre-rotation token has always expired before its key retires. What the soak can check
+is that it's accepted while it's valid, refused after the retirement, and that the JWKS
+stops serving the old key on time. Rotating the root itself (#362) and the Ingress CA,
+whose finalise waits 90 days, stay out of the gate.
+
+### The third fast pass: the budget nobody added up
+
+The features' third fast tier ran on 6 December 2026, and its first ten-minute cycle took
+24 minutes. The second took an hour. By the time we stopped it, most of the failed rows
+traced back to one line in a rollout's error:
+
+```text
+RolloutFailed on rb-…-3: node capacity cannot admit cpu=0m mem=16Mi; available cpu=445m mem=10Mi
+```
+
+The guest had more than 480 MiB of RAM free. What it didn't have was admission room. Bun
+admits work against a budget, the node's memory less `[resources] reserved_memory`, which
+on a 2 GiB quickstart guest is 1,950 − 512 = 1,438 MiB. Every app replica's memory
+request goes in, and so does every task attempt and reusable executor the job campaign
+holds. Add up the soak's own apps and every feature's, and the worst node asks for about
+250 MiB. The job campaign asked for 1,240: sixteen process executors and five shared runc
+ones for the target load, plus three long runs at 64 MiB a task. Every node sat at 1,404 to
+1,436 MiB from the campaign's first minutes.
+
+That alone wasn't the bug. A fresh placement that doesn't fit makes job work yield
+(#1967): the app gets a claim, idle executors retire, and it starts a few seconds later. A
+rolling replacement doesn't. Its refusal is a full one, by design, and the rollout rolls
+back. So every soak generation, every soak-ws roll and every blue-green switch on a full
+node failed, and soak-bluegreen, pinned to node 3, then lost its old instances to a
+power-off and never got them back. Nothing had ever added the numbers up, so nothing
+noticed the soak had outgrown its nodes.
+
+Now a test does, `test_soak_admission_budget.py`. It reads every manifest the soak applies
+(the soak's, each feature's, the ones hooks write, the tour's), places them the pessimistic
+way (one replica per node for `"*"`, pinned apps on their labelled node, every other
+replica on the same node), adds one rolling surge for every app at once, adds what the job
+campaign's six standing runs hold at their per-node concurrency, and asks for the total
+to fit in 1,438 MiB. To make it fit we halved the process executors to eight (they ran
+about 8,000 tasks a second, against a 1,390 target), dropped the long runs to 40 MiB, and
+gave the tiny busybox apps request ranges like `4Mi-16Mi`: the request is what admission
+counts, the top of the range is the limit. Blue-green keeps both replicas on node 3,
+because a cluster rolls one node at a time and two nodes would serve two versions for a
+whole rollout. The budget just has room for its green now.
+
+The same run had a Bash bug of the kind this chapter warned about. Bash's dynamic scoping
+lets a hook append to the harness's `settings` array. It also lets a hook hide one. The
+capacity hook declared `local ... up='' down=''` for its scale-down time, and the harness
+keeps an array called `down`, one flag per powered-off node, which `api_node` reads as
+`${down[i]}`. Inside the hook, `down` was an empty string, `${down[1]}` was unset, and
+`set -u` killed every sample with `down[i]: unbound variable`. The sample ran in a `$(...)`
+subshell, so the hook carried on, read "unknown", and reported that the app "had unknown
+replicas before any load". The tests stubbed `api_node`, so they never saw it. Now one
+test runs the harness's real `api_node` under the hook, and another refuses any `local`
+in a feature hook that reuses a harness global's name.
+
+The overrun also needed a rule. A feature slot now has a budget, three minutes on the
+compressed schedule and ten on the full one unless the feature says otherwise
+(`feature_NAME_budget`). Hooks bound their waits with `feature_wait`, and one that runs
+out of time records that it gave up, rather than a failure it didn't measure. The harness
+writes each slot's length as a `slot:feature-NAME` event, and the record's "Faults and
+slots" table shows it, `overrun` counted as failed. The capacity feature, the slowest,
+runs its seven-minute autoscaling episode once in a fast tier, not every other cycle.
+
+Three checks misread what they saw, and each one taught the same lesson as the
+`Err(_)` section below: know what a failure means before you count it. The pull-through
+cache check wanted `linux/amd64` and `linux/arm64` layers on every node, but the cache
+keeps only the platforms its nodes pull, plus the index entries of the rest, and the arm64
+entries said `linux/arm64/v8`. It now asks each node which platform it pulls. The secrets
+isolation probe counted a thief app that was refused for room as one that wasn't refused
+for its secret; a probe that gets no answer either way is now inconclusive, and runs again
+next cycle. And the key rotation sent `relish secret rotate` to whichever node answered
+first, which after a leader kill was a follower that said "not the leader". The hook
+now asks the leader, as the CA rotation already did, and the follower's refusal is a
+product issue of its own.
 
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
@@ -2031,6 +2751,61 @@ demos' one-node cluster, so it's a real `relish init`, mTLS and an admin token, 
 seconds. It doesn't load the eBPF object or start runc; those need root,
 and the privileged Linux job tests them from source. The Linux cold installs still run after
 promotion, once per minor release, and the closure record says so.
+
+That smoke test starts the process runtime, but nothing in the gate used it.
+Every soak node runs runc, and the soaks' "process" jobs are host jobs, run
+by the process executor inside a runc node. So the features page held the
+process runtime at Alpha, and then at Beta. The maintainer had decided that
+its lack of containment is the design, not a flaw to fix, so the only thing
+between it and Ready was evidence. The process-runtime lane
+([#2646](https://github.com/reliaburger/reliaburger/issues/2646)) is that
+evidence. It takes the candidate's two Linux binaries, checks them against
+`candidate.json`, makes a one-node cluster with `relish init`, and starts
+`bun --runtime process`. Then it runs one app through what a user would do
+to it: kill it, roll it, offer it an image it must refuse. Last, it runs
+`relish test --profile process-grill`, the acceptance profile that had
+existed since 0.1.0 and that nothing had ever run.
+
+Running it for the first time paid for itself straight away. The profile
+needs `/bin/sh` allowed for its job cases, and mTLS for its registry cases,
+and the manual mentioned neither. And one case,
+`hanging_health_check_marks_instance_unhealthy`, can't pass in the default
+two minutes. A probe that hangs from the start takes its 1 s timeout plus
+the 1 s interval, and an instance is only given up on after 60 such probes,
+which is about three minutes. The lane runs the profile with
+`--timeout 300s`, and the manual now says why.
+
+One node couldn't run everything. Eight of the profile's required cases
+need several nodes: three replicas spread over at least two of them, an app
+pinned to a labelled node, a service resolving to backends on different
+nodes, a rolling deploy, and the council and membership checks. The first
+lane listed them as "not run on one host". The maintainer's answer was that
+the process runtime isn't Ready until the gate runs them too, so the lane
+grew a `--nodes 3` mode.
+
+Three Buns on one runner would fight over ports: each node's API, gossip
+and Raft ports, and the host ports their process workloads bind. Linux has
+a cheap answer in network namespaces. Each one is a separate network stack,
+with its own loopback and its own port numbers, so `ip netns add` three
+times gives three machines' worth of networking on one host. A `veth` pair
+is a virtual cable: one end goes into the namespace as its `eth0`, and the
+other plugs into a bridge, a virtual switch that also holds the host's own
+address, 10.88.0.254. That's how `relish` on the host reaches every node's
+API at 10.88.0.1 to .3.
+
+Two details mattered. First, Bun refuses to listen anywhere but loopback
+while its token store is empty, so node 1 starts on 127.0.0.1, the lane
+makes the first admin token inside node 1's namespace, and then node 1
+restarts on every address. Second, `ip netns exec` needs root, but Bun as
+root on Linux runs its nftables perimeter, which the one-node lane doesn't
+have. So `setpriv` drops back to the user's uid before Bun starts, and all
+three nodes run the same way the one-node lane runs its one.
+
+We checked that none of the eight cases should be dropped instead. Five
+deploy the `bun testapp` exec workload, which is exactly what the process
+runtime runs. The three membership cases deploy nothing at all. The
+placement case does need a label on some node, or it reports "unknown", so
+node 1 carries one.
 
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this

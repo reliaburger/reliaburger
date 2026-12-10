@@ -647,6 +647,7 @@ class DayHookApply(unittest.TestCase):
             script = f"""set -eu
 evidence={evidence}; repository={self.release.parent.parent}; workloads_template={template}
 day_workloads={evidence / "day.toml"}; tier=day; generation=4; slo_generation=7; hook_applies=0
+. {self.release / "sustained" / "feature-layer.sh"}; soak_features=()
 rel() {{ echo "rel $*" >> {evidence}/calls; }}
 event() {{ echo "event $*" >> {evidence}/calls; }}
 meta_get() {{ echo "{stop_at or ''}"; }}
@@ -781,6 +782,24 @@ class Leaks(Evidence):
             "inventory__rb-a-1_txt": INVENTORY + "runc default__old-0\nnetns rb-default__old-0\n"}))
         self.assertIn("leak-runc", self.failures(verdict))
         self.assertIn("leak-netns", self.failures(verdict))
+
+    def test_a_live_instances_sidecar_container_is_not_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__web-0__sidecar-helper\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_sidecar_whose_instance_is_gone_is_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__old-0__sidecar-helper\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+
+    def test_a_sidecar_of_an_instance_on_another_node_is_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "default__api-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__api-0__sidecar-helper\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
 
     def test_extra_veths_beyond_new_instances_are_leaks(self):
         _, verdict = self.evaluate(self.snapshot(**{
@@ -1665,6 +1684,37 @@ class GuestClock(Evidence):
         self.assertIn("- Guest clock steps by Lima's guest agent: rb-a-1 3", record.read_text())
 
 
+class GuestMemory(Evidence):
+    """The record shows each node's lowest MemAvailable outside fault
+    windows, from the heavy checks' memory reports: recorded, not gated
+    (the soak coverage plan's resource budget)."""
+
+    def meminfo(self, available_kb):
+        return f"## meminfo\nMemTotal:        1997476 kB\nMemAvailable:     {available_kb} kB\n## processes by RSS (KiB)\n"
+
+    def test_the_lowest_reading_outside_fault_windows_is_kept(self):
+        self.evaluate(self.snapshot(ts=NOW, kind="light", **{"memory-rb-a-1.txt": self.meminfo(900_000)},
+                                    **{"memory-rb-a-2.txt": self.meminfo(800_000)}))
+        self.evaluate(self.snapshot(ts=NOW + 300, kind="light", **{"memory-rb-a-1.txt": self.meminfo(606_332)}))
+        self.evaluate(self.snapshot(ts=NOW + 600, kind="light", **{"memory-rb-a-1.txt": self.meminfo(700_000)}))
+        checker.main(["window", str(self.evidence), "open", "power-off"])
+        self.evaluate(self.snapshot(ts=NOW + 900, kind="light", **{"memory-rb-a-1.txt": self.meminfo(100_000)}))
+        lowest = checker.load_state(self.evidence)["guest_memory_low"]
+        self.assertEqual(lowest, {"rb-a-1": {"available_kb": 606_332, "ts": NOW + 300},
+                                  "rb-a-2": {"available_kb": 800_000, "ts": NOW}})
+        line = checker.guest_memory_line(checker.load_state(self.evidence))
+        self.assertEqual(line, "- Lowest guest MemAvailable outside fault windows (recorded, not gated): "
+                               f"rb-a-1 592 MiB at {time.strftime('%H:%M', time.gmtime(NOW + 300))} UTC, "
+                               f"rb-a-2 781 MiB at {time.strftime('%H:%M', time.gmtime(NOW))} UTC")
+
+    def test_a_low_reading_fails_nothing(self):
+        code, verdict = self.evaluate(self.snapshot(kind="light", **{"memory-rb-a-1.txt": self.meminfo(1024)}))
+        self.assertEqual((code, self.failures(verdict)), (0, []))
+
+    def test_without_reports_the_record_says_not_measured(self):
+        self.assertIn("not measured", checker.guest_memory_line({}))
+
+
 class Record(Evidence):
     def write_run(self, failures=()):
         (self.evidence / "metadata.json").write_text(json.dumps({
@@ -1687,6 +1737,17 @@ class Record(Evidence):
             directory = self.evidence / "failures" / str(number)
             directory.mkdir(parents=True)
             (directory / "summary.json").write_text(json.dumps({"ts": NOW + 100, "check": "settle", "detail": detail}))
+
+    def test_each_feature_slot_is_a_row_with_its_length_and_an_overrun_counts_as_failed(self):
+        self.write_run()
+        checker.append_event(self.evidence, ts=NOW + 500, phase="slot:feature-capacity", verdict="ok", duration=40)
+        checker.append_event(self.evidence, ts=NOW + 1100, phase="slot:feature-capacity", verdict="overrun",
+                             duration=700)
+        record = self.evidence / "record.md"
+        checker.render(self.evidence, record)
+        text = record.read_text()
+        self.assertIn("| slot:feature-capacity | 2 | 1 | 1 | 0 | 700 s / 700 s |", text)
+        self.assertIn("Settle or slot length (median / max)", text)
 
     def test_a_clean_run_renders_pass_with_counts(self):
         self.write_run()
@@ -1885,6 +1946,12 @@ class ExecutionInventory(unittest.TestCase):
             for kind in NODE_FAULT_KINDS:
                 if "fault:node-" + kind not in drop:
                     self.settled("fault:node-" + kind, dict(exit=0, command=kind, target="rb-a-1"))
+            for kind in checker.JOB_FAULT_KINDS:
+                if "fault:job-" + kind not in drop:
+                    self.settled("fault:job-" + kind, dict(exit=0, command=kind, target="soak-c-1", verdict="ok"))
+        for kind in checker.SMOKER_KINDS:
+            if "fault:smoker-" + kind not in drop:
+                self.settled("fault:smoker-" + kind, dict(exit=0, command=kind, target="rb-a-2", verdict="ok"))
         for _ in range(4 - (1 if "walk" in drop else 0)):
             self.event("upgrade:upgrade", verdict="ok", duration=200)
             self.event("upgrade:rollback", verdict="ok", duration=200)
@@ -1895,12 +1962,22 @@ class ExecutionInventory(unittest.TestCase):
                 if phase == "special:quorum-loss":
                     self.event("special:quorum-back", verdict="ok", duration=30)
                 self.event(phase, verdict="settled", settle_seconds=90)
-        for _ in range(8 - (1 if "pulse" in drop else 0)):
-            self.event("pulse", exit=0, verdict="ok")
+        for index in range(8 - (1 if "pulse" in drop else 0)):
+            self.pulse(index)
         if "export" not in drop:
             self.event("storage:offline-export", target="rb-a-2", verdict="ok")
         if "quiet" not in drop:
             self.quiet_tail()
+
+    def pulse(self, index, failed=0, report=True):
+        """A catalogue pulse, with its `relish test` report unless `report` is false."""
+        detail = f"pulse-{NOW + index}.json"
+        if report:
+            (self.evidence / "snapshots").mkdir(exist_ok=True)
+            (self.evidence / "snapshots" / detail).write_text(json.dumps(dict(
+                schema_version=2, total=23, passed=19 - failed, failed=failed, skipped=4, unknown=0, results=[])))
+        self.event("pulse", exit=1 if failed or not report else 0, verdict="fail" if failed or not report else "ok",
+                   detail=detail)
 
     def quiet_tail(self, interruption=None):
         """The quiet tail after the faults: nothing injected, walked or stopped."""
@@ -1924,6 +2001,37 @@ class ExecutionInventory(unittest.TestCase):
         self.assertIn("| upgrade walk (to the soak build and back) | 4 | 4 | ok |", text)
         self.assertIn("| fault:chaos-memory | 1 | 1 | ok |", text)
         self.assertNotIn("MISSING", text)
+
+    def rerun_pulses(self, failed=(), no_report=()):
+        """Replace the final's eight passing pulses with ones that failed or left no report."""
+        events = [event for event in checker.read_events(self.evidence) if event.get("phase") != "pulse"]
+        (self.evidence / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+        for snapshot in (self.evidence / "snapshots").glob("pulse-*.json"):
+            snapshot.unlink()
+        for index in range(8):
+            self.pulse(index, failed=1 if index in failed else 0, report=index not in no_report)
+
+    def test_pulses_that_ran_and_failed_are_failures_not_missing_coverage(self):
+        # #2889: final-8h-10 ran all eight pulses and three found bugs.
+        self.final_run()
+        self.rerun_pulses(failed=(1, 3, 6))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 8 (3 failed) | ok |", text)
+        self.assertNotIn("MISSING", text)
+
+    def test_a_pulse_that_exited_with_no_report_is_missing(self):
+        self.final_run()
+        self.rerun_pulses(no_report=(2,))
+        code, text = self.render()
+        self.assertEqual(code, 1)
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
+
+    def test_a_pulse_report_with_no_results_is_missing(self):
+        self.final_run()
+        self.rerun_pulses()
+        (self.evidence / "snapshots" / f"pulse-{NOW + 4}.json").write_text(json.dumps(dict(total=0, results=[])))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
 
     def test_a_complete_v02_final_alone_passes_the_v02_gate_but_not_the_release_gates_final(self):
         self.final_run(job_final=False)
@@ -2111,8 +2219,13 @@ class ExecutionInventory(unittest.TestCase):
                 names = ["fault:chaos-" + kind for kind in line[3:]]
             elif slot == "node-fault":
                 names = ["fault:node-" + line[3]]
+            elif slot in ("smoker", "job-fault"):
+                names = [("fault:smoker-" if slot == "smoker" else "fault:job-") + line[3]]
             elif slot == "special":
                 names = ["special:" + line[3]]
+            elif slot == "feature":
+                # A soak feature's slot: the inventory items its plan hook names.
+                names = line[4:]
             else:
                 names = [slot]
             for name in names:
@@ -2130,6 +2243,15 @@ class ExecutionInventory(unittest.TestCase):
             self.assertGreaterEqual(planned.get("fault:node-" + kind, 0), required["fault:node-" + kind], kind)
         for slot in ("follower-kill", "leader-kill", "deploy-kill", "power-off"):
             self.assertGreaterEqual(planned.get(slot, 0), 1, slot)
+        # Smoker's node and disk faults and the job faults (the soak coverage plan's chunk E).
+        for kind in checker.SMOKER_KINDS:
+            self.assertGreaterEqual(planned.get("fault:smoker-" + kind, 0), required["fault:smoker-" + kind], kind)
+        for kind in checker.JOB_FAULT_KINDS:
+            self.assertGreaterEqual(planned.get("fault:job-" + kind, 0), required["fault:job-" + kind], kind)
+        # Each soak feature's items (test_soak_feature_layer checks a test feature's).
+        for item, need in required.items():
+            if item.startswith("feature:"):
+                self.assertGreaterEqual(planned.get(item, 0), need, item)
 
 
 class FinalTierDriver(unittest.TestCase):
@@ -2794,6 +2916,47 @@ class BunMemory(Evidence):
                                                  "7f2000000000 8000 other", "555555600000 5000 heap",
                                                  "7f1000001000 300 stack"])
 
+    def test_arena_heaps_split_at_two_mebibytes_on_the_26_04_guest_are_arenas(self):
+        # #2890: node 3's Bun in final-8h-10 (kernel 7.0), from the 22:15:56
+        # memory.jsonl row's top mappings: two full arena heaps and one in
+        # use up to 20 MiB, each a 2 MiB mapping on the 64 MiB boundary
+        # followed by the rest. The awk counted all three as other memory.
+        values = checker.parse_inventory(self.breakdown([
+            ("bd5e86e00000", "bd5e8e600000", "rw-p", "[heap]", 119660),
+            ("f8e2a4000000", "f8e2a4200000", "rw-p", "", 2048),
+            ("f8e2a4200000", "f8e2a5600000", "rw-p", "", 20252),
+            ("f8e2a5600000", "f8e2a8000000", "---p", "", 0),
+            ("f8e2ac000000", "f8e2ac200000", "rw-p", "", 2048),
+            ("f8e2ac200000", "f8e2b0000000", "rw-p", "", 63488),
+            ("f8e2b5d0b000", "f8e2b5d0c000", "---p", "", 0),
+            ("f8e2b5d0c000", "f8e2b650c000", "rw-p", "", 4244),
+            ("f8e2c0000000", "f8e2c0200000", "rw-p", "", 2048),
+            ("f8e2c0200000", "f8e2c4000000", "rw-p", "", 63488),
+            ("f8e2c4000000", "f8e2c4100000", "rw-p", "", 500),    # a large malloc's own mmap
+        ], threads=159))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (153372, 3))
+        self.assertEqual(number("bun_mem_heap_kb"), 119660)
+        self.assertEqual((number("bun_mem_stack_kb"), number("bun_mem_stacks")), (4244, 1))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 500)
+        self.assertEqual(values["bun_mem_top"], ["bd5e86e00000 119660 heap", "f8e2ac200000 63488 arena",
+                                                 "f8e2c0200000 63488 arena", "f8e2a4200000 20252 arena",
+                                                 "f8e2b5d0c000 4244 stack"])
+
+    def test_a_split_run_that_is_not_a_whole_arena_heap_stays_other(self):
+        # Aligned and contiguous, but neither 64 MiB in all nor ended by an
+        # aligned reserve: a run of large mallocs, not an arena.
+        values = checker.parse_inventory(self.breakdown([
+            ("7f4000000000", "7f4000200000", "rw-p", "", 2048),
+            ("7f4000200000", "7f4001000000", "rw-p", "", 1000),
+            ("7f4001000000", "7f4001010000", "r--p", "/usr/lib/libz.so", 8),
+            ("7f5000000000", "7f5000200000", "rw-p", "", 2048),
+            ("7f5000200000", "7f5005000000", "rw-p", "", 3000),    # runs past the boundary
+        ]))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (0, 0))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 8096)
+
     def test_glibc_named_mappings_are_classified_by_name(self):
         values = checker.parse_inventory(self.breakdown([
             ("7f6000100000", "7f6000200000", "rw-p", "[anon: glibc: malloc arena]", 700),
@@ -3348,7 +3511,8 @@ class LogStoreAB(Evidence):
         function = function[:function.index("\n}\n") + 3]
         prelude = (f"tier={tier} generation=0 slo_generation=0 "
                    f"workloads_template={self.release / 'sustained' / 'soak-workloads.toml'} "
-                   f"day_workloads={self.release / 'sustained' / 'soak-workloads-day.toml'}\n")
+                   f"day_workloads={self.release / 'sustained' / 'soak-workloads-day.toml'}\n"
+                   f". {self.release / 'sustained' / 'feature-layer.sh'}; soak_features=()\n")
         out = subprocess.run(["bash", "-c", prelude + function + "soak_workloads"], stdout=subprocess.PIPE,
                              text=True, check=True).stdout
         return tomllib.loads(out)["app"]

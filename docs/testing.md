@@ -290,6 +290,17 @@ with a registry entry naming its process and that process's start time.
 Give a new test's namespaces one of those prefixes and claim them. The
 library's unit tests include the same file under `#[cfg(test)]`.
 
+### The shared Lima VM
+
+On the maintainer's Macs, the Lima VM `reliaburger-test` runs the Linux suites
+and the release lanes that need a Linux kernel. One user at a time: hold
+`flock /Users/miko/github/rb-wt/lima.lock` for as long as you use it. Inside,
+build with at most 4 jobs. Never change its sysctls, huge pages, AppArmor or
+packages, because the next user's results would then describe a different
+machine. Clean up what you add: a lane that makes network namespaces, a
+bridge or `/usr/local/bin/bun` removes them on exit, as
+`qualify-process-runtime.sh --nodes 3` does.
+
 ### Who runs an ignored test
 
 Every `#[ignore = "..."]` reason names its owner, and `make check-ignored`
@@ -1819,6 +1830,26 @@ time axis. `sustained_check.py render` draws them beside the record, and
 evidence directory ([plan](plans/archive/2026-10-17-soak-charts.md)). The
 homepage shows the released version's final soak charts
 ([how](website/README.md#soak-charts)).
+
+**Soak features.** A feature joins the soak from its own files, so the core
+harness doesn't change for each one
+(the soak coverage plan's chunk 0,
+[#2646](https://github.com/reliaburger/reliaburger/issues/2646)): its workloads in
+`scripts/release/sustained/features/NAME.toml`, its hooks in `NAME.sh` beside
+them ([`feature-layer.sh`](../scripts/release/sustained/feature-layer.sh)
+lists them), and its checks in `scripts/release/soak_features/NAME.py`
+(`findings`, `required` and `gates`, described in `sustained_check.py`). Its
+gates land in the record's "Feature coverage (gated)" section, and a FAIL
+fails the run, unless the module is on probation for its first gate. The
+staged install sources `scripts/release/staged/NN-NAME.sh` after the burger
+step, and each `feature_check` there is a row in its "Feature steps" table.
+Each feature's checks get a `scripts/release/test_soak_feature_NAME.py` with
+snapshot fixtures for a pass and a fail, which `make test-ci-scripts` runs;
+[`test_soak_feature_layer.py`](../scripts/release/test_soak_feature_layer.py)
+tests the layer itself with a feature that lives in `testdata/`, and checks
+that no features change nothing. Every soak record also shows each node's
+lowest `MemAvailable` outside fault windows, recorded and not gated, so a
+feature's memory cost on the 2 GiB VMs shows up in the fast tiers.
 
 ### Loops on one Mac
 

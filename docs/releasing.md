@@ -1866,6 +1866,46 @@ the real `curl … | sh` install against it on every host we advertise.
    debugging (then `relish local destroy --yes` and `relish uninstall --yes`
    with the same `RELIABURGER_HOME`).
 
+   After the burger step it sources each `scripts/release/staged/NN-NAME.sh`
+   in name order: the feature steps (the soak coverage plan,
+   [#2646](https://github.com/reliaburger/reliaburger/issues/2646)). A step runs its commands
+   with `step`, each a row in the Tour table, and reports what it proved with
+   `feature_check FEATURE CHECK PASS|FAIL`, a row in the record's Feature
+   steps table. A FAIL fails the staged install, unless the step file sets
+   `probation=true` for a check's first gate, when it's recorded as
+   `FAIL (probation)` and the install goes on. `--agent` runs none of them.
+   `staged/10-ca-backup.sh` (chunk G, on probation) runs `relish ca verify`
+   on the root CA backup the installer printed, with the age identity it
+   printed and the fingerprint of the cluster's own `root-ca.crt`, and
+   checks that a wrong fingerprint is refused.
+
+   `staged/20-agent.sh` (chunk H1, on probation for 0.4.0) is the agent
+   steps: agent tokens (a read-only and a deployer agent token, each refused
+   a direct `apply`, the refusals audited as an agent's), `relish agent`
+   (`context`, `diagnose`, `logs`, `manual search` and `source grep` answer
+   `ok` inside 24 KiB with no `source_mismatch:`), `relish mcp` (driven by
+   [`staged_mcp_client.py`](../scripts/release/staged_mcp_client.py): its
+   tools, none that writes, `diagnose` under the token it made for itself,
+   and a `propose` call with the read-only token refused), `relish agent
+   report` against `gate-leaky`'s planted secrets, `relish agent setup` in a
+   throwaway `HOME`, a proposal to scale `frontend` approved and undone, the
+   timeline after a `relish fault kill`, and `relish gym run --solver
+   baseline` on one scenario (`AGENT_GYM_SCENARIOS` names others). It calls
+   no model, adds several minutes, and leaves the cluster as the tour did.
+   [`staged_agent_check.py`](../scripts/release/staged_agent_check.py) turns
+   what each step saved into its verdicts.
+
+   `30-ui.sh` drives the interactive features the way a person does:
+   - `relish tui` in a 40 by 160 pseudo-terminal, which must show
+     `frontend` and every node and quit on `q`;
+   - `relish dashboard --no-open`, whose printed link must open once (303,
+     then 403), with the page and `/v1/apps` answering through it;
+   - `relish manual`, searched for "rollback";
+   - `relish agent source version` and `grep`, whose commit and source digest
+     must be the candidate's, on every node.
+
+   `scripts/release/staged_ui.py` holds its checks.
+
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
 
@@ -1882,6 +1922,38 @@ the real `curl … | sh` install against it on every host we advertise.
    fresh Lima VMs on Apple silicon with `nestedVirtualization: true`, so the
    quickstart's own VMs get KVM. The first record is
    [2026-11-12-v04-cold-installs-linux.md](qualification/2026-11-12-v04-cold-installs-linux.md).
+
+   The process runtime has a lane of its own (#2646), since every soak
+   node runs runc. Dispatch the `Process runtime` workflow
+   (`process-runtime.yml`) with the staging pre-release's download URL as
+   `base_url` and the qualified digest. On a fresh GitHub-hosted runner for
+   each of x86_64 and arm64, with no VM,
+   `scripts/release/qualify-process-runtime.sh`:
+   - checks the candidate's `bun` and `relish` against `candidate.json`;
+   - makes a one-node cluster with `relish init`;
+   - starts `bun --cluster --runtime process` with an `allowed_binaries`
+     list;
+   - runs an `exec` app through a kill and restart and a roll to a new
+     command, and checks that an image app is refused (#914);
+   - runs `relish test --profile process-grill --timeout 300s`.
+
+   Each architecture runs it twice, with `--nodes 1` and `--nodes 3`. One
+   node can't run the profile's eight multi-node cases (scheduling across
+   nodes, a placement label, service discovery, a rolling deploy and
+   cluster membership), so that run lists them as not run. With
+   `--nodes 3` the lane makes three network namespaces on one bridge
+   (10.88.0.1 to .3) and starts a `bun --cluster` as the user in each.
+   Node 1 comes from `relish init` and carries a node label. Nodes 2 and 3
+   enrol with join tokens against the pinned root CA. Then it runs the
+   profile, and a required case that's skipped fails the run. The process
+   runtime's row needs the three-node run to pass before it can be Ready
+   (maintainer decision, 5 December 2026, #2646).
+
+   The per-case timeout is longer than the default because a probe that
+   hangs from the start takes about three minutes to give up on. Each
+   architecture's `record.md` and logs come back as an artefact. Copy them
+   into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
+   changes the lane runs it against the latest published release.
 
 4. **Soak it (V02)** on Apple silicon, in two tiers
    ([plan](plans/2026-09-25-v02-sustained.md), D3). When
@@ -1922,7 +1994,10 @@ the real `curl … | sh` install against it on every host we advertise.
    ([#1061](https://github.com/reliaburger/reliaburger/issues/1061)): every
    upgrade walk the schedule owes (to the soak build, back and settled), every
    fault kind and node fault injected and settled, every special (quorum loss
-   with quorum back), every catalogue pulse and offline export, the app
+   with quorum back), every catalogue pulse (one that left a `relish test`
+   report counts, passed or failed: a failed pulse is a failure, shown
+   beside the count, not missing coverage,
+   [#2889](https://github.com/reliaburger/reliaburger/issues/2889)) and offline export, the app
    workloads settled at the baseline, the quiet tail with nothing injected,
    walked or stopped in it, the job campaign drained after it, and the `candidate.json` bytes this run downloaded hashing to
    `--qualified-digest`. The checker counts these from the run's events and
@@ -1966,7 +2041,10 @@ the real `curl … | sh` install against it on every host we advertise.
    anonymous mapping that starts on a 64 MiB boundary and is either 64 MiB
    long or followed directly by a `---p` reserve ending on the next
    boundary, since 64-bit glibc reserves each arena heap as 64 MiB aligned
-   to 64 MiB. A thread stack is `[stack]`, or a read-write anonymous mapping
+   to 64 MiB. The part in use may come as several contiguous read-write
+   mappings (the 26.04 guests' kernel 7.0 splits off the first 2 MiB), and
+   such a run counts as one arena heap under the same rule
+   ([#2890](https://github.com/reliaburger/reliaburger/issues/2890)). A thread stack is `[stack]`, or a read-write anonymous mapping
    directly after a `---p` guard of 64 KiB or less that doesn't end on a
    64 MiB boundary. Each sample is a line per node in `memory.jsonl` in the
    evidence directory, and the record's "Bun memory by kind" section tables
@@ -2031,8 +2109,9 @@ the real `curl … | sh` install against it on every host we advertise.
    soak ([#991](https://github.com/reliaburger/reliaburger/issues/991),
    above). `qualify-jobs-sustained.sh` runs it through the same soak,
    with the job campaign at the target load and a node-level fault in every
-   cycle (inter-node delay, a full disk, slow fsync). Faults stay node-level in
-   0.2.0 (D19-B): nothing targets an individual job. While slow fsync caps a
+   cycle (inter-node delay, a full disk, slow fsync). Faults stayed node-level in
+   0.2.0 (D19-B): nothing targeted an individual job until 0.4.0's job faults
+   (above). While slow fsync caps a
    node's writes at 20 IOPS, that node's agent-loop turns over the 1 s budget
    are recorded as info, not failures: a turn that journals there is slow by
    construction (#972). Every other node's turns, and that node's once the
@@ -2155,6 +2234,218 @@ the real `curl … | sh` install against it on every host we advertise.
    compare it with the committed reports
    (`relish bench --scenario jobs-host-processes --compare docs/qualification/…/r1-jobs-host-processes.json`);
    `--compare` fails on a drop larger than `--tolerance` (10% by default).
+
+   Soak features bring their own workloads, hooks and checks without
+   changing the soak's core files (soak coverage plan,
+   [#2646](https://github.com/reliaburger/reliaburger/issues/2646), chunk 0). A feature NAME is
+   any of `scripts/release/sustained/features/NAME.toml` (apps, namespaces
+   and policies, applied after `soak-workloads.toml` at every generation),
+   `NAME.sh` beside it (hooks for node configuration, the setup's expected
+   instances, a slot at the end of each cycle, each settle and heavy check,
+   and the end of the run; [`feature-layer.sh`](../scripts/release/sustained/feature-layer.sh)
+   lists them) and `scripts/release/soak_features/NAME.py` (findings at each
+   check, execution inventory items, and rows for the record's "Feature
+   coverage (gated)" section). Every tier but the day runs them, `--plan`
+   names them and their cycle slots, and the metadata lists them
+   (`features`). A feature's failing finding or FAIL row fails the tier like
+   any other check, and its inventory items gate the final. In 0.4.0's gate
+   a new check can be on probation (`PROBATION = True` in its module,
+   maintainer decision, 5 December 2026): its failures are recorded and the
+   feature stays Beta, but the release doesn't fail. That holds at setup
+   too. A feature on probation whose `configure`, `want` or `applied` hook
+   fails is dropped, not fatal: the harness records a failure of class
+   `probation` (`feature-NAME`), lists the feature in the metadata's
+   `dropped_features` with the stage and the reason, and runs none of its
+   hooks again. The core's applies leave its TOML out. Once the cluster
+   runs, its `finish` hook runs and then `feature_NAME_teardown`, which
+   deletes the apps and jobs it applied, so a half-deployed app doesn't fail
+   the soak's own checks. The record gives the feature one row, "feature
+   dropped at setup: REASON", as FAIL (probation); its inventory items show
+   as `MISSING (probation)`, and its findings aren't evaluated. A feature
+   that isn't on probation still stops the setup.
+   `--skip-features NAME[,NAME...]` (or `SOAK_SKIP_FEATURES`; the option
+   wins, and `qualify-jobs-sustained.sh` passes it through) leaves features
+   out of a run before anything else happens: none of their hooks,
+   manifests or plan lines run, and `--plan` prints `plan: skipped features
+   NAME (by request)`. Use it only when a known product bug would wreck the
+   run, as [#2693](https://github.com/reliaburger/reliaburger/issues/2693)
+   does to the kitchen feature on 0.3.5. The metadata lists them in
+   `skipped_features`, the record's feature section names them, and the
+   execution inventory shows each as `feature:NAME` `MISSING (skipped)`: a
+   fast tier records it, a final tier fails on it. A resumed run skips what
+   it skipped when it started. Each feature's cycle slot has a budget:
+   180 s on the compressed schedule and 600 s on the full one, unless its
+   hooks define `feature_NAME_budget INDEX` (capacity's autoscaling cycle
+   takes 600 s, kitchen's roll 360 s). Hooks bound their waits by it and
+   record when they gave up; the harness writes a `slot:feature-NAME` event
+   with the slot's length, and the record's "Faults and slots" table counts
+   one past its budget, plus a minute's grace, as `overrun`.
+   `scripts/release/test_soak_admission_budget.py` keeps every soak app's
+   memory request, a rolling surge of all of them and the job campaign's
+   target-load executors inside a 2 GiB quickstart node's 1,438 MiB
+   admission budget: a rolling replacement that doesn't fit rolls back
+   rather than making job work yield, as the 6 December 2026 fast tier
+   found. A new feature app that breaks the sum needs a smaller request (a
+   range like `4Mi-16Mi` admits the lower number) or a smaller job load.
+   The leak checker counts a sidecar's runc
+   container (`INSTANCE__sidecar-NAME`) as its live instance's. The record's Data
+   section also gives each node's lowest `MemAvailable` outside fault
+   windows, recorded and not gated; if a fast tier shows less than 384 MiB
+   on any node, cut or merge feature workloads before the final, since the
+   gate tests the VM size users get.
+
+   The `kitchen` feature (chunk A1) runs `soak-kitchen` and `soak-pantry`,
+   one of each per node, from one template. Each node's `node.toml` allows
+   the host path `/srv/soak-kitchen` and the knobs `CAP_IPC_OWNER`,
+   `net.core.somaxconn` and `/dev/fuse`. At the end of every cycle,
+   outside fault windows, the kitchen rolls a generation of its own
+   (inventory item `feature:kitchen:roll`, owed once a cycle). At each heavy
+   check it reads every instance through its node's own `/v1/exec`
+   (`relish exec` would run every read on one node, #2682) and each
+   node's journals on the host path. Its rows, on probation in 0.4.0: Sidecars
+   (helper beside every instance, never restarted while its app runs, and
+   Bun restarts spanned), Stop signals and pre-stop (every rolled instance
+   logged `PRESTOP`, `SIGNAL USR1` and `EXIT` within its 10 s grace),
+   Runtime knobs (all three in every read, at least one read after a
+   restart), Templates (every apply succeeded and every instance runs its
+   generation), Init containers and Host-path volumes. The last two stay
+   Beta until #2293 and #2644 land.
+
+   The `capacity` feature (namespace quotas and autoscaling, on probation
+   in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
+   `soak-quota-over`, three replicas into `soak-quota`'s room for two, and
+   expects it accepted, blocked and never placed, with `soak-quota-fits`
+   running, then deletes it (a blocked app left in place would fail the
+   tier through `relish wtf`'s `quota-blocked` warning). The autoscale
+   episode, every cycle of a full schedule and every other one of a
+   compressed one, has `soak-autoscale` spin for 240 s and expects it at
+   two replicas within 300 s of the spin's start, back at one within 900 s
+   of its end, within 1–3 and without a rise after a fall. Every settle and
+   heavy check also fails on an over-quota instance, the in-quota app not
+   running, or the autoscaled app above one with no load (the last two only
+   outside fault windows). A final owes four of each probe; fast tiers
+   owe one episode and two quota probes. An episode takes about seven
+   minutes of the slot.
+
+   The `observe` feature (chunk F, on probation in 0.4.0) checks what the
+   soak already does rather than adding workloads. At every heavy check
+   each live node's `/v1/images` must list every digest-pinned upstream
+   image the soak applies under `cache/<registry>/…`, with `linux/amd64`
+   and `linux/arm64`. At up to six settle and heavy checks after each fault
+   slot, `relish events -o json` must hold the event that slot left: a
+   chaos fault's `fault` event for its app and fault type, a deploy-kill's
+   `deploy` event for `soak-identity`, and, since nothing names a Bun kill
+   or a power-off, every member answering. Every node's `[alerts]
+   destinations` posts HMAC-signed to `soak_alert_receiver.py`, a systemd
+   unit on each guest's private address (TCP 8190, the node's own first),
+   and the job `soak-observe-fail` fails every 15 minutes: every delivery
+   must verify, every failed run must reach a receiver as `job_run_failed`
+   within 300 s of its end (a run that ended within 2 minutes of a fault
+   window is excused, since a new leader doesn't announce older runs), and
+   every firing metric alert must have its resolve by the end. The last
+   heavy check waits up to 5 minutes for those resolves once the drain has
+   stopped the load, and the job campaign disables the fixture with its own
+   cron fixtures (`FEATURE_FIXTURES` in `job_soak.py`).
+
+   The secrets feature (`features/secrets.*`, `soak_features/secrets.py`)
+   runs `soak-secret` on every node, with an `ENC[AGE:...]` value and a
+   `PROVIDER[soak:value]` reference that a provider script on each node
+   answers, and `soak-secret-ns` in a namespace with its own key. Every
+   heavy check reads the digest of each instance's values through that
+   node's own `/v1/exec`; each cycle slot gives the values new plaintexts
+   and rolls the apps, which must show them within 300 s; one slot a tier
+   (cycle 1 compressed, 3 on the full schedule) rotates both keys,
+   finalises too early, re-seals and finalises; and one (cycle 0 or 2)
+   checks that neither namespace decrypts the other's value and that a
+   read-only token, or a deployer token for another namespace, can't exec.
+   The catalogue pulse runs the `secrets-config` group too. The plaintexts
+   stay in the isolated home, and at the end the harness looks for each one
+   in every evidence file and each node's Bun journal. The record's Feature
+   coverage rows give the reads, the updates, the isolation checks, the
+   rotations and the provider reads after a reboot; all are on probation in
+   0.4.0.
+
+   The `ingress` feature (chunk D) adds `soak-ws` (podinfo, a WebSocket
+   route) and `soak-bluegreen` (busybox, blue-green, both replicas on node
+   3 by the node label `soak-bluegreen`), applied from their own manifests
+   so the soak's applies never roll them. `soak_ingress_probe.py` runs on
+   the host from the setup to the end, through the ingress forward: a
+   WebSocket echo every second, a blue-green poll every second (every
+   200 ms during a switch) and podinfo's `/chunked/5` every two minutes,
+   with its files in `ingress/` in the evidence. Each cycle slot rolls
+   `soak-ws` and switches `soak-bluegreen` (forward on even cycles,
+   `relish rollback` on odd ones, a green that fails its health check on
+   cycle 2). Outside fault windows the record wants every echo right, every
+   close during a roll a 1001 with a reconnect within 10 s, no other drop,
+   every stream whole and unbuffered, no failed request and no old version
+   after a switch, and the bad green never answering; a final owes 4 rolls
+   and 4 switches, a fast tier 1. A probe whose harness was killed stops
+   itself within a second of the harness's PID going.
+
+   The `network` feature (chunk B, on probation) runs probes that log a
+   line every 5 s, read at each heavy check: a caller `allow_from` lets
+   into another namespace and one it doesn't, on every node; an egress
+   probe that dials its own listed and unlisted ports and an outside
+   address; and an mTLS pair, `soak-mtls-a` and `soak-mtls-b`, that use
+   only their workload identity files. The record's Feature coverage rows
+   fail on an allowed path down for more than 60 s outside fault windows,
+   on any refused path that connects (faults included), on the allowed
+   caller missing a node, on too few refusals or exchanges (one every 20 s
+   of the run) and on fewer certificate renewals under live mTLS than one
+   an hour. The catalogue pulse runs the `firewall` group of `relish test`
+   too.
+
+   From 0.4.0 every tier with cycles also runs one of Smoker's node and
+   disk faults a cycle, after the chaos slot and in turn: `relish fault
+   disk-io` on `soak-writer` at 1 Mbit/s, `node-pressure` (40% of the CPUs,
+   memory use up to 70%), `node-drain` and `node-kill`, each on a follower,
+   held for the schedule's fault hold, cleared by id and settled like any
+   other fault. The compressed schedule's four cycles and the final's eight
+   reach all four (`fault:smoker-*` in the inventory). Each records what it
+   did as an `effect:` event: the throttled `io.max`, the pressure helper's
+   cgroup, the killed node seen as anything but `alive`, and no new instance
+   placed on the drained node. The jobs tiers add a job fault after each
+   node fault, a kill of two running attempts of a long work run and a
+   30-second pause in turn (`fault:job-*`). A run that has finished its
+   commands by the time the fault lands (Bun answers `no running
+   instances`) is passed over for another, up to three tries; any other
+   refusal fails the fault. The controller then reads every
+   result of the run it hit and checks each task finished exactly once, from
+   one grant, and that a kill was followed by a retry. The record's Jobs
+   section counts the job faults and the retries after them. The node gets
+   `saturate_capacity` and the pressure limits in `node.toml`, a deviation
+   the record lists. In 0.4.0's gate all of this is on probation
+   (`NEW_FAULTS_ON_PROBATION` in `sustained_check.py`): a missing item, an
+   effect not seen or a job-fault accounting problem is recorded, a failure
+   of class `probation`, and fails nothing. The settle after each fault and
+   the soak's own data checks are not on probation.
+
+   The `rotation` feature (chunk G, on probation) adds no workloads. Once a
+   tier it rotates the workload JWT signing key (cycle 0), the Workload CA
+   and the Node CA (cycles 1 and 2 compressed, 2 and 1 on the full
+   schedule), each on the council leader with the root CA backup and
+   identity the quickstart printed. It polls the Node CA's finalise in the
+   slot (60 s compressed, 180 s full) and then at each heavy check outside
+   a window; a final finalises the Workload CA once its hour is up (cycle 3
+   or the first heavy check after) and sees the old JWT key retired 75
+   minutes after its rotation. Each heavy check reads every node's served
+   API certificate and the Node CA beside it, each `soak-mtls` instance's
+   certificate, `ca.pem` and tokens (verified against that node's JWKS with
+   OpenSSL), every node's JWKS, and presents an API token from before the
+   JWT rotation to every node; everything lands in
+   `rotation/observations.log`, and the tokens stay in the isolated home.
+   The rows fail when the Node CA isn't finalised within 20 minutes with
+   all three nodes on one new CA, when a leaf issued after a rotation (its
+   `notBefore` plus the five-minute backdate) comes from the retiring CA,
+   when anything names the retiring CA after a finalise, on any TLS failure
+   or a mTLS outage over 60 s outside windows during a rotation, when the
+   audit log lacks a step, when the JWKS doesn't serve both keys in the
+   overlap or still serves the old one after it, when a token doesn't verify
+   or a new one carries the old key, and when the old token is refused
+   while valid or accepted after the retirement. A final owes all six
+   inventory items (`rotate-jwt`, `rotate-node`, `finalise-node`,
+   `rotate-workload`, `finalise-workload`, `retire-jwt`); a fast tier the
+   first four.
 
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
