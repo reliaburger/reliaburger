@@ -444,6 +444,10 @@ struct MetricsOptions {
     /// How far back to look (e.g. "90s", "15m", "1h").
     #[arg(long, default_value = "15m")]
     since: String,
+    /// A histogram percentile to show, from 0 to 1 (0.99 is p99).
+    /// Repeat for several; the default is p50, p95 and p99.
+    #[arg(long = "quantile", value_name = "Q", value_parser = reliaburger::relish::metrics_cmd::parse_quantile)]
+    quantile: Vec<f64>,
 }
 
 // `relish init`, boxed to keep the generated `Command` parser
@@ -2905,12 +2909,14 @@ async fn main() -> ExitCode {
                 ref namespace,
                 ref name,
                 ref since,
+                ref quantile,
             } = *options;
             reliaburger::relish::metrics_cmd::metrics(
                 app,
                 namespace,
                 name.as_deref(),
                 since,
+                quantile,
                 cli.output,
             )
             .await

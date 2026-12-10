@@ -343,8 +343,8 @@ Rust listing whose types aren't in the tree carries a sketch label.
   supported.
 - **Ingress certificates don't come from ACME.** Use the cluster CA or supply
   your own files.
-- **No PromQL.** Metrics are read through `relish metrics`, the dashboards and
-  the API.
+- **No PromQL.** Metrics are read through `relish metrics` (rates, latest
+  values, and a histogram's mean and percentiles), the dashboards and the API.
 - **`fault bandwidth` is refused** until it's implemented
   ([#366](https://github.com/reliaburger/reliaburger/issues/366)), and `fault
   delay` needs runc containers.
@@ -1686,7 +1686,7 @@ metrics = {}                              # scrape http://<instance>:8080/metric
 # metrics = { port = 9797, path = "/prom" } # a separate metrics listener
 ```
 
-`port` defaults to the app's `port` and `path` to `/metrics`; an app with neither port is rejected. The metrics port needn't be published: the node scrapes the instance's own address. Samples are labelled `app` (`namespace/app`), `namespace`, `instance` and `node`, plus an `up` gauge per instance (1 when the last scrape succeeded). Read them with `relish metrics <app>` or on the app's dashboard page. The node-level `[metrics] app_scrape_interval_secs` (default 10) sets how often; `[[metrics.scrape_targets]]` still scrapes fixed URLs outside any app. Kubernetes imports fill `metrics` from the pod template's `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path` annotations.
+`port` defaults to the app's `port` and `path` to `/metrics`; an app with neither port is rejected. The metrics port needn't be published: the node scrapes the instance's own address. Samples are labelled `app` (`namespace/app`), `namespace`, `instance` and `node`, plus an `up` gauge per instance (1 when the last scrape succeeded). Read them with `relish metrics <app>` (a histogram shows its mean and its p50, p95 and p99, from its buckets) or on the app's dashboard page. The node-level `[metrics] app_scrape_interval_secs` (default 10) sets how often; `[[metrics.scrape_targets]]` still scrapes fixed URLs outside any app. Kubernetes imports fill `metrics` from the pod template's `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path` annotations.
 
 ### Jobs
 

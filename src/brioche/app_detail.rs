@@ -157,8 +157,9 @@ const RUNTIME_METRIC_PREFIXES: [&str; 3] = ["go_", "process_", "promhttp_"];
 ///
 /// CPU, memory and CPU throttling always, one line per instance. When the app's own
 /// metrics were scraped (`scraped_names`), also a requests-per-second chart
-/// from its request counter and a latency chart from its duration
-/// histogram, when it has them.
+/// from its request counter and a mean latency chart from its duration
+/// histogram, when it has them, plus a p99 latency chart when that
+/// histogram has buckets (#2848): the tail is where latency problems show.
 pub fn app_charts(app: &str, namespace: &str, scraped_names: &[String]) -> Vec<ChartConfig> {
     let chart = |name: &str, kind: &str, title: &str, unit: ChartUnit| ChartConfig {
         endpoint: format!("/v1/metrics/app/{app}/{namespace}/chart?name={name}&kind={kind}"),
@@ -211,6 +212,10 @@ pub fn app_charts(app: &str, namespace: &str, scraped_names: &[String]) -> Vec<C
             ChartUnit::Number
         };
         charts.push(chart(histogram, "mean", "Mean Latency", unit));
+        let bucket = format!("{histogram}_bucket");
+        if scraped_names.iter().any(|name| *name == bucket) {
+            charts.push(chart(histogram, "quantile&q=0.99", "p99 Latency", unit));
+        }
     }
     charts
 }
@@ -530,7 +535,8 @@ mod tests {
                 "Memory Usage",
                 "CPU Throttled",
                 "Requests/s",
-                "Mean Latency"
+                "Mean Latency",
+                "p99 Latency"
             ]
         );
         assert!(
@@ -543,6 +549,11 @@ mod tests {
                 .endpoint
                 .ends_with("name=http_request_duration_seconds&kind=mean")
         );
+        assert!(
+            charts[5]
+                .endpoint
+                .ends_with("name=http_request_duration_seconds&kind=quantile&q=0.99")
+        );
         let units: Vec<ChartUnit> = charts.iter().map(|c| c.unit).collect();
         assert_eq!(
             units,
@@ -551,6 +562,7 @@ mod tests {
                 ChartUnit::Bytes,
                 ChartUnit::Percent,
                 ChartUnit::RequestsPerSecond,
+                ChartUnit::Seconds,
                 ChartUnit::Seconds
             ]
         );
@@ -569,6 +581,23 @@ mod tests {
         );
         let latency = charts.iter().find(|c| c.title == "Mean Latency").unwrap();
         assert_eq!(latency.unit, ChartUnit::Number);
+    }
+
+    /// A summary exposes `_sum` and `_count` but no buckets: a mean chart,
+    /// and no p99 chart to draw empty.
+    #[test]
+    fn a_histogram_without_buckets_draws_no_p99_chart() {
+        let charts = app_charts(
+            "web",
+            "default",
+            &names(&[
+                "http_request_duration_seconds_count",
+                "http_request_duration_seconds_sum",
+            ]),
+        );
+        let titles: Vec<&str> = charts.iter().map(|c| c.title.as_str()).collect();
+        assert!(titles.contains(&"Mean Latency"), "{titles:?}");
+        assert!(!titles.contains(&"p99 Latency"), "{titles:?}");
     }
 
     #[test]
