@@ -106,7 +106,11 @@ skips new occurrences even when overlap is allowed. When every active-run slot
 is taken, reserved headroom included, the occurrence is skipped rather than
 lost: the cursor advances, the definition records `skipped: capacity` with the
 minute and a running count, and the leader emits one `job-skipped` event.
-`relish jobs` shows the latest skip beside the schedule.
+An occurrence held back by an earlier run is recorded the same way, naming
+that run: `skipped: run 33 still active` under `forbid`, or `skipped: run 33
+has an unknown outcome` until you acknowledge it. The leader logs each skip
+and emits a `job-skipped` event for it too, so a stuck run can't stop a
+schedule unseen. `relish jobs` shows the latest skip beside the schedule.
 
 The schedule dialect is the one Kubernetes CronJob uses:
 
@@ -155,6 +159,10 @@ worker's reusable runtime slot. `relish apps --instances` reports a live singlet
 indexed batches stay in summary views. Select `--instance run-ID` when several
 retained runs share a logical name. Live logs follow the owning worker and
 completed singleton output remains bounded by the task-output retention policy.
+A singleton reports its outcome once its task exits, whatever its log stream
+does: the stream gets five seconds after the attempt ends to forward its last
+lines, then the attempt stops it. The run's captured output is complete either
+way.
 Apps, reusable job definitions and retained job runs cannot share the same name
 and namespace across workload kinds. Delete the definition and wait for its run
 receipts to be pruned before reusing that identity for an app.

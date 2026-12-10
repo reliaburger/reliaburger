@@ -140,6 +140,10 @@ pub struct MockGrill {
     call_delays: Arc<Mutex<HashMap<MockCall, std::time::Duration>>>,
     /// What `logs` returns per instance; empty when unset.
     captured_logs: Arc<Mutex<HashMap<InstanceId, String>>>,
+    /// Whether `follow_logs` never ends: it sends a line every millisecond
+    /// for as long as its receiver is open, as a follower that never sees
+    /// its source stop does (#2879).
+    endless_follow: Arc<AtomicBool>,
     /// The spec each instance was last created from.
     created_specs: Arc<Mutex<HashMap<InstanceId, OciSpec>>>,
     /// Each identity's current launch generation, as a journalling runtime
@@ -221,6 +225,7 @@ impl Default for MockGrill {
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
+            endless_follow: Arc::default(),
             created_specs: Arc::default(),
             generations: Arc::default(),
             last_generation: Arc::default(),
@@ -272,6 +277,11 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone(), stem);
+    }
+
+    /// Make `follow_logs` never end on its own (#2879).
+    pub fn set_endless_follow(&self, value: bool) {
+        self.endless_follow.store(value, Ordering::SeqCst);
     }
 
     /// Keep reporting the existing state after an acknowledged kill.
@@ -1085,6 +1095,28 @@ impl super::Grill for MockGrill {
 
     async fn log_stem(&self, instance: &InstanceId) -> Option<std::path::PathBuf> {
         self.log_stems.lock().unwrap().get(instance).cloned()
+    }
+
+    async fn follow_logs(
+        &self,
+        _instance: &InstanceId,
+        lines_tx: tokio::sync::mpsc::Sender<crate::ketchup::types::CapturedLine>,
+        _resume: &crate::ketchup::types::CaptureOffsets,
+    ) {
+        if !self.endless_follow.load(Ordering::SeqCst) {
+            return;
+        }
+        loop {
+            let line = crate::ketchup::types::CapturedLine {
+                stream: crate::ketchup::types::LogStream::Stdout,
+                line: "still following".into(),
+                position: None,
+            };
+            if lines_tx.send(line).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 
     async fn container_ip(&self, _instance: &InstanceId) -> Option<std::net::Ipv4Addr> {
