@@ -923,6 +923,48 @@ async fn an_agents_undo_starts_from_what_the_original_left() {
     );
 }
 
+/// #2865: the revisions a reader sees cover only what the redacted spec
+/// shows. Two proposals that differ only in a weak secret, one per guess,
+/// show the same `after`, so the answer can't confirm a guess offline; the
+/// field keeps its shape, 12 hex digits per end.
+#[tokio::test]
+async fn proposal_revisions_reveal_nothing_about_a_secret() {
+    let cluster = cluster("proposal-revision-secret").await;
+    let apply = |password: &str| {
+        serde_json::json!({
+            "kind": "apply", "namespace": "shop", "reason": "set the password",
+            "config": format!(
+                "[app.web]\nimage = \"web:1.4\"\nreplicas = 3\nnamespace = \"shop\"\n\
+                 [app.web.env]\nDB_PASSWORD = \"{password}\"\n"
+            ),
+        })
+    };
+    let (status, real) = cluster
+        .post(
+            "/v1/proposals?dry_run=true",
+            &cluster.holmes,
+            apply("hunter2").to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{real}");
+    let (_, guess) = cluster
+        .post(
+            "/v1/proposals?dry_run=true",
+            &cluster.holmes,
+            apply("letmein").to_string(),
+        )
+        .await;
+    let revision = &real["revisions"][0];
+    assert_eq!(revision["app"], "shop/web", "{real}");
+    for end in ["before", "after"] {
+        let shown = revision[end].as_str().unwrap();
+        assert_eq!(shown.len(), 12, "{real}");
+        assert!(shown.chars().all(|c| c.is_ascii_hexdigit()), "{real}");
+    }
+    assert_eq!(revision["after"], guess["revisions"][0]["after"]);
+    assert!(!real.to_string().contains("hunter2"), "{real}");
+}
+
 /// `relish status`'s agents line reads the summary: the lease a proposal
 /// pins and the proposal waiting, within the caller's scope, and the
 /// proposal turns stale once a person changes its app.

@@ -908,7 +908,8 @@ impl RedactedSpec {
 /// How a summary names each end of a change between two specs, `before`
 /// and `after`: by image when the images differ, otherwise by revision
 /// (with the image, if there is one), so the two ends never read the same
-/// (#1875).
+/// (#1875). The revision is the one readers see, which hides secrets
+/// (#2865).
 fn ends_of(change: &AppChange) -> (String, String) {
     let image = |end: &AppRevision| end.spec.as_deref().and_then(|spec| spec.image.clone());
     let (before, after) = (image(&change.before), image(&change.after));
@@ -918,13 +919,20 @@ fn ends_of(change: &AppChange) -> (String, String) {
         return (before.clone(), after.clone());
     }
     let named = |image: Option<String>, end: &AppRevision| {
-        let short = super::view::short(&end.revision);
+        let short = end.shown();
         match image {
             Some(image) => format!("{image} at revision {short}"),
             None => format!("revision {short}"),
         }
     };
-    (named(before, &change.before), named(after, &change.after))
+    let (mut before, mut after) = (named(before, &change.before), named(after, &change.after));
+    // The shown revision leaves secrets out (#2865), so two specs that
+    // differ only in one read the same: say which end is which.
+    if before == after {
+        before.push_str(" with its current hidden values");
+        after.push_str(" with its earlier hidden values");
+    }
+    (before, after)
 }
 
 fn plural(count: usize, word: &str) -> String {
