@@ -516,14 +516,33 @@ pub fn usage_failure(args: &[String], message: &str, lead: Option<&str>) -> Rend
 /// it: `--max-bytes` dropped, because the hint sets its own, and `--token`
 /// dropped, because a secret has no place in the output.
 pub fn rerun_command(args: &[String]) -> String {
+    // `propose set-env`'s KEY=VALUE words carry env values, which may be
+    // secrets: the rerun keeps each key and drops its value.
+    let set_env = args.iter().any(|arg| arg == "propose")
+        && args
+            .iter()
+            .any(|arg| arg == "set-env" || arg == "--kind=set-env");
     let mut words = vec!["relish".to_string()];
     let mut iter = args.iter();
+    // Whether the word before was a `--flag` whose value is this word.
+    let mut flag_value = false;
     while let Some(arg) = iter.next() {
         if arg == "--max-bytes" || arg == "--token" {
             iter.next();
             continue;
         }
         if arg.starts_with("--max-bytes=") || arg.starts_with("--token=") {
+            continue;
+        }
+        let value = flag_value;
+        flag_value =
+            arg.starts_with("--") && arg.len() > 2 && !arg.contains('=') && arg != "--dry-run";
+        if set_env
+            && !value
+            && !arg.starts_with('-')
+            && let Some((key, _)) = arg.split_once('=')
+        {
+            words.push(shell_quote(&format!("{key}=…")));
             continue;
         }
         words.push(shell_quote(arg));
@@ -991,6 +1010,28 @@ mod tests {
         let rerun = rerun_command(&line);
         assert_eq!(rerun, r"relish agent version 'it'\''s here'");
         assert!(!rerun.contains("secret"));
+    }
+
+    /// A `propose set-env` line carries env values, which may be secrets:
+    /// the rerun keeps each key and drops its value, from the shell and
+    /// from MCP's `--` form alike. A flag's value that holds `=` is kept.
+    #[test]
+    fn rerun_keeps_set_env_keys_and_drops_their_values() {
+        for line in [
+            "agent propose set-env web DB_PASSWORD=hunter2 POOL_SIZE=12 --reason a=b",
+            "agent propose --kind=set-env --reason=a=b -- web DB_PASSWORD=hunter2 POOL_SIZE=12",
+        ] {
+            let rerun = rerun_command(&args(line));
+            assert!(!rerun.contains("hunter2"), "{rerun}");
+            assert!(!rerun.contains("=12"), "{rerun}");
+            assert!(rerun.contains("DB_PASSWORD=…"), "{rerun}");
+            assert!(rerun.contains("a=b"), "{rerun}");
+        }
+        // Other commands keep their words.
+        assert_eq!(
+            rerun_command(&args("agent logs web --grep a=b")),
+            "relish agent logs web --grep a=b"
+        );
     }
 
     #[test]

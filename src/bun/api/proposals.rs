@@ -283,7 +283,7 @@ pub(super) async fn proposal_create_handler(
     {
         return response;
     }
-    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal).await {
+    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal, false).await {
         return response;
     }
     if let Some(forecast) = forecast(capacity.as_deref(), &proposal).await {
@@ -448,7 +448,7 @@ pub(super) async fn proposal_approve_handler(
     {
         return response;
     }
-    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal).await {
+    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal, false).await {
         return response;
     }
     let approval = Approval::Human(approver.clone());
@@ -820,6 +820,9 @@ pub(super) async fn proposal_undo_handler(
     {
         return response;
     }
+    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal, true).await {
+        return response;
+    }
     let by = principal_of(auth);
     let outcome = match crate::bun::proposals::undo(council, id, by.clone()).await {
         Ok(outcome) => outcome,
@@ -873,34 +876,46 @@ async fn authorise_proposal_hosts(
     super::apply::authorize_ingress_apps(auth, specs, &desired)
 }
 
-/// The apply path's workload rule for the specs a proposal writes: an app
-/// that runs on the host (an `exec` or `script` app, a host path, a runtime
-/// knob) needs `host-exec` as well as `deploy`, because its spec, its env
-/// above all (`LD_PRELOAD`), decides what runs there. Judged as the author
-/// when it's made and as the approver when it's approved, as `relish set
-/// env` and `relish apply` judge their caller. Only `apply` and `set_env`
-/// write a spec the author chose; the other kinds write one the app already
-/// had, or none.
+/// The apply path's workload rule for the specs a proposal writes: a
+/// change to what an app that runs on the host runs (an `exec` or `script`
+/// app, a host path, a runtime knob) needs `host-exec` as well as
+/// `deploy`, because that spec, its env above all (`LD_PRELOAD`), decides
+/// what runs there ([`crate::proposal::guard::changes_host_code`]). Any
+/// kind can make one: an apply or an env change sets it, and a rollback,
+/// cancel or undo puts an earlier one back. Judged as the author when it's
+/// made and as the approver when it's approved, as `relish set env` and
+/// `relish apply` judge their caller; `undo` judges a person's direct undo,
+/// which writes each change's `before` back.
 #[allow(clippy::result_large_err)]
 async fn authorise_proposal_workloads(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
     proposal: &Proposal,
+    undo: bool,
 ) -> Result<(), Response> {
-    use crate::proposal::ProposalKind;
-    if !matches!(proposal.kind, ProposalKind::Apply | ProposalKind::SetEnv) {
+    let changes: Vec<crate::proposal::AppChange> = proposal
+        .changes
+        .iter()
+        .map(|change| match undo {
+            false => change.clone(),
+            true => crate::proposal::AppChange {
+                app: change.app.clone(),
+                before: change.after.clone(),
+                after: change.after_undo(),
+            },
+        })
+        .filter(crate::proposal::guard::changes_host_code)
+        .collect();
+    if changes.is_empty() {
         return Ok(());
     }
     let permissions = super::permission_map(state).await;
-    for change in &proposal.changes {
-        let Some(spec) = change.after.spec.as_deref() else {
-            continue;
-        };
+    for change in &changes {
         crate::sesame::auth::authorize_workload(
             auth,
             &change.app.name,
             &change.app.namespace,
-            spec.needs_host_access(),
+            true,
             &permissions,
         )?;
     }

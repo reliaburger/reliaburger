@@ -9534,9 +9534,40 @@ matter is the one who makes it happen, so approval asks the approver
 creation asks the author, as the ingress-host rule already did. Writing
 that test showed the same gap in proposed applies: an agent could propose
 an `exec` app and a person whose permission block grants only `deploy`
-could approve it. The check covers both kinds; the others write a spec
-that was already there (scale, stop, restart, rollback, cancel, undo), or
-none.
+could approve it.
+
+The first version checked only those two kinds, on the theory that the
+others write a spec the app already had. The review found the hole in that
+theory: "already had" isn't "has now". A rollback, a cancelled rollout or
+an undo can put back last week's spec, `LD_PRELOAD` included, which a
+person with `host-exec` removed on Tuesday. So the rule is about the
+change, not the kind. `guard::changes_host_code` asks two questions of each
+touched app: does its new spec run on the host (`needs_host_access`), and
+is it another *version* than the old one? Version here is
+`version_fingerprint`, the rollout fingerprint with replicas, ordinals and
+the restart stamp set aside, so scaling, restarting, stopping and starting
+a process app aren't changes to what it runs, and a deploy-only person may
+still approve them. The same question guards a person's direct undo of a
+proposal and a plain `relish rollback`, which had the same gap outside the
+proposal machinery.
+
+The review found a second way round: policies. An `approve` policy is
+judged as the author, and `[permission]` blocks are opt-in, so an agent
+token without one passes the `host-exec` check for any app. A guardrail
+that approved `set_env` in staging would have let an agent set
+`LD_PRELOAD` on a process app there with no `host-exec` holder anywhere in
+the loop. So a change to host code joins built-in rule 3, the list of
+things no policy may approve: it waits for a person, and the proposal says
+so. Policies can see it too, as `proposal.host_access`, so a `warn`
+guardrail can flag one. And the reaper, which approves waiting proposals a
+later policy allows, judges the author's `host-exec` again when it
+approves, as it already judged their ingress hosts, in case rule 3 ever
+changes.
+
+The rerun line an answer offers its reader when it overflows its budget is
+the command line that produced it, and for `set-env` that line holds the
+values. It now keeps each key and drops the value, `DB_PASSWORD=…`, from a
+shell and from MCP alike.
 
 ### The seam for the gym
 

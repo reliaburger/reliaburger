@@ -354,7 +354,7 @@ block reaches it within one security refresh (five seconds):
 | `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and push images to their repositories, with `relish build` or any registry client (see `images-and-volumes`) |
 | `scale` | stop the listed apps |
 | `exec` | `relish exec` (one-shot, or a session with `-i` and `-t`) and `relish port-forward` into the listed apps |
-| `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below) |
+| `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below); changing what such an app runs (its env, a rollback, approving or undoing a proposal) needs it too |
 | `fault` | `relish fault` inject and clear on the listed apps; node faults and clearing every fault need it with `apps = ["*"]` and no `namespaces` |
 | `logs` | the listed apps' logs: `relish logs`, follow, WebSocket stream, entries |
 | `metrics` | the listed apps' metrics and charts, and their rows in `relish top` |
@@ -583,7 +583,7 @@ it, or the author again when a policy approves it) and `source`, which is
 
 | Variable | Fields |
 |----------|--------|
-| `proposal` | `kind` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`, `cancel_deploy`, `clear_fault`, `undo`), `namespace`, `apps` (names), `nodes`, `instances` (replaced, started and stopped), `replicas_from` and `replicas_to` (a scale's, else 0), `reversibility` (`exact`, `lossy`, `none`), `fields` (the changed field paths) and `images` (in the new specs) |
+| `proposal` | `kind` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`, `cancel_deploy`, `set_env`, `clear_fault`, `undo`), `namespace`, `apps` (names), `nodes`, `instances` (replaced, started and stopped), `replicas_from` and `replicas_to` (a scale's, else 0), `reversibility` (`exact`, `lossy`, `none`), `fields` (the changed field paths), `images` (in the new specs) and `host_access` (true when it changes what an app on the host runs) |
 | `author` | `name`, `kind` (`agent` or `human`) and `role` |
 
 The agent's reason isn't a variable: a guardrail that read it could be
@@ -610,8 +610,11 @@ with no person, as soon as it's made, or within a second for one already
 waiting. The cluster never lets a policy approve a change it can't undo
 exactly (a delete of an app with managed volumes, a cleared fault), one a
 `warn` policy flagged, one whose blast radius it couldn't fully see, or one
-that starts instances the scheduler forecasts it can't place; those wait
-for a person, and the `proposal.created` record says why. A `restart` is the
+that starts instances the scheduler forecasts it can't place, or one that
+changes what an app on the host runs (`proposal.host_access`: an `exec` or
+`script` app, a host path or a runtime knob at another version, which needs
+`host-exec`); those wait for a person, and the `proposal.created` record
+says why. A `restart` is the
 one exception to the first rule: it changes nothing but the restart stamp,
 so a policy may approve it. Only an admin writes
 policies, so only an admin grants approval. A new cluster has none: every

@@ -419,7 +419,12 @@ pub async fn auto_approve_pending(
         let outcome = if proposal.kind == crate::proposal::ProposalKind::ClearFault {
             approve(council, proposal.id, approval).await?
         } else {
-            let check = || ingress_hosts_as_author(council, &proposal);
+            let check = || async {
+                match ingress_hosts_as_author(council, &proposal).await {
+                    Some(refused) => Some(refused),
+                    None => host_code_as_author(council, &proposal).await,
+                }
+            };
             approve_with(council, proposal.id, approval, Some(check)).await?
         };
         let principal = format!("policy:{name}");
@@ -463,6 +468,52 @@ async fn ingress_hosts_as_author(council: &CouncilNode, proposal: &Proposal) -> 
         .filter_map(|change| Some((change.app.clone(), change.after.spec.as_deref()?)));
     crate::bun::api::apply::ingress_host_conflict(Some(&author), specs, &desired)
         .map(|reason| FailedReason::Refused { reason })
+}
+
+/// The workload rule for a proposal a policy approves, judged as its
+/// author against the permissions as they stand now: a change to what a
+/// host app runs needs `host-exec`. Built-in rule 3 already keeps such a
+/// proposal from any policy (`guard::changes_host_code`); this holds the
+/// line if that ever changes, as the ingress rule does. An author whose
+/// token is gone can't be judged, so their change fails.
+async fn host_code_as_author(council: &CouncilNode, proposal: &Proposal) -> ActionResult {
+    let host = proposal
+        .changes
+        .iter()
+        .filter(|change| crate::proposal::guard::changes_host_code(change))
+        .map(|change| &change.app)
+        .collect::<Vec<_>>();
+    if host.is_empty() {
+        return None;
+    }
+    let tokens = council.security_state().await.api_tokens.clone();
+    let Some(author) =
+        crate::sesame::auth::context_for_principal(&proposal.author.principal_id, &tokens)
+    else {
+        return Some(FailedReason::Refused {
+            reason: format!(
+                "the author's token ({}) is gone, so its change to what runs on the host can't \
+                 be checked against its permission",
+                proposal.author.name
+            ),
+        });
+    };
+    let permissions = council.desired_state().await.permissions;
+    host.into_iter().find_map(|app| {
+        let granted = permissions.get(&author.token_name).is_none_or(|spec| {
+            spec.allows(
+                crate::config::PermissionAction::HostExec,
+                &app.name,
+                &app.namespace,
+            )
+        });
+        (!granted).then(|| FailedReason::Refused {
+            reason: format!(
+                "{app} runs on the host, and the permission for {:?} doesn't grant host-exec",
+                author.token_name
+            ),
+        })
+    })
 }
 
 /// The audit records a policy's approval writes: the proposal's own, and,

@@ -52,6 +52,12 @@ pub struct ProposalFacts {
     pub fields: Vec<String>,
     /// The images in the `after` specs, sorted, each once.
     pub images: Vec<String>,
+    /// Whether it changes what an app that runs on the host runs: an
+    /// `exec` or `script` app, a host path or a runtime knob, at another
+    /// version. No policy approves such a change; a person with
+    /// `host-exec` does.
+    #[serde(default)]
+    pub host_access: bool,
 }
 
 /// Who made a proposal, as a guardrail sees it in `author`.
