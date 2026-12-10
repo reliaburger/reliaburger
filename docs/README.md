@@ -675,8 +675,8 @@ relish setup --quickstart --nodes 3
 ```
 
 Relish provisions Linux VMs with runc through Lima, 2 GiB each, or 1 GiB with
-`--profile lite` from 0.3.5 (coarser metrics, about 450 MiB for apps per
-node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
+`--profile lite` from 0.3.5 (coarser metrics, at most 256 open API
+connections from 0.4.0, about 450 MiB for apps per node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
 Native macOS Bun supports
 foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and

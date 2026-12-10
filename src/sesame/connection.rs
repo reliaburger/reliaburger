@@ -455,8 +455,9 @@ pub async fn pause_after_accept_error(
 /// This replaces `axum::serve`, which has no way to set Hyper's timers. Every
 /// request carries the client's address as
 /// `axum::extract::ConnectInfo<SocketAddr>`. Runs until `shutdown` is
-/// cancelled. It sets no cap on open connections: Bun's API and registry
-/// listeners use it. The ingress uses [`serve_router_plain_capped`].
+/// cancelled. It sets no cap on open connections: Bun's registry listener
+/// and a standard node's API use it. The ingress, and a lite node's API,
+/// use [`serve_router_plain_capped`].
 pub async fn serve_router_plain(
     listener: tokio::net::TcpListener,
     router: axum::Router,
@@ -544,6 +545,30 @@ pub async fn serve_router_over_tls(
         acceptor,
         router,
         timeouts,
+        None,
+        shutdown,
+        SystemTime::now,
+    )
+    .await;
+}
+
+/// [`serve_router_over_tls`], holding at most as many connections open as
+/// `connections` has permits. A connection accepted when none is free is
+/// closed at once, before its handshake costs anything (#2561).
+pub async fn serve_router_over_tls_capped(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    router: axum::Router,
+    timeouts: ConnectionTimeouts,
+    connections: std::sync::Arc<tokio::sync::Semaphore>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    serve_router_over_tls_with_clock(
+        listener,
+        acceptor,
+        router,
+        timeouts,
+        Some(connections),
         shutdown,
         SystemTime::now,
     )
@@ -557,6 +582,7 @@ async fn serve_router_over_tls_with_clock<F>(
     acceptor: tokio_rustls::TlsAcceptor,
     router: axum::Router,
     timeouts: ConnectionTimeouts,
+    connections: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     shutdown: tokio_util::sync::CancellationToken,
     lifetime_clock: F,
 ) where
@@ -573,8 +599,16 @@ async fn serve_router_over_tls_with_clock<F>(
                         continue;
                     }
                 };
+                let permit = match &connections {
+                    Some(connections) => match std::sync::Arc::clone(connections).try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        // At the cap: dropping `tcp` closes the socket.
+                        Err(_) => continue,
+                    },
+                    None => None,
+                };
                 let _ = configure_accepted_socket(&tcp, &timeouts);
-                tokio::spawn(serve_tls_connection(
+                let connection = serve_tls_connection(
                     tcp,
                     remote,
                     acceptor.clone(),
@@ -582,7 +616,12 @@ async fn serve_router_over_tls_with_clock<F>(
                     timeouts,
                     shutdown.clone(),
                     lifetime_clock.clone(),
-                ));
+                );
+                tokio::spawn(async move {
+                    // Held until the connection closes.
+                    let _permit = permit;
+                    connection.await;
+                });
             }
         }
     }
@@ -912,6 +951,7 @@ mod tests {
             tokio_rustls::TlsAcceptor::from(config),
             router,
             ConnectionTimeouts::PRODUCTION,
+            None,
             shutdown.clone(),
             move || {
                 let _ = clock_deadline.set(tokio::time::Instant::now() + lifetime);
@@ -977,6 +1017,66 @@ mod tests {
         shutdown.cancel();
         serving.await.unwrap();
         result
+    }
+
+    /// Whether the server closed a fresh connection to `address` within
+    /// `wait`, rather than holding it open for a TLS handshake (which it
+    /// does for `tls_handshake`, 10 seconds).
+    async fn closed_within(address: std::net::SocketAddr, wait: Duration) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(wait, stream.read(&mut byte)).await {
+            // End of stream, or a reset: the server dropped the socket.
+            Ok(Ok(0)) | Ok(Err(_)) => true,
+            // A TLS server never speaks first, so data here is a bug.
+            Ok(Ok(_)) => panic!("the server sent bytes before the client hello"),
+            Err(_) => false,
+        }
+    }
+
+    /// #2561: a lite node's API holds at most so many connections. One over
+    /// the cap is closed before it costs a handshake or a task, and a slot
+    /// comes back when a held connection closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capped_tls_listener_closes_connections_over_the_cap() {
+        let hierarchy = ca::generate_ca_hierarchy("capped-api", b"test-ikm").unwrap();
+        let server = node_identity(&hierarchy, "server", 10, Duration::from_secs(3600));
+        let config = mtls::build_api_server_config(&server, mtls::CrlHandle::default()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let serving = tokio::spawn(serve_router_over_tls_capped(
+            listener,
+            tokio_rustls::TlsAcceptor::from(config),
+            axum::Router::new(),
+            ConnectionTimeouts::PRODUCTION,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            shutdown.clone(),
+        ));
+
+        // The one slot: held open, waiting for a client hello.
+        let held = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Generous, so a loaded machine's slow accept isn't read as "kept".
+        assert!(
+            closed_within(address, Duration::from_secs(5)).await,
+            "a second connection was kept"
+        );
+
+        // Closing the held one frees its slot once the handshake sees EOF.
+        drop(held);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while closed_within(address, Duration::from_secs(1)).await {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the slot never came back"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        shutdown.cancel();
+        serving.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -3719,6 +3719,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // A lite node caps the connections its API holds open (#2561); a
+    // standard node's semaphore has every permit tokio allows, so no cap.
+    let api_connections = Arc::new(tokio::sync::Semaphore::new(
+        config
+            .resources
+            .profile
+            .api_max_connections()
+            .unwrap_or(tokio::sync::Semaphore::MAX_PERMITS),
+    ));
     let server_handle = reliaburger::bun::readiness::spawn_owned(
         "api",
         true,
@@ -3730,20 +3739,22 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             let timeouts = reliaburger::sesame::connection::ConnectionTimeouts::PRODUCTION;
             match api_acceptor {
                 Some(acceptor) => {
-                    reliaburger::sesame::connection::serve_router_over_tls(
+                    reliaburger::sesame::connection::serve_router_over_tls_capped(
                         listener,
                         acceptor,
                         app,
                         timeouts,
+                        api_connections,
                         server_shutdown,
                     )
                     .await
                 }
                 None => {
-                    reliaburger::sesame::connection::serve_router_plain(
+                    reliaburger::sesame::connection::serve_router_plain_capped(
                         listener,
                         app,
                         timeouts,
+                        api_connections,
                         server_shutdown,
                     )
                     .await

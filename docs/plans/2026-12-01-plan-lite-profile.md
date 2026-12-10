@@ -169,3 +169,28 @@ acknowledge it. That one needs its own issue.
 5. Docs: manual (getting started, reference, the agent chapter), the book's
    setup chapter, the features row.
 6. Build Linux binaries, run the 1 GiB measurement, write the record.
+
+## Addendum, 8 December 2026: what's left for 0.4.0
+
+A pass over the issue's "How it could work" list against what 0.3.5 shipped.
+Most of what's not done above was declined here with a reason. One item
+wasn't considered, and it's well defined:
+
+- **Cap the API's open connections on a lite node.** Bun's API listener had
+  no cap; only the ingress did (#2383). A flood of clients at about 32 KB
+  each could take a 1 GiB node's memory. A lite node now holds at most 256
+  (`NodeProfile::api_max_connections`); a connection over the cap is closed
+  as soon as it's accepted, before its TLS handshake, as the ingress does.
+  A standard node is unchanged. `relish status`'s `profile` line lists it.
+  Tests: `a_lite_node_caps_its_api_connections_and_says_so` (`config/node.rs`)
+  and `a_capped_tls_listener_closes_connections_over_the_cap`
+  (`sesame/connection.rs`).
+
+Still open, each needing the maintainer: closing versus answering 503 at the
+cap; whether standard nodes get a cap too; whether #2726's code lock (about
+80 MiB that the kernel can no longer reclaim, added after the measurement)
+stays on for lite; the upgrade's mapped candidate pages against the "+50 MB"
+criterion, which only a signature over a digest would let the check stream;
+the connection-tracking table over SSH; Tokio workers on a many-core 1 GiB
+machine; and the binary's size on disk. The e2-micro run, the 8 GiB Mac and
+the 12-hour soak are still the maintainer's.
