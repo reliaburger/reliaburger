@@ -32,9 +32,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::json;
 
-use super::{
-    AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep, budget,
-};
+use super::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep, budget};
 use super::{Rendered, render};
 
 /// The chapter's file name inside `docs/manual/`.
@@ -884,13 +882,7 @@ pub fn run(max_bytes: usize, section: Option<&str>, rerun: &str) -> Rendered {
         return super::failure(CommandName::Guide, error, max_bytes, rerun);
     };
     let chapter = String::from_utf8_lossy(asset.data.as_ref());
-    answer(
-        &chapter,
-        BuildInfo::current(),
-        section,
-        max_bytes,
-        rerun,
-    )
+    answer(&chapter, BuildInfo::current(), section, max_bytes, rerun)
 }
 
 // ---------------------------------------------------------------------------
@@ -2075,7 +2067,13 @@ Intro paragraph.\n\n## In brief\n\n\
             .flat_map(|item| {
                 item.as_str()
                     .into_iter()
-                    .chain(item["enum"].as_array().into_iter().flatten().filter_map(|v| v.as_str()))
+                    .chain(
+                        item["enum"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str()),
+                    )
                     .chain(item["const"].as_str())
             })
             .collect();
@@ -2083,7 +2081,10 @@ Intro paragraph.\n\n## In brief\n\n\
         let (_, value) = guide_headings(super::super::DEFAULT_MAX_BYTES);
         let core = value["data"]["sections"].to_string();
         for code in codes {
-            assert!(core.contains(&format!("`{code}`")), "the core doesn't name {code}");
+            assert!(
+                core.contains(&format!("`{code}`")),
+                "the core doesn't name {code}"
+            );
         }
     }
 
@@ -2099,7 +2100,11 @@ Intro paragraph.\n\n## In brief\n\n\
         let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
         let text = text.join("\n");
         for section in embedded_sections().iter().skip(1) {
-            assert!(text.contains(&section.heading), "{} is missing", section.heading);
+            assert!(
+                text.contains(&section.heading),
+                "{} is missing",
+                section.heading
+            );
         }
         assert!(!text.contains("agent-sections"), "markers stay hidden");
     }
