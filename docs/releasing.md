@@ -1978,7 +1978,10 @@ the real `curl … | sh` install against it on every host we advertise.
    ([#1061](https://github.com/reliaburger/reliaburger/issues/1061)): every
    upgrade walk the schedule owes (to the soak build, back and settled), every
    fault kind and node fault injected and settled, every special (quorum loss
-   with quorum back), every catalogue pulse and offline export, the app
+   with quorum back), every catalogue pulse (one that left a `relish test`
+   report counts, passed or failed: a failed pulse is a failure, shown
+   beside the count, not missing coverage,
+   [#2889](https://github.com/reliaburger/reliaburger/issues/2889)) and offline export, the app
    workloads settled at the baseline, the quiet tail with nothing injected,
    walked or stopped in it, the job campaign drained after it, and the `candidate.json` bytes this run downloaded hashing to
    `--qualified-digest`. The checker counts these from the run's events and

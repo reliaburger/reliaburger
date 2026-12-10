@@ -1962,12 +1962,22 @@ class ExecutionInventory(unittest.TestCase):
                 if phase == "special:quorum-loss":
                     self.event("special:quorum-back", verdict="ok", duration=30)
                 self.event(phase, verdict="settled", settle_seconds=90)
-        for _ in range(8 - (1 if "pulse" in drop else 0)):
-            self.event("pulse", exit=0, verdict="ok")
+        for index in range(8 - (1 if "pulse" in drop else 0)):
+            self.pulse(index)
         if "export" not in drop:
             self.event("storage:offline-export", target="rb-a-2", verdict="ok")
         if "quiet" not in drop:
             self.quiet_tail()
+
+    def pulse(self, index, failed=0, report=True):
+        """A catalogue pulse, with its `relish test` report unless `report` is false."""
+        detail = f"pulse-{NOW + index}.json"
+        if report:
+            (self.evidence / "snapshots").mkdir(exist_ok=True)
+            (self.evidence / "snapshots" / detail).write_text(json.dumps(dict(
+                schema_version=2, total=23, passed=19 - failed, failed=failed, skipped=4, unknown=0, results=[])))
+        self.event("pulse", exit=1 if failed or not report else 0, verdict="fail" if failed or not report else "ok",
+                   detail=detail)
 
     def quiet_tail(self, interruption=None):
         """The quiet tail after the faults: nothing injected, walked or stopped."""
@@ -1991,6 +2001,37 @@ class ExecutionInventory(unittest.TestCase):
         self.assertIn("| upgrade walk (to the soak build and back) | 4 | 4 | ok |", text)
         self.assertIn("| fault:chaos-memory | 1 | 1 | ok |", text)
         self.assertNotIn("MISSING", text)
+
+    def rerun_pulses(self, failed=(), no_report=()):
+        """Replace the final's eight passing pulses with ones that failed or left no report."""
+        events = [event for event in checker.read_events(self.evidence) if event.get("phase") != "pulse"]
+        (self.evidence / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+        for snapshot in (self.evidence / "snapshots").glob("pulse-*.json"):
+            snapshot.unlink()
+        for index in range(8):
+            self.pulse(index, failed=1 if index in failed else 0, report=index not in no_report)
+
+    def test_pulses_that_ran_and_failed_are_failures_not_missing_coverage(self):
+        # #2889: final-8h-10 ran all eight pulses and three found bugs.
+        self.final_run()
+        self.rerun_pulses(failed=(1, 3, 6))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 8 (3 failed) | ok |", text)
+        self.assertNotIn("MISSING", text)
+
+    def test_a_pulse_that_exited_with_no_report_is_missing(self):
+        self.final_run()
+        self.rerun_pulses(no_report=(2,))
+        code, text = self.render()
+        self.assertEqual(code, 1)
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
+
+    def test_a_pulse_report_with_no_results_is_missing(self):
+        self.final_run()
+        self.rerun_pulses()
+        (self.evidence / "snapshots" / f"pulse-{NOW + 4}.json").write_text(json.dumps(dict(total=0, results=[])))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
 
     def test_a_complete_v02_final_alone_passes_the_v02_gate_but_not_the_release_gates_final(self):
         self.final_run(job_final=False)
