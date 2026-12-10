@@ -5721,6 +5721,115 @@ test couldn't tell a working gate from a missing one, and its guard caught
 that. Now it asks for halfway between its own score and the maximum. The unit
 test in `provision.rs` from #700 still pins the unit's -900.
 
+### A cron that stopped without a word
+
+Ninety minutes into 0.3.6's 8-hour jobs final, the soak's runc cron stopped
+firing. The leader was healthy. The process and shared-runc crons on the same
+node fired every minute. Yet the runc one, `* * * * *` with the default
+`overlap = "forbid"`, had a run stuck `pending` for eight minutes, so the
+leader recorded every later minute and started nothing. A second run stuck the
+same way, the runc memory-limit fixture, had been OOM-killed by the kernel and
+never reported `failed`. Both came loose only when the soak restarted that
+Bun ([#2879](https://github.com/reliaburger/reliaburger/issues/2879)). It
+happened twice in one night.
+
+Two things were wrong, and the second hid the first.
+
+The first was in how a single-task run forwards its logs. A fresh-container
+singleton spawns a forwarder that follows the container's capture files into
+the log store, and the attempt waited for it before reporting. The runc
+follower stops when the launcher's state says it isn't running. It reads that
+state through a *claim*, a shared handle on the container's runtime
+generation, and when the generation retires, the cleanup consumes that claim.
+Every later read through the follower's copy fails with "runtime command claim
+is unavailable". A failed read isn't proof the workload stopped, so the
+follower read on, for up to ten minutes, before giving up. The exit poll
+retires a finished container within milliseconds and the follower checks
+every 200, so the follower could lose that race on any run. The node's
+journal held the evidence: app followers giving up with exactly that error,
+ten minutes after their containers went. The OOM-killed run was stuck for
+590 seconds when the restart freed it.
+
+The fix has two halves. The follower now checks the intent journal when its
+claim stops answering, and a retired, replaced or forgotten generation is
+proof its source stopped. `IntentJournal::generation_ended` reads the record
+without taking the claim. And the attempt no longer trusts any follower to
+end. It gives the forwarder a bounded drain, then stops it:
+
+```rust
+if let Some(mut forwarder) = log_forwarder
+    && tokio::time::timeout(self.log_drain, &mut forwarder)
+        .await
+        .is_err()
+{
+    forwarder.abort();
+    crate::diag!(/* ... */);
+}
+```
+
+A `JoinHandle` is itself a future, and `timeout` takes any future by value.
+Passing `&mut forwarder` lends it instead: `&mut F` is a future whenever `F`
+is one that can't move (`Unpin`), which a `JoinHandle` is. So when the five
+seconds run out we still own the handle, and `abort` cancels the task. In Go
+you'd reach for a `context` and hope the goroutine checks it; here the
+runtime drops the task's future at its next `.await`, wherever it's stuck. The
+attempt already has its exit status and output by then, so the run reports
+`failed` with exit 137 on time. At most the last poll's worth of lines misses
+the log store, and the run's captured output still has them.
+
+The second problem was that nothing said any of this was happening. A `forbid`
+skip returned "recorded" from the state machine and left no trace, while a
+capacity skip was logged and raised a `job-skipped` event. Now the skip
+reason names the run that held the occurrence back:
+
+```rust
+pub enum SkipReason {
+    Capacity,
+    Overlap { run: u64 },
+    UnknownOutcome { run: u64 },
+}
+```
+
+`Overlap { run: u64 }` is a *struct variant*: an enum case that carries named
+fields, like a tagged union in C with the tag checked for you. Serde writes it
+as `{"overlap":{"run":33}}`, and `Capacity` stays the plain string
+`"capacity"`. The `Fire` transaction finds the blocking run with `find_map`,
+which walks the runs and stops at the first closure that returns `Some`:
+
+```rust
+let blocked = self
+    .runs
+    .iter()
+    .filter(|(_, run)| run.namespace == *namespace && run.name == *name)
+    .find_map(|(id, run)| {
+        if !run.replay_unknown && !run.unknown_owners.is_empty() {
+            Some(SkipReason::UnknownOutcome { run: *id })
+        } else if cron.overlap == OverlapPolicy::Forbid && active.contains(id) {
+            Some(SkipReason::Overlap { run: *id })
+        } else {
+            None
+        }
+    });
+```
+
+The leader's `report_skipped` already turned capacity skips into a log line and
+an event, so it now does the same for these, and `relish jobs` shows `skipped:
+run 33 still active` beside the schedule. A new variant changes the replicated
+state, which an older node can't read; 0.3.6 had already bumped the state
+version, so no second bump was needed.
+
+The tests follow the two halves.
+`a_singleton_reports_within_its_drain_when_its_log_follower_never_ends` and
+its sibling for a log sink that never accepts give the mock runtime a follower
+that never ends, OOM-kill the task, and expect exit 137 well inside the task's
+15-second timeout. Before the fix, both hang. `a_generation_has_ended_once_retired_replaced_or_forgotten`
+pins the journal check, `a_forbidden_overlap_is_durably_skipped` now asserts
+the skip names run 1, and
+`a_forbidden_overlap_skip_is_logged_and_raises_an_event_naming_the_run` checks
+the log line and the event. On Linux, `make test-linux` runs the real thing ten
+times: a fresh-runc singleton with a 32 MiB limit, killed by the kernel, beside
+a fresh-runc array.
+
 ## One budget, two schedulers
 
 Here's a cluster that looks healthy and isn't. Three nodes, 8000 millicores

@@ -185,6 +185,29 @@ impl IntentJournal {
         .map_err(io::Error::other)?
     }
 
+    /// Whether `generation` of `instance` has ended: its record is retired,
+    /// a later generation has replaced it, or it has been forgotten. This
+    /// needs no claim, so a log follower whose shared claim was consumed
+    /// when the generation retired can still tell that its source stopped
+    /// (#2879).
+    pub async fn generation_ended(
+        &self,
+        instance: &InstanceId,
+        generation: &IntentGeneration,
+    ) -> io::Result<bool> {
+        let journal = self.clone();
+        let instance = instance.clone();
+        let generation = generation.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(journal.load(&instance)?.is_none_or(|record| {
+                record.generation != generation
+                    || matches!(record.phase, IntentPhase::Retired { .. })
+            }))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Acquire authority only if the previously observed generation still matches.
     /// Busy owners refuse immediately; callers must not reinterpret this as absence.
     pub async fn claim(
@@ -752,6 +775,30 @@ mod inventory_tests {
         let claim = claim.publish(&spec()).await.unwrap();
         let claim = claim.retire(Some(0)).await.unwrap();
         claim.record().unwrap().generation.clone()
+    }
+
+    /// #2879: a log follower asks this once its shared claim stops
+    /// answering. Only a retired, replaced or forgotten generation has ended;
+    /// one still owned hasn't, so the follower keeps reading.
+    #[tokio::test]
+    async fn a_generation_has_ended_once_retired_replaced_or_forgotten() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = journal(root.path());
+        let instance = InstanceId("default__executor-0".into());
+        let claim = journal.claim(&instance, None).await.unwrap();
+        let claim = claim.publish(&spec()).await.unwrap();
+        let owned = claim.record().unwrap().generation.clone();
+        assert!(!journal.generation_ended(&instance, &owned).await.unwrap());
+        let claim = claim.retire(Some(137)).await.unwrap();
+        assert!(journal.generation_ended(&instance, &owned).await.unwrap());
+        claim.forget().await.unwrap();
+        assert!(journal.generation_ended(&instance, &owned).await.unwrap());
+        // A later generation under the same name doesn't revive the old one.
+        let claim = journal.claim(&instance, None).await.unwrap();
+        let claim = claim.publish(&spec()).await.unwrap();
+        let later = claim.record().unwrap().generation.clone();
+        assert!(journal.generation_ended(&instance, &owned).await.unwrap());
+        assert!(!journal.generation_ended(&instance, &later).await.unwrap());
     }
 
     #[tokio::test]

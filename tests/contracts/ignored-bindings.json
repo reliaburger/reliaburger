@@ -2106,6 +2106,12 @@
     "test": "runc_fresh_named_job_task_is_bound_to_its_job_and_egress_before_it_runs"
   },
   {
+    "source": "tests/owned_task_arrays.rs",
+    "function": "runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+    "binary": "reliaburger::owned_task_arrays",
+    "test": "runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout"
+  },
+  {
     "source": "tests/cluster_task_arrays.rs",
     "function": "a_durable_cron_occurrence_keeps_its_run_identity_across_leadership_change",
     "binary": "reliaburger::cluster_task_arrays",

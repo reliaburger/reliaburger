@@ -391,6 +391,12 @@ pub struct Compatibility {
 /// state, and `RequestKind::SetEnv` with the request's `set` and `unset` on
 /// `POST /v1/proposals`. An older node can't read the kind; this release's
 /// state bump already keeps it out of the cluster.
+/// `SkipReason` in a job definition's `skipped` occurrence has `overlap` and
+/// `unknown_outcome` variants, each naming the run that held a cron
+/// occurrence back, and applying a `JobWrite::Fire` that such a run holds
+/// back now records the skip (#2879). An older node can't read the variants
+/// and applies the same entry differently; this release's state bump already
+/// keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

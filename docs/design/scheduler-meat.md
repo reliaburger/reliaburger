@@ -848,6 +848,12 @@ is `src/bun/task_array_leader.rs`.
   not replayed (`MissedRunPolicy::Skip`). An occurrence with no active-run
   slot free is recorded as skipped for capacity, and while a definition has
   an unknown owner its occurrences are skipped too, whatever `overlap` says.
+  Every skip is recorded in the definition with its reason (`capacity`,
+  `overlap {run}` or `unknown_outcome {run}`, naming the run that held it
+  back), and the leader logs it and emits a `job-skipped` event, so a stuck
+  run can't stop a schedule silently (#2879). A fresh-container singleton
+  reports once its task exits: its log forwarder gets a 5 s drain, then the
+  attempt stops it (`SINGLETON_LOG_DRAIN`).
 - **Hooks.** An apply with `run_before` jobs writes `DeployBegin`, which
   persists the deployment intent and admits only the hooks. When every hook
   has an accepted successful outcome, `DeployCommitted` publishes the apps

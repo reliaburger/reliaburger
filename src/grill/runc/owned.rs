@@ -1438,20 +1438,24 @@ impl RuncGrill {
         // One failed start would leave this instance out of the log store
         // until Bun restarted, as a failed check later on would (#1493).
         let mut watch = SourceWatch::new(UNKNOWN_SOURCE_LIMIT);
-        let (stem, context) = loop {
+        let (stem, context, generation) = loop {
             let source = self
                 .owned_operation(instance, |_runtime, _id, context| async move {
                     let stem = context.role_log_stem(RuntimeRole::Launcher).await?;
-                    let retired =
-                        matches!(context.intent().await?.phase, IntentPhase::Retired { .. });
+                    let intent = context.intent().await?;
+                    let retired = matches!(intent.phase, IntentPhase::Retired { .. });
                     // Immutable retired logs need no lifecycle claim. A slow reader
                     // must not retain the lock required to prepare the next generation.
-                    Ok((stem, if retired { None } else { Some(context) }))
+                    Ok((
+                        stem,
+                        if retired { None } else { Some(context) },
+                        intent.generation,
+                    ))
                 })
                 .await;
             match source {
-                Ok((Some(stem), context)) => break (stem, context),
-                Ok((None, _)) | Err(GrillError::NotFound { .. }) => return,
+                Ok((Some(stem), context, generation)) => break (stem, context, generation),
+                Ok((None, _, _)) | Err(GrillError::NotFound { .. }) => return,
                 Err(error) => {
                     if sender.is_closed() || watch.check_failed(tokio::time::Instant::now()) {
                         crate::diag!("ketchup: not following {instance}: {error}");
@@ -1466,16 +1470,33 @@ impl RuncGrill {
             CaptureReader::resume(LogStream::Stderr, stem.with_extension("stderr"), resume).await,
         ];
         // Follow the captured generation, never a successor using its name.
+        let journal = self.intent_journal();
         follow_capture(readers, sender, UNKNOWN_SOURCE_LIMIT, || {
             let context = context.as_ref();
+            let journal = journal.as_ref();
+            let generation = &generation;
             async move {
                 let Some(context) = context else {
                     return Ok(false);
                 };
-                Ok(matches!(
-                    context.role_state(RuntimeRole::Launcher).await?,
-                    Some(CommandState::Running { .. })
-                ))
+                match context.role_state(RuntimeRole::Launcher).await {
+                    Ok(state) => Ok(matches!(state, Some(CommandState::Running { .. }))),
+                    // The claim this follower shares is consumed when the
+                    // generation retires, and never answers again. Without
+                    // this the follower read on for `UNKNOWN_SOURCE_LIMIT`,
+                    // and a single-task run waiting on it stayed pending
+                    // (#2879). A retired generation is positive evidence.
+                    Err(error) => {
+                        let Ok(journal) = journal else {
+                            return Err(error);
+                        };
+                        if journal.generation_ended(instance, generation).await? {
+                            Ok(false)
+                        } else {
+                            Err(error)
+                        }
+                    }
+                }
             }
         })
         .await;

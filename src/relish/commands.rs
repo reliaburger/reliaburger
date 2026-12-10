@@ -4261,8 +4261,16 @@ pub fn format_batch_watch(summary: &serde_json::Value) -> String {
             summary["revision"]
         );
         if let Some(minute) = summary["skipped"]["minute"].as_i64() {
+            let reason = &summary["skipped"]["reason"];
+            let why = if let Some(run) = reason["overlap"]["run"].as_u64() {
+                format!("run {run} still active")
+            } else if let Some(run) = reason["unknown_outcome"]["run"].as_u64() {
+                format!("run {run} has an unknown outcome")
+            } else {
+                "capacity".to_string()
+            };
             line.push_str(&format!(
-                " | skipped: capacity ({} so far, latest at minute {minute})",
+                " | skipped: {why} ({} so far, latest at minute {minute})",
                 summary["skipped_count"].as_u64().unwrap_or(1)
             ));
         }
@@ -7843,6 +7851,14 @@ mod task_array_tests {
             format_batch_watch(&schedule)
                 .contains("skipped: capacity (2 so far, latest at minute 29000000)")
         );
+        // A skip that an earlier run held back names that run (#2879).
+        let overlap = serde_json::json!({"kind":"schedule","name":"nightly","namespace":"ops","cron":{"expression":"* * * * *"},"total":1,"revision":1,"skipped":{"minute":29000001,"reason":{"overlap":{"run":33}}},"skipped_count":5});
+        assert!(
+            format_batch_watch(&overlap)
+                .contains("skipped: run 33 still active (5 so far, latest at minute 29000001)")
+        );
+        let unknown = serde_json::json!({"kind":"schedule","name":"nightly","namespace":"ops","cron":{"expression":"* * * * *"},"total":1,"revision":1,"skipped":{"minute":29000002,"reason":{"unknown_outcome":{"run":33}}},"skipped_count":6});
+        assert!(format_batch_watch(&unknown).contains("skipped: run 33 has an unknown outcome"));
     }
 
     #[test]
