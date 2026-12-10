@@ -67,12 +67,15 @@ pub fn start_failure_message(program: &str, failure: &StartFailure) -> String {
 }
 
 /// The envelope's error for a command the node couldn't start:
-/// `not_found` when it isn't there, `api` for the rest. Nothing of the
-/// command ran, so there's no exit code of its own to report.
+/// `command_not_found` when it isn't there, `api` for the rest. Nothing of
+/// the command ran, so there's no exit code of its own to report. A
+/// missing command has its own code rather than `not_found`, which means
+/// no running instance: an agent fixes one by checking the app, the other
+/// by checking the command.
 pub fn start_failure(program: &str, failure: &StartFailure) -> AgentError {
     let message = start_failure_message(program, failure);
     if failure.not_found() {
-        return AgentError::new(ErrorCode::NotFound, message).with_hint(
+        return AgentError::new(ErrorCode::CommandNotFound, message).with_hint(
             "the command runs with the app's own PATH: check its name, or give its full path",
         );
     }
@@ -292,12 +295,15 @@ mod tests {
     }
 
     /// A command that isn't in the instance never ran, so it isn't an
-    /// answer: `ok: false`, `not_found`, in a shell's words, and relish
-    /// exits 127 as a shell would (#2830, #2816).
+    /// answer: `ok: false`, `command_not_found`, in a shell's words, and
+    /// relish exits 127 as a shell would (#2830, #2816). Its own code, not
+    /// `not_found`, which says there's no running instance: the fix for one
+    /// is the command's name, for the other the app.
     #[test]
     fn a_command_not_in_the_instance_is_not_found_and_exits_127() {
         let failure = crate::grill::StartFailure::from_errno(nix::libc::ENOENT);
         let error = start_failure("nosuchcmd", &failure);
+        assert_eq!(error.code, ErrorCode::CommandNotFound);
         let envelope = failed(error, fixture_build());
         insta::assert_snapshot!(json(&envelope));
         assert_eq!(failure.shell_exit_code(), 127);

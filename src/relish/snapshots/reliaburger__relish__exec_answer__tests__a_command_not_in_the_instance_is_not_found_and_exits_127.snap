@@ -13,7 +13,7 @@ expression: json(&envelope)
     "source_digest": null
   },
   "error": {
-    "code": "not_found",
+    "code": "command_not_found",
     "message": "command not found in the instance: nosuchcmd",
     "endpoint": null,
     "status": null,

@@ -182,7 +182,7 @@ fn exec_into_a_process_app_streams_pipes_and_passes_the_exit_code() {
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("{error}: {output:?}"));
     assert_eq!(answer["ok"], false, "{answer}");
-    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    assert_eq!(answer["error"]["code"], "command_not_found", "{answer}");
     assert_eq!(
         answer["error"]["message"], "command not found in the instance: nosuchcmd",
         "{answer}"

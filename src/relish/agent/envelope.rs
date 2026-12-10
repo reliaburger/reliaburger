@@ -351,6 +351,9 @@ pub enum ErrorCode {
     Stale,
     /// A policy or built-in rule refused the proposal.
     Guardrail,
+    /// `relish exec`'s command isn't in the instance, so nothing of it ran
+    /// (a shell's exit 127).
+    CommandNotFound,
 }
 
 /// The process exit status of a `relish agent` command.
@@ -406,7 +409,8 @@ impl ErrorCode {
             | ErrorCode::SourceMismatch
             | ErrorCode::BuildFailed
             | ErrorCode::UnsupportedPlatform
-            | ErrorCode::Internal => ExitStatus::Failed,
+            | ErrorCode::Internal
+            | ErrorCode::CommandNotFound => ExitStatus::Failed,
         }
     }
 }
@@ -726,6 +730,7 @@ mod tests {
             ErrorCode::BuildFailed,
             ErrorCode::UnsupportedPlatform,
             ErrorCode::Internal,
+            ErrorCode::CommandNotFound,
         ];
         let names: Vec<String> = codes
             .iter()
@@ -755,8 +760,57 @@ mod tests {
                 "build_failed",
                 "unsupported_platform",
                 "internal",
+                "command_not_found",
             ]
         );
+    }
+
+    /// Every error code, from the envelope's own schema, is in the agent
+    /// chapter's list of codes, which `relish agent guide` prints: an agent
+    /// that reads the guide knows every code it can get (#2830).
+    #[test]
+    fn the_agent_chapter_lists_every_error_code() {
+        let schema = serde_json::to_value(schemars::schema_for!(ErrorCode)).unwrap();
+        let mut codes = Vec::new();
+        collect_strings(&schema, &mut codes);
+        assert!(codes.contains(&"command_not_found".to_string()), "{schema}");
+        let chapters = crate::relish::manual::assets::chapters();
+        let chapter = chapters
+            .iter()
+            .find(|chapter| chapter.file == "16_working-with-an-ai-agent.md")
+            .expect("the agent chapter is in the manual");
+        let start = chapter
+            .markdown
+            .find("`code` is one of a fixed list:")
+            .expect("the agent chapter lists the error codes");
+        let list = &chapter.markdown[start..];
+        let list = &list[..list.find("\n\n").unwrap_or(list.len())];
+        for code in codes {
+            assert!(
+                list.contains(&format!("`{code}`")),
+                "{code} isn't in: {list}"
+            );
+        }
+    }
+
+    /// The `const` and `enum` strings in a schema: an enum's variant names.
+    fn collect_strings(schema: &serde_json::Value, names: &mut Vec<String>) {
+        match schema {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    match (key.as_str(), value) {
+                        ("const", serde_json::Value::String(name)) => names.push(name.clone()),
+                        ("enum", serde_json::Value::Array(values)) => names
+                            .extend(values.iter().filter_map(|v| v.as_str().map(str::to_string))),
+                        _ => collect_strings(value, names),
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => values
+                .iter()
+                .for_each(|value| collect_strings(value, names)),
+            _ => {}
+        }
     }
 
     #[test]
@@ -783,6 +837,7 @@ mod tests {
             (ErrorCode::BuildFailed, 5),
             (ErrorCode::UnsupportedPlatform, 5),
             (ErrorCode::Internal, 5),
+            (ErrorCode::CommandNotFound, 5),
         ];
         for (code, exit) in cases {
             let failed: Envelope<()> = Envelope::failed(

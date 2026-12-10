@@ -2198,8 +2198,9 @@ gate's, not the command's.
 `relish` then does what a shell does. A command that isn't there exits
 `127` with `relish: command not found in the instance: nosuchcmd`; one
 that's there but can't be executed exits `126`; and under `-o json` either
-is `ok: false`, with `error.code` `not_found` for the first and `api` for
-the second (#2816). The tests start a real owner and ask it to run
+is `ok: false`, with `error.code` `command_not_found` for the first and
+`api` for the second (#2816). Chapter 19 says why a missing command got a
+code of its own rather than sharing `not_found` with a missing instance. The tests start a real owner and ask it to run
 `/nonexistent/program`, one-shot and streaming, and check for ENOENT, then a
 file without its execute bit, for EACCES. A runc instance isn't covered:
 its gate `exec`s `runc exec`, which is always there, and runc reports the

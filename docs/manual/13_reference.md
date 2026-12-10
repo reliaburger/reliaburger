@@ -542,8 +542,11 @@ can't run the command it prints `ok: false` with an `error.code` and exits
 with the envelope's code instead of `1`: `2` for `usage` (`-i` or `-t` with
 `-o json`, a bad name), `3` for `unreachable`, `4` for `forbidden`, `5` for
 `not_found` and `api`. A command the instance couldn't start is `ok: false`
-too, with `not_found` when it isn't there and `api` when it can't be
-executed, and exits `127` or `126` as above. A command can exit with any of
+too, with `command_not_found` when it isn't there and `api` when it can't be
+executed, and exits `127` or `126` as above. `command_not_found` is its own
+code because the fix differs: `not_found` means no running instance, so check
+the app; `command_not_found` means the instance is there but the command
+isn't, so check its name or give its full path. A command can exit with any of
 those numbers itself, so read `ok` before the exit code.
 
 `relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
