@@ -11,10 +11,10 @@ use super::model::{
 // The thresholds live beside the finding ids they decide, so `relish agent
 // explain` reports the numbers these checks use.
 use super::findings::{
-    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_CRITICAL_PERCENT,
-    CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_WARNING_PERCENT, CRASHLOOP_RESTARTS,
-    CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, RECENT_DEPLOY_SECONDS,
-    STUCK_DEPLOY_SECONDS,
+    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_HOLD_SECONDS,
+    CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS, CPU_THROTTLING_WARNING_PERCENT,
+    CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
 };
 
 /// Diagnose a cluster from an immutable evidence snapshot.
@@ -1682,9 +1682,57 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
-/// CPU throttling from each instance's stored counters over the window
-/// (#2847), added up per app: the share of its CFS periods that ran out of
-/// quota. It reads history, so it shows after the peak.
+/// Periods, throttled periods and throttled seconds over the rate window
+/// that ends with the minute `end`, from `minutes` of one or more
+/// instances.
+fn throttle_window<'a>(
+    minutes: impl Iterator<Item = &'a crate::bun::diagnostics::CpuThrottleMinute>,
+    end: u64,
+) -> (u64, u64, f64) {
+    let start = end.saturating_sub(CPU_THROTTLING_RATE_SECONDS - 60);
+    minutes
+        .filter(|minute| (start..=end).contains(&minute.minute))
+        .fold((0, 0, 0.0), |(periods, throttled, seconds), minute| {
+            (
+                periods + minute.periods,
+                throttled + minute.throttled_periods,
+                seconds + minute.throttled_seconds,
+            )
+        })
+}
+
+/// The percent of `periods` throttled, at most 100 (two counters sampled a
+/// moment apart can disagree by a period).
+fn throttled_percent(periods: u64, throttled: u64) -> u64 {
+    (throttled * 100 / periods.max(1)).min(100)
+}
+
+/// An app's throttled percent over the rate window ending this minute, when
+/// it was over the warning share at every minute mark of the hold (#2880),
+/// like an alert's `for`. `None` when it wasn't, or when a window had too
+/// few periods to judge.
+fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) -> Option<u64> {
+    let percent_at = |end: u64| {
+        let (periods, throttled, _) =
+            throttle_window(instances.iter().flat_map(|item| &item.minutes), end);
+        (periods >= CPU_THROTTLING_MIN_PERIODS).then(|| throttled_percent(periods, throttled))
+    };
+    let held = (0..CPU_THROTTLING_HOLD_SECONDS / 60).all(|ago| {
+        now_minute
+            .checked_sub(ago * 60)
+            .and_then(percent_at)
+            .is_some_and(|percent| percent >= CPU_THROTTLING_WARNING_PERCENT)
+    });
+    if held { percent_at(now_minute) } else { None }
+}
+
+/// CPU throttling from each instance's stored counters, added up per app
+/// minute by minute (#2847): the share of its CFS periods that ran out of
+/// quota. Like kubernetes-mixin's `CPUThrottlingHigh`, it judges the last
+/// five minutes and needs the share to have held for fifteen (#2880), so a
+/// burst raises nothing and an episode clears within five minutes of
+/// ending. It's a warning at most. While a CPU autoscaler on the app is
+/// below its max, scaling is the answer, and it's an OK row that says so.
 fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(observations) = inputs.applications.cpu_throttling.value() else {
         return;
@@ -1698,52 +1746,67 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
             .or_default()
             .push(observation);
     }
+    let now_minute = inputs.collected_at - inputs.collected_at % 60;
+    let rate = crate::bun::summary::verdict::span(CPU_THROTTLING_RATE_SECONDS * 1000);
+    let hold = crate::bun::summary::verdict::span(CPU_THROTTLING_HOLD_SECONDS * 1000);
     let mut found = false;
+    let mut scaling = Vec::new();
     for ((app, namespace), instances) in apps {
-        let periods: u64 = instances.iter().map(|item| item.periods).sum();
-        let throttled: u64 = instances.iter().map(|item| item.throttled_periods).sum();
-        if periods < CPU_THROTTLING_MIN_PERIODS {
+        let Some(percent) = sustained_throttling(&instances, now_minute) else {
             continue;
-        }
-        let percent = throttled * 100 / periods;
-        if percent < CPU_THROTTLING_WARNING_PERCENT {
+        };
+        let autoscale = inputs.applications.replicas.value().and_then(|replicas| {
+            replicas
+                .iter()
+                .find(|item| item.app == app && item.namespace == namespace)
+                .and_then(|item| item.cpu_autoscale)
+        });
+        if let Some(autoscale) = autoscale.filter(|autoscale| autoscale.replicas < autoscale.max) {
+            scaling.push(format!(
+                "{app} throttled {percent}% of periods while its CPU autoscaler has room ({} of \
+                 {} replicas)",
+                autoscale.replicas, autoscale.max
+            ));
             continue;
         }
         found = true;
-        let window = crate::bun::summary::verdict::span(
-            instances
-                .iter()
-                .map(|item| item.window_seconds)
-                .max()
-                .unwrap_or_default()
-                * 1000,
-        );
         let limit = instances
             .iter()
             .filter_map(|item| item.cpu_limit_millicores)
             .max()
             .map(|limit| format!("; CPU limit {limit}m"))
             .unwrap_or_default();
-        let mut worst = instances.clone();
-        worst.sort_by_key(|item| {
-            std::cmp::Reverse(item.throttled_periods * 1000 / item.periods.max(1))
+        let mut worst: Vec<_> = instances
+            .iter()
+            .map(|item| (item, throttle_window(item.minutes.iter(), now_minute)))
+            .collect();
+        worst.sort_by_key(|(_, (periods, throttled, _))| {
+            std::cmp::Reverse(throttled * 1000 / periods.max(&1))
         });
-        let finding = WtfFinding {
+        let mut details: Vec<String> = worst
+            .iter()
+            .map(|(item, (periods, throttled, seconds))| {
+                format!(
+                    "instance {} on {}: {}% of {periods} periods, {seconds:.1} s throttled",
+                    item.instance,
+                    item.node,
+                    throttled_percent(*periods, *throttled),
+                )
+            })
+            .collect();
+        if let Some(autoscale) = autoscale {
+            details.push(format!(
+                "its CPU autoscaler is at its max of {} replicas",
+                autoscale.max
+            ));
+        }
+        report.warnings.push(WtfFinding {
             id: "cpu-throttling".to_string(),
-            title: format!("{app} throttled {percent}% of periods in the last {window}{limit}"),
-            details: worst
-                .iter()
-                .map(|item| {
-                    format!(
-                        "instance {} on {}: {}% of {} periods, {:.1} s throttled",
-                        item.instance,
-                        item.node,
-                        item.throttled_periods * 100 / item.periods.max(1),
-                        item.periods,
-                        item.throttled_seconds
-                    )
-                })
-                .collect(),
+            title: format!(
+                "{app} throttled {percent}% of periods in the last {rate}, \
+                 {CPU_THROTTLING_WARNING_PERCENT}% or more for {hold}{limit}"
+            ),
+            details,
             suggestion: format!(
                 "{app} wants more CPU than its limit: raise its CPU limit if every instance \
                  throttles, or add replicas to spread the load; `relish metrics {app} --name \
@@ -1753,19 +1816,23 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
             affected_resource: app_resource(app, namespace),
             cause: None,
             strands: Vec::new(),
-        };
-        if percent >= CPU_THROTTLING_CRITICAL_PERCENT {
-            report.critical.push(finding);
-        } else {
-            report.warnings.push(finding);
-        }
+        });
     }
     if !found {
+        let mut description = format!(
+            "no application was throttled in {CPU_THROTTLING_WARNING_PERCENT}% or more of its \
+             CPU periods for {hold}"
+        );
+        if !scaling.is_empty() {
+            description.push_str(" without a CPU autoscaler that can add replicas");
+        }
+        for note in scaling {
+            description.push_str("; ");
+            description.push_str(&note);
+        }
         report.ok.push(WtfOk {
             id: "cpu-throttling".to_string(),
-            description: format!(
-                "no application was throttled in {CPU_THROTTLING_WARNING_PERCENT}% or more of its CPU periods"
-            ),
+            description,
         });
     }
 }
@@ -2605,6 +2672,7 @@ pub(super) mod tests {
                     rollout_failed: None,
                     refused_sidecars: Vec::new(),
                     launch_failures: Vec::new(),
+                    cpu_autoscale: None,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
@@ -2674,23 +2742,65 @@ pub(super) mod tests {
         }
     }
 
-    /// One instance's stored throttling over the ten-minute window.
+    /// One instance's stored throttling over the twenty-minute lookback
+    /// (#2880): `throttled` of `periods` in each minute `burning` covers,
+    /// counted in minutes ago (0 is the minute `wtf` runs in), and idle
+    /// otherwise, 60 periods a minute with none throttled.
     fn throttling(
         app: &str,
         instance: &str,
         periods: u64,
-        throttled_periods: u64,
+        throttled: u64,
+        burning: std::ops::Range<u64>,
     ) -> CpuThrottleObservation {
+        let now_minute = NOW - NOW % 60;
+        let minutes: Vec<_> = (0..20)
+            .rev()
+            .map(|ago| {
+                let (periods, throttled) = if burning.contains(&ago) {
+                    (periods, throttled)
+                } else {
+                    (60, 0)
+                };
+                crate::bun::diagnostics::CpuThrottleMinute {
+                    minute: now_minute - ago * 60,
+                    periods,
+                    throttled_periods: throttled,
+                    throttled_seconds: throttled as f64 * 0.05,
+                }
+            })
+            .collect();
         CpuThrottleObservation {
             app: app.to_string(),
             namespace: "default".to_string(),
             instance: instance.to_string(),
             node: "node-1".to_string(),
-            periods,
-            throttled_periods,
-            throttled_seconds: throttled_periods as f64 * 0.05,
-            window_seconds: 600,
+            periods: minutes.iter().map(|minute| minute.periods).sum(),
+            throttled_periods: minutes.iter().map(|minute| minute.throttled_periods).sum(),
+            throttled_seconds: minutes.iter().map(|minute| minute.throttled_seconds).sum(),
+            window_seconds: 1200,
             cpu_limit_millicores: Some(250),
+            minutes,
+        }
+    }
+
+    /// `app`'s replicas, with a CPU autoscaler that wants `replicas` of
+    /// at most `max`.
+    fn autoscaled(app: &str, replicas: u32, max: u32) -> ReplicaObservation {
+        ReplicaObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: replicas,
+            placed: BTreeMap::from([("node-1".to_string(), replicas)]),
+            running: BTreeMap::from([("node-1".to_string(), replicas)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
         }
     }
 
@@ -2849,14 +2959,15 @@ pub(super) mod tests {
         assert!(unschedulable.cause.is_none());
     }
 
-    /// #2847: 38% of the window's periods throttled is a warning that
-    /// names the window and the limit, from the stored counters.
+    /// #2847, #2880: 38% of the last five minutes' periods throttled,
+    /// held for fifteen, is a warning that names the rate, the hold and
+    /// the limit.
     #[test]
     fn an_app_throttled_in_38_percent_of_its_periods_is_a_warning() {
         let mut inputs = healthy_inputs();
         inputs.applications.cpu_throttling = available(vec![
-            throttling("web", "web-0", 1000, 500),
-            throttling("web", "web-1", 1000, 260),
+            throttling("web", "web-0", 1000, 500, 0..20),
+            throttling("web", "web-1", 1000, 260, 0..20),
         ]);
 
         let report = diagnose(&inputs);
@@ -2870,9 +2981,13 @@ pub(super) mod tests {
         );
         assert_eq!(
             finding.title,
-            "web throttled 38% of periods in the last 10 m; CPU limit 250m"
+            "web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m"
         );
-        assert!(finding.details[0].starts_with("instance web-0 on node-1: 50% of 1000 periods"));
+        assert!(
+            finding.details[0].starts_with("instance web-0 on node-1: 50% of 5000 periods"),
+            "{:?}",
+            finding.details
+        );
         assert!(finding.suggestion.contains("raise its CPU limit"));
         assert!(finding.suggestion.contains("add replicas"));
         assert!(
@@ -2882,18 +2997,116 @@ pub(super) mod tests {
         );
     }
 
+    /// #2880: throttling is a latency signal, not an outage, so even every
+    /// period throttled for the whole lookback is a warning, never
+    /// critical.
     #[test]
-    fn an_app_throttled_in_half_its_periods_is_critical() {
+    fn throttling_is_never_critical() {
         let mut inputs = healthy_inputs();
-        inputs.applications.cpu_throttling = available(vec![throttling("web", "web-0", 1000, 500)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..20)]);
 
         let report = diagnose(&inputs);
 
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_some());
         assert!(
             report
                 .critical
                 .iter()
+                .all(|item| item.id != "cpu-throttling")
+        );
+    }
+
+    /// #2880: a four-minute burn at the limit, like the soak's autoscale
+    /// fixture's, raises nothing: it hasn't held for fifteen minutes.
+    #[test]
+    fn a_four_minute_burn_at_the_limit_raises_nothing() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..4)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+        assert!(report.ok.iter().any(|ok| ok.id == "cpu-throttling"));
+    }
+
+    /// #2880: fifteen minutes of sustained throttling raises a warning,
+    /// and fourteen don't.
+    #[test]
+    fn fifteen_minutes_of_sustained_throttling_raises_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..15)]);
+        let report = diagnose(&inputs);
+        assert!(
+            report
+                .warnings
+                .iter()
                 .any(|item| item.id == "cpu-throttling")
+        );
+
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..14)]);
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+    }
+
+    /// #2880: the episode clears within one five-minute window of the
+    /// throttling stopping, not ten minutes later.
+    #[test]
+    fn the_finding_clears_within_one_window_after_throttling_stops() {
+        let mut inputs = healthy_inputs();
+        // Stopped a minute ago: the last five minutes still throttle.
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 1..20)]);
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_some());
+
+        // Stopped five minutes ago: the window holds none of it.
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 5..20)]);
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+    }
+
+    /// #2880: while a CPU autoscaler on the app is below its max, adding
+    /// replicas is the intended answer: the throttling is informational,
+    /// an OK row that says so, not a finding. At its max it's a warning
+    /// again, and says the autoscaler can't add more.
+    #[test]
+    fn an_app_with_autoscaling_headroom_is_informational() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![autoscaled("web", 1, 3)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..20)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+        let ok = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "cpu-throttling")
+            .expect("ok row");
+        assert!(
+            ok.description.contains(
+                "web throttled 100% of periods while its CPU autoscaler has room (1 of 3 replicas)"
+            ),
+            "{}",
+            ok.description
+        );
+
+        inputs.applications.replicas = available(vec![autoscaled("web", 3, 3)]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "cpu-throttling", "app.web/default").expect("finding");
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|detail| detail == "its CPU autoscaler is at its max of 3 replicas"),
+            "{:?}",
+            finding.details
         );
     }
 
@@ -2903,9 +3116,17 @@ pub(super) mod tests {
     fn light_or_brief_throttling_is_no_finding() {
         let mut inputs = healthy_inputs();
         inputs.applications.cpu_throttling = available(vec![
-            throttling("web", "web-0", 1000, 240),
-            throttling("batch", "batch-0", 50, 50),
+            throttling("web", "web-0", 1000, 240, 0..20),
+            throttling("batch", "batch-0", 10, 10, 0..20),
         ]);
+        // The batch app is idle between, too: no periods at all.
+        if let Evidence::Available { value, .. } = &mut inputs.applications.cpu_throttling {
+            for minute in &mut value[1].minutes {
+                if minute.throttled_periods == 0 {
+                    minute.periods = 0;
+                }
+            }
+        }
 
         let report = diagnose(&inputs);
 
@@ -2919,7 +3140,8 @@ pub(super) mod tests {
     fn a_cpu_stress_fault_is_the_cause_of_the_throttling() {
         let mut inputs = healthy_inputs();
         inputs.cluster.faults = available(vec![fault(8, "cpu 90%", "api", None)]);
-        inputs.applications.cpu_throttling = available(vec![throttling("api", "api-0", 1000, 700)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("api", "api-0", 1000, 700, 0..20)]);
 
         let report = diagnose(&inputs);
 
@@ -4081,7 +4303,8 @@ pub(super) mod tests {
             total_bytes: 100,
             used_percent: 96.0,
         }]);
-        inputs.applications.cpu_throttling = available(vec![throttling("api", "api-0", 1000, 300)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("api", "api-0", 1000, 300, 0..20)]);
         inputs.cluster.certificates = available(vec![CertificateObservation {
             certificate_kind: "node".to_string(),
             identity: "node-1".to_string(),
@@ -4423,6 +4646,7 @@ pub(super) mod tests {
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4473,6 +4697,7 @@ pub(super) mod tests {
                 instance: "default__ghost-0".to_string(),
                 reason: "binary not found: /opt/ghost/server".to_string(),
             }],
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4523,6 +4748,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4555,6 +4781,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -4585,6 +4812,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -4636,6 +4864,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         inputs
     }
@@ -4704,6 +4933,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4766,6 +4996,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         inputs
     }
@@ -4907,6 +5138,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4940,6 +5172,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4989,6 +5222,7 @@ pub(super) mod tests {
             }),
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5025,6 +5259,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5070,6 +5305,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.critical.is_empty(), "{:?}", report.critical);
@@ -5092,6 +5328,7 @@ pub(super) mod tests {
             rollout_failed: None,
             refused_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.warnings.is_empty());

@@ -641,6 +641,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             rollout_failed: None,
                             volume_homes: Vec::new(),
                             owner: spec.owner.clone(),
+                            // Only a council leader runs the autoscaler.
+                            cpu_autoscale: None,
                         },
                     )
                     .collect::<Vec<_>>();
