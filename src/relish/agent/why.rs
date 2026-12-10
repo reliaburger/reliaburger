@@ -940,7 +940,7 @@ mod tests {
         // The decision already names the rule: the code is for checking it.
         let code = answer.next.last().unwrap();
         assert!(code.run.starts_with("relish agent source show"));
-        assert!(code.why.starts_with("optional"), "{}", code.why);
+        assert!(code.why.starts_with("only if you suspect"), "{}", code.why);
     }
 
     #[test]
@@ -979,7 +979,7 @@ mod tests {
             .with("kept", 2)
             .with(
                 "default__web-1",
-                "node-2: 0 of its replicas there, score 72 (bin-pack 60, labels 100, image 0, \
+                "node-2: 0 of its replicas there, score 72 (fit 60, labels 100, image 0, \
                  uptime 100); 3 nodes passed the filter; runner-up node-3 (1 of its replicas \
                  there, score 70)",
             );
@@ -1096,6 +1096,7 @@ mod tests {
             }),
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         }
     }
 
@@ -1107,7 +1108,7 @@ mod tests {
             .with("kept", 0)
             .with(
                 "default__reports-0",
-                "node-1: 0 of its replicas there, score 61 (bin-pack 40, labels 100, image 0, \
+                "node-1: 0 of its replicas there, score 61 (fit 40, labels 100, image 0, \
                  uptime 100); 1 nodes passed the filter; no runner-up",
             );
         let short = crate::bun::decisions::Decision::new("placement.short")

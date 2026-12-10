@@ -119,7 +119,7 @@ pub async fn run_with_client(
 }
 
 /// `relish apps NAME --spec`: the app's spec as the API answers it, with
-/// every env value and secret left out. A person gets the TOML `relish
+/// its secret values left out. A person gets the TOML `relish
 /// apply` reads, under a comment saying what was left out; `-o json` and
 /// `-o yaml` get the answer whole, `redacted` paths included.
 pub fn spec_output(view: &AppSpecView, output: OutputFormat) -> Result<String, RelishError> {
@@ -148,7 +148,7 @@ fn render_spec(view: &AppSpecView) -> String {
     if !view.redacted.is_empty() {
         let _ = writeln!(
             out,
-            "# {} values read {REDACTED:?}: env values and secrets are left out, and apply \
+            "# {} values read {REDACTED:?}: secret values are left out, and apply \
              refuses them back (-o json lists each)",
             view.redacted.len(),
             REDACTED = crate::redact::REDACTED
@@ -605,7 +605,12 @@ mod tests {
         let id = crate::meat::types::AppId::new(&name, "default");
         let mut desired = crate::council::types::DesiredState::default();
         desired.apps.insert(id.clone(), spec);
-        crate::bun::spec_read::app_spec_view(&desired, &id).unwrap()
+        crate::bun::spec_read::app_spec_view(
+            &desired,
+            &id,
+            crate::config::node::SpecRedaction::Secrets,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -613,7 +618,9 @@ mod tests {
         let text = spec_output(&leaky_view(), OutputFormat::Human).unwrap();
         assert!(!text.contains("sk_live_planted"), "{text}");
         assert!(text.starts_with("# default/payments: the spec the cluster runs\n"));
-        assert!(text.contains("# 2 values read \"[redacted]\""), "{text}");
+        assert!(text.contains("# 1 values read \"[redacted]\""), "{text}");
+        // #2860: plain config is shown.
+        assert!(text.contains("LOG_LEVEL = \"info\""), "{text}");
         assert!(text.contains("[app.payments]"), "{text}");
         assert!(text.contains("STRIPE_SECRET = \"[redacted]\""), "{text}");
         // What it prints is a manifest again.
@@ -634,7 +641,7 @@ mod tests {
         assert_eq!(value["spec"]["env"]["STRIPE_SECRET"], "[redacted]");
         assert_eq!(
             value["redacted"],
-            serde_json::json!(["spec.env.LOG_LEVEL", "spec.env.STRIPE_SECRET"])
+            serde_json::json!(["spec.env.STRIPE_SECRET"])
         );
     }
 
@@ -652,6 +659,7 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         }
     }
 

@@ -4,7 +4,7 @@
 //! host filesystem paths. Collection can return degraded evidence alongside
 //! the facts it did observe, rather than hiding a partial failure.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -53,20 +53,6 @@ impl<T> DiagnosticSource<T> {
         match self {
             Self::Available { value, .. } | Self::Degraded { value, .. } => Some(value),
             Self::Unavailable { .. } | Self::Unsupported { .. } => None,
-        }
-    }
-
-    fn into_parts(self) -> (Option<T>, Vec<String>, Option<u64>) {
-        match self {
-            Self::Available { observed_at, value } => (Some(value), Vec::new(), Some(observed_at)),
-            Self::Degraded {
-                observed_at,
-                value,
-                reason,
-            } => (Some(value), vec![reason], Some(observed_at)),
-            Self::Unavailable { reason } | Self::Unsupported { reason } => {
-                (None, vec![reason], None)
-            }
         }
     }
 }
@@ -190,7 +176,12 @@ pub struct DiskUsageEvidence {
     pub used_percent: f64,
 }
 
-/// Cgroup CPU throttling observed over a bounded window.
+/// One instance's CPU throttling over a window of the node's stored
+/// metrics (#2847): the increase of its cgroup `cpu.stat` counters, as the
+/// metrics collector recorded them every tick. Read from history, so a
+/// peak that ended before `relish wtf` ran still shows. The same increase
+/// minute by minute lets `relish wtf` judge a recent rate and how long it
+/// has held (#2880).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CpuThrottleEvidence {
@@ -200,18 +191,37 @@ pub struct CpuThrottleEvidence {
     pub namespace: String,
     /// Instance identifier.
     pub instance: String,
-    /// Increase in `cpu.stat` throttled time over the window.
-    pub throttled_seconds_delta: f64,
-    /// Width of the observation window.
+    /// Increase in `nr_periods`: CFS periods in which it ran.
+    pub periods: u64,
+    /// Increase in `nr_throttled`: periods in which it ran out of quota.
+    pub throttled_periods: u64,
+    /// Increase in `throttled_usec`, in seconds summed over CPUs.
+    pub throttled_seconds: f64,
+    /// Width of the window read.
     pub window_seconds: u64,
+    /// The CPU limit in its cgroup's `cpu.max`, in millicores; `None`
+    /// when it has none or the instance has gone.
+    pub cpu_limit_millicores: Option<u64>,
+    /// The same increases, minute by minute, oldest first (#2880). A
+    /// minute with no samples is left out.
+    pub minutes: Vec<CpuThrottleMinute>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CpuThrottleTotal {
-    app: String,
-    namespace: String,
-    instance: String,
-    throttled_microseconds: u64,
+/// One minute of an instance's CPU throttling counters (#2880): the rise
+/// that the samples taken in that minute add. Minutes start on whole
+/// multiples of 60 s of Unix time, so `relish wtf` can add up an app's
+/// instances on every node minute by minute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuThrottleMinute {
+    /// Unix timestamp, in seconds, the minute starts at.
+    pub minute: u64,
+    /// Increase in `nr_periods` that minute.
+    pub periods: u64,
+    /// Increase in `nr_throttled` that minute.
+    pub throttled_periods: u64,
+    /// Increase in `throttled_usec` that minute, in seconds.
+    pub throttled_seconds: f64,
 }
 
 /// Certificate metadata safe to return from an authenticated read endpoint.
@@ -247,7 +257,7 @@ pub struct LocalDiagnosticSnapshot {
     pub observed_at: u64,
     /// Per-storage-domain capacity.
     pub disks: DiagnosticSource<Vec<DiskUsageEvidence>>,
-    /// Actual cgroup throttled-time deltas.
+    /// Each instance's CPU throttling over the window, from stored metrics.
     pub cpu_throttling: DiagnosticSource<Vec<CpuThrottleEvidence>>,
     /// Public certificate lifecycle metadata.
     pub certificates: DiagnosticSource<Vec<PublicCertificateMetadata>>,
@@ -310,6 +320,46 @@ pub struct DesiredAppEvidence {
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The app's CPU autoscaler, when the leader runs one for it (#2880).
+    /// `None` without an `[autoscale]` on `cpu`, and on a standalone node,
+    /// which runs no autoscaler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_autoscale: Option<CpuAutoscaleEvidence>,
+}
+
+/// An app's CPU autoscaler (#2880): how many replicas it wants now and the
+/// most it may add. Below `max`, the autoscaler answers CPU pressure by
+/// adding replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuAutoscaleEvidence {
+    /// Replicas it wants now: its override, or the spec's count before it
+    /// has scaled.
+    pub replicas: u32,
+    /// `[autoscale] max`.
+    pub max: u32,
+}
+
+impl CpuAutoscaleEvidence {
+    /// The CPU autoscaler of `spec`, when it has one, given the override
+    /// the autoscaler last wrote for it.
+    pub fn for_spec(
+        spec: &crate::config::app::AppSpec,
+        override_replicas: Option<u32>,
+    ) -> Option<Self> {
+        let autoscale = spec.autoscale.as_ref()?;
+        let metric = crate::meat::autoscaler::AutoscaleMetric::parse(&autoscale.metric).ok()?;
+        if metric != crate::meat::autoscaler::AutoscaleMetric::Cpu {
+            return None;
+        }
+        let Replicas::Fixed(spec_replicas) = spec.replicas else {
+            return None;
+        };
+        Some(Self {
+            replicas: override_replicas.unwrap_or(spec_replicas),
+            max: autoscale.max,
+        })
+    }
 }
 
 /// Whether one app's current spec has finished rolling out, as the leader
@@ -329,8 +379,14 @@ pub struct RolloutEvidence {
     pub rolled_out: bool,
 }
 
+/// How far back `/v1/diagnostics` reads each instance's stored CPU
+/// throttling by default: twenty minutes (#2880). `relish wtf` judges a
+/// five-minute rate and needs it to have held for fifteen, so the oldest
+/// rate it reads starts twenty minutes ago.
+pub const CPU_THROTTLE_WINDOW_SECONDS: u64 = 1200;
+
 /// Current diagnostics wire schema.
-pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 3;
 
 /// Resolve a fixed or daemon-set replica declaration for current membership.
 pub fn desired_replica_count(replicas: Replicas, live_nodes: usize) -> u32 {
@@ -453,139 +509,148 @@ fn disk_usage_from_mounts(
     finish_collection(values, errors, observed_at)
 }
 
-/// Collect current cumulative cgroup CPU throttling counters.
-pub(crate) async fn collect_cpu_throttle_totals(
-    instances: &[InstanceStatus],
-    observed_at: u64,
-) -> DiagnosticSource<Vec<CpuThrottleTotal>> {
-    let instances = instances
+/// The CPU limits of `instances`, in millicores, from each cgroup's
+/// `cpu.max`. An instance with no limit, no cgroup or an unreadable file
+/// is left out: the limit only explains a throttling finding.
+pub(crate) async fn read_cpu_limits(instances: &[InstanceStatus]) -> BTreeMap<String, u64> {
+    let reads = instances
         .iter()
         .filter(|instance| instance.pid.is_some())
-        .collect::<Vec<_>>();
-    if instances.len() > MAX_DIAGNOSTIC_INSTANCES {
-        return DiagnosticSource::Unavailable {
-            reason: format!(
-                "{} instances exceeds the diagnostic collection limit of {}",
-                instances.len(),
-                MAX_DIAGNOSTIC_INSTANCES
-            ),
-        };
-    }
-    let reads = instances.into_iter().map(|instance| async move {
-        let path = crate::grill::cgroup::instance_cgroup_path(
-            &instance.namespace,
-            &instance.app_name,
-            &crate::grill::InstanceId(instance.id.clone()),
-        )
-        .map_err(|error| error.to_string())?
-        .join("cpu.stat");
-        let contents = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|error| format!("could not read cpu.stat for {}: {error}", instance.id))?;
-        let throttled_microseconds = parse_throttled_microseconds(&contents)
-            .map_err(|error| format!("invalid cpu.stat for {}: {error}", instance.id))?;
-        Ok::<_, String>(CpuThrottleTotal {
-            app: instance.app_name.clone(),
-            namespace: instance.namespace.clone(),
-            instance: instance.id.clone(),
-            throttled_microseconds,
-        })
-    });
-    let mut values = Vec::new();
-    let mut errors = Vec::new();
-    for result in futures_util::future::join_all(reads).await {
-        match result {
-            Ok(value) => values.push(value),
-            Err(error) => errors.push(error),
-        }
-    }
-    values.sort_by(|left, right| left.instance.cmp(&right.instance));
-    finish_collection(values, errors, observed_at)
-}
-
-fn parse_throttled_microseconds(cpu_stat: &str) -> Result<u64, String> {
-    let mut found = None;
-    for line in cpu_stat.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        if fields.next() != Some("throttled_usec") {
-            continue;
-        }
-        let value = fields
-            .next()
-            .ok_or_else(|| "throttled_usec has no value".to_string())?;
-        if fields.next().is_some() {
-            return Err("throttled_usec has extra fields".to_string());
-        }
-        if found.is_some() {
-            return Err("throttled_usec appears more than once".to_string());
-        }
-        found = Some(
-            value
-                .parse::<u64>()
-                .map_err(|_| "throttled_usec is not an unsigned integer".to_string())?,
-        );
-    }
-    found.ok_or_else(|| "throttled_usec is absent".to_string())
-}
-
-/// Calculate bounded deltas between two cumulative cgroup samples.
-pub(crate) fn cpu_throttle_window(
-    first: DiagnosticSource<Vec<CpuThrottleTotal>>,
-    second: DiagnosticSource<Vec<CpuThrottleTotal>>,
-    window_seconds: u64,
-    observed_at: u64,
-) -> DiagnosticSource<Vec<CpuThrottleEvidence>> {
-    let (first, mut errors, _) = first.into_parts();
-    let (second, second_errors, _) = second.into_parts();
-    errors.extend(second_errors);
-    let (Some(first), Some(second)) = (first, second) else {
-        return DiagnosticSource::Unavailable {
-            reason: errors.join("; "),
-        };
-    };
-    let first = first
-        .into_iter()
-        .map(|sample| (sample.instance.clone(), sample))
-        .collect::<BTreeMap<_, _>>();
-    let mut values = Vec::new();
-    let mut observed_instances = BTreeSet::new();
-    for sample in second {
-        observed_instances.insert(sample.instance.clone());
-        let Some(previous) = first.get(&sample.instance) else {
-            errors.push(format!(
-                "instance {} appeared during the CPU observation window",
-                sample.instance
-            ));
-            continue;
-        };
-        let Some(delta) = sample
-            .throttled_microseconds
-            .checked_sub(previous.throttled_microseconds)
-        else {
-            errors.push(format!(
-                "CPU throttle counter reset for instance {}",
-                sample.instance
-            ));
-            continue;
-        };
-        values.push(CpuThrottleEvidence {
-            app: sample.app,
-            namespace: sample.namespace,
-            instance: sample.instance,
-            throttled_seconds_delta: delta as f64 / 1_000_000.0,
-            window_seconds,
+        .take(MAX_DIAGNOSTIC_INSTANCES)
+        .map(|instance| async move {
+            let path = crate::grill::cgroup::instance_cgroup_path(
+                &instance.namespace,
+                &instance.app_name,
+                &crate::grill::InstanceId(instance.id.clone()),
+            )
+            .ok()?
+            .join("cpu.max");
+            let contents = tokio::fs::read_to_string(&path).await.ok()?;
+            Some((instance.id.clone(), parse_cpu_max(&contents)?))
         });
+    futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// A cgroup v2 `cpu.max` (`QUOTA PERIOD`, both in microseconds) as
+/// millicores, or `None` for `max`, which is no limit.
+fn parse_cpu_max(contents: &str) -> Option<u64> {
+    let mut fields = contents.split_ascii_whitespace();
+    let quota = fields.next()?.parse::<u64>().ok()?;
+    let period = fields.next()?.parse::<u64>().ok()?;
+    if period == 0 {
+        return None;
     }
-    for instance in first
-        .keys()
-        .filter(|instance| !observed_instances.contains(*instance))
-    {
-        errors.push(format!(
-            "instance {instance} disappeared during the CPU observation window"
-        ));
+    Some(quota * 1000 / period)
+}
+
+/// One series' rises between consecutive samples, each at the later
+/// sample's timestamp. A counter that reset (its instance restarted under
+/// the same labels) counts from zero, so it doesn't count backwards.
+fn rises(points: &mut [(u64, f64)]) -> Vec<(u64, f64)> {
+    points.sort_by_key(|(timestamp, _)| *timestamp);
+    points
+        .windows(2)
+        .map(|pair| {
+            let (before, after) = (pair[0].1, pair[1].1);
+            let rise = if after >= before {
+                after - before
+            } else {
+                after
+            };
+            (pair[1].0, rise)
+        })
+        .collect()
+}
+
+/// Each instance's CPU throttling over `window_seconds`, from the stored
+/// `(timestamp, name, labels JSON, value)` rows of the three throttling
+/// counters (#2847). Every series (one per label set: a restart gets a new
+/// PID label) adds its rise, in total and to the minute each sample was
+/// taken in (#2880); `limits` adds each instance's CPU limit. Pure, so the
+/// tests run it over rows.
+pub(crate) fn cpu_throttle_history(
+    rows: &[(u64, String, String, f64)],
+    window_seconds: u64,
+    limits: &BTreeMap<String, u64>,
+) -> Vec<CpuThrottleEvidence> {
+    use crate::mayo::collector::{
+        CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC, CPU_THROTTLED_SECONDS_METRIC,
+    };
+    // Each series' points, keyed by metric name and labels.
+    let mut series: BTreeMap<(&str, &str), Vec<(u64, f64)>> = BTreeMap::new();
+    for (timestamp, name, labels, value) in rows {
+        series
+            .entry((name.as_str(), labels.as_str()))
+            .or_default()
+            .push((*timestamp, *value));
     }
-    values.sort_by(|left, right| left.instance.cmp(&right.instance));
-    finish_collection(values, errors, observed_at)
+    let mut instances: BTreeMap<String, CpuThrottleEvidence> = BTreeMap::new();
+    let mut minutes: BTreeMap<String, BTreeMap<u64, CpuThrottleMinute>> = BTreeMap::new();
+    for ((name, labels), mut points) in series {
+        let Ok(labels) = serde_json::from_str::<BTreeMap<String, String>>(labels) else {
+            continue;
+        };
+        let (Some(app_label), Some(namespace), Some(instance)) = (
+            labels.get("app"),
+            labels.get("namespace"),
+            labels.get("instance"),
+        ) else {
+            continue;
+        };
+        // The collector labels an instance's app `namespace/app`.
+        let app = app_label
+            .strip_prefix(&format!("{namespace}/"))
+            .unwrap_or(app_label);
+        let rises = rises(&mut points);
+        let instance_minutes = minutes.entry(instance.clone()).or_default();
+        for (timestamp, rise) in &rises {
+            let minute = timestamp - timestamp % 60;
+            let bucket = instance_minutes
+                .entry(minute)
+                .or_insert_with(|| CpuThrottleMinute {
+                    minute,
+                    periods: 0,
+                    throttled_periods: 0,
+                    throttled_seconds: 0.0,
+                });
+            match name {
+                CPU_PERIODS_METRIC => bucket.periods += *rise as u64,
+                CPU_THROTTLED_PERIODS_METRIC => bucket.throttled_periods += *rise as u64,
+                CPU_THROTTLED_SECONDS_METRIC => bucket.throttled_seconds += rise,
+                _ => {}
+            }
+        }
+        let rise: f64 = rises.iter().map(|(_, rise)| rise).sum();
+        let evidence = instances
+            .entry(instance.clone())
+            .or_insert_with(|| CpuThrottleEvidence {
+                app: app.to_string(),
+                namespace: namespace.clone(),
+                instance: instance.clone(),
+                periods: 0,
+                throttled_periods: 0,
+                throttled_seconds: 0.0,
+                window_seconds,
+                cpu_limit_millicores: limits.get(instance).copied(),
+                minutes: Vec::new(),
+            });
+        match name {
+            CPU_PERIODS_METRIC => evidence.periods += rise as u64,
+            CPU_THROTTLED_PERIODS_METRIC => evidence.throttled_periods += rise as u64,
+            CPU_THROTTLED_SECONDS_METRIC => evidence.throttled_seconds += rise,
+            _ => {}
+        }
+    }
+    for (instance, evidence) in &mut instances {
+        if let Some(instance_minutes) = minutes.remove(instance) {
+            evidence.minutes = instance_minutes.into_values().collect();
+        }
+    }
+    instances.into_values().collect()
 }
 
 fn finish_collection<T>(
@@ -614,79 +679,6 @@ fn finish_collection<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cpu_stat_parser_requires_one_bounded_counter() {
-        assert_eq!(
-            parse_throttled_microseconds(
-                "usage_usec 100\nuser_usec 60\nsystem_usec 40\nnr_throttled 2\nthrottled_usec 345\n"
-            )
-            .unwrap(),
-            345
-        );
-        assert!(parse_throttled_microseconds("usage_usec 1\n").is_err());
-        assert!(parse_throttled_microseconds("throttled_usec nope\n").is_err());
-        assert!(parse_throttled_microseconds("throttled_usec 1 2\n").is_err());
-    }
-
-    #[test]
-    fn cpu_window_uses_counter_delta_not_cpu_usage() {
-        let first = DiagnosticSource::Available {
-            observed_at: 10,
-            value: vec![cpu_total("default__api-0", 500_000)],
-        };
-        let second = DiagnosticSource::Available {
-            observed_at: 12,
-            value: vec![cpu_total("default__api-0", 1_750_000)],
-        };
-
-        let result = cpu_throttle_window(first, second, 2, 12);
-        let values = result.value().unwrap();
-
-        assert_eq!(values.len(), 1);
-        assert_eq!(values[0].throttled_seconds_delta, 1.25);
-        assert_eq!(values[0].window_seconds, 2);
-    }
-
-    #[test]
-    fn one_instance_prefix_cannot_hide_another_missing_cpu_sample() {
-        let first = DiagnosticSource::Available {
-            observed_at: 10,
-            value: vec![cpu_total("api-1", 500), cpu_total("api-10", 500)],
-        };
-        let second = DiagnosticSource::Available {
-            observed_at: 11,
-            value: vec![cpu_total("api-10", 1)],
-        };
-        let result = cpu_throttle_window(first, second, 1, 11);
-        let DiagnosticSource::Unavailable { reason } = result else {
-            panic!("missing samples must be unavailable")
-        };
-        assert!(reason.contains("instance api-1 disappeared"), "{reason}");
-        assert!(
-            reason.contains("counter reset for instance api-10"),
-            "{reason}"
-        );
-        assert!(!reason.contains("instance api-10 disappeared"), "{reason}");
-    }
-
-    #[test]
-    fn cpu_window_marks_counter_reset_unavailable() {
-        let first = DiagnosticSource::Available {
-            observed_at: 10,
-            value: vec![cpu_total("default__api-0", 500)],
-        };
-        let second = DiagnosticSource::Available {
-            observed_at: 11,
-            value: vec![cpu_total("default__api-0", 1)],
-        };
-
-        let result = cpu_throttle_window(first, second, 1, 11);
-
-        assert!(
-            matches!(result, DiagnosticSource::Unavailable { reason } if reason.contains("reset"))
-        );
-    }
 
     #[cfg(unix)]
     #[test]
@@ -856,12 +848,143 @@ mod tests {
         assert!(evidence.used_bytes <= evidence.total_bytes);
     }
 
-    fn cpu_total(instance: &str, throttled_microseconds: u64) -> CpuThrottleTotal {
-        CpuThrottleTotal {
-            app: "api".to_string(),
-            namespace: "default".to_string(),
-            instance: instance.to_string(),
-            throttled_microseconds,
-        }
+    fn row(
+        timestamp: u64,
+        name: &str,
+        instance: &str,
+        pid: u32,
+        value: f64,
+    ) -> (u64, String, String, f64) {
+        let labels = serde_json::json!({
+            "app": "shop/web", "namespace": "shop", "instance": instance,
+            "node": "node-1", "pid": pid.to_string(),
+        });
+        (timestamp, name.to_string(), labels.to_string(), value)
+    }
+
+    /// #2847: the window's rise of each counter, per instance, from stored
+    /// rows: 38 of 100 periods throttled is there after the load stopped.
+    #[test]
+    fn throttling_history_is_each_counters_rise_over_the_window() {
+        let rows = vec![
+            row(100, "process_cpu_periods_total", "web-0", 7, 1000.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 1060.0),
+            row(120, "process_cpu_periods_total", "web-0", 7, 1100.0),
+            row(
+                100,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                300.0,
+            ),
+            row(
+                120,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                338.0,
+            ),
+            row(100, "process_cpu_throttled_seconds_total", "web-0", 7, 10.0),
+            row(120, "process_cpu_throttled_seconds_total", "web-0", 7, 12.5),
+        ];
+        let limits = BTreeMap::from([("web-0".to_string(), 250)]);
+
+        let history = cpu_throttle_history(&rows, 600, &limits);
+
+        assert_eq!(
+            history,
+            [CpuThrottleEvidence {
+                app: "web".to_string(),
+                namespace: "shop".to_string(),
+                instance: "web-0".to_string(),
+                periods: 100,
+                throttled_periods: 38,
+                throttled_seconds: 2.5,
+                window_seconds: 600,
+                cpu_limit_millicores: Some(250),
+                minutes: vec![
+                    CpuThrottleMinute {
+                        minute: 60,
+                        periods: 60,
+                        throttled_periods: 0,
+                        throttled_seconds: 0.0,
+                    },
+                    CpuThrottleMinute {
+                        minute: 120,
+                        periods: 40,
+                        throttled_periods: 38,
+                        throttled_seconds: 2.5,
+                    },
+                ],
+            }]
+        );
+    }
+
+    /// #2880: each rise lands in the minute its later sample was taken in,
+    /// so `relish wtf` can tell a burn that ended from one still going.
+    #[test]
+    fn throttling_history_splits_each_rise_into_its_minute() {
+        let rows = vec![
+            row(50, "process_cpu_periods_total", "web-0", 7, 0.0),
+            row(60, "process_cpu_periods_total", "web-0", 7, 100.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 600.0),
+            row(130, "process_cpu_periods_total", "web-0", 7, 610.0),
+            row(50, "process_cpu_throttled_periods_total", "web-0", 7, 0.0),
+            row(60, "process_cpu_throttled_periods_total", "web-0", 7, 100.0),
+            row(
+                110,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                600.0,
+            ),
+            row(
+                130,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                600.0,
+            ),
+        ];
+
+        let history = cpu_throttle_history(&rows, 1200, &BTreeMap::new());
+
+        let minutes: Vec<_> = history[0]
+            .minutes
+            .iter()
+            .map(|minute| (minute.minute, minute.periods, minute.throttled_periods))
+            .collect();
+        assert_eq!(minutes, [(60, 600, 600), (120, 10, 0)]);
+        assert_eq!(history[0].periods, 610);
+    }
+
+    /// A restarted instance's counters start again from zero under a new
+    /// PID label, and a counter that resets under the same labels counts
+    /// from zero: neither makes the rise negative.
+    #[test]
+    fn a_restart_adds_its_new_series_and_a_reset_counts_from_zero() {
+        let rows = vec![
+            row(100, "process_cpu_periods_total", "web-0", 7, 500.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 600.0),
+            row(120, "process_cpu_periods_total", "web-0", 8, 10.0),
+            row(130, "process_cpu_periods_total", "web-0", 8, 60.0),
+            row(100, "process_cpu_throttled_periods_total", "web-0", 7, 50.0),
+            row(110, "process_cpu_throttled_periods_total", "web-0", 7, 80.0),
+            row(120, "process_cpu_throttled_periods_total", "web-0", 7, 5.0),
+        ];
+
+        let history = cpu_throttle_history(&rows, 600, &BTreeMap::new());
+
+        assert_eq!(history[0].periods, 150);
+        assert_eq!(history[0].throttled_periods, 35);
+        assert_eq!(history[0].cpu_limit_millicores, None);
+    }
+
+    #[test]
+    fn cpu_max_reads_as_millicores_and_max_as_no_limit() {
+        assert_eq!(parse_cpu_max("25000 100000\n"), Some(250));
+        assert_eq!(parse_cpu_max("200000 100000"), Some(2000));
+        assert_eq!(parse_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cpu_max(""), None);
     }
 }

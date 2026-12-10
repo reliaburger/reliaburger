@@ -235,6 +235,46 @@ An instance with no CPU limit runs no throttled periods, so it reads 0%. An
 instance without a cgroup (the process runtime, or a node that isn't Linux)
 has no throttling series at all, and shows `-`. cgroup v1 isn't supported.
 
+`relish wtf` reads the same counters from stored history, minute by minute,
+and judges each app the way kubernetes-mixin's widely used
+[`CPUThrottlingHigh`](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/alerts/resource_alerts.libsonnet)
+alert does. An app throttled in 25% or more of its periods over the last 5
+minutes, and at every minute for the last 15, is a `cpu-throttling` warning:
+
+```text
+web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m
+```
+
+The details name each instance, its node and its own share over the last 5
+minutes. Why these numbers:
+
+- **25%** is `CPUThrottlingHigh`'s default
+  ([config.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/config.libsonnet)).
+  Past it, a request that lands in a throttled period waits for the next one,
+  up to 100 ms, often enough to show in the tail latency.
+- **5 minutes** is the rate the alert judges. A single slow request doesn't
+  move it, and once the throttling stops, the finding clears within those 5
+  minutes.
+- **15 minutes** is the alert's `for`. A burst, or a spike an autoscaler
+  answers in a minute or two, never holds that long. Throttling that's
+  simply how the app runs does.
+- **Never critical.** An app can be healthy while it's throttled, and the
+  [runbook](https://runbooks.prometheus-operator.dev/runbooks/kubernetes/cputhrottlinghigh/)
+  calls the alert informative. When throttling does hurt, the failing health
+  checks, missing backends or alerts are critical findings of their own.
+
+While a CPU autoscaler (`[autoscale] metric = "cpu"`) on the app is below its
+`max`, adding replicas is the answer, and the autoscaler is already giving
+it. `wtf` reports nothing then. Its `cpu-throttling` OK row says "web
+throttled 100% of periods while its CPU autoscaler has room (1 of 3
+replicas)". At its `max`, it's a warning again, and the details say the
+autoscaler can't add more.
+
+A rate window with fewer than 100 periods (10 seconds of running) isn't
+judged. If every instance throttles, raise the CPU limit; if the load grew,
+add replicas. `relish metrics web --name process_cpu_throttled_percent`
+shows when.
+
 Each node also sends the council a one-minute summary of every series it
 has, which is what `/v1/metrics/cluster` sums. A node with many series sends
 its minute in several parts; if a single series is too large to send at all

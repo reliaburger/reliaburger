@@ -1400,8 +1400,10 @@ answers:
 }
 ```
 
-The reversals are `fault.cleared` (by id), `fault.cleared-by-service` and
-`fault.cleared-all-workload`, attributed to the caller, and `fault.expired`,
+The reversals are `fault.cleared` (by id), `fault.cleared-by-service`,
+`fault.cleared-all-workload` and `fault.cleared-in-scope` (a clear with no
+service from a scoped token or with `?namespace=`, carrying the `fault_ids`
+it removed and their `count`, #2844), attributed to the caller, and `fault.expired`,
 which the agent records as principal `system` when a fault's duration runs
 out and it reverses the effect. When a person approves an agent's `clear_fault`
 proposal, the approval clears the fault through the same handler with

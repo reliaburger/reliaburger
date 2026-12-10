@@ -29,6 +29,38 @@ pub const DISK_WARNING_PERCENT: u64 = 85;
 pub const DISK_CRITICAL_PERCENT: u64 = 95;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
+/// `cpu-throttling`: how far back the stored throttling counters are read:
+/// a rate window plus the hold, so the oldest rate judged has its minutes.
+pub const CPU_THROTTLING_WINDOW_SECONDS: u64 = crate::bun::diagnostics::CPU_THROTTLE_WINDOW_SECONDS;
+/// `cpu-throttling`: the share is judged over this recent window, as
+/// kubernetes-mixin's `CPUThrottlingHigh` judges `increase(...[5m])` (#2880).
+/// Five minutes smooths a single slow request, and an episode that has
+/// ended stops being reported within one window.
+pub const CPU_THROTTLING_RATE_SECONDS: u64 = 300;
+/// `cpu-throttling`: the share must have stayed over the warning at every
+/// minute mark for this long, `CPUThrottlingHigh`'s `for: 15m` (#2880). A
+/// burst that an autoscaler (60 s window plus cooldown) or the load itself
+/// settles in a few minutes never reaches it; throttling that's simply how
+/// the app runs does.
+pub const CPU_THROTTLING_HOLD_SECONDS: u64 = 900;
+/// `cpu-throttling`: a warning from this percent of periods throttled.
+/// It's the default of the widely used `CPUThrottlingHigh` alert in
+/// kubernetes-mixin: past it, a request that lands in a throttled period
+/// waits for the next one (up to 100 ms), often enough to show in the
+/// tail latency. There's no critical tier (#2880): an app can be healthy
+/// while throttled, and when it isn't, its failing health checks or alerts
+/// are their own findings.
+pub const CPU_THROTTLING_WARNING_PERCENT: u64 = 25;
+/// `cpu-throttling`: fewer periods than this in a rate window (ten seconds
+/// of running at the 100 ms period) say too little to judge.
+pub const CPU_THROTTLING_MIN_PERIODS: u64 = 100;
+
+// The lookback must hold the oldest rate window the hold judges. A `const`
+// assertion makes a mismatch a compile error, not a finding that can never
+// fire.
+const _: () = assert!(
+    CPU_THROTTLING_RATE_SECONDS + CPU_THROTTLING_HOLD_SECONDS <= CPU_THROTTLING_WINDOW_SECONDS
+);
 
 /// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -186,7 +218,13 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "active-faults",
         severities: WARNING,
-        meaning: "Smoker faults are injected and still active, so what you see may be a drill",
+        meaning: "Smoker faults are injected and still active, so what you see may be a drill. It lists each fault with who injected it, when, for how long and why, and names the apps it affects in `strands`; `wtf --app` keeps the faults on that app or on its calls",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "fault-on-app",
+        severities: WARNING,
+        meaning: "an active Smoker fault acts on this app, or on its calls to another (`--from`): what it does, who injected it, when, for how long and why. The app's own findings that the fault explains name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {
@@ -454,8 +492,39 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "cpu-throttling",
         severities: WARNING,
-        meaning: "an app's cgroup accumulated throttled CPU time over the observation window: it wants more CPU than its limit",
-        thresholds: &[],
+        meaning: "an app's instances ran out of CPU quota in a share of their CFS periods over the last five minutes, and have for fifteen, read from the stored `process_cpu_throttled_periods_total` and `process_cpu_periods_total`: the app wants more CPU than its limit. Not raised while a CPU autoscaler on the app is below its max, since adding replicas is the answer, and never critical",
+        thresholds: &[
+            Threshold {
+                constant: "CPU_THROTTLING_WARNING_PERCENT",
+                value: CPU_THROTTLING_WARNING_PERCENT,
+                unit: Unit::Percent,
+                meaning: "periods throttled that make it a warning",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_RATE_SECONDS",
+                value: CPU_THROTTLING_RATE_SECONDS,
+                unit: Unit::Seconds,
+                meaning: "the recent window the share is judged over",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_HOLD_SECONDS",
+                value: CPU_THROTTLING_HOLD_SECONDS,
+                unit: Unit::Seconds,
+                meaning: "how long the share must stay over the warning",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_WINDOW_SECONDS",
+                value: CPU_THROTTLING_WINDOW_SECONDS,
+                unit: Unit::Seconds,
+                meaning: "how far back the stored counters are read",
+            },
+            Threshold {
+                constant: "CPU_THROTTLING_MIN_PERIODS",
+                value: CPU_THROTTLING_MIN_PERIODS,
+                unit: Unit::Count,
+                meaning: "periods in a rate window below which it isn't judged",
+            },
+        ],
     },
 ];
 

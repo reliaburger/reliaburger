@@ -645,7 +645,7 @@ pub async fn clear(
 ) -> Result<(), RelishError> {
     let client = BunClient::default_local();
     let msg = match target {
-        None => client.clear_all_faults().await?,
+        None => client.clear_all_faults(namespace).await?,
         Some(arg) => match arg.parse::<u64>() {
             Ok(id) if node.is_some() => client.clear_fault(id, node, acknowledged).await?,
             Ok(id) => {

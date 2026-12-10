@@ -19,7 +19,7 @@ pub struct ProposalView {
     /// `undone`.
     pub state: String,
     /// `apply`, `scale`, `rollback`, `stop`, `delete`, `restart`,
-    /// `cancel_deploy`, `clear_fault` or `undo`.
+    /// `cancel_deploy`, `set_env`, `clear_fault` or `undo`.
     pub kind: String,
     /// For an `undo`, the proposal it undoes.
     pub undo_of: Option<u64>,

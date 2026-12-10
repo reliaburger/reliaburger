@@ -557,6 +557,26 @@ pub(super) async fn rollback_handler(
     // Who manages the app isn't part of its version: the rollback keeps
     // today's owner, whatever the old spec said (#1125).
     spec.owner = current.as_ref().and_then(|current| current.owner.clone());
+    // Rolling a host app back to another version changes what runs on the
+    // host (an earlier `LD_PRELOAD`, say), so it needs `host-exec`, as
+    // applying that spec would.
+    let version = crate::meat::deploy_types::version_fingerprint;
+    let host_code = spec.needs_host_access()
+        && current
+            .as_ref()
+            .is_none_or(|current| version(current) != version(&spec));
+    if host_code {
+        let permissions = super::permission_map(&state).await;
+        if let Err(response) = crate::sesame::auth::authorize_workload(
+            auth.as_deref(),
+            &app,
+            &namespace,
+            true,
+            &permissions,
+        ) {
+            return response;
+        }
+    }
     // Re-apply the previous spec through the standard deploy path.
     let mut config = Config::default();
     config.app.insert(app.clone(), spec);

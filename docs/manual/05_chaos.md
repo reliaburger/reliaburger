@@ -91,6 +91,7 @@ Every fault has a duration (default 10 minutes) and cleans up after itself:
 ```sh
 relish fault list
 relish fault clear          # or: relish fault clear <id>
+relish fault clear --namespace payments
 ```
 
 `relish fault list` shows each fault's node, namespace, target, when it
@@ -102,6 +103,30 @@ record, not in the events ring, so a fault injected hours ago on a busy node
 still shows them. With `-o json` the same facts are fields:
 `started_at_unix_secs`, `duration_secs`, `reason` and `namespace`, each left
 out when there's nothing to say (a node fault has no namespace).
+
+The other places a fault shows say the same. `relish status`, the TUI and the
+dashboard's `faults` line name the soonest to expire, when it started, for how
+long and why:
+
+```text
+faults   1 active: delay 300ms from web on api (shop), started 10 m ago for 30 m, 20 m left ("game day")
+```
+
+`relish wtf` puts a fault on the app it affects, not only in its
+cluster-wide `active-faults` warning. Each app a fault acts on, as its target
+or as the caller `--from` limits it to, gets a `fault-on-app` warning that
+says what it does, who injected it, when and for how long:
+
+```text
+calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
+```
+
+An app finding the fault explains, such as a crash loop after a `kill` or the
+throttling a `cpu` fault causes, names the fault as its `cause` and says so
+in its details. `relish wtf --app web` keeps the faults on web and on its
+calls, and leaves the others out. The reason isn't in these sentences: it's
+the injector's own words, so `relish agent context` carries it wrapped as
+untrusted text (see `working-with-an-ai-agent`).
 
 `drop` and `partition` need the Linux eBPF connect hook. `delay` needs runc
 containers: it adds a `tc` netem qdisc to each caller container's own `eth0`,
@@ -133,8 +158,10 @@ out its duration, the node that held it records `fault.expired` as `system`.
 
 A token with a `[permission]` block (see `security`) also needs the `fault`
 action. On one app it covers injecting and clearing that app's faults. A node
-fault targets no app, and `relish fault clear` with no service reaches every
-tenant, so those need `fault` with `apps = ["*"]` and no `namespaces`.
+fault targets no app, and an unscoped token's `relish fault clear` with no
+service reaches every tenant, so those need `fault` with `apps = ["*"]` and no
+`namespaces`. A clear with no service from a scoped token, or with
+`--namespace`, skips the faults on apps the block doesn't grant.
 
 `[testing] safety_class` is `development`, `staging`, `production` or, when
 unset, `unknown`. On `production` and `unknown` clusters every injection also
@@ -164,10 +191,22 @@ node. A fault spread over several nodes becomes one fault per node, and the
 command prints each one. `relish fault list` shows every node's faults with a
 `NODE` column, and `relish fault clear <id>` finds the node that holds that
 id (pass `--node` if two nodes happen to use the same number). `relish fault
-clear` with no id, or with a service name, clears on every node; clearing
-everything needs an unscoped token. So does `relish fault list`: a token
-scoped to some apps or namespaces sees only its own apps' faults on the node
-it asks, and the cluster-wide list refuses it.
+clear` with no id, or with a service name, clears on every node.
+
+A token scoped to some apps or namespaces works on its own faults across the
+whole cluster. That's what a team's chaos token needs at the end of a game
+day: proof it left nothing behind. `relish fault list` shows it only the
+faults on its own apps, on every node, and never a node fault, which belongs
+to no tenant. `relish fault clear` with no target clears just those faults,
+and `relish fault clear --namespace NS` narrows that to one namespace the
+token may touch (any token can use `--namespace`). A network fault counts as
+its target's: a partition on `redis --from frontend` is visible to whoever
+may touch `redis`, not to a token scoped to `frontend` alone. Each node that
+clears records `fault.cleared-in-scope` in the audit log, with the ids it
+cleared. Clearing a service in every namespace, `relish fault clear redis`
+without `--namespace`, still needs an unscoped token. With `-o json`,
+`relish fault list` prints the same `faults` and `warnings` for every token,
+and a clear prints its `message`.
 
 Network faults (`delay`, `drop`, `dns`, `partition`) are the other way round.
 They change what happens when something *calls* the target, and that happens

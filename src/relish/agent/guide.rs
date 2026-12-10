@@ -56,6 +56,13 @@ pub const SKILL_DESCRIPTION_MAX: usize = 1024;
 const SKILL_TRIGGER: &str = "Use when operating, debugging or upgrading a Reliaburger cluster, \
 or when you suspect a bug in Reliaburger itself.";
 
+/// Where to start and when to stop. It ends the skill's description, which
+/// a model has in front of it on every turn; in the agent benchmark (#1679)
+/// no model loaded the skill's body (#2828).
+const SKILL_START: &str = "Start with `relish agent context` (the MCP tool `context`); for an \
+app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once \
+you can name the app, the node and the cause.";
+
 /// Paths of the generated files, relative to the repository root.
 pub mod paths {
     /// The chapter itself: its command table is generated.
@@ -1299,7 +1306,7 @@ fn agents_html(title: &str, summary: &str, page: &str, version: &str) -> String 
 }
 
 fn skill_description(summary: &str) -> Result<String, GuideError> {
-    let description = format!("{SKILL_TRIGGER} {summary}");
+    let description = format!("{SKILL_TRIGGER} {summary} {SKILL_START}");
     let length = description.chars().count();
     if length > SKILL_DESCRIPTION_MAX {
         return Err(GuideError::SkillDescriptionTooLong { length });

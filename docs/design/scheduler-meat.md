@@ -18,7 +18,7 @@ Meat is the single decision-maker for "what runs where." Every App placement, Jo
 
 - **Delegated job execution.** Meat does not place individual job tasks. Every job (a TOML job, a `relish batch` array, a cron occurrence, a `run_before` hook) is a run of a durable definition, and the leader grants chunks of task indices to workers that report how many requests fit. Workers run the attempts and the leader accepts aggregate outcomes, so the Raft log grows with chunks, not tasks. §5.2 and the [delegated task-array appendix](#delegated-task-array-implementation-020) describe it; the job qualification records in `docs/qualification/` hold the measured throughput.
 
-- **Bin-packing first.** Meat uses a bin-packing algorithm as its primary placement strategy, maximising node utilisation before spreading to new nodes. This reduces the number of active nodes under low load and improves cache locality for images already present on a node.
+- **Spread by default, pack on request.** Meat puts a new workload on the node that is emptiest after placement, as Kubernetes' default `LeastAllocated` scoring does, and an app opts into bin-packing with `[app.NAME.placement] strategy = "pack"`. Until 0.3.6 bin-packing was the only strategy: it kept nodes empty for big workloads, but with apps that state no requests it stacked a whole fleet on one node (#2859, decided by the maintainer on 9 December 2026: "Spread by default"). §5.1 has the details.
 
 - **Dedicated CPU budget (planned — not yet implemented).** The intent is that when the cluster exceeds 1,000 nodes, Meat's async task is pinned to a specific CPU core on the leader node, ensuring that API serving, Brioche UI, metrics queries, and other leader responsibilities cannot starve the scheduling loop. No CPU-core pinning exists in the code today; the scheduling loop is an ordinary tokio task sharing the runtime.
 
@@ -114,12 +114,12 @@ The filter checks every node against one `WorkloadRequirements` value built from
 
 **Phase 2: Score.** Rank remaining candidate nodes. Spread comes first: a node running fewer replicas of the App always ranks above one running more, which provides failure-domain diversity. Among nodes running the same number, a weighted score (0-90, higher is better; 15 of those points can't be reached until #1214, so 75 is the real top) decides:
 
-- **Bin-packing score (weight 50):** Prefer nodes fuller in both CPU and memory after placing this workload, evenly. This maximises density (see Bin-Packing Algorithm below).
+- **Fit score (weight 50):** By default prefer nodes emptier in both CPU and memory after placing this workload, evenly (spread); an app with `strategy = "pack"` prefers fuller ones instead, to maximise density. A missing CPU or memory request counts as a nominal one for this score only (see Spread and Pack below).
 - **Preferred label score (weight 20):** Nodes matching `preferred` labels receive a bonus.
 - **Image locality score (weight 15):** Nodes that already have the required image cached score higher (full marks if the image is present, zero otherwise). The scoring is wired but inert: no node reports its cached images yet, so the leader passes an empty set for every node and every node scores 0 here (#1214).
-- **Node stability score (weight 5):** Prefer nodes the leader has known longer, full marks at 24h. Nodes don't report their uptime: the leader uses the time since its own gossip table first saw the node (`first_seen`), so the age restarts at zero for every node when the leader restarts or a new leader takes over, and council members can disagree. It only breaks ties worth 5 points.
+- **Node stability score (weight 5):** Prefer nodes the leader has known longer, full marks at 24h. Nodes don't report their uptime: the leader uses the time since its own gossip table first saw the node (`first_seen`), so the age restarts at zero for every node when the leader restarts or a new leader takes over, and council members can disagree. It only breaks ties worth 5 points. Under spread it pulls the other way for a node that just joined: a whole day's uptime is worth 5 points, as much as 10 points of fit (an empty node against one 10% fuller), so a fresh node takes less new work than its free room suggests until the leader has known it for a while.
 
-Spread was once a weight (60, scored on whether a node ran the App at all). That beat bin-packing only against a node with no replica: once every candidate ran one, the busier node took every replacement (#346). The replica count is now the first sort key, so no weight can outvote it.
+Replica spread was once a weight (60, scored on whether a node ran the App at all). That beat bin-packing only against a node with no replica: once every candidate ran one, the busier node took every replacement (#346). The replica count is now the first sort key, so no weight can outvote it.
 
 **Phase 3: Select.** Pick the first node: fewest replicas, then highest score. Remaining ties are broken by node ID (deterministic). For multi-replica placements, Meat runs the pipeline iteratively, updating the cluster state cache after each placement to reflect the newly committed resources.
 
@@ -626,7 +626,7 @@ When an App spec with `replicas = 3` is submitted:
 1. The API validates the spec (schema, permissions) before committing it; Meat checks the namespace quota in its scheduling pass (§5.6).
 2. For each replica (0..3), Meat runs the four-phase placement pipeline:
    - **Filter:** Eliminate nodes that lack resources, do not match `required` labels, or are not ready.
-   - **Score:** Rank candidates by fewest replicas of the App, then by the weighted score (bin-packing 50, preferred labels 20, image locality 15, stability 5; image locality scores 0 everywhere until #1214).
+   - **Score:** Rank candidates by fewest replicas of the App, then by the weighted score (fit 50, preferred labels 20, image locality 15, stability 5; image locality scores 0 everywhere until #1214).
    - **Select:** Pick the highest-scoring node.
    - **Commit:** Reserve resources on the selected node in the cluster state cache, then commit the `SchedulingDecision` to the Raft log.
 3. After all replicas are committed, the decisions are disseminated to target Bun agents.
@@ -669,29 +669,37 @@ Preferred labels do not eliminate nodes in the Filter phase. Instead, during Sco
 
 When both `required` and `preferred` are specified, `required` is enforced first (Filter), then `preferred` is used to rank the remaining candidates (Score).
 
-#### Bin-Packing Algorithm
+#### Spread and Pack
 
-The bin-packing score for a candidate node is calculated as:
+The fit score for a candidate node is calculated as (`fit_score` in `src/meat/score.rs`):
 
 ```rust
-fn bin_packing_score(node: &SchedulerNodeState, resources: &Resources) -> u32 {
-    let cpu = utilisation_after(node.allocated.cpu_millicores, resources.cpu_millicores,
-                                node.allocatable.cpu_millicores);
-    let memory = utilisation_after(node.allocated.memory_bytes, resources.memory_bytes,
-                                   node.allocatable.memory_bytes);
-    let score = match (cpu, memory) {
-        (Some(cpu), Some(memory)) => {
-            let average = (cpu + memory) / 2;
-            average.saturating_sub(cpu.abs_diff(memory) / 10)
-        }
-        (Some(only), None) | (None, Some(only)) => only,
-        (None, None) => 50,
-    };
-    u32::try_from(score).unwrap_or(100)
-}
+let allocated = node.allocated.saturating_add(&topup);
+let request = scoring_request(resources);
+let cpu = utilisation_after(allocated.cpu_millicores, request.cpu_millicores,
+                            node.allocatable.cpu_millicores);
+let memory = utilisation_after(allocated.memory_bytes, request.memory_bytes,
+                               node.allocatable.memory_bytes);
+let fullness = |used: u64| match strategy {
+    PlacementStrategy::Spread => BASIS_POINTS - used,
+    PlacementStrategy::Pack => used,
+};
+let score = match (cpu, memory) {
+    (Some(cpu), Some(memory)) => {
+        fullness((cpu + memory) / 2).saturating_sub(cpu.abs_diff(memory) / 10)
+    }
+    (Some(only), None) | (None, Some(only)) => fullness(only),
+    (None, None) => BASIS_POINTS / 2,
+};
 ```
 
-`utilisation_after` is the percentage of the allocatable resource in use once the request lands, capped at 100. Higher utilisation after placement is better (the node is more "full"). The score is the average of CPU and memory utilisation, less a tenth of the gap between them: an imbalance penalty discourages placing CPU-heavy workloads on memory-heavy nodes and vice versa, which would leave stranded resources. The 0-100 result is weighted 50 in the total. It works in integer percentages so the score, and so the tiebreak, is the same on every platform. Until 0.2.1 (D30) the score used CPU alone, so a memory-heavy app spread over half-empty nodes rather than packing onto the one with memory to spare.
+`utilisation_after` is how much of the allocatable resource is in use once the request lands, in basis points (hundredths of a percent), capped at 10,000. Spread, the default, scores 10,000 less the average of CPU and memory utilisation, so the emptier node wins (Kubernetes' `LeastAllocated`). Pack, which an app chooses with `strategy = "pack"` under `[app.NAME.placement]`, scores the average itself, so the fuller node wins (`MostAllocated`). Either way the score loses a tenth of the gap between CPU and memory: an imbalance penalty discourages placing CPU-heavy workloads on memory-heavy nodes and vice versa, which would leave stranded resources. The result is weighted 50. Nodes are ranked on the full weighted sum (`ScoreParts::rank`, the fit in basis points and every other part scaled to match), and only `relish agent explain --placement` shows it rounded, as a 0-90 total with the fit as 0-100. Until the #2859 review the fit was a whole percentage and the total was divided by 100 before comparing. That threw away the effect of a small app on a big node: a request-less app is 0.16% of a 64-core node's CPU, so twelve of them on three such nodes tied every time and all went to the lowest node id (12/0/0; 6/3/3 on 18-core nodes). The score works in integers so it, and so the tiebreak, is the same on every platform. Until 0.2.1 (D30) the score used CPU alone.
+
+**Nominal requests.** An app that states no `cpu` or `memory` requests zero of it, and admission keeps counting zero: such an app fits any node that passes the filter, full or not. For the fit score only, a zero CPU request counts as 100m and a zero memory request as 200 MiB, Kubernetes' `DefaultMilliCPURequest` and `DefaultMemoryRequest` (`scoring_request` in `src/meat/cluster_state.rs`). The node side counts the same way: `ClusterStateCache` keeps a per-node `nominal_topup`, what its request-less instances would add at the nominal size, filled by `reserve` for this pass's placements and by `reserve_committed_instance` (once per committed instance) for what's already committed, and never added to `allocated`. Without it, a request-less app never made a node look busier, so every one went to the same node.
+
+**Why spread became the default (0.3.6, #2859).** Bin-packing had been the primary strategy since the first design: fewer active nodes under low load, empty nodes kept free for big workloads, and image locality. Two things outweighed that. First, requests understate or omit real use. In the "slow under load" benchmark against k3s (#1679), the BusyBox fleet, whose apps state no requests, and the shop's database all landed on node 1 of a three-node lab, while k3s spread the same workload over its nodes; under load the packed node starved the staging app. A zero request never made node 1 look fuller, so every request-less app went there, and the 500m database then went to the fullest node, the same one. k3s spreads because its scheduler prefers the emptiest node and scores a request-less pod at 100m and 200 MiB. Second, the soak saw the same effect for months: the busiest node took every fresh one-replica app (the book's chapter 15 records node 1 at 23 instances to node 2's 10). Spreading isolates noisy neighbours and keeps load even when requests are missing. Fragmentation is the cost, so packing stays one line away for the apps that want it. The maintainer decided it on 9 December 2026: "Spread by default".
+
+**What follows the strategy.** Only scored placement of fixed-replica apps, including the replacements Meat places after a node fails and the yield pass (which places on the node with the most room after apps, scored the same way). Daemon sets aren't scored: they go on every eligible node. Jobs and task arrays don't pass through the scorer at all: the task-array leader grants chunks to the nodes holding the fewest first (`plan_grants`), and each node packs attempts into its own execution budget, which is unchanged. The replica count of the app stays the first sort key under either strategy, and the lowest `NodeId` the last.
 
 #### Apps with Managed Volumes
 
@@ -777,7 +785,7 @@ When `replicas = "*"` is specified, Meat does not run the placement pipeline. In
    ordinal like any other replica (see Instance Ordinals).
 4. Meat subscribes to Mustard membership events: when a new node joins the cluster and matches the placement constraints, an instance is automatically scheduled. When a node leaves, the instance is removed.
 
-Daemon mode is not bin-packed: every qualifying node that has room gets exactly one instance. "Qualifying" is the same `filter_nodes` check fixed replicas pass (`daemon_candidates` in `src/meat/scheduler.rs`), so a node without room for the request, or one that can't run the workload, gets none. This is appropriate for system-level workloads (node exporters, log forwarders, caches).
+Daemon mode is not scored, so neither spread nor pack applies: every qualifying node that has room gets exactly one instance. "Qualifying" is the same `filter_nodes` check fixed replicas pass (`daemon_candidates` in `src/meat/scheduler.rs`), so a node without room for the request, or one that can't run the workload, gets none. This is appropriate for system-level workloads (node exporters, log forwarders, caches).
 
 A node already running the daemon's committed copy doesn't need room for a second one. Eligibility credits that copy back at the footprint it was committed with, and the pass trades it for the new request; the cache keeps the allocation, so no other app can spend the room (#433). The credit is taken off a stack copy of the node's two `Resources` values inside the filter check (`passes_filter` in `src/meat/filter.rs`), not off a copy of the cache: cloning the whole cache once per daemon set per tick cost a deep copy of every node record for nothing (#2458). A copy the node runs without a committed placement earns no credit.
 
@@ -950,13 +958,14 @@ The autoscaler runs as a periodic task within Meat (default interval: 30 seconds
 
 #### Metric semantics
 
-Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` plus one rollup minute (a minute's rollup is stamped with its start and only exists once the minute is over, so without the extra minute a `60s` window never held one, #2722); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
+Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` counted back from the newest complete minute, plus that minute (a minute's rollup is stamped with its start and only exists once the minute is over, so a window counted from `now` never held one with `60s`, #2722; and each node pushes its rollup once a minute at a phase set by its own start, so the newest complete minute may not have reached the leader yet, while the one before it always has: a window holding only the newest read empty on every tick whenever the burner node's push landed later in the minute than both of the leader's 30 s ticks, about one leader/node process pair in four, #2882); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
 
 - **CPU with no CPU request** is measured against one whole core. ProcessGrill and rootless nodes refuse apps that declare `cpu` (they can't enforce the limit), so refusing here would make CPU autoscaling impossible on them.
 - **Memory with no memory request** fails config validation: there's no natural unit to fall back on.
 - **Any other `metric`** fails config validation. Custom (scraped) metrics are not supported.
 - **`min = 0`** fails config validation. Scale-to-zero needs a wake-up signal that exists while no replica runs (requests queued at the ingress, say), and both metrics are sampled from running instances: an app at zero replicas reports nothing to scale back up on. `min` must be at least 1; `relish stop` parks an app at zero by hand.
 - **Limits.** The collector measures each instance's cgroup (`cpu.stat` `usage_usec`, `memory.current`), so every process in it counts, children included. Without a readable cgroup (ProcessGrill on macOS, a node without cgroup v2) it falls back to the process the runtime reports. Runc reports its `runc run` launcher, not the container's process, so before the cgroup read a runc app always read idle (#2722). Only runtimes that report a host PID produce per-app metrics: ProcessGrill and runc do; direct Apple Container (VM-isolated, disabled in 0.1.0) doesn't, so its apps can't autoscale. Rollups cover the previous complete minute, so the first signal reaches the leader 60–120 s after load changes.
+- **No metrics.** An app with no data in its window can't be evaluated. Once that has lasted longer than `evaluation_window` plus two minutes (`METRICS_GAP_GRACE`), the leader logs it and records one `autoscale` warning event; when data returns it records one `autoscale` info event (`MetricsGapTracker`, #2882). A failed rollup-store read is logged once when it starts and once when it clears. Neither repeats every tick.
 
 #### Algorithm
 
@@ -1171,8 +1180,9 @@ The dispatch loop therefore writes at most one Raft entry per tick, however many
 > `[defaults.app.deploy]`) configuration namespace described in this section does
 > not exist yet. The scheduler's behaviour is currently baked into constants:
 > the reconcile tick is a hardcoded 2 seconds, the scoring weights are `const`s
-> in `meat::score` (bin-pack 50, preferred 20, image 15, stability 5; spread is
-> the first sort key, not a weight),
+> in `meat::score` (fit 50, preferred 20, image 15, stability 5; replica spread
+> is the first sort key, not a weight), the only placement choice is the per-app
+> `placement.strategy` (`"spread"` or `"pack"`),
 > and there is no runtime knob to change any of them. Treat the tables below as
 > the intended configuration surface, not as keys you can set today. (The
 > per-node reconstruction knobs under `[reconstruction]` — e.g.
@@ -1194,7 +1204,7 @@ All scheduler-related configuration is set in the cluster-level configuration (a
 
 | Knob | Default | Description |
 |------|---------|-------------|
-| `scheduler.scoring.bin_packing_weight` | `50` | Weight for the bin-packing score (0-100). |
+| `scheduler.scoring.fit_weight` | `50` | Weight for the fit score, spread or pack (0-100). |
 | `scheduler.scoring.preferred_label_weight` | `20` | Weight for preferred label matching (0-100). |
 | `scheduler.scoring.image_locality_weight` | `15` | Weight for image cache locality (0-100). |
 | `scheduler.scoring.stability_weight` | `5` | Weight for node uptime/stability (0-100). |
@@ -1495,7 +1505,7 @@ The Kubernetes scheduler uses a similar filter-then-score pipeline (called "pred
 
 Nomad uses a bin-packing scheduler for services and a batch scheduler for batch jobs. The bin-packing algorithm maximizes node density, and Nomad supports both `binpack` and `spread` strategies as first-class options.
 
-**What we borrow:** Nomad's bin-packing approach and its clear separation between service (long-running) and batch (run-to-completion) scheduling. Meat's bin-packing score computation is directly inspired by Nomad's.
+**What we borrow:** Nomad's bin-packing approach and its clear separation between service (long-running) and batch (run-to-completion) scheduling. Meat's fit score computation is directly inspired by Nomad's, and since 0.3.6 Meat, like Nomad, offers both: spread by default, pack per app.
 
 **What we do differently:**
 
@@ -1533,7 +1543,7 @@ Omega is a research system exploring shared-state, lock-free, optimistic concurr
 |--------|-----------|-------|------|-------|-------|
 | Architecture | Single scheduler | Multi-scheduler (optimistic) | Single Borgmaster | Shared-state | Single leader |
 | Batch model | Per-Pod | Per-allocation | Delegated allocs | Per-task (concurrent) | Delegated batches |
-| Bin-packing | Plugin (LeastAllocated/MostAllocated) | First-class (binpack/spread) | Built-in | Per-scheduler policy | Fixed with configurable weights |
+| Bin-packing | Plugin (LeastAllocated/MostAllocated) | First-class (binpack/spread) | Built-in | Per-scheduler policy | Spread by default (LeastAllocated), pack per app |
 | Quota enforcement | API server admission | Namespace quotas | Quota via priority | N/A | Scheduler admission |
 | Complexity | High (plugin framework) | Medium (plan-apply) | High (preemption, cells) | High (OCC) | Low (single-leader, fixed scoring) |
 
@@ -1569,7 +1579,7 @@ V1 supports whole-device GPU allocation only (`gpu = 1`, `gpu = 2`). Fractional 
 
 ### 13.4 Spread Strategy as First-Class Alternative
 
-Currently, bin-packing is the primary strategy and spread is a scoring component. Some workloads (latency-sensitive services) benefit from a spread-first strategy that distributes replicas across as many nodes as possible, even if this reduces density. Should Meat support a per-App `strategy = "spread"` that inverts the scoring weights? **Current decision: under consideration. Spread is already the first sort key, so replicas land on the nodes running fewest of them; a dedicated spread mode would go further and prefer emptier nodes over fuller ones as well.**
+Until 0.3.6 bin-packing was the primary strategy, and this question asked whether a per-App `strategy = "spread"` should prefer emptier nodes. **Decided (maintainer, 9 December 2026: "Spread by default"):** spread is the default and `[app.NAME.placement] strategy = "pack"` is the opt-in (#2859). It's per app rather than a cluster-wide `[scheduler]` setting because no `[scheduler]` section exists yet (§6) and `placement` already holds each app's other placement preferences; a cluster-wide default can come with that section. See "Spread and Pack" in §5.1.
 
 ### 13.5 Topology-Aware Scheduling
 

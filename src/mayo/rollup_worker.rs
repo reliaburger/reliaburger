@@ -128,7 +128,7 @@ impl<T: ReportingTransport> RollupWorker<T> {
     /// seconds), or the backfill ending there. Tests pass a fixed instant,
     /// so a minute boundary passing mid-test can't move the rolled-up
     /// minute away from the one the test filled (#2767).
-    async fn push_rollup_at(&mut self, now: u64) {
+    pub(crate) async fn push_rollup_at(&mut self, now: u64) {
         let parent = match self.parent_address {
             Some(addr) => addr,
             None => return,

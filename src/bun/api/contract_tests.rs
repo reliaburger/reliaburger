@@ -94,6 +94,7 @@ fn desired_apps() {
         volume_homes: Vec::new(),
         rollout_failed: None,
         owner: Some("db-failover".into()),
+        cpu_autoscale: None,
     }];
     insta::assert_json_snapshot!(rows);
 }
@@ -194,6 +195,7 @@ fn event_kinds_and_severities() {
         EventKind::Operation,
         EventKind::Refusal,
         EventKind::Placement,
+        EventKind::Autoscale,
     ];
     let severities = [
         EventSeverity::Info,

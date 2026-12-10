@@ -140,7 +140,9 @@ killed or frozen instances, and drained or failed nodes. Every fault has a
 duration and cleans up after itself. Injection needs `--acknowledge`, a
 Deployer credential and an operator opt-in on each node, and it's refused when
 it would take out every replica or put the council's quorum at risk.
-`relish test --chaos` runs scripted recovery scenarios.
+`relish wtf` puts an active fault on the findings of the app it affects, so
+a drill isn't mistaken for an outage. `relish test --chaos` runs scripted
+recovery scenarios.
 
 **Deploys and GitOps.** Health-gated rolling deploys with automatic rollback,
 blue-green switches and autoscaling on metrics. Point the cluster at a Git
@@ -258,6 +260,9 @@ TUI; `relish dashboard` opens the web UI through your authenticated CLI session.
 The TUI scales an app with `+` and `-` on its Instances tab, after asking, as
 `relish scale web --replicas 3` does from the shell. The count goes into the
 app's spec, so the next apply of its file puts back the file's count.
+`relish set env web POOL_SIZE=12` changes one env value the same way, as a
+rolling deploy in the history and the audit log, and `relish apply -f -`
+reads a manifest from a pipe *(both 0.3.6, not in 0.3.5)*.
 
 **The manual ships in the binary.** `relish manual` is a searchable reader with
 runnable examples, and `relish source` fuzzy-searches the exact source the
@@ -1146,9 +1151,11 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
-`version`, `schema`, `context` (the first call: `relish status`'s screen and
-summary, findings, unknowns, the soonest faults with who injected them,
-leases, proposals and the newest events), `diagnose` (`wtf`'s findings
+`version`, `schema`, `context` (the first call: `relish status`'s screen,
+findings with their nodes and a crash loop's first error line, unknowns, the
+soonest faults with who injected them, leases, proposals, the newest events,
+and a `next` that names the command that usually finishes the job),
+`diagnose` (`wtf`'s findings
 with their evidence and pointers into the manual and the source; a finding
 that follows from another, such as an app pinned to a dead node, names it as
 its `cause`), `explain`
@@ -1176,7 +1183,7 @@ and redact evidence from the cluster, `--evidence -` reads standard input, and
 it; someone else's is `lease_held`, naming them; `relish lease` is the
 people's side, with `list` and `break`, and `context` lists every lease),
 `propose` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`,
-`cancel-deploy` or `clear-fault`, for a person to
+`cancel-deploy`, `set-env` or `clear-fault`, for a person to
 approve: an agent token, `relish token create --agent`, can't change anything
 directly; the cluster writes the summary, diff, blast radius (with the
 scheduler's forecast of where new instances go, and how many it can't
@@ -1671,7 +1678,7 @@ source = "/srv/import"              # host path: never chowned by Bun
 
 A managed volume is `chown`ed to the container process's host uid and gid (container uid `u` is host uid `2000000000 + u`) the first time it's mounted, and left alone after that, so an entrypoint that hands `/data` to a service user keeps it that way across restarts. If the image's `USER` (or `run_as_user`) changes, files the previous user owned move to the new one. A host-path directory stays as you made it: own it by the mapped uid (`sudo chown 2000000999:2000000999 /srv/import` for container uid 999) or make it world-writable, otherwise Bun logs a warning at start and the container can only read it. There is no `fs_group`; `relish import` drops Kubernetes `fsGroup` with a warning. A node mounts a host path only under a prefix in its `[storage] allowed_host_paths` (empty by default, so every host path is refused) and never its own storage or security directories; a token with a `[permission]` block also needs `host-exec` to deploy one.
 
-In a cluster the scheduler places every replica that fits. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move.
+In a cluster the scheduler places every replica that fits, spreading an app's replicas over the nodes first and, since 0.3.6, preferring the emptiest node; `[app.NAME.placement] strategy = "pack"` prefers the fullest instead. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move.
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 

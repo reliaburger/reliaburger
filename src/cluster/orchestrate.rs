@@ -2241,16 +2241,26 @@ fn effective_replicas(spec: &AppSpec, override_replicas: Option<u32>, alive_coun
 /// This task reads async Raft state and metrics, then drives the pure
 /// `AutoscaleConfig::from_spec`, `evaluate` and `AutoscaleTracker` functions.
 /// Tracker changes follow confirmed Raft writes, so refusal can be retried.
+///
+/// An app with no metrics can't be evaluated. Once that has lasted longer
+/// than its window plus [`METRICS_GAP_GRACE`], the loop logs it and records
+/// an `autoscale` warning event in `events`, and an info event when the
+/// metrics come back (#2882). It used to skip such an app without a word.
+///
+/// [`METRICS_GAP_GRACE`]: crate::meat::autoscaler::METRICS_GAP_GRACE
 pub fn spawn_autoscaler(
     council: Arc<CouncilNode>,
     rollup_store: Arc<tokio::sync::RwLock<crate::mayo::rollup_store::RollupStore>>,
     interval: Duration,
+    events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
     shutdown: CancellationToken,
 ) {
-    use crate::meat::autoscaler::{AutoscaleConfig, AutoscaleTracker, evaluate};
+    use crate::meat::autoscaler::{AutoscaleConfig, AutoscaleTracker, MetricsGapTracker, evaluate};
 
     tokio::spawn(async move {
         let mut tracker = AutoscaleTracker::default();
+        let mut gaps = MetricsGapTracker::default();
+        let mut read_failing = false;
         let mut tick = tokio::time::interval(interval);
         loop {
             tokio::select! {
@@ -2258,11 +2268,12 @@ pub fn spawn_autoscaler(
                 _ = tick.tick() => {}
             }
             if !council.is_leader().await {
+                gaps.clear();
                 continue;
             }
 
             let desired = council.desired_state().await;
-            forget_unscaled_apps(&mut tracker, &desired);
+            forget_unscaled_apps(&mut tracker, &mut gaps, &desired);
             let overrides = autoscale_overrides(&desired);
             let mut scaled = Vec::new();
             for (app_id, spec) in &desired.apps {
@@ -2298,14 +2309,26 @@ pub fn spawn_autoscaler(
                 .iter()
                 .map(|(app_id, config, _)| (*app_id, config))
                 .collect();
-            let metrics = apps_metric_utilisation(&rollup_store, &wanted).await;
+            let reading = apps_metric_utilisation(&rollup_store, &wanted).await;
+            read_failing = note_metrics_read_error(read_failing, reading.error.as_deref());
+            let metrics = reading.values;
             for (app_id, config, baseline) in &scaled {
                 let (app_id, config, baseline) = (*app_id, config, *baseline);
-                let Some(&metric) = metrics.get(app_id) else {
-                    continue; // no data yet
+                let now = std::time::Instant::now();
+                let metric = metrics.get(app_id).copied();
+                note_metrics_gap(
+                    &mut gaps,
+                    app_id,
+                    config,
+                    metric.is_some(),
+                    now,
+                    events.as_ref(),
+                )
+                .await;
+                let Some(metric) = metric else {
+                    continue;
                 };
 
-                let now = std::time::Instant::now();
                 let state = tracker.get_or_insert(app_id, baseline);
                 // Keep the tracker's current in sync with cluster truth
                 // (another leader may have scaled while we were a follower).
@@ -2341,6 +2364,7 @@ pub fn spawn_autoscaler(
 /// never sees it leave.
 fn forget_unscaled_apps(
     tracker: &mut crate::meat::autoscaler::AutoscaleTracker,
+    gaps: &mut crate::meat::autoscaler::MetricsGapTracker,
     desired: &crate::council::types::DesiredState,
 ) {
     let autoscaled: HashSet<crate::meat::types::AppId> = desired
@@ -2350,6 +2374,80 @@ fn forget_unscaled_apps(
         .map(|(app_id, _)| app_id.clone())
         .collect();
     tracker.retain_apps(&autoscaled);
+    gaps.retain_apps(&autoscaled);
+}
+
+/// Log a failure to read the rollup store once when it starts and once
+/// when it clears, not on every tick. Returns whether reads are failing
+/// now (#2882: the loop used to drop the error without a word).
+fn note_metrics_read_error(was_failing: bool, error: Option<&str>) -> bool {
+    match (was_failing, error) {
+        (false, Some(error)) => {
+            crate::diag!("autoscaler: could not read metrics from the rollup store: {error}");
+        }
+        (true, None) => crate::diag!("autoscaler: metrics readable from the rollup store again"),
+        _ => {}
+    }
+    error.is_some()
+}
+
+/// Note whether `app_id` had metrics this tick, and report a gap that
+/// outlasted the app's window plus [`METRICS_GAP_GRACE`]: one log line and
+/// one warning event when it starts, one info event when it ends (#2882).
+///
+/// [`METRICS_GAP_GRACE`]: crate::meat::autoscaler::METRICS_GAP_GRACE
+async fn note_metrics_gap(
+    gaps: &mut crate::meat::autoscaler::MetricsGapTracker,
+    app_id: &crate::meat::types::AppId,
+    config: &crate::meat::autoscaler::AutoscaleConfig,
+    has_metrics: bool,
+    now: std::time::Instant,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    use crate::bun::events::{EventKind, EventSeverity};
+    use crate::meat::autoscaler::{METRICS_GAP_GRACE, MetricsGapChange};
+
+    let grace = config.evaluation_window.saturating_add(METRICS_GAP_GRACE);
+    let Some(change) = gaps.observe(app_id, has_metrics, grace, now) else {
+        return;
+    };
+    let series = config.metric.series_name();
+    let mut details = BTreeMap::from([("series".to_string(), series.to_string())]);
+    let (severity, message) = match change {
+        MetricsGapChange::Started { silent_for } => {
+            details.insert("silent_secs".to_string(), silent_for.as_secs().to_string());
+            (
+                EventSeverity::Warning,
+                format!(
+                    "autoscaler: no {series} for {app_id} in the last {} s; \
+                     it can't scale until its metrics reach the leader",
+                    silent_for.as_secs()
+                ),
+            )
+        }
+        MetricsGapChange::Ended => (
+            EventSeverity::Info,
+            format!("autoscaler: {series} for {app_id} is back; it scales again"),
+        ),
+    };
+    crate::diag!("{message}");
+    let Some(events) = events else {
+        return;
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    events.write().await.record_with_details(
+        timestamp,
+        EventKind::Autoscale,
+        severity,
+        Some(app_id.name.clone()),
+        Some(app_id.namespace.clone()),
+        None,
+        message,
+        details,
+    );
 }
 
 /// Start the autoscaler's cooldown for `decision` once its override write
@@ -2377,9 +2475,42 @@ fn record_autoscale_write(
     }
 }
 
+/// What one autoscaler tick read from the rollup store.
+#[derive(Debug, Default)]
+struct MetricsReading {
+    /// Each app's utilisation of its request. Apps with no data are left
+    /// out.
+    values: HashMap<crate::meat::types::AppId, f64>,
+    /// Why the store couldn't be read, or one series couldn't be queried.
+    error: Option<String>,
+}
+
 /// Average utilisation of each app's resource request over the app's
 /// `[autoscale] evaluation_window`, as a fraction, from the leader's rollup
-/// store. Apps with no data are left out.
+/// store, read now. See [`apps_metric_utilisation_at`].
+async fn apps_metric_utilisation(
+    rollup_store: &tokio::sync::RwLock<crate::mayo::rollup_store::RollupStore>,
+    apps: &[(
+        &crate::meat::types::AppId,
+        &crate::meat::autoscaler::AutoscaleConfig,
+    )],
+) -> MetricsReading {
+    let Some(now) = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+    else {
+        return MetricsReading {
+            values: HashMap::new(),
+            error: Some("the system clock is before 1970".to_string()),
+        };
+    };
+    apps_metric_utilisation_at(rollup_store, apps, now).await
+}
+
+/// Average utilisation of each app's resource request over the app's
+/// `[autoscale] evaluation_window`, as a fraction, from the leader's rollup
+/// store, as of `now` (Unix seconds). Apps with no data are left out.
 ///
 /// Reads the per-instance series the node collector really records
 /// (`process_cpu_percent`, percent of one core, or `process_memory_bytes`),
@@ -2394,24 +2525,21 @@ fn record_autoscale_write(
 /// app then reads only the minutes inside its own window. The loop used to
 /// hold the read lock through one query per app, and the aggregator's
 /// ingest and flush waited behind it.
-async fn apps_metric_utilisation(
+///
+/// Tests pass a fixed `now`, so a minute boundary passing mid-test can't
+/// move the window away from the minutes the test filled.
+async fn apps_metric_utilisation_at(
     rollup_store: &tokio::sync::RwLock<crate::mayo::rollup_store::RollupStore>,
     apps: &[(
         &crate::meat::types::AppId,
         &crate::meat::autoscaler::AutoscaleConfig,
     )],
-) -> HashMap<crate::meat::types::AppId, f64> {
-    let mut found = HashMap::new();
+    now: u64,
+) -> MetricsReading {
+    let mut reading = MetricsReading::default();
     if apps.is_empty() {
-        return found;
+        return reading;
     }
-    let Some(now) = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|elapsed| elapsed.as_secs())
-    else {
-        return found;
-    };
     let window_start = |config: &crate::meat::autoscaler::AutoscaleConfig| {
         rollup_window_start(now, config.evaluation_window)
     };
@@ -2425,12 +2553,20 @@ async fn apps_metric_utilisation(
     }
     // The guard is a temporary of this statement: it's dropped at the end
     // of the `let`, before any query runs.
-    let Ok(snapshot) = rollup_store.read().await.snapshot().await else {
-        return found;
+    let snapshot = match rollup_store.read().await.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            reading.error = Some(e.to_string());
+            return reading;
+        }
     };
     for (name, earliest) in series {
-        let Ok(aggregates) = snapshot.query_cluster_aggregates(name, earliest, now).await else {
-            continue;
+        let aggregates = match snapshot.query_cluster_aggregates(name, earliest, now).await {
+            Ok(aggregates) => aggregates,
+            Err(e) => {
+                reading.error = Some(format!("{name}: {e}"));
+                continue;
+            }
         };
         for (app_id, config) in apps
             .iter()
@@ -2438,25 +2574,30 @@ async fn apps_metric_utilisation(
         {
             if let Some(value) = app_utilisation(&aggregates, app_id, config, window_start(config))
             {
-                found.insert((*app_id).clone(), value);
+                reading.values.insert((*app_id).clone(), value);
             }
         }
     }
-    found
+    reading
 }
 
 /// The earliest minute stamp an evaluation window of `window` reads at
-/// `now`: one rollup window further back than the window itself.
+/// `now`: the window, counted back from the newest complete minute.
 ///
-/// A rollup is stamped with its minute's start and covers the minute after
-/// it, and a node only rolls a minute up once it's over. So at `now` the
-/// newest minute the leader can hold started at least a minute before
-/// `now - 60`, and a window that counted only stamps after `now - window`
-/// never saw a single minute with `evaluation_window = "60s"`: the app read
-/// as having no data and never scaled (#2722).
+/// A node rolls a minute up once it's over, stamps it with the minute's
+/// start, and pushes it to the leader once a minute, at a moment set by
+/// when that node started. So at `now` the newest complete minute,
+/// `aligned - 60`, may not have reached the leader yet, while the one
+/// before it, `aligned - 120`, always has. Counting from `now` (#2722's
+/// `now - window - 60`) left a one-minute window holding only the newest
+/// minute, so a leader whose 30 s ticks both fell before that node's push
+/// read no data on every tick and never scaled the app (#2882). Counting
+/// from the newest complete minute keeps the one before it in, so a window
+/// is never empty, whatever the two nodes' phases.
 fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
-    now.saturating_sub(window.as_secs())
-        .saturating_sub(crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS)
+    let minute = crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS;
+    let newest_complete = (now - now % minute).saturating_sub(minute);
+    newest_complete.saturating_sub(window.as_secs())
 }
 
 /// `app_id`'s utilisation from one series' per-minute `aggregates`, counting
@@ -7595,7 +7736,7 @@ image = "web:v1"
         let reader = Arc::clone(&store);
         let task = tokio::spawn(async move {
             let apps: Vec<_> = apps.iter().map(|(app, config)| (app, config)).collect();
-            apps_metric_utilisation(&reader, &apps).await
+            apps_metric_utilisation(&reader, &apps).await.values
         });
         gate.entered.notified().await;
         let write =
@@ -7621,16 +7762,269 @@ image = "web:v1"
     /// #2722: a one-minute window reads the newest complete minute. That
     /// minute is stamped with its start, a minute or more before `now - 60`,
     /// so a window of stamps after `now - window` never held one.
+    ///
+    /// #2882: it also reads the minute before that one, which has always
+    /// reached the leader, whatever second of the minute it is. The newest
+    /// minute may still be on its way; the window must not be empty while
+    /// it is. It never reaches three minutes back.
     #[test]
     fn a_one_minute_window_reads_the_newest_complete_minute() {
         let window = std::time::Duration::from_secs(60);
-        // Half a minute into the minute that starts at 6000: the newest
-        // complete minute is [5940, 6000).
-        assert!(rollup_window_start(6030, window) <= 5940);
-        // Just past the boundary, before the newest minute has reached the
-        // leader, the one before it may still count; never two back.
-        assert!(rollup_window_start(6005, window) > 5880);
-        assert!(rollup_window_start(6030, window) > 5880);
+        for second in 0..60 {
+            // In the minute that starts at 6000, the newest complete minute
+            // is [5940, 6000) and the one before it [5880, 5940).
+            let start = rollup_window_start(6000 + second, window);
+            assert!(start <= 5940, "at 6000 + {second}: {start}");
+            assert!(start <= 5880, "at 6000 + {second}: {start}");
+            assert!(start > 5820, "at 6000 + {second}: {start}");
+        }
+    }
+
+    /// #2882: whatever second of the minute a node's rollup reaches the
+    /// leader, and whatever seconds the leader's two ticks a minute fall
+    /// on, every tick's window holds a minute the leader already has.
+    ///
+    /// A node pushes the minute that has just ended once a minute, at a
+    /// second set by when it started, and the leader ticks every 30 s, at
+    /// seconds set by when it started. With the window counted from `now`,
+    /// a node whose rollup landed later in the minute than both ticks was
+    /// never seen: its app read as having no data on every tick, for as
+    /// long as both processes ran.
+    #[test]
+    fn every_tick_reads_a_minute_whatever_the_phases() {
+        const MINUTE: u64 = 60;
+        let window = std::time::Duration::from_secs(60);
+        // The newest minute stamp the leader holds at `now`, when each
+        // minute's rollup lands `landing` seconds into the next minute.
+        let newest_held = |now: u64, landing: u64| -> u64 {
+            let aligned = now - now % MINUTE;
+            if now % MINUTE >= landing {
+                aligned - MINUTE
+            } else {
+                aligned - 2 * MINUTE
+            }
+        };
+        let base = 100 * MINUTE;
+        let mut empty = Vec::new();
+        for landing in 0..MINUTE {
+            for tick in 0..30 {
+                for now in [base + tick, base + tick + 30] {
+                    if newest_held(now, landing) < rollup_window_start(now, window) {
+                        empty.push((landing, now % MINUTE));
+                    }
+                }
+            }
+        }
+        assert!(
+            empty.is_empty(),
+            "{} (landing second, tick second) pairs read an empty window, first {:?}",
+            empty.len(),
+            empty.first()
+        );
+    }
+
+    /// A one-minute CPU autoscale config for a 50m app at a 60% target:
+    /// the soak's `soak-autoscale`.
+    fn soak_autoscale_config() -> crate::meat::autoscaler::AutoscaleConfig {
+        let spec = crate::config::app::AutoscaleSpec {
+            metric: "cpu".to_string(),
+            target: "60%".to_string(),
+            min: 1,
+            max: 3,
+            evaluation_window: Some("60s".to_string()),
+            cooldown: Some("60s".to_string()),
+            scale_down_threshold: None,
+        };
+        let cpu = Some(crate::config::types::ResourceRange {
+            request: 50,
+            limit: 50,
+        });
+        crate::meat::autoscaler::AutoscaleConfig::from_spec(&spec, cpu, None).unwrap()
+    }
+
+    /// A rollup of `default/burner` at 5% of a core, 100% of a 50m request.
+    fn burner_rollup(node: &str, timestamp: u64) -> crate::mayo::rollup::NodeRollup {
+        use crate::mayo::rollup::{NodeRollup, RollupAggregate, RollupEntry};
+        NodeRollup {
+            node_id: NodeId::new(node),
+            timestamp,
+            part: 0,
+            entries: vec![RollupEntry {
+                metric_name: "process_cpu_percent".to_string(),
+                labels: BTreeMap::from([("app".to_string(), "default/burner".to_string())]),
+                aggregate: RollupAggregate {
+                    min: 5.0,
+                    max: 5.0,
+                    sum: 5.0,
+                    count: 1,
+                },
+            }],
+        }
+    }
+
+    /// #2882, through the store: five seconds into a minute the newest
+    /// complete minute hasn't reached the leader, only the one before it
+    /// has. The app still reads at 100% of its request, not as no data.
+    #[tokio::test]
+    async fn a_tick_before_the_newest_minute_lands_reads_the_one_before() {
+        use crate::mayo::rollup_store::RollupStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tokio::sync::RwLock::new(RollupStore::new(dir.path().to_path_buf()));
+        let aligned = 1_796_846_760; // a minute boundary
+        // Only the minute before the newest complete one has landed.
+        store
+            .write()
+            .await
+            .ingest(&burner_rollup("node-1", aligned - 120));
+        let config = soak_autoscale_config();
+        let app = AppId::new("burner", "default");
+        let reading = apps_metric_utilisation_at(&store, &[(&app, &config)], aligned + 5).await;
+        assert!(reading.error.is_none(), "{reading:?}");
+        let value = reading.values.get(&app).copied();
+        assert!(
+            value.is_some_and(|v| (v - 1.0).abs() < 1e-9),
+            "a 50m app at 5% of a core is 100% of its request, read {value:?}"
+        );
+    }
+
+    /// #2882, end to end from a follower: the burner's node pushes its
+    /// rollups late in each minute, 50 s in, through the real rollup
+    /// worker and the leader's real aggregator. The leader ticks 20 s into
+    /// the next minute, before that minute's push, and still reads the app.
+    #[tokio::test]
+    async fn a_follower_pushing_late_in_the_minute_is_read_by_an_early_tick() {
+        use crate::mayo::rollup_store::RollupStore;
+        use crate::mayo::rollup_worker::RollupWorker;
+        use crate::mayo::store::MayoStore;
+        use crate::mayo::types::{MetricKey, Sample};
+        use crate::reporting::aggregator::ReportAggregator;
+        use crate::reporting::transport::InMemoryReportingNetwork;
+
+        let follower_addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let leader_addr: std::net::SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let net = InMemoryReportingNetwork::new();
+        let follower_transport = net.register(follower_addr).await;
+        let leader_transport = net.register(leader_addr).await;
+        let shutdown = CancellationToken::new();
+
+        // The leader: its aggregator ingests into its rollup store.
+        let rollup_dir = tempfile::tempdir().unwrap();
+        let rollups = Arc::new(tokio::sync::RwLock::new(RollupStore::new(
+            rollup_dir.path().to_path_buf(),
+        )));
+        let (mut aggregator, _view) = ReportAggregator::new(
+            leader_transport,
+            crate::config::node::ReportingTreeSection::default(),
+            shutdown.clone(),
+            Some(Arc::clone(&rollups)),
+            None,
+            None,
+        );
+        let aggregator = tokio::spawn(async move { aggregator.run().await });
+
+        // The follower: the burner's instance samples 5% of a core every
+        // 10 s through the minute before `aligned`.
+        let aligned = 1_796_846_760;
+        let metrics_dir = tempfile::tempdir().unwrap();
+        let mut mayo = MayoStore::new(metrics_dir.path().to_path_buf());
+        let key = MetricKey::with_labels(
+            "process_cpu_percent",
+            BTreeMap::from([
+                ("app".to_string(), "default/burner".to_string()),
+                ("instance".to_string(), "default__burner-0".to_string()),
+            ]),
+        );
+        for second in (0..60).step_by(10) {
+            mayo.insert(&key, Sample::at(aligned - 60 + second, 5.0));
+        }
+        let (_council_tx, council_rx) = watch::channel(vec![(NodeId::new("node-2"), leader_addr)]);
+        let mut worker = RollupWorker::new(
+            NodeId::new("node-1"),
+            follower_transport,
+            Arc::new(tokio::sync::RwLock::new(mayo)),
+            council_rx,
+            Duration::from_secs(60),
+            shutdown.clone(),
+        );
+        // Its push 50 s into the minute after the one it filled.
+        worker.push_rollup_at(aligned + 50).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rollups.read().await.buffer_len() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the follower's rollup never reached the leader's store"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The leader's tick 20 s into the next minute, before the
+        // follower's push of the minute that just ended.
+        let config = soak_autoscale_config();
+        let app = AppId::new("burner", "default");
+        let reading =
+            apps_metric_utilisation_at(&rollups, &[(&app, &config)], aligned + 60 + 20).await;
+        let value = reading.values.get(&app).copied();
+        assert!(
+            value.is_some_and(|v| (v - 1.0).abs() < 1e-9),
+            "the leader read {value:?} for an app burning its whole request"
+        );
+
+        shutdown.cancel();
+        let _ = aggregator.await;
+    }
+
+    /// #2882: an app the autoscaler has no metrics for is reported once,
+    /// in the log and as one `autoscale` warning event, after its window
+    /// plus the grace; not on every tick. When its metrics come back, one
+    /// info event says so.
+    #[tokio::test]
+    async fn an_app_without_metrics_raises_one_warning_and_one_all_clear() {
+        use crate::bun::events::{EventKind, EventSeverity, EventStore};
+        use crate::meat::autoscaler::{METRICS_GAP_GRACE, MetricsGapTracker};
+
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut gaps = MetricsGapTracker::default();
+        let config = soak_autoscale_config();
+        let app = AppId::new("burner", "default");
+        let start = std::time::Instant::now();
+        let grace = config.evaluation_window + METRICS_GAP_GRACE;
+        let ticks = grace.as_secs() / 30 + 10;
+
+        // 30 s ticks with no metrics, well past the grace.
+        for tick in 0..ticks {
+            let now = start + Duration::from_secs(tick * 30);
+            note_metrics_gap(&mut gaps, &app, &config, false, now, Some(&events)).await;
+        }
+        let recorded = events.read().await.recent(100, None, None);
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let warning = &recorded[0];
+        assert_eq!(warning.kind, EventKind::Autoscale);
+        assert_eq!(warning.severity, EventSeverity::Warning);
+        assert_eq!(warning.app.as_deref(), Some("burner"));
+        assert_eq!(warning.namespace.as_deref(), Some("default"));
+        assert!(
+            warning
+                .message
+                .contains("no process_cpu_percent for default/burner"),
+            "{}",
+            warning.message
+        );
+
+        // The metrics come back: one info event, then quiet.
+        for tick in ticks..ticks + 3 {
+            let now = start + Duration::from_secs(tick * 30);
+            note_metrics_gap(&mut gaps, &app, &config, true, now, Some(&events)).await;
+        }
+        let recorded = events.read().await.recent(100, None, None);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[1].kind, EventKind::Autoscale);
+        assert_eq!(recorded[1].severity, EventSeverity::Info);
+        assert!(
+            recorded[1].message.contains("is back"),
+            "{}",
+            recorded[1].message
+        );
     }
 
     /// The same through the store: a rollup stamped the way a node stamps
@@ -7703,6 +8097,7 @@ image = "web:v1"
     ) -> Option<f64> {
         apps_metric_utilisation(store, &[(app_id, config)])
             .await
+            .values
             .get(app_id)
             .copied()
     }
@@ -8206,8 +8601,7 @@ image = "web:v1"
         spec
     }
 
-    /// Two nodes where the scheduler, left to itself, prefers `busy`: it
-    /// bin-packs onto the fuller node. The volume app last ran on `home`.
+    /// Plan one pass over the `alive` nodes, with no quotas.
     fn provenance_of(
         cache: &mut ClusterStateCache,
         desired: &DesiredState,
@@ -8359,11 +8753,16 @@ image = "web:v1"
         desired
             .last_placed_nodes
             .insert(app, vec![NodeId::new("home")]);
+        // `home`, where the app last ran, is the fuller node, so placement
+        // left to itself (spread, the default) would choose `busy`: only the
+        // volume brings the app back home (#2859).
         let mut cache = ClusterStateCache::new();
         let mut busy = sched_node("busy", 4000, BTreeMap::new());
-        busy.allocated = Resources::new(3000, 0, 0);
+        busy.allocated = Resources::new(2000, 0, 0);
         cache.set_node(busy);
-        cache.set_node(sched_node("home", 4000, BTreeMap::new()));
+        let mut home = sched_node("home", 4000, BTreeMap::new());
+        home.allocated = Resources::new(3000, 0, 0);
+        cache.set_node(home);
         (desired, cache)
     }
 
@@ -9247,7 +9646,7 @@ image = "web:v1"
         assert!(["n1", "n2"].contains(&nodes[2]), "{nodes:?}");
     }
 
-    /// A survivor's load outside this app, so the bin-packer prefers it.
+    /// A survivor's load outside this app, so the score ranks it apart.
     fn busier_node(name: &str, used_cpu: u64) -> SchedulerNodeState {
         let mut node = sched_node(name, 4000, BTreeMap::new());
         node.allocated = Resources::new(used_cpu, 0, 0);
@@ -9265,7 +9664,9 @@ image = "web:v1"
 
     /// #346: a node running two of four replicas dies. Both survivors run
     /// the app and one is busier, so the bin-packer used to put both
-    /// replacements there: three on one node, one on the other.
+    /// replacements there: three on one node, one on the other. Spreading
+    /// (#2859) would put both on the emptier one for the same reason, were
+    /// the replica count not the first sort key.
     #[test]
     fn replacements_spread_over_the_survivors_with_fewest_replicas() {
         let app = AppId::new("frontend", "default");
@@ -9287,12 +9688,93 @@ image = "web:v1"
             plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
 
         let nodes = nodes_of(&decisions[0]);
-        assert_eq!(nodes[..2], ["n2", "n3"], "survivors keep their replicas");
+        let ordinals = ordinals_of(&decisions[0]);
+        assert!(
+            ordinals.contains(&(2, "n2")) && ordinals.contains(&(3, "n3")),
+            "survivors keep their replicas: {ordinals:?}"
+        );
         assert_eq!(
             per_node(&decisions[0]),
             BTreeMap::from([("n2", 2), ("n3", 2)]),
             "{nodes:?}"
         );
+    }
+
+    /// A one-replica app that states no CPU or memory request.
+    fn request_less_app() -> AppSpec {
+        let mut spec: AppSpec = toml::from_str(r#"image = "x:1""#).unwrap();
+        spec.replicas = Replicas::Fixed(1);
+        spec
+    }
+
+    /// #2859: request-less replicas already committed on `n1` count towards
+    /// spread in the leader's pass, before any report lists them, so a new
+    /// request-less app goes elsewhere.
+    #[test]
+    fn committed_request_less_placements_steer_a_new_app_away_in_the_pass() {
+        let mut desired = DesiredState::default();
+        for name in ["fleet0", "fleet1", "fleet2"] {
+            let app = AppId::new(name, "default");
+            desired.apps.insert(app.clone(), request_less_app());
+            desired.scheduling.insert(
+                app,
+                vec![crate::meat::types::Placement {
+                    node_id: NodeId::new("n1"),
+                    resources: Resources::default(),
+                    ordinal: 0,
+                }],
+            );
+        }
+        let db = AppId::new("db", "default");
+        desired.apps.insert(db.clone(), request_less_app());
+        let (mut cache, alive) = three_node_cache();
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let placed: Vec<_> = decisions
+            .iter()
+            .filter(|d| d.app_id == db)
+            .flat_map(nodes_of)
+            .collect();
+        assert_eq!(placed.len(), 1, "{decisions:?}");
+        assert_ne!(placed[0], "n1", "{decisions:?}");
+        assert!(
+            decisions.iter().all(|d| d.app_id == db),
+            "the committed fleet stays put: {decisions:?}"
+        );
+    }
+
+    /// #2859: what a spreading pass placed, committed, is what the next pass
+    /// keeps. Spread mustn't keep finding a slightly emptier node.
+    #[test]
+    fn a_spread_pass_is_stable_once_committed() {
+        let mut desired = DesiredState::default();
+        for i in 0..6 {
+            desired.apps.insert(
+                AppId::new(format!("fleet{i}"), "default"),
+                request_less_app(),
+            );
+        }
+        let (mut cache, alive) = three_node_cache();
+
+        let first = plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let mut per_node: BTreeMap<String, usize> = BTreeMap::new();
+        for decision in &first {
+            for node in nodes_of(decision) {
+                *per_node.entry(node.to_string()).or_default() += 1;
+            }
+            desired
+                .scheduling
+                .insert(decision.app_id.clone(), decision.placements.clone());
+        }
+        assert_eq!(per_node.len(), 3, "{per_node:?}");
+
+        let (mut cache, alive) = three_node_cache();
+        let second =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        assert!(second.is_empty(), "{second:?}");
     }
 
     /// #346: the survivors' kept placements count towards spread even before
@@ -10512,11 +10994,20 @@ image = "web:v1"
         // `web` was deleted, then applied again without `[autoscale]`.
         let mut desired = DesiredState::default();
         desired.apps.insert(web.clone(), app_spec(100, 2));
-        forget_unscaled_apps(&mut tracker, &desired);
+        let mut gaps = crate::meat::autoscaler::MetricsGapTracker::default();
+        let start = std::time::Instant::now();
+        let grace = Duration::from_secs(180);
+        gaps.observe(&web, false, grace, start);
+        forget_unscaled_apps(&mut tracker, &mut gaps, &desired);
 
         let state = tracker.get_or_insert(&web, 2);
         assert_eq!(state.last_scale_event, None, "no cooldown carries over");
         assert_eq!(state.current_replicas, 2);
+        // Nor does a metrics gap: one later counts from its own start.
+        assert_eq!(
+            gaps.observe(&web, false, grace, start + Duration::from_secs(200)),
+            None
+        );
     }
 
     // -- #2476: a reported GPU instance is counted once ----------------------
@@ -11266,8 +11757,8 @@ mod revalidation_in_place {
         spec
     }
 
-    /// `home` runs one 600m replica of `app`; `busy` is fuller, so the
-    /// bin-packing scheduler would pick it for anything placed afresh.
+    /// `home` runs one 600m replica of `app`; `busy` has more room left, so
+    /// spread, the default, would pick it for anything placed afresh.
     fn running_on_home(app: &AppId, home_cpu: u64) -> ClusterStateCache {
         let mut home = node("home", home_cpu, "east");
         home.allocated = Resources::new(600, 0, 0);

@@ -296,6 +296,37 @@ fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
 
 `saturating_sub` stops at zero instead of wrapping around, which unsigned subtraction in C would do. A 60-second window now reads the newest complete minute, and never the one before it. The test that pins it, `a_one_minute_window_reads_the_newest_complete_minute`, uses fixed clock values, so it doesn't depend on when it runs. A second test, `a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up`, stamps a rollup the way a node does and reads it back through the store with the soak app's numbers: 50m pinned at its limit is 100% of its request.
 
+### The window that was empty a quarter of the time
+
+"Never the one before it" turned out to be the next bug. The soaks after that fix scaled `soak-autoscale` most of the time, and then the 0.3.6 final didn't, three burns out of eight (#2882). Nothing was logged. The first theory blamed the leader: the three failures all happened while node 2 led. The full table killed it, because a fourth burn scaled fine with node 2 leading and the burner on the same node as one that failed. What had changed between those two burns was the processes: both nodes had restarted in between.
+
+Here's why that matters. A node doesn't push its rollup the instant a minute ends. It pushes once a minute, on a 60-second `tokio::time::interval` that started when the node did, so node 1 might push at 17 seconds past every minute and node 3 at 52 past. The leader's autoscaler ticks every 30 seconds, on an interval that started when *it* did. And at any `now`, the window above holds exactly one minute stamp, the newest complete minute. The one before it is just outside, unless `now` lands exactly on a minute boundary. So a tick sees the app only if this minute's push has already landed. Say the burner's node pushes 52 seconds in and the leader ticks at 10 and 40 seconds past. Every tick comes before the push and reads an empty window, minute after minute, until one of the two processes restarts. With random phases that's about one pair in four. That's roughly what four soaks had shown all along (4 failed burns of 19), with each failing pair stuck until a restart.
+
+The fix counts the window back from the newest complete minute rather than from `now`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    let minute = crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS;
+    let newest_complete = (now - now % minute).saturating_sub(minute);
+    newest_complete.saturating_sub(window.as_secs())
+}
+```
+
+A 60-second window now reads the newest complete minute *and* the one before it. The newest may still be on its way, but the older one always reached the leader in the previous minute, so the window is never empty. The cost is up to one extra minute of averaging, which a decision with a 60-second cooldown doesn't notice.
+
+The old test had pinned the bug. Its comment said that just past a boundary "the one before it may still count", and then asserted `rollup_window_start(6005, window) > 5880`, which excludes exactly that minute. Now the test loops over every second of a minute and asserts the opposite. A second test, `every_tick_reads_a_minute_whatever_the_phases`, sweeps every second a rollup could land against every pair of tick seconds and checks that every tick's window holds a minute the leader already has. On the old function it fails for a quarter of the pairs. Two more tests go through real code. One reads a store where only the older minute has landed, five seconds into the next. The other has a follower push 50 seconds into the minute through the real `RollupWorker` and the leader's real `ReportAggregator`, then has the leader tick at 20 seconds into the next minute. That test only works because `RollupWorker::push_rollup_at` takes the instant to push at, a seam #2767 added so tests can't straddle a minute boundary. We gave the autoscaler's read the same seam, `apps_metric_utilisation_at`.
+
+The silence was the other half of the bug. An app with no data hit `continue; // no data yet`, so three failed burns left no trace anywhere. Now a small `MetricsGapTracker` remembers when each app's gap started. Once a gap outlasts the app's window plus two minutes (the most a minute's rollup can take to arrive), the leader logs one line and records one `autoscale` warning event. When the data comes back, it records one info event. It records nothing on every tick in between, because a warning repeated every 30 seconds is a warning nobody reads. The core of it is a function that returns `Option`:
+
+```rust
+if has_metrics {
+    let gap = self.gaps.remove(app_id)?;
+    return gap.reported.then_some(MetricsGapChange::Ended);
+}
+```
+
+The `?` works on `Option` as well as `Result`: if `remove` finds no gap, the function returns `None` right there. `bool::then_some(x)` is `Some(x)` when the bool is true and `None` otherwise, so a gap that never got reported ends without a word. A failed rollup-store read, which the loop also used to drop, now logs once when it starts failing and once when it recovers.
+
 ### What about zero?
 
 `min = 0` used to pass validation. Then `compute_desired` returned early whenever the current count was zero, so an app that scaled down to nothing could never come back. Even without that early return, what would bring it back? Both metrics come from running replicas. At zero there's no process to sample, so there's no signal to scale up on.

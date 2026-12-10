@@ -1218,6 +1218,126 @@ impl std::fmt::Display for Scaled<'_> {
     }
 }
 
+/// Read one `KEY=VALUE` from `relish set env`: the key is everything
+/// before the first `=`, the value everything after, `=` signs and all.
+pub fn parse_env_assignment(text: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = text.split_once('=') else {
+        return Err(format!(
+            "{text:?} has no `=`; write KEY=VALUE, or --unset KEY to remove a key"
+        ));
+    };
+    if key.is_empty() {
+        return Err("a key can't be empty; write KEY=VALUE".to_string());
+    }
+    if key.contains('\0') || value.contains('\0') {
+        return Err("an environment variable can't hold a NUL byte".to_string());
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// What `relish set env` asks for: keys to set, with their values, and
+/// keys to unset.
+#[derive(Debug, Clone)]
+pub struct EnvChange {
+    pub app: String,
+    pub namespace: String,
+    /// `KEY=VALUE` pairs, as typed. A later pair for the same key wins.
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// Change an app GitOps manages anyway.
+    pub force: bool,
+}
+
+/// Set and unset an app's environment variables without a manifest
+/// (#2858). The cluster makes the change to the app's stored spec and
+/// deploys it through `apply`'s path, so it rolls out, lands in history
+/// and the audit log, and lasts until the app's file is applied again.
+/// Nothing printed carries a value: a value may be a secret.
+pub async fn set_env(
+    change: &EnvChange,
+    break_lease: bool,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let client = BunClient::default_local().breaking_leases(break_lease);
+    set_env_with_client(change, output, &client).await
+}
+
+async fn set_env_with_client(
+    change: &EnvChange,
+    output: OutputFormat,
+    client: &BunClient,
+) -> Result<(), RelishError> {
+    let set: std::collections::BTreeMap<String, String> = change.set.iter().cloned().collect();
+    client
+        .set_env(
+            &change.app,
+            &change.namespace,
+            &set,
+            &change.unset,
+            change.force,
+        )
+        .await?;
+    print_output(&EnvChanged::from(change), output)
+}
+
+/// An env change the cluster committed: which keys, never their values.
+#[derive(Debug, serde::Serialize)]
+pub struct EnvChanged<'a> {
+    pub app: &'a str,
+    pub namespace: &'a str,
+    /// The keys set or changed, sorted, without their values.
+    pub set: Vec<&'a str>,
+    /// The keys removed, sorted.
+    pub unset: Vec<&'a str>,
+    /// `--force` changed an app GitOps manages; the next sync puts back
+    /// the repository's env.
+    pub forced: bool,
+}
+
+impl<'a> From<&'a EnvChange> for EnvChanged<'a> {
+    fn from(change: &'a EnvChange) -> Self {
+        let sorted = |keys: Vec<&'a str>| {
+            let mut keys = keys;
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        };
+        Self {
+            app: &change.app,
+            namespace: &change.namespace,
+            set: sorted(change.set.iter().map(|(key, _)| key.as_str()).collect()),
+            unset: sorted(change.unset.iter().map(String::as_str).collect()),
+            forced: change.force,
+        }
+    }
+}
+
+impl std::fmt::Display for EnvChanged<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if !self.set.is_empty() {
+            parts.push(format!("set {}", self.set.join(", ")));
+        }
+        if !self.unset.is_empty() {
+            parts.push(format!("unset {}", self.unset.join(", ")));
+        }
+        writeln!(
+            f,
+            "{} on {} in {}; a rolling deploy starts its instances with the new env \
+             (`relish history {}` shows it)",
+            parts.join("; "),
+            self.app,
+            self.namespace,
+            self.app
+        )?;
+        if self.forced {
+            writeln!(f, "the next GitOps sync puts back the repository's env")
+        } else {
+            writeln!(f, "applying the app's file again puts back the file's env")
+        }
+    }
+}
+
 /// Hand an app a controller owns back to `relish apply` and GitOps (#1125).
 pub async fn release(
     app: &str,
@@ -6520,6 +6640,77 @@ spec:
         scaled.forced = true;
         insta::assert_snapshot!("scaled_forced_human", scaled.to_string());
         insta::assert_json_snapshot!("scaled_json", scaled);
+    }
+
+    fn env_change() -> EnvChange {
+        EnvChange {
+            app: "web".to_string(),
+            namespace: "shop".to_string(),
+            set: vec![
+                ("POOL_SIZE".to_string(), "12".to_string()),
+                ("DB_PASSWORD".to_string(), "hunter2".to_string()),
+            ],
+            unset: vec!["DEBUG".to_string()],
+            force: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_env_returns_agent_unreachable() {
+        let err = set_env_with_client(&env_change(), OutputFormat::Human, &bogus_client())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RelishError::AgentUnreachable { .. }));
+    }
+
+    /// `KEY=VALUE` splits at the first `=`, so a value may hold more; a
+    /// pair with no `=` or no key is refused, saying what to write.
+    #[test]
+    fn an_env_assignment_splits_at_the_first_equals_sign() {
+        assert_eq!(
+            parse_env_assignment("POOL_SIZE=12").unwrap(),
+            ("POOL_SIZE".to_string(), "12".to_string())
+        );
+        assert_eq!(
+            parse_env_assignment("URL=postgres://db?sslmode=require").unwrap(),
+            (
+                "URL".to_string(),
+                "postgres://db?sslmode=require".to_string()
+            )
+        );
+        assert_eq!(
+            parse_env_assignment("EMPTY=").unwrap(),
+            ("EMPTY".to_string(), String::new())
+        );
+        assert!(
+            parse_env_assignment("POOL_SIZE")
+                .unwrap_err()
+                .contains("--unset")
+        );
+        assert!(parse_env_assignment("=12").is_err());
+        assert!(parse_env_assignment("A=b\0c").is_err());
+    }
+
+    /// `relish set env` names the keys it set and unset, never a value,
+    /// and says what puts the file's env back; `-o json` is the same facts
+    /// as data.
+    #[test]
+    fn a_set_env_reports_its_keys_and_never_a_value() {
+        let mut change = env_change();
+        let human = EnvChanged::from(&change).to_string();
+        let json = format_output(&EnvChanged::from(&change), OutputFormat::Json).unwrap();
+        for text in [&human, &json] {
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("12"), "{text}");
+        }
+        insta::assert_snapshot!("env_changed_human", human);
+        insta::assert_json_snapshot!("env_changed_json", EnvChanged::from(&change));
+        change.force = true;
+        change.unset.clear();
+        insta::assert_snapshot!(
+            "env_changed_forced_human",
+            EnvChanged::from(&change).to_string()
+        );
     }
 
     #[tokio::test]

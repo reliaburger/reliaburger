@@ -142,7 +142,7 @@ Three commands answer "is it all right?" at three depths:
 | Command | Flags | What it shows |
 |---|---|---|
 | `relish status` | `--quick` skips `wtf`'s checks (otherwise run with a 2 s budget); `--check` sets the exit code from the verdict | one screen: a verdict (`HEALTHY`, `DEGRADED` or `DOWN`), then one line per part of the cluster, each needing attention ending in the command that shows the detail |
-| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML, every env value and secret reading `[redacted]` (a read-only token may; `-o json` adds the paths it left out) |
+| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML: plain configuration values are shown; secret values (by name or shape) read `[redacted]` (a read-only token may; `-o json` lists each in `redacted` with a reason) |
 | `relish nodes` | `--unhealthy` (not alive, cordoned, under disk pressure or not answering) | one row per node: gossip state, council seat, leader, version, CPU, memory and disk use, and what the scheduler allocated |
 
 An app's state in `relish apps` is, worst first, `down` (it wants replicas
@@ -321,7 +321,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `[[sidecar]]` | `name` (a DNS label), `image` (default: the app's), `command`, `args`, `env` (on top of the app's; no encrypted values), `cpu`, `memory` and `pids` (default 4096). Runs beside each instance in its network namespace, after the init containers and before the app, and stops after it. Restarts on its own with a backoff up to a minute, and is adopted across a Bun restart. `relish apps NAME` lists it under its instance. Its requests add to the app's. Needs rootful runc; refused on `exec` and `script` apps and alongside an `egress` allowlist |
 | `[[config_file]]` | `path` and exactly one of `content` (a per-instance read-only copy) or `source` (a node file, allowlisted); not on `exec` or `script` apps |
 | `[[volumes]]` | `path`, and `source` (a node directory, allowlisted) or a managed volume with optional `size`; not on `exec` or `script` apps. A `size` needs root, and can't change once the volume exists |
-| `placement` | `required` and `preferred` node labels, `key=value` |
+| `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first) |
 | `deploy` | `strategy` (`rolling` or `blue-green`), `max_surge`, `max_unavailable`, `drain_timeout` (at most `"1h"`), `health_timeout` (at most `"24h"`), `auto_rollback` |
 | `stop_signal` | The signal a stop sends: `SIGTERM` (default), `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` or `SIGWINCH` |
 | `stop_grace` | Time to exit after that signal before the kill, `"1s"` to `"1h"`. Default: the deploy's `drain_timeout`, or 10 s for a plain stop. When Bun shuts down, every stop on the node shares 20 s |
@@ -633,6 +633,8 @@ See [deploy an app](01_deploy-an-app.md) and [writing a controller](15_writing-a
 - `relish history <APP>`: Show deploy history for an app, from every node
 - `relish rollback <APP>`: Rollback an app to the previous version
 - `relish scale --replicas <REPLICAS> <APP>`: Set an app's replica count. It lasts until the app's file is applied again, which puts back the file's count
+- `relish set`: Change one of an app's settings without a manifest, as a deploy *(0.3.6, not in 0.3.5)*
+  - `relish set env <APP> [KEY=VALUE]...`: Set or unset an app's environment variables. It's a deploy like any other: the cluster changes the app's stored spec and rolls it out, and `relish history` and the audit log show it. It lasts until the app's file is applied again, which puts back the file's env. Output names the keys, never their values *(0.3.6, not in 0.3.5)*
 - `relish stop <APP>`: Scale an app to zero, keeping its configuration; `relish apply` starts it again
 - `relish delete <APP>`: Remove an app from the cluster; each node then stops its instances
 - `relish release <APP>`: Take an app back from the controller that owns it, so `relish apply` and GitOps manage it again (owner or admin)
@@ -700,15 +702,15 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent source`: The source this binary was built from: search it, read it, extract it
     - `relish agent source version`: This binary's source: version, commit, digest, file count, and the commit every node runs
     - `relish agent source tree [PREFIX]`: Files with their size in bytes and their line count
-    - `relish agent source grep <PATTERN>`: Search the source with a regular expression, line by line
+    - `relish agent source grep <PATTERN>`: Search relish's own source by regex: for a suspected relish bug
     - `relish agent source show <TARGET>`: Print up to 400 numbered lines of one file: `path` or `path:from-to`
     - `relish agent source extract <DIR>`: Write the source into a new or empty directory, as a git repository when git is installed
-  - `relish agent logs <APP>`: An app's recent log lines, newest kept, each wrapped as untrusted
-  - `relish agent spec <APP>`: An app's declared and running spec, env values and secrets redacted *(0.3.6, not in 0.3.5)*
+  - `relish agent logs <APP>`: An app's newest log lines, as untrusted text: usually why it fails
+  - `relish agent spec <APP>`: An app's settings, labels and resources, declared and running, secrets redacted *(0.3.6, not in 0.3.5)*
   - `relish agent manual`: The manual compiled into this binary: search it, show a section
     - `relish agent manual search <WORDS>...`: Up to ten sections that mention every word, best first, with excerpts
     - `relish agent manual show <TARGET>`: One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`
-  - `relish agent context`: The first call: the cluster's status, findings, unknowns, faults, leases, proposals and newest events
+  - `relish agent context`: Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first
@@ -728,7 +730,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
     - `relish agent lease take <app|namespace> <NAME>`: Take a lease before changing an app or a namespace, or renew yours
     - `relish agent lease renew <app|namespace> <NAME>`: Extend a lease you hold
     - `relish agent lease release <app|namespace> <NAME>`: Give up a lease you hold
-  - `relish agent propose --reason <REASON> <apply|scale|rollback|stop|delete|restart|cancel-deploy|clear-fault> <TARGET>`: Propose a change for a person to approve, with its blast radius and undo command
+  - `relish agent propose --reason <REASON> <apply|scale|rollback|stop|delete|restart|cancel-deploy|set-env|clear-fault> <TARGET> [KEY=VALUE]...`: Propose a change for a person to approve, with its blast radius and undo command *(0.3.6, not in 0.3.5)*
   - `relish agent proposals [ID]`: Proposals you can see, newest first; one when given its number
   - `relish agent withdraw <ID>`: Withdraw a pending proposal you made
   - `relish agent undo --reason <REASON> <ID>`: Propose undoing an applied proposal, for a person to approve

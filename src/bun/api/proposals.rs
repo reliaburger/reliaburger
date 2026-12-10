@@ -283,6 +283,9 @@ pub(super) async fn proposal_create_handler(
     {
         return response;
     }
+    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal, false).await {
+        return response;
+    }
     if let Some(forecast) = forecast(capacity.as_deref(), &proposal).await {
         crate::proposal::build::with_forecast(&mut proposal, forecast);
     }
@@ -443,6 +446,9 @@ pub(super) async fn proposal_approve_handler(
     if let Err(response) =
         authorise_proposal_hosts(council, auth, &proposal, |change| &change.after).await
     {
+        return response;
+    }
+    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal, false).await {
         return response;
     }
     let approval = Approval::Human(approver.clone());
@@ -814,6 +820,9 @@ pub(super) async fn proposal_undo_handler(
     {
         return response;
     }
+    if let Err(response) = authorise_proposal_workloads(&state, auth, &proposal, true).await {
+        return response;
+    }
     let by = principal_of(auth);
     let outcome = match crate::bun::proposals::undo(council, id, by.clone()).await {
         Ok(outcome) => outcome,
@@ -865,6 +874,52 @@ async fn authorise_proposal_hosts(
         .iter()
         .filter_map(|change| Some((change.app.clone(), revision(change).spec.as_deref()?)));
     super::apply::authorize_ingress_apps(auth, specs, &desired)
+}
+
+/// The apply path's workload rule for the specs a proposal writes: a
+/// change to what an app that runs on the host runs (an `exec` or `script`
+/// app, a host path, a runtime knob) needs `host-exec` as well as
+/// `deploy`, because that spec, its env above all (`LD_PRELOAD`), decides
+/// what runs there ([`crate::proposal::guard::changes_host_code`]). Any
+/// kind can make one: an apply or an env change sets it, and a rollback,
+/// cancel or undo puts an earlier one back. Judged as the author when it's
+/// made and as the approver when it's approved, as `relish set env` and
+/// `relish apply` judge their caller; `undo` judges a person's direct undo,
+/// which writes each change's `before` back.
+#[allow(clippy::result_large_err)]
+async fn authorise_proposal_workloads(
+    state: &ApiState,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    proposal: &Proposal,
+    undo: bool,
+) -> Result<(), Response> {
+    let changes: Vec<crate::proposal::AppChange> = proposal
+        .changes
+        .iter()
+        .map(|change| match undo {
+            false => change.clone(),
+            true => crate::proposal::AppChange {
+                app: change.app.clone(),
+                before: change.after.clone(),
+                after: change.after_undo(),
+            },
+        })
+        .filter(crate::proposal::guard::changes_host_code)
+        .collect();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let permissions = super::permission_map(state).await;
+    for change in &changes {
+        crate::sesame::auth::authorize_workload(
+            auth,
+            &change.app.name,
+            &change.app.namespace,
+            true,
+            &permissions,
+        )?;
+    }
+    Ok(())
 }
 
 /// A person who may decide proposal `id`: a human token (an agent's

@@ -5125,6 +5125,105 @@ async fn rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale() {
     shutdown.cancel();
 }
 
+/// #2858: `relish set env` through a follower is a deploy like an apply's.
+/// The leader changes the spec it holds, the new spec rolls out on every
+/// node that runs the app, and each of them records it in its deploy
+/// history. Unsetting a key is a second deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn set_env_through_a_follower_rolls_out_a_new_spec_into_history() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("se1", base, vec![], &shutdown).await;
+    let n2 = start_node("se2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("se3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    roll_web_out(&nodes, "v1").await;
+    wait_for_released_web(&n1, 1).await;
+    let history_rows =
+        |view: reliaburger::bun::cluster_view::ClusterDeployHistory| view.history.len();
+    let before = history_rows(n1.client.deploy_history("web", "default").await.unwrap());
+
+    let follower = nodes
+        .iter()
+        .find(|n| !*n.thinks_leader.borrow())
+        .expect("a follower");
+    let set_env = |set: &[(&str, &str)], unset: &[&str]| {
+        let set: std::collections::BTreeMap<String, String> = set
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let unset: Vec<String> = unset.iter().map(|key| key.to_string()).collect();
+        async move {
+            // A follower that can't name the leader yet answers 503 and
+            // asks to be retried; anything else fails at once.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    follower
+                        .client
+                        .set_env("web", "default", &set, &unset, false),
+                )
+                .await
+                .expect("set env did not hang")
+                {
+                    Ok(()) => return,
+                    Err(reliaburger::relish::RelishError::ApiError { status: 503, .. })
+                        if tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Err(error) => panic!("set env through a follower: {error}"),
+                }
+            }
+        }
+    };
+
+    set_env(&[("VERSION", "v2"), ("POOL_SIZE", "12")], &[]).await;
+    let spec = desired_web(&n1).await.expect("web is still desired");
+    assert_eq!(web_version(&spec), Some("v2"));
+    assert_eq!(
+        spec.env.get("POOL_SIZE").map(|value| value.as_str()),
+        Some("12")
+    );
+    assert_eq!(
+        spec.replicas,
+        reliaburger::config::Replicas::Fixed(2),
+        "set env changes the env and nothing else"
+    );
+    // The new spec rolled out on every node that runs web, as an apply's
+    // would, and the nodes recorded it.
+    wait_for_released_web(&n1, 2).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let after = history_rows(n1.client.deploy_history("web", "default").await.unwrap());
+        if after > before {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deploy history never recorded the env change: {before} row(s) before, {after} after"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    set_env(&[], &["POOL_SIZE"]).await;
+    let spec = desired_web(&n1).await.expect("web is still desired");
+    assert!(!spec.env.contains_key("POOL_SIZE"), "{:?}", spec.env);
+    assert_eq!(web_version(&spec), Some("v2"));
+    wait_for_released_web(&n1, 3).await;
+    shutdown.cancel();
+}
+
 /// The council's rollout record for `web` (#692).
 async fn web_rollouts(node: &Node) -> Option<reliaburger::meat::deploy_types::AppRollouts> {
     node.handle
@@ -5954,6 +6053,79 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     for n in nodes {
         if let Some(c) = &n.handle.council {
             c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #2859: one-replica apps that state no CPU or memory request went to the
+/// same node, because a zero request never made it look fuller. Placement
+/// prefers the emptiest node and scores such apps at a nominal request, so
+/// six of them spread over three equal nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn request_less_apps_spread_over_the_cluster() {
+    const APPS: [&str; 6] = ["fleet0", "fleet1", "fleet2", "fleet3", "fleet4", "fleet5"];
+    let shutdown = CancellationToken::new();
+
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("s1", base, vec![], &shutdown).await;
+    let n2 = start_node("s2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("s3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+
+    let toml: String = APPS
+        .iter()
+        .map(|app| format!("[app.{app}]\nscript = \"exec sleep 600\"\n"))
+        .collect();
+    let config = reliaburger::config::Config::parse(&toml).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    let mut placed: Vec<Vec<String>> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        placed.clear();
+        for app in APPS {
+            placed.push(nodes_with_live(&nodes, app).await);
+        }
+        if placed.iter().all(|live| live.len() == 1) {
+            break;
+        }
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        placed.iter().all(|live| live.len() == 1),
+        "every app should run one instance: {placed:?}"
+    );
+
+    let mut per_node: std::collections::BTreeMap<&str, usize> = Default::default();
+    for live in &placed {
+        *per_node.entry(live[0].as_str()).or_default() += 1;
+    }
+    assert_eq!(
+        per_node.len(),
+        3,
+        "six apps should use all three nodes: {per_node:?}"
+    );
+    assert!(
+        per_node.values().all(|&n| n <= 3),
+        "no node should take more than half: {per_node:?}"
+    );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
         }
     }
 }

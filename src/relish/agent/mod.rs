@@ -84,17 +84,18 @@ pub enum AgentCommand {
     },
     /// The source this binary was built from: search it, read it, extract it.
     Source(source::SourceOptions),
-    /// An app's recent log lines, newest kept, each wrapped as untrusted.
+    /// An app's newest log lines, as untrusted text: usually why it fails.
     Logs(logs::LogsArgs),
-    /// An app's declared and running spec, env values and secrets redacted.
+    /// An app's settings, labels and resources, declared and running,
+    /// secrets redacted.
     Spec(spec::SpecArgs),
     /// The manual compiled into this binary: search it, show a section.
     Manual {
         #[command(subcommand)]
         command: manual::ManualCommand,
     },
-    /// The first call: the cluster's status, findings, unknowns, faults,
-    /// leases, proposals and newest events.
+    /// Start here: the cluster's status and findings, each with its nodes,
+    /// first error line and the command that answers it.
     Context(context::ContextArgs),
     /// Every finding with its evidence, read-only next steps, and pointers
     /// into the manual and the source.
@@ -515,14 +516,33 @@ pub fn usage_failure(args: &[String], message: &str, lead: Option<&str>) -> Rend
 /// it: `--max-bytes` dropped, because the hint sets its own, and `--token`
 /// dropped, because a secret has no place in the output.
 pub fn rerun_command(args: &[String]) -> String {
+    // `propose set-env`'s KEY=VALUE words carry env values, which may be
+    // secrets: the rerun keeps each key and drops its value.
+    let set_env = args.iter().any(|arg| arg == "propose")
+        && args
+            .iter()
+            .any(|arg| arg == "set-env" || arg == "--kind=set-env");
     let mut words = vec!["relish".to_string()];
     let mut iter = args.iter();
+    // Whether the word before was a `--flag` whose value is this word.
+    let mut flag_value = false;
     while let Some(arg) = iter.next() {
         if arg == "--max-bytes" || arg == "--token" {
             iter.next();
             continue;
         }
         if arg.starts_with("--max-bytes=") || arg.starts_with("--token=") {
+            continue;
+        }
+        let value = flag_value;
+        flag_value =
+            arg.starts_with("--") && arg.len() > 2 && !arg.contains('=') && arg != "--dry-run";
+        if set_env
+            && !value
+            && !arg.starts_with('-')
+            && let Some((key, _)) = arg.split_once('=')
+        {
+            words.push(shell_quote(&format!("{key}=…")));
             continue;
         }
         words.push(shell_quote(arg));
@@ -671,15 +691,16 @@ mod tests {
         // `context` and `diagnose` arrived; `schema <command>` is the
         // bounded call, and the test below holds each one to the default.
         // The whole schema passed 128 KiB when 0.2.8's timeline, verify,
-        // leases and proposals met on the train.
+        // leases and proposals met on the train, and 192 KiB when #2837's
+        // `spec` met the train's `exec` and the fault findings (#2843).
         let rendered = run(
-            &parse("agent schema --max-bytes 196608").unwrap(),
+            &parse("agent schema --max-bytes 204800").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 192 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 200 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()
@@ -989,6 +1010,28 @@ mod tests {
         let rerun = rerun_command(&line);
         assert_eq!(rerun, r"relish agent version 'it'\''s here'");
         assert!(!rerun.contains("secret"));
+    }
+
+    /// A `propose set-env` line carries env values, which may be secrets:
+    /// the rerun keeps each key and drops its value, from the shell and
+    /// from MCP's `--` form alike. A flag's value that holds `=` is kept.
+    #[test]
+    fn rerun_keeps_set_env_keys_and_drops_their_values() {
+        for line in [
+            "agent propose set-env web DB_PASSWORD=hunter2 POOL_SIZE=12 --reason a=b",
+            "agent propose --kind=set-env --reason=a=b -- web DB_PASSWORD=hunter2 POOL_SIZE=12",
+        ] {
+            let rerun = rerun_command(&args(line));
+            assert!(!rerun.contains("hunter2"), "{rerun}");
+            assert!(!rerun.contains("=12"), "{rerun}");
+            assert!(rerun.contains("DB_PASSWORD=…"), "{rerun}");
+            assert!(rerun.contains("a=b"), "{rerun}");
+        }
+        // Other commands keep their words.
+        assert_eq!(
+            rerun_command(&args("agent logs web --grep a=b")),
+            "relish agent logs web --grep a=b"
+        );
     }
 
     #[test]

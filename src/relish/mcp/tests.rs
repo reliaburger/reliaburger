@@ -535,8 +535,11 @@ const MODEL_FACING_CEILING: usize = 10 * 1024;
 /// `cause`/`strands` on `diagnose` and `context` findings (#2809) and the
 /// `redactions` map on four answers (#2810): about 3.7 KiB of output schema
 /// once the redaction summary was a flat map, and the train had left 247
-/// bytes.
-const TOOLS_LIST_CEILING: usize = 100 * 1024;
+/// bytes. Raised to 104 KiB when #2837's `spec` tool met the train's
+/// `exec` (77 bytes over) and the fault and throttling findings (#2842,
+/// #2843, #2847) gave `context`'s faults their namespace, start, duration
+/// and reason, and causes their `fault` relation: about 1.3 KiB.
+const TOOLS_LIST_CEILING: usize = 104 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
@@ -574,6 +577,56 @@ fn the_budget_argument_is_described_once_in_the_instructions() {
     }
     assert!(INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
     assert!(PROPOSE_INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
+}
+
+/// A model reads the instructions and the tool descriptions on every turn,
+/// and in the agent benchmark (#1679) never loaded the skill or the guide.
+/// So they say where to start, what usually finishes the job and when to
+/// stop, naming tools that exist (#2828).
+#[test]
+fn the_instructions_say_where_to_start_and_when_to_stop() {
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.contains(START_AND_STOP), "{instructions}");
+    }
+    assert!(INSTRUCTIONS.contains("these tools cover read-only work"));
+    let tools = names(&real_tools());
+    for name in ["context", "logs", "spec", "explain"] {
+        assert!(tools.contains(&name.to_string()), "no {name} tool");
+    }
+    for prefix in ["source_", "manual_"] {
+        assert!(
+            tools.iter().any(|tool| tool.starts_with(prefix)),
+            "no {prefix}* tool"
+        );
+    }
+    let context = find(&real_tools(), "context").tool.description.clone();
+    assert!(
+        context
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("Start here"),
+        "{context:?}"
+    );
+}
+
+/// A status question has no single cause to name, so the stop rule also
+/// says what `context` leaving an app out means, and that `next` is a list
+/// of ways to confirm, not a to-do list (#2828, smoke round 4).
+#[test]
+fn the_instructions_say_an_unlisted_app_is_running_and_next_only_confirms() {
+    let sentence = "an app `context` doesn't list is running; `next` lists ways to confirm, \
+                    not a to-do list";
+    assert!(START_AND_STOP.contains(sentence), "{START_AND_STOP}");
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.contains(sentence), "{instructions}");
+    }
+}
+
+#[test]
+fn snapshot_of_the_instructions() {
+    insta::assert_snapshot!(format!(
+        "{INSTRUCTIONS}\n\n--propose:\n{PROPOSE_INSTRUCTIONS}"
+    ));
 }
 
 /// #2792: a read-only agent can read an app's spec, so it never reaches
@@ -1461,6 +1514,66 @@ fn propose_through_mcp_offers_no_apply_from_a_local_file() {
         })))
         .unwrap();
     assert!(line.contains(&"--replicas=5".to_string()), "{line:?}");
+}
+
+/// Through MCP, `set-env` takes its KEY=VALUE pairs as `assignments`,
+/// which land on the command line after `--`, and the answer's `rerun`
+/// names the keys and never a value.
+#[tokio::test]
+async fn propose_set_env_through_mcp_passes_assignments_and_answers_no_value() {
+    let tools = proposing_tools();
+    let propose = find(&tools, "propose");
+    let schema = Value::Object((*propose.tool.input_schema).clone());
+    assert!(
+        schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("set-env"))
+    );
+    let line = propose
+        .command_line(&object(json!({
+            "kind": "set-env", "target": "web", "reason": "r",
+            "assignments": ["DB_PASSWORD=hunter2", "POOL_SIZE=12"],
+            "unset": ["DEBUG"],
+        })))
+        .unwrap();
+    let parsed = crate::relish::agent::agent_command()
+        .try_get_matches_from(&line)
+        .unwrap();
+    let options =
+        <crate::relish::agent::AgentOptions as clap::FromArgMatches>::from_arg_matches(&parsed)
+            .unwrap();
+    let crate::relish::agent::AgentCommand::Propose(args) = &options.command else {
+        panic!("{line:?}");
+    };
+    assert_eq!(args.assignments, ["DB_PASSWORD=hunter2", "POOL_SIZE=12"]);
+    assert_eq!(args.unset, ["DEBUG"]);
+    // The rerun line an answer offers (`next`, when it overflows its
+    // budget) names the keys, never a value.
+    let rerun = crate::relish::agent::rerun_command(&line);
+    assert!(rerun.contains("DB_PASSWORD=…"), "{rerun}");
+    assert!(!rerun.contains("hunter2"), "{rerun}");
+
+    // A call refused before it reaches a cluster answers with no value.
+    let server = Server::new(&Selection {
+        propose: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let result = server
+        .call(
+            "propose",
+            &object(json!({
+                "kind": "restart", "target": "web", "reason": "r",
+                "assignments": ["DB_PASSWORD=hunter2"],
+            })),
+        )
+        .await
+        .unwrap();
+    let envelope = result.structured_content.unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let text = envelope.to_string();
+    assert!(!text.contains("hunter2"), "{text}");
 }
 
 #[tokio::test]

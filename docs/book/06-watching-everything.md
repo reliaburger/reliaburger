@@ -321,6 +321,51 @@ From those per-interval increases, each reader takes what it needs. The overview
 
 None of this changed what's stored. The buckets were always kept, the rollups downsample each bucket on its own (which is what keeps percentiles computable over longer ranges), and the quantiles are computed when they're read, like the throttling ratio above.
 
+### A finding after the peak
+
+`relish wtf` had a `cpu-throttling` check before any of this, and it was the wrong shape. When you ran `wtf`, each node read every instance's `throttled_usec`, slept a second, read it again, and reported any increase. So it saw only the second you ran it in. A traffic peak that throttled `web` for ten minutes and ended five minutes ago left nothing, and any throttling at all in that one second, however slight, was a warning.
+
+Now the stored counters answer it. `/v1/diagnostics` reads the last twenty minutes of the three throttling counters from the node's own Mayo store, and `cpu_throttle_history` in `src/bun/diagnostics.rs` works out each instance's rise between neighbouring samples:
+
+```rust
+fn rises(points: &mut [(u64, f64)]) -> Vec<(u64, f64)> {
+    points.sort_by_key(|(timestamp, _)| *timestamp);
+    points
+        .windows(2)
+        .map(|pair| {
+            let (before, after) = (pair[0].1, pair[1].1);
+            let rise = if after >= before { after - before } else { after };
+            (pair[1].0, rise)
+        })
+        .collect()
+}
+```
+
+`windows(2)` yields every overlapping pair of neighbouring samples as a two-element slice, so the result is the rise between each sample and the next, stamped with the later one's time. A counter that went down was reset, and counts from zero: that's Prometheus's `increase()` rule. Every label set is its own series, and a restarted instance gets a new `pid` label, so its fresh counters add to the old ones rather than subtracting from them. The node adds the rises up twice: once for the whole window, and once into the minute each one was sampled in (`timestamp - timestamp % 60`), so every node's minutes line up and `wtf` can add an app's instances together minute by minute. It also reads each live instance's `cpu.max` (`25000 100000` is 25 ms of CPU in every 100 ms, so 250 millicores) to name the limit, and no longer sleeps, so `wtf` got a second faster on the way.
+
+`wtf` divides throttled periods by periods. That share, not throttled seconds, is the number to judge, because it doesn't grow with the number of CPUs or the length of the window. An idle period doesn't count as a period at all (`nr_periods` counts only periods with work to run), so quiet minutes don't dilute busy ones. An app with fewer than 100 periods in a window, ten seconds of running, isn't judged: two throttled periods out of three is 67%, and means nothing.
+
+```text
+web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m
+```
+
+The finding's details give each instance its own share, worst first, because the fix depends on the spread: every instance throttled means the limit is too low for the work, and one hot instance means uneven load that more replicas would spread. Its next step in `relish agent context` is `relish metrics web --name process_cpu_throttled_percent`, which shows when.
+
+### Too eager: a finding has to hold
+
+The first version of this finding read the share over the whole ten-minute window, warned at 25% and went critical at 50%. That lasted one night. The 8-hour soak runs a fixture, `soak-autoscale`, that spins at its 50m limit for four minutes so the autoscaler has something to scale (#2880). It's pinned at its quota by design. `wtf` called it critical two and a half minutes into the burn, and the critical stayed for at least eleven minutes, because an idle app adds so few periods that the burn's periods dominated the window until they aged out. The harness refuses to settle a fault while `wtf` reports any critical, so an unrelated node kill "didn't settle" either. Six of the night's thirteen failures came from a fixture doing exactly what it was written to do.
+
+We'd cited kubernetes-mixin's `CPUThrottlingHigh` for the 25%, but not copied the rest of it. Its rule ([resource_alerts.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/alerts/resource_alerts.libsonnet)) is `increase(throttled[5m]) / increase(periods[5m]) > 25%`, it must hold `for: 15m`, and its severity is `info`. The [runbook](https://runbooks.prometheus-operator.dev/runbooks/kubernetes/cputhrottlinghigh/) calls it purely informative. So the finding now works the same way:
+
+- **A five-minute rate.** `wtf` judges the share over the last five minutes, so an episode that's over stops being reported within five minutes, not ten.
+- **Held for fifteen.** The share must be at 25% or more at every minute mark of the last fifteen. `sustained_throttling` in `src/relish/wtf/diagnose.rs` checks fifteen five-minute windows, each ending a minute before the next, and `all` stops at the first that falls short. The node's default lookback became twenty minutes so the oldest window has its minutes, and a `const _: () = assert!(...)` in `findings.rs` makes a lookback too short for the hold a compile error rather than a finding that can never fire. A `const` item is evaluated by the compiler, and `assert!` in one fails the build.
+- **Never critical.** An app can be healthy while throttled. When it isn't, its failing health checks, missing backends or alerts are critical findings of their own, so throttling doesn't need to shout as well. The same thinking moved it in `relish agent context`'s ranking: it sits with the symptoms, beside an alert, rather than with the causes, so it never hides a critical's step, and a crash loop's step answers it.
+- **Not raised while an autoscaler has room.** An app with `[autoscale] metric = "cpu"` below its `max` is being handled: adding replicas is the answer, and the autoscaler gives it. The leader's `/v1/diagnostics/apps` now carries each app's CPU autoscaler (`CpuAutoscaleEvidence`, the replicas it wants and its max), and `wtf` turns the finding into a line on the check's OK row instead. At its max, the warning comes back and says the autoscaler can't add more.
+
+We kept the per-minute buckets on the node and the judgement in `wtf` for the same reason the share is summed per app: an app's instances live on several nodes, and only `wtf` sees them all. A node sending one "held for N minutes" number per instance couldn't add two half-throttled instances into one throttled app.
+
+The tests start from rows, not from a cgroup. `throttling_history_splits_each_rise_into_its_minute` checks a rise lands in the minute of its later sample, and `a_restart_adds_its_new_series_and_a_reset_counts_from_zero` checks neither a new PID nor a reset makes the rise negative. In `diagnose.rs`, the tests build twenty minutes of an instance, idle or burning at its limit, and say what #2880 asked for: `a_four_minute_burn_at_the_limit_raises_nothing`, `fifteen_minutes_of_sustained_throttling_raises_a_warning` (and fourteen don't), `the_finding_clears_within_one_window_after_throttling_stops`, `an_app_with_autoscaling_headroom_is_informational` and `throttling_is_never_critical`.
+
 ## Alert evaluation
 
 Four built-in alert rules catch the most common failure modes:

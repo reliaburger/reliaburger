@@ -70,13 +70,18 @@ expression: value
         "next": [
           {
             "read_only": true,
-            "run": "relish agent explain crashloop",
-            "why": "what this finding means and its thresholds, if the title and details aren't enough"
+            "run": "relish agent logs web --tail 20",
+            "why": "the app's last lines, which usually say why it fails"
           },
           {
             "read_only": true,
             "run": "relish agent diagnose --app web",
             "why": "the same checks for this app alone"
+          },
+          {
+            "read_only": true,
+            "run": "relish agent explain crashloop",
+            "why": "only if you suspect Reliaburger itself is wrong: what this finding means and its thresholds"
           }
         ],
         "resource": "app.web/default",
@@ -104,7 +109,7 @@ expression: value
           {
             "read_only": true,
             "run": "relish agent explain disk-high",
-            "why": "what this finding means and its thresholds, if the title and details aren't enough"
+            "why": "only if you suspect Reliaburger itself is wrong: what this finding means and its thresholds"
           }
         ],
         "resource": "node.node-2",

@@ -99,7 +99,7 @@ expression: render(answer)
     {
       "read_only": true,
       "run": "relish agent source show src/bun/agent/health_checks.rs:1-40",
-      "why": "optional: the code that decides it, only if you think relish got this wrong"
+      "why": "only if you suspect Reliaburger itself is wrong: the code that decides it"
     }
   ],
   "ok": true,

@@ -872,7 +872,7 @@ max = 10            # never scale above 10 replicas
 
 **Evaluation algorithm:**
 
-1. Every 30 seconds, the autoscaler queries Mayo for the average utilisation across all instances of the app over the `evaluation_window` (default: 5 minutes).
+1. Every 30 seconds, the autoscaler queries Mayo for the average utilisation across all instances of the app over the `evaluation_window` (default: 5 minutes), counted back from the newest complete rollup minute (see `design/scheduler-meat.md` §5.4). An app with no data is skipped, and reported once as an `autoscale` warning event if the gap outlasts the window plus two minutes.
 2. If the average exceeds `target`, compute the desired replica count: `desired = ceil(current_replicas * (current_metric / target))`.
 3. If the average is below `target * 0.8` (80% of target, to avoid flapping), compute the desired replica count using the same formula (this will produce a lower number).
 4. Clamp `desired` to `[min, max]`.

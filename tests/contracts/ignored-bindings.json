@@ -1531,6 +1531,12 @@
   },
   {
     "source": "tests/owned_runc.rs",
+    "function": "runc_exec_of_commands_that_exit_at_once_never_hangs",
+    "binary": "reliaburger::owned_runc",
+    "test": "runc_exec_of_commands_that_exit_at_once_never_hangs"
+  },
+  {
+    "source": "tests/owned_runc.rs",
     "function": "runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
     "binary": "reliaburger::owned_runc",
     "test": "runc_container_paused_by_smoker_takes_its_stop_signal_at_once"
@@ -1729,6 +1735,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "request_less_apps_spread_over_the_cluster",
+    "binary": "reliaburger::placement",
+    "test": "request_less_apps_spread_over_the_cluster"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "a_host_apps_port_holds_one_instance_per_node",
     "binary": "reliaburger::placement",
     "test": "a_host_apps_port_holds_one_instance_per_node"
@@ -1816,6 +1828,12 @@
     "function": "rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale",
     "binary": "reliaburger::placement",
     "test": "rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+    "binary": "reliaburger::placement",
+    "test": "set_env_through_a_follower_rolls_out_a_new_spec_into_history"
   },
   {
     "source": "tests/placement.rs",

@@ -117,6 +117,9 @@ pub enum EventKind {
     /// The scheduler couldn't place every replica of an app, or now has
     /// (#702).
     Placement,
+    /// The autoscaler has had no metrics for an app for longer than its
+    /// window, so it can't scale it, or has them again (#2882).
+    Autoscale,
 }
 
 /// Importance of an event.

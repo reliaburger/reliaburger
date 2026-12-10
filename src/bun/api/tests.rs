@@ -64,6 +64,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         unschedulable: None,
         rollout_failed: None,
         volume_homes: Vec::new(),
+        cpu_autoscale: None,
     };
 
     let visible = filter_desired_apps_for_scope(
@@ -482,6 +483,63 @@ pub(super) async fn setup_with_auth_leases_events_and_council(
         static_capabilities,
         readiness,
         local_test_leases,
+        None,
+        None,
+        None,
+    );
+    (app, shutdown)
+}
+
+/// [`setup_with_auth_leases_events_and_council`] with a deploy history,
+/// which `relish rollback` needs before it reads the council's targets.
+pub(super) async fn setup_with_council_and_deploy_history(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    council: Arc<crate::council::CouncilNode>,
+) -> (Router, CancellationToken) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    let app = router_with_upgrade(
+        cmd_tx,
+        None,
+        None,
+        Some(Arc::new(RwLock::new(
+            crate::bun::agent::DeployHistory::default(),
+        ))),
+        None,
+        None,
+        Some(council),
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,
@@ -7941,11 +7999,12 @@ async fn scoped_token_is_refused_faulting_another_namespace() {
 }
 
 /// `DELETE /v1/fault` with no `service` clears every workload fault in
-/// every namespace. It refused a scoped token only on the narrower "this
-/// service in every namespace" form, so a Deployer scoped to `team-a` could
-/// end `team-b`'s fault experiments. It's cluster-wide, so a scoped token
-/// is refused; the same token still clears its own namespace's faults, and
-/// a cluster-wide admin still clears them all.
+/// every namespace for an unscoped token. It refused a scoped token only on
+/// the narrower "this service in every namespace" form, so a Deployer scoped
+/// to `team-a` could end `team-b`'s fault experiments. A scoped token's
+/// clear now reaches only its own scope (#2844; `audit_tests` checks which
+/// faults go), it is still refused the service in every namespace, and a
+/// cluster-wide admin still clears them all.
 #[tokio::test]
 async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
     let scoped = crate::sesame::token::create_token(
@@ -7980,8 +8039,13 @@ async fn scoped_token_is_refused_clearing_every_namespaces_faults() {
 
     assert_eq!(
         delete_authenticated(app.clone(), "/v1/fault", &scoped.plaintext).await,
+        StatusCode::OK,
+        "a scoped token could not clear the faults in its scope"
+    );
+    assert_eq!(
+        delete_authenticated(app.clone(), "/v1/fault?service=web", &scoped.plaintext).await,
         StatusCode::FORBIDDEN,
-        "a scoped token cleared every namespace's faults"
+        "a scoped token cleared a service in every namespace"
     );
     assert_eq!(
         delete_authenticated(
@@ -9415,6 +9479,50 @@ fn council_app_evidence_carries_the_quota_block() {
     assert_eq!(evidence[1].blocked, Some(reason));
 }
 
+/// #2880: an app with a CPU autoscaler carries the replicas it wants (its
+/// override once it has scaled) and its max, so `wtf` can tell throttling
+/// the autoscaler answers from throttling nothing will. A memory autoscaler
+/// doesn't answer CPU, and an app without one carries none.
+#[test]
+fn council_app_evidence_carries_the_cpu_autoscaler() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let autoscaled = |metric: &str| -> crate::config::app::AppSpec {
+        toml::from_str(&format!(
+            "image = \"x:1\"\nreplicas = 1\n[autoscale]\nmetric = \"{metric}\"\n\
+             target = \"60%\"\nmin = 1\nmax = 3\n"
+        ))
+        .unwrap()
+    };
+    let cpu = crate::meat::types::AppId::new("cpu", "prod");
+    let memory = crate::meat::types::AppId::new("memory", "prod");
+    let plain = crate::meat::types::AppId::new("plain", "prod");
+    desired.apps.insert(cpu.clone(), autoscaled("cpu"));
+    desired.apps.insert(memory, autoscaled("memory"));
+    desired
+        .apps
+        .insert(plain, toml::from_str(r#"image = "x:1""#).unwrap());
+
+    let evidence = council_app_evidence(&desired, None);
+    assert_eq!(
+        evidence[0].cpu_autoscale,
+        Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
+            replicas: 1,
+            max: 3
+        })
+    );
+    assert_eq!(evidence[1].cpu_autoscale, None);
+    assert_eq!(evidence[2].cpu_autoscale, None);
+
+    desired.autoscale_overrides.push((cpu.to_string(), 2));
+    assert_eq!(
+        council_app_evidence(&desired, None)[0].cpu_autoscale,
+        Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
+            replicas: 2,
+            max: 3
+        })
+    );
+}
+
 /// #423: a volume app whose home node is out of the cluster carries that
 /// node, so status, inspect, the dashboard and wtf can say what it waits
 /// for. A decommissioned home, a live one, or a stopped app carries none.
@@ -9563,6 +9671,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         }),
         rollout_failed: None,
         volume_homes: Vec::new(),
+        cpu_autoscale: None,
     };
     let unreachable =
         std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
@@ -9607,6 +9716,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             owner: None,
@@ -9621,6 +9731,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         },
     ];
     let rows = statuses_to_dashboard_apps(

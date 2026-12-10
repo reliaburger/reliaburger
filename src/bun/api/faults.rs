@@ -1735,15 +1735,30 @@ pub(super) async fn fault_clear_all_handler(
                 Some((service.clone(), None))
             }
         },
-        // Clearing every workload fault reaches every namespace, so it is a
-        // cluster-wide action too: a scoped token names a service and a
-        // namespace it may touch instead.
-        None => {
-            if let Err(response) = crate::sesame::auth::require_unscoped(auth.as_deref()) {
-                return response;
+        // No service: a namespace's faults, or every fault the caller may
+        // touch. A scoped token's clear stays inside its scope (#2844); an
+        // unscoped token with no namespace clears every workload fault.
+        None => match params.get("namespace") {
+            Some(namespace) if namespace.is_empty() => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "namespace must be non-empty; omit ?namespace to clear every fault you may clear"
+                    })),
+                )
+                    .into_response();
             }
-            None
-        }
+            Some(namespace) => {
+                if let Err(response) = namespace_in_scope(auth.as_deref(), namespace) {
+                    return response;
+                }
+                return clear_faults_in_scope(&state, auth.as_deref(), &headers, &params).await;
+            }
+            None if crate::sesame::auth::require_unscoped(auth.as_deref()).is_err() => {
+                return clear_faults_in_scope(&state, auth.as_deref(), &headers, &params).await;
+            }
+            None => None,
+        },
     };
     // Every clear but one confined to a named service in a named namespace
     // reaches across tenants, so a `[permission]` block must grant `fault`
@@ -1825,6 +1840,150 @@ pub(super) async fn fault_clear_all_handler(
     }
 }
 
+/// Refuse a scoped token a namespace its scope doesn't name.
+#[allow(clippy::result_large_err)]
+fn namespace_in_scope(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    namespace: &str,
+) -> Result<(), Response> {
+    let namespaces = auth.and_then(|auth| {
+        (!crate::sesame::auth::is_system_principal(auth))
+            .then_some(auth.scoped_namespaces.as_ref())
+            .flatten()
+    });
+    match namespaces {
+        Some(namespaces) if !namespaces.iter().any(|allowed| allowed == namespace) => {
+            Err(crate::sesame::auth::scope_refusal(format!(
+                "token scope does not allow namespace {namespace}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The ids of the faults a clear that names no service may reverse: the
+/// workload faults in `namespace` (any, when `None`) that the caller's scope
+/// and `[permission]` block both cover. Node faults belong to no tenant, so
+/// they are never among them.
+pub(super) fn fault_ids_in_clear_scope(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    faults: &[crate::smoker::types::FaultSummary],
+    namespace: Option<&str>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) -> Vec<crate::smoker::types::FaultId> {
+    faults
+        .iter()
+        .filter(|fault| {
+            let Some(fault_namespace) = fault.namespace.as_deref() else {
+                return false;
+            };
+            !fault.target_service.is_empty()
+                && namespace.is_none_or(|wanted| wanted == fault_namespace)
+                && crate::sesame::auth::authorize_scoped(
+                    auth,
+                    &fault.target_service,
+                    fault_namespace,
+                )
+                .is_ok()
+                && crate::sesame::auth::authorize_permission(
+                    auth,
+                    crate::config::PermissionAction::Fault,
+                    &fault.target_service,
+                    fault_namespace,
+                    permissions,
+                )
+                .is_ok()
+        })
+        .map(|fault| crate::smoker::types::FaultId(fault.id))
+        .collect()
+}
+
+/// Clear the faults a clear naming no service may reach (#2844): on this
+/// node, then on every peer unless this is a peer's share (`local=true`).
+/// Each peer gets the caller's own credential and repeats every check, so
+/// none clears more than the caller's scope. Audited on each node with the
+/// ids it cleared.
+async fn clear_faults_in_scope(
+    state: &ApiState,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    headers: &HeaderMap,
+    params: &std::collections::HashMap<String, String>,
+) -> Response {
+    let (principal, role) = auth
+        .map(|auth| (auth.principal_id.as_str(), auth.role))
+        .unwrap_or(("local-bootstrap", crate::sesame::types::ApiRole::Admin));
+    if let Err(error) = state.static_capabilities.test_policy.authorise_reversal(
+        crate::testkit::safety::OperationPermission::InjectWorkloadFaults,
+        &crate::testkit::safety::OperationAuthorisation {
+            principal,
+            role,
+            acknowledged: false,
+        },
+    ) {
+        return (StatusCode::FORBIDDEN, error.to_string()).into_response();
+    }
+    let namespace = params.get("namespace").cloned();
+    let faults = match ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
+        response,
+    })
+    .await
+    {
+        Ok(faults) => faults,
+        Err(response) => return response,
+    };
+    let permissions = permission_map(state).await;
+    let ids = fault_ids_in_clear_scope(auth, &faults, namespace.as_deref(), &permissions);
+    let cleared = ids.clone();
+    let msg = match ask_agent(&state.cmd_tx, |response| AgentCommand::ClearFaultsById {
+        ids,
+        response,
+    })
+    .await
+    {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(error)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+        Err(response) => return response,
+    };
+    let msg = if params.get("local").is_some_and(|local| local == "true") {
+        msg
+    } else {
+        let mut messages = vec![msg];
+        messages.extend(clear_faults_on_peers(state, headers, params).await);
+        messages.join("; ")
+    };
+    let mut details = std::collections::BTreeMap::new();
+    details.insert("count".to_string(), cleared.len().to_string());
+    details.insert(
+        "fault_ids".to_string(),
+        cleared
+            .iter()
+            .map(|id| id.0.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    record_fault_audit(
+        state,
+        auth,
+        FaultAudit {
+            action: "fault.cleared-in-scope",
+            severity: crate::bun::events::EventSeverity::Info,
+            app: None,
+            namespace,
+            node: None,
+            details,
+            message: format!("{msg} by principal {principal}"),
+        },
+    )
+    .await;
+    Json(serde_json::json!({ "message": msg })).into_response()
+}
+
 /// Send a clear-all or clear-by-service to every other live member and
 /// describe each answer. A peer that can't be reached is reported, not fatal:
 /// its faults still expire on their own.
@@ -1892,18 +2051,21 @@ pub struct ClusterFaultList {
 /// `?cluster=true`.
 ///
 /// A scoped caller (a workload's JWT, or a tenant token) sees only the faults
-/// on its own apps, and may not ask for the cluster-wide list, which also
-/// carries node faults that belong to no tenant.
+/// on its own apps, here and cluster-wide (#2844). Node faults belong to no
+/// tenant, so only an unscoped caller sees them.
 pub(super) async fn fault_list_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     Query(query): Query<FaultListQuery>,
 ) -> Response {
     if query.cluster {
-        if let Err(response) = crate::sesame::auth::require_unscoped(auth.as_deref()) {
-            return response;
-        }
+        // Peers answer the service token with every fault they hold, so the
+        // scope filter runs here, on the node the caller asked.
         let (faults, warnings) = collect_cluster_faults(&state, CLUSTER_STATUS_TIMEOUT).await;
+        let faults = faults
+            .into_iter()
+            .filter(|fault| fault_visible_to(auth.as_deref(), fault))
+            .collect();
         return Json(ClusterFaultList { faults, warnings }).into_response();
     }
     match ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
@@ -1924,6 +2086,12 @@ pub(super) async fn fault_list_handler(
 
 /// Whether `auth` may see `fault` in a list: always when unscoped, otherwise
 /// only a workload fault on an app in its scope.
+///
+/// A network fault counts as its target's, never its source's. Its source
+/// app is always in the fault's own namespace, so for a namespace-scoped
+/// token the two ends agree. A token scoped to the source app alone could
+/// not have injected or cleared the fault (both check the target), and
+/// showing it would tell it about an app outside its scope.
 pub(super) fn fault_visible_to(
     auth: Option<&crate::sesame::auth::AuthContext>,
     fault: &crate::smoker::types::FaultSummary,
@@ -1936,5 +2104,115 @@ pub(super) fn fault_visible_to(
             crate::sesame::auth::authorize_scoped(auth, &fault.target_service, namespace).is_ok()
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sesame::auth::AuthContext;
+    use crate::sesame::types::ApiRole;
+
+    fn fault(
+        id: u64,
+        service: &str,
+        namespace: Option<&str>,
+    ) -> crate::smoker::types::FaultSummary {
+        crate::smoker::types::FaultSummary {
+            id,
+            fault_type: "pause".to_string(),
+            target_service: service.to_string(),
+            namespace: namespace.map(str::to_string),
+            target_instance: None,
+            task_index: None,
+            target_node: None,
+            remaining_secs: 60,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injected_by: "test".to_string(),
+            node: None,
+            routed: Vec::new(),
+        }
+    }
+
+    fn deployer(namespaces: Option<&[&str]>) -> AuthContext {
+        AuthContext {
+            token_name: "chaos".to_string(),
+            principal_id: "token:chaos".to_string(),
+            role: ApiRole::Deployer,
+            kind: crate::sesame::types::TokenKind::Human,
+            granted_role: ApiRole::Deployer,
+            scoped_apps: None,
+            scoped_namespaces: namespaces
+                .map(|namespaces| namespaces.iter().map(|ns| ns.to_string()).collect()),
+        }
+    }
+
+    fn ids(found: Vec<crate::smoker::types::FaultId>) -> Vec<u64> {
+        found.into_iter().map(|id| id.0).collect()
+    }
+
+    /// Three workload faults in two tenants and a node fault.
+    fn faults() -> Vec<crate::smoker::types::FaultSummary> {
+        vec![
+            fault(1, "web", Some("team-a")),
+            fault(2, "api", Some("team-a")),
+            fault(3, "web", Some("team-b")),
+            fault(4, "", None),
+        ]
+    }
+
+    #[test]
+    fn a_scoped_clear_finds_only_the_workload_faults_in_its_scope() {
+        let none = std::collections::BTreeMap::new();
+        let scoped = deployer(Some(&["team-a"]));
+        assert_eq!(
+            ids(fault_ids_in_clear_scope(
+                Some(&scoped),
+                &faults(),
+                None,
+                &none
+            )),
+            vec![1, 2]
+        );
+        assert!(
+            fault_ids_in_clear_scope(Some(&scoped), &faults(), Some("team-b"), &none).is_empty()
+        );
+        // A namespace clear by an unscoped token stays in that namespace and
+        // still leaves the node fault alone.
+        let unscoped = deployer(None);
+        assert_eq!(
+            ids(fault_ids_in_clear_scope(
+                Some(&unscoped),
+                &faults(),
+                Some("team-b"),
+                &none
+            )),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn a_scoped_clear_leaves_the_apps_its_permission_block_does_not_grant() {
+        let mut permissions = std::collections::BTreeMap::new();
+        permissions.insert(
+            "chaos".to_string(),
+            crate::config::PermissionSpec {
+                actions: vec!["fault".to_string()],
+                apps: vec!["web".to_string()],
+                namespaces: None,
+            },
+        );
+        let scoped = deployer(Some(&["team-a"]));
+        assert_eq!(
+            ids(fault_ids_in_clear_scope(
+                Some(&scoped),
+                &faults(),
+                None,
+                &permissions
+            )),
+            vec![1]
+        );
     }
 }
