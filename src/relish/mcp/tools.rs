@@ -569,8 +569,8 @@ pub struct Selection {
 }
 
 /// What `relish mcp --max-bytes` set: one budget for every tool, or, with
-/// `--max-bytes 0`, each command's own default (24 KiB, 80 KiB for
-/// `guide`, 40 KiB for `schema`), as the Claude Code plugin runs it.
+/// `--max-bytes 0`, each command's own default (24 KiB, 40 KiB for
+/// `schema`), as the Claude Code plugin runs it.
 /// Either way no call gets more than [`MAX_BYTES_CEILING`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerBudget {
@@ -595,7 +595,7 @@ impl ServerBudget {
 /// `relish mcp`'s budget when `--max-bytes` isn't given: 8 KiB, about 2,000
 /// tokens, for every tool.
 ///
-/// The `relish agent` commands default to 24 KiB (80 KiB for `guide`), which
+/// The `relish agent` commands default to 24 KiB, which
 /// a large model reads easily. A small local model copies a schema's
 /// `default` into its calls, and the largest it has seen, so the default is
 /// the budget it sends; at 24 KiB three answers fill an 8K-token window.
@@ -604,7 +604,7 @@ impl ServerBudget {
 pub const DEFAULT_MAX_BYTES: usize = 8 * 1024;
 
 /// The most a `relish mcp` call gets, whatever it asks for: 128 KiB, room
-/// for the whole guide (80 KiB) or the biggest schema (40 KiB), and an
+/// for the biggest schema (40 KiB) and then some, and an
 /// eighth of the megabyte a small model was seen asking for.
 pub const MAX_BYTES_CEILING: usize = 128 * 1024;
 

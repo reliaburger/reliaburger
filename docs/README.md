@@ -1209,10 +1209,11 @@ derived from the same definitions, with `--toolsets`, `--no-logs` and
 cluster API aren't tools, and `report` is one only as a draft that writes
 nothing. Its answers are 8 KiB unless a call asks for more,
 up to 128 KiB, so a small local model's window holds them; `--max-bytes`
-changes the default. A budget too small for the whole agent guide gets its
-outline, the contents and the sections to read first, and `relish agent
-guide --section` reads one section, by its id or the name of a command it
-explains (`--section report`). `relish mcp --propose` adds the proposing and lease
+changes the default. `relish agent guide` answers with the guide's core,
+under 20 KiB, ending with an index of its other sections; a budget too small
+for the core gets its outline, the contents and the sections to read first,
+and `relish agent guide --section` reads one section, by its id or the name
+of a command it explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
 `--namespace`. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source

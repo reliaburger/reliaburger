@@ -11,7 +11,7 @@ expression: listed_for_snapshot(server.tools())
       "readOnlyHint": true,
       "title": "relish agent guide"
     },
-    "description": "How to use relish as an agent: the manual chapter, as Markdown sections",
+    "description": "How to use relish as an agent: the guide's core, with an index of the sections to fetch",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -22,7 +22,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "integer"
         },
         "section": {
-          "description": "Only this section: its id in `contents` (`the-envelope`), its heading, or a command it explains (`report`)",
+          "description": "One section instead of the core: its id from the core's index (`reading-the-cluster`), its heading, or a command it explains (`report`)",
           "type": "string"
         }
       },

@@ -451,7 +451,6 @@ fn each_tool_advertises_its_own_default_budget() {
     for spec in real_tools() {
         let schema = Value::Object((*spec.tool.input_schema).clone());
         let expected = match spec.command.as_str() {
-            "guide" => 81920,
             _ => 24576,
         };
         assert_eq!(
@@ -619,6 +618,16 @@ fn the_instructions_say_an_unlisted_app_is_running_and_next_only_confirms() {
     assert!(START_AND_STOP.contains(sentence), "{START_AND_STOP}");
     for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
         assert!(instructions.contains(sentence), "{instructions}");
+    }
+}
+
+/// Both sets of instructions say the guide comes as a core and sections,
+/// and how to fetch a section (#2819).
+#[test]
+fn the_instructions_say_the_guide_is_a_core_and_sections() {
+    assert!(GUIDE_CORE.contains("`section`"), "{GUIDE_CORE}");
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.ends_with(GUIDE_CORE), "{instructions}");
     }
 }
 
@@ -1823,7 +1832,7 @@ fn max_bytes_zero_keeps_each_commands_own_default() {
             .input_schema["properties"]["max_bytes"]
             .clone()
     };
-    assert_eq!(default_of("guide")["default"], 80 * 1024);
+    assert_eq!(default_of("guide")["default"], 24 * 1024);
     assert_eq!(default_of("context")["default"], 24 * 1024);
     assert_eq!(default_of("guide")["maximum"], 131072);
 }

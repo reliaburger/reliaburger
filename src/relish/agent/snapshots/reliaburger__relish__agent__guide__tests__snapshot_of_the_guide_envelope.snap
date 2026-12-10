@@ -6,18 +6,8 @@ expression: value
   "command": "guide",
   "data": {
     "chapter": "16_working-with-an-ai-agent.md",
-    "commands": [
-      {
-        "about": "This chapter, as Markdown sections.",
-        "command": "relish agent guide"
-      },
-      {
-        "about": "Search it | quickly.",
-        "command": "relish agent source grep"
-      }
-    ],
     "contents": [],
-    "scope": "whole",
+    "scope": "core",
     "sections": [
       {
         "heading": "Working with an AI agent",
@@ -35,9 +25,9 @@ expression: value
         "markdown": "stale table\n\n```sh\n## not a heading inside a fence\nrelish agent guide\n```"
       },
       {
-        "heading": "Sending us a fix",
-        "id": "sending-us-a-fix",
-        "markdown": "- **Disclose.**"
+        "heading": "More sections",
+        "id": "more-sections",
+        "markdown": "stale index"
       }
     ],
     "title": "Working with an AI agent"
@@ -45,8 +35,8 @@ expression: value
   "next": [
     {
       "read_only": true,
-      "run": "relish agent source version",
-      "why": "which source this relish carries, and whether the nodes run it"
+      "run": "relish agent context",
+      "why": "start here: the cluster's status and findings, each with the command that answers it"
     }
   ],
   "ok": true,

@@ -18,6 +18,12 @@
 //! written from the clap definition of `relish agent`, so a new command shows
 //! up in every file the next time someone runs `make agent-docs`, and the
 //! drift test fails until they do.
+//!
+//! `relish agent guide` prints only the chapter's core: every section up to
+//! and including the one that holds the `agent-sections` index, which
+//! [`generate`] writes from the headings after it. Every other section comes
+//! on demand, with `--section` (#2819), so an agent doesn't carry the whole
+//! chapter in its context to read one part of it.
 
 use std::fmt::Write as _;
 
@@ -27,12 +33,18 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep, agent_command, budget,
+    AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep, budget,
 };
 use super::{Rendered, render};
 
 /// The chapter's file name inside `docs/manual/`.
 pub const CHAPTER_FILE: &str = "16_working-with-an-ai-agent.md";
+
+/// The most the whole chapter may be, in bytes. `relish agent guide`
+/// prints only its core, held to [`super::GUIDE_MAX_BYTES`], and the rest a
+/// section at a time, so this cap is generous: it stops the chapter growing
+/// without anyone noticing, not a paragraph at a time.
+pub const CHAPTER_MAX_BYTES: usize = 128 * 1024;
 
 /// The command that rewrites every generated file, quoted in each failure.
 pub const REGENERATE_COMMAND: &str = "make agent-docs";
@@ -141,6 +153,9 @@ pub enum Region {
     Brief,
     /// The command table, written from the CLI definition.
     Commands,
+    /// The index of the sections `relish agent guide` leaves out of its
+    /// core, written from their headings. Its end marker closes the core.
+    Sections,
     /// The repository's rules for agents that send a bug or a fix.
     Rules,
     /// The block of `AGENTS.md` this module writes.
@@ -153,6 +168,7 @@ impl Region {
             Region::Summary => "summary",
             Region::Brief => "brief",
             Region::Commands => "commands",
+            Region::Sections => "sections",
             Region::Rules => "rules",
             Region::AgentsFile => "generated",
         }
@@ -378,10 +394,11 @@ pub struct ContentsEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GuideScope {
-    /// Every section: the whole chapter fitted the budget.
-    Whole,
-    /// The contents and the sections to read first: the whole chapter
-    /// didn't fit the budget, and `next` says how to read the rest.
+    /// The chapter's core: how to read an answer, the safety rules, the
+    /// commands, and an index of every other section.
+    Core,
+    /// The contents and the sections to read first: the core didn't fit
+    /// the budget, and `next` says how to read the rest.
     Outline,
     /// The one section `--section` asked for.
     Section,
@@ -394,27 +411,25 @@ pub struct GuideData {
     pub chapter: String,
     /// The chapter's title.
     pub title: String,
-    /// Whether `sections` is the whole chapter, an outline's first
-    /// sections, or the one section asked for.
+    /// Whether `sections` is the core, an outline's first sections, or the
+    /// one section asked for.
     pub scope: GuideScope,
     /// An outline's table of contents: every section of the chapter, in
-    /// order, with its id and size. Empty otherwise: the whole chapter has
-    /// every section, and a `section` answer follows an outline.
+    /// order, with its id and size. Empty otherwise: the core ends with an
+    /// index of the other sections, and a `section` answer follows one of
+    /// them.
     pub contents: Vec<ContentsEntry>,
     /// The sections this answer holds, in order. Only a `truncated`
     /// section answer cuts one, at a paragraph break.
     pub sections: Vec<GuideSection>,
-    /// Every `relish agent` command this binary has, from its own CLI
-    /// definition. Empty unless `scope` is `whole`: the `commands` section
-    /// has the same table.
-    pub commands: Vec<CommandSummary>,
 }
 
 /// `relish agent guide`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub struct GuideArgs {
-    /// Only this section: its id in `contents` (`the-envelope`), its heading,
-    /// or a command it explains (`report`).
+    /// One section instead of the core: its id from the core's index
+    /// (`reading-the-cluster`), its heading, or a command it explains
+    /// (`report`).
     #[arg(long)]
     pub section: Option<String>,
 }
@@ -466,14 +481,14 @@ pub fn sections(chapter: &str) -> (String, Vec<GuideSection>) {
     (title, sections)
 }
 
-/// `data` for `relish agent guide` from a chapter and the CLI definition:
-/// the whole chapter.
-pub fn guide_data(chapter: &str, agent: &Command) -> GuideData {
+/// `data` for `relish agent guide` from a chapter: every section, and the
+/// contents an outline lists.
+pub fn guide_data(chapter: &str) -> GuideData {
     let (title, sections) = sections(chapter);
     GuideData {
         chapter: CHAPTER_FILE.to_string(),
         title,
-        scope: GuideScope::Whole,
+        scope: GuideScope::Core,
         contents: sections
             .iter()
             .map(|section| ContentsEntry {
@@ -483,21 +498,54 @@ pub fn guide_data(chapter: &str, agent: &Command) -> GuideData {
             })
             .collect(),
         sections,
-        commands: commands(agent),
     }
 }
 
-/// The envelope `relish agent guide` prints for the whole of `chapter`.
-pub fn guide_envelope(chapter: &str, agent: &Command, relish: BuildInfo) -> Envelope<GuideData> {
-    let data = GuideData {
-        contents: Vec::new(),
-        ..guide_data(chapter, agent)
-    };
+/// How many of the chapter's sections, from the first, are its core: those
+/// that start before the end of the [`Region::Sections`] index, the index's
+/// own section included. A chapter without the index is all core.
+pub fn core_length(chapter: &str) -> usize {
+    let end = Region::Sections.end();
+    match chapter.find(&end) {
+        Some(at) => sections(&chapter[..at]).1.len(),
+        None => sections(chapter).1.len(),
+    }
+}
+
+/// The envelope `relish agent guide` prints by default: the core of
+/// `chapter`, whose last section indexes the rest.
+pub fn guide_envelope(chapter: &str, relish: BuildInfo) -> Envelope<GuideData> {
+    let mut data = guide_data(chapter);
+    data.sections.truncate(core_length(chapter));
+    data.contents = Vec::new();
     Envelope::answered(CommandName::Guide, relish, data).with_next(NextStep {
-        run: "relish agent source version".to_string(),
-        why: "which source this relish carries, and whether the nodes run it".to_string(),
+        run: "relish agent context".to_string(),
+        why: "start here: the cluster's status and findings, each with the command that \
+              answers it"
+            .to_string(),
         read_only: true,
     })
+}
+
+/// The index of every section after the core, for the chapter's
+/// [`Region::Sections`]: one line each, linking the section by its id, which
+/// is what `--section` takes, and naming the commands it explains.
+pub fn section_index(chapter: &str) -> String {
+    let (_, all) = sections(chapter);
+    let mut index = String::new();
+    for section in all.iter().skip(core_length(chapter)) {
+        let _ = write!(index, "- [{}](#{})", section.heading, section.id);
+        let names: Vec<String> = COMMAND_SECTIONS
+            .iter()
+            .filter(|(_, id)| *id == section.id)
+            .map(|(name, _)| format!("`{name}`"))
+            .collect();
+        if !names.is_empty() {
+            let _ = write!(index, ": {}", names.join(", "));
+        }
+        index.push('\n');
+    }
+    index
 }
 
 /// The section that explains each `relish agent` command, so `--section`
@@ -652,7 +700,6 @@ fn section_envelope(
                 markdown: markdown.to_string(),
                 ..section.clone()
             }],
-            commands: Vec::new(),
         };
         let mut envelope = Envelope::answered(CommandName::Guide, relish.clone(), one);
         if let Some(overflow) = overflow {
@@ -730,27 +777,27 @@ fn rendered_length<T: Serialize>(envelope: &Envelope<T>) -> usize {
     serde_json::to_vec(envelope).map_or(usize::MAX, |json| json.len() + 1)
 }
 
-/// The outline of the chapter, for a budget too small for all of it: the
+/// The outline of the chapter, for a budget too small for its core: the
 /// contents, as many of [`READ_FIRST`] as fit whole, and `next` steps to
-/// the ones that didn't and to [`READ_NEXT`]. `whole` is the whole
-/// answer's size in bytes.
+/// the ones that didn't and to [`READ_NEXT`]. `whole` is the core answer's
+/// size in bytes.
 fn outline_envelope(
     data: GuideData,
     relish: BuildInfo,
     whole: usize,
     max_bytes: usize,
 ) -> Envelope<GuideData> {
-    // Under `relish mcp`'s ceiling the whole chapter may be out of reach,
-    // and then the warning doesn't offer it (#1829).
+    // Under `relish mcp`'s ceiling the core may be out of reach, and then
+    // the warning doesn't offer it (#1829).
     let all_of_it = match (budget::Overflow { whole, max_bytes }).rerun_budget() {
         Some(rerun) => format!(
-            ", or all of it with `{}`",
+            ", or the whole core with `{}`",
             budget::rerun_with("relish agent guide", rerun)
         ),
         None => String::new(),
     };
     let warning = format!(
-        "guide_outline: the whole chapter is {whole} bytes, more than this budget of \
+        "guide_outline: the guide's core is {whole} bytes, more than this budget of \
          {max_bytes}, so this is its contents and the sections to read first, each whole; \
          read another with --section ID{all_of_it}"
     );
@@ -776,7 +823,6 @@ fn outline_envelope(
         let outline = GuideData {
             scope: GuideScope::Outline,
             sections,
-            commands: Vec::new(),
             ..data.clone()
         };
         let envelope = Envelope::answered(CommandName::Guide, relish.clone(), outline)
@@ -798,11 +844,10 @@ fn outline_envelope(
 }
 
 /// The answer to `relish agent guide` over `chapter`: the one section
-/// `section` names; else the whole chapter when it fits `max_bytes`; else
+/// `section` names; else the chapter's core when it fits `max_bytes`; else
 /// its outline, which holds only whole sections.
 pub fn answer(
     chapter: &str,
-    agent: &Command,
     relish: BuildInfo,
     section: Option<&str>,
     max_bytes: usize,
@@ -810,7 +855,7 @@ pub fn answer(
 ) -> Rendered {
     let max_bytes = max_bytes.max(super::MIN_MAX_BYTES);
     if let Some(wanted) = section {
-        let data = guide_data(chapter, agent);
+        let data = guide_data(chapter);
         return match section_envelope(data, wanted, relish.clone(), max_bytes) {
             Ok(envelope) => render(&envelope, max_bytes, rerun),
             Err(error) => render(
@@ -820,12 +865,12 @@ pub fn answer(
             ),
         };
     }
-    let whole = guide_envelope(chapter, agent, relish.clone());
-    let size = rendered_length(&whole);
+    let core = guide_envelope(chapter, relish.clone());
+    let size = rendered_length(&core);
     if size <= max_bytes {
-        return render(&whole, max_bytes, rerun);
+        return render(&core, max_bytes, rerun);
     }
-    let outline = outline_envelope(guide_data(chapter, agent), relish, size, max_bytes);
+    let outline = outline_envelope(guide_data(chapter), relish, size, max_bytes);
     render(&outline, max_bytes, rerun)
 }
 
@@ -841,7 +886,6 @@ pub fn run(max_bytes: usize, section: Option<&str>, rerun: &str) -> Rendered {
     let chapter = String::from_utf8_lossy(asset.data.as_ref());
     answer(
         &chapter,
-        &agent_command(),
         BuildInfo::current(),
         section,
         max_bytes,
@@ -911,6 +955,12 @@ fn generated_note() -> String {
 pub fn generate(inputs: &Inputs<'_>, agent: &Command) -> Result<Vec<Artefact>, GuideError> {
     let table = command_table(&commands(agent));
     let chapter = replace_region(paths::CHAPTER, inputs.chapter, Region::Commands, &table)?;
+    let chapter = replace_region(
+        paths::CHAPTER,
+        &chapter,
+        Region::Sections,
+        &section_index(&chapter),
+    )?;
     let summary = one_line(region(paths::CHAPTER, &chapter, Region::Summary)?);
     let brief = region(paths::CHAPTER, &chapter, Region::Brief)?.to_string();
     let rules = region(paths::CHAPTER, &chapter, Region::Rules)?.to_string();
@@ -1349,8 +1399,8 @@ fn plugin_json(summary: &str, version: &str) -> String {
 
 /// The plugin's `.mcp.json`: the same server, under the same name, that
 /// `relish agent setup` writes into an agent's own config, with each
-/// command's own default budget (`--max-bytes 0`): 24 KiB, and 80 KiB for
-/// the guide, so it still comes whole in one call. The plugin is Claude
+/// command's own default budget (`--max-bytes 0`): 24 KiB, so the guide's
+/// core comes whole in one call. The plugin is Claude
 /// Code's, with a window for those; `relish mcp`'s own 8 KiB is for small
 /// local models, and setup's clients include Goose, which runs them
 /// (#1687).
@@ -1546,6 +1596,7 @@ fn mcpb_manifest_json(agent: &Command, version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::agent_command;
     use super::*;
 
     const FIXTURE_CHAPTER: &str = "# Working with an AI agent\n\n\
@@ -1554,6 +1605,7 @@ Intro paragraph.\n\n## In brief\n\n\
 <!-- agent-brief:start -->\n- **Run `relish agent guide` first.**\n<!-- agent-brief:end -->\n\n\
 ## Commands\n\n<!-- agent-commands:start -->\nstale table\n<!-- agent-commands:end -->\n\n\
 ```sh\n## not a heading inside a fence\nrelish agent guide\n```\n\n\
+## More sections\n\n<!-- agent-sections:start -->\nstale index\n<!-- agent-sections:end -->\n\n\
 ## Sending us a fix\n\n<!-- agent-rules:start -->\n- **Disclose.**\n<!-- agent-rules:end -->\n";
 
     const FIXTURE_AGENTS_MD: &str = "# Agents working on Reliaburger\n\nHand-written intro.\n\n\
@@ -1863,6 +1915,7 @@ Intro paragraph.\n\n## In brief\n\n\
                 "Working with an AI agent",
                 "In brief",
                 "Commands",
+                "More sections",
                 "Sending us a fix"
             ]
         );
@@ -1878,6 +1931,7 @@ Intro paragraph.\n\n## In brief\n\n\
             Region::Summary,
             Region::Brief,
             Region::Commands,
+            Region::Sections,
             Region::Rules,
         ] {
             assert!(region(CHAPTER_FILE, &chapter, marked).is_ok(), "{marked:?}");
@@ -1885,7 +1939,7 @@ Intro paragraph.\n\n## In brief\n\n\
     }
 
     /// The headings `relish agent guide` answers with at `max_bytes`, and
-    /// whether it said it trimmed any.
+    /// the whole answer.
     fn guide_headings(max_bytes: usize) -> (Vec<String>, serde_json::Value) {
         let rendered = run(max_bytes, None, "relish agent guide");
         assert_eq!(rendered.exit, super::super::ExitStatus::Answered);
@@ -1901,45 +1955,153 @@ Intro paragraph.\n\n## In brief\n\n\
         (headings, value)
     }
 
-    /// `relish agent guide` is the one document an agent reads whole, so
-    /// its default budget (80 KiB, not 24) returns every section in one
-    /// call, the setup playbook (#1579) last, with no `next` asking for
-    /// more.
+    /// The chapter as this binary embeds it.
+    fn embedded_chapter() -> String {
+        let asset = crate::relish::manual::assets::ManualAssets::get(CHAPTER_FILE).unwrap();
+        String::from_utf8_lossy(asset.data.as_ref()).into_owned()
+    }
+
+    /// By default `relish agent guide` answers with the chapter's core
+    /// (#2819): the brief, how to read an answer, the safety rules and the
+    /// commands, ending with the index of every other section. It cuts
+    /// nothing and asks for no bigger budget.
     #[test]
-    fn guide_answers_the_whole_chapter_within_its_default_budget() {
-        const PLAYBOOK: &str = "Setting up a cluster for your human";
-        let (headings, value) = guide_headings(super::super::GUIDE_MAX_BYTES);
+    fn guide_answers_with_the_core_ending_with_the_section_index() {
+        let (headings, value) = guide_headings(super::super::DEFAULT_MAX_BYTES);
+        assert_eq!(value["data"]["scope"], "core");
         assert_eq!(value["truncated"], false, "{headings:?}");
-        assert_eq!(headings.last().map(String::as_str), Some(PLAYBOOK));
+        assert_eq!(value["data"]["contents"], serde_json::json!([]));
+        let all = embedded_sections();
+        let core = core_length(&embedded_chapter());
+        let expected: Vec<&str> = all[..core].iter().map(|s| s.heading.as_str()).collect();
+        assert_eq!(headings, expected);
+        for heading in ["In brief", "A read-only token", "The envelope", "Commands"] {
+            assert!(headings.iter().any(|h| h == heading), "{heading}");
+        }
+        assert_eq!(headings.last().map(String::as_str), Some("More sections"));
+        let index = value["data"]["sections"][core - 1]["markdown"]
+            .as_str()
+            .unwrap();
         assert!(
-            value["data"]["commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|command| command["command"] == "relish agent guide")
+            index.contains("](#setting-up-a-cluster-for-your-human)"),
+            "{index}"
         );
-        let (whole, _) = guide_headings(128 * 1024);
-        assert_eq!(headings, whole);
         for next in value["next"].as_array().unwrap() {
             let run = next["run"].as_str().unwrap();
             assert!(!run.contains("--max-bytes"), "asks for more: {run}");
         }
+        assert_eq!(value["next"][0]["run"], "relish agent context");
     }
 
-    /// The guide's default budget exists so the whole chapter comes back in
-    /// one call. When chapter 16 outgrew 64 KiB, the maintainer chose to
-    /// keep it whole and raise `GUIDE_MAX_BYTES` to 80 KiB (8 Nov 2026).
-    /// Outgrowing that is the same choice again, made deliberately.
+    /// The core rides along in an agent's context for the whole session,
+    /// so it's held to `GUIDE_MAX_BYTES`, 20 KiB (#2819). The whole chapter
+    /// was 81,873 bytes when it hit its old 80 KiB budget; the detail now
+    /// lives in sections an agent fetches when it needs them. Outgrowing
+    /// this means moving a section out of the core, not raising it.
     #[test]
-    fn the_agent_chapter_fits_the_guides_default_budget() {
+    fn the_guides_core_fits_its_budget() {
         let rendered = run(1024 * 1024, None, "relish agent guide");
-        let whole = rendered.json.len();
+        let core = rendered.json.len();
         assert!(
-            whole <= super::super::GUIDE_MAX_BYTES,
-            "relish agent guide is {whole} bytes, over its {} byte default: split \
-             {CHAPTER_FILE} or raise GUIDE_MAX_BYTES deliberately",
+            core <= super::super::GUIDE_MAX_BYTES,
+            "relish agent guide's core is {core} bytes, over {}: move a section of \
+             {CHAPTER_FILE} after the agent-sections index",
             super::super::GUIDE_MAX_BYTES
         );
+    }
+
+    /// The whole chapter has a cap too, a generous one: every section must
+    /// still fit an agent's budget whole, and people read it in `relish
+    /// manual`.
+    #[test]
+    fn the_whole_chapter_stays_under_its_cap() {
+        let whole = embedded_chapter().len();
+        assert!(
+            whole <= CHAPTER_MAX_BYTES,
+            "{CHAPTER_FILE} is {whole} bytes, over {CHAPTER_MAX_BYTES}"
+        );
+    }
+
+    /// The index at the end of the core names every section after it, once
+    /// each and in order, by the id `--section` takes, and no section in
+    /// the core.
+    #[test]
+    fn the_section_index_lists_every_section_after_the_core() {
+        let chapter = embedded_chapter();
+        let all = embedded_sections();
+        let core = core_length(&chapter);
+        assert!(core > 1 && core < all.len(), "{core} of {}", all.len());
+        let index = region(CHAPTER_FILE, &chapter, Region::Sections).unwrap();
+        let linked: Vec<&str> = index
+            .lines()
+            .map(|line| {
+                let start = line.find("](#").unwrap() + 3;
+                let end = start + line[start..].find(')').unwrap();
+                &line[start..end]
+            })
+            .collect();
+        let after: Vec<&str> = all[core..].iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(linked, after);
+        assert_eq!(index, section_index(&chapter).trim_end());
+    }
+
+    /// Every section, in the core or not, answers `--section` by its id,
+    /// whole at the default budget.
+    #[test]
+    fn every_section_is_reachable_by_its_id() {
+        for section in embedded_sections() {
+            let value = guide_at(super::super::DEFAULT_MAX_BYTES, Some(&section.id));
+            assert_eq!(value["ok"], true, "{}: {value}", section.id);
+            assert_eq!(value["data"]["scope"], "section");
+            assert_eq!(value["truncated"], false, "{}", section.id);
+            assert_eq!(
+                value["data"]["sections"][0]["markdown"],
+                section.markdown.as_str()
+            );
+        }
+    }
+
+    /// Every error code the envelope can carry is named in the core, so an
+    /// agent reading a failure never has to fetch a section to learn what
+    /// its code means.
+    #[test]
+    fn the_guides_core_lists_every_error_code() {
+        let schema = serde_json::to_value(schemars::schema_for!(ErrorCode)).unwrap();
+        let codes: Vec<&str> = schema["enum"]
+            .as_array()
+            .or_else(|| schema["oneOf"].as_array())
+            .unwrap()
+            .iter()
+            .flat_map(|item| {
+                item.as_str()
+                    .into_iter()
+                    .chain(item["enum"].as_array().into_iter().flatten().filter_map(|v| v.as_str()))
+                    .chain(item["const"].as_str())
+            })
+            .collect();
+        assert!(codes.len() >= 18, "{schema}");
+        let (_, value) = guide_headings(super::super::DEFAULT_MAX_BYTES);
+        let core = value["data"]["sections"].to_string();
+        for code in codes {
+            assert!(core.contains(&format!("`{code}`")), "the core doesn't name {code}");
+        }
+    }
+
+    /// `relish manual` still shows the whole chapter to people, every
+    /// section, the ones after the core included.
+    #[test]
+    fn the_manual_shows_the_whole_chapter() {
+        let chapter = crate::relish::manual::assets::chapters()
+            .into_iter()
+            .find(|chapter| chapter.file == CHAPTER_FILE)
+            .unwrap();
+        let lines = crate::relish::manual::render::markdown_to_lines(&chapter.markdown);
+        let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        let text = text.join("\n");
+        for section in embedded_sections().iter().skip(1) {
+            assert!(text.contains(&section.heading), "{} is missing", section.heading);
+        }
+        assert!(!text.contains("agent-sections"), "markers stay hidden");
     }
 
     /// The guide answered at `max_bytes`, for `section` if given, as JSON.
@@ -1950,8 +2112,7 @@ Intro paragraph.\n\n## In brief\n\n\
 
     /// Every section's Markdown in the embedded chapter, by id.
     fn embedded_sections() -> Vec<GuideSection> {
-        let asset = crate::relish::manual::assets::ManualAssets::get(CHAPTER_FILE).unwrap();
-        sections(&String::from_utf8_lossy(asset.data.as_ref())).1
+        sections(&embedded_chapter()).1
     }
 
     /// A budget smaller than the chapter used to drop sections from the
@@ -1961,11 +2122,11 @@ Intro paragraph.\n\n## In brief\n\n\
     /// names the section after them (#1687).
     #[test]
     fn a_budget_smaller_than_the_chapter_answers_with_its_outline() {
-        let whole = guide_at(1024 * 1024, None);
-        assert_eq!(whole["data"]["scope"], "whole");
-        assert_eq!(whole["data"]["contents"], serde_json::json!([]));
+        let core = guide_at(1024 * 1024, None);
+        assert_eq!(core["data"]["scope"], "core");
+        assert_eq!(core["data"]["contents"], serde_json::json!([]));
         let all = embedded_sections();
-        for budget in [8 * 1024, super::super::DEFAULT_MAX_BYTES] {
+        for budget in [8 * 1024, 12 * 1024] {
             let value = guide_at(budget, None);
             assert_eq!(value["ok"], true);
             assert_eq!(value["data"]["scope"], "outline", "{budget}");
@@ -2055,7 +2216,6 @@ Intro paragraph.\n\n## In brief\n\n\
             let value = guide_at(8 * 1024, Some(wanted));
             assert_eq!(value["ok"], true, "{wanted}");
             assert_eq!(value["data"]["scope"], "section");
-            assert_eq!(value["data"]["commands"], serde_json::json!([]));
             let sections = value["data"]["sections"].as_array().unwrap();
             assert_eq!(sections.len(), 1);
             assert_eq!(sections[0]["heading"], "Through MCP");
@@ -2126,6 +2286,15 @@ Intro paragraph.\n\n## In brief\n\n\
             assert!(
                 COMMAND_SECTIONS.iter().any(|(command, _)| *command == name),
                 "relish agent {name} has no entry in COMMAND_SECTIONS"
+            );
+        }
+        // And every command as typed, subcommands too, finds its section.
+        let all = embedded_sections();
+        for summary in commands(&super::super::agent_command()) {
+            assert!(
+                find_section(&all, &summary.command).is_some(),
+                "{} finds no section",
+                summary.command
             );
         }
     }
@@ -2265,7 +2434,7 @@ Intro paragraph.\n\n## In brief\n\n\
             source_digest: None,
         };
         let rendered = render(
-            &guide_envelope(FIXTURE_CHAPTER, &fixture_agent(), build),
+            &guide_envelope(FIXTURE_CHAPTER, build),
             super::super::DEFAULT_MAX_BYTES,
             "relish agent guide",
         );
@@ -2453,7 +2622,7 @@ Intro paragraph.\n\n## In brief\n\n\
 
     /// The plugin starts the same server `relish agent setup` registers,
     /// with each command's own budget (`--max-bytes 0`): Claude Code has the
-    /// window for 24 KiB answers and an 80 KiB guide, and the server's own
+    /// window for 24 KiB answers and the guide's whole core, and the server's own
     /// 8 KiB is for small local models (#1687, #1818's review).
     #[test]
     fn the_plugin_starts_the_server_setup_registers() {
