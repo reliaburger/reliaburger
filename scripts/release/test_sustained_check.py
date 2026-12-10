@@ -1962,12 +1962,22 @@ class ExecutionInventory(unittest.TestCase):
                 if phase == "special:quorum-loss":
                     self.event("special:quorum-back", verdict="ok", duration=30)
                 self.event(phase, verdict="settled", settle_seconds=90)
-        for _ in range(8 - (1 if "pulse" in drop else 0)):
-            self.event("pulse", exit=0, verdict="ok")
+        for index in range(8 - (1 if "pulse" in drop else 0)):
+            self.pulse(index)
         if "export" not in drop:
             self.event("storage:offline-export", target="rb-a-2", verdict="ok")
         if "quiet" not in drop:
             self.quiet_tail()
+
+    def pulse(self, index, failed=0, report=True):
+        """A catalogue pulse, with its `relish test` report unless `report` is false."""
+        detail = f"pulse-{NOW + index}.json"
+        if report:
+            (self.evidence / "snapshots").mkdir(exist_ok=True)
+            (self.evidence / "snapshots" / detail).write_text(json.dumps(dict(
+                schema_version=2, total=23, passed=19 - failed, failed=failed, skipped=4, unknown=0, results=[])))
+        self.event("pulse", exit=1 if failed or not report else 0, verdict="fail" if failed or not report else "ok",
+                   detail=detail)
 
     def quiet_tail(self, interruption=None):
         """The quiet tail after the faults: nothing injected, walked or stopped."""
@@ -1991,6 +2001,37 @@ class ExecutionInventory(unittest.TestCase):
         self.assertIn("| upgrade walk (to the soak build and back) | 4 | 4 | ok |", text)
         self.assertIn("| fault:chaos-memory | 1 | 1 | ok |", text)
         self.assertNotIn("MISSING", text)
+
+    def rerun_pulses(self, failed=(), no_report=()):
+        """Replace the final's eight passing pulses with ones that failed or left no report."""
+        events = [event for event in checker.read_events(self.evidence) if event.get("phase") != "pulse"]
+        (self.evidence / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+        for snapshot in (self.evidence / "snapshots").glob("pulse-*.json"):
+            snapshot.unlink()
+        for index in range(8):
+            self.pulse(index, failed=1 if index in failed else 0, report=index not in no_report)
+
+    def test_pulses_that_ran_and_failed_are_failures_not_missing_coverage(self):
+        # #2889: final-8h-10 ran all eight pulses and three found bugs.
+        self.final_run()
+        self.rerun_pulses(failed=(1, 3, 6))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 8 (3 failed) | ok |", text)
+        self.assertNotIn("MISSING", text)
+
+    def test_a_pulse_that_exited_with_no_report_is_missing(self):
+        self.final_run()
+        self.rerun_pulses(no_report=(2,))
+        code, text = self.render()
+        self.assertEqual(code, 1)
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
+
+    def test_a_pulse_report_with_no_results_is_missing(self):
+        self.final_run()
+        self.rerun_pulses()
+        (self.evidence / "snapshots" / f"pulse-{NOW + 4}.json").write_text(json.dumps(dict(total=0, results=[])))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
 
     def test_a_complete_v02_final_alone_passes_the_v02_gate_but_not_the_release_gates_final(self):
         self.final_run(job_final=False)
@@ -2874,6 +2915,47 @@ class BunMemory(Evidence):
         self.assertEqual(values["bun_mem_top"], ["7f0004000000 30000 arena", "7f0000000000 20000 arena",
                                                  "7f2000000000 8000 other", "555555600000 5000 heap",
                                                  "7f1000001000 300 stack"])
+
+    def test_arena_heaps_split_at_two_mebibytes_on_the_26_04_guest_are_arenas(self):
+        # #2890: node 3's Bun in final-8h-10 (kernel 7.0), from the 22:15:56
+        # memory.jsonl row's top mappings: two full arena heaps and one in
+        # use up to 20 MiB, each a 2 MiB mapping on the 64 MiB boundary
+        # followed by the rest. The awk counted all three as other memory.
+        values = checker.parse_inventory(self.breakdown([
+            ("bd5e86e00000", "bd5e8e600000", "rw-p", "[heap]", 119660),
+            ("f8e2a4000000", "f8e2a4200000", "rw-p", "", 2048),
+            ("f8e2a4200000", "f8e2a5600000", "rw-p", "", 20252),
+            ("f8e2a5600000", "f8e2a8000000", "---p", "", 0),
+            ("f8e2ac000000", "f8e2ac200000", "rw-p", "", 2048),
+            ("f8e2ac200000", "f8e2b0000000", "rw-p", "", 63488),
+            ("f8e2b5d0b000", "f8e2b5d0c000", "---p", "", 0),
+            ("f8e2b5d0c000", "f8e2b650c000", "rw-p", "", 4244),
+            ("f8e2c0000000", "f8e2c0200000", "rw-p", "", 2048),
+            ("f8e2c0200000", "f8e2c4000000", "rw-p", "", 63488),
+            ("f8e2c4000000", "f8e2c4100000", "rw-p", "", 500),    # a large malloc's own mmap
+        ], threads=159))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (153372, 3))
+        self.assertEqual(number("bun_mem_heap_kb"), 119660)
+        self.assertEqual((number("bun_mem_stack_kb"), number("bun_mem_stacks")), (4244, 1))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 500)
+        self.assertEqual(values["bun_mem_top"], ["bd5e86e00000 119660 heap", "f8e2ac200000 63488 arena",
+                                                 "f8e2c0200000 63488 arena", "f8e2a4200000 20252 arena",
+                                                 "f8e2b5d0c000 4244 stack"])
+
+    def test_a_split_run_that_is_not_a_whole_arena_heap_stays_other(self):
+        # Aligned and contiguous, but neither 64 MiB in all nor ended by an
+        # aligned reserve: a run of large mallocs, not an arena.
+        values = checker.parse_inventory(self.breakdown([
+            ("7f4000000000", "7f4000200000", "rw-p", "", 2048),
+            ("7f4000200000", "7f4001000000", "rw-p", "", 1000),
+            ("7f4001000000", "7f4001010000", "r--p", "/usr/lib/libz.so", 8),
+            ("7f5000000000", "7f5000200000", "rw-p", "", 2048),
+            ("7f5000200000", "7f5005000000", "rw-p", "", 3000),    # runs past the boundary
+        ]))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (0, 0))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 8096)
 
     def test_glibc_named_mappings_are_classified_by_name(self):
         values = checker.parse_inventory(self.breakdown([

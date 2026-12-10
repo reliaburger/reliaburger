@@ -2287,7 +2287,7 @@ def completed_execution(evidence, metadata, events, job_report):
                  BASELINE_ITEM: min(count("baseline", verdict="ok"), 1),
                  WALK_ITEM: min(count("upgrade:upgrade", verdict="ok"), count("upgrade:rollback", verdict="ok"),
                                 count("upgrade:settle", verdict="settled")),
-                 PULSE_ITEM: count("pulse", verdict="ok"),
+                 PULSE_ITEM: pulse_reports(evidence, events)[0],
                  EXPORT_ITEM: count("storage:offline-export", verdict="ok")}
     phases = {event.get("phase", "") for event in events}
     for phase in phases | set(SLOT_FAULTS) | set(SPECIALS):
@@ -2303,6 +2303,28 @@ def completed_execution(evidence, metadata, events, job_report):
     completed[DRAIN_ITEM] = 1 if drained else 0
     completed[QUIET_ITEM] = quiet_tails(events)
     return completed
+
+
+def pulse_reports(evidence, events):
+    """(completed, failed) catalogue pulses (#2889). A pulse completes when it
+    left a parseable `relish test` report with at least one result, whatever
+    its verdict: one that ran and found a bug is a failure, not missing
+    coverage. A pulse that exited with no report stays missing."""
+    completed = failed = 0
+    for event in events:
+        if event.get("phase") != "pulse" or not event.get("detail"):
+            continue
+        try:
+            report = json.loads((Path(evidence) / "snapshots" / Path(str(event["detail"])).name).read_text())
+        except (OSError, ValueError):
+            continue
+        total = report.get("total") if isinstance(report, dict) else None
+        if type(total) is not int or total <= 0:
+            continue
+        completed += 1
+        if event.get("verdict") != "ok":
+            failed += 1
+    return completed, failed
 
 
 def quiet_tails(events):
@@ -2632,7 +2654,8 @@ def render(evidence, record):
               "What the run completed, from its events and kept bytes, against what its schedule owes. "
               "A fault counts once it was injected and the cluster settled after it.", "",
               "| Item | Required | Completed | Verdict |", "|---|---|---|---|"]
-    lines += [f"| {item} | {need} | {done} | "
+    pulses_failed = pulse_reports(evidence, events)[1]
+    lines += [f"| {item} | {need} | {done}{f' ({pulses_failed} failed)' if item == PULSE_ITEM and pulses_failed else ''} | "
               f"{inventory_verdict(item, need, done, probation_items, skipped)} |"
               for item, need, done in inventory]
     lines.append("")

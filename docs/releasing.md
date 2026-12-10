@@ -1978,7 +1978,10 @@ the real `curl … | sh` install against it on every host we advertise.
    ([#1061](https://github.com/reliaburger/reliaburger/issues/1061)): every
    upgrade walk the schedule owes (to the soak build, back and settled), every
    fault kind and node fault injected and settled, every special (quorum loss
-   with quorum back), every catalogue pulse and offline export, the app
+   with quorum back), every catalogue pulse (one that left a `relish test`
+   report counts, passed or failed: a failed pulse is a failure, shown
+   beside the count, not missing coverage,
+   [#2889](https://github.com/reliaburger/reliaburger/issues/2889)) and offline export, the app
    workloads settled at the baseline, the quiet tail with nothing injected,
    walked or stopped in it, the job campaign drained after it, and the `candidate.json` bytes this run downloaded hashing to
    `--qualified-digest`. The checker counts these from the run's events and
@@ -2022,7 +2025,10 @@ the real `curl … | sh` install against it on every host we advertise.
    anonymous mapping that starts on a 64 MiB boundary and is either 64 MiB
    long or followed directly by a `---p` reserve ending on the next
    boundary, since 64-bit glibc reserves each arena heap as 64 MiB aligned
-   to 64 MiB. A thread stack is `[stack]`, or a read-write anonymous mapping
+   to 64 MiB. The part in use may come as several contiguous read-write
+   mappings (the 26.04 guests' kernel 7.0 splits off the first 2 MiB), and
+   such a run counts as one arena heap under the same rule
+   ([#2890](https://github.com/reliaburger/reliaburger/issues/2890)). A thread stack is `[stack]`, or a read-write anonymous mapping
    directly after a `---p` guard of 64 KiB or less that doesn't end on a
    64 MiB boundary. Each sample is a line per node in `memory.jsonl` in the
    evidence directory, and the record's "Bun memory by kind" section tables
