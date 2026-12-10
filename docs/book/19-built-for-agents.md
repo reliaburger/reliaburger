@@ -1924,7 +1924,9 @@ every command's schema to its command's default, so the next one that
 outgrows it fails there, not in an agent's context window. It did, the day
 it merged: leases and proposals added about 4 KiB of error codes and
 command names to the envelope, taking `schema status` to 33.6 KB, and the
-budget went to 40 KiB.
+budget went to 40 KiB. It happened again when the 0.4.0 branches were put
+together: each fitted on its own, but between them they took
+`schema status` to 41.2 KB, and the budget went to 44 KiB.
 
 ### `relish apps` and `relish nodes`
 

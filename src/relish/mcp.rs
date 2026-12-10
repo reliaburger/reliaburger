@@ -82,7 +82,7 @@ pub struct McpOptions {
 
     /// Every tool's budget in bytes when a call names none, and the default
     /// its schema advertises: 8192 when left out, at least 1024 and at most
-    /// 131072. 0 gives each tool its command's own default (24576, 40960
+    /// 131072. 0 gives each tool its command's own default (24576, 45056
     /// for schema). No call gets more than 131072,
     /// whatever it asks for.
     #[arg(long, value_name = "BYTES", value_parser = parse_server_max_bytes)]
