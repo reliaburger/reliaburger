@@ -1531,6 +1531,12 @@
   },
   {
     "source": "tests/owned_runc.rs",
+    "function": "runc_exec_of_commands_that_exit_at_once_never_hangs",
+    "binary": "reliaburger::owned_runc",
+    "test": "runc_exec_of_commands_that_exit_at_once_never_hangs"
+  },
+  {
+    "source": "tests/owned_runc.rs",
     "function": "runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
     "binary": "reliaburger::owned_runc",
     "test": "runc_container_paused_by_smoker_takes_its_stop_signal_at_once"

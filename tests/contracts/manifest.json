@@ -3670,6 +3670,33 @@
       ]
     },
     {
+      "id": "issue-2881-legacy-oci-owned_runc-runc_exec_of_commands_that_exit_at_once_never_hangs",
+      "issue": 2881,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-runc_exec_of_commands_that_exit_at_once_never_hangs",
+          "binary": "reliaburger::owned_runc",
+          "test": "runc_exec_of_commands_that_exit_at_once_never_hangs",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2041-legacy-oci-owned_runc-runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
       "issue": 2041,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",

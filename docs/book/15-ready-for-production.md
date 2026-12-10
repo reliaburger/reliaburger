@@ -5755,6 +5755,57 @@ Linux test checks it follows a shell's child as well, since `runc exec` runs
 its command as a grandchild. We still can't make an exec wedge on purpose,
 so the exec reading stays a reading until the next one tells us where.
 
+### The zombie under runc
+
+The next one did tell us. Four soaks in December logged this line, each
+with a different command ([#2881](https://github.com/reliaburger/reliaburger/issues/2881)):
+
+```text
+exec-w6MlrT: running `runc … exec -- … sh -c wget …` (gate handed over):
+pid 43601 (runc) S futex_do_wait, pid 43756 (sh) Z
+```
+
+`Z` is a zombie: a process that has exited and waits for its parent to
+collect its exit status. The command had finished. Its parent, `runc exec`,
+just never collected it, so it never returned either, and 30 s later the
+node relay told `relish test` that the *node* hadn't answered.
+
+`runc exec` reaps its command when `SIGCHLD` arrives. Since 1.3.0 runc
+registers for its signals on a background goroutine, to save a few
+milliseconds of start-up, and a command that exits before that registration
+lands loses its `SIGCHLD` for good. runc then waits for a signal that has
+already come and gone ([runc#5208](https://github.com/opencontainers/runc/issues/5208),
+fixed in 1.3.6 and 1.4.2). Ubuntu 24.04 ships runc 1.3.4, and a command
+that answers in a millisecond, `redis-cli` or `wget` against a closed port,
+is the one that wins the race. That's why it was about one exec in
+thousands, and why it never happened on demand.
+
+We can't fix runc, and we shouldn't make every node install its own. What
+the exec helper can do is notice. It's runc's parent, so it can list runc's
+children in `/proc/<pid>/task/*/children`, and a direct child that's still a
+zombie two seconds later is a missed exit, since runc reaps at once when it
+hears. The kernel even keeps the zombie's wait status in field 52 of
+`/proc/<pid>/stat`, so the helper knows how the command ended without being
+its parent. It kills runc and records that status instead of runc's own
+death by `SIGKILL`. The output was already through: runc's copying runs
+apart from its signal loop. The helper only does this when its command is
+a foreground `runc exec`, since any other program may leave a child
+unreaped on purpose. While it watches, it looks every 250 ms, because the
+command's exit wakes runc, not the helper.
+
+The relay got a better message too. An exec's node answers once the
+command ends, so a relayed exec that runs out of time now says "exec in
+peer__fw-second-0 on node rb-3 didn't finish within 30 s", not that the
+node didn't answer.
+
+`an_exec_whose_runc_misses_the_commands_exit_answers_with_that_exit` stands
+in a shell script called `runc` that never reaps: it backgrounds a command
+that exits with 3 and then becomes `sleep 60`, which never calls `wait`.
+The exec answers in a few seconds with exit 3 and the command's output.
+`runc_exec_of_commands_that_exit_at_once_never_hangs` (`make test-linux`)
+runs `true` and `sh -c 'exit 0'` 200 times through real runc, each bounded
+well under the relay's 30 s.
+
 ### The first round of a wait
 
 For 0.3.4 we went over #2128 once more, this time asking whether the image

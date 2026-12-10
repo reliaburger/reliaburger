@@ -979,6 +979,52 @@ async fn a_workload_that_exits_on_its_own_still_started() {
     started.unwrap();
 }
 
+/// A command that exits at once is where runc 1.3.0–1.3.5 can miss its
+/// `SIGCHLD` and hang with the command a zombie (#2881, runc#5208). Two
+/// hundred of them in a row each answer, with exit 0, well inside the
+/// relay's 30 s: on a fixed runc because runc reaps, and on an affected
+/// one because the owner sees the zombie and answers for it.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_exec_of_commands_that_exit_at_once_never_hangs() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    runtime
+        .create(&id, &spec(root.path(), "exec /bin/busybox sleep 600"))
+        .await
+        .unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    let commands: [&[&str]; 2] = [
+        &["/bin/busybox", "true"],
+        &["/bin/busybox", "sh", "-c", "exit 0"],
+    ];
+    let mut slowest = Duration::ZERO;
+    let mut failure = None;
+    for round in 0..200 {
+        let command: Vec<String> = commands[round % 2].iter().map(|s| s.to_string()).collect();
+        let started = std::time::Instant::now();
+        let answer =
+            tokio::time::timeout(Duration::from_secs(20), runtime.exec(&id, &command)).await;
+        slowest = slowest.max(started.elapsed());
+        match answer {
+            Ok(Ok(output)) if output.exit_code == 0 => {}
+            other => {
+                failure = Some(format!("round {round}: {other:?}"));
+                break;
+            }
+        }
+    }
+    runtime.kill(&id).await.unwrap();
+    assert_absent(root.path(), &id);
+    assert_eq!(failure, None);
+    assert!(
+        slowest < Duration::from_secs(10),
+        "slowest exec took {slowest:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
 async fn recovered_source_identity_belongs_to_the_container_not_its_launcher() {
