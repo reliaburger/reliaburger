@@ -38,8 +38,9 @@ the clock forward, which would otherwise use the budget up at once.
 
 The test runs the script with stub `curl` (bun never answers, or answers
 after `HEALTHY_AFTER` calls), `ip` (one global address, or none with
-`NO_ADDRESS`), `sleep` (each call moves the stand-in uptime 10 s on), `date`
-(each call jumps a day, like a clock syncing),
+`NO_ADDRESS`), `sleep` (each call moves the stand-in uptime 10 s on, once the
+check's background steps have returned or hung), `date` (each call jumps a
+day, like a clock syncing),
 `systemctl` (which logs its arguments; its reboot never returns with
 `REBOOT_HANGS`), `sync` (which never returns with `SYNC_HANGS`) and
 `journalctl`.
@@ -124,6 +125,34 @@ PREVIOUS = "reliaburger-os_2026.48.0.efi"
 # check's files open.
 HANG = 'echo $$ >> "$STUB_DIR/hung.pids"\nexec /bin/sleep 120 </dev/null >/dev/null 2>&1\n'
 
+# With START_LATE, a step takes half a second, in real time, to start, as
+# one can on a loaded host.
+START_LATE = '[ -z "${START_LATE:-}" ] || /bin/sleep 0.5\n'
+
+# Waits, in real time, until each step `bounded` runs in the background
+# has returned or hung. Those steps are the check's children, other than
+# this stub; one has hung once its command (its only child) is in
+# hung.pids. A step that has only just been forked, or whose command is
+# still running, hasn't settled. Gives up after 10 s, so a step that never
+# settles fails the test instead of holding it up.
+SETTLE = ('settled() {\n'
+          '    ps -A -o pid= -o ppid= -o stat= | awk -v check="$PPID" -v me="$$" \\\n'
+          '        -v hung="$(echo $(cat "$STUB_DIR/hung.pids" 2>/dev/null))" \'\n'
+          '        BEGIN { split(hung, h); for (i in h) is_hung[h[i]] = 1 }\n'
+          '        $3 ~ /^Z/ { next }\n'
+          '        $2 == check && $1 != me { step[$1] = 1 }\n'
+          '        { parent[$1] = $2 }\n'
+          '        END {\n'
+          '            for (p in parent) if (p in is_hung) done[parent[p]] = 1\n'
+          '            for (s in step) if (!(s in done)) exit 1\n'
+          '        }\'\n'
+          '}\n'
+          'tries=0\n'
+          'until settled || [ "$tries" -ge 200 ]; do\n'
+          '    /bin/sleep 0.05\n'
+          '    tries=$((tries + 1))\n'
+          'done\n')
+
 STUBS = {
     # Refused, until the HEALTHY_AFTER-th call if that's set.
     "curl": 'n=$(( $(cat "$STUB_DIR/curls" 2>/dev/null || echo 0) + 1 ))\n'
@@ -133,8 +162,12 @@ STUBS = {
     # A wall clock that jumps a day on every call: the check mustn't use it.
     "date": 'n=$(cat "$STUB_DIR/clock" 2>/dev/null || echo 1790000000)\n'
             'echo $((n + 86400)) > "$STUB_DIR/clock"\necho "$n"\n',
-    # Each wait moves the uptime on 10 s.
-    "sleep": 'read -r up _ < "$STUB_DIR/uptime"\n'
+    # Each wait moves the uptime on 10 s, once the check's background
+    # steps have settled. The 10 s go by at once here, so without that a
+    # step still starting on a loaded host would lose its whole bound and
+    # the check would go on without it (#2742, #2870).
+    "sleep": SETTLE +
+             'read -r up _ < "$STUB_DIR/uptime"\n'
              'echo "$((${up%.*} + 10)).25 0.00" > "$STUB_DIR/uptime"\n',
     # One global IPv4 address, unless NO_ADDRESS is set.
     "ip": '[ -n "${NO_ADDRESS:-}" ] && exit 0\n'
@@ -143,7 +176,7 @@ STUBS = {
     "systemctl": 'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
                  'case "$1" in reboot) [ -n "${REBOOT_HANGS:-}" ] || exit 0 ;; *) exit 0 ;; esac\n'
                  + HANG,
-    "sync": 'echo sync >> "$STUB_DIR/systemctl.log"\n'
+    "sync": START_LATE + 'echo sync >> "$STUB_DIR/systemctl.log"\n'
             '[ -n "${SYNC_HANGS:-}" ] || exit 0\n' + HANG,
     "journalctl": 'case "$*" in\n'
                   '  *reliaburger.service*) echo "bun: timed out waiting for replicated API credentials" ;;\n'
