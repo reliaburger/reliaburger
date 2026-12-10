@@ -104,7 +104,7 @@ Every `relish agent` command:
   success or failure;
 - never prompts, never opens a TUI and never reads stdin, so it runs the same
   in a script, a CI job or an agent's tool call;
-- stays within a byte budget, 24 KiB unless you pass `--max-bytes` (44 KiB
+- stays within a byte budget, 24 KiB unless you pass `--max-bytes` (40 KiB
   for `schema`);
 - exits with a code that says whether it answered, not what the answer was.
 

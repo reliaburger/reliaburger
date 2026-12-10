@@ -1894,11 +1894,13 @@ impl<T: JsonSchema> JsonSchema for Section<T> {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let header = generator.subschema_for::<SectionHeader>();
         let value = generator.subschema_for::<Option<T>>();
-        schemars::json_schema!({
-            "allOf": [header],
+        let mut schema = schemars::json_schema!({
             "properties": { "value": value },
-            "required": ["value"],
-        })
+        });
+        if let Some(reference) = header.get("$ref") {
+            schema.insert("$ref".to_string(), reference.clone());
+        }
+        schema
     }
     // schema_name and schema_id: one name per T
 }
@@ -1909,7 +1911,8 @@ bound is what lets the body call `subschema_for::<Option<T>>()`; without it
 the compiler wouldn't know `T` can describe itself. (Go's generics spell the
 same thing `[T JsonSchema]`.) The shared fields live in `SectionHeader`, a
 private struct that's never built: it exists so `#[derive(JsonSchema)]` can
-write their schema once, and every section points at it with a `$ref`.
+write their schema once, and every section points at it with a `$ref`
+(`header` is that reference, `{"$ref": "#/$defs/SectionHeader"}`).
 `inline_schema` returning `true` drops the per-section definition too, so
 `nodes` in the schema is just "a section header, plus a `value` that's a
 `NodesSection` or `null`".
@@ -1924,9 +1927,20 @@ every command's schema to its command's default, so the next one that
 outgrows it fails there, not in an agent's context window. It did, the day
 it merged: leases and proposals added about 4 KiB of error codes and
 command names to the envelope, taking `schema status` to 33.6 KB, and the
-budget went to 40 KiB. It happened again when the 0.4.0 branches were put
-together: each fitted on its own, but between them they took
-`schema status` to 41.2 KB, and the budget went to 44 KiB.
+budget went to 40 KiB.
+
+It failed again when the 0.4.0 branches were merged: each fitted on its
+own, but together they took `schema status` to 41.2 KB. This time the
+schema shrank instead. A doc comment on each variant of an enum makes
+schemars write a `oneOf` with a description per variant, so `Verdict`,
+`Mark`, `AppState` and `Source` now describe their values once, on the
+type, and their variants carry `//` comments, as the envelope's `Origin`
+already did. A section's schema sets `$ref` beside its `value`, which JSON
+Schema 2020-12 allows, instead of wrapping the reference in an `allOf`;
+the header requires `value` once (a `#[schemars(transform = ...)]` function
+adds it), so the fifteen sections don't each say so. And the longest
+descriptions lost the sentences that explained the code rather than the
+field. `schema status` came back to 38.6 KB, under the 40 KiB it had.
 
 ### `relish apps` and `relish nodes`
 

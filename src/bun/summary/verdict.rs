@@ -50,15 +50,18 @@ pub const HINTS: &[&str] = &[
     WTF_HINT,
 ];
 
-/// The cluster's verdict, worst last.
+/// The cluster's verdict: `healthy`, `degraded` (something needs looking
+/// at, and the cluster still serves) or `down` (the council lost its quorum
+/// or its leader: nothing can change).
+// `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Nothing needs looking at.
+    // Nothing needs looking at.
     Healthy,
-    /// Something needs looking at, and the cluster still serves.
+    // Something needs looking at, and the cluster still serves.
     Degraded,
-    /// The council lost its quorum or its leader: nothing can change.
+    // The council lost its quorum or its leader: nothing can change.
     Down,
 }
 
@@ -111,18 +114,20 @@ pub enum WtfCheck {
     },
 }
 
-/// How much one line of the screen needs attention.
+/// How much one line of the screen needs attention: `quiet`, `note` (worth
+/// knowing, not a problem), `problem` (the cluster is degraded) or `down`.
+// `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mark {
-    /// All is well.
+    // All is well.
     Quiet,
-    /// Worth knowing, not a problem: an upgrade running, a fault injected
-    /// on purpose.
+    // Worth knowing, not a problem: an upgrade running, a fault injected
+    // on purpose.
     Note,
-    /// A problem: the cluster is degraded.
+    // A problem: the cluster is degraded.
     Problem,
-    /// The cluster is down.
+    // The cluster is down.
     Down,
 }
 

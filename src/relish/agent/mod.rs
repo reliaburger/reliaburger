@@ -49,7 +49,7 @@ pub use envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, Exit
 #[derive(Debug, Clone, clap::Args)]
 pub struct AgentOptions {
     /// Largest answer to print, in bytes (at least 1024; by default 24576,
-    /// 45056 for `schema`). A bigger answer is
+    /// 40960 for `schema`). A bigger answer is
     /// trimmed, marked `truncated`, and says how to get the rest.
     // No clap default: the default depends on the command, so `None` means
     // "not given" and [`AgentOptions::max_bytes`] picks the command's.
@@ -623,18 +623,18 @@ mod tests {
     }
 
     #[test]
-    fn schema_defaults_to_44_kib_and_every_other_command_to_24() {
+    fn schema_defaults_to_40_kib_and_every_other_command_to_24() {
         use clap::ValueEnum;
         for &command in CommandName::value_variants() {
             let expected = match command {
-                CommandName::Schema => 44 * 1024,
+                CommandName::Schema => 40 * 1024,
                 _ => 24 * 1024,
             };
             assert_eq!(default_max_bytes(command), expected, "{command:?}");
         }
         assert_eq!(default_max_bytes(CommandName::Agent), 24 * 1024);
         assert_eq!(parse("agent guide").unwrap().max_bytes(), 24 * 1024);
-        assert_eq!(parse("agent schema status").unwrap().max_bytes(), 44 * 1024);
+        assert_eq!(parse("agent schema status").unwrap().max_bytes(), 40 * 1024);
         for line in [
             "agent version",
             "agent explain",
