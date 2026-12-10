@@ -5445,6 +5445,32 @@ check too: a test in the catalogue module reads each case file's source with
 scan in [Chapter 10](10-locking-it-down.md), it reads text, not types, so it
 only catches the spelling we know about. That's the one we keep writing.
 
+With the probe on the right node, the 8 h final for the next candidate showed
+what it had hidden. The same-namespace case failed with "an app in the
+target's namespace was blocked by allow_from", and failure 12 had the listed
+caller "could not reach the target". Both printed `wget: can't connect to
+remote host (…): Connection refused`. That isn't the firewall. The connect
+hook in `ebpf/onion_connect.bpf.c` answers a policy refusal with EPERM
+("Operation not permitted") and a VIP with no healthy backend routed yet with
+ECONNREFUSED (#2570). The case waited until the entry node's `resolve` called
+the target healthy, then probed once, 0.6 s later, while the caller's node
+was still installing the route
+([#2886](https://github.com/reliaburger/reliaburger/issues/2886)).
+
+BusyBox `wget` exits 1 for every failure, so the probe can't read its exit
+status. It reads the message instead: the errno's text follows `can't connect
+to remote host (VIP):`. `Outcome::of` sorts a probe's output into `Reached`,
+`Denied` (EPERM), `Refused` (ECONNREFUSED) and `Other`, and every probe now
+goes through `probe_until` with what it expects. A probe that expects to
+reach the target retries anything else until the case's deadline, denials
+included, because the hook also denies a namespaced caller a VIP its node
+hasn't heard of yet. A probe that expects a denial passes only on EPERM, and
+stops early only if it reaches the target. A refusal that lasts until the
+deadline fails with "was never denied with EPERM, so the firewall wasn't
+tested", and every failure message names the outcome it saw. Unit tests feed
+the classifier BusyBox's words for each errno and serve canned exec answers
+to check the retries.
+
 Reading the restart case closely turned up a second problem. Since stop
 became asynchronous, `stop` returns while the instance is still `stopping`.
 The case redeployed straight away, which Bun refuses for a workload that's

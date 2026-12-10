@@ -1333,6 +1333,13 @@ heals.
 - Leases and safety rails: [`src/testkit/lease.rs`](../src/testkit/lease.rs), [`src/testkit/safety.rs`](../src/testkit/safety.rs)
 - Proven against a real cluster: [`tests/relish_test_catalogue.rs`](../tests/relish_test_catalogue.rs)
 
+A case that probes the network from inside a container reads the errno, not
+just success or failure. The firewall cases' `wget` probe counts a denial
+only on EPERM ("Operation not permitted", the connect hook's policy
+refusal), and treats ECONNREFUSED ("Connection refused", no healthy backend
+routed on the caller's node yet) as not ready: it retries until the case's
+deadline, and the failure message names which one it saw (#2886).
+
 A case that fails or times out keeps its evidence: before its lease is
 released, the runner records the step it was in, its instances and their
 states, its deployments and recent events, as `failure_state` in the case's
