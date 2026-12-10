@@ -313,8 +313,9 @@ the written-out Prometheus URL, the rescoring):
 Pass totals: Reliaburger $1.64 + $0.74 (plus $0.19 for the refused
 first run), k3s $0.41 + $0.30 + $0.36.
 
-Two more product findings from the second Reliaburger run, both
-candidates for issues, not filed: **`relish fault clear ID` clears one
+Two more product findings from the second Reliaburger run, filed as
+[#2876](https://github.com/reliaburger/reliaburger/issues/2876) and
+[#2877](https://github.com/reliaburger/reliaburger/issues/2877): **`relish fault clear ID` clears one
 node's copy only** (fault ids are per node, and the delay stayed live on
 node-2 and node-3 after "cleared"); and a scoped token's `relish fault
 clear` with no target is refused as cluster-wide instead of meaning "every
@@ -334,7 +335,9 @@ What the smoke says, before any reading of results:
   namespace-scoped token ("requires cluster-wide authority"), so the
   agent couldn't check its own cleanup; `relish fault clear` asked for
   `--node` and `--acknowledge` it didn't expect; `relish status` takes no
-  `-n`. Candidates for issues, not filed.
+  `-n`. Filed as [#2844](https://github.com/reliaburger/reliaburger/issues/2844),
+  [#2877](https://github.com/reliaburger/reliaburger/issues/2877) and
+  [#2878](https://github.com/reliaburger/reliaburger/issues/2878), all fixed for 0.3.6.
 - **Scorer fixes from the smoke:** `curl -G --data-urlencode` is a read;
   any p99 past loadgen's 5 s timeout matches one in its records (web's
   log and a histogram say 9 to 10 s for the same minute); a p99 in the
