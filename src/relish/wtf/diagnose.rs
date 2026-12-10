@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::WTF_SCHEMA_VERSION;
 use super::model::{
@@ -925,6 +925,19 @@ fn unreachable_nodes(inputs: &WtfInputs) -> BTreeMap<String, Option<u64>> {
         .collect()
 }
 
+/// The members gossip calls dead: the cluster has given up on them.
+fn dead_nodes(inputs: &WtfInputs) -> BTreeSet<String> {
+    inputs
+        .cluster
+        .nodes
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|node| node.membership_state.eq_ignore_ascii_case("dead"))
+        .map(|node| node.node_id.clone())
+        .collect()
+}
+
 /// `replicas-unknown`: where an app's unseen replicas were last placed and
 /// since when their node can't be reached.
 fn replicas_unknown_finding(
@@ -990,6 +1003,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         return;
     };
     let unreachable = unreachable_nodes(inputs);
+    let dead = dead_nodes(inputs);
     let mut found = false;
     for app in apps
         .iter()
@@ -1025,7 +1039,18 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 strands: Vec::new(),
             });
         }
-        let running: u32 = app.running.values().sum();
+        // #2862: a dead node cut off from the cluster may still answer
+        // `wtf` directly and report the replica its own Bun restarted. The
+        // cluster has given up on that node, so the replica isn't one the
+        // app can count on.
+        let running_on = |node: &str| {
+            if dead.contains(node) {
+                0
+            } else {
+                app.running.get(node).copied().unwrap_or(0)
+            }
+        };
+        let running: u32 = app.running.keys().map(|node| running_on(node)).sum();
         if running >= app.desired_replicas {
             continue;
         }
@@ -1132,7 +1157,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         };
         let mut details = Vec::new();
         for (node, placed) in &app.placed {
-            let here = app.running.get(node).copied().unwrap_or(0);
+            let here = running_on(node);
             if here >= *placed {
                 continue;
             }
@@ -4898,6 +4923,37 @@ pub(super) mod tests {
                 .any(|finding| matches!(finding.id.as_str(), "unschedulable" | "under-replicated")),
             "it isn't a scheduling shortfall"
         );
+    }
+
+    /// #2862: a dead node whose agent still answers `wtf` directly, as one
+    /// cut off from the cluster by a partition or a node-kill fault does,
+    /// may report the replica running, because its own Bun restarted it.
+    /// The cluster has given up on that node, so the replica doesn't count:
+    /// the app is still unknown there, and the node strands it.
+    #[test]
+    fn a_replica_a_dead_node_reports_running_does_not_count() {
+        let mut inputs = ledger_on_a_dead_node(1);
+        let mut nodes = inputs.cluster.nodes.value().cloned().unwrap();
+        nodes[1].agent_reachable = true;
+        inputs.cluster.nodes = available(nodes);
+        let mut apps = inputs.applications.replicas.value().cloned().unwrap();
+        apps[0].running = BTreeMap::from([("node-3".to_string(), 1)]);
+        inputs.applications.replicas = available(apps);
+
+        let report = diagnose(&inputs);
+
+        let ids: Vec<&str> = report.warnings.iter().map(|f| f.id.as_str()).collect();
+        assert!(ids.contains(&"replicas-unknown"), "{report:#?}");
+        assert!(
+            !report.ok.iter().any(|ok| ok.id == "replicas"),
+            "an app on a dead node isn't running its desired replicas: {report:#?}"
+        );
+        let node_dead = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "node-dead")
+            .expect("the dead node is a finding");
+        assert_eq!(node_dead.strands, ["app.ledger/default"]);
     }
 
     /// A second replica with no node at all is a real shortfall, so the app

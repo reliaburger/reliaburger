@@ -2001,6 +2001,36 @@ and `awaiting_replacement`'s "lost until the scheduler places them" would
 contradict "may still run". A small `ALREADY_NAME_THE_NODE` list in
 `causes.rs` holds that exception.
 
+The test for that, `wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings`,
+then failed twice under load on the Studio (#2862), and the cause was in
+`wtf`, not the test. A node-kill fault closes the node's cluster transports
+and kills its containers, but its Bun keeps running. Bun saw the killed
+container exit and restarted it, as it would after a crash. `wtf` asks every
+member directly, so the dead node answered that the replica was running
+again, `check_replicas` counted it, and the app looked healthy: no
+`replicas-unknown`, so nothing for the node to strand. Unloaded, `wtf` looked
+before the restart; under load, after. A real partition can do the same: the
+operator's laptop may still reach a node the cluster has given up on. So
+`check_replicas` no longer counts a replica on a node gossip calls dead:
+
+```rust
+let running_on = |node: &str| {
+    if dead.contains(node) {
+        0
+    } else {
+        app.running.get(node).copied().unwrap_or(0)
+    }
+};
+let running: u32 = app.running.keys().map(|node| running_on(node)).sum();
+```
+
+`running_on` is a closure that borrows `dead` and `app`, so the shortfall
+sum and the per-node details further down ask the same question the same
+way. A suspect node still counts: gossip hasn't given up on it, and an answer
+from it is real evidence. The test now waits until the node is dead and its
+Bun has restarted the app before it asks `wtf`, so it takes the path load
+used to find, every time.
+
 The one new fact is the time. Gossip keeps an `Instant` for each member's
 last state change, but `Instant` is a monotonic clock with no meaning outside
 the process, as `relish apps`'s AGE column already taught us, and gossip
