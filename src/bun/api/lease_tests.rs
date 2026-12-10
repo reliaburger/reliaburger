@@ -64,7 +64,7 @@ async fn cluster(tag: &str) -> Cluster {
         ],
         None,
         crate::bun::readiness::ReadinessTracker::new(),
-        crate::bun::capabilities::StaticCapabilities::default(),
+        super::tests::lease_static_capabilities(),
         None,
         Some(Arc::clone(&events)),
         Some(Arc::clone(&council)),
@@ -549,5 +549,102 @@ async fn a_namespace_lease_fences_every_app_in_it() {
             .await
             .apps
             .contains_key(&crate::meat::AppId::new("web", "shop"))
+    );
+}
+
+/// Only an apply carrying the namespace's test lease writes to an
+/// `rbtest-*` namespace, so a scale or an env change there is refused
+/// with 409 before it does anything (#2873): no policy is judged, no
+/// image is bound and someone else's agent lease isn't broken for a
+/// write that commit would refuse anyway.
+#[tokio::test]
+async fn a_scale_or_env_change_in_a_test_lease_namespace_is_refused_up_front() {
+    let cluster = cluster("lease-test-namespace").await;
+    let (status, body) = cluster
+        .post(
+            "/v1/test/leases",
+            &cluster.alice,
+            r#"{"ttl_seconds":60}"#.into(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let lease: crate::testkit::lease::TestLease = serde_json::from_value(body).unwrap();
+    let manifest = format!(
+        "[app.web]\nimage = \"test:v1\"\nreplicas = 2\nnamespace = \"{}\"\n\
+         [app.web.env]\nPOOL_SIZE = \"5\"\n",
+        lease.namespace
+    );
+    let request = axum::http::Request::post("/v1/apply")
+        .header("x-reliaburger-test-lease", lease.lease_id.as_str());
+    let (status, body) = cluster.send(request, &cluster.alice, manifest).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let web = crate::meat::AppId::new("web", &lease.namespace);
+    assert!(
+        cluster
+            .council
+            .desired_state()
+            .await
+            .apps
+            .contains_key(&web),
+        "{body}"
+    );
+    let target = format!(
+        r#"{{"kind":"app","namespace":"{}","app":"web"}}"#,
+        lease.namespace
+    );
+    let (status, body) = cluster.take(&cluster.holmes, &target, "watching").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let last_before = cluster
+        .log
+        .query(AuditFilter::default())
+        .await
+        .unwrap()
+        .iter()
+        .map(|record| record.sequence)
+        .max();
+
+    for (uri, change) in [
+        (
+            format!("/v1/scale/web/{}", lease.namespace),
+            r#"{"replicas":5}"#,
+        ),
+        (
+            format!("/v1/env/web/{}", lease.namespace),
+            r#"{"set":{"POOL_SIZE":"12"}}"#,
+        ),
+    ] {
+        let (status, body) = cluster
+            .post_breaking(&uri, &cluster.alice, change.to_string(), true)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("test lease")),
+            "{uri}: {body}"
+        );
+    }
+
+    let desired = cluster.council.desired_state().await;
+    assert_eq!(
+        desired.apps[&web].replicas,
+        crate::config::Replicas::Fixed(2)
+    );
+    assert_eq!(desired.apps[&web].env["POOL_SIZE"].as_str(), "5");
+    assert_eq!(
+        desired.agent_leases.leases.len(),
+        1,
+        "the agent lease stands"
+    );
+    let records_after = cluster.log.query(AuditFilter::default()).await.unwrap();
+    let new: Vec<&str> = records_after
+        .iter()
+        .filter(|record| Some(record.sequence) > last_before)
+        .map(|record| record.action.as_str())
+        .collect();
+    assert!(
+        new.iter()
+            .all(|action| !action.starts_with("policy.") && *action != "lease.broken"),
+        "{new:?}"
     );
 }

@@ -340,6 +340,9 @@ pub(super) struct SpecChangeCaller {
 /// scope and `[permission]` action, in its own handler, where the
 /// route-matrix tests look for them; an app GitOps manages needs `force`.
 ///
+/// A test lease namespace (`rbtest-*`) is refused with 409 before anything
+/// else: only an apply carrying its lease may change an app there.
+///
 /// The read and the write both happen on the leader, in this one request,
 /// so the change lands on the spec the leader holds and not on a copy the
 /// caller fetched earlier. A follower forwards the request whole.
@@ -358,6 +361,20 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
         binder,
         headers,
     } = caller;
+    // Only an apply carrying the namespace's test lease writes to a test
+    // namespace, and the council refuses anything else when it commits.
+    // Refuse here, as `apply_handler` does, so a doomed change judges no
+    // policy, binds no image and breaks no agent lease first (#2873).
+    if crate::testkit::lease::valid_test_namespace(&namespace) {
+        return change_refused(
+            StatusCode::CONFLICT,
+            format!(
+                "{} can't change an app in test lease namespace {namespace}: only an apply \
+                 with its x-reliaburger-test-lease changes it",
+                change.verb
+            ),
+        );
+    }
     // Parsed after the checks above, so a caller who may not change the
     // app learns that, not what's wrong with their body.
     let request: R = match serde_json::from_str(&body) {

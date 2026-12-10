@@ -595,7 +595,9 @@ overall verdict, then `DEGRADED`, then `UNKNOWN`.
 service discovery, deployments, health checks, secrets and config, firewall,
 workload identity, ingress, volumes, process workloads, jobs, the image
 registry and cluster coordination. Each case runs in its own leased `rbtest-*`
-namespace and cleans up after itself. While the council changes leader, the
+namespace and cleans up after itself. Only an apply carrying that case's
+lease changes an app in its namespace: anything else, `relish scale` and
+`relish set env` included, is refused with 409 before it starts. While the council changes leader, the
 server refuses new leases with a 503 "retry shortly"; the runner asks again
 for up to 30 seconds before it gives up on the case. The image-registry cases
 do the same with the registry: a push the registry refuses with 503, because
