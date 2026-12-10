@@ -1,0 +1,462 @@
+//! Streaming inference traffic through Wrapper (#1215).
+//!
+//! A model endpoint can think for a minute before its first token, pause
+//! between tokens, take a request body far larger than the ingress buffers,
+//! and be abandoned by its client half-way through a generation. Each test
+//! here drives one of those through a real proxy on loopback.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::response::Response;
+use futures_util::StreamExt;
+use reliaburger::config::app::IngressSpec;
+use reliaburger::onion::{service_id::ServiceId, service_map::ServiceMap, types::BackendInstance};
+use reliaburger::wrapper::{proxy::bind_proxy, routing::RoutingTable, types::WrapperConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+/// Ingress settings for `web.test` with the two #1215 knobs.
+fn ingress(idle_timeout: Option<&str>, max_request_body: Option<&str>) -> IngressSpec {
+    IngressSpec {
+        host: "web.test".into(),
+        path: None,
+        tls: None,
+        websocket: None,
+        rate_limit_rps: None,
+        rate_limit_burst: None,
+        idle_timeout: idle_timeout.map(str::to_string),
+        max_request_body: max_request_body.map(str::to_string),
+    }
+}
+
+/// Serve `web.test` from one loopback backend on `port`, and return the
+/// proxy's base URL.
+async fn proxy(port: u16, spec: IngressSpec, config: WrapperConfig) -> (String, CancellationToken) {
+    let mut services = ServiceMap::new();
+    services.register_app("web", "default", port, None).unwrap();
+    services
+        .add_backend(
+            &ServiceId::new("default", "web"),
+            BackendInstance {
+                instance_id: "default__web-0".into(),
+                node_ip: std::net::Ipv4Addr::LOCALHOST,
+                host_port: port,
+                healthy: true,
+                local: false,
+            },
+        )
+        .unwrap();
+    let mut routes = RoutingTable::new();
+    routes
+        .rebuild(
+            &services,
+            &std::collections::HashMap::from([(("default".into(), "web".into()), spec)]),
+        )
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    let bound = bind_proxy(
+        WrapperConfig {
+            http_port: 0,
+            https_port: 0,
+            ..config
+        },
+        Arc::new(tokio::sync::RwLock::new(routes)),
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+    let url = format!("http://127.0.0.1:{}/", bound.http_addr.port());
+    tokio::spawn(async move { bound.serve().await.ok() });
+    (url, shutdown)
+}
+
+/// Serve an axum router on a loopback port.
+async fn backend(app: axum::Router) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+    port
+}
+
+/// A backend that waits `delay` before it sends anything at all.
+async fn slow_first_byte(delay: Duration) -> u16 {
+    backend(axum::Router::new().route(
+        "/",
+        axum::routing::get(move || async move {
+            tokio::time::sleep(delay).await;
+            "first token"
+        }),
+    ))
+    .await
+}
+
+// The issue's case is a 90-second first token against a 30-second default.
+// The ratio is what matters, so the test scales it down: a 1.5-second wait
+// against a 3-second and a 1-second idle timeout.
+
+#[tokio::test]
+async fn a_slow_first_byte_arrives_when_the_route_waits_long_enough() {
+    let port = slow_first_byte(Duration::from_millis(1500)).await;
+    let (url, shutdown) = proxy(port, ingress(Some("3s"), None), WrapperConfig::default()).await;
+    let response = reqwest::Client::new()
+        .get(url)
+        .header("host", "web.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "first token");
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_slow_first_byte_is_a_gateway_timeout_when_the_route_gives_up_first() {
+    let port = slow_first_byte(Duration::from_millis(1500)).await;
+    let (url, shutdown) = proxy(port, ingress(Some("1s"), None), WrapperConfig::default()).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .get(url)
+        .header("host", "web.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 504);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "the proxy waited for the backend instead of its own idle timeout"
+    );
+    shutdown.cancel();
+}
+
+/// A pause between tokens longer than the route's idle timeout cuts the
+/// stream; a shorter one doesn't.
+#[tokio::test]
+async fn a_pause_between_chunks_is_bounded_by_the_route_idle_timeout() {
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(|| async {
+            let stream = futures_util::stream::iter([500u64, 1500]).then(|pause| async move {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                Ok::<_, std::io::Error>(format!("data: after {pause} ms\n\n"))
+            });
+            Body::from_stream(stream)
+        }),
+    );
+    let port = backend(app).await;
+    let (url, shutdown) = proxy(port, ingress(Some("1s"), None), WrapperConfig::default()).await;
+    let mut response = reqwest::Client::new()
+        .get(url)
+        .header("host", "web.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.chunk().await.unwrap().unwrap(),
+        "data: after 500 ms\n\n"
+    );
+    assert!(
+        response.chunk().await.is_err(),
+        "a 1.5 s pause outlived a 1 s idle timeout"
+    );
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn server_sent_events_reach_the_client_as_they_are_sent() {
+    // The test hands the backend each event, and only sends the next once
+    // the client has the last one. A proxy that buffered the response would
+    // deadlock here: the client would wait for an event the backend hasn't
+    // been given.
+    let (events, receiver) = tokio::sync::mpsc::channel::<&'static str>(1);
+    let receiver = Arc::new(tokio::sync::Mutex::new(Some(receiver)));
+    let app = axum::Router::new().route(
+        "/events",
+        axum::routing::get(move || {
+            let receiver = Arc::clone(&receiver);
+            async move {
+                let receiver = receiver.lock().await.take().unwrap();
+                let stream = tokio_stream::wrappers::ReceiverStream::new(receiver)
+                    .map(Ok::<_, std::io::Error>);
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let port = backend(app).await;
+    let (url, shutdown) = proxy(port, ingress(None, None), WrapperConfig::default()).await;
+    let mut response = reqwest::Client::new()
+        .get(format!("{url}events"))
+        .header("host", "web.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    for event in ["data: one\n\n", "data: two\n\n", "data: three\n\n"] {
+        events.send(event).await.unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .expect("an event sent by the backend did not reach the client")
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk, event);
+    }
+    drop(events);
+    assert!(response.chunk().await.unwrap().is_none());
+    shutdown.cancel();
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[tokio::test]
+async fn a_large_request_body_streams_to_the_backend() {
+    // 50 MiB against a 4 MiB buffering budget: a proxy that held the body
+    // whole would answer 503. The operator allows 64 MiB bodies on the node
+    // and the route asks for all of it.
+    let received = Arc::new(AtomicUsize::new(0));
+    let (progress, mut seen) = tokio::sync::watch::channel(0usize);
+    let counter = Arc::clone(&received);
+    let app = axum::Router::new().route(
+        "/upload",
+        axum::routing::post(move |body: Body| async move {
+            let mut stream = body.into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                let total = counter.fetch_add(chunk.unwrap().len(), Ordering::SeqCst);
+                progress.send_replace(total);
+            }
+            counter.load(Ordering::SeqCst).to_string()
+        }),
+    );
+    let port = backend(app).await;
+    let (url, shutdown) = proxy(
+        port,
+        ingress(None, Some("64Mi")),
+        WrapperConfig {
+            max_request_body_bytes: 64 * MIB,
+            request_body_budget_bytes: 4 * MIB,
+            ..WrapperConfig::default()
+        },
+    )
+    .await;
+
+    // The client sends 4 MiB, then waits until the backend has seen 3 MiB
+    // before it sends the rest. A proxy that buffered the whole body would
+    // never pass anything on, and the wait would time out.
+    let (chunks, chunk_receiver) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let body = reqwest::Body::wrap_stream(
+        tokio_stream::wrappers::ReceiverStream::new(chunk_receiver).map(Ok::<_, std::io::Error>),
+    );
+    let request = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{url}upload"))
+            .header("host", "web.test")
+            .body(body)
+            .send(),
+    );
+    let piece = Bytes::from(vec![b'x'; MIB]);
+    for _ in 0..4 {
+        chunks.send(piece.clone()).await.unwrap();
+    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        seen.wait_for(|total| *total >= 3 * MIB),
+    )
+    .await
+    .expect("the backend saw nothing until the body was complete")
+    .unwrap();
+    for _ in 4..50 {
+        chunks.send(piece.clone()).await.unwrap();
+    }
+    drop(chunks);
+    let response = request.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), (50 * MIB).to_string());
+    shutdown.cancel();
+}
+
+/// An upload that says up front it is over the route's limit is refused
+/// before any of it is read.
+#[tokio::test]
+async fn a_declared_body_over_the_route_limit_is_refused_with_413() {
+    let port =
+        backend(axum::Router::new().route("/", axum::routing::post(|| async { "ok" }))).await;
+    let (url, shutdown) = proxy(port, ingress(None, Some("2Mi")), WrapperConfig::default()).await;
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("host", "web.test")
+        .body(vec![b'x'; 3 * MIB])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 413);
+    shutdown.cancel();
+}
+
+/// The node's `max_request_body_bytes` caps every route: a route can lower
+/// its limit but not raise it past what the operator allows (#1215, decided
+/// 9 Dec 2026).
+#[tokio::test]
+async fn a_route_cannot_raise_its_body_limit_past_the_node_cap() {
+    let port =
+        backend(axum::Router::new().route("/", axum::routing::post(|| async { "ok" }))).await;
+    let (url, shutdown) = proxy(
+        port,
+        ingress(None, Some("64Mi")),
+        WrapperConfig {
+            max_request_body_bytes: 2 * MIB,
+            ..WrapperConfig::default()
+        },
+    )
+    .await;
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("host", "web.test")
+        .body(vec![b'x'; 3 * MIB])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 413);
+    shutdown.cancel();
+}
+
+/// A chunked upload has no length to check up front. It is refused once
+/// it grows past the route's limit, even though it has started streaming.
+#[tokio::test]
+async fn a_streamed_body_that_grows_past_the_route_limit_is_refused_with_413() {
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(|body: Body| async move {
+            let mut stream = body.into_data_stream();
+            while let Some(Ok(_)) = stream.next().await {}
+            "the backend saw the end of the body"
+        }),
+    );
+    let port = backend(app).await;
+    let (url, shutdown) = proxy(port, ingress(None, Some("2Mi")), WrapperConfig::default()).await;
+    // 64 KiB pieces, ending with the one that crosses the limit, so the
+    // client has written its whole body when the refusal comes back.
+    let pieces = (2 * MIB) / (64 * 1024) + 1;
+    let stream = futures_util::stream::iter(0..pieces)
+        .map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 64 * 1024])));
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("host", "web.test")
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 413);
+    shutdown.cancel();
+}
+
+/// Read one HTTP/1.1 request head off a raw socket.
+async fn request_head(socket: &mut tokio::net::TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    String::from_utf8(head).unwrap()
+}
+
+/// Wait until the peer closes `socket`, reading and dropping anything it
+/// sends. True if it closed within `limit`.
+async fn closes_within(socket: &mut tokio::net::TcpStream, limit: Duration) -> bool {
+    let mut buffer = [0u8; 1024];
+    tokio::time::timeout(limit, async {
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// What the raw backend does once it has the proxy's request.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Nothing: a model still working out its first token.
+    Nothing,
+    /// A chunked response head and one chunk, then nothing more.
+    FirstChunk,
+}
+
+/// A raw backend that answers one request as `answer` says, then reports
+/// on `closed` whether the proxy closed the upstream connection.
+async fn abandoned_backend(answer: Answer) -> (u16, tokio::sync::oneshot::Receiver<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (closed, report) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        request_head(&mut socket).await;
+        if let Answer::FirstChunk = answer {
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(b"d\r\ndata: one\n\n\r\n").await.unwrap();
+        }
+        let _ = closed.send(closes_within(&mut socket, Duration::from_secs(5)).await);
+    });
+    (port, report)
+}
+
+/// The client's side of an abandoned request: send it, read as far as
+/// `answer` lets it, and hang up.
+async fn abandon(url: &str, answer: Answer) {
+    let address = url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: web.test\r\n\r\n")
+        .await
+        .unwrap();
+    match answer {
+        // Give the proxy time to send the request on before hanging up.
+        Answer::Nothing => tokio::time::sleep(Duration::from_millis(300)).await,
+        Answer::FirstChunk => {
+            let mut seen = Vec::new();
+            while !String::from_utf8_lossy(&seen).contains("data: one") {
+                let mut buffer = [0u8; 256];
+                let n = client.read(&mut buffer).await.unwrap();
+                assert!(n > 0, "the proxy closed before the first event");
+                seen.extend_from_slice(&buffer[..n]);
+            }
+        }
+    }
+    drop(client);
+}
+
+#[tokio::test]
+async fn a_client_that_hangs_up_before_the_first_byte_closes_the_upstream_request() {
+    let (port, closed) = abandoned_backend(Answer::Nothing).await;
+    let (url, shutdown) = proxy(port, ingress(Some("1h"), None), WrapperConfig::default()).await;
+    abandon(&url, Answer::Nothing).await;
+    assert!(
+        closed.await.unwrap(),
+        "the upstream request outlived its client"
+    );
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_client_that_hangs_up_mid_stream_closes_the_upstream_request() {
+    let (port, closed) = abandoned_backend(Answer::FirstChunk).await;
+    let (url, shutdown) = proxy(port, ingress(Some("1h"), None), WrapperConfig::default()).await;
+    abandon(&url, Answer::FirstChunk).await;
+    assert!(
+        closed.await.unwrap(),
+        "the upstream stream outlived its client"
+    );
+    shutdown.cancel();
+}

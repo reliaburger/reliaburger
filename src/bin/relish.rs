@@ -1014,7 +1014,8 @@ enum Command {
         #[arg(long)]
         namespace: Option<String>,
     },
-    /// Show ingress routing table.
+    /// Show the ingress routing table as the answering node serves it,
+    /// with each route's request body limit there.
     Routes,
     /// Inject faults for chaos testing (Smoker).
     Fault {

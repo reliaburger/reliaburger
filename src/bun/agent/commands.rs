@@ -1334,7 +1334,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             AgentCommand::Routes { response } => {
                 let table = self.routing_table.read().await;
-                let _ = response.send(table.list_routes());
+                let _ = response.send(table.list_routes(self.ingress_body_cap));
             }
             AgentCommand::SignImage {
                 submission,

@@ -163,6 +163,8 @@ impl TestScenario {
                 },
                 total_backends: 2,
                 websocket: true,
+                body_limit: Some(10 * 1024 * 1024),
+                max_request_body: None,
             });
             data.jobs.push(NodeTagged {
                 node: "node-1".into(),

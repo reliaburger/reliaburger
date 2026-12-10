@@ -72,6 +72,7 @@ mod ingress_connection_lifetime;
 mod ingress_file_reload;
 mod ingress_route_tls;
 mod ingress_sessions;
+mod ingress_streaming;
 mod issue_forms;
 mod live_node_identity;
 mod log_export;

@@ -55,6 +55,8 @@ fn routes(entries: &[(&str, &str)]) -> Arc<RwLock<RoutingTable>> {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
     }

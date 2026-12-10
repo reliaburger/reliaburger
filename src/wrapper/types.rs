@@ -173,6 +173,15 @@ pub struct RouteInfo {
     pub healthy_backends: usize,
     pub total_backends: usize,
     pub websocket: bool,
+    /// The largest request body the answering node accepts on this route,
+    /// in bytes: the route's `max_request_body` cut to the node's
+    /// `[ingress] max_request_body_bytes`. `None` when that node doesn't
+    /// serve ingress. Nodes can set different caps, so this is per node.
+    #[serde(default)]
+    pub body_limit: Option<u64>,
+    /// The `max_request_body` the route asks for, in bytes, if it sets one.
+    #[serde(default)]
+    pub max_request_body: Option<u64>,
 }
 
 #[cfg(test)]

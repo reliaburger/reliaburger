@@ -528,6 +528,8 @@ async fn ingress_websocket_stays_open_past_the_idle_deadline() {
                     websocket: Some(true),
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             )]),
         )

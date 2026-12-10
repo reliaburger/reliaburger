@@ -1947,6 +1947,8 @@ fn apply_ingress(app: &mut AppSpec, resource: &str, ing: &Ingress, report: &mut 
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 });
             }
         }

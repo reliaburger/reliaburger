@@ -2365,7 +2365,7 @@ impl std::fmt::Display for RouteTable {
         }
         writeln!(
             f,
-            "{:<30} {:<10} {:<15} {:<12} {:<6}",
+            "{:<30} {:<10} {:<15} {:<12} {:<6} BODY",
             "HOST", "PATH", "APP", "BACKENDS", "WS"
         )?;
         for r in &self.0 {
@@ -2373,11 +2373,29 @@ impl std::fmt::Display for RouteTable {
             let ws = if r.websocket { "yes" } else { "no" };
             writeln!(
                 f,
-                "{:<30} {:<10} {:<15} {:<12} {:<6}",
-                r.host, r.path, r.app_name, backends, ws
+                "{:<30} {:<10} {:<15} {:<12} {:<6} {}",
+                r.host,
+                r.path,
+                r.app_name,
+                backends,
+                ws,
+                describe_body_limit(r)
             )?;
         }
         Ok(())
+    }
+}
+
+/// A route's body limit on the answering node, with what the route asked
+/// for when the node's cap cut it down; `-` when the node serves no
+/// ingress.
+fn describe_body_limit(route: &crate::wrapper::types::RouteInfo) -> String {
+    match (route.body_limit, route.max_request_body) {
+        (None, _) => "-".to_string(),
+        (Some(limit), Some(asked)) if asked > limit => {
+            format!("{} (asks {})", format_memory(limit), format_memory(asked))
+        }
+        (Some(limit), _) => format_memory(limit),
     }
 }
 
@@ -7384,6 +7402,46 @@ spec:
         );
     }
 
+    /// #1215: `relish routes` shows each route's body limit on the node
+    /// that answered, and what the route asked for when the node's cap cut
+    /// it down.
+    #[test]
+    fn routes_show_the_body_limit_and_a_clamp() {
+        let route = |host: &str, body_limit, max_request_body| crate::wrapper::types::RouteInfo {
+            host: host.to_string(),
+            path: "/".to_string(),
+            app_name: "web".to_string(),
+            namespace: "default".to_string(),
+            healthy_backends: 1,
+            total_backends: 1,
+            websocket: false,
+            body_limit,
+            max_request_body,
+        };
+        let mib = 1024 * 1024;
+        let table = RouteTable(vec![
+            route("llm.example.com", Some(10 * mib), Some(256 * mib)),
+            route("small.example.com", Some(2 * mib), Some(2 * mib)),
+            route("off.example.com", None, None),
+        ])
+        .to_string();
+        assert!(table.lines().next().unwrap().contains("BODY"), "{table}");
+        let line = |host: &str| {
+            table
+                .lines()
+                .find(|l| l.starts_with(host))
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            line("llm.example.com").contains("10.0 MiB (asks 256.0 MiB)"),
+            "{table}"
+        );
+        assert!(line("small.example.com").contains("2.0 MiB"), "{table}");
+        assert!(!line("small.example.com").contains("asks"), "{table}");
+        assert!(line("off.example.com").trim_end().ends_with('-'), "{table}");
+    }
+
     #[test]
     fn routes_as_json_are_the_list_of_routes() {
         let routes = RouteTable(vec![crate::wrapper::types::RouteInfo {
@@ -7394,6 +7452,8 @@ spec:
             healthy_backends: 2,
             total_backends: 3,
             websocket: true,
+            body_limit: Some(10 * 1024 * 1024),
+            max_request_body: Some(256 * 1024 * 1024),
         }]);
         insta::assert_snapshot!(format_output(&routes, OutputFormat::Json).unwrap());
         assert_eq!(

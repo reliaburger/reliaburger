@@ -74,7 +74,7 @@ https_port = 443
 
 Each listener spawns a tokio task per accepted connection. Drain coordination doesn't track connections. It counts requests per backend instance: `SharedDrains` (`src/wrapper/draining.rs`) is a drain tracker behind an `Arc<Mutex<_>>`, and each request captures its primary backend's count under the routing table's read lock, so a drain started under the write lock can't miss it. A plain request captures only once its body has arrived, under a second read of the table: a slow upload holds no drain open (#2381). A failover candidate is captured only when the request moves on to it, which releases the one before, so a drain on a candidate the request never tried neither waits for it nor cancels it (#2469). That late capture happens outside the lock; a candidate withdrawn in between refuses the connection and the request moves on.
 
-Every accepted connection gets the deadlines in `sesame::connection::ConnectionTimeouts::PRODUCTION`, shared with Bun's API and registry listeners: a 10 s TLS handshake (`tls_handshake_timeout`), 75 s for the first request byte and for each HTTP/1 request head (which also closes idle keep-alive connections), HTTP/2 pings every 30 s with a 20 s ack deadline, a 300 s write-stall limit for responses and WebSockets nobody reads, and TCP keepalive (60 s idle, 15 s probes). A quiet WebSocket is never closed for being idle; only a stalled write ends it. A proxied HTTP response is different: both upstream HTTP clients abort after 30 s without a byte from the backend, before the response head (the client gets 502) or between body chunks (the client's body ends with an error). A response that keeps sending, a server-sent event every few seconds say, has no total lifetime. The 30 s is fixed today; #1215 plans to make it configurable per route. The ingress handler adds three limits of its own on request bodies, which it buffers whole so it can replay one against a failover backend: a body over `max_request_body_bytes` (10 MiB) gets 413, a body that sends nothing for `request_body_idle` (30 s) gets 408, and every body being buffered shares `request_body_budget_bytes` (256 MiB, counted in KiB on a semaphore), so a request whose declared body won't fit gets 503 before any of it is read (#2381). The API and registry listeners set no body deadline: they stream long uploads. TLS connections still retire after one hour. The stream wrappers that enforce the first-byte, write-stall and lifetime limits forward the socket's vectored writes (`is_write_vectored`, `poll_write_vectored`): without them Hyper copies every response body into a per-connection write buffer that it never shrinks, so each idle keep-alive connection kept the capacity of its largest answer (#892).
+Every accepted connection gets the deadlines in `sesame::connection::ConnectionTimeouts::PRODUCTION`, shared with Bun's API and registry listeners: a 10 s TLS handshake (`tls_handshake_timeout`), 75 s for the first request byte and for each HTTP/1 request head (which also closes idle keep-alive connections), HTTP/2 pings every 30 s with a 20 s ack deadline, a 300 s write-stall limit for responses and WebSockets nobody reads, and TCP keepalive (60 s idle, 15 s probes). A quiet WebSocket is never closed for being idle; only a stalled write ends it. A proxied HTTP response is different: the proxy gives up on a backend that sends nothing for the route's `idle_timeout` (`PathRoute::idle_timeout`, default `DEFAULT_IDLE_TIMEOUT` = 60 s, at most `MAX_IDLE_TIMEOUT` = 1 h), before the response head (the client gets 504) or between body chunks (the client's body ends with an error). Neither upstream client has a read timeout of its own: `send_within_idle` races the send against the idle clock, restarting it at each streamed request-body chunk, and `guarded_body_stream` times each `next()` on the response (#1215). A response that keeps sending, a server-sent event every few seconds say, has no total lifetime, and each chunk is written to the client as it arrives. The ingress handler adds three limits of its own on request bodies. `read_request_body` holds at most the first `REQUEST_BODY_BUFFER_BYTES` (1 MiB): a body that ends within it is forwarded whole and can be replayed against a failover backend, and a longer one becomes a `StreamingBody` that sends that prefix and then the rest as it arrives. A body over the route's limit gets 413: `PathRoute::body_limit` is the route's `max_request_body`, never more than the node's `max_request_body_bytes` (10 MiB), which is also the limit of a route that sets none. Each node has its own `[ingress]` section, so the leader can't check a route against every node's ceiling at apply; the node clamps, and when the agent rebuilds its routing table, `RoutingTable::take_new_body_clamps` names each route newly clamped and the agent records a `deploy` warning event for it, once per route and limit. `RouteInfo` carries the effective `body_limit` and the route's `max_request_body`, so `relish routes` shows the clamp on the node that answers; seeing every node's at once would need each node to report its cap, which nothing does today. The 413 comes up front from its `Content-Length` or as soon as a streamed body grows past it; a body that sends nothing for `request_body_idle` (30 s) gets 408; and the bytes buffered share `request_body_budget_bytes` (256 MiB, counted in KiB on a semaphore), so a request whose declared body won't fit gets 503 before any of it is read (#2381). A streamed body's 413 or 408 is found inside the upstream request; `BodyProgress` records it so the client gets that status, not a 502. A client that hangs up drops the handler (before the response head) or the response body (after it), and either drop closes the upstream connection, so an abandoned generation stops at the backend. The API and registry listeners set no body deadline: they stream long uploads. TLS connections still retire after one hour. The stream wrappers that enforce the first-byte, write-stall and lifetime limits forward the socket's vectored writes (`is_write_vectored`, `poll_write_vectored`): without them Hyper copies every response body into a per-connection write buffer that it never shrinks, so each idle keep-alive connection kept the capacity of its largest answer (#892).
 
 ```
                     ┌─────────────────────────────────────────────┐
@@ -124,7 +124,7 @@ Wrapper's health information comes from two sources:
 
    A sweep probes up to 32 backends at once (`PROBE_CONCURRENCY`, with `buffer_unordered`), so backends that never answer cost one timeout per 32 of them, not one each (#2448). With thousands of backends a sweep can still take (B / 32) × timeout in the worst case. The loop applies a sweep's verdicts together: it checks under the read lock whether any verdict changes a backend (`RoutingTable::health_differs`), and takes the write lock once per sweep only when one does. A verdict applies only to the same `(instance_id, address)` pair it probed, so a late result can't judge a replaced endpoint.
 
-When all backends in a pool are unhealthy (per either signal), Wrapper returns `502 Bad Gateway`. Upstream **retry/failover of a single request** is now implemented for connect failures: `do_proxy` selects a primary plus up to two distinct candidates and retries on `reqwest::Error::is_connect()` (a connection that never established, so replay is side-effect-free). A 5xx is a completed send and is returned as-is, never replayed. A request sent on a pooled keep-alive connection that the backend had already closed (the send fails with an incomplete message or a reset, before any response head) is retried once on the same backend over a fresh, unpooled connection (`ProxyState::fresh_client`), but only when replay is safe: the method is idempotent (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`, `TRACE`), or the request has a body that the HTTP client never began reading. The body is passed as a one-chunk stream that sets a flag on first poll, so a `POST` whose body was streamed is never replayed and answers 502. To make the race rare, the upstream pool drops idle connections after 50 s (`UPSTREAM_POOL_IDLE_TIMEOUT`), under nginx's 60 s and Go's 90 s keep-alive defaults (#322).
+When all backends in a pool are unhealthy (per either signal), Wrapper returns `502 Bad Gateway`. Upstream **retry/failover of a single request** is now implemented for connect failures: `do_proxy` selects a primary plus up to two distinct candidates and retries on `reqwest::Error::is_connect()` (a connection that never established, so replay is side-effect-free). A 5xx is a completed send and is returned as-is, never replayed. A request sent on a pooled keep-alive connection that the backend had already closed (the send fails with an incomplete message or a reset, before any response head) is retried once on the same backend over a fresh, unpooled connection (`ProxyState::fresh_client`), but only when replay is safe: the method is idempotent (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`, `TRACE`), or the request has a body that the HTTP client never began reading. The body is passed as a one-chunk stream that sets a flag on first poll, so a `POST` whose body was streamed is never replayed and answers 502. A body over 1 MiB is streamed from the client, so no attempt after the first that read it can send it again: it sits in a shared slot that the first poll empties, and a connect failure fails over or a closed pooled connection retries only while the slot is full (`UpstreamBody::can_fail_over`, `can_resend`, #1215). To make the race rare, the upstream pool drops idle connections after 50 s (`UPSTREAM_POOL_IDLE_TIMEOUT`), under nginx's 60 s and Go's 90 s keep-alive defaults (#322).
 
 ### 3.4 TLS Certificate Management
 
@@ -828,9 +828,10 @@ max_open_connections = 32768
 # client's next connection is dropped (#2383). Default: 16.
 max_tls_handshakes_per_source = 16
 
-# Largest request body forwarded (413 past it), and the bytes every body
-# being buffered may hold between them (503 past it) (#2381).
-# Defaults: 10 MiB and 256 MiB.
+# Largest request body forwarded on a route that sets no
+# `max_request_body`, and the most any route's may be (413 past it), and the bytes the bodies being read may
+# hold between them (503 past it); each holds at most its first MiB, and
+# the rest streams (#2381, #1215). Defaults: 10 MiB and 256 MiB.
 max_request_body_bytes = 10485760
 request_body_budget_bytes = 268435456
 
@@ -886,6 +887,17 @@ websocket = false
 # rate_limit_rps = 100
 # rate_limit_burst = 200
 
+# How long the backend may send nothing, before its response head or
+# between body chunks (#1215). Default: 60s, at most 1h. A model route that
+# thinks for a minute before its first token sets minutes here.
+idle_timeout = "60s"
+
+# Largest request body (413 past it). Default: the node's
+# `max_request_body_bytes`, which is also its ceiling: a node clamps a larger
+# value and records a warning event. Bodies over 1 MiB stream, so the node
+# setting can be large.
+# max_request_body = "256Mi"
+
 [app.web.deploy]
 # Drain timeout for this app during rolling deploys. Default: 30s.
 drain_timeout = "30s"
@@ -898,6 +910,7 @@ Wrapper validates ingress configuration at deploy time:
 - **Duplicate host/path:** If two apps declare the same `(host, path)` combination, the deploy is rejected with a clear error message.
 - **Unsupported TLS mode:** `relish apply` and `relish lint` refuse `auto` and unknown values (`validate_app` calls `wrapper::routing::validate_ingress`, the same check the rebuild runs). Supported values are `cluster`, `explicit`, `acme`, and the plain-HTTP aliases. An `acme` route's host must be a DNS name, and `relish apply` refuses one while the cluster has no ACME settings (§5.3).
 - **Rate limit:** `rate_limit_rps = 0`, `rate_limit_burst = 0`, and a rate too large to double into the default burst are refused the same way.
+- **Idle timeout and body limit:** an `idle_timeout` that is zero, over an hour or not a whole number of seconds, minutes or hours, and a `max_request_body` that is zero or not a byte size, are refused the same way.
 - **Invalid hostname:** Hostnames are validated against RFC 952 (alphanumeric, hyphens, dots, no wildcards in v1).
 - **Path format:** Paths must start with `/` and not contain query strings or fragments.
 
@@ -1079,7 +1092,21 @@ Routing table rebuilds (triggered by service map changes) are O(n) where n is th
 | Per-IP isolation | Two clients at different IPs. One exceeds the limit. Verify the other is unaffected. |
 | Bucket garbage collection | Send requests from 10,000 unique IPs. Wait 5 minutes. Verify memory is reclaimed. |
 
-### 10.5 WebSocket
+### 10.5 Streaming (#1215)
+
+`tests/suite/ingress_streaming.rs` runs each against a real proxy on loopback:
+
+| Test Case | Method |
+|---|---|
+| Slow first byte | A backend waits 1.5 s before answering. A route with `idle_timeout = "3s"` gets the answer; one with `"1s"` gets 504 in under 1.5 s. (The issue's 90 s against 30 s, scaled down.) |
+| Pause between chunks | A 1.5 s pause between two chunks cuts a stream on a 1 s route. |
+| Server-sent events | The test hands the backend one event at a time and waits for the client to get it before sending the next, so a buffering proxy deadlocks. |
+| Large streamed upload | 50 MiB through a route with a 64 MiB limit on a node that allows 64 MiB, with a 4 MiB node budget; the backend must see 3 MiB before the client sends past its fourth. |
+| 413 over the route limit | A declared 3 MiB body and a chunked body that grows past 2 MiB both get 413 on a `2Mi` route. |
+| Node cap | A route asking for `64Mi` on a node whose `max_request_body_bytes` is 2 MiB refuses a 3 MiB body with 413. |
+| Client disconnect | A raw backend reports whether the proxy closed its connection after the client hung up, before the first byte and mid-stream. |
+
+### 10.6 WebSocket
 
 | Test Case | Method |
 |---|---|

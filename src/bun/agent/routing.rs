@@ -706,11 +706,49 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // but is not evidence that those older requests have drained.
         let mut table = self.routing_table.write().await;
         table.replace(candidate);
+        let clamps = self.new_body_clamps(&mut table);
+        drop(table);
+        self.report_body_clamps(clamps).await;
         self.cluster_catalog = catalog;
         self.cluster_catalog_generation = Some(generation);
         self.cluster_ingress_configs = cluster_ingress;
         self.service_map_tx.send_replace(merged);
         Ok(())
+    }
+
+    /// The routes newly asking for a larger request body than this node
+    /// allows, if its ingress is enabled.
+    fn new_body_clamps(
+        &self,
+        table: &mut crate::wrapper::routing::RoutingTable,
+    ) -> Vec<crate::wrapper::routing::BodyLimitClamp> {
+        match self.ingress_body_cap {
+            Some(cap) => table.take_new_body_clamps(cap),
+            None => Vec::new(),
+        }
+    }
+
+    /// Record a warning event for each route the node clamps to its body
+    /// cap, so a tenant whose uploads get 413 early can see why (#1215).
+    async fn report_body_clamps(&self, clamps: Vec<crate::wrapper::routing::BodyLimitClamp>) {
+        for clamp in clamps {
+            let message = format!(
+                "ingress route {host} asks for max_request_body {requested} bytes, over this \
+                 node's [ingress] max_request_body_bytes of {cap}; bodies over {cap} bytes get 413 here",
+                host = clamp.host,
+                requested = clamp.requested,
+                cap = clamp.node_cap,
+            );
+            crate::diag!("wrapper: {}/{}: {message}", clamp.namespace, clamp.app_name);
+            self.record_event(
+                crate::bun::events::EventKind::Deploy,
+                crate::bun::events::EventSeverity::Warning,
+                Some(clamp.app_name),
+                Some(clamp.namespace),
+                message,
+            )
+            .await;
+        }
     }
 
     pub(super) fn merged_service_map(&self) -> crate::onion::service_map::ServiceMap {
@@ -777,7 +815,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Err(e) = table.rebuild(&merged, &ingress) {
             crate::diag!("wrapper: ingress routing rebuild rejected some routes: {e}");
         }
+        let clamps = self.new_body_clamps(&mut table);
         drop(table);
+        self.report_body_clamps(clamps).await;
 
         // Retain the latest view even before the first DNS subscriber attaches.
         self.service_map_tx.send_replace(merged);

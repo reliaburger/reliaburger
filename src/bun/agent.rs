@@ -1123,6 +1123,9 @@ pub struct BunAgent<G: Grill> {
     /// Retirement's reads of a network reference, likewise (#387).
     network_reference_reads:
         off_loop_work::OffLoopWork<Option<crate::grill::runc_intent::NetworkReference>>,
+    /// This node's `[ingress] max_request_body_bytes`, when its ingress is
+    /// enabled: the most any route's `max_request_body` gets here (#1215).
+    ingress_body_cap: Option<u64>,
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
@@ -1329,6 +1332,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             namespace_firewall_stale: false,
             off_loop_work: off_loop_work::OffLoopWork::default(),
             network_reference_reads: off_loop_work::OffLoopWork::default(),
+            ingress_body_cap: None,
             egress_resolving: None,
             adopted_apps: adopted_placements::AdoptedApps::new(),
         }
@@ -1506,6 +1510,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             namespace_firewall_stale: false,
             off_loop_work: off_loop_work::OffLoopWork::default(),
             network_reference_reads: off_loop_work::OffLoopWork::default(),
+            ingress_body_cap: None,
             egress_resolving: None,
             adopted_apps: adopted_placements::AdoptedApps::new(),
         }
@@ -1730,6 +1735,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// shared host firewall (`with_cluster` enables it by default on Linux).
     pub fn set_perimeter_enabled(&mut self, enabled: bool) {
         self.perimeter_config.enabled = enabled;
+    }
+
+    /// Set this node's `[ingress] max_request_body_bytes`. A route asking for
+    /// a larger `max_request_body` is then reported with a warning event
+    /// when the routing table is rebuilt; the proxy serves it with the cap.
+    pub fn set_ingress_body_cap(&mut self, cap: u64) {
+        self.ingress_body_cap = Some(cap);
     }
 
     /// Construct after startup retirement, sharing the agent's exact runtime.
