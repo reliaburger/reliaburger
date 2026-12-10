@@ -490,17 +490,18 @@ async fn unsetting_a_key_that_isnt_set_succeeds() {
     );
 }
 
-/// A key longer than [`super::env::MAX_KEY_BYTES`], or more keys in one
-/// change than [`super::env::MAX_KEYS`], is refused.
+/// A key longer than [`crate::config::env_change::MAX_KEY_BYTES`], or more keys in one
+/// change than [`crate::config::env_change::MAX_KEYS`], is refused.
 #[tokio::test]
 async fn oversized_changes_are_refused() {
     let cluster = cluster("env-limits").await;
     cluster.apply(WEB).await;
-    let long_key = "K".repeat(super::env::MAX_KEY_BYTES + 1);
-    let too_many: serde_json::Map<String, serde_json::Value> = (0..=super::env::MAX_KEYS)
+    let long_key = "K".repeat(crate::config::env_change::MAX_KEY_BYTES + 1);
+    let too_many: serde_json::Map<String, serde_json::Value> = (0
+        ..=crate::config::env_change::MAX_KEYS)
         .map(|index| (format!("K{index}"), serde_json::json!("1")))
         .collect();
-    let long_value = "v".repeat(super::env::MAX_VALUE_BYTES + 1);
+    let long_value = "v".repeat(crate::config::env_change::MAX_VALUE_BYTES + 1);
     for body in [
         serde_json::json!({ "set": { long_key: "1" } }),
         serde_json::json!({ "set": too_many }),
@@ -566,7 +567,11 @@ async fn an_agent_token_is_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.contains("relish agent propose"), "{body}");
+    // The hint is the exact command, so an agent needn't guess the kind.
+    assert!(
+        body.contains("relish agent propose set-env web KEY=VALUE --namespace shop --reason"),
+        "{body}"
+    );
     // The same token's apply is refused the same way.
     let (status, _) = post(agent.plaintext, "/v1/apply", WEB.to_string()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

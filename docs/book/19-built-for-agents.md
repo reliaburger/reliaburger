@@ -9474,6 +9474,70 @@ single instance on purpose today, and doing it would mean per-instance
 state on the nodes. An agent that wants one instance gone has `relish fault`
 with a person, or a restart of the app.
 
+### One setting, proposed
+
+0.3.6 gave people `relish set env web POOL_SIZE=12` (chapter 7), and the
+issue that asked for it (#2858) asked for the agent's half too: `relish
+agent propose set-env web POOL_SIZE=12 --namespace shop --reason "..."`. An
+agent token that calls `set env` directly gets the usual 403, and since
+this release the refusal names that exact command, app and namespace
+filled in, rather than only `relish agent propose`.
+
+`set_env` is the ninth kind and the plainest. Its `after` is the stored
+spec with the env changed, so everything above (the diff, the blast
+radius, staleness, undo) comes for free. Three things needed care.
+
+**One set of limits.** `relish set env` refuses a key that's empty, over
+256 bytes or holds `=` or NUL, a value over 128 KiB or holding NUL, more
+than 100 keys, and a key both set and unset. A proposal must refuse the
+same changes, or an agent could propose one that the person's command
+would have refused. So the check moved out of the env route into
+[`src/config/env_change.rs`](../../src/config/env_change.rs), as
+`EnvChange`, which both use: the route's request body *is* an `EnvChange`
+(`type EnvRequest = EnvChange;`, a type alias, which in Rust is only a
+second name for the same type), and the proposal builder makes one from
+the request's `set` and `unset` and calls the same `check` and `apply_to`.
+The `[redacted]` placeholder, which a spec read shows in place of a secret,
+is refused too: written back, it would replace the secret it stands for.
+
+The proposal request grew a field whose type has no JSON Schema:
+`set: BTreeMap<String, EnvValue>`. `EnvValue` writes its own serde code
+(a plain string, `ENC[AGE:...]` ciphertext or a `PROVIDER[...]`
+reference, all strings on the wire), so deriving a schema for it would
+describe an enum nobody sends. One attribute tells the schema derive what
+the field looks like instead:
+
+```rust
+#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+#[schemars(with = "BTreeMap<String, String>")]
+pub set: BTreeMap<String, crate::config::EnvValue>,
+```
+
+Attributes like these are read by the derive macros (`Serialize`,
+`JsonSchema`) at compile time; each macro looks only at its own
+(`serde(...)`, `schemars(...)`) and ignores the rest.
+
+**No value on show.** A proposal's diff already goes through the spec
+read's redaction rule (#2861), so `env.DB_PASSWORD` reads `(secret)` while
+`env.POOL_SIZE` reads `12`. The summary names keys only: "Change the
+environment of shop/web: set DB_PASSWORD, POOL_SIZE." The audit records and
+the event stream carry the summary and never the spec, so the value stays
+in the council, beside the app's other env.
+
+**Who may run code on the host.** An env change on a process app decides
+what runs on the host: `LD_PRELOAD` alone does. `relish set env` asks such
+a caller for the `host-exec` permission as well as `deploy`, as `relish
+apply` does. A proposal has two people in it, and the one whose rights
+matter is the one who makes it happen, so approval asks the approver
+(`authorise_proposal_workloads` in
+[`src/bun/api/proposals.rs`](../../src/bun/api/proposals.rs)), and
+creation asks the author, as the ingress-host rule already did. Writing
+that test showed the same gap in proposed applies: an agent could propose
+an `exec` app and a person whose permission block grants only `deploy`
+could approve it. The check covers both kinds; the others write a spec
+that was already there (scale, stop, restart, rollback, cancel, undo), or
+none.
+
 ### The seam for the gym
 
 The gym scores a scenario from the CLI and the audit log alone: the

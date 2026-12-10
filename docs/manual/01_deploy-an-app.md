@@ -846,7 +846,9 @@ token with the `deploy` permission on the app, since new env means new
 instances. An app that runs on the host (`exec`, `script`, a host path or a
 runtime knob) needs `host-exec` too, as applying it does: its env reaches a
 host process, where `LD_PRELOAD` alone runs code. An agent token is refused,
-as it is for `apply`; it proposes instead. An agent's lease on the app
+as it is for `apply`, and the refusal names the command it can run instead,
+`relish agent propose set-env web KEY=VALUE --namespace shop --reason WHY`,
+which you then approve with `relish proposal approve`. An agent's lease on the app
 refuses the change unless you pass `--break-lease`, and policies judge the
 changed spec as they judge an apply. It's audited as `app.env_changed`, with `env_set` and
 `env_unset` listing the keys, so `relish audit` and `relish timeline --app

@@ -451,13 +451,13 @@ relish agent propose scale web --namespace shop --replicas 5 --reason "p99 over 
 ```
 
 Also `apply FILE`, `rollback`, `stop`, `delete`, `restart APP` (replaces
-every instance through its health checks; can't be undone),
-`cancel-deploy APP` (back to the last spec that finished rolling out) and
-`clear-fault ID` (a Smoker fault on an app, from `relish fault list`, with
-`--node` if two nodes hold that id; can't be undone). `--dry-run` stores
-nothing. The cluster writes the summary, diff, blast radius and `undo`
-command; for instances it starts, the blast radius has the scheduler's
-forecast (`new_nodes_forecast`, and `unplaced_forecast` it can't place).
+every instance, health-checked; can't be undone), `cancel-deploy APP` (back
+to the last released spec), `set-env APP KEY=VALUE... [--unset KEY]` (as
+`relish set env`; secrets read `(secret)`) and `clear-fault ID` (an app's
+Smoker fault from `relish fault list`, `--node` if two nodes hold that id;
+can't be undone). `--dry-run` stores nothing. The cluster writes the
+summary, diff, blast radius and `undo`; it forecasts where new instances go
+(`new_nodes_forecast`, `unplaced_forecast`).
 Proposing leases each app until it's decided. `stale`: the app changed, or
 the blast radius grew (a new node) before approval; propose again.
 `guardrail` (exit `4`): a policy refused it. A policy may

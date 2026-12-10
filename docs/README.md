@@ -1183,7 +1183,7 @@ and redact evidence from the cluster, `--evidence -` reads standard input, and
 it; someone else's is `lease_held`, naming them; `relish lease` is the
 people's side, with `list` and `break`, and `context` lists every lease),
 `propose` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`,
-`cancel-deploy` or `clear-fault`, for a person to
+`cancel-deploy`, `set-env` or `clear-fault`, for a person to
 approve: an agent token, `relish token create --agent`, can't change anything
 directly; the cluster writes the summary, diff, blast radius (with the
 scheduler's forecast of where new instances go, and how many it can't

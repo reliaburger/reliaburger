@@ -431,13 +431,13 @@ person's write there, so if an agent sits on one, repeat your command with
 <pre><code class="language-sh">relish agent propose scale web --namespace shop --replicas 5 --reason "p99 over the SLO"
 </code></pre>
 <p>Also <code>apply FILE</code>, <code>rollback</code>, <code>stop</code>, <code>delete</code>, <code>restart APP</code> (replaces
-every instance through its health checks; can't be undone),
-<code>cancel-deploy APP</code> (back to the last spec that finished rolling out) and
-<code>clear-fault ID</code> (a Smoker fault on an app, from <code>relish fault list</code>, with
-<code>--node</code> if two nodes hold that id; can't be undone). <code>--dry-run</code> stores
-nothing. The cluster writes the summary, diff, blast radius and <code>undo</code>
-command; for instances it starts, the blast radius has the scheduler's
-forecast (<code>new_nodes_forecast</code>, and <code>unplaced_forecast</code> it can't place).
+every instance, health-checked; can't be undone), <code>cancel-deploy APP</code> (back
+to the last released spec), <code>set-env APP KEY=VALUE... [--unset KEY]</code> (as
+<code>relish set env</code>; secrets read <code>(secret)</code>) and <code>clear-fault ID</code> (an app's
+Smoker fault from <code>relish fault list</code>, <code>--node</code> if two nodes hold that id;
+can't be undone). <code>--dry-run</code> stores nothing. The cluster writes the
+summary, diff, blast radius and <code>undo</code>; it forecasts where new instances go
+(<code>new_nodes_forecast</code>, <code>unplaced_forecast</code>).
 Proposing leases each app until it's decided. <code>stale</code>: the app changed, or
 the blast radius grew (a new node) before approval; propose again.
 <code>guardrail</code> (exit <code>4</code>): a policy refused it. A policy may

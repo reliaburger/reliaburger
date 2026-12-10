@@ -378,6 +378,10 @@ pub struct Compatibility {
 /// doesn't set it encodes as before; `PlacementSpec` refuses unknown fields,
 /// so an older node can't read one that does, and this release's state bump
 /// already keeps an older node out of the cluster.
+/// A `set_env` proposal kind (#2858): `ProposalKind::SetEnv` in council
+/// state, and `RequestKind::SetEnv` with the request's `set` and `unset` on
+/// `POST /v1/proposals`. An older node can't read the kind; this release's
+/// state bump already keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

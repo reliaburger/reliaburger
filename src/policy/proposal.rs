@@ -31,7 +31,7 @@ use crate::meat::AppId;
 #[serde(deny_unknown_fields)]
 pub struct ProposalFacts {
     /// `apply`, `scale`, `rollback`, `stop`, `delete`, `restart`, `cancel_deploy`,
-    /// `clear_fault` or `undo`.
+    /// `set_env`, `clear_fault` or `undo`.
     pub kind: String,
     /// The one namespace every touched app is in.
     pub namespace: String,
