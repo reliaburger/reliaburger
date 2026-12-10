@@ -391,6 +391,11 @@ pub struct AppsSection {
     /// The worst apps, worst first, at most [`SUMMARY_LIST_MAX`]; only
     /// apps that aren't running or stopped.
     pub worst: Vec<AppBrief>,
+    /// The one namespace these apps were confined to
+    /// (`GET /v1/cluster/summary?namespace=NS`, `relish status -n NS`,
+    /// #2878); `None` for every namespace the caller may see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// One app in a line.
@@ -647,6 +652,10 @@ pub struct FaultBrief {
     /// Why it was injected: `--reason`, or a scenario step's description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The injection it's a copy of, `node/id`: copies of one injection on
+    /// several nodes count once (#2876). `None` for a node fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<String>,
 }
 
 /// Alerts firing now.
@@ -1499,7 +1508,15 @@ fn logs_section(shares: &[NodeSummary]) -> LogsSection {
 }
 
 fn faults_section(shares: &[NodeSummary]) -> FaultsSection {
-    let mut faults: Vec<FaultBrief> = shares.iter().flat_map(|s| s.faults.clone()).collect();
+    let mut faults: Vec<FaultBrief> = Vec::new();
+    for fault in shares.iter().flat_map(|s| &s.faults) {
+        // One injection on several nodes is one fault (#2876).
+        let seen = fault.injection.is_some()
+            && faults.iter().any(|kept| kept.injection == fault.injection);
+        if !seen {
+            faults.push(fault.clone());
+        }
+    }
     let active = count(faults.len());
     faults.sort_by(|a, b| {
         (a.remaining_seconds, &a.target, &a.kind).cmp(&(b.remaining_seconds, &b.target, &b.kind))
@@ -2509,6 +2526,7 @@ mod tests {
                 started_at_unix_secs: None,
                 duration_secs: None,
                 reason: None,
+                injection: None,
             })
             .collect();
         inputs.shares[1].alerts = (0..7).map(|index| format!("alert-{index}")).collect();
@@ -2519,6 +2537,32 @@ mod tests {
         assert_eq!(faults.soonest[0].target, "svc-7");
         let alerts = summary.alerts.value.unwrap();
         assert_eq!((alerts.firing, alerts.first.len()), (7, SUMMARY_LIST_MAX));
+    }
+
+    /// #2876: copies of one injection on several nodes count once.
+    #[test]
+    fn copies_of_one_injection_count_once_in_the_faults_line() {
+        let mut inputs = healthy();
+        let copy = FaultBrief {
+            kind: "delay 200ms".to_string(),
+            target: "db".to_string(),
+            namespace: Some("shop".to_string()),
+            remaining_seconds: 60,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injection: Some("node-1/3".to_string()),
+        };
+        inputs.shares[0].faults = vec![copy.clone()];
+        inputs.shares[1].faults = vec![
+            copy.clone(),
+            FaultBrief {
+                injection: Some("node-2/1".to_string()),
+                ..copy
+            },
+        ];
+        let faults = assemble(&inputs).faults.value.unwrap();
+        assert_eq!(faults.active, 2);
     }
 
     /// #2843: the faults line, which `relish status`, the TUI and the
@@ -2535,6 +2579,7 @@ mod tests {
             started_at_unix_secs: Some(NOW_MS / 1000 - 10 * 60),
             duration_secs: Some(30 * 60),
             reason: Some("game day".to_string()),
+            injection: None,
         }];
         let summary = assemble(&inputs);
         let line = verdict::section_lines(&summary)

@@ -515,6 +515,8 @@ fn fault_on(id: u64, service: &str, namespace: Option<&str>) -> crate::smoker::t
         injected_by: "test".to_string(),
         node: None,
         routed: Vec::new(),
+        injection: None,
+        nodes: Vec::new(),
     }
 }
 

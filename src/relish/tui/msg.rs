@@ -62,10 +62,11 @@ pub enum DataUpdate {
         to: u32,
         result: Result<(), ProviderError>,
     },
-    /// The answer to a kill from the Instances tab.
+    /// The answer to a kill from the Instances tab. Boxed, like the
+    /// summary: a fault summary is several hundred bytes.
     InstanceKilled {
         target: super::state::InstanceTarget,
-        result: Result<crate::smoker::types::FaultSummary, ProviderError>,
+        result: Result<Box<crate::smoker::types::FaultSummary>, ProviderError>,
     },
 }
 

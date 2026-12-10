@@ -895,6 +895,7 @@ async fn status_answers_while_a_fault_reads_its_targets() {
     tx.send(AgentCommand::InjectFault {
         reservation: None,
         replica_evidence: None,
+        injection: None,
         request: crate::smoker::types::FaultRequest {
             workload: Default::default(),
             task_index: None,

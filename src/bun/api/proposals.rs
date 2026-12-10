@@ -511,6 +511,7 @@ fn clear_fault_action(
                     node: Some(fault.node.clone()),
                     acknowledged: false,
                     proposal: Some(proposal.0),
+                    local: false,
                 }),
             )
             .await;

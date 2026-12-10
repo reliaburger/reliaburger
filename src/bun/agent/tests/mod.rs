@@ -12747,6 +12747,7 @@ async fn dns_fault_refuses_unknown_namespace_or_instance_scope_without_recording
             .handle_command(AgentCommand::InjectFault {
                 reservation: None,
                 replica_evidence: None,
+                injection: None,
                 request: crate::smoker::types::FaultRequest {
                     workload: Default::default(),
                     task_index: None,
@@ -12778,6 +12779,7 @@ async fn workload_fault_without_a_namespace_is_refused_before_recording() {
         .handle_command(AgentCommand::InjectFault {
             reservation: None,
             replica_evidence: None,
+            injection: None,
             request: crate::smoker::types::FaultRequest {
                 workload: Default::default(),
                 task_index: None,
@@ -12843,6 +12845,7 @@ async fn dns_fault_keeps_its_namespace_and_each_owner_until_clear() {
             .handle_command(AgentCommand::InjectFault {
                 reservation: None,
                 replica_evidence: None,
+                injection: None,
                 request: crate::smoker::types::FaultRequest {
                     workload: Default::default(),
                     task_index: None,
@@ -12923,6 +12926,7 @@ async fn node_fault_fence_reverses_before_acknowledging_and_blocks_late_activati
         .handle_command(AgentCommand::InjectFault {
             reservation: Some(Box::new(grant.clone())),
             replica_evidence: None,
+            injection: None,
             request: request.clone(),
             response,
         })
@@ -12938,6 +12942,7 @@ async fn node_fault_fence_reverses_before_acknowledging_and_blocks_late_activati
         .handle_command(AgentCommand::InjectFault {
             reservation: Some(Box::new(grant.clone())),
             replica_evidence: None,
+            injection: None,
             request: request.clone(),
             response,
         })
@@ -12951,6 +12956,7 @@ async fn node_fault_fence_reverses_before_acknowledging_and_blocks_late_activati
         .handle_command(AgentCommand::InjectFault {
             reservation: Some(Box::new(grant.clone())),
             replica_evidence: None,
+            injection: None,
             request,
             response,
         })
@@ -13000,6 +13006,7 @@ async fn clearing_a_reserved_node_fault_reports_its_reservation_until_fenced() {
         .handle_command(AgentCommand::InjectFault {
             reservation: Some(Box::new(grant.clone())),
             replica_evidence: None,
+            injection: None,
             request,
             response,
         })

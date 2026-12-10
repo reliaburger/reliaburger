@@ -573,9 +573,9 @@ Forwarding moves a request; it never adds authority.
 
 Fault ids stay node-local, so a routed fault comes back tagged with the node
 that holds it, and `relish fault clear 3` looks the id up in the cluster-wide
-listing to find its owner. A request that spreads over several owners creates
-one fault per owner and returns them together, so nothing you started is
-invisible to you.
+listing to find its owner. A request that spreads over several owners puts a
+copy on each, but it's still one fault with one id; we'll see how in
+[One injection, one id](#one-injection-one-id).
 
 The quickstart turns all of this on. A laptop cluster writes
 `safety_class = "development"` with `inject_workload_faults` and
@@ -809,6 +809,88 @@ more. Every node that clears records `fault.cleared-in-scope` with the ids
 it removed and their count. An unscoped token with no namespace still takes
 the old road, clearing every workload fault and recording
 `fault.cleared-all-workload`, so an operator's habits don't change.
+
+### One injection, one id
+
+The agent benchmark (#1679) found the next hole. Its "slow under load"
+scenario has Claude reproduce a slow checkout with
+`relish fault delay db 200ms`, find the bottleneck, then clean up. A delay
+on every caller lands on every node, and each node kept its own copy under
+its own local id. So `relish fault list` showed three faults with three ids,
+and the agent did the reasonable thing: it cleared the one it had been told
+about. The other two kept slowing `db` down on node 2 and node 3, and the
+benchmark marked the cleanup failed (#2876). One injection had become three
+things to remember, and nothing told you so.
+
+We could have made fault ids unique across the cluster. That means a
+counter everyone agrees on, which is the council's job, and a fault injected
+during a leader election would have to wait for one. Instead every copy
+after the first is stamped with the first copy's node and id:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InjectionId {
+    pub node: String,
+    pub id: u64,
+}
+```
+
+The node that routes the request applies the shares one after another.
+Once the first has an id, it knows the stamp, and it sends it with every
+later share as `?injection_node=node-1&injection_id=7` on the forwarded
+`POST /v1/fault`. The owner passes it to its agent, which records it on the
+rule. The first copy carries no stamp: it *is* the injection. Every fault
+therefore belongs to exactly one injection, its stamp or itself:
+
+```rust
+impl FaultSummary {
+    pub fn injection_on(&self, node: &str) -> InjectionId {
+        self.injection.clone().unwrap_or_else(|| InjectionId {
+            node: node.to_string(),
+            id: self.id,
+        })
+    }
+}
+```
+
+`unwrap_or_else` takes a closure rather than a value, so the fallback is only
+built when the stamp is missing. With `unwrap_or` the `InjectionId`, and its
+`String`, would be allocated every time and thrown away whenever there's a
+stamp. It's the same as Python's `d.get(k) or make()`, but without the
+eager evaluation.
+
+The rest follows from that key. `group_injections` folds a cluster-wide
+listing into one row per key, keeps the first copy's id and node, and fills
+in `nodes`. `relish fault list` prints that as a `NODES` column, `relish wtf`
+and `relish agent context` group their fault evidence the same way, and the
+`faults` line of `relish status` counts each injection once. A clear by id
+reads the fault's key before it's gone, clears its own copy, then asks every
+peer for `DELETE /v1/fault?injection_node=...&injection_id=...` under the
+caller's own credential. Each peer clears whatever it holds with that key,
+through the same scope filter as a scoped clear, so the fan-out can't reach
+further than the person asking. Clearing *any* copy clears all of them,
+which also covers the agent that held on to an id from the injection's
+`routed` list.
+
+None of this needs a compatibility bump. The stamp is a new optional field
+on the fault rule and its summary: the registry lives in memory, and both
+cross the wire only as JSON, which ignores fields it doesn't know and
+defaults the ones it doesn't get. The query parameters are new, and the
+node-fault reservation the council stores is unchanged. 0.3.6 bumps the
+versions for other reasons anyway, so a node that couldn't read them would
+be out of the cluster before it saw one.
+
+The same runs found a smaller paper cut (#2877). An agent ran
+`relish fault clear --namespace shop-staging --acknowledge`, and clap refused
+it: `--acknowledge` required `--node`, which required a fault id. Neither
+flag did anything a clear with no target needed. A reversal checks the role
+and the cluster's `[testing]` policy, but never asks for an
+acknowledgement, so the flag was ceremony. Now a clear takes one optional
+`--yes` (`--acknowledge` is the same flag, since agents reach for it), never
+prompts, and `--node` on its own narrows any clear to one node. The node you
+asked forwards it there as a local clear. And every clear says what it
+removed, `cleared 1 fault(s): fault 3 (delay 200ms on shop/db)`, node by
+node, plus a note when node faults were left behind and how to clear them.
 
 ### The pool that didn't notice
 
@@ -2849,7 +2931,7 @@ The tests in `src/smoker/` cover the parts that must never be wrong:
 - **Safety rails** — one test per `SafetyViolation` variant, plus the evaluation-order test (quorum reported before leader when both trip). These are the tests that let us promise quorum protection can't be bypassed.
 - **The registry** — expiry via the min-heap, and the property that a `bun` restart leaves it empty.
 - **`#[repr(C)]` size assertions** — `connect_fault_key_size` and friends, which run on *every* platform and catch a padding mistake before any BPF code loads.
-- **Routing and convergence** — `smoker::routing` proves a fault on every caller reaches every node and a `--from` fault only the nodes running its source; `smoker::network` proves a new source instance adds its key, a gone one removes it, and clearing the stronger of two faults on one key rewrites it for the weaker. The API's fake-cluster tests then drive the same routing over real HTTP between three routers.
+- **Routing and convergence** — `smoker::routing` proves a fault on every caller reaches every node and a `--from` fault only the nodes running its source; `smoker::network` proves a new source instance adds its key, a gone one removes it, and clearing the stronger of two faults on one key rewrites it for the weaker. The API's fake-cluster tests then drive the same routing over real HTTP between three routers, including `one_injection_on_three_nodes_is_one_fault_cleared_everywhere_by_its_id`, which lists a delay on three nodes as one fault and clears it from all three by its id, and `a_clear_with_no_target_clears_what_the_token_may_clear`, which runs `relish fault clear` with no target as a scoped and an unscoped token.
 
 The batch scheduler and build pieces add their own: the 100K-jobs-in-under-a-second benchmark runs *as a unit test* (a regression that slows scheduling fails the build), and the build tests cover `pickle://` enforcement, namespace-scope rejection, and buildah argument construction.
 

@@ -553,10 +553,10 @@ fn render_fault_list(faults: &[FaultSummary]) -> String {
         return "No active faults\n".to_string();
     }
     let mut output = format!(
-        "{:<6} {:<22} {:<15} {:<12} {:<22} {:<15} {:<20} {:<9} {:<10} INJECTED BY\n",
+        "{:<6} {:<22} {:<20} {:<12} {:<22} {:<15} {:<20} {:<9} {:<10} INJECTED BY\n",
         "ID",
         "TYPE",
-        "NODE",
+        "NODES",
         "NAMESPACE",
         "TARGET",
         "INSTANCE",
@@ -571,12 +571,18 @@ fn render_fault_list(faults: &[FaultSummary]) -> String {
         } else {
             &fault.target_service
         };
+        // One row per injection, with every node it's on (#2876).
+        let nodes = if fault.nodes.is_empty() {
+            fault.node.clone().unwrap_or_else(|| "-".to_string())
+        } else {
+            fault.nodes.join(",")
+        };
         let _ = writeln!(
             output,
-            "{:<6} {:<22} {:<15} {:<12} {:<22} {:<15} {:<20} {:<9} {:<10} {}",
+            "{:<6} {:<22} {:<20} {:<12} {:<22} {:<15} {:<20} {:<9} {:<10} {}",
             fault.id,
             fault.fault_type,
-            fault.node.as_deref().unwrap_or("-"),
+            nodes,
             fault.namespace.as_deref().unwrap_or("-"),
             target,
             match (&fault.target_instance, fault.task_index) {
@@ -609,8 +615,9 @@ fn render_fault_list(faults: &[FaultSummary]) -> String {
     output
 }
 
-/// Which node holds fault `id`. Fault ids are per node, so the same number can
-/// exist on two nodes; then the operator has to say which with `--node`.
+/// Which node holds fault `id`, in the cluster listing's one row per
+/// injection. Fault ids are per node, so two different faults on two nodes
+/// can share a number; then the operator has to say which with `--node`.
 fn owner_of_fault(id: u64, faults: &[FaultSummary]) -> Result<Option<String>, RelishError> {
     let owners: Vec<&str> = faults
         .iter()
@@ -623,51 +630,66 @@ fn owner_of_fault(id: u64, faults: &[FaultSummary]) -> Result<Option<String>, Re
         _ => Err(RelishError::ApiError {
             status: 0,
             body: format!(
-                "fault id {id} exists on {}; pick one with --node",
-                owners.join(", ")
+                "fault id {id} names a different fault on each of {}; add {}",
+                owners.join(", "),
+                owners
+                    .iter()
+                    .map(|owner| format!("--node {owner}"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
             ),
         }),
     }
 }
 
-/// Clear faults — all, by numeric id, or by app name.
+/// Clear faults: every one the token may clear, one by id, or a service's.
 ///
-/// A bare number is a fault id; anything else is a service name (its first
-/// caller for the registry's `clear_by_service`). No argument clears all.
-/// Without `--node`, a fault id is looked up in the cluster-wide listing so a
-/// fault routed to another node is cleared where it lives.
+/// A bare number is a fault id; anything else is a service name. No
+/// argument clears every fault the token may clear (#2877). Without
+/// `--node`, a fault id is looked up in the cluster-wide listing so it's
+/// cleared from the node that holds it, and from there on every node the
+/// injection reached (#2876). With `--node`, a no-target or service clear
+/// is narrowed to that node. Nothing here prompts: `yes` is accepted and
+/// passed on as the clear's acknowledgement.
 pub async fn clear(
     target: Option<String>,
     namespace: Option<&str>,
     node: Option<&str>,
-    acknowledged: bool,
+    yes: bool,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     let client = BunClient::default_local();
-    let msg = match target {
-        None => client.clear_all_faults(namespace).await?,
+    let message = clear_with(&client, target, namespace, node, yes).await?;
+    print_output(&Message { message }, output)
+}
+
+/// [`clear`] through `client`, answering what the cluster cleared.
+pub async fn clear_with(
+    client: &BunClient,
+    target: Option<String>,
+    namespace: Option<&str>,
+    node: Option<&str>,
+    yes: bool,
+) -> Result<String, RelishError> {
+    Ok(match target {
+        None => client.clear_all_faults(namespace, node).await?,
         Some(arg) => match arg.parse::<u64>() {
-            Ok(id) if node.is_some() => client.clear_fault(id, node, acknowledged).await?,
+            Ok(id) if node.is_some() => client.clear_fault(id, node, yes).await?,
             Ok(id) => {
                 let owner = match client.list_cluster_faults().await {
                     Ok(listing) => owner_of_fault(id, &listing.faults)?,
                     // A standalone agent has no cluster listing; its ids are local.
                     Err(_) => None,
                 };
+                client.clear_fault(id, owner.as_deref(), yes).await?
+            }
+            Err(_) => {
                 client
-                    .clear_fault(id, owner.as_deref(), acknowledged)
+                    .clear_faults_where(Some(&arg), namespace, node)
                     .await?
             }
-            Err(_) if node.is_some() => {
-                return Err(RelishError::ApiError {
-                    status: 0,
-                    body: "--node can only be used when clearing a numeric fault id".to_string(),
-                });
-            }
-            Err(_) => client.clear_faults_by_service(&arg, namespace).await?,
         },
-    };
-    print_output(&Message { message: msg }, output)
+    })
 }
 
 /// Run a scripted chaos scenario from a TOML file.
@@ -945,28 +967,33 @@ impl std::fmt::Display for Injection {
     }
 }
 
-/// One line per fault a request created; a routed workload fault can create
-/// one on each node that runs a target.
+/// One line per injection, naming every node it reached: a routed fault
+/// is one fault with one id, however many nodes hold a copy (#2876).
 fn render_injection(summary: &FaultSummary) -> String {
-    std::iter::once(summary)
-        .chain(&summary.routed)
-        .map(|fault| {
-            let target = if fault.target_service.is_empty() {
-                fault.target_node.as_deref().unwrap_or("-")
-            } else {
-                &fault.target_service
-            };
-            let place = fault
-                .node
-                .as_deref()
-                .map(|node| format!(" on node {node}"))
-                .unwrap_or_default();
-            format!(
-                "Fault injected: {} on {target}{place} (id: {}, expires in {}s)\n",
-                fault.fault_type, fault.id, fault.remaining_secs,
-            )
-        })
-        .collect()
+    let target = if summary.target_service.is_empty() {
+        summary.target_node.as_deref().unwrap_or("-")
+    } else {
+        &summary.target_service
+    };
+    let mut nodes: Vec<&str> = if summary.nodes.is_empty() {
+        std::iter::once(summary)
+            .chain(&summary.routed)
+            .filter_map(|fault| fault.node.as_deref())
+            .collect()
+    } else {
+        summary.nodes.iter().map(String::as_str).collect()
+    };
+    nodes.sort_unstable();
+    nodes.dedup();
+    let place = match nodes.as_slice() {
+        [] => String::new(),
+        [node] => format!(" on node {node}"),
+        nodes => format!(" on nodes {}", nodes.join(", ")),
+    };
+    format!(
+        "Fault injected: {} on {target}{place} (id: {}, expires in {}s)\n",
+        summary.fault_type, summary.id, summary.remaining_secs,
+    )
 }
 
 #[cfg(test)]
@@ -989,6 +1016,8 @@ mod tests {
             injected_by: "ops".to_string(),
             node: Some(node.to_string()),
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         }
     }
 
@@ -1158,7 +1187,26 @@ mod tests {
         let faults = [summary(1, "node-1", "web"), summary(1, "node-2", "web")];
         let error = owner_of_fault(1, &faults).unwrap_err().to_string();
         assert!(error.contains("node-1, node-2"), "{error}");
-        assert!(error.contains("--node"), "{error}");
+        // The error names exactly what to add (#2877).
+        assert!(
+            error.contains("add --node node-1 or --node node-2"),
+            "{error}"
+        );
+    }
+
+    /// One injection on three nodes is one row with one id (#2876).
+    #[test]
+    fn fault_list_shows_one_row_per_injection_with_its_nodes() {
+        let mut row = summary(1, "node-1", "db");
+        row.fault_type = "delay 200ms".to_string();
+        row.nodes = vec![
+            "node-1".to_string(),
+            "node-2".to_string(),
+            "node-3".to_string(),
+        ];
+        let table = render_fault_list(&[row]);
+        assert!(table.contains("node-1,node-2,node-3"), "{table}");
+        assert!(table.contains("1 active fault(s)"), "{table}");
     }
 
     #[test]
@@ -1202,13 +1250,17 @@ mod tests {
     }
 
     #[test]
-    fn a_routed_injection_prints_every_fault_it_created() {
+    fn a_routed_injection_prints_one_fault_with_every_node_it_reached() {
         let mut first = summary(1, "node-1", "web");
         first.routed = vec![summary(3, "node-2", "web")];
         assert_eq!(
             render_injection(&first),
-            "Fault injected: kill on web on node node-1 (id: 1, expires in 0s)\n\
-             Fault injected: kill on web on node node-2 (id: 3, expires in 0s)\n"
+            "Fault injected: kill on web on nodes node-1, node-2 (id: 1, expires in 0s)\n"
+        );
+        first.routed.clear();
+        assert_eq!(
+            render_injection(&first),
+            "Fault injected: kill on web on node node-1 (id: 1, expires in 0s)\n"
         );
     }
 

@@ -26,6 +26,22 @@ impl fmt::Display for FaultId {
     }
 }
 
+/// The injection a fault is a copy of (#2876).
+///
+/// One request can land on several nodes: a network fault goes to every
+/// node that runs a caller, a workload fault to every node that runs a
+/// target. Each node keeps its own copy under its own local [`FaultId`],
+/// so the copies are told apart from each other but kept together by this
+/// stamp: the node and local id of the injection's first copy. The first
+/// copy carries no stamp; it *is* the injection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InjectionId {
+    /// The node holding the injection's first copy.
+    pub node: String,
+    /// That copy's local fault id.
+    pub id: u64,
+}
+
 // ---------------------------------------------------------------------------
 // FaultType
 // ---------------------------------------------------------------------------
@@ -476,6 +492,10 @@ pub struct FaultRule {
     /// Human-readable reason (from --reason flag), at most
     /// [`MAX_FAULT_REASON_CHARS`] characters.
     pub reason: Option<String>,
+    /// The injection this fault is a copy of, when one request put it on
+    /// several nodes and this isn't the first copy (#2876).
+    #[serde(default)]
+    pub injection: Option<InjectionId>,
     /// Runtime-only reversal state, captured when the fault is applied so
     /// clear/expiry can undo a persistent effect. Never serialised.
     #[serde(skip)]
@@ -560,6 +580,7 @@ impl FaultRule {
             duration_ns,
             injected_by,
             reason: None,
+            injection: None,
             reversal: FaultReversal::None,
         }
     }
@@ -897,6 +918,66 @@ pub struct FaultSummary {
     /// fault whose targets span several nodes becomes one fault per owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routed: Vec<FaultSummary>,
+    /// The injection this fault is a copy of; `None` for an injection's
+    /// first copy and for a fault on one node only (#2876).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<InjectionId>,
+    /// Every node the injection is on, sorted. Set by a cluster-wide
+    /// listing, which shows one row per injection, and by an injection's
+    /// answer (#2876).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+}
+
+impl FaultSummary {
+    /// The injection this fault belongs to, for a fault held by `node`:
+    /// its stamp, or the fault itself when it's the first copy.
+    pub fn injection_on(&self, node: &str) -> InjectionId {
+        self.injection.clone().unwrap_or_else(|| InjectionId {
+            node: node.to_string(),
+            id: self.id,
+        })
+    }
+}
+
+/// Fold the copies of each injection into one row (#2876).
+///
+/// Every fault must carry the `node` that holds it, as a cluster-wide
+/// listing tags them. The row is the injection's first copy when it's
+/// there (any copy otherwise: clearing a copy clears them all), with
+/// `nodes` naming every node that holds one. Rows keep the order of their
+/// first copy in `faults`.
+pub fn group_injections(faults: Vec<FaultSummary>) -> Vec<FaultSummary> {
+    let mut rows: Vec<(InjectionId, FaultSummary)> = Vec::new();
+    for fault in faults {
+        let node = fault.node.clone().unwrap_or_default();
+        let key = fault.injection_on(&node);
+        match rows.iter_mut().find(|(seen, _)| *seen == key) {
+            Some((_, row)) => {
+                row.nodes.push(node);
+                // The first copy, when it turns up, speaks for the rest.
+                if fault.injection.is_none() && row.injection.is_some() {
+                    let nodes = std::mem::take(&mut row.nodes);
+                    *row = FaultSummary { nodes, ..fault };
+                }
+            }
+            None => rows.push((
+                key,
+                FaultSummary {
+                    nodes: vec![node],
+                    ..fault
+                },
+            )),
+        }
+    }
+    rows.into_iter()
+        .map(|(_, mut row)| {
+            row.nodes.sort();
+            row.nodes.dedup();
+            row.nodes.retain(|node| !node.is_empty());
+            row
+        })
+        .collect()
 }
 
 impl From<&FaultRule> for FaultSummary {
@@ -917,6 +998,8 @@ impl From<&FaultRule> for FaultSummary {
             injected_by: rule.injected_by.clone(),
             node: None,
             routed: Vec::new(),
+            injection: rule.injection.clone(),
+            nodes: Vec::new(),
         }
     }
 }
@@ -928,6 +1011,58 @@ impl From<&FaultRule> for FaultSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy(id: u64, node: &str, injection: Option<(&str, u64)>) -> FaultSummary {
+        let mut rule = FaultRule::new(
+            FaultId(id),
+            FaultType::DnsNxdomain,
+            "db".to_string(),
+            Duration::from_secs(60),
+            "alice".to_string(),
+        );
+        rule.injection = injection.map(|(node, id)| InjectionId {
+            node: node.to_string(),
+            id,
+        });
+        FaultSummary {
+            node: Some(node.to_string()),
+            ..FaultSummary::from(&rule)
+        }
+    }
+
+    /// #2876: the copies of one injection on three nodes are one row, under
+    /// the first copy's id, naming every node; other faults stay rows of
+    /// their own, even when their ids collide.
+    #[test]
+    fn copies_of_one_injection_are_one_row_with_every_node() {
+        let rows = group_injections(vec![
+            copy(4, "node-2", Some(("node-1", 7))),
+            copy(7, "node-1", None),
+            copy(2, "node-3", Some(("node-1", 7))),
+            copy(4, "node-1", None),
+        ]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].id, rows[0].node.as_deref()), (7, Some("node-1")));
+        assert_eq!(rows[0].injection, None, "the first copy speaks for it");
+        assert_eq!(rows[0].nodes, vec!["node-1", "node-2", "node-3"]);
+        assert_eq!(
+            (rows[1].id, rows[1].nodes.clone()),
+            (4, vec!["node-1".to_string()])
+        );
+    }
+
+    /// A row whose first copy is gone still names the rest: clearing the
+    /// copy it shows clears them all.
+    #[test]
+    fn an_injection_without_its_first_copy_is_still_one_row() {
+        let rows = group_injections(vec![
+            copy(4, "node-2", Some(("node-1", 7))),
+            copy(2, "node-3", Some(("node-1", 7))),
+        ]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].node.as_deref()), (4, Some("node-2")));
+        assert_eq!(rows[0].nodes, vec!["node-2", "node-3"]);
+    }
 
     #[test]
     fn a_fault_records_its_start_duration_and_reason() {

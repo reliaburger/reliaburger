@@ -141,7 +141,7 @@ Three commands answer "is it all right?" at three depths:
 
 | Command | Flags | What it shows |
 |---|---|---|
-| `relish status` | `--quick` skips `wtf`'s checks (otherwise run with a 2 s budget); `--check` sets the exit code from the verdict | one screen: a verdict (`HEALTHY`, `DEGRADED` or `DOWN`), then one line per part of the cluster, each needing attention ending in the command that shows the detail |
+| `relish status` | `--quick` skips `wtf`'s checks (otherwise run with a 2 s budget); `--check` sets the exit code from the verdict; `-n`/`--namespace NS` counts only that namespace's apps | one screen: a verdict (`HEALTHY`, `DEGRADED` or `DOWN`), then one line per part of the cluster, each needing attention ending in the command that shows the detail |
 | `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML: plain configuration values are shown; secret values (by name or shape) read `[redacted]` (a read-only token may; `-o json` lists each in `redacted` with a reason) |
 | `relish nodes` | `--unhealthy` (not alive, cordoned, under disk pressure or not answering) | one row per node: gossip state, council seat, leader, version, CPU, memory and disk use, and what the scheduler allocated |
 
@@ -768,7 +768,7 @@ See [chaos](05_chaos.md).
   - `relish fault node-kill <TARGET>`: Simulate abrupt node failure
   - `relish fault node-pressure <TARGET>`: Consume bounded CPU and memory capacity on one node
   - `relish fault list`: List all active faults
-  - `relish fault clear [TARGET]`: Clear faults — all, by numeric id, or by service name
+  - `relish fault clear [TARGET]`: Clear faults: every one your token may clear, one by id (on every node it's on), or a service's. Says what it cleared
   - `relish fault scenario <PATH>`: Run a scripted chaos scenario from a TOML file
 - `relish gym`: Test your own agent on your own cluster: break a staging namespace in known ways, run the agent, score it
   - `relish gym run --namespace <NAMESPACE>`: Deploy the gym's apps into a staging namespace, break them, run your agent, score it and clean up

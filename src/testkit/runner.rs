@@ -1479,6 +1479,8 @@ mod tests {
             injected_by: "runner-test".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         })
     }
 

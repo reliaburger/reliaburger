@@ -31,6 +31,7 @@ pub(super) async fn cluster_summary_handler(
     directory: Option<axum::Extension<LeaderDirectory>>,
     gossip: Option<axum::Extension<crate::mustard::stats::GossipStats>>,
     identity: Option<axum::Extension<crate::sesame::credentials::LiveNodeIdentity>>,
+    Query(query): Query<SummaryQuery>,
 ) -> Response {
     let sources = SummarySources {
         known: known.as_deref(),
@@ -38,7 +39,19 @@ pub(super) async fn cluster_summary_handler(
         gossip: gossip.as_deref(),
         identity: identity.as_deref(),
     };
-    Json(gather_cluster_summary(&state, auth.as_deref(), sources).await).into_response()
+    let namespace = query
+        .namespace
+        .as_deref()
+        .filter(|namespace| !namespace.is_empty());
+    Json(gather_cluster_summary_for(&state, auth.as_deref(), sources, namespace).await)
+        .into_response()
+}
+
+/// `GET /v1/cluster/summary?namespace=NS`: confine the apps section, and
+/// the instances behind it, to one namespace (#2878).
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SummaryQuery {
+    pub(super) namespace: Option<String>,
 }
 
 /// What a node reads the summary from besides its state: the request
@@ -60,6 +73,17 @@ pub(super) async fn gather_cluster_summary(
     auth: Option<&crate::sesame::auth::AuthContext>,
     sources: SummarySources<'_>,
 ) -> crate::bun::summary::ClusterSummary {
+    gather_cluster_summary_for(state, auth, sources, None).await
+}
+
+/// [`gather_cluster_summary`] with the apps, and the instances behind them,
+/// confined to `namespace` when it's given (#2878).
+pub(super) async fn gather_cluster_summary_for(
+    state: &ApiState,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    sources: SummarySources<'_>,
+    namespace: Option<&str>,
+) -> crate::bun::summary::ClusterSummary {
     let SummarySources {
         known,
         directory,
@@ -79,11 +103,20 @@ pub(super) async fn gather_cluster_summary(
     );
     let mut shares = vec![local];
     shares.extend(peers);
-    let leader = leader.map(|view| scope_leader_view(view, auth));
+    let leader = leader.map(|view| {
+        let mut view = scope_leader_view(view, auth);
+        if let Some(namespace) = namespace {
+            view.apps.retain(|app| app.namespace == namespace);
+        }
+        view
+    });
     for share in &mut shares {
         scope_node_summary(share, auth);
+        if let Some(namespace) = namespace {
+            share.apps.retain(|app| app.namespace == namespace);
+        }
     }
-    crate::bun::summary::assemble(&SummaryInputs {
+    let mut summary = crate::bun::summary::assemble(&SummaryInputs {
         now_unix_ms: system_time_millis(std::time::SystemTime::now()),
         answered_by: local_node_name(state),
         version: running_version(state),
@@ -97,7 +130,11 @@ pub(super) async fn gather_cluster_summary(
         shares,
         unanswered,
         leader,
-    })
+    });
+    if let (Some(namespace), Some(apps)) = (namespace, summary.apps.value.as_mut()) {
+        apps.namespace = Some(namespace.to_string());
+    }
+    summary
 }
 
 /// `GET /v1/cluster/summary/node`: this node's share of the summary. The
@@ -400,13 +437,20 @@ async fn local_faults(state: &ApiState) -> Vec<FaultBrief> {
     let Ok(Ok(faults)) = listed else {
         return Vec::new();
     };
+    let here = local_node_name(state);
     faults
         .into_iter()
         .map(|fault| FaultBrief {
+            // A node fault has no service; a routed workload fault names
+            // its owner in `target_node`, but targets its service.
+            injection: (!fault.target_service.is_empty()).then(|| {
+                let injection = fault.injection_on(&here);
+                format!("{}/{}", injection.node, injection.id)
+            }),
             kind: fault.fault_type,
             target: match fault.target_node {
-                Some(node) => format!("node {node}"),
-                None => fault.target_service,
+                Some(node) if fault.target_service.is_empty() => format!("node {node}"),
+                _ => fault.target_service,
             },
             namespace: fault.namespace,
             remaining_seconds: fault.remaining_secs,

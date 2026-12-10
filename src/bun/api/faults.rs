@@ -105,14 +105,34 @@ async fn admit_console_kill(
     }
 }
 
+/// `?injection_node=NODE&injection_id=ID` on a forwarded share of a routed
+/// fault: the injection it's a further copy of (#2876). A caller's own
+/// request carries neither.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct FaultInjectQuery {
+    pub(super) injection_node: Option<String>,
+    pub(super) injection_id: Option<u64>,
+}
+
+impl FaultInjectQuery {
+    fn injection(self) -> Option<crate::smoker::types::InjectionId> {
+        Some(crate::smoker::types::InjectionId {
+            node: self.injection_node.filter(|node| !node.is_empty())?,
+            id: self.injection_id?,
+        })
+    }
+}
+
 /// Inject a fault (Smoker).
 pub(super) async fn fault_inject_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
     headers: HeaderMap,
+    Query(query): Query<FaultInjectQuery>,
     Json(mut request): Json<crate::smoker::types::FaultRequest>,
 ) -> Response {
+    let injection = query.injection();
     // The console's elevation lives in this local copy of the request's
     // context, so it ends with this request.
     let mut auth = auth;
@@ -190,7 +210,7 @@ pub(super) async fn fault_inject_handler(
                 .into_response();
         };
         if self_name != target_node {
-            return forward_node_fault(&state, target_node, &headers, &request).await;
+            return forward_node_fault(&state, target_node, &headers, &request, None).await;
         }
     } else {
         // Workload fault: normalise the namespace (apps default to `default`)
@@ -246,8 +266,15 @@ pub(super) async fn fault_inject_handler(
         if let Some(self_name) = state.node_name.clone()
             && state.membership.is_some()
         {
-            return route_workload_fault(&state, auth.as_deref(), &headers, request, &self_name)
-                .await;
+            return route_workload_fault(
+                &state,
+                auth.as_deref(),
+                &headers,
+                request,
+                &self_name,
+                injection,
+            )
+            .await;
         }
     }
 
@@ -268,7 +295,16 @@ pub(super) async fn fault_inject_handler(
     } else {
         None
     };
-    match apply_fault_locally(&state, auth.as_deref(), request, reservation, None).await {
+    match apply_fault_locally(
+        &state,
+        auth.as_deref(),
+        request,
+        reservation,
+        None,
+        injection,
+    )
+    .await
+    {
         Ok(summary) => Json(summary).into_response(),
         Err(response) => response,
     }
@@ -278,6 +314,7 @@ pub(super) async fn fault_inject_handler(
 ///
 /// `replica_evidence` carries the cluster-wide replica counts a routed
 /// workload fault was judged against; `None` keeps the agent's local view.
+/// `injection` stamps a further copy of a routed fault with its injection.
 // `Response` is large but it IS the HTTP reply to send on failure;
 // boxing it would tax every call site for a value that lives one frame.
 #[allow(clippy::result_large_err)]
@@ -287,6 +324,7 @@ pub(super) async fn apply_fault_locally(
     mut request: crate::smoker::types::FaultRequest,
     reservation: Option<crate::smoker::reservation::NodeFaultReservation>,
     replica_evidence: Option<crate::smoker::types::ReplicaEvidence>,
+    injection: Option<crate::smoker::types::InjectionId>,
 ) -> Result<crate::smoker::types::FaultSummary, Response> {
     // A routed fault reaches here from a peer, past the public handler's
     // check, so the cap holds on every path into the registry.
@@ -311,10 +349,14 @@ pub(super) async fn apply_fault_locally(
     let audit_namespace = request.namespace.clone();
     let audit_include_leader = request.include_leader;
     let audit_override_safety = request.override_safety;
+    let audit_injection = injection
+        .as_ref()
+        .map(|injection| format!("{}/{}", injection.node, injection.id));
     match ask_agent(&state.cmd_tx, |response| AgentCommand::InjectFault {
         reservation: reservation.map(Box::new),
         request,
         replica_evidence,
+        injection,
         response,
     })
     .await
@@ -333,6 +375,9 @@ pub(super) async fn apply_fault_locally(
             }
             if let Some(reason) = audit_reason {
                 details.insert("reason".to_string(), reason);
+            }
+            if let Some(injection) = audit_injection {
+                details.insert("injection".to_string(), injection);
             }
             // Design §6.3: an override is logged with extra prominence, so
             // the flags are always present and the record is raised to
@@ -828,12 +873,19 @@ pub(super) async fn forward_node_fault(
     target_node: &str,
     headers: &HeaderMap,
     request: &crate::smoker::types::FaultRequest,
+    injection: Option<&crate::smoker::types::InjectionId>,
 ) -> Response {
     let url = match target_node_api_url(state, target_node, "/v1/fault").await {
         Ok(url) => url,
         Err(response) => return response,
     };
-    let forwarded = state.cluster_http.client().post(url).json(request);
+    let mut forwarded = state.cluster_http.client().post(url).json(request);
+    if let Some(injection) = injection {
+        forwarded = forwarded.query(&[
+            ("injection_node", injection.node.as_str()),
+            ("injection_id", &injection.id.to_string()),
+        ]);
+    }
     send_node_request(
         target_node,
         copy_forwarded_auth(forwarded, headers),
@@ -865,13 +917,14 @@ pub(super) async fn route_workload_fault(
     headers: &HeaderMap,
     mut request: crate::smoker::types::FaultRequest,
     self_name: &str,
+    injection: Option<crate::smoker::types::InjectionId>,
 ) -> Response {
     use crate::smoker::routing::{
         WorkloadInstance, plan_workload_fault, replica_evidence, scope_workload_fault,
     };
 
     if request.fault_type.acts_on_callers() {
-        return route_network_fault(state, auth, headers, request, self_name).await;
+        return route_network_fault(state, auth, headers, request, self_name, injection).await;
     }
     let namespace = request.namespace.clone().unwrap_or_default();
     let (statuses, faults) = tokio::join!(
@@ -951,7 +1004,16 @@ pub(super) async fn route_workload_fault(
         }
     };
 
-    send_routed_faults(state, auth, headers, plan, self_name, Some(evidence)).await
+    send_routed_faults(
+        state,
+        auth,
+        headers,
+        plan,
+        self_name,
+        Some(evidence),
+        injection,
+    )
+    .await
 }
 
 /// Route a network fault to the nodes that run its callers.
@@ -966,6 +1028,7 @@ pub(super) async fn route_network_fault(
     headers: &HeaderMap,
     request: crate::smoker::types::FaultRequest,
     self_name: &str,
+    injection: Option<crate::smoker::types::InjectionId>,
 ) -> Response {
     use crate::smoker::routing::{WorkloadInstance, plan_network_fault};
 
@@ -1016,7 +1079,7 @@ pub(super) async fn route_network_fault(
                 .into_response();
         }
     };
-    send_routed_faults(state, auth, headers, plan, self_name, None).await
+    send_routed_faults(state, auth, headers, plan, self_name, None, injection).await
 }
 
 /// The running attempts of `job` in `namespace` on every node, as routing
@@ -1077,7 +1140,13 @@ pub(super) async fn fault_attempts_handler(
 }
 
 /// Apply this node's share of a routed fault and forward every other share,
-/// returning one summary whose `routed` lists the rest.
+/// returning one summary whose `routed` lists the rest and whose `nodes`
+/// names every node it's on.
+///
+/// The first copy is the injection; every later copy is stamped with its
+/// node and id, so a listing shows them as one fault and a clear of any
+/// copy clears them all (#2876). `injection` is set when this node is
+/// itself carrying out a share another node forwarded.
 pub(super) async fn send_routed_faults(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
@@ -1085,16 +1154,38 @@ pub(super) async fn send_routed_faults(
     plan: Vec<crate::smoker::routing::RoutedFault>,
     self_name: &str,
     evidence: Option<crate::smoker::types::ReplicaEvidence>,
+    mut injection: Option<crate::smoker::types::InjectionId>,
 ) -> Response {
     let mut applied: Vec<crate::smoker::types::FaultSummary> = Vec::new();
     for routed in plan {
         let result = if routed.node == self_name {
-            apply_fault_locally(state, auth, routed.request, None, evidence).await
+            apply_fault_locally(
+                state,
+                auth,
+                routed.request,
+                None,
+                evidence,
+                injection.clone(),
+            )
+            .await
         } else {
-            forward_workload_fault(state, &routed.node, headers, &routed.request).await
+            forward_workload_fault(
+                state,
+                &routed.node,
+                headers,
+                &routed.request,
+                injection.as_ref(),
+            )
+            .await
         };
         match result {
             Ok(mut summary) => {
+                if injection.is_none() {
+                    injection = Some(crate::smoker::types::InjectionId {
+                        node: routed.node.clone(),
+                        id: summary.id,
+                    });
+                }
                 summary.node = Some(routed.node);
                 applied.push(summary);
             }
@@ -1109,6 +1200,13 @@ pub(super) async fn send_routed_faults(
         return (StatusCode::BAD_REQUEST, "fault matched no instances").into_response();
     };
     first.routed = applied.collect();
+    let mut nodes: Vec<String> = std::iter::once(&first)
+        .chain(&first.routed)
+        .filter_map(|fault| fault.node.clone())
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    first.nodes = nodes;
     Json(first).into_response()
 }
 
@@ -1121,8 +1219,9 @@ pub(super) async fn forward_workload_fault(
     node: &str,
     headers: &HeaderMap,
     request: &crate::smoker::types::FaultRequest,
+    injection: Option<&crate::smoker::types::InjectionId>,
 ) -> Result<crate::smoker::types::FaultSummary, Response> {
-    let response = forward_node_fault(state, node, headers, request).await;
+    let response = forward_node_fault(state, node, headers, request, injection).await;
     if !response.status().is_success() {
         return Err(response);
     }
@@ -1336,9 +1435,17 @@ pub(super) struct FaultClearQuery {
     /// `fault.cleared` record (see [`clear_fault_proposal_facts`]).
     #[serde(default)]
     pub(super) proposal: Option<u64>,
+    /// This clear is another node's fan-out: clear only here.
+    #[serde(default)]
+    pub(super) local: bool,
 }
 
 /// Clear a specific fault by ID.
+///
+/// A fault that one request put on several nodes is one injection, so
+/// clearing any copy clears every node's (#2876): this node clears its own,
+/// then asks every peer to clear theirs, each under the caller's own
+/// credential.
 pub(super) async fn fault_clear_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -1436,10 +1543,21 @@ pub(super) async fn fault_clear_handler(
         )
             .into_response();
     }
-    // One budget covers the agent's answer and the release wait, so a node
-    // that forwarded this clear hears this node's own verdict, not its own
-    // deadline passing.
+    // One budget covers the agent's answers, the release wait and the other
+    // copies, so a node that forwarded this clear hears this node's own
+    // verdict, not its own deadline passing.
     let deadline = tokio::time::Instant::now() + NODE_FAULT_CLEAR_BUDGET;
+    // Read before the fault is gone: the injection it belongs to, so the
+    // clear can reach the copies on other nodes. A busy agent that doesn't
+    // say in time leaves the clear to its own budget below.
+    let injection = if query.local {
+        None
+    } else {
+        tokio::time::timeout_at(deadline, injection_of(&state, id))
+            .await
+            .ok()
+            .flatten()
+    };
     let cleared = ask_agent(&state.cmd_tx, |response| AgentCommand::ClearFault {
         fault_id: id,
         allow_workload_fault,
@@ -1492,7 +1610,31 @@ pub(super) async fn fault_clear_handler(
                 },
             )
             .await;
-            Json(serde_json::json!({ "message": clearance.message })).into_response()
+            let mut message = clearance.message;
+            if let Some(injection) = injection {
+                let params = std::collections::HashMap::from([
+                    ("injection_node".to_string(), injection.node),
+                    ("injection_id".to_string(), injection.id.to_string()),
+                ]);
+                match tokio::time::timeout_at(
+                    deadline,
+                    clear_faults_on_peers(&state, &headers, &params),
+                )
+                .await
+                {
+                    Ok(others) => {
+                        for other in others {
+                            message.push_str("; ");
+                            message.push_str(&other);
+                        }
+                    }
+                    Err(_) => message.push_str(
+                        "; the other nodes didn't confirm clearing their copies in time: \
+                         retry the clear, or they expire on their own",
+                    ),
+                }
+            }
+            Json(serde_json::json!({ "message": message })).into_response()
         }
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
@@ -1501,6 +1643,21 @@ pub(super) async fn fault_clear_handler(
             .into_response(),
         Err(response) => response,
     }
+}
+
+/// The injection local fault `id` belongs to, when it's a workload fault: a
+/// node fault is only ever on its own node. `None` when this node doesn't
+/// hold it.
+async fn injection_of(state: &ApiState, id: u64) -> Option<crate::smoker::types::InjectionId> {
+    let faults = ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
+        response,
+    })
+    .await
+    .ok()?;
+    faults
+        .into_iter()
+        .find(|fault| fault.id == id && !fault.target_service.is_empty())
+        .map(|fault| fault.injection_on(&local_node_name(state)))
 }
 
 /// Hold an action on fault `id` (its clear) to the caller's scope and
@@ -1674,18 +1831,36 @@ async fn clear_fault_proposal_facts(
     facts
 }
 
-/// Clear all active faults.
+/// Clear all active faults the caller may clear, or those of one service.
+///
+/// `?node=NODE` narrows any clear to the faults on that node (#2877);
+/// `?injection_node=NODE&injection_id=ID` clears one injection's copies
+/// (#2876). `?local=true` marks another node's fan-out, cleared here only.
 pub(super) async fn fault_clear_all_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Query(params): Query<std::collections::HashMap<String, String>>,
+    Query(mut params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
         crate::sesame::types::ApiRole::Deployer,
     ) {
         return resp;
+    }
+    let local = params.get("local").is_some_and(|local| local == "true");
+    let narrowed = params
+        .get("node")
+        .filter(|node| !local && !node.is_empty())
+        .cloned();
+    if let Some(node) = narrowed {
+        if state.node_name.as_deref().is_some_and(|name| name != node) {
+            return clear_faults_on_node(&state, &headers, &params, &node).await;
+        }
+        params.insert("local".to_string(), "true".to_string());
+    }
+    if params.contains_key("injection_node") {
+        return clear_faults_in_scope(&state, auth.as_deref(), &headers, &params).await;
     }
     // `?service=NAME` clears only that service's faults; no query clears all
     // workload faults. An *empty* `?service=` is neither: every node-class
@@ -1923,7 +2098,7 @@ async fn clear_faults_in_scope(
         return (StatusCode::FORBIDDEN, error.to_string()).into_response();
     }
     let namespace = params.get("namespace").cloned();
-    let faults = match ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
+    let mut faults = match ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
         response,
     })
     .await
@@ -1931,6 +2106,14 @@ async fn clear_faults_in_scope(
         Ok(faults) => faults,
         Err(response) => return response,
     };
+    let injection = match injection_param(params) {
+        Ok(injection) => injection,
+        Err(response) => return response,
+    };
+    if let Some(injection) = &injection {
+        let here = local_node_name(state);
+        faults.retain(|fault| fault.injection_on(&here) == *injection);
+    }
     let permissions = permission_map(state).await;
     let ids = fault_ids_in_clear_scope(auth, &faults, namespace.as_deref(), &permissions);
     let cleared = ids.clone();
@@ -1967,11 +2150,21 @@ async fn clear_faults_in_scope(
             .collect::<Vec<_>>()
             .join(","),
     );
+    if let Some(injection) = &injection {
+        details.insert(
+            "injection".to_string(),
+            format!("{}/{}", injection.node, injection.id),
+        );
+    }
     record_fault_audit(
         state,
         auth,
         FaultAudit {
-            action: "fault.cleared-in-scope",
+            action: if injection.is_some() {
+                "fault.cleared-copies"
+            } else {
+                "fault.cleared-in-scope"
+            },
             severity: crate::bun::events::EventSeverity::Info,
             app: None,
             namespace,
@@ -1984,9 +2177,52 @@ async fn clear_faults_in_scope(
     Json(serde_json::json!({ "message": msg })).into_response()
 }
 
-/// Send a clear-all or clear-by-service to every other live member and
-/// describe each answer. A peer that can't be reached is reported, not fatal:
-/// its faults still expire on their own.
+/// The injection named by `?injection_node=NODE&injection_id=ID`, if any.
+#[allow(clippy::result_large_err)]
+fn injection_param(
+    params: &std::collections::HashMap<String, String>,
+) -> Result<Option<crate::smoker::types::InjectionId>, Response> {
+    let Some(node) = params.get("injection_node") else {
+        return Ok(None);
+    };
+    match params.get("injection_id").map(|id| id.parse::<u64>()) {
+        Some(Ok(id)) if !node.is_empty() => Ok(Some(crate::smoker::types::InjectionId {
+            node: node.clone(),
+            id,
+        })),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "injection_node needs a non-empty node and a numeric injection_id"
+            })),
+        )
+            .into_response()),
+    }
+}
+
+/// One peer's answer to a forwarded clear.
+struct PeerClear {
+    node: String,
+    status: reqwest::StatusCode,
+    text: String,
+}
+
+impl PeerClear {
+    fn describe(&self) -> String {
+        if self.status.is_success() {
+            format!("{}: {}", self.node, self.text)
+        } else {
+            format!(
+                "{}: not cleared ({}): {}",
+                self.node, self.status, self.text
+            )
+        }
+    }
+}
+
+/// Send a clear-all, clear-by-service or injection clear to every other
+/// live member and describe each answer. A peer that can't be reached is
+/// reported, not fatal: its faults still expire on their own.
 pub(super) async fn clear_faults_on_peers(
     state: &ApiState,
     headers: &HeaderMap,
@@ -1997,39 +2233,99 @@ pub(super) async fn clear_faults_on_peers(
         Some(membership) => membership.read().await.clone(),
         None => return Vec::new(),
     };
+    let peers = members
+        .into_iter()
+        .filter(|member| member.node_id.0 != local_name)
+        .map(|member| (member.node_id.0, member.address.to_string()));
+    // Concurrently, so one slow peer doesn't hold up the rest.
+    futures_util::future::join_all(
+        peers.map(|(node, address)| send_peer_clear(state, headers, params, node, address)),
+    )
+    .await
+    .iter()
+    .map(PeerClear::describe)
+    .collect()
+}
+
+/// `?node=NODE` on a clear: clear on that node alone and say so (#2877).
+async fn clear_faults_on_node(
+    state: &ApiState,
+    headers: &HeaderMap,
+    params: &std::collections::HashMap<String, String>,
+    node: &str,
+) -> Response {
+    let address = match &state.membership {
+        Some(membership) => membership
+            .read()
+            .await
+            .iter()
+            .find(|member| member.node_id.0 == node)
+            .map(|member| member.address.to_string()),
+        None => None,
+    };
+    let Some(address) = address else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!(
+                    "node {node} isn't a live cluster member; `relish nodes` lists them"
+                )
+            })),
+        )
+            .into_response();
+    };
+    let answer = send_peer_clear(state, headers, params, node.to_string(), address).await;
+    let status = StatusCode::from_u16(answer.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_success() {
+        Json(serde_json::json!({ "message": answer.describe() })).into_response()
+    } else {
+        (
+            status,
+            Json(serde_json::json!({ "error": answer.describe() })),
+        )
+            .into_response()
+    }
+}
+
+/// Forward one clear to `node` at `address` as its local share, under the
+/// caller's own credential.
+async fn send_peer_clear(
+    state: &ApiState,
+    headers: &HeaderMap,
+    params: &std::collections::HashMap<String, String>,
+    node: String,
+    address: String,
+) -> PeerClear {
     let mut query: Vec<(&str, &str)> = params
         .iter()
-        .filter(|(key, _)| matches!(key.as_str(), "service" | "namespace"))
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "service" | "namespace" | "injection_node" | "injection_id"
+            )
+        })
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     query.push(("local", "true"));
-    let mut messages = Vec::new();
-    for member in members
-        .into_iter()
-        .filter(|member| member.node_id.0 != local_name)
-    {
-        let node = member.node_id.0;
-        let url = state
-            .cluster_http
-            .url(&member.address.to_string(), "/v1/fault");
-        let request = state.cluster_http.client().delete(url).query(&query);
-        let response =
-            send_node_request(&node, copy_forwarded_auth(request, headers), "fault clear").await;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), MAX_FAULT_FORWARD_RESPONSE_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| value["message"].as_str().map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-        messages.push(if status.is_success() {
-            format!("{node}: {text}")
-        } else {
-            format!("{node}: not cleared ({status}): {text}")
-        });
-    }
-    messages
+    let url = state.cluster_http.url(&address, "/v1/fault");
+    let request = state.cluster_http.client().delete(url).query(&query);
+    let response =
+        send_node_request(&node, copy_forwarded_auth(request, headers), "fault clear").await;
+    let status = reqwest::StatusCode::from_u16(response.status().as_u16())
+        .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+    let body = axum::body::to_bytes(response.into_body(), MAX_FAULT_FORWARD_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
+    let text = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value["message"]
+                .as_str()
+                .or_else(|| value["error"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+    PeerClear { node, status, text }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2041,14 +2337,15 @@ pub(super) struct FaultListQuery {
 /// Every node's active faults, as `GET /v1/fault?cluster=true` returns them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterFaultList {
-    /// Active faults, each tagged with the node that holds it.
+    /// Active faults, one per injection: `node` holds the copy to clear
+    /// it by, and `nodes` names every node it's on (#2876).
     pub faults: Vec<crate::smoker::types::FaultSummary>,
     /// One message per node whose faults couldn't be read.
     pub warnings: Vec<String>,
 }
 
 /// List active faults: this node's by default, every node's with
-/// `?cluster=true`.
+/// `?cluster=true`, one row per injection with the nodes it's on.
 ///
 /// A scoped caller (a workload's JWT, or a tenant token) sees only the faults
 /// on its own apps, here and cluster-wide (#2844). Node faults belong to no
@@ -2066,6 +2363,8 @@ pub(super) async fn fault_list_handler(
             .into_iter()
             .filter(|fault| fault_visible_to(auth.as_deref(), fault))
             .collect();
+        // One row per injection, however many nodes it's on (#2876).
+        let faults = crate::smoker::types::group_injections(faults);
         return Json(ClusterFaultList { faults, warnings }).into_response();
     }
     match ask_agent(&state.cmd_tx, |response| AgentCommand::ListFaults {
@@ -2133,6 +2432,8 @@ mod tests {
             injected_by: "test".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         }
     }
 
