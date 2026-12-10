@@ -5458,7 +5458,7 @@ mod tests {
     #[test]
     fn development_plaintext_init_sets_the_insecure_cluster_ack() {
         let dir = tempfile::tempdir().unwrap();
-        let operator = age::x25519::Identity::generate();
+        let operator = reliaburger::sesame::age_classic::generate_identity();
         reliaburger::relish::commands::init_with_security(
             dir.path(),
             "dev",

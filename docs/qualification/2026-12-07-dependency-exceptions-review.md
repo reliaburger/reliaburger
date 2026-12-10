@@ -191,3 +191,74 @@ curl -s -A reliaburger-audit https://crates.io/api/v1/crates/age/0.13.0/dependen
 
 With the exceptions moved aside, `cargo audit` should report exactly the six
 findings in the first table.
+
+## Update, 8 December 2026: age 0.13 removes two exceptions
+
+The age bump this review left to
+[#2568](https://github.com/reliaburger/reliaburger/issues/2568) is done on
+branch `0-4-0/age-0-13`, for 0.4.0. It moves
+[age](https://crates.io/crates/age/0.13.0) from 0.11.5 to 0.13.0, and
+`.cargo/audit.toml` drops two exceptions:
+
+| Advisory | Why it's gone |
+| --- | --- |
+| [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620), curve25519-dalek 4.1.3 | age 0.13 takes x25519-dalek 3.0.0 and curve25519-dalek 5.1.0, the patched release. curve25519-dalek 4 and x25519-dalek 2 leave `Cargo.lock`. |
+| [RUSTSEC-2026-0173](https://rustsec.org/advisories/RUSTSEC-2026-0173), proc-macro-error2 2.0.1 | age 0.13 takes i18n-embed-fl 0.10.1, which uses proc-macro-error3. proc-macro-error2 leaves `Cargo.lock`. |
+
+[RUSTSEC-2026-0374](https://rustsec.org/advisories/RUSTSEC-2026-0374)
+(basic-toml) stays, as this review predicted: i18n-config 0.4.8 still requires
+it, through i18n-embed-fl 0.10.1 and i18n-embed-impl 0.8.4. The chrono,
+chrono-tz and humantime exceptions are untouched. With the exceptions moved
+aside, `cargo audit` against RustSec database commit
+[`b5747e8b`](https://github.com/rustsec/advisory-db/commit/b5747e8b3a855e37e7667a550df07110e553de13)
+(1,627 advisories) now reports exactly the four that remain, and `make audit`
+passes. The lockfile holds 770 packages (747 before), SHA-256
+`36017eb9c9a0a61075c6bbad74aa6bdbf3ef7d469bc0054476dc58169bcccd5a`.
+
+`tests/suite/dependency_audit.rs` replaces
+`only_x25519_locks_curve25519_dalek_4_and_audit_excuses_it_only_while_locked`
+with `lock_file_has_no_curve25519_dalek_before_5_1_and_audit_needs_no_exception_for_it`,
+and adds `lock_file_has_no_proc_macro_error2_and_audit_needs_no_exception_for_it`.
+`lock_file_has_no_crypto_bigint_with_timing_leaks_and_audit_needs_no_exception_for_it`
+still passes: age 0.13 brings P-256, P-384 and P-521 code back (through its
+tag recipients and hpke), but on crypto-bigint 0.7.12.
+
+What else moved in the lockfile:
+
+- curve25519-dalek 5.1.0 and x25519-dalek 3.0.0 are each locked once. Only
+  age, age-core, hpke and x-wing use them; nothing else in our graph does.
+- Duplicate-version sets go from 52 to 50. age's move retires the second copy
+  of base64 (0.21.7), chacha20 (0.9.1), rustc-hash (1.1.0) and self_cell
+  (0.10.3). It adds one: nom 8.0.0 for age and age-core, next to the nom 7.1.3
+  that x509-parser, der-parser, asn1-rs and cel use.
+- New crates: hpke, ml-kem, x-wing, kem, module-lattice, sha3, turboshake and
+  the RustCrypto elliptic-curve 0.14 family (p256, p384, p521, primefield,
+  crypto-bigint 0.7.12, der 0.8, pkcs8 0.11, spki 0.8, sec1 0.8). They come
+  with age 0.13's post-quantum and tag recipients, which aren't optional.
+
+### The file format didn't change
+
+age 0.13 writes the same age v1 format with the same X25519 and scrypt
+stanzas. Before the bump, the 0.11.5 build sealed a set of fixtures, now in
+`tests/fixtures/age/0.11/`: an `ENC[AGE:...]` value, a binary seal, the root
+CA backup to a passphrase and to a recipient, and an operator key file in
+`relish secret keygen`'s format. Tests open each one, alongside the age 0.10
+fixtures that were already there. They passed on 0.11.5 before the bump and
+on 0.13.0 after it.
+
+The other direction can't be tested in one build, since Cargo would lock both
+versions, so it was checked by hand with two throwaway programs, one on age
+0.11.5 and one on 0.13.0. With a key from each version, each sealed to X25519
+(armoured and binary) and to a passphrase, and the other opened it: all 20
+combinations returned the plaintext. A unit test now checks that a new seal is
+age v1 with one `X25519` stanza (ignoring age's random `-grease` stanzas),
+which every age release since 0.10 reads. So no protocol or state bump is
+needed, and existing clusters' secrets, root backups and export keys keep
+working.
+
+age 0.13 deprecates X25519 keys in favour of post-quantum ones (`age1pq1...`),
+which older age releases can't open. We stay on X25519: switching would be a
+format change, and the maintainer's call. `src/sesame/age_classic.rs` is the
+only module that uses the deprecated API. Two smaller changes come with 0.13:
+it refuses an upper-case `AGE1...` recipient (0.11 accepted one), and it
+again refuses keys with non-zero Bech32 padding bits, which 0.11 also did.
