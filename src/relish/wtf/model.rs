@@ -391,6 +391,27 @@ pub struct CpuThrottleObservation {
     pub minutes: Vec<crate::bun::diagnostics::CpuThrottleMinute>,
 }
 
+/// One instance's latency histogram over a window of its stored history,
+/// minute by minute (#2849): each bucket's increase per minute, so `wtf`
+/// can add up an app's instances and relate its latency to its load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyObservation {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// Node that runs it.
+    pub node: String,
+    /// The histogram read, by its base name.
+    pub metric: String,
+    /// The buckets' `le` labels, lowest first, `+Inf` last.
+    pub bounds: Vec<String>,
+    /// Bucket increases minute by minute, oldest first.
+    pub minutes: Vec<crate::bun::diagnostics::LatencyMinute>,
+}
+
 /// Public certificate lifecycle metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertificateObservation {

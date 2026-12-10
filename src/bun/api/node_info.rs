@@ -265,6 +265,7 @@ pub(super) async fn diagnostics_handler(
     });
 
     let cpu_throttling = local_cpu_throttling(&state, window_seconds, first_observed_at).await;
+    let latency = local_latency(&state, window_seconds, first_observed_at).await;
 
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -345,6 +346,7 @@ pub(super) async fn diagnostics_handler(
         observed_at,
         disks,
         cpu_throttling,
+        latency,
         certificates,
         backup,
         export_holds: state.static_capabilities.diagnostics.export_holds.current(),
@@ -404,6 +406,63 @@ async fn local_cpu_throttling(
     DiagnosticSource::Available {
         observed_at: now,
         value: cpu_throttle_history(&rows, window_seconds, &limits),
+    }
+}
+
+/// This node's instances' latency histograms over the last
+/// `window_seconds`, minute by minute, from its metrics store (#2849).
+/// Only `_bucket` series whose name reads as latency are read, so the
+/// query stays small however many histograms the apps export.
+async fn local_latency(
+    state: &ApiState,
+    window_seconds: u64,
+    now: u64,
+) -> crate::bun::diagnostics::DiagnosticSource<Vec<crate::bun::diagnostics::LatencyEvidence>> {
+    use crate::bun::diagnostics::{DiagnosticSource, latency_history};
+    let Some(mayo) = &state.mayo else {
+        return DiagnosticSource::Unavailable {
+            reason: "this node keeps no metrics store".to_string(),
+        };
+    };
+    let since = now.saturating_sub(window_seconds);
+    // Copy a snapshot under the read guard, in one statement, and query it
+    // after (#2530).
+    let snapshot = mayo.read().await.snapshot_since(since).await;
+    let snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return DiagnosticSource::Unavailable {
+                reason: format!("could not read the metrics store: {error}"),
+            };
+        }
+    };
+    let rows = match snapshot.metric_names_since(since).await {
+        Ok(names) => {
+            let buckets: Vec<&str> = names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| {
+                    name.strip_suffix("_bucket").is_some_and(|base| {
+                        crate::mayo::series::pick_latency_histogram(std::iter::once(base)).is_some()
+                    })
+                })
+                .collect();
+            if buckets.is_empty() {
+                Ok(Vec::new())
+            } else {
+                snapshot.query_names_since(&buckets, since).await
+            }
+        }
+        Err(error) => Err(error),
+    };
+    match rows {
+        Ok(rows) => DiagnosticSource::Available {
+            observed_at: now,
+            value: latency_history(&rows),
+        },
+        Err(error) => DiagnosticSource::Unavailable {
+            reason: format!("could not read the stored latency histograms: {error}"),
+        },
     }
 }
 

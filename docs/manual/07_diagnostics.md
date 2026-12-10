@@ -307,6 +307,20 @@ critical on the same app keeps its own step, a crash loop's step answers
 it, and its own step is `relish metrics web --name
 process_cpu_throttled_percent`.
 
+`latency-knee` reads each instance's stored latency histogram over the last
+20 minutes, adds an app's instances up minute by minute and groups the
+minutes by request rate, as `relish metrics web --by-load` does: "web p99
+rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s". It's
+a warning when the busiest rate band holds 3 or more whole minutes, its rate
+is at least 1.5 times the quieter half of the minutes', and its p99 is at
+least 100 ms, 3 times the quieter half's and twice what the extra load
+explains. So a steady load, one slow minute, a fast app and latency that
+merely grows in step with load raise nothing. A histogram whose name says
+neither `_seconds` nor `_milliseconds` isn't judged, since the 100 ms floor
+needs a unit. Its details list every band's p99, and its next step is
+`relish metrics web --by-load`. The check runs in `relish wtf`, not yet in
+`relish agent context`.
+
 ### A runc that loses exec exits
 
 runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose the exit of a `runc exec`
@@ -393,6 +407,7 @@ means, the numbers that decide it and the line of code that does (see
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
 | `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |
+| `latency-knee` | warning | An app's p99 at its busiest request rates (3 or more whole minutes) is at least 3 times the quieter half of its minutes', twice what the extra load explains and at least 100 ms, over the last 20 minutes |
 
 ## `relish timeline`: what changed, and why did it do that?
 

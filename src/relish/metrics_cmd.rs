@@ -9,7 +9,14 @@
 //!
 //! Percentiles come from the histogram's `_bucket` counters, interpolated
 //! as Prometheus's `histogram_quantile` does ([`series::histogram_quantile`]):
-//! p50, p95 and p99 unless `--quantile` names others.
+//! p50, p95 and p99 unless `--quantile` names others. Beside them is the
+//! rate the histogram observed at, which for a latency histogram is the
+//! request rate.
+//!
+//! With `--by-load` it relates latency to load (#2849): the window's whole
+//! minutes grouped by request rate, with p50 and p99 per rate band, so the
+//! rate at which the tail takes off is one table, not two series lined up
+//! by eye ([`crate::mayo::load`]).
 //!
 //! Next to what the app exposes, the node's own per-instance series appear:
 //! CPU, memory and the CPU throttling counters, plus one derived line,
@@ -24,6 +31,7 @@ use serde::Serialize;
 use super::client::BunClient;
 use super::output::sparkline;
 use super::{OutputFormat, RelishError};
+use crate::mayo::load::{self, LoadBand};
 use crate::mayo::rollup::MetricsQueryRow;
 use crate::mayo::series::{self, InstanceSeries, Point, Quantile};
 
@@ -79,6 +87,22 @@ pub struct MetricSummary {
     /// buckets of every instance added together.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quantiles: Vec<Quantile>,
+    /// Histogram only: observations per second over the last scrape
+    /// interval, added across instances. For a latency histogram that's
+    /// the request rate the percentiles were measured at (#2849).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+}
+
+/// `--by-load`: an app's latency against its request rate (#2849).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LatencyByLoad {
+    /// The histogram read, by its base name.
+    pub metric: String,
+    /// Whole minutes in the window that the bands were made from.
+    pub minutes: usize,
+    /// Rate bands, quietest first ([`load::load_bands`]).
+    pub bands: Vec<LoadBand>,
 }
 
 /// One instance's line in the `--name` view.
@@ -119,24 +143,45 @@ pub fn parse_quantile(text: &str) -> Result<f64, String> {
 /// `relish metrics <app>`: fetch through the entry node and print.
 ///
 /// `quantiles` are the histogram percentiles to show, from 0 to 1; empty
-/// means [`series::DEFAULT_QUANTILES`].
+/// means [`series::DEFAULT_QUANTILES`], or [`load::LOAD_QUANTILES`] with
+/// `by_load`.
 pub async fn metrics(
     app: &str,
     namespace: &str,
     name: Option<&str>,
     since: &str,
     quantiles: &[f64],
+    by_load: bool,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
+    let window = super::fault::parse_duration(since)?;
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let start = now.saturating_sub(window.as_secs());
+    let client = BunClient::default_local();
+
+    if by_load {
+        let quantiles = if quantiles.is_empty() {
+            &load::LOAD_QUANTILES[..]
+        } else {
+            quantiles
+        };
+        return latency_by_load(
+            &client,
+            app,
+            namespace,
+            name,
+            since,
+            (start, now),
+            quantiles,
+            output,
+        )
+        .await;
+    }
     let quantiles = if quantiles.is_empty() {
         &series::DEFAULT_QUANTILES[..]
     } else {
         quantiles
     };
-    let window = super::fault::parse_duration(since)?;
-    let now = crate::mayo::types::Sample::now(0.0).timestamp;
-    let start = now.saturating_sub(window.as_secs());
-    let client = BunClient::default_local();
 
     let Some(name) = name else {
         let result = client
@@ -235,6 +280,154 @@ pub async fn metrics(
         }
         _ => print_structured(&instances, output),
     }
+}
+
+/// `relish metrics APP --by-load`: find the latency histogram (or take
+/// `name`), read its buckets over `window` (start and end, Unix seconds)
+/// and print them by rate band.
+#[allow(clippy::too_many_arguments)]
+async fn latency_by_load(
+    client: &BunClient,
+    app: &str,
+    namespace: &str,
+    name: Option<&str>,
+    since: &str,
+    window: (u64, u64),
+    quantiles: &[f64],
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let start = window.0;
+    let metric = match name {
+        Some(name) => Some(name.to_string()),
+        None => {
+            let overview = client
+                .app_metrics_since(
+                    app,
+                    namespace,
+                    None,
+                    start,
+                    Some(OVERVIEW_SAMPLES_PER_SERIES),
+                )
+                .await?;
+            print_warnings(&overview.warnings);
+            let names: Vec<String> = overview
+                .data
+                .iter()
+                .map(|row| row.metric_name.clone())
+                .collect::<BTreeSet<String>>()
+                .into_iter()
+                .collect();
+            series::latency_histogram(&names).map(str::to_string)
+        }
+    };
+    let Some(metric) = metric else {
+        return Err(RelishError::InvalidArgument {
+            argument: app.to_string(),
+            reason: format!(
+                "{namespace}/{app} exports no latency histogram in the last {since} (a \
+                 `_bucket`, `_sum` and `_count` whose name says duration or latency); name one \
+                 with --name"
+            ),
+        });
+    };
+    let buckets = client
+        .app_metrics_since(
+            app,
+            namespace,
+            Some(&format!("{metric}_bucket")),
+            start,
+            None,
+        )
+        .await?;
+    print_warnings(&buckets.warnings);
+    let result = by_load(&metric, &buckets.data, window, quantiles);
+    match output {
+        OutputFormat::Human => {
+            print!("{}", render_by_load(namespace, app, since, &result));
+            Ok(())
+        }
+        _ => print_structured(&result, output),
+    }
+}
+
+/// A histogram's `_bucket` rows over `window` (start and end, Unix
+/// seconds) as whole minutes, every instance added together, grouped into
+/// [`load::LOAD_BANDS`] rate bands with `quantiles` (0 to 1) for each.
+pub fn by_load(
+    metric: &str,
+    bucket_rows: &[MetricsQueryRow],
+    window: (u64, u64),
+    quantiles: &[f64],
+) -> LatencyByLoad {
+    let minutes = load::whole_minutes(
+        load::merge_minutes(
+            series::bucket_increases(bucket_rows)
+                .iter()
+                .flat_map(load::instance_minutes),
+        ),
+        window.0,
+        window.1,
+    );
+    LatencyByLoad {
+        metric: metric.to_string(),
+        minutes: minutes.len(),
+        bands: load::load_bands(&minutes, load::LOAD_BANDS, quantiles),
+    }
+}
+
+/// The `--by-load` table: one line per rate band, quietest first.
+pub fn render_by_load(namespace: &str, app: &str, since: &str, result: &LatencyByLoad) -> String {
+    if result.bands.is_empty() {
+        return format!(
+            "no requests in {} for {namespace}/{app} in the whole minutes of the last {since}\n",
+            result.metric
+        );
+    }
+    let mut output = format!(
+        "{namespace}/{app} {} by request rate (last {since}, {} whole minutes)\n",
+        result.metric, result.minutes
+    );
+    let rates: Vec<String> = result
+        .bands
+        .iter()
+        .map(|band| format!("{}-{}", format_rate(band.low), format_rate(band.high)))
+        .collect();
+    let rate_width = rates
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("REQ/S".len());
+    let headers: String = result.bands[0]
+        .quantiles
+        .iter()
+        .map(|quantile| format!("  {:>9}", series::quantile_label(quantile.q).to_uppercase()))
+        .collect();
+    let _ = writeln!(
+        output,
+        "{:<rate_width$}  {:>7}  {:>9}{headers}",
+        "REQ/S", "MINUTES", "REQUESTS"
+    );
+    for (band, rate) in result.bands.iter().zip(&rates) {
+        let cells: String = band
+            .quantiles
+            .iter()
+            .map(|quantile| {
+                let value = quantile.value.map_or_else(
+                    || "-".to_string(),
+                    |value| format_observation(&result.metric, value),
+                );
+                format!("  {value:>9}")
+            })
+            .collect();
+        let _ = writeln!(
+            output,
+            "{rate:<rate_width$}  {:>7}  {:>9}{cells}",
+            band.minutes,
+            format_number(band.requests)
+        );
+    }
+    output
 }
 
 fn print_warnings(warnings: &[crate::mayo::rollup::QueryWarning]) {
@@ -338,6 +531,7 @@ pub fn summarise(rows: &[MetricsQueryRow], quantiles: &[f64]) -> Vec<MetricSumma
             instances: count.len(),
             value: mean,
             quantiles: series::quantiles(quantiles, &buckets),
+            rate: count_rate,
         });
     }
     for (name, rows) in &by_name {
@@ -361,6 +555,7 @@ pub fn summarise(rows: &[MetricsQueryRow], quantiles: &[f64]) -> Vec<MetricSumma
             instances: instances.len(),
             value,
             quantiles: Vec::new(),
+            rate: None,
         });
     }
     if let Some(throttled) = throttled_summary(&by_name) {
@@ -394,6 +589,7 @@ fn throttled_summary(by_name: &BTreeMap<&str, Vec<MetricsQueryRow>>) -> Option<M
         instances: periods.len(),
         value,
         quantiles: Vec::new(),
+        rate: None,
     })
 }
 
@@ -536,7 +732,7 @@ fn format_number(value: f64) -> String {
 
 /// A per-second rate: two decimals while small, so 7/s and 7.5/s line up,
 /// then the same short form as other numbers.
-fn format_rate(rate: f64) -> String {
+pub(crate) fn format_rate(rate: f64) -> String {
     if rate.abs() < 100.0 {
         format!("{rate:.2}")
     } else {
@@ -562,7 +758,7 @@ fn format_seconds(seconds: f64) -> String {
 
 /// An observation in the histogram's unit: seconds by the naming
 /// convention (`_seconds`), anything else as a plain number.
-fn format_observation(name: &str, value: f64) -> String {
+pub(crate) fn format_observation(name: &str, value: f64) -> String {
     if name.ends_with("_seconds") {
         format_seconds(value)
     } else {
@@ -588,6 +784,11 @@ fn format_summary_value(summary: &MetricSummary) -> String {
                         .value
                         .map_or_else(|| "-".to_string(), |v| format_observation(&summary.name, v))
                 );
+            }
+            // The rate the percentiles were measured at: for a latency
+            // histogram, the request rate (#2849).
+            if let Some(rate) = summary.rate {
+                let _ = write!(text, "  at {}/s", format_rate(rate));
             }
             text
         }
@@ -836,6 +1037,9 @@ mod tests {
         assert_eq!(latency.kind, MetricType::Histogram);
         // 1 s of latency over 84 requests.
         assert!((latency.value.unwrap() - 1.0 / 84.0).abs() < 1e-9);
+        // #2849: and the rate those requests came in at, beside it.
+        assert_eq!(latency.rate, Some(8.4));
+        assert_eq!(by_name("up").rate, None);
         assert_eq!(by_name("up").value, Some(2.0));
         assert!(
             !summaries.iter().any(|s| s.name.ends_with("_bucket")),
@@ -1111,6 +1315,95 @@ mod tests {
             &instances,
         );
         assert!(output.contains("P99"), "{output}");
+    }
+
+    /// Requests a second in each minute of [`load_rows`]: quiet, then
+    /// busier, then a plateau at 40 where every request is slow.
+    const LOAD_SCHEDULE: [f64; 11] = [
+        5.0, 5.0, 10.0, 10.0, 20.0, 20.0, 40.0, 40.0, 40.0, 40.0, 40.0,
+    ];
+
+    /// Ten minutes of two instances' latency buckets, scraped every 15 s,
+    /// sharing the load half and half. Requests take 20 ms below 40 req/s
+    /// and 800 ms at 40.
+    fn load_rows() -> Vec<MetricsQueryRow> {
+        let bounds = ["0.025", "0.1", "1", "+Inf"];
+        let mut totals = [[0.0_f64; 4]; 2];
+        let mut rows = Vec::new();
+        for at in (0..=600u64).step_by(15) {
+            let rate = LOAD_SCHEDULE[(at / 60) as usize];
+            let latency = if rate >= 40.0 { 0.8 } else { 0.02 };
+            for (index, instance) in ["default__web-0", "default__web-1"].iter().enumerate() {
+                for (bucket, le) in bounds.iter().enumerate() {
+                    let bound: f64 = le.parse().unwrap_or(f64::INFINITY);
+                    if at > 0 && latency <= bound {
+                        totals[index][bucket] += rate * 15.0 / 2.0;
+                    }
+                    rows.push(row(
+                        at,
+                        "http_request_duration_seconds_bucket",
+                        instance,
+                        &format!(r#","le":"{le}""#),
+                        totals[index][bucket],
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    /// #2849: the window's whole minutes by request rate, with the knee
+    /// at 40 req/s in the top band.
+    #[test]
+    fn latency_by_load_groups_whole_minutes_into_rate_bands() {
+        let result = by_load(
+            "http_request_duration_seconds",
+            &load_rows(),
+            (30, 600),
+            &load::LOAD_QUANTILES,
+        );
+        // Minute 0 opened before the window did; minute 10 hasn't ended.
+        assert_eq!(result.minutes, 9);
+        let minutes: Vec<usize> = result.bands.iter().map(|band| band.minutes).collect();
+        assert_eq!(minutes, vec![3, 0, 2, 0, 4]);
+        assert_eq!((result.bands[0].low, result.bands[4].high), (5.0, 40.0));
+        // Every minute's requests are counted: 60 s at its rate.
+        assert_eq!(result.bands[4].requests, 4.0 * 40.0 * 60.0);
+        let p99 = |index: usize| result.bands[index].quantiles[1].value.unwrap();
+        assert!(p99(0) < 0.025 && p99(4) > 0.9, "{result:?}");
+        insta::assert_snapshot!(render_by_load("default", "web", "10m", &result));
+    }
+
+    #[test]
+    fn latency_by_load_json_carries_each_bands_rates_and_quantiles() {
+        let result = by_load(
+            "http_request_duration_seconds",
+            &load_rows(),
+            (30, 600),
+            &load::LOAD_QUANTILES,
+        );
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["metric"], "http_request_duration_seconds");
+        assert_eq!(json["minutes"], 9);
+        let top = &json["bands"][4];
+        assert_eq!(top["high"], 40.0);
+        assert_eq!(top["minutes"], 4);
+        assert_eq!(top["quantiles"][1]["q"], 0.99);
+        assert_eq!(
+            json["bands"][1]["quantiles"][0]["value"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn latency_by_load_without_requests_says_so() {
+        let result = by_load("http_request_duration_seconds", &[], (0, 600), &[0.99]);
+        assert!(result.bands.is_empty());
+        let output = render_by_load("default", "web", "15m", &result);
+        assert!(
+            output.starts_with("no requests in http_request_duration_seconds"),
+            "{output}"
+        );
     }
 
     #[test]

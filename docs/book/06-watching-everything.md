@@ -366,6 +366,53 @@ From those per-interval increases, each reader takes what it needs. The overview
 
 None of this changed what's stored. The buckets were always kept, the rollups downsample each bucket on its own (which is what keeps percentiles computable over longer ranges), and the quantiles are computed when they're read, like the throttling ratio above.
 
+### Latency against load
+
+A p99 on its own still doesn't answer the question that "slow at peak" asks: *at what request rate* does p99 take off? Before 0.4.0 you answered it by lining up two series by eye, requests per second on one chart and latency on another, and guessing where one bent as the other climbed ([#2849](https://github.com/reliaburger/reliaburger/issues/2849)).
+
+It turns out the latency histogram can answer both halves alone. Its `+Inf` bucket counts every request it timed, so the bucket increases of one minute give that minute's request rate *and* its percentiles, from the same requests. Nothing has to be lined up with anything, and the rate is exactly the traffic the latency describes. (We looked for something better first. The ingress counters are node-wide, not per app, so they can't say which app was busy; an app's own `http_requests_total` might count requests the histogram doesn't time.)
+
+So `src/mayo/load.rs` cuts the histogram into whole minutes, adds an app's instances together minute by minute, and groups the minutes into five rate bands of equal width, from the quietest minute to the busiest. Each band's p50 and p99 come from its minutes' buckets added together, which weights every minute by its requests, just as Prometheus's `histogram_quantile` over `sum by (le)` would. `relish metrics web --by-load` prints them:
+
+```text
+default/web http_request_duration_seconds by request rate (last 10m, 9 whole minutes)
+REQ/S        MINUTES   REQUESTS        P50        P99
+5.00-12.00         3       1500     12.5ms     24.8ms
+12.00-19.00        0          0          -          -
+19.00-26.00        2       2400     12.5ms     24.8ms
+26.00-33.00        0          0          -          -
+33.00-40.00        4       9600    550.0ms    991.0ms
+```
+
+Equal-width bands make the left column a linear axis of load, which is what the question asks about. Equal-*count* bands (quintiles of the minutes) would put five minutes in each band but bunch a long quiet night into four bands and the peak into one. An empty band shows `-`, not zero: nothing ran at that rate, which is different from running fast. Only whole minutes count. The minute the window opens in and the one still running hold part of a minute's requests, and would read as a dip in load that never happened.
+
+`band_members` does the grouping, and has one small trap. A band's index is `((rate - low) / width) as usize`, and the busiest minute sits exactly on the top edge, so it computes as one band past the last. `.min(count - 1)` puts it back. The `as usize` cast is also worth a word: Rust never converts numbers implicitly, unlike C, and `as` from `f64` to an integer truncates towards zero and *saturates* (a negative becomes 0, `NaN` becomes 0) rather than being undefined behaviour as C's cast is.
+
+The overview shows the rate too. Each histogram line ends with the rate it observed over the newest interval, `at 8.40/s`, and `-o json` carries it as `rate`. On the dashboard the requests chart now shares a row with the p99 chart, over the same fifteen minutes, so a p99 climbing with traffic reads straight across. An app that counts its requests only in its latency histogram gets the rate from the histogram's `_count`.
+
+### A finding for the knee
+
+`relish wtf` reads the same minutes. Each node's `/v1/diagnostics` already read twenty minutes of throttling counters from its Mayo store; now it also reads every `_bucket` series whose name says duration or latency, picks each app's latency histogram, and sends each instance's minutes (`latency_history` in `src/bun/diagnostics.rs`). JSON has no infinity, so the bucket bounds travel as their `le` labels, `"+Inf"` included, and `parse_bound` turns them back into numbers in `wtf`.
+
+`latency_knee` in `src/relish/wtf/diagnose.rs` compares the busiest band with *the quieter half of the minutes*, those below the median rate. Why not the band below the top? Because a knee that starts at 60% of the peak makes the top two bands both slow, and a comparison with its neighbour would see nothing. The quieter half is the app's normal. A knee, then, is all of these:
+
+- **The busiest band holds three whole minutes.** One slow minute at the peak is a garbage collection or a cold cache. Three is a load the app can't carry.
+- **Load actually rose.** The busiest band's rate is at least 150% of the quieter half's. A steady load has one band and no knee, however slow it is: something else made it slow.
+- **p99 rose at least 3x.** p99 comes from buckets, and the client libraries' default buckets grow by about 2.5x each. Less than 3x can be one bucket's rounding.
+- **p99 rose at least twice as much as the load did.** If the rate doubled and p99 doubled, latency grows in a straight line with load. That's a trend to plan capacity by, not a knee; a knee is latency growing much faster than the load that drives it.
+- **The slow p99 is at least 100 ms**, about where people notice a wait. Going from 2 ms to 20 ms is a knee no user feels. A histogram whose name ends in neither `_seconds` nor `_milliseconds` (or `_ms`) has no unit we can compare a floor with, so it isn't judged.
+- **Each side holds a hundred requests.** Below that, p99 is just the slowest request.
+
+The finding is a warning, never critical, for the reason throttling is: an app that answers slowly still answers, and when it stops, its health checks and alerts say so.
+
+```text
+web p99 rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s
+```
+
+The tests build the series the issue describes: `a_p99_that_takes_off_at_the_busiest_rates_is_a_knee` (20 ms up to 80 req/s, 800 ms past it), `latency_growing_in_step_with_load_is_no_knee` (3 ms per req/s, which never reaches 3x across a band), `a_steady_load_has_no_knee_however_slow`, `a_short_slow_peak_is_no_knee` (two minutes don't, three do), and `a_knee_must_be_slow_enough_to_notice_and_at_the_busy_end`.
+
+One thing here is a compromise. The latency minutes don't live in `WtfInputs`, the evidence struct every check reads; they travel beside it, and `relish wtf` adds the `latency` check to the report after `diagnose`, the way it adds `environment`. Rust struct literals must name every field (there's no default for a missing one, as Go's zero values give), so a new field in `WtfInputs` changes every place that builds one, and the agent tools, which were being rewritten on another branch at the time, build several. Folding it in is a small follow-up once that work lands. Until then, `relish agent context` doesn't see the knee.
+
 ## Alert evaluation
 
 Four built-in alert rules catch the most common failure modes:
