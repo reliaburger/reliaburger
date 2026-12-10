@@ -4515,6 +4515,9 @@ pub fn format_batch_watch(summary: &serde_json::Value) -> String {
     if let Some(reason) = summary["quota_blocked_reason"].as_str() {
         output.push_str(&format!(" | quota blocked: {reason}"));
     }
+    if let Some(reason) = summary["withheld_reason"].as_str() {
+        output.push_str(&format!(" | waiting: {reason}"));
+    }
     if let Some(reason) = summary["unrunnable_reason"].as_str() {
         output.push_str(&format!(" | refused: {reason}"));
     }
@@ -4886,6 +4889,9 @@ pub fn format_array_summary(batch_id: u64, summary: &serde_json::Value) -> Strin
     ));
     if let Some(reason) = summary["quota_blocked_reason"].as_str() {
         out.push_str(&format!("  waiting for quota: {reason}\n"));
+    }
+    if let Some(reason) = summary["withheld_reason"].as_str() {
+        out.push_str(&format!("  waiting for a node: {reason}\n"));
     }
     if let Some(reason) = summary["unrunnable_reason"].as_str() {
         out.push_str(&format!("  refused: {reason}\n"));
@@ -8161,6 +8167,23 @@ mod task_array_tests {
         );
         let unknown = serde_json::json!({"kind":"schedule","name":"nightly","namespace":"ops","cron":{"expression":"* * * * *"},"total":1,"revision":1,"skipped":{"minute":29000002,"reason":{"unknown_outcome":{"run":33}}},"skipped_count":6});
         assert!(format_batch_watch(&unknown).contains("skipped: run 33 has an unknown outcome"));
+    }
+
+    /// #2763: a run waiting because every node is withheld says which
+    /// nodes and why, in the list and in its status.
+    #[test]
+    fn status_says_a_run_waits_on_withheld_nodes_and_names_them() {
+        let reason = "every node that could run it is withheld from new work: \
+                      node-1 (not ready), node-2 (cordoned by the bun upgrade)";
+        let run = serde_json::json!({"kind":"array","batch_id":4,"status":"Running","queued":1,"withheld_reason":reason});
+        assert!(format_batch_watch(&run).contains(&format!(" | waiting: {reason}")));
+        assert!(
+            format_array_summary(4, &run).contains(&format!("  waiting for a node: {reason}\n"))
+        );
+        // A run that isn't waiting on nodes says nothing about them.
+        let free = serde_json::json!({"kind":"array","batch_id":4,"status":"Running","withheld_reason":null});
+        assert!(!format_batch_watch(&free).contains("waiting"));
+        assert!(!format_array_summary(4, &free).contains("waiting"));
     }
 
     #[test]

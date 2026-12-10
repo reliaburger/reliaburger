@@ -1417,6 +1417,7 @@ mod tests {
                 acme: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(Vec::new()),
+                job_waits: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(vec![

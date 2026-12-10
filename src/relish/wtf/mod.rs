@@ -19,7 +19,7 @@ pub use model::{
     CertificateObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
-    LatencyObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
+    JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
     NodeGitOpsUnreadable, NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
     RestartObservation, ServiceObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs,
     WtfOk, WtfReport, WtfSummary, WtfUnknown,

@@ -817,7 +817,7 @@ is `src/bun/task_array_leader.rs`.
   scheduler would place a new app replica there: its readiness evidence says
   ready, its egress enforcement isn't degraded, its identity isn't retired,
   and no bun upgrade or OS rollout has
-  cordoned it (`withheld_nodes` in `src/bun/task_array_leader.rs`). A
+  cordoned it (`withheld_causes` in `src/bun/withheld.rs`). A
   withheld node still answers syncs: the chunks it already holds keep
   running, and their results count. Only its free slots are ignored. A
   `relish fault node-drain` withdraws the node's readiness, so for the
@@ -825,6 +825,13 @@ is `src/bun/task_array_leader.rs`.
   nodes, and with none ready they wait in the queue (#2754). A node whose
   readiness hasn't reached the leader yet isn't withheld, so jobs don't
   stall while reports catch up after a leader change.
+  A run waiting because every node that could run it is withheld says so:
+  `GET /v1/batch/{id}` and `GET /v1/batch/summaries` carry
+  `withheld_reason` and `withheld_nodes` (each node and its cause), worked
+  out by the leader when read from the same `withheld_causes`, never stored,
+  so nothing in the council's state changes (#2763). A follower forwards
+  both reads to the leader. A run waiting on its quota keeps its quota
+  reason instead.
 - **Unknown outcomes.** A holder that goes quiet past the silence window, or
   refuses the array, loses its chunks. With `replay_unknown = true` the
   leader requeues them (`TaskArrayWrite::Requeue`) at the next grant attempt.

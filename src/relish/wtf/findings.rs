@@ -536,6 +536,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "jobs-waiting-on-nodes",
+        severities: WARNING,
+        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, retired, or cordoned by an upgrade or OS rollout",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "deploy-stuck",
         severities: WARNING,
         meaning: "a deploy operation has stayed active for too long",

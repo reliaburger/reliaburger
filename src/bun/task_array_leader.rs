@@ -1396,75 +1396,12 @@ pub struct TickInputs<'a> {
     /// [`REFUSALS_BEFORE_REQUEUE`] ticks running (see [`RefusedReports`]).
     /// Their chunks go back to the queue like a refusing holder's.
     pub stuck: BTreeSet<(u64, NodeId)>,
-    /// Nodes that take no new work this tick (see [`withheld_nodes`]): a
+    /// Nodes that take no new work this tick (see
+    /// [`super::withheld::withheld_causes`]): a
     /// drained or unready node, or one a rollout has cordoned. They get no
     /// new chunks; the chunks they already hold still run, and their
     /// results still count (#2754).
     pub withheld: BTreeSet<NodeId>,
-}
-
-/// Nodes that take no new job work, for the same reasons the scheduler
-/// keeps new app replicas off them (#2754): the node's own readiness
-/// evidence says it isn't ready (a Smoker `node-drain` withdraws it), its
-/// egress enforcement is degraded, its certificate has been retired, or a
-/// bun upgrade or OS rollout has cordoned it. `unready` holds the nodes
-/// [`unready_in`] lists. A node with no report yet isn't withheld: jobs don't
-/// stall while reports catch up after a leader change, and a node that
-/// is really gone stops answering syncs anyway.
-pub fn withheld_nodes(
-    targets: &[NodeId],
-    unready: &BTreeSet<NodeId>,
-    desired: Option<&crate::council::types::DesiredState>,
-) -> BTreeSet<NodeId> {
-    targets
-        .iter()
-        .filter(|node| {
-            unready.contains(*node)
-                || desired.is_some_and(|desired| {
-                    desired
-                        .security_state
-                        .crl
-                        .retired_nodes
-                        .contains_key(&node.0)
-                        || super::summary::Cordon::of_node(
-                            &node.0,
-                            desired.active_upgrade.as_ref(),
-                            desired.os_rollout.as_ref(),
-                        )
-                        .is_some()
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-/// The nodes whose latest reports, as the leader aggregated them, say
-/// they aren't ready: a readiness report that says not ready, or a
-/// capability report with degraded egress enforcement. These are the
-/// app scheduler's two readiness signals (`SchedulerNodeState::ready`).
-/// A node with neither report isn't listed.
-pub fn unready_in(aggregated: &crate::reporting::aggregator::AggregatedState) -> BTreeSet<NodeId> {
-    let not_ready = aggregated
-        .readiness
-        .iter()
-        .filter(|(_, report)| !report.evidence.ready)
-        .map(|(node, _)| node.clone());
-    let egress_degraded = aggregated
-        .capabilities
-        .iter()
-        .filter(|(_, report)| report.egress_degraded)
-        .map(|(node, _)| node.clone());
-    not_ready.chain(egress_degraded).collect()
-}
-
-/// [`unready_in`] the leader's aggregated reports. Empty off the leader or
-/// before any report.
-fn unready_nodes(state: &ApiState) -> BTreeSet<NodeId> {
-    let Some(aggregated) = &state.aggregated_rx else {
-        return BTreeSet::new();
-    };
-    // One borrow, released at the end of the statement.
-    unready_in(&aggregated.borrow())
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -1758,7 +1695,7 @@ async fn is_leading(state: &ApiState) -> bool {
 }
 
 /// Every node to sync, with its API URL (`None` for this node).
-async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
+pub(crate) async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
     let self_name = state
         .node_name
         .clone()
@@ -2111,7 +2048,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // slow sync mustn't let the other nodes' refusals fail the run.
     let silence = state.task_arrays.silence_timeout;
     let eligible = eligible_nodes(&target_nodes, &memory.failing, Instant::now(), silence);
-    let unready = unready_nodes(state);
+    let unready = super::withheld::unready_nodes(state);
     let last_heard = memory.last_heard.clone();
     let now_epoch_secs = crate::meat::batch_ids::epoch_now_secs();
     // Plan under the state's read lock: nothing is copied but each array's
@@ -2135,7 +2072,9 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             now_epoch_secs,
             eligible,
             stuck,
-            withheld: withheld_nodes(&target_nodes, &unready, view.desired),
+            withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+                .into_keys()
+                .collect(),
         };
         let mut refused = Vec::new();
         let writes = plan_tick_reporting(view.arrays, budget.as_mut(), &inputs, &mut refused);
@@ -3018,110 +2957,6 @@ mod tests {
         assert!(results.iter().any(|(from, _)| *from == node("a")));
         assert!(grants.iter().all(|(to, _)| *to == node("b")), "{grants:?}");
         assert!(!grants.is_empty());
-    }
-
-    /// The app scheduler counts degraded egress enforcement as not ready,
-    /// so job grants must too; a node with no report isn't listed.
-    #[test]
-    fn unready_nodes_are_those_reporting_not_ready_or_degraded_egress() {
-        use crate::reporting::aggregator::AggregatedState;
-        use crate::reporting::types::{NodeCapabilityReport, NodeReadinessReport};
-
-        let readiness = |name: &str, ready: bool| {
-            (
-                node(name),
-                NodeReadinessReport {
-                    node_id: node(name),
-                    evidence: crate::bun::readiness::NodeReadinessEvidence {
-                        ready,
-                        observed_at_unix_ms: 1,
-                        subsystems: Vec::new(),
-                    },
-                },
-            )
-        };
-        let capability = |name: &str, egress_degraded: bool| {
-            (
-                node(name),
-                NodeCapabilityReport {
-                    node_id: node(name),
-                    capabilities: Default::default(),
-                    egress_enforcement: Vec::new(),
-                    egress_degraded,
-                    egress_affected_workloads: Vec::new(),
-                },
-            )
-        };
-        let aggregated = AggregatedState {
-            readiness: HashMap::from([
-                readiness("drained", false),
-                readiness("fenced", true),
-                readiness("ready", true),
-            ]),
-            capabilities: HashMap::from([
-                capability("fenced", true),
-                capability("ready", false),
-                capability("unreported-readiness", true),
-            ]),
-            ..Default::default()
-        };
-        assert_eq!(
-            unready_in(&aggregated),
-            BTreeSet::from([
-                node("drained"),
-                node("fenced"),
-                node("unreported-readiness")
-            ])
-        );
-        assert!(unready_in(&AggregatedState::default()).is_empty());
-    }
-
-    #[test]
-    fn withheld_nodes_are_the_unready_the_retired_and_the_cordoned() {
-        use crate::os::rollout::{OsNodePhase, plan};
-
-        let targets: Vec<NodeId> = ["drained", "retired", "rolling", "ready", "unreported"]
-            .into_iter()
-            .map(node)
-            .collect();
-        let unready = BTreeSet::from([node("drained")]);
-        let mut desired = crate::council::types::DesiredState::default();
-        desired.security_state.crl.retired_nodes.insert(
-            "retired".into(),
-            crate::cluster::retirement::NodeRetirement {
-                node_id: "retired".into(),
-                retired_by: "operator".into(),
-                reason: "powered off".into(),
-                retired_at_unix_ms: 30,
-                released_placements: Default::default(),
-                released_registry_writers: Default::default(),
-                released_node_fault: None,
-                released_endpoint_consumer: false,
-            },
-        );
-        let mut rollout = plan(
-            "os-1",
-            "2026.42.0",
-            "https://example/os-channel.json",
-            "ready",
-            vec![
-                ("rolling".into(), "a".into(), false, "2026.41.0".into()),
-                ("ready".into(), "b".into(), true, "2026.41.0".into()),
-            ],
-            0,
-        );
-        rollout.nodes[0].phase = OsNodePhase::Draining;
-        desired.os_rollout = Some(rollout);
-
-        assert_eq!(
-            withheld_nodes(&targets, &unready, Some(&desired)),
-            BTreeSet::from([node("drained"), node("retired"), node("rolling")])
-        );
-        // Without the desired state (a standalone node) only readiness counts.
-        assert_eq!(
-            withheld_nodes(&targets, &unready, None),
-            BTreeSet::from([node("drained")])
-        );
     }
 
     /// A node's answer refusing every running array for `reason`;

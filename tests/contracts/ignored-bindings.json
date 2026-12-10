@@ -2131,6 +2131,12 @@
   },
   {
     "source": "tests/cluster_task_arrays.rs",
+    "function": "a_run_waiting_on_drained_nodes_names_them_from_any_node",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_run_waiting_on_drained_nodes_names_them_from_any_node"
+  },
+  {
+    "source": "tests/cluster_task_arrays.rs",
     "function": "hung_worker_api_does_not_stall_other_nodes_arrays",
     "binary": "reliaburger::cluster_task_arrays",
     "test": "hung_worker_api_does_not_stall_other_nodes_arrays"

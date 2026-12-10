@@ -338,6 +338,9 @@ pub async fn batch_status_handler(
         let progress = record.state.summary();
         let mut summary = super::task_array_api::array_summary(batch_id, record, &nodes);
         super::task_array_api::enrich_summary(&mut summary, &arrays, batch_id);
+        // Worked out at read time, never stored (#2763).
+        let withheld = super::withheld::WithheldView::read(&state).await;
+        super::withheld::attach(&mut summary, withheld.waiting(record, &nodes).as_ref());
         summary["state_bytes"] = serde_json::json!(super::task_array_api::state_bytes([record]));
         summary["rates"] = serde_json::to_value(
             state
@@ -354,11 +357,13 @@ pub async fn batch_status_handler(
         {
             return response;
         }
+        let withheld = super::withheld::WithheldView::read(&state).await;
         let mut summary = super::task_array_api::manifest_summary(
             batch_id,
             manifest,
             &arrays,
             &state.task_arrays,
+            &withheld,
         )
         .await;
         let cohorts: Option<Vec<_>> = manifest

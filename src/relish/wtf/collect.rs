@@ -19,7 +19,7 @@ use super::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
     CertificateObservation, ClusterEvidence, CouncilObservation, CpuThrottleObservation,
     DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
-    GitOpsObservation, ImageCollectionObservation, IsolationObservation, LatencyObservation,
+    GitOpsObservation, ImageCollectionObservation, IsolationObservation, JobWaitObservation, LatencyObservation,
     LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
     NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
     ServiceObservation, TokenObservation, WtfInputs,
@@ -277,6 +277,12 @@ pub async fn collect_with_latency(
         // Policies live in the council; a standalone node has none.
         Evidence::available(collected_at, Default::default())
     };
+    // The leader works out which runs wait on withheld nodes when asked;
+    // a follower forwards the read to it (#2763).
+    let job_waits = collect_job_waits(
+        bounded("job runs", control_client.job_summaries(false)).await,
+        collected_at,
+    );
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
     let backups = if cluster_enabled {
         collect_backups(&endpoints, &collected, collected_at)
@@ -305,6 +311,7 @@ pub async fn collect_with_latency(
             acme,
             policies,
             backups,
+            job_waits,
         },
         applications: ApplicationEvidence {
             restarts,
@@ -1067,6 +1074,46 @@ fn append_diagnostic_source<T, U, F>(
 /// Each node's council backup loop, from its diagnostics (#2016). `endpoints`
 /// and `collected` are parallel: the endpoint says whether the node votes
 /// and leads.
+/// The runs in the leader's run list (`GET /v1/batch/summaries`) that wait
+/// because every node that could run them is withheld (#2763).
+fn collect_job_waits(
+    summaries: Result<serde_json::Value, String>,
+    collected_at: u64,
+) -> Evidence<Vec<JobWaitObservation>> {
+    let summaries = match summaries {
+        Ok(summaries) => summaries,
+        Err(reason) => return Evidence::Unavailable { reason },
+    };
+    let waits = summaries["batches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| {
+            let reason = run["withheld_reason"].as_str()?;
+            // A mixed run's withheld nodes are on its waiting profile.
+            let nodes = std::iter::once(run)
+                .chain(run["cohorts"].as_array().into_iter().flatten())
+                .flat_map(|row| row["withheld_nodes"].as_array().into_iter().flatten())
+                .filter_map(|node| {
+                    let cause: crate::bun::withheld::WithheldCause =
+                        serde_json::from_value(node["cause"].clone()).ok()?;
+                    Some(format!("{} ({cause})", node["node"].as_str()?))
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            Some(JobWaitObservation {
+                batch_id: run["batch_id"].as_u64()?,
+                name: run["name"].as_str().unwrap_or("?").to_string(),
+                namespace: run["namespace"].as_str().unwrap_or("default").to_string(),
+                reason: reason.to_string(),
+                nodes,
+            })
+        })
+        .collect();
+    Evidence::available(collected_at, waits)
+}
+
 fn collect_backups(
     endpoints: &[NodeEndpoint],
     collected: &[NodeCollection],
@@ -1631,6 +1678,49 @@ mod tests {
     /// #2876: a delay routed to three nodes is one fault to wtf (and so to
     /// `relish agent context`), naming its app and every node it's on,
     /// though each node names itself in the copy's `target_node`.
+    /// #2763: the runs that wait on withheld nodes come from the leader's
+    /// run list, a mixed run's nodes from its waiting profile.
+    #[test]
+    fn job_waits_are_the_runs_the_leader_says_wait_on_withheld_nodes() {
+        let reason = "every node that could run it is withheld from new work: a (not ready)";
+        let summaries = serde_json::json!({"batches": [
+            {"kind": "array", "batch_id": 3, "name": "render", "namespace": "default",
+             "withheld_reason": reason,
+             "withheld_nodes": [{"node": "a", "cause": "not_ready"}]},
+            {"kind": "array", "batch_id": 4, "name": "free", "namespace": "default",
+             "withheld_reason": null, "withheld_nodes": []},
+            {"kind": "manifest", "batch_id": 5, "name": "mixed", "namespace": "ops",
+             "withheld_reason": reason,
+             "cohorts": [{"withheld_nodes": [{"node": "b", "cause": "cordoned_by_os_rollout"}]}]},
+            {"kind": "schedule", "batch_id": null, "name": "nightly"},
+        ]});
+        let waits = collect_job_waits(Ok(summaries), 9);
+        let waits = waits.value().unwrap();
+        assert_eq!(
+            waits,
+            &vec![
+                JobWaitObservation {
+                    batch_id: 3,
+                    name: "render".into(),
+                    namespace: "default".into(),
+                    reason: reason.into(),
+                    nodes: vec!["a (not ready)".into()],
+                },
+                JobWaitObservation {
+                    batch_id: 5,
+                    name: "mixed".into(),
+                    namespace: "ops".into(),
+                    reason: reason.into(),
+                    nodes: vec!["b (cordoned by the OS rollout)".into()],
+                },
+            ]
+        );
+        assert!(matches!(
+            collect_job_waits(Err("timed out".into()), 9),
+            Evidence::Unavailable { .. }
+        ));
+    }
+
     #[test]
     fn copies_of_one_injection_are_one_fault() {
         let copy = |node: &str, id: u64, injection: Option<u64>| {

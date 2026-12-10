@@ -1088,6 +1088,121 @@ async fn a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_no
     root.cancel();
 }
 
+/// #2763: a run waiting because every node is drained says so, naming each
+/// node and why, and a follower's read gets the leader's answer. Once one
+/// node is ready again the run runs and the reason goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a real multi-node cluster; run with make test-cluster"]
+async fn a_run_waiting_on_drained_nodes_names_them_from_any_node() {
+    assert!(cluster_tests_enabled());
+    let (root, _data, _ports, nodes, token) = common_cluster(Duration::from_secs(2)).await;
+    for node in &nodes {
+        node.readiness.register("node:chaos-drain", true).await;
+        node.readiness
+            .degraded("node:chaos-drain", "node drain fault is active")
+            .await;
+    }
+    let leader = nodes
+        .iter()
+        .position(|node| *node.thinks_leader.borrow())
+        .unwrap();
+    let follower = (leader + 1) % nodes.len();
+    wait_until(
+        "the leader hears that every node is drained",
+        Duration::from_secs(30),
+        async || {
+            nodes.iter().all(|node| {
+                nodes[leader]
+                    .aggregated_rx
+                    .borrow()
+                    .readiness
+                    .get(&reliaburger::meat::NodeId::new(node.name.clone()))
+                    .is_some_and(|report| !report.evidence.ready)
+            })
+        },
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let response = http
+        .post(format!(
+            "http://127.0.0.1:{}/v1/jobs/runs",
+            nodes[leader].api_port
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"name":"waits-for-a-node","request_id":"first","definition":{"template":{"runtime":"process","exec":BINARY}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let id = response.json::<Value>().await.unwrap()["batch_id"]
+        .as_u64()
+        .unwrap();
+    let read = async |path: &str| -> Value {
+        http.get(format!(
+            "http://127.0.0.1:{}{path}",
+            nodes[follower].api_port
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    let mut summary = Value::Null;
+    wait_until(
+        "a follower's status read names the withheld nodes",
+        Duration::from_secs(30),
+        async || {
+            summary = read(&format!("/v1/batch/{id}")).await;
+            summary["withheld_reason"].is_string()
+        },
+    )
+    .await;
+    let mut withheld: Vec<(String, String)> = summary["withheld_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                node["node"].as_str().unwrap().to_string(),
+                node["cause"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    withheld.sort();
+    let mut expected: Vec<(String, String)> = nodes
+        .iter()
+        .map(|node| (node.name.clone(), "not_ready".to_string()))
+        .collect();
+    expected.sort();
+    assert_eq!(withheld, expected, "{summary}");
+    assert_eq!(
+        summary["held"], 0,
+        "nothing is granted while every node is drained"
+    );
+    let listing = read("/v1/batch/summaries").await;
+    let row = listing["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["batch_id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("run {id} missing from {listing}"));
+    assert_eq!(row["withheld_reason"], summary["withheld_reason"]);
+
+    nodes[follower].readiness.ready("node:chaos-drain").await;
+    wait_until("the run finishes", Duration::from_secs(60), async || {
+        summary = read(&format!("/v1/batch/{id}")).await;
+        summary["succeeded"] == 1
+    })
+    .await;
+    assert_eq!(summary["withheld_reason"], Value::Null, "{summary}");
+    root.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a real multi-node cluster; run with make test-cluster"]
 async fn losing_a_singleton_worker_requires_exact_operator_replay_before_another_attempt() {

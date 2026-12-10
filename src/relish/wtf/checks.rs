@@ -318,6 +318,17 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "deploy-an-app",
     },
     CheckKind {
+        id: "jobs",
+        findings: &["jobs-waiting-on-nodes"],
+        sources: &["job_waits"],
+        tests: "Asks the leader which job runs wait because every node that could run \
+                them is withheld from new work: not ready, egress enforcement degraded, \
+                retired, or cordoned by a bun upgrade or OS rollout. Each such run is a \
+                warning naming the nodes and why. With none there's no row.",
+        docs: "14_batch-jobs.md#runs-waiting-for-a-node",
+        manual: "batch-jobs",
+    },
+    CheckKind {
         id: "rollouts",
         findings: &["rollout-failed"],
         sources: &[],
