@@ -215,6 +215,18 @@ async fn test_setup_with_metrics(
 async fn test_setup_with_timed_metrics(
     samples: &[(&str, &str, &str, u64, f64)],
 ) -> (Router, CancellationToken, tempfile::TempDir) {
+    let labelled: Vec<(&str, &str, &str, &[(&str, &str)], u64, f64)> = samples
+        .iter()
+        .map(|(name, app, instance, at, value)| (*name, *app, *instance, &[][..], *at, *value))
+        .collect();
+    test_setup_with_labelled_metrics(&labelled).await
+}
+
+/// [`test_setup_with_timed_metrics`], with extra labels per sample (a
+/// histogram bucket's `le`, say).
+async fn test_setup_with_labelled_metrics(
+    samples: &[(&str, &str, &str, &[(&str, &str)], u64, f64)],
+) -> (Router, CancellationToken, tempfile::TempDir) {
     use crate::mayo::types::{MetricKey, Sample};
 
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -228,10 +240,13 @@ async fn test_setup_with_timed_metrics(
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = MayoStore::new(dir.path().to_path_buf());
-    for (name, app_filter, instance, timestamp, value) in samples {
+    for (name, app_filter, instance, extra, timestamp, value) in samples {
         let mut labels = std::collections::BTreeMap::new();
         labels.insert("app".to_string(), app_filter.to_string());
         labels.insert("instance".to_string(), instance.to_string());
+        for (label, label_value) in *extra {
+            labels.insert(label.to_string(), label_value.to_string());
+        }
         let key = MetricKey::with_labels(*name, labels);
         store.insert(&key, Sample::at(*timestamp, *value));
     }
@@ -11337,6 +11352,73 @@ async fn the_chart_endpoint_draws_a_histogram_as_mean_latency() {
     shutdown.cancel();
 }
 
+/// #2848: a histogram's p99 per scrape interval, from its stored buckets.
+/// 100 requests in the interval: 90 within 100 ms, 99 within 500 ms, so
+/// rank 99 lands at the top of the 500 ms bucket. A `q` outside 0 to 1, or
+/// none, is a bad request.
+#[tokio::test]
+async fn the_chart_endpoint_draws_a_histogram_quantile_from_its_buckets() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples: Vec<(&str, &str, &str, &[(&str, &str)], u64, f64)> = Vec::new();
+    for (le, before, after) in [
+        (&[("le", "0.1")][..], 10.0, 100.0),
+        (&[("le", "0.5")][..], 10.0, 109.0),
+        (&[("le", "+Inf")][..], 10.0, 110.0),
+    ] {
+        samples.push((
+            "latency_seconds_bucket",
+            "default/web",
+            "web-0",
+            le,
+            now - 20,
+            before,
+        ));
+        samples.push((
+            "latency_seconds_bucket",
+            "default/web",
+            "web-0",
+            le,
+            now - 10,
+            after,
+        ));
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=latency_seconds&kind=quantile&q=0.99",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        chart["timestamps"],
+        serde_json::json!([now - 10]),
+        "{chart}"
+    );
+    assert_eq!(chart["series"][0]["label"], "web-0");
+    assert_eq!(chart["series"][0]["values"], serde_json::json!([0.5]));
+
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=latency_seconds&kind=quantile&q=0.5",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let p50 = chart["series"][0]["values"][0].as_f64().unwrap();
+    assert!((p50 - 0.1 * 50.0 / 90.0).abs() < 1e-12, "{chart}");
+
+    for query in ["kind=quantile", "kind=quantile&q=99", "kind=quantile&q=-1"] {
+        let (status, _) = get(
+            app.clone(),
+            &format!("/v1/metrics/app/web/default/chart?name=latency_seconds&{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    shutdown.cancel();
+}
+
 /// #2847: the dashboard's throttling chart is computed at query time from
 /// the two stored period counters: 100 x rate(throttled) / rate(periods).
 #[tokio::test]
@@ -11404,6 +11486,7 @@ async fn the_app_page_charts_what_the_app_exposes() {
         ("http_requests_total", "default/web", 1.0),
         ("http_request_duration_seconds_sum", "default/web", 1.0),
         ("http_request_duration_seconds_count", "default/web", 1.0),
+        ("http_request_duration_seconds_bucket", "default/web", 1.0),
     ])
     .await;
     let (status, body) = get(app, "/ui/app/web/default").await;
@@ -11413,6 +11496,7 @@ async fn the_app_page_charts_what_the_app_exposes() {
         "chart?name=process_cpu_percent&amp;kind=gauge",
         "chart?name=http_requests_total&amp;kind=rate",
         "chart?name=http_request_duration_seconds&amp;kind=mean",
+        "chart?name=http_request_duration_seconds&amp;kind=quantile&amp;q=0.99",
     ] {
         assert!(html.contains(endpoint), "{endpoint} missing from {html}");
     }

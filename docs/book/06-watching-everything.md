@@ -336,6 +336,36 @@ We kept the per-minute buckets on the node and the judgement in `wtf` for the sa
 
 The tests start from rows, not from a cgroup. `throttling_history_splits_each_rise_into_its_minute` checks a rise lands in the minute of its later sample, and `a_restart_adds_its_new_series_and_a_reset_counts_from_zero` checks neither a new PID nor a reset makes the rise negative. In `diagnose.rs`, the tests build twenty minutes of an instance, idle or burning at its limit, and say what #2880 asked for: `a_four_minute_burn_at_the_limit_raises_nothing`, `fifteen_minutes_of_sustained_throttling_raises_a_warning` (and fourteen don't), `the_finding_clears_within_one_window_after_throttling_stops`, `an_app_with_autoscaling_headroom_is_informational` and `throttling_is_never_critical`.
 
+### Where latency problems live
+
+Until 0.4.0, `relish metrics` showed a histogram as its mean, and nothing else. That's the wrong number for latency. An app that answers 99 requests in 1 ms and one in 2 s has a mean of 21 ms, which looks fine, while one user in a hundred waits two seconds. "Slow at peak" lives in the tail, and the benchmark we designed around that incident found that Reliaburger's own metrics couldn't show it ([#2848](https://github.com/reliaburger/reliaburger/issues/2848)).
+
+The data was there all along. We already stored every `_bucket{le}` series as a counter, exactly so that percentiles could be worked out later. What was missing was the arithmetic, and it's the arithmetic Prometheus's [`histogram_quantile`](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) does ([`BucketQuantile` in `promql/quantile.go`](https://github.com/prometheus/prometheus/blob/main/promql/quantile.go)). Take p99 of 100 observations: its *rank* is 99. Walk the cumulative buckets until one holds at least 99, and assume the observations inside that bucket are spread evenly between its lower bound and its upper one. If 90 requests took 100 ms or less and 100 took 500 ms or less, rank 99 is nine tenths of the way through the ten requests between 100 and 500 ms, so p99 is 460 ms. A percentile is only as good as the buckets around it, and we copy Prometheus's answers at the edges so the numbers match what an operator's Grafana would say:
+
+- a rank that lands in the `+Inf` bucket answers the highest finite bound, since all we know is "more than that";
+- a first bucket whose bound is zero or below answers that bound;
+- counts that dip from one bucket to the next (two buckets scraped a moment apart can disagree) are raised to stay cumulative;
+- no `+Inf` bucket, or no observations at all, is no answer. Prometheus says NaN; we say `None`.
+
+Here's the core of `mayo::series::histogram_quantile`:
+
+```rust
+let mut buckets = buckets.to_vec();
+buckets.sort_by(|left, right| left.upper_bound.total_cmp(&right.upper_bound));
+let (inf, finite) = buckets.split_last_mut()?;
+if inf.upper_bound != f64::INFINITY || finite.is_empty() {
+    return None;
+}
+```
+
+Two things here are Rust being careful about floats. You can't call `sort()` on a `Vec<f64>` at all: `sort` needs `Ord`, and `f64` only has `PartialOrd`, because `NaN` compares as neither less, equal nor greater (we met this in Chapter 1). `total_cmp` is the escape hatch, a total order defined by IEEE 754 that puts every float, `NaN` included, somewhere. `split_last_mut` hands back the last element and the rest of the slice as two *separate* mutable borrows, `Option<(&mut Bucket, &mut [Bucket])>`. The borrow checker won't let you take two `&mut` into one `Vec` with indexing, because it can't prove the indices differ; `split_last_mut` can, since the two halves don't overlap. It returns `None` for an empty slice, so `?` turns "no buckets" into "no answer" in one character.
+
+Which buckets go in? A bucket's value is a counter since the process started, so a percentile of the raw counts is a percentile of the app's whole life. We want "the last fifteen minutes", which is the *increase* of each bucket over the window, Prometheus's `histogram_quantile(0.99, increase(x_bucket[15m]))`. `bucket_increases` works that out per scrape interval, per instance, and it takes the increase of each label set *before* adding label sets together. An app labelling its histogram by path has one set of buckets per path, and if one path's counters reset (the process restarted) and we summed first, the dip would read as a reset of the whole instance and throw the other paths' growth away. As with rates, a counter that went down counts again from zero. Unlike Prometheus, we don't extrapolate to the window's edges; the window is the samples we have.
+
+From those per-interval increases, each reader takes what it needs. The overview (`relish metrics web`) adds every instance's newest interval together, Prometheus's `sum by (le)`, and shows the app's p50, p95 and p99 next to the mean. `--name` adds up each instance's whole window and shows one line per instance, with `--quantile 0.999` (repeatable) choosing other percentiles. `-o json` carries them as `quantiles: [{q, value}]`, `value` being `null` rather than zero when there's nothing to say. The dashboard's chart endpoint gets a fifth kind, `quantile`, which draws `kind=quantile&q=0.99` as one line per instance per interval, and an app whose latency histogram has buckets gets a "p99 Latency" chart next to the mean one. A summary has `_sum` and `_count` but no buckets, so it keeps its mean and shows `-` for the percentiles.
+
+None of this changed what's stored. The buckets were always kept, the rollups downsample each bucket on its own (which is what keeps percentiles computable over longer ranges), and the quantiles are computed when they're read, like the throttling ratio above.
+
 ## Alert evaluation
 
 Four built-in alert rules catch the most common failure modes:

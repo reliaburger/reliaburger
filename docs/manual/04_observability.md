@@ -352,21 +352,41 @@ whichever node you talk to:
 relish metrics web                           # every metric, one number each
 relish metrics web --name http_requests_total   # per instance, with a trend
 relish metrics web --name http_request_duration_seconds --since 1h
+relish metrics web --name http_request_duration_seconds --quantile 0.999
 ```
 
 ```text
 METRIC                         TYPE       SERIES  INSTANCES  VALUE
-http_request_duration_seconds  histogram       2          2  mean 11.9ms
+http_request_duration_seconds  histogram       2          2  mean 11.9ms  p50 52.5ms  p95 99.8ms  p99 500.0ms
 http_requests_total            counter         4          2  8.40/s
 up                             gauge           2          2  2
 ```
 
 A counter (`_total`) shows its per-second rate, a histogram its mean
-observation, anything else its latest value, each added up across instances.
-With `--name` you get one line per instance, a rate for counters and a
-sparkline; a histogram named by its base shows mean latency per instance.
+observation and its p50, p95 and p99, anything else its latest value, each
+added up across instances. With `--name` you get one line per instance, a
+rate for counters and a sparkline; a histogram named by its base shows mean
+latency and the percentiles per instance, over the whole `--since` window,
+with a sparkline of the mean. `--quantile` picks other percentiles, from 0 to
+1 (repeat it for several); they replace the default three.
+
+The percentiles come from the histogram's buckets, worked out the way
+Prometheus's
+[`histogram_quantile`](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+does: find the bucket the percentile falls in and assume its observations
+are spread evenly across it. So a percentile is only as precise as the
+buckets around it. One that falls above the highest finite bucket shows that
+bucket's bound: a p99 of `500.0ms` with a top bucket of `le="0.5"` means "more
+than 500 ms". A window with no observations, and a summary (which has no
+buckets), show `-`. A counter that went down counts as a restart, as with
+rates. Mean latency alone hides the tail: an app answering 99 requests in
+1 ms and one in 2 s has a mean of 21 ms and a p99 near 2 s.
 `up` is 1 while an instance's last scrape worked and 0 when it failed. The
-app's page in the web dashboard charts the same data, one line per instance.
+app's page in the web dashboard charts the same data, one line per instance,
+and adds a p99 latency chart when the latency histogram has buckets. The
+chart endpoint draws any percentile:
+`/v1/metrics/app/{app}/{namespace}/chart?name=X&kind=quantile&q=0.99` gives
+`X`'s p99 per instance for each scrape interval.
 Axes and legends pick a readable unit (`12 MiB`, `300 µs`, `1.5k req/s`),
 and the legend shows each line's newest value until you hover over a point.
 
