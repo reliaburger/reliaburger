@@ -2928,6 +2928,45 @@ pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
 
 Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP and recovers the type from its displayed form. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
 
+It wasn't visible enough. Checking the gym's `killed-instance` scenario, we killed one replica of a two-replica app, killed another a few seconds later, and got "replica minimum: gym-api has 2 replicas, only 0 would survive" while `relish apps` showed both replicas running. The rail was right: the first replica had restarted, but its kill still had six seconds to settle. The refusal just didn't say so, and a refusal that looks wrong teaches people (and agents) to distrust the rail. So the violation now carries the kills it counted (#2833):
+
+```rust
+pub struct SettlingKill {
+    pub fault_id: u64,
+    pub node: Option<String>,
+    pub instance: Option<String>,
+    /// The replicas it counts as out; `None` for a kill of every replica.
+    pub replicas: Option<u32>,
+    pub ago_secs: u64,
+    pub settles_in_secs: u64,
+}
+
+impl SettlingKill {
+    pub fn from_summary(fault: &FaultSummary) -> Option<Self> {
+        let FaultType::Kill { count } = parse_listed_signal_fault(&fault.fault_type)? else {
+            return None;
+        };
+        let settles_in_secs = fault.remaining_secs.saturating_add(1);
+        Some(SettlingKill {
+            fault_id: fault.id,
+            node: fault.node.clone(),
+            instance: fault.target_instance.clone(),
+            replicas: (count > 0).then_some(count),
+            ago_secs: KILL_SETTLE.as_secs().saturating_sub(settles_in_secs),
+            settles_in_secs,
+        })
+    }
+}
+```
+
+The first line does two jobs. The `?` after `parse_listed_signal_fault(...)` works on `Option` as it does on `Result`: a `None` (the entry isn't a pause or a kill) returns `None` from the whole function. What's left is a `FaultType`, and the let-else keeps only a kill, so a pause falls into the `else` and returns `None` too. A pause isn't listed: a paused replica doesn't read as healthy, and its fault stays on the list for as long as it lasts, so nobody wonders why it counts.
+
+Both the node's own registry and the cluster-wide evidence build these from the same `FaultSummary` a fault list shows, so they can't disagree. That summary's `remaining_secs` is rounded down, which means the true wait is up to a second longer; `settles_in_secs` adds the second, so "retry in 6s" never sends anyone back early. It can make the age a second short, which is the error we'd rather have.
+
+The rail itself didn't change. `check_replica_minimum` copies `context.settling_kills` into the violation, and `Display` appends each kill and the longest wait: "fault 1 killed 1 replica on node-1 4s ago and counts 1 replica as out until it settles in 6s; retry in 6s". The API's 400 adds the same as fields, `code: "replica_minimum"`, the `settling` list and `retry_after_secs`, plus a `Retry-After` header, because a script shouldn't have to parse an English sentence to learn how long to wait. A refusal no kill contributed to gets no wait at all: telling someone to retry a kill of a single-replica app's last replica would be a lie.
+
+What it doesn't name, for a kill of a count, is which instance went: the node picks those when it signals, and the fault records only what was asked for. A kill with `--instance` names it; a kill of `--count 1` says "1 replica on node-1", which is enough to find it in the fault list.
+
 The game keeps a rule of its own as well: in kill mode it holds fire while a kill is out. That isn't the protection any more; the server is. It's about what the screen says. The console gives bun ten seconds, and the server's path can take longer (a leader read, the cluster-wide evidence, the signal), so a timeout doesn't mean the kill failed. Only a 4xx is a clear no, which brings the invader back. A timeout, a dropped connection or a 5xx is `KillAnswer::Unknown`: the game says so, and holds fire until the workload list shows the instance has left `running` or restarted (its restart count moved), or 30 seconds have passed, by which time the server's own window has closed too.
 
 ## Lessons learned

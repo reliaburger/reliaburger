@@ -198,7 +198,25 @@ which nodes run the target, checks the replica rail against every replica in
 the cluster (so `kill web --count 3` on a three-replica app is refused even
 though each node holds one, and a pause without `--instance` counts as
 freezing every replica, so it's always refused; and a replica killed in the last ten seconds still counts as gone, since it can read `running` until its node notices, so two quick kills can't take the last replica between them), and forwards each owner its
-share under your own credential, so the owner repeats every check. Add `--node NAME` to pick the
+share under your own credential, so the owner repeats every check.
+
+A refusal that counted a recent kill says so, because otherwise it looks
+wrong: both replicas read `running`, yet the rail says none would survive.
+It names each kill, how long ago it was and when it settles:
+
+```text
+replica minimum: web has 2 replicas, only 0 would survive; fault 1 killed
+1 replica on node-1 4s ago and counts 1 replica as out until it settles in 6s;
+retry in 6s, once the recent kills have settled
+```
+
+Wait that long and the same fault goes through. The API's 400 answer
+carries the same detail as fields, for a script or an agent: `code` is
+`replica_minimum`, `replica_minimum.settling` lists each kill (`fault_id`,
+`node`, `instance` when the kill named one, `replicas`, `ago_secs` and
+`settles_in_secs`), and `retry_after_secs`, `hint` and a `Retry-After`
+header say how long to wait. A refusal no kill contributed to has none of
+the three: waiting won't change it. Add `--node NAME` to pick the
 node. A fault spread over several nodes is still one fault with one id: each
 node keeps its own copy, stamped with the injection it belongs to, and the
 command prints one line naming every node it reached. `relish fault list`,

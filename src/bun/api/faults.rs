@@ -536,6 +536,7 @@ pub(super) async fn check_node_fault_cluster_safety(
         nodes_with_active_faults: unavailable_council_nodes,
         target_service_replicas: 0,
         target_service_faulted_replicas: 0,
+        settling_kills: Vec::new(),
     };
     let decision = crate::smoker::safety::evaluate_safety(request, &context);
     if decision.approved {
@@ -921,6 +922,7 @@ pub(super) async fn route_workload_fault(
 ) -> Response {
     use crate::smoker::routing::{
         WorkloadInstance, plan_workload_fault, replica_evidence, scope_workload_fault,
+        settling_kills,
     };
 
     if request.fault_type.acts_on_callers() {
@@ -979,18 +981,11 @@ pub(super) async fn route_workload_fault(
         nodes_with_active_faults: 0,
         target_service_replicas: evidence.replicas,
         target_service_faulted_replicas: evidence.faulted_replicas,
+        settling_kills: settling_kills(&request, &faults.0),
     };
     let check = crate::smoker::safety::evaluate_safety(&request, &context);
     if !check.approved {
-        let reason = check
-            .violation
-            .map(|violation| violation.to_string())
-            .unwrap_or_else(|| "safety check failed".to_string());
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": reason })),
-        )
-            .into_response();
+        return workload_safety_refusal(check.violation);
     }
 
     let plan = match plan_workload_fault(&request, &instances) {
@@ -1014,6 +1009,66 @@ pub(super) async fn route_workload_fault(
         injection,
     )
     .await
+}
+
+/// The 400 a workload fault refused by a safety rail answers with.
+///
+/// `error` is the rail's sentence. A replica-minimum refusal also carries
+/// what the rail counted as fields (#2833): `code` is `replica_minimum`, and
+/// `replica_minimum` holds the service, its replicas, how many would survive
+/// and each recent kill still counted as out (`settling`). When waiting for
+/// those kills to settle would let the same fault through,
+/// `retry_after_secs` and `hint` say so, and so does a `Retry-After` header.
+fn workload_safety_refusal(violation: Option<crate::smoker::types::SafetyViolation>) -> Response {
+    use crate::smoker::types::SafetyViolation;
+
+    let Some(violation) = violation else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "safety check failed" })),
+        )
+            .into_response();
+    };
+    let reason = violation.to_string();
+    let retry_after = violation.retry_after_secs();
+    let SafetyViolation::ReplicaMinimum {
+        service,
+        current_replicas,
+        surviving,
+        settling,
+    } = violation
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    };
+    let mut body = serde_json::json!({
+        "error": reason,
+        "code": "replica_minimum",
+        "replica_minimum": {
+            "service": service,
+            "replicas": current_replicas,
+            "surviving": surviving,
+            "settling": settling,
+        },
+    });
+    let Some(wait) = retry_after else {
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    };
+    body["retry_after_secs"] = wait.into();
+    body["hint"] = format!(
+        "wait {wait}s for the recent kills to settle, then send the same fault again; \
+         `relish fault list` shows them until then"
+    )
+    .into();
+    (
+        StatusCode::BAD_REQUEST,
+        [(axum::http::header::RETRY_AFTER, wait.to_string())],
+        Json(body),
+    )
+        .into_response()
 }
 
 /// Route a network fault to the nodes that run its callers.

@@ -145,6 +145,7 @@ fn check_replica_minimum(
             service: request.target_service.clone(),
             current_replicas: context.target_service_replicas,
             surviving,
+            settling: context.settling_kills.clone(),
         })
     } else {
         None
@@ -218,6 +219,7 @@ mod tests {
             nodes_with_active_faults: 0,
             target_service_replicas: 3,
             target_service_faulted_replicas: 0,
+            settling_kills: Vec::new(),
         }
     }
 
@@ -403,6 +405,34 @@ mod tests {
             check.violation,
             Some(SafetyViolation::ReplicaMinimum { surviving: 0, .. })
         ));
+    }
+
+    /// #2833: a refusal that counted a recent kill names it, so a reader who
+    /// sees every replica `running` knows why and how long to wait.
+    #[test]
+    fn replica_minimum_refusal_carries_the_recent_kills_it_counted() {
+        let kill = crate::smoker::types::SettlingKill {
+            fault_id: 7,
+            node: Some("node-2".into()),
+            instance: Some("default/web-0".into()),
+            replicas: Some(1),
+            ago_secs: 4,
+            settles_in_secs: 6,
+        };
+        let mut ctx = default_context();
+        ctx.target_service_replicas = 2;
+        ctx.target_service_faulted_replicas = 1;
+        ctx.settling_kills = vec![kill.clone()];
+        let check = evaluate_safety(&kill_request("web", 1), &ctx);
+        assert_eq!(
+            check.violation,
+            Some(SafetyViolation::ReplicaMinimum {
+                service: "web".into(),
+                current_replicas: 2,
+                surviving: 0,
+                settling: vec![kill],
+            })
+        );
     }
 
     #[test]

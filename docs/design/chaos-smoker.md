@@ -520,6 +520,9 @@ pub enum SafetyViolation {
         service: String,
         current_replicas: u32,
         surviving: u32,
+        /// Recent kills (younger than KILL_SETTLE) the rail counted as
+        /// taking replicas out; the refusal names each one (#2833).
+        settling: Vec<SettlingKill>,
     },
 
     /// Fault targets the cluster leader without --include-leader.
@@ -543,6 +546,8 @@ pub struct SafetyContext {
     pub target_service_faulted_replicas: u32,
     /// App, job or task array; only apps meet the replica minimum.
     pub workload: WorkloadKind,
+    /// The recent kills among the faulted replicas, for the refusal.
+    pub settling_kills: Vec<SettlingKill>,
 }
 ```
 
