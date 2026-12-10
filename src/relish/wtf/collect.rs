@@ -763,6 +763,7 @@ fn collect_replicas(
                 rollout_failed: desired.rollout_failed.clone(),
                 launch_failures,
                 refused_sidecars,
+                cpu_autoscale: desired.cpu_autoscale,
             }
         })
         .collect();
@@ -924,6 +925,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 throttled_seconds: item.throttled_seconds,
                 window_seconds: item.window_seconds,
                 cpu_limit_millicores: item.cpu_limit_millicores,
+                minutes: item.minutes.clone(),
             }
         });
         append_diagnostic_source(
@@ -1423,6 +1425,7 @@ mod tests {
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 rollout_failed: None,
+                cpu_autoscale: None,
             }]),
             Ok(Vec::new()),
             None,
@@ -1472,6 +1475,7 @@ mod tests {
                     throttled_seconds: 0.5,
                     window_seconds: 600,
                     cpu_limit_millicores: Some(250),
+                    minutes: Vec::new(),
                 }],
             },
             certificates: DiagnosticSource::Degraded {
@@ -1772,6 +1776,7 @@ mod tests {
             unschedulable: None,
             volume_homes: Vec::new(),
             rollout_failed: None,
+            cpu_autoscale: None,
         }]);
         let mut inputs = healthy_inputs();
         inputs.applications.restarts = collect_restarts(&collected, NOW);

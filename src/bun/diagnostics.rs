@@ -179,7 +179,9 @@ pub struct DiskUsageEvidence {
 /// One instance's CPU throttling over a window of the node's stored
 /// metrics (#2847): the increase of its cgroup `cpu.stat` counters, as the
 /// metrics collector recorded them every tick. Read from history, so a
-/// peak that ended before `relish wtf` ran still shows.
+/// peak that ended before `relish wtf` ran still shows. The same increase
+/// minute by minute lets `relish wtf` judge a recent rate and how long it
+/// has held (#2880).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CpuThrottleEvidence {
@@ -200,6 +202,26 @@ pub struct CpuThrottleEvidence {
     /// The CPU limit in its cgroup's `cpu.max`, in millicores; `None`
     /// when it has none or the instance has gone.
     pub cpu_limit_millicores: Option<u64>,
+    /// The same increases, minute by minute, oldest first (#2880). A
+    /// minute with no samples is left out.
+    pub minutes: Vec<CpuThrottleMinute>,
+}
+
+/// One minute of an instance's CPU throttling counters (#2880): the rise
+/// that the samples taken in that minute add. Minutes start on whole
+/// multiples of 60 s of Unix time, so `relish wtf` can add up an app's
+/// instances on every node minute by minute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuThrottleMinute {
+    /// Unix timestamp, in seconds, the minute starts at.
+    pub minute: u64,
+    /// Increase in `nr_periods` that minute.
+    pub periods: u64,
+    /// Increase in `nr_throttled` that minute.
+    pub throttled_periods: u64,
+    /// Increase in `throttled_usec` that minute, in seconds.
+    pub throttled_seconds: f64,
 }
 
 /// Certificate metadata safe to return from an authenticated read endpoint.
@@ -298,6 +320,46 @@ pub struct DesiredAppEvidence {
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The app's CPU autoscaler, when the leader runs one for it (#2880).
+    /// `None` without an `[autoscale]` on `cpu`, and on a standalone node,
+    /// which runs no autoscaler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_autoscale: Option<CpuAutoscaleEvidence>,
+}
+
+/// An app's CPU autoscaler (#2880): how many replicas it wants now and the
+/// most it may add. Below `max`, the autoscaler answers CPU pressure by
+/// adding replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuAutoscaleEvidence {
+    /// Replicas it wants now: its override, or the spec's count before it
+    /// has scaled.
+    pub replicas: u32,
+    /// `[autoscale] max`.
+    pub max: u32,
+}
+
+impl CpuAutoscaleEvidence {
+    /// The CPU autoscaler of `spec`, when it has one, given the override
+    /// the autoscaler last wrote for it.
+    pub fn for_spec(
+        spec: &crate::config::app::AppSpec,
+        override_replicas: Option<u32>,
+    ) -> Option<Self> {
+        let autoscale = spec.autoscale.as_ref()?;
+        let metric = crate::meat::autoscaler::AutoscaleMetric::parse(&autoscale.metric).ok()?;
+        if metric != crate::meat::autoscaler::AutoscaleMetric::Cpu {
+            return None;
+        }
+        let Replicas::Fixed(spec_replicas) = spec.replicas else {
+            return None;
+        };
+        Some(Self {
+            replicas: override_replicas.unwrap_or(spec_replicas),
+            max: autoscale.max,
+        })
+    }
 }
 
 /// Whether one app's current spec has finished rolling out, as the leader
@@ -318,12 +380,13 @@ pub struct RolloutEvidence {
 }
 
 /// How far back `/v1/diagnostics` reads each instance's stored CPU
-/// throttling by default: ten minutes, long enough to hold a traffic peak
-/// `relish wtf` runs after, short enough that it's still about now.
-pub const CPU_THROTTLE_WINDOW_SECONDS: u64 = 600;
+/// throttling by default: twenty minutes (#2880). `relish wtf` judges a
+/// five-minute rate and needs it to have held for fifteen, so the oldest
+/// rate it reads starts twenty minutes ago.
+pub const CPU_THROTTLE_WINDOW_SECONDS: u64 = 1200;
 
 /// Current diagnostics wire schema.
-pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
+pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 3;
 
 /// Resolve a fixed or daemon-set replica declaration for current membership.
 pub fn desired_replica_count(replicas: Replicas, live_nodes: usize) -> u32 {
@@ -484,29 +547,31 @@ fn parse_cpu_max(contents: &str) -> Option<u64> {
     Some(quota * 1000 / period)
 }
 
-/// One series' rise over the window, adding up the rises between
-/// consecutive samples so a counter that reset (its instance restarted
-/// under the same labels) doesn't count backwards.
-fn increase(points: &mut [(u64, f64)]) -> f64 {
+/// One series' rises between consecutive samples, each at the later
+/// sample's timestamp. A counter that reset (its instance restarted under
+/// the same labels) counts from zero, so it doesn't count backwards.
+fn rises(points: &mut [(u64, f64)]) -> Vec<(u64, f64)> {
     points.sort_by_key(|(timestamp, _)| *timestamp);
     points
         .windows(2)
         .map(|pair| {
             let (before, after) = (pair[0].1, pair[1].1);
-            if after >= before {
+            let rise = if after >= before {
                 after - before
             } else {
                 after
-            }
+            };
+            (pair[1].0, rise)
         })
-        .sum()
+        .collect()
 }
 
 /// Each instance's CPU throttling over `window_seconds`, from the stored
 /// `(timestamp, name, labels JSON, value)` rows of the three throttling
 /// counters (#2847). Every series (one per label set: a restart gets a new
-/// PID label) adds its rise; `limits` adds each instance's CPU limit.
-/// Pure, so the tests run it over rows.
+/// PID label) adds its rise, in total and to the minute each sample was
+/// taken in (#2880); `limits` adds each instance's CPU limit. Pure, so the
+/// tests run it over rows.
 pub(crate) fn cpu_throttle_history(
     rows: &[(u64, String, String, f64)],
     window_seconds: u64,
@@ -524,6 +589,7 @@ pub(crate) fn cpu_throttle_history(
             .push((*timestamp, *value));
     }
     let mut instances: BTreeMap<String, CpuThrottleEvidence> = BTreeMap::new();
+    let mut minutes: BTreeMap<String, BTreeMap<u64, CpuThrottleMinute>> = BTreeMap::new();
     for ((name, labels), mut points) in series {
         let Ok(labels) = serde_json::from_str::<BTreeMap<String, String>>(labels) else {
             continue;
@@ -539,7 +605,26 @@ pub(crate) fn cpu_throttle_history(
         let app = app_label
             .strip_prefix(&format!("{namespace}/"))
             .unwrap_or(app_label);
-        let rise = increase(&mut points);
+        let rises = rises(&mut points);
+        let instance_minutes = minutes.entry(instance.clone()).or_default();
+        for (timestamp, rise) in &rises {
+            let minute = timestamp - timestamp % 60;
+            let bucket = instance_minutes
+                .entry(minute)
+                .or_insert_with(|| CpuThrottleMinute {
+                    minute,
+                    periods: 0,
+                    throttled_periods: 0,
+                    throttled_seconds: 0.0,
+                });
+            match name {
+                CPU_PERIODS_METRIC => bucket.periods += *rise as u64,
+                CPU_THROTTLED_PERIODS_METRIC => bucket.throttled_periods += *rise as u64,
+                CPU_THROTTLED_SECONDS_METRIC => bucket.throttled_seconds += rise,
+                _ => {}
+            }
+        }
+        let rise: f64 = rises.iter().map(|(_, rise)| rise).sum();
         let evidence = instances
             .entry(instance.clone())
             .or_insert_with(|| CpuThrottleEvidence {
@@ -551,12 +636,18 @@ pub(crate) fn cpu_throttle_history(
                 throttled_seconds: 0.0,
                 window_seconds,
                 cpu_limit_millicores: limits.get(instance).copied(),
+                minutes: Vec::new(),
             });
         match name {
             CPU_PERIODS_METRIC => evidence.periods += rise as u64,
             CPU_THROTTLED_PERIODS_METRIC => evidence.throttled_periods += rise as u64,
             CPU_THROTTLED_SECONDS_METRIC => evidence.throttled_seconds += rise,
             _ => {}
+        }
+    }
+    for (instance, evidence) in &mut instances {
+        if let Some(instance_minutes) = minutes.remove(instance) {
+            evidence.minutes = instance_minutes.into_values().collect();
         }
     }
     instances.into_values().collect()
@@ -811,8 +902,60 @@ mod tests {
                 throttled_seconds: 2.5,
                 window_seconds: 600,
                 cpu_limit_millicores: Some(250),
+                minutes: vec![
+                    CpuThrottleMinute {
+                        minute: 60,
+                        periods: 60,
+                        throttled_periods: 0,
+                        throttled_seconds: 0.0,
+                    },
+                    CpuThrottleMinute {
+                        minute: 120,
+                        periods: 40,
+                        throttled_periods: 38,
+                        throttled_seconds: 2.5,
+                    },
+                ],
             }]
         );
+    }
+
+    /// #2880: each rise lands in the minute its later sample was taken in,
+    /// so `relish wtf` can tell a burn that ended from one still going.
+    #[test]
+    fn throttling_history_splits_each_rise_into_its_minute() {
+        let rows = vec![
+            row(50, "process_cpu_periods_total", "web-0", 7, 0.0),
+            row(60, "process_cpu_periods_total", "web-0", 7, 100.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 600.0),
+            row(130, "process_cpu_periods_total", "web-0", 7, 610.0),
+            row(50, "process_cpu_throttled_periods_total", "web-0", 7, 0.0),
+            row(60, "process_cpu_throttled_periods_total", "web-0", 7, 100.0),
+            row(
+                110,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                600.0,
+            ),
+            row(
+                130,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                600.0,
+            ),
+        ];
+
+        let history = cpu_throttle_history(&rows, 1200, &BTreeMap::new());
+
+        let minutes: Vec<_> = history[0]
+            .minutes
+            .iter()
+            .map(|minute| (minute.minute, minute.periods, minute.throttled_periods))
+            .collect();
+        assert_eq!(minutes, [(60, 600, 600), (120, 10, 0)]);
+        assert_eq!(history[0].periods, 610);
     }
 
     /// A restarted instance's counters start again from zero under a new

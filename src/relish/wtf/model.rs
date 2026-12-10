@@ -244,6 +244,10 @@ pub struct ReplicaObservation {
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_sidecars: Vec<LaunchFailureObservation>,
+    /// The app's CPU autoscaler: the replicas it wants and its maximum
+    /// (#2880). `None` when nothing scales the app on CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
 }
 
 /// One instance the runtime refused to launch, such as for a missing binary.
@@ -370,6 +374,9 @@ pub struct CpuThrottleObservation {
     /// Its CPU limit in millicores, from the cgroup's `cpu.max`; `None`
     /// when it has none or has gone.
     pub cpu_limit_millicores: Option<u64>,
+    /// The same counters minute by minute, oldest first (#2880).
+    #[serde(default)]
+    pub minutes: Vec<crate::bun::diagnostics::CpuThrottleMinute>,
 }
 
 /// Public certificate lifecycle metadata.

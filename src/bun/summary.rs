@@ -1912,6 +1912,7 @@ mod tests {
             volume_homes: Vec::new(),
             rollout_failed: None,
             owner: None,
+            cpu_autoscale: None,
         }
     }
 
