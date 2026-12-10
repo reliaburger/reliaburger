@@ -424,3 +424,26 @@ class FaultsRequired(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assertIn("When there is more than one root cause, `faults` is required: "
                               "one entry per cause", prompt)
+
+
+class SummaryLast(unittest.TestCase):
+    """Smoke round 4: write every structured field before the summary."""
+
+    def test_the_summary_is_the_last_property_and_the_last_required_field(self):
+        for platform in ("reliaburger", "k8s"):
+            for fields in ((), ("faults",)):
+                with self.subTest(platform=platform, fields=fields):
+                    schema = claude_code.answer_schema(platform, fields)
+                    self.assertEqual(list(schema["properties"])[-1], "summary")
+                    self.assertEqual(schema["required"][-1], "summary")
+                    properties = list(json.loads(json.dumps(schema))["properties"])
+                    self.assertLess(properties.index("faults"), properties.index("summary"))
+
+    def test_the_contract_asks_for_a_short_summary_after_the_other_fields(self):
+        import solvers
+
+        for platform in ("reliaburger", "k8s"):
+            prompt = solvers.full_prompt("x", platform, fields=("faults",))
+            with self.subTest(platform=platform):
+                self.assertIn("in one or two sentences", prompt)
+                self.assertLess(prompt.index('"faults":'), prompt.index('"summary":'))
