@@ -211,6 +211,17 @@ An allowlist always lets the workload reach the node's DNS responder on port
 resolver yourself. An egress allowlist only works on rootful runc with eBPF,
 and Bun refuses to deploy an app with one anywhere else rather than run it
 unguarded. `allow_franchise` (cross-cluster egress) parses, but `relish apply` refuses it.
+
+The allowlist doesn't apply to service VIPs. When the app calls a service by
+its `.internal` name or its VIP, namespace isolation and the service's
+`allow_from` decide whether it gets through, as they do for an app with no
+allowlist, so you don't list the cluster's own services. The same instances at
+their container addresses, or at a node address and published host port, are a
+different matter: there the connection meets isolation and then the allowlist,
+so an app with an allowlist reaches them only if its list names them. Call
+services by name. That's the path the service's own policy covers, and it
+keeps working when the instances move to new addresses.
+
 Jobs take the same `[job.NAME.egress]` and `[job.NAME.firewall]` tables (see
 [Batch jobs](14_batch-jobs.md)).
 

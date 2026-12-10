@@ -691,6 +691,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "egress_allowlist_exempts_vips_but_not_the_backends_real_address",
+    "binary": "reliaburger::ebpf",
+    "test": "egress_allowlist_exempts_vips_but_not_the_backends_real_address"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "a_rewritten_backend_entry_keeps_its_round_robin_position",
     "binary": "reliaburger::ebpf",
     "test": "a_rewritten_backend_entry_keeps_its_round_robin_position"

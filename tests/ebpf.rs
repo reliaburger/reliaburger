@@ -1720,6 +1720,63 @@ async fn egress_denied_by_default_allowed_when_listed() {
     ebpf.detach().unwrap();
 }
 
+/// #2685: an egress allowlist covers real addresses, not service VIPs. A
+/// caller whose allowlist names nothing still reaches a service in its own
+/// namespace through the VIP (isolation decides that path), but not the same
+/// backend at its real address. The manual and Chapter 10 promise both.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn egress_allowlist_exempts_vips_but_not_the_backends_real_address() {
+    use reliaburger::sesame::{egress, firewall};
+
+    let mut ebpf = load_ebpf();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let mut map = ServiceMap::new();
+    map.register_app("vip-exempt", "shop", 7791, None).unwrap();
+    let service = ServiceId::new("shop", "vip-exempt");
+    map.add_backend(
+        &service,
+        BackendInstance {
+            instance_id: "vip-exempt-0".to_string(),
+            node_ip: Ipv4Addr::LOCALHOST,
+            host_port: backend_port,
+            healthy: true,
+            local: true,
+        },
+    )
+    .unwrap();
+    let entry = map.resolve(&service).unwrap().clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let vip = SocketAddr::new(entry.vip.0.into(), entry.port);
+    let real = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), backend_port);
+
+    // A caller in the service's namespace whose allowlist is empty: the
+    // enforcement flag with no allow entries denies every real address.
+    let probe = ProbeCgroup::new("egress-vip-exempt");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, entry.namespace_id).unwrap();
+    egress::set_egress_enforced(&mut ebpf.bpf, probe.id).expect("enable egress enforcement");
+    assert_runner_cgroup_unrestricted(real);
+
+    let through_vip = probe.connect(vip);
+    let to_real_address = probe.connect(real);
+
+    egress::delete_cgroup_egress_state(&mut ebpf.bpf, probe.id).expect("scrub egress");
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, probe.id).unwrap();
+    ebpf.detach().unwrap();
+
+    assert!(
+        through_vip.is_ok(),
+        "the VIP should bypass the egress allowlist: {through_vip:?}"
+    );
+    assert!(
+        denied(&to_real_address),
+        "the backend's real address should meet the allowlist and be denied, got {to_real_address:?}"
+    );
+}
+
 /// NET6: clearing a cgroup's egress must delete its allow entries, not just
 /// flip the enable flag — otherwise a recycled cgroup id inherits a departed
 /// instance's destinations. This drives the exact map operations `clear_egress`
