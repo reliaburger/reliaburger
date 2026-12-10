@@ -623,18 +623,18 @@ mod tests {
     }
 
     #[test]
-    fn schema_defaults_to_40_kib_and_every_other_command_to_24() {
+    fn schema_defaults_to_44_kib_and_every_other_command_to_24() {
         use clap::ValueEnum;
         for &command in CommandName::value_variants() {
             let expected = match command {
-                CommandName::Schema => 40 * 1024,
+                CommandName::Schema => 44 * 1024,
                 _ => 24 * 1024,
             };
             assert_eq!(default_max_bytes(command), expected, "{command:?}");
         }
         assert_eq!(default_max_bytes(CommandName::Agent), 24 * 1024);
         assert_eq!(parse("agent guide").unwrap().max_bytes(), 24 * 1024);
-        assert_eq!(parse("agent schema status").unwrap().max_bytes(), 40 * 1024);
+        assert_eq!(parse("agent schema status").unwrap().max_bytes(), 44 * 1024);
         for line in [
             "agent version",
             "agent explain",
