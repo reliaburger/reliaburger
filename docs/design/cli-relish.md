@@ -657,7 +657,7 @@ relish join-token create --node-id <id> [--ttl 15m]   # One single-use node-enro
 
 # Managed volumes (#2121)
 relish volumes [-n <ns>] [--orphaned]
-relish volumes delete <app> <mount-path> [-n <ns>] [--node <node>]
+relish volumes delete <app> <mount-path> [-n <ns>] [--node <node>] [--yes]  # Asks first; --yes with -o json or no terminal
 
 # Volume snapshots (Btrfs-backed)
 relish snapshot create <app> [--volume <path>] [--name <name>] [-n <ns>]

@@ -15,7 +15,9 @@ use serde::Serialize;
 use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::bun::diagnostics::DesiredAppEvidence;
-use crate::bun::volume_retirement::{NodeVolumes, VolumeOwnership, VolumeRemoval};
+use crate::bun::volume_retirement::{
+    NodeVolumes, VolumeOwnership, VolumeRemoval, stopped_app_note,
+};
 use crate::grill::volume::ManagedVolumeRecord;
 
 /// How long each node gets to list its volumes. Sizing a volume walks its
@@ -44,6 +46,10 @@ pub struct VolumeRow {
     pub volume: ManagedVolumeRecord,
     /// Whether an app still claims it.
     pub state: VolumeState,
+    /// Its app is stopped: the volume is in use, but removing it is
+    /// allowed, and the app then starts on an empty volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_stopped: bool,
     /// Why, in a sentence.
     pub reason: String,
 }
@@ -81,6 +87,7 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                     &volume.app,
                     &volume.path,
                 );
+                let app_stopped = matches!(ownership, VolumeOwnership::Stopped { .. });
                 let (state, reason) = match ownership {
                     _ if volume.retiring => (
                         VolumeState::Removing,
@@ -91,6 +98,12 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                         VolumeState::InUse,
                         claim.refusal(&volume.namespace, &volume.app, &volume.path),
                     ),
+                    // A stopped app still owns its data, so the volume isn't
+                    // orphaned and `relish wtf` stays quiet about it.
+                    VolumeOwnership::Stopped { .. } => (
+                        VolumeState::InUse,
+                        stopped_app_note(&volume.namespace, &volume.app),
+                    ),
                     VolumeOwnership::Unclaimed(why) => (
                         VolumeState::Orphaned,
                         why.describe(&volume.namespace, &volume.app, &volume.path),
@@ -100,6 +113,7 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                     node: name.clone(),
                     volume,
                     state,
+                    app_stopped,
                     reason,
                 }
             })
@@ -176,24 +190,127 @@ pub async fn list(args: &VolumesArgs, output: OutputFormat) -> Result<(), Relish
     print(&listing, output, || render_volumes(&listing))
 }
 
-/// `relish volumes delete APP VOLUME`: remove one volume no app claims.
-pub async fn delete(
-    app: &str,
-    namespace: &str,
-    path: &str,
-    node: Option<&str>,
-    output: OutputFormat,
-) -> Result<(), RelishError> {
+/// What `relish volumes delete` removes, and whether to ask first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteArgs {
+    /// The app the volume was made for.
+    pub app: String,
+    /// The app's namespace.
+    pub namespace: String,
+    /// The volume's container mount path.
+    pub path: String,
+    /// The node that holds the copy; `None` finds the one node that does.
+    pub node: Option<String>,
+    /// Don't ask first. Needed with `-o json` or without a terminal.
+    pub yes: bool,
+}
+
+/// `relish volumes delete APP VOLUME`: remove one volume no app claims,
+/// or one a stopped app keeps, once the operator has said yes.
+pub async fn delete(args: &DeleteArgs, output: OutputFormat) -> Result<(), RelishError> {
+    use std::io::IsTerminal;
+    let DeleteArgs {
+        app,
+        namespace,
+        path,
+        ..
+    } = args;
+    let terminal = std::io::stdin().is_terminal();
+    // Refuse before any request when there's no one to ask.
+    let ask = must_ask(args.yes, output, terminal, &removal_action(args))?;
     let client = BunClient::default_local();
-    let node = match node {
-        Some(node) => node.to_string(),
+    let node = match &args.node {
+        Some(node) => node.clone(),
         None => {
             let (nodes, unanswered) = node_volumes(&client).await?;
             choose_node(&nodes, &unanswered, app, namespace, path)?
         }
     };
+    if ask {
+        let desired = client.desired_apps().await?;
+        let stopped = matches!(
+            crate::bun::volume_retirement::volume_ownership(&desired, &node, namespace, app, path),
+            VolumeOwnership::Stopped { .. }
+        );
+        let prompt = removal_prompt(namespace, app, path, &node, stopped);
+        let action = removal_action(args);
+        tokio::task::spawn_blocking(move || {
+            confirm(&prompt, &action, std::io::stdin().lock(), std::io::stdout())
+        })
+        .await
+        .map_err(|error| RelishError::Io(std::io::Error::other(error)))??;
+    }
     let removal = client.volume_delete(app, namespace, path, &node).await?;
     print(&removal, output, || render_removal(&removal))
+}
+
+/// The removal as the confirmation and its errors name it.
+fn removal_action(args: &DeleteArgs) -> String {
+    format!(
+        "remove volume {} of {}/{}",
+        args.path, args.namespace, args.app
+    )
+}
+
+/// Whether to ask before removing: not with `--yes`; on a terminal with
+/// human output, yes. Otherwise there's no one to ask, and the answer is an
+/// error saying to pass `--yes`.
+pub fn must_ask(
+    yes: bool,
+    output: OutputFormat,
+    terminal: bool,
+    action: &str,
+) -> Result<bool, RelishError> {
+    if yes {
+        return Ok(false);
+    }
+    let reason = match (output, terminal) {
+        (OutputFormat::Human, true) => return Ok(true),
+        (OutputFormat::Human, false) => "there's no terminal to ask at",
+        (OutputFormat::Json | OutputFormat::Yaml, _) => "-o json and -o yaml ask no questions",
+    };
+    Err(RelishError::ConfirmationRequired {
+        action: action.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+/// The question `relish volumes delete` asks. A stopped app's volume says
+/// the app starts on an empty volume next time.
+pub fn removal_prompt(namespace: &str, app: &str, path: &str, node: &str, stopped: bool) -> String {
+    let mut prompt =
+        format!("Remove volume {path} of {namespace}/{app} on {node}? Its data is gone for good.");
+    if stopped {
+        let _ = write!(
+            prompt,
+            " {namespace}/{app} is stopped, and starts on an empty volume next time."
+        );
+    }
+    prompt.push_str(" [y/N] ");
+    prompt
+}
+
+/// Ask `prompt` on `output` and read the answer from `input`: `y` or `yes`
+/// goes ahead, anything else changes nothing.
+pub fn confirm(
+    prompt: &str,
+    action: &str,
+    input: impl std::io::BufRead,
+    output: impl std::io::Write,
+) -> Result<(), RelishError> {
+    let mut input = input;
+    let mut output = output;
+    write!(output, "{prompt}").map_err(RelishError::Io)?;
+    output.flush().map_err(RelishError::Io)?;
+    let mut answer = String::new();
+    input.read_line(&mut answer).map_err(RelishError::Io)?;
+    if matches!(answer.trim(), "y" | "Y" | "yes") {
+        Ok(())
+    } else {
+        Err(RelishError::NotConfirmed {
+            action: action.to_string(),
+        })
+    }
 }
 
 /// The one node that holds `namespace/app`'s volume `path`. None, or more
@@ -305,6 +422,7 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
                 row.volume.path.clone(),
                 format_bytes(row.volume.disk_bytes),
                 match row.state {
+                    VolumeState::InUse if row.app_stopped => "stopped",
                     VolumeState::InUse => "in use",
                     VolumeState::Orphaned => "orphaned",
                     VolumeState::Removing => "removing",
@@ -335,10 +453,12 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
     for row in &rows {
         line(row.each_ref().map(String::as_str));
     }
+    // The rows that may be removed: orphaned, part-removed, or a stopped
+    // app's, each with why.
     let orphaned: Vec<&VolumeRow> = listing
         .volumes
         .iter()
-        .filter(|row| row.state != VolumeState::InUse)
+        .filter(|row| row.state != VolumeState::InUse || row.app_stopped)
         .collect();
     if !orphaned.is_empty() {
         out.push('\n');
@@ -357,15 +477,24 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
     out
 }
 
-fn render_removal(removal: &VolumeRemoval) -> String {
-    format!(
+/// What `relish volumes delete` prints once the volume is gone.
+pub fn render_removal(removal: &VolumeRemoval) -> String {
+    let mut out = format!(
         "removed volume {} of {}/{} from {} ({} freed)\n",
         removal.path,
         removal.namespace,
         removal.app,
         removal.node,
         format_bytes(removal.freed_bytes)
-    )
+    );
+    if removal.app_stopped {
+        let _ = writeln!(
+            out,
+            "{}/{} is stopped, and starts on an empty volume next time",
+            removal.namespace, removal.app
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -400,6 +529,7 @@ mod tests {
             managed_volumes: volumes.iter().map(ToString::to_string).collect(),
             rollout_failed: None,
             owner: None,
+            stopped: false,
         }
     }
 
@@ -475,6 +605,115 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// #2121, the maintainer's call: a stopped app's volume is in use (so
+    /// `relish wtf` doesn't call it orphaned) but may be removed, and the
+    /// listing says the app starts on an empty volume next time.
+    #[test]
+    fn a_stopped_apps_volume_is_in_use_and_says_it_may_be_removed() {
+        let mut db = desired("db", &["/data"], "node-1");
+        db.placements.clear();
+        db.stopped = true;
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-1".into(),
+                volumes: vec![volume("prod", "db", "/data", 3 << 30)],
+            }],
+            &[db],
+        );
+        assert_eq!(rows[0].state, VolumeState::InUse);
+        assert!(rows[0].app_stopped);
+        assert!(
+            rows[0].reason.contains("starts on an empty volume"),
+            "{}",
+            rows[0].reason
+        );
+        let table = render_volumes(&VolumeListing {
+            volumes: rows,
+            unanswered: Vec::new(),
+        });
+        assert!(table.contains("stopped"), "{table}");
+        assert!(table.contains("starts on an empty volume"), "{table}");
+    }
+
+    const ACTION: &str = "remove volume /data of prod/web";
+
+    /// The maintainer's call on #2121: `--yes` skips the question; a
+    /// terminal is asked; `-o json` or no terminal is refused with an
+    /// error that says to pass `--yes`.
+    #[test]
+    fn a_removal_asks_on_a_terminal_and_needs_yes_everywhere_else() {
+        for output in [OutputFormat::Human, OutputFormat::Json, OutputFormat::Yaml] {
+            for terminal in [true, false] {
+                assert!(!must_ask(true, output, terminal, ACTION).unwrap());
+            }
+        }
+        assert!(must_ask(false, OutputFormat::Human, true, ACTION).unwrap());
+        for (output, terminal) in [
+            (OutputFormat::Json, true),
+            (OutputFormat::Json, false),
+            (OutputFormat::Yaml, true),
+            (OutputFormat::Human, false),
+        ] {
+            let error = must_ask(false, output, terminal, ACTION).unwrap_err();
+            assert!(
+                matches!(error, RelishError::ConfirmationRequired { .. }),
+                "{output:?}, terminal {terminal}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("pass --yes"), "{message}");
+            assert!(message.contains(ACTION), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_yes_confirms_a_removal() {
+        for answer in ["y\n", "Y\n", "yes\n"] {
+            let mut asked = Vec::new();
+            confirm("Remove? ", ACTION, answer.as_bytes(), &mut asked).unwrap();
+            assert_eq!(String::from_utf8(asked).unwrap(), "Remove? ");
+        }
+        for answer in ["\n", "n\n", "no\n", "yes please\n", ""] {
+            let error = confirm("Remove? ", ACTION, answer.as_bytes(), Vec::new()).unwrap_err();
+            assert!(
+                matches!(error, RelishError::NotConfirmed { .. }),
+                "{answer:?}: {error}"
+            );
+            assert!(error.to_string().contains(ACTION), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_question_names_the_volume_and_warns_when_the_app_is_stopped() {
+        let plain = removal_prompt("prod", "web", "/data", "node-2", false);
+        assert!(plain.contains("/data of prod/web on node-2"), "{plain}");
+        assert!(plain.contains("for good"), "{plain}");
+        assert!(plain.ends_with("[y/N] "), "{plain}");
+        assert!(!plain.contains("empty volume"), "{plain}");
+
+        let stopped = removal_prompt("prod", "web", "/data", "node-2", true);
+        assert!(stopped.contains("prod/web is stopped"), "{stopped}");
+        assert!(stopped.contains("starts on an empty volume"), "{stopped}");
+    }
+
+    #[test]
+    fn removing_a_stopped_apps_volume_says_it_starts_empty() {
+        let mut removal = VolumeRemoval {
+            node: "node-2".into(),
+            namespace: "prod".into(),
+            app: "web".into(),
+            path: "/data".into(),
+            backend: VolumeBackend::Plain,
+            freed_bytes: 2048,
+            app_stopped: false,
+        };
+        let plain = render_removal(&removal);
+        assert!(!plain.contains("empty volume"), "{plain}");
+        removal.app_stopped = true;
+        let stopped = render_removal(&removal);
+        assert!(stopped.starts_with("removed volume /data"), "{stopped}");
+        assert!(stopped.contains("starts on an empty volume"), "{stopped}");
     }
 
     #[test]

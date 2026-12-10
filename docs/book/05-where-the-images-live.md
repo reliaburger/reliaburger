@@ -410,7 +410,7 @@ That shrinks the race without closing it. The mounted path has no symlinks when 
 
 Everything so far is about keeping a volume. `relish stop` keeps it, so the app finds its data when it comes back. `relish delete` keeps it too, because deleting the wrong app is an easy typo and its database shouldn't go with it. That leaves a gap ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)): once an app really is gone, nothing removes its volume. The only way out was `rm -rf` on the node, which is exactly the kind of command that takes the wrong directory with it.
 
-So removal is its own command, and it has to be explicit in three ways. It names one volume: app, namespace, mount path and node. It only removes what Bun made. And it refuses while any app still has a claim on that copy.
+So removal is its own command, and it has to be explicit in four ways. It names one volume: app, namespace, mount path and node. It asks first. It only removes what Bun made. And it refuses while any app still has a claim on that copy.
 
 ### Who still claims it?
 
@@ -426,9 +426,13 @@ pub fn volume_ownership(
 ) -> VolumeOwnership
 ```
 
-`VolumeOwnership` is an enum of two enums. `Claimed` holds a `VolumeClaim`: the app is placed on that node, or it's stopped and will start there again, or it declares the volume and the cluster records no node for it (a standalone node, or a daemon set), so this copy may be the one it mounts. `Unclaimed` holds why not: the app was deleted, it no longer declares that mount path, or it keeps its volume on other nodes now and this copy was left behind. Each variant carries what its message needs, such as the node or the list of homes, so the refusal can say "prod/web is placed on node-2" without a second lookup. When in doubt the answer is `Claimed`. A removal that's refused can be retried; a removal that shouldn't have happened can't be undone.
+`VolumeOwnership` has three variants, two of which hold enums of their own. `Claimed` holds a `VolumeClaim`: the app is placed on that node, or it's waiting for room and will start there again, or it declares the volume and the cluster records no node for it (a standalone node, or a daemon set), so this copy may be the one it mounts. `Unclaimed` holds why not: the app was deleted, it no longer declares that mount path, or it keeps its volume on other nodes now and this copy was left behind. Each variant carries what its message needs, such as the node or the list of homes, so the refusal can say "prod/web is placed on node-2" without a second lookup. When in doubt the answer is `Claimed`. A removal that's refused can be retried; a removal that shouldn't have happened can't be undone.
+
+The third variant, `Stopped { node }`, is the one we got wrong at first. Our first version counted a stopped app's volume as claimed, because `relish stop` keeps the app's placement history and the app starts on that node again with its data. That's true, but it left no way to clear out a stopped app's data short of deleting the app. The maintainer's call was to allow it: a stopped app's volume may be removed, and the app then starts on an empty volume next time. It's still refused while the scheduler places a replica on the node, which covers a stop that hasn't reached the node yet. Why a variant of its own rather than another `VolumeClaim` or `Unclaimed` reason? Because it's neither. It isn't orphaned, so `relish wtf` mustn't warn about it, and it isn't refused, so the node mustn't answer 409. With its own variant, every `match` on `VolumeOwnership` has to decide what a stopped app means, and the compiler points at each one we forget. The desired-apps answer grew a `stopped` flag for it, from the council's `stopped_apps` set; a standalone node says an app is stopped when it has instances and `relish stop` stopped every one of them.
 
 Being pure is what lets one rule serve three callers. The node that holds the volume asks it before it removes anything. `relish volumes` asks it to fill its STATE column. `relish wtf` asks it to find the volumes no app owns and reports each as `volume-orphaned`, with its node and size. They can't drift apart, because there's only one of them. The desired-apps answer every node can already get from the leader grew one field for it, `managed_volumes`, the mount paths an app's spec declares. Without it a node could tell that `prod/web` exists, but not whether `prod/web` still wants `/data` or moved on to `/pgdata`.
+
+`relish volumes` shows a stopped app's volume as `stopped`, with a line saying it may be removed and what that means.
 
 The desired state can't see everything, though. An app deleted a moment ago may still have an instance stopping on the node. So the node's agent checks its own instances too, on the agent loop, and then reserves the app's volumes with the same `VolumeMaintenance` lease a snapshot restore takes. We added a third `VolumeOperation`, `Remove`, and renamed the old `restoring` question to `blocking_start`, which answers with the operation that's blocking, `Restore` or `Remove`, as an `Option`. A deploy or a restart that arrives mid-removal is refused with "volumes of prod/web are being removed", the same way one arriving mid-restore is told the volumes are being restored.
 
@@ -450,6 +454,23 @@ retiring: bool,
 A crash is hard to stage in a unit test, but a failure part-way is easy, and it tests the same order. `a_removal_that_fails_part_way_leaves_the_record_marked` puts a read-only directory inside the volume, so `remove_dir_all` fails on the file inside it, and then checks that the record says `retiring`, that provisioning refuses the volume, and that a second removal finishes it. Our first version of this test only wrote the flag by hand and deleted the data itself, so it still passed when the removal never set the flag at all. Root ignores the read-only bit, so the test skips itself when it runs as root.
 
 `remove_dir_all` looks like the dangerous one, and it would be if it followed symlinks. It doesn't: it removes a symlink it finds inside the tree, not what the link points at. It used to check that and then act on it a moment later, so swapping a directory for a symlink in between could make it delete outside the tree ([CVE-2022-21658](https://blog.rust-lang.org/2022/01/20/cve-2022-21658.html)); since Rust 1.58.1 it opens each directory without following links, so there's no gap to race. A mount inside the directory is another matter, since deleting files below a mount point deletes them from the mounted filesystem. So before it removes anything, the removal reads the node's mount table and refuses a volume with anything mounted inside it, other than a loop volume's own image.
+
+### Asking first
+
+`relish volumes delete` asks before it removes anything: "Remove volume /data of prod/web on node-2? Its data is gone for good. [y/N]". When the app is stopped, the question adds that it starts on an empty volume next time, because that's the part an operator could miss. Only `y` or `yes` goes ahead.
+
+Our first version didn't ask. The selection is already explicit, we reasoned, and a prompt makes the command interactive. The maintainer wanted the question anyway, with `--yes` to skip it, the shape `relish proposal approve` and `relish undo` already have. A script or an agent has no terminal to answer at, so with no terminal, or with `-o json`, the command refuses before it sends a single request, with an error that says to pass `--yes`:
+
+```rust
+pub fn must_ask(
+    yes: bool,
+    output: OutputFormat,
+    terminal: bool,
+    action: &str,
+) -> Result<bool, RelishError>
+```
+
+It decides from plain values rather than looking at the terminal itself, so a test can try every combination. The question itself is `confirm`, which writes to any `impl std::io::Write` and reads from any `impl std::io::BufRead`. In the command those are standard output and a locked standard input; in a test they are a `Vec<u8>` and a byte string, since `&[u8]` implements `BufRead`. `impl Trait` in argument position is a generic parameter without a name: the function is compiled once for each type it's called with, as a Go generic would be, and no trait object is involved. Reading a line from standard input blocks, so the command runs `confirm` inside `tokio::task::spawn_blocking`, which keeps it off the async runtime's worker threads.
 
 ### Why a Deployer
 

@@ -4567,6 +4567,50 @@ async fn volume_removal_refused_while_an_instance_of_the_app_is_on_the_node() {
     let _ = handle.await;
 }
 
+/// #2121: on a standalone node, a stopped app is one whose instances
+/// `relish stop` stopped. The desired-apps answer says so, which is what
+/// lets its volume be removed.
+#[tokio::test]
+async fn a_standalone_node_reports_a_stopped_app_as_stopped() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let (mut agent, tx, shutdown) = test_agent();
+    agent.set_volumes_dir(volumes_dir.path().to_path_buf());
+    let handle = tokio::spawn(async move {
+        agent.run().await;
+    });
+    let config =
+        Config::parse("[app.web]\nimage = 'test:v1'\n[[app.web.volumes]]\npath = '/data'\n")
+            .unwrap();
+    expect_complete(&send_deploy(&tx, config).await);
+
+    let desired = |tx: mpsc::Sender<AgentCommand>| async move {
+        let (response, answer) = oneshot::channel();
+        tx.send(AgentCommand::DesiredApps { response })
+            .await
+            .unwrap();
+        answer.await.unwrap()
+    };
+    let running = desired(tx.clone()).await;
+    assert_eq!(running.len(), 1);
+    assert!(!running[0].stopped, "{running:?}");
+
+    let (response, stopped) = oneshot::channel();
+    tx.send(AgentCommand::Stop {
+        app_name: "web".into(),
+        namespace: "default".into(),
+        response,
+    })
+    .await
+    .unwrap();
+    stopped.await.unwrap().unwrap();
+    let after = desired(tx.clone()).await;
+    assert!(after[0].stopped, "{after:?}");
+    assert_eq!(after[0].managed_volumes, ["/data"]);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
 /// #340: an operation hands its volumes back before it answers. A client
 /// that sends its next snapshot request the moment it has the answer
 /// must never be refused as "busy" by the operation it just finished.

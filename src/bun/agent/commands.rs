@@ -665,6 +665,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             volume_homes: Vec::new(),
                             managed_volumes:
                                 crate::bun::volume_retirement::declared_managed_volumes(spec),
+                            // `relish stop` keeps the stopped instances
+                            // owned; an app with only those is stopped.
+                            stopped: self.app_is_stopped(app, namespace),
                             owner: spec.owner.clone(),
                         },
                     )

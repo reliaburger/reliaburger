@@ -21,8 +21,9 @@ use crate::grill::volume::ManagedVolumeRecord;
 pub enum VolumeClaim {
     /// The app has a replica placed on the node.
     Placed { node: String },
-    /// The app has no replica placed anywhere (stopped, or waiting for
-    /// room), and starts again on the node that holds its volume.
+    /// The app isn't stopped but has no replica placed on the node (it's
+    /// waiting for room, or for the scheduler), and starts there again on
+    /// the volume once it's placed.
     KeptForRestart { node: String },
     /// The app declares the volume, but the cluster records no node for it
     /// (a standalone node, a daemon set, or an app not placed yet), so this
@@ -48,6 +49,10 @@ pub enum Unclaimed {
 pub enum VolumeOwnership {
     /// An app uses it, or may.
     Claimed(VolumeClaim),
+    /// The app is stopped and keeps this copy to start on again. Removing
+    /// it is allowed (the maintainer's call on #2121): the app then starts
+    /// on an empty volume. It isn't orphaned, so `relish wtf` says nothing.
+    Stopped { node: String },
     /// No app does.
     Unclaimed(Unclaimed),
 }
@@ -57,7 +62,8 @@ pub enum VolumeOwnership {
 ///
 /// Only the app the volume was made for can claim it: a managed volume is
 /// named after its app, and no other app mounts it. When in doubt (no
-/// recorded home), the answer is that the app claims it.
+/// recorded home), the answer is that the app claims it, unless it's
+/// stopped: a stopped app's volume may be removed wherever it lies.
 pub fn volume_ownership(
     apps: &[DesiredAppEvidence],
     node: &str,
@@ -78,20 +84,24 @@ pub fn volume_ownership(
     {
         return VolumeOwnership::Unclaimed(Unclaimed::NotDeclared);
     }
-    if desired.volume_homes.is_empty() {
-        return VolumeOwnership::Claimed(VolumeClaim::Declared);
-    }
-    if !desired.volume_homes.iter().any(|home| home == node) {
+    if !desired.volume_homes.is_empty() && !desired.volume_homes.iter().any(|home| home == node) {
         return VolumeOwnership::Unclaimed(Unclaimed::LeftBehind {
             homes: desired.volume_homes.clone(),
         });
     }
     let node = node.to_string();
     if desired.placements.contains_key(&node) {
-        VolumeOwnership::Claimed(VolumeClaim::Placed { node })
-    } else {
-        VolumeOwnership::Claimed(VolumeClaim::KeptForRestart { node })
+        // Still placed here, stopped or not: a stop in progress hasn't
+        // reached the node yet.
+        return VolumeOwnership::Claimed(VolumeClaim::Placed { node });
     }
+    if desired.stopped {
+        return VolumeOwnership::Stopped { node };
+    }
+    if desired.volume_homes.is_empty() {
+        return VolumeOwnership::Claimed(VolumeClaim::Declared);
+    }
+    VolumeOwnership::Claimed(VolumeClaim::KeptForRestart { node })
 }
 
 impl VolumeClaim {
@@ -106,9 +116,10 @@ impl VolumeClaim {
                  remove its data"
             ),
             VolumeClaim::KeptForRestart { node } => format!(
-                "{what}: {namespace}/{app} isn't running, but it keeps this volume on {node} \
-                 and starts there again on its next apply; delete the app first \
-                 (`relish delete {app} -n {namespace}`) if you mean to remove its data"
+                "{what}: {namespace}/{app} has no replica on {node} yet, but it keeps this \
+                 volume there and starts on it once placed; stop the app \
+                 (`relish stop {app} -n {namespace}`) or delete it first if you mean to remove \
+                 its data"
             ),
             VolumeClaim::Declared => format!(
                 "{what}: {namespace}/{app} declares it, and the cluster records no node for \
@@ -117,6 +128,14 @@ impl VolumeClaim {
             ),
         }
     }
+}
+
+/// What removing a stopped app's volume means, in a sentence.
+pub fn stopped_app_note(namespace: &str, app: &str) -> String {
+    format!(
+        "{namespace}/{app} is stopped: removing its volume is allowed, and it starts on an \
+         empty volume next time"
+    )
 }
 
 impl Unclaimed {
@@ -184,6 +203,9 @@ pub struct VolumeRemoval {
     pub backend: VolumeBackend,
     /// Bytes it held on the node's disk.
     pub freed_bytes: u64,
+    /// The app is stopped, and starts on an empty volume next time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_stopped: bool,
 }
 
 /// Why the agent refused or failed a removal.
@@ -238,6 +260,7 @@ mod tests {
             managed_volumes: volumes.iter().map(ToString::to_string).collect(),
             rollout_failed: None,
             owner: None,
+            stopped: false,
         }
     }
 
@@ -270,13 +293,94 @@ mod tests {
         );
     }
 
+    fn stopped(mut app: DesiredAppEvidence) -> DesiredAppEvidence {
+        app.stopped = true;
+        app
+    }
+
+    /// An app that isn't stopped but has no replica on the node (waiting
+    /// for room) starts there again on its data, so the copy is claimed.
     #[test]
-    fn a_stopped_app_keeps_its_volume_on_the_node_it_last_ran_on() {
+    fn an_unplaced_app_that_isnt_stopped_keeps_its_volume() {
         let apps = [desired("prod", "web", &["/data"], &[], &["node-3"])];
+        let ownership = volume_ownership(&apps, "node-3", "prod", "web", "/data");
         assert_eq!(
-            volume_ownership(&apps, "node-3", "prod", "web", "/data"),
+            ownership,
             VolumeOwnership::Claimed(VolumeClaim::KeptForRestart {
                 node: "node-3".into()
+            })
+        );
+    }
+
+    /// The maintainer's call on #2121: a stopped app's volume may be
+    /// removed, and the app then starts on an empty volume.
+    #[test]
+    fn a_stopped_apps_volume_on_the_node_it_last_ran_on_may_be_removed() {
+        let apps = [stopped(desired(
+            "prod",
+            "web",
+            &["/data"],
+            &[],
+            &["node-3"],
+        ))];
+        assert_eq!(
+            volume_ownership(&apps, "node-3", "prod", "web", "/data"),
+            VolumeOwnership::Stopped {
+                node: "node-3".into()
+            }
+        );
+        let note = stopped_app_note("prod", "web");
+        assert!(note.contains("prod/web is stopped"), "{note}");
+        assert!(note.contains("starts on an empty volume"), "{note}");
+    }
+
+    /// A standalone node records no home: a stopped app's copy there is
+    /// the one it would start on, and may be removed all the same.
+    #[test]
+    fn a_stopped_app_with_no_recorded_home_may_lose_its_volume() {
+        let apps = [stopped(desired("prod", "web", &["/data"], &[], &[]))];
+        assert_eq!(
+            volume_ownership(&apps, "local", "prod", "web", "/data"),
+            VolumeOwnership::Stopped {
+                node: "local".into()
+            }
+        );
+    }
+
+    /// Stopping is not stopped yet: while the scheduler still places a
+    /// replica on the node, the volume is refused.
+    #[test]
+    fn a_stopped_app_still_placed_on_the_node_is_refused() {
+        let apps = [stopped(desired(
+            "prod",
+            "web",
+            &["/data"],
+            &["node-3"],
+            &["node-3"],
+        ))];
+        assert_eq!(
+            volume_ownership(&apps, "node-3", "prod", "web", "/data"),
+            VolumeOwnership::Claimed(VolumeClaim::Placed {
+                node: "node-3".into()
+            })
+        );
+    }
+
+    /// A stopped app's copy on a node it no longer keeps is orphaned, as
+    /// any app's is.
+    #[test]
+    fn a_stopped_apps_copy_left_on_another_node_is_still_orphaned() {
+        let apps = [stopped(desired(
+            "prod",
+            "web",
+            &["/data"],
+            &[],
+            &["node-2"],
+        ))];
+        assert_eq!(
+            volume_ownership(&apps, "node-1", "prod", "web", "/data"),
+            VolumeOwnership::Unclaimed(Unclaimed::LeftBehind {
+                homes: vec!["node-2".into()]
             })
         );
     }

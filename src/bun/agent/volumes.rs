@@ -63,6 +63,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         })
     }
 
+    /// Whether `namespace/app_name` is stopped on this standalone node: it
+    /// has instances, and `relish stop` stopped every one (they stay owned
+    /// after a stop). A crashed instance or one waiting to restart isn't
+    /// stopped. Its volume may then be removed (#2121).
+    pub(super) fn app_is_stopped(&self, app_name: &str, namespace: &str) -> bool {
+        let mut instances = self
+            .supervisor
+            .list_instances()
+            .into_iter()
+            .filter(|instance| instance.app_name == app_name && instance.namespace == namespace)
+            .peekable();
+        instances.peek().is_some()
+            && instances.all(|instance| {
+                instance.state == ContainerState::Stopped && !instance.retry_pending
+            })
+    }
+
     /// Remove one managed volume of `namespace/app_name` (#2121), off the
     /// loop. Refused while any instance of the app is on this node, running
     /// or waiting to restart, and while a deploy or snapshot operation has

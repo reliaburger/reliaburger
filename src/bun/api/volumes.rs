@@ -154,14 +154,24 @@ pub(super) async fn volume_delete_handler(
             );
         }
     };
-    if let VolumeOwnership::Claimed(claim) =
-        crate::bun::volume_retirement::volume_ownership(&apps, &here, &namespace, &app, &query.path)
-    {
-        return volume_refusal(
-            StatusCode::CONFLICT,
-            claim.refusal(&namespace, &app, &query.path),
-        );
-    }
+    // A stopped app's volume may go (the maintainer's call on #2121); the
+    // answer says the app starts on an empty volume next time.
+    let app_stopped = match crate::bun::volume_retirement::volume_ownership(
+        &apps,
+        &here,
+        &namespace,
+        &app,
+        &query.path,
+    ) {
+        VolumeOwnership::Claimed(claim) => {
+            return volume_refusal(
+                StatusCode::CONFLICT,
+                claim.refusal(&namespace, &app, &query.path),
+            );
+        }
+        VolumeOwnership::Stopped { .. } => true,
+        VolumeOwnership::Unclaimed(_) => false,
+    };
 
     let removed = ask_agent(&state.cmd_tx, |response| AgentCommand::VolumeRemove {
         namespace: namespace.clone(),
@@ -183,6 +193,7 @@ pub(super) async fn volume_delete_handler(
                 path: query.path,
                 backend: retired.backend,
                 freed_bytes: retired.freed_bytes,
+                app_stopped,
             })
             .into_response()
         }

@@ -294,6 +294,11 @@ pub struct DesiredAppEvidence {
     /// `relish volumes delete` may remove (#2121).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_volumes: Vec<String>,
+    /// `relish stop` holds the app at no replicas until it's applied again.
+    /// It keeps its volumes to start on, but removing one is allowed: the
+    /// app then starts on an empty volume (#2121).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.

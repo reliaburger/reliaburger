@@ -194,8 +194,11 @@ maps it into the node range and prepares every read-write volume:
   goes. The receiving node forwards it, with the caller's credential, to the
   node named. That node refuses (409) while the desired state says an app
   still claims its copy (`bun::volume_retirement::volume_ownership`: placed
-  there, stopped and returning there, or declared with no recorded home), and
-  its agent refuses while an instance of the app is on the node or another
+  there, waiting for room and returning there, or declared with no recorded
+  home). A stopped app's copy (`VolumeOwnership::Stopped`, from the
+  `stopped` flag in the desired-apps answer) may be removed, and the answer
+  says the app starts on an empty volume next time. Its agent refuses
+  while an instance of the app is on the node or another
   operation holds the app's volumes; it reserves them with a `Remove`
   `VolumeOperation`, which blocks starts like a restore. The removal itself
   (`VolumeManager::retire_managed_volume`) takes the mount path exactly as

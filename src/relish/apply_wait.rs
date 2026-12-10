@@ -1218,6 +1218,7 @@ mod tests {
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
             owner: None,
         };

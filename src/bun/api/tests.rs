@@ -65,6 +65,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         rollout_failed: None,
         volume_homes: Vec::new(),
         managed_volumes: Vec::new(),
+        stopped: false,
     };
 
     let visible = filter_desired_apps_for_scope(
@@ -9550,6 +9551,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         rollout_failed: None,
         volume_homes: Vec::new(),
         managed_volumes: Vec::new(),
+        stopped: false,
     };
     let unreachable =
         std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
@@ -9595,6 +9597,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             rollout_failed: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
+            stopped: false,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             owner: None,
@@ -9610,6 +9613,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             rollout_failed: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
+            stopped: false,
         },
     ];
     let rows = statuses_to_dashboard_apps(
@@ -14419,6 +14423,64 @@ async fn an_orphaned_volume_is_removed_and_nothing_else_is_touched() {
     shutdown.cancel();
 }
 
+/// #2121, the maintainer's call: a stopped app's volume may be removed. The
+/// node asks its agent (which still refuses a running instance) and the
+/// answer says the app starts on an empty volume next time.
+#[tokio::test]
+async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() {
+    let (commands, mut receiver) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                AgentCommand::DesiredApps { response } => {
+                    let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        app: "web".into(),
+                        namespace: "prod".into(),
+                        desired_replicas: 1,
+                        scheduled_replicas: 0,
+                        placements: Default::default(),
+                        service_port: None,
+                        blocked: None,
+                        volume_home_away: None,
+                        unschedulable: None,
+                        volume_homes: vec!["local".into()],
+                        managed_volumes: vec!["/data".into()],
+                        rollout_failed: None,
+                        owner: None,
+                        stopped: true,
+                    }]);
+                }
+                AgentCommand::VolumeRemove { response, .. } => {
+                    let _ = response.send(Ok(crate::grill::volume::RetiredVolume {
+                        backend: crate::grill::btrfs::VolumeBackend::Plain,
+                        freed_bytes: 4096,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    let app = router(
+        commands, None, None, None, None, None, None, None, None, None, None, None, 9117, None,
+    );
+
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/v1/volumes/prod/web?path=/data")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let removal: crate::bun::volume_retirement::VolumeRemoval =
+        serde_json::from_str(&body).unwrap();
+    assert!(removal.app_stopped, "{body}");
+    assert_eq!(removal.freed_bytes, 4096);
+}
+
 /// #2121: the node refuses a volume the desired state says an app still
 /// claims, naming the app and the node, and never asks its agent to
 /// remove it.
@@ -14444,6 +14506,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         managed_volumes: vec!["/data".into()],
                         rollout_failed: None,
                         owner: None,
+                        stopped: false,
                     }]);
                 }
                 AgentCommand::VolumeRemove { response, .. } => {

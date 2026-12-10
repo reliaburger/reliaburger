@@ -1479,6 +1479,7 @@ mod tests {
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 managed_volumes: Vec::new(),
+                stopped: false,
                 rollout_failed: None,
             }]),
             Ok(Vec::new()),
@@ -1782,6 +1783,7 @@ mod tests {
             unschedulable: None,
             volume_homes: vec!["node-1".into()],
             managed_volumes: vec!["/data".into()],
+            stopped: false,
             rollout_failed: None,
             owner: None,
         };
@@ -1913,6 +1915,7 @@ mod tests {
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
         }]);
         let mut inputs = healthy_inputs();

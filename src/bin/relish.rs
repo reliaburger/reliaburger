@@ -2615,9 +2615,9 @@ enum DevAction {
 
 #[derive(Subcommand)]
 enum VolumesAction {
-    /// Remove one managed volume, and its data, for good. Refused while an
-    /// app still uses it, or may: stop isn't enough, delete the app (or take
-    /// the volume out of its spec) first.
+    /// Remove one managed volume, and its data, for good, after asking.
+    /// Refused while an app is placed with it or waits to start on it; a
+    /// stopped app's volume may go, and the app then starts on an empty one.
     Delete {
         /// The app the volume was made for.
         app: String,
@@ -2631,6 +2631,9 @@ enum VolumesAction {
         /// nodes hold one; otherwise found from `relish volumes`.
         #[arg(long)]
         node: Option<String>,
+        /// Don't ask first (required with -o json or without a terminal).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -3210,14 +3213,18 @@ async fn main() -> ExitCode {
                     ref volume,
                     ref namespace,
                     ref node,
+                    yes,
                 }),
             ..
         } => {
             reliaburger::relish::volumes_cmd::delete(
-                app,
-                namespace,
-                volume,
-                node.as_deref(),
+                &reliaburger::relish::volumes_cmd::DeleteArgs {
+                    app: app.clone(),
+                    namespace: namespace.clone(),
+                    path: volume.clone(),
+                    node: node.clone(),
+                    yes,
+                },
                 cli.output,
             )
             .await
@@ -8352,6 +8359,7 @@ mod tests {
 
         let cli = parse(&[
             "relish", "volumes", "delete", "web", "/data", "-n", "prod", "--node", "node-2",
+            "--yes",
         ])
         .unwrap();
         match cli.command {
@@ -8362,6 +8370,7 @@ mod tests {
                         volume,
                         namespace,
                         node,
+                        yes,
                     }),
                 ..
             } => {
@@ -8369,7 +8378,19 @@ mod tests {
                 assert_eq!(volume, "/data");
                 assert_eq!(namespace, "prod");
                 assert_eq!(node.as_deref(), Some("node-2"));
+                assert!(yes);
             }
+            _ => panic!("expected a volume delete"),
+        }
+        // Without --yes, the command asks (or refuses with nowhere to ask).
+        match parse(&["relish", "volumes", "delete", "web", "/data"])
+            .unwrap()
+            .command
+        {
+            Command::Volumes {
+                action: Some(VolumesAction::Delete { yes, .. }),
+                ..
+            } => assert!(!yes),
             _ => panic!("expected a volume delete"),
         }
 

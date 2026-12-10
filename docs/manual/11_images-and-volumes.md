@@ -604,20 +604,36 @@ relish volumes --orphaned -n prod
 ```
 
 ```
-NODE    NAMESPACE  APP  VOLUME  DISK       STATE
-node-1  prod       db   /data   3.0 GiB    in use
-node-1  prod       old  /data   512.0 MiB  orphaned
-node-2  prod       db   /data   1.0 MiB    orphaned
+NODE    NAMESPACE  APP    VOLUME  DISK       STATE
+node-1  prod       db     /data   3.0 GiB    in use
+node-1  prod       old    /data   512.0 MiB  orphaned
+node-2  prod       db     /data   1.0 MiB    orphaned
+node-3  prod       batch  /data   2.0 GiB    stopped
 ```
 
 A volume is orphaned when its app was deleted, when the app no longer
 declares that mount path, or when the app keeps its volume on other nodes now
 and this copy was left behind. `relish wtf` reports each one as a
-`volume-orphaned` warning, with its node and size. Remove one with:
+`volume-orphaned` warning, with its node and size. A volume is `stopped` when
+its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
+says nothing, but you may remove it, and the app then starts on an empty
+volume next time. Remove one with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1
 ```
+
+The command asks before it removes anything:
+
+```
+Remove volume /data of prod/old on node-1? Its data is gone for good. [y/N]
+```
+
+For a stopped app's volume the question adds that the app starts on an empty
+volume next time, and so does the line printed once it's gone. Only `y` or
+`yes` goes ahead. `--yes` skips the question. A script or an agent has to
+pass it: with no terminal to ask at, or with `-o json`, the command refuses
+before it sends anything, with an error that says to pass `--yes`.
 
 The command names one volume: the app, the mount path exactly as the list
 prints it, and the node. There are no patterns and no "remove everything
@@ -626,12 +642,13 @@ node that holds it makes the final call, whichever node you send the command
 to, and refuses (with a 409 naming the app and the node) while:
 
 - an app still declares the volume and is placed on that node;
-- the app is stopped, or waiting for room, and will start again on that
-  node, with this data (delete the app first if you mean to throw the data
-  away);
-- the app declares the volume and the cluster records no node for it, as on
-  a standalone node or for a daemon set;
-- an instance of the app is still on the node, running or about to restart;
+- the app isn't stopped but is waiting for room, and will start again on
+  that node, with this data (stop or delete the app first if you mean to
+  throw the data away);
+- the app declares the volume and the cluster records no node for it, as for
+  a daemon set, and it isn't stopped;
+- an instance of the app is still on the node, running or about to restart
+  (a stop that hasn't finished yet);
 - a deploy, a snapshot or a restore holds the app's volumes.
 
 It only removes what Bun made: a path with no provisioning record beside it,

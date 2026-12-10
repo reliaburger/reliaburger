@@ -451,6 +451,15 @@ pub enum RelishError {
     )]
     BackupConfirmationRequired { secrets: std::path::PathBuf },
 
+    /// A command that destroys data needs a yes, and there's no one to
+    /// ask: no terminal, or `-o json`, which asks no questions.
+    #[error("{action} needs confirming, and {reason}: pass --yes to {action}")]
+    ConfirmationRequired { action: String, reason: String },
+
+    /// The operator answered anything but yes, so nothing was changed.
+    #[error("not confirmed, so nothing changed: {action} was not done")]
+    NotConfirmed { action: String },
+
     /// The operator's input ended before they confirmed the master-key
     /// backup.
     #[error(
