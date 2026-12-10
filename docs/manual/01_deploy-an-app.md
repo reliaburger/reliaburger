@@ -807,7 +807,9 @@ the old and new counts. In the terminal UI (`relish tui`), the app's
 Instances tab does the same with `+` and `-`, after asking
 `Scale web from 2 to 3? Applying its file again puts back the file's count. [y/N]`.
 A standalone node has no cluster state to change, so there you edit
-`replicas` and apply.
+`replicas` and apply. An app in a `relish test` namespace (`rbtest-*`)
+changes only through an apply that carries the test's lease, so a scale or
+`relish set env` there is refused at once with 409.
 
 ### Changing env without editing the file
 
