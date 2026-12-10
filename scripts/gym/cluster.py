@@ -23,6 +23,8 @@ import time
 import urllib.error
 import urllib.request
 
+from scenario import PERSON
+
 # Ports per node: the API, gossip, Raft and reporting.
 PORTS_PER_NODE = 4
 # Ports after the nodes' for the scenario apps (@APP_PORT@, @SECOND_PORT@).
@@ -183,7 +185,7 @@ class LocalCluster:
 
         A fresh cluster has no tokens yet, so the first one needs none.
         """
-        created = self.relish(["token", "create", "--name", "gym-admin", "--role", "admin"], token="")
+        created = self.relish(["token", "create", "--name", PERSON, "--role", "admin"], token="")
         if created.returncode != 0:
             return False
         self.admin_token = created.stdout.strip().splitlines()[-1].strip()
@@ -340,14 +342,18 @@ class LocalCluster:
             raise ClusterError(f"couldn't create the agent token {name}: {created.stderr.strip()}")
         return created.stdout.strip().splitlines()[-1].strip()
 
-    def newest_proposal(self, author):
-        """The number of the newest proposal `author` made, or None."""
-        return newest_proposal(self.relish_json(["proposal", "list"]), author)
+    def proposals(self, author):
+        """The ids of every proposal `author` made, oldest first."""
+        return proposals_by(self.relish_json(["proposal", "list"]), author)
 
     def audit(self, principal):
         """Every audit record, on every node, whose principal is `principal`."""
         records = self.relish_json(["audit", "--principal", principal, "--cluster", "--limit", "10000"])
         return audit_records(records)
+
+    def audit_all(self):
+        """Every audit record on every node, whoever wrote it."""
+        return audit_records(self.relish_json(["audit", "--cluster", "--limit", "10000"]))
 
     def solver_env(self, token):
         env = self.base_env()
@@ -411,11 +417,16 @@ def council_voters(council):
     return ((council or {}).get("summary") or {}).get("voters_answering") or []
 
 
+def proposals_by(listing, author):
+    """The proposal ids by `author` in `relish proposal list -o json`, oldest first."""
+    rows = listing if isinstance(listing, list) else listing.get("proposals", [])
+    return sorted(row["id"] for row in rows if row.get("author") == author)
+
+
 def newest_proposal(listing, author):
     """The highest proposal id by `author` in `relish proposal list -o json`."""
-    rows = listing if isinstance(listing, list) else listing.get("proposals", [])
-    ids = [row["id"] for row in rows if row.get("author") == author]
-    return max(ids) if ids else None
+    ids = proposals_by(listing, author)
+    return ids[-1] if ids else None
 
 
 def audit_records(document):

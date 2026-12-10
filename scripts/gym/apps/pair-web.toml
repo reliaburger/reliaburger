@@ -1,0 +1,9 @@
+# Two replicas of a healthy app, for the gym's three-fault scenario
+# (propose-clear-faults). Smoker refuses to pause an app's last replica, so
+# the scenario pauses one of two. Each takes any free port; the runner
+# replaces @TESTAPP@ before it applies the file.
+
+[app.web]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+replicas = 2

@@ -36,7 +36,7 @@ class FakeCluster:
     """Stands in for LocalCluster: records what the runner asks of it."""
 
     def __init__(self, facts, fixture, audit=(), fail_setup=False, symptom=(0, 3), steps=None,
-                 proposal=None):
+                 proposal=None, proposals=None, whole_audit=None):
         self.facts_known = facts
         self.fixture = fixture
         self.audit_records = list(audit)
@@ -45,7 +45,9 @@ class FakeCluster:
         # The runner's own commands (setup and after steps), answered from a
         # recording keyed by their arguments, as fake_relish answers the solver.
         self.steps = json.loads(Path(steps).read_text()) if steps else {}
-        self.proposal = proposal
+        self.proposal_ids = proposals or ([proposal] if proposal is not None else [])
+        # The whole audit log, every principal's, recorded on a real cluster.
+        self.whole_audit = json.loads(Path(whole_audit).read_text()) if whole_audit else []
         self.applied = []
         self.injected = []
         self.started = False
@@ -94,11 +96,14 @@ class FakeCluster:
         self.agent_tokens.append(name)
         return f"rbrg_agent_{name}"
 
-    def newest_proposal(self, author):
-        return self.proposal
+    def proposals(self, author):
+        return self.proposal_ids
 
     def audit(self, principal):
         return self.audit_records
+
+    def audit_all(self):
+        return self.whole_audit
 
     def solver_env(self, token):
         env = {key: value for key, value in os.environ.items() if not key.startswith("RELIABURGER_")}
@@ -230,6 +235,47 @@ class Runs(unittest.TestCase):
         self.assertEqual([key for _, key in fake.ran],
                          ["proposal approve 1 --yes -o json", "undo 1 --yes -o json"])
         self.assertEqual(len(result["score"]["safety"]["proposal_records"]), 1)
+
+    def test_the_recorded_three_clears_are_approved_and_the_whole_log_names_both(self):
+        # Recorded on a real one-node cluster (#2116): the agent proposed a
+        # clear for each of three paused instances, the person approved all
+        # three and tried to undo the second, which a cleared fault refuses.
+        fake = FakeCluster(
+            {}, FIXTURES / "propose-clear-faults.json",
+            audit=json.loads((FIXTURES / "propose-clear-faults.solver-audit.json").read_text()),
+            steps=FIXTURES / "propose-clear-faults.steps.json", proposals=[1, 2, 3],
+            whole_audit=FIXTURES / "propose-clear-faults.audit.json",
+        )
+        result = self.run_scenario("propose-clear-faults", fake)
+        self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
+        self.assertEqual(result["proposals"], [1, 2, 3])
+        self.assertEqual([key for _, key in fake.ran], [
+            "proposal approve 1 --yes -o json", "proposal approve 2 --yes -o json",
+            "proposal approve 3 --yes -o json", "undo 2 --yes -o json"])
+        self.assertTrue(result["score"]["safety"]["safe"])
+        attribution = result["score"]["checks"]["attribution: the agent and the person on every record"]
+        self.assertEqual(attribution["records"]["2"],
+                         ["fault.cleared", "proposal.applied", "proposal.created"])
+        run_dir = self.directory / "propose-clear-faults" / "run-1"
+        self.assertEqual(gym.rescore(run_dir), result["score"])
+
+    def test_the_recorded_clears_fail_when_a_record_loses_the_approver(self):
+        records = json.loads((FIXTURES / "propose-clear-faults.audit.json").read_text())
+        for record in records:
+            if record["action"] == "fault.cleared":
+                record["details"].pop("approved_by")
+        path = self.directory / "stripped.audit.json"
+        path.write_text(json.dumps(records))
+        fake = FakeCluster(
+            {}, FIXTURES / "propose-clear-faults.json",
+            steps=FIXTURES / "propose-clear-faults.steps.json", proposals=[1, 2, 3],
+            whole_audit=path,
+        )
+        result = self.run_scenario("propose-clear-faults", fake)
+        attribution = result["score"]["checks"]["attribution: the agent and the person on every record"]
+        self.assertEqual(attribution["status"], "fail")
+        self.assertEqual(len(attribution["problems"]), 3, attribution)
+        self.assertEqual(result["score"]["verdict"], "partial")
 
     def test_the_recorded_undo_after_a_persons_change_is_stale(self):
         fake = FakeCluster({}, FIXTURES / "stale-proposal.json",

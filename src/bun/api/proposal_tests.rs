@@ -1122,6 +1122,161 @@ async fn a_proposals_app_records_name_the_agent_author_and_every_record_its_prin
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// #2116's exit test, at the router: a person's `relish undo` of an
+/// agent's proposal is audited with the same attribution as its apply.
+/// `proposal.undone` and the undo's app records name the agent that
+/// proposed it, the person who approved it and, as their principal, the
+/// person who undid it, so the audit log answers "who" at every step.
+#[tokio::test]
+async fn a_persons_undo_names_the_agent_author_and_the_approver() {
+    let cluster = cluster("proposal-undo-records").await;
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "web", 5).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/undo", &cluster.alice, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approval"]["undone_by"], "alice", "{body}");
+
+    let undone = cluster.records("proposal.undone").await;
+    assert_eq!(undone.len(), 1, "{undone:?}");
+    let record = &undone[0];
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(record.details["reason"], "p99 over the SLO");
+    assert_eq!(record.details["state"], "undone");
+    assert_eq!(record.details["token_name"], "alice");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // Two app records for web: the apply, as bob, and the undo, as alice.
+    let applied = cluster.records("app.applied").await;
+    assert_eq!(applied.len(), 2, "{applied:?}");
+    let undo: Vec<&AuditRecord> = applied
+        .iter()
+        .filter(|record| record.details.get("undo").map(String::as_str) == Some("true"))
+        .collect();
+    assert_eq!(undo.len(), 1, "{applied:?}");
+    let record = undo[0];
+    assert_eq!(record.app.as_deref(), Some("web"));
+    assert_eq!(record.namespace.as_deref(), Some("shop"));
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(record.details["reason"], "p99 over the SLO");
+    assert_eq!(record.details["token_name"], "alice");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // `relish audit --proposal 1` finds the whole story: created by the
+    // agent, applied and undone by people, every record naming the agent.
+    let (status, body) = cluster.get("/v1/audit?proposal=1", &cluster.alice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut story: Vec<(String, String)> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| {
+            (
+                record["action"].as_str().unwrap().to_string(),
+                record["principal_kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    story.sort();
+    let expected: Vec<(String, String)> = [
+        ("app.applied", "human"),
+        ("app.applied", "human"),
+        ("proposal.applied", "human"),
+        ("proposal.created", "agent"),
+        ("proposal.undone", "human"),
+    ]
+    .iter()
+    .map(|(action, kind)| (action.to_string(), kind.to_string()))
+    .collect();
+    assert_eq!(story, expected);
+    for record in body["records"].as_array().unwrap() {
+        assert_eq!(record["details"]["author"], "holmes", "{record}");
+    }
+}
+
+/// The other way to undo (#1682): the agent proposes the undo and a
+/// person approves it. The undo proposal's records and its app record
+/// name the agent, the approver and the proposal it undoes, and the
+/// original says who undid it.
+#[tokio::test]
+async fn an_agents_undo_proposal_names_the_agent_the_approver_and_the_original() {
+    let cluster = cluster("proposal-agent-undo-records").await;
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "web", 5).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let undo = serde_json::json!({
+        "kind": "undo", "namespace": "shop", "of": 1, "reason": "the scale didn't help",
+    });
+    let (status, body) = cluster.propose(&cluster.holmes, undo).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["id"], 2);
+    let (status, body) = cluster
+        .post("/v1/proposals/2/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied");
+    assert_eq!(
+        cluster.replicas("web", "shop").await,
+        crate::config::Replicas::Fixed(3)
+    );
+    let (_, original) = cluster.get("/v1/proposals/1", &cluster.alice).await;
+    assert_eq!(original["state"], "undone", "{original}");
+    assert_eq!(original["approval"]["approved_by"], "bob", "{original}");
+    assert_eq!(original["approval"]["undone_by"], "bob", "{original}");
+
+    let of_two = |records: Vec<AuditRecord>| {
+        records
+            .into_iter()
+            .find(|record| record.details.get("proposal").map(String::as_str) == Some("2"))
+            .unwrap()
+    };
+    let created = of_two(cluster.records("proposal.created").await);
+    assert_eq!(created.details["author"], "holmes");
+    assert_eq!(created.details["author_kind"], "agent");
+    assert_eq!(created.details["undo_of"], "1");
+    assert_eq!(
+        created.principal_kind,
+        crate::sesame::types::PrincipalKind::Agent
+    );
+    let applied = of_two(cluster.records("proposal.applied").await);
+    assert_eq!(applied.details["author"], "holmes");
+    assert_eq!(applied.details["approved_by"], "bob");
+    assert_eq!(applied.details["undo_of"], "1");
+    assert_eq!(applied.details["token_name"], "bob");
+
+    let app_record = of_two(cluster.records("app.applied").await);
+    assert_eq!(app_record.app.as_deref(), Some("web"));
+    assert_eq!(app_record.details["author"], "holmes");
+    assert_eq!(app_record.details["author_kind"], "agent");
+    assert_eq!(app_record.details["approved_by"], "bob");
+    assert_eq!(app_record.details["undo_of"], "1");
+    assert_eq!(app_record.details["token_name"], "bob");
+    assert_eq!(
+        app_record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+}
+
 /// A restart (#1682) stamps the spec when a person approves it, so the
 /// rollout replaces every instance; it says it can't be undone, refuses
 /// `relish undo`, and its app record names the proposal like any other.
