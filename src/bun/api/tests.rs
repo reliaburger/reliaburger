@@ -2859,6 +2859,7 @@ const LEADER_ONLY_CALLS: &[(&str, &str, &str)] = &[
         r#"{"jobs":[{"name":"render","namespace":"default","spec":{"image":"x:1","command":["true"]}}]}"#,
     ),
     ("GET", "/v1/batch/1", ""),
+    ("GET", "/v1/batch/summaries", ""),
     (
         "POST",
         "/v1/upgrade/start",
@@ -2932,6 +2933,43 @@ async fn a_follower_without_the_run_forwards_cancel_results_and_logs_to_the_lead
         seen.iter().all(|(_, bearer, marked, _)| *marked
             && bearer.as_deref() == Some(format!("Bearer {admin_key}").as_str())),
         "each forward carries the caller's token and the forwarded mark: {seen:?}"
+    );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #2763: why a run waits on withheld nodes is worked out at read time
+/// from what only the leader holds (the nodes' views and readiness
+/// reports), so a follower asks the leader for the run list rather than
+/// answering from its own replica.
+#[tokio::test]
+async fn a_follower_forwards_the_run_list_to_the_leader() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(admin).await;
+
+    let (status, reply) = send_bounded(
+        follower.clone(),
+        "GET",
+        "/v1/batch/summaries",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert!(reply.contains("recorded by the leader"), "{reply}");
+    let seen = seen.lock().await.clone();
+    assert_eq!(
+        seen.iter()
+            .map(|(path, ..)| path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/v1/batch/summaries"]
+    );
+    assert!(
+        seen.iter().all(|(_, bearer, marked, _)| *marked
+            && bearer.as_deref() == Some(format!("Bearer {admin_key}").as_str())),
+        "the forward carries the caller's token and the forwarded mark: {seen:?}"
     );
     for node in nodes {
         node.shutdown().await.unwrap();

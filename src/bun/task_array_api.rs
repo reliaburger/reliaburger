@@ -682,11 +682,15 @@ pub(crate) fn authorize_manifest(
 
 /// Summary for a mixed manifest. Profile rows remain bounded by admission;
 /// their tasks are represented only by counts and a mergeable histogram.
+///
+/// Each profile's row says whether it waits on withheld nodes, from
+/// `withheld` (#2763).
 pub async fn manifest_summary(
     batch_id: u64,
     manifest: &crate::meat::task_array_store::TaskManifest,
     arrays: &crate::meat::task_array_store::TaskArrays,
     service: &super::task_array_leader::TaskArrayService,
+    withheld: &super::withheld::WithheldView,
 ) -> serde_json::Value {
     let mut total = 0;
     let mut succeeded = 0;
@@ -729,8 +733,10 @@ pub async fn manifest_summary(
             for (total, count) in durations.iter_mut().zip(record.state.duration_counts()) {
                 *total += count;
             }
-            let mut cohort = array_summary(*id, record, &service.node_views(*id).await);
+            let views = service.node_views(*id).await;
+            let mut cohort = array_summary(*id, record, &views);
             enrich_summary(&mut cohort, arrays, *id);
+            super::withheld::attach(&mut cohort, withheld.waiting(record, &views).as_ref());
             cohort["profile"] = serde_json::json!(name);
             cohorts.push(cohort);
         } else {
@@ -763,7 +769,12 @@ pub async fn manifest_summary(
         epoch_now_secs()
     };
     let elapsed = end.saturating_sub(manifest.submitted_at_epoch_secs);
-    serde_json::json!({ "batch_id":batch_id,"kind":"manifest","name":manifest.name,"namespace":manifest.namespace,"total":total,"succeeded":succeeded,"failed":failed,"not_run":not_run,"retried":retried,"retry_causes":retry_causes,"queued":queued,"held":held,"done":done,
+    // The first profile waiting on withheld nodes speaks for the run; each
+    // profile's row has its own.
+    let withheld_reason = cohorts
+        .iter()
+        .find_map(|cohort| cohort["withheld_reason"].as_str().map(str::to_string));
+    serde_json::json!({ "batch_id":batch_id,"kind":"manifest","withheld_reason":withheld_reason,"name":manifest.name,"namespace":manifest.namespace,"total":total,"succeeded":succeeded,"failed":failed,"not_run":not_run,"retried":retried,"retry_causes":retry_causes,"queued":queued,"held":held,"done":done,
         "status":if unknown && !done {"Unknown"} else if stopping {"Stopping"} else if !done {"Running"} else if stopped_failed {"Failed"} else if not_run>0 {"Cancelled"} else if failed>0 {"CompletedWithFailures"} else {"Succeeded"},
         "active_commands":active,"other_in_flight_attempts":other,"elapsed_seconds":elapsed,"whole_run_successes_per_second":(elapsed>0).then(||succeeded as f64/elapsed as f64),"activity_semantics":"last_node_sync_verified_start_to_positive_cleanup","cohorts":cohorts,"duration_final_attempt_ms":{"bounds":[1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384,null],"counts":durations},"rates":service.rates(batch_id,(succeeded,failed)).await,"details_retention_seconds":crate::meat::task_array_store::TERMINAL_RETENTION_SECS,"execution_semantics":if manifest.common_jobs {"acknowledged_unknown_replay"} else {"at_least_once"} })
 }
@@ -1296,11 +1307,15 @@ async fn task_output(
 }
 
 /// Gather bounded parent/profile summaries, excluding a parent's child arrays.
+///
+/// Each run's row says whether it waits on withheld nodes, worked out
+/// now from what the leader knows (#2763).
 pub async fn summaries(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
 ) -> Vec<serde_json::Value> {
     let arrays = read_task_arrays(state).await;
+    let withheld = super::withheld::WithheldView::read(state).await;
     let children: std::collections::BTreeSet<_> = arrays
         .manifests()
         .flat_map(|(_, m)| m.cohorts.iter().map(|(_, id)| *id))
@@ -1308,7 +1323,7 @@ pub async fn summaries(
     let mut rows = Vec::new();
     for (id, manifest) in arrays.manifests() {
         if authorize_manifest(auth, manifest, &arrays).is_ok() {
-            rows.push(manifest_summary(id, manifest, &arrays, &state.task_arrays).await);
+            rows.push(manifest_summary(id, manifest, &arrays, &state.task_arrays, &withheld).await);
         }
     }
     for (id, record) in arrays.iter() {
@@ -1317,9 +1332,11 @@ pub async fn summaries(
         {
             continue;
         }
-        let mut row = array_summary(id, record, &state.task_arrays.node_views(id).await);
+        let views = state.task_arrays.node_views(id).await;
+        let mut row = array_summary(id, record, &views);
         let counts = record.state.summary();
         enrich_summary(&mut row, &arrays, id);
+        super::withheld::attach(&mut row, withheld.waiting(record, &views).as_ref());
         row["rates"] = serde_json::json!(
             state
                 .task_arrays
@@ -1351,10 +1368,24 @@ pub async fn summaries(
 }
 
 /// Aggregate admission-bounded batch list; no per-task objects are returned.
+///
+/// A follower forwards the read to the leader: only the leader holds the
+/// nodes' views of each run, its rates, and the readiness reports that say
+/// whether a run waits on withheld nodes (#2763).
 pub async fn summaries_handler(
     State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
 ) -> Response {
+    if let Some(council) = super::leadership::council_to_forward_to(&state).await {
+        return super::batch::forward_get_to_leader(
+            &state,
+            council,
+            "/v1/batch/summaries",
+            &headers,
+        )
+        .await;
+    }
     Json(serde_json::json!({ "batches": summaries(&state, auth.as_deref()).await })).into_response()
 }
 

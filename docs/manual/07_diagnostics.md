@@ -69,7 +69,7 @@ Summary: 1 critical, 2 warning, 1 unknown, 2 OK
 
 A check that had nothing to look at gives no row: `gitops` without a GitOps
 configuration, `policies` without a policy, `os` on nodes that aren't
-appliances. `exports`, `images` and `rollouts` show up only when something is
+appliances. `exports`, `images`, `rollouts` and `jobs` show up only when something is
 wrong.
 
 `--short` prints the counts and then only what isn't OK, each finding with its
@@ -359,6 +359,7 @@ means, the numbers that decide it and the line of code that does (see
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
+| `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned by an upgrade or OS rollout |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
 | `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |

@@ -482,6 +482,25 @@ pub struct ClusterEvidence {
     /// Each node's council backup loop (#2016). Empty on a standalone node,
     /// which has no council to back up.
     pub backups: Evidence<Vec<BackupObservation>>,
+    /// Job runs waiting because every node that could run them is withheld
+    /// from new work (#2763).
+    pub job_waits: Evidence<Vec<JobWaitObservation>>,
+}
+
+/// A job run waiting because every node that could run it is withheld,
+/// from the leader's run list (#2763).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobWaitObservation {
+    /// The run's id.
+    pub batch_id: u64,
+    /// The run's name.
+    pub name: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The leader's reason, naming each node and why it's withheld.
+    pub reason: String,
+    /// The withheld nodes, as `node (cause)`.
+    pub nodes: Vec<String>,
 }
 
 /// One node's council backup loop, from its `GET /v1/diagnostics` (#2016).

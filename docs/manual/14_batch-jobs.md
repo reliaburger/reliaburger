@@ -420,6 +420,39 @@ fits its namespace quota is never displaced by that namespace's jobs. A chunk
 costs up to one node's slots at once, so set `--concurrency` (per-node
 concurrency) low enough for one node's share to fit the quota.
 
+### Runs waiting for a node
+
+The leader grants new chunks only to nodes the scheduler would place new app
+replicas on. It withholds a node that isn't ready (a failing critical
+subsystem, or `relish fault node-drain`), one whose egress enforcement is
+degraded, a retired node, and a node a bun upgrade or OS rollout has
+cordoned. A withheld node keeps running the chunks it already holds. When
+every node that could run a run is withheld, the run waits in the queue
+rather than failing, and starts by itself once one of them takes work again.
+
+The run's status says which nodes it waits on and why:
+
+```sh
+relish batch-status 12
+relish jobs
+```
+
+`relish batch-status` prints a line like `waiting for a node: every node that
+could run it is withheld from new work: node-1 (not ready), node-2 (cordoned
+by the bun upgrade)`, and `relish jobs` adds `| waiting: …` to the run's line.
+The JSON summary has `withheld_reason` and `withheld_nodes`, a list of `node`
+and `cause` (`not_ready`, `egress_degraded`, `retired`, `cordoned_by_upgrade`
+or `cordoned_by_os_rollout`); both are `null` and `[]` otherwise. A node that
+refused the run, such as a host array on a node with `mount_isolation`,
+doesn't count: it couldn't run it anyway. A run waiting on its quota shows the
+quota reason instead. `relish wtf` raises a `jobs-waiting-on-nodes` warning for
+each waiting run.
+
+The leader works the reason out when you ask, from the readiness reports and
+cordons it holds, and stores nothing. So the status and the run list
+(`GET /v1/batch/{id}` and `GET /v1/batch/summaries`) go to the leader: a
+follower forwards them, and answers 503 while there's no leader.
+
 The leader syncs every node once a second and writes one Raft entry per tick
 for all running arrays together, however many there are. A run's template goes
 to each node once; later syncs carry only the node's chunks of it. It waits for the

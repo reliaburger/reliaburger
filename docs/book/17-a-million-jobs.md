@@ -2108,9 +2108,11 @@ upgrade or OS rollout had cordoned. The scheduler's filter checks all five,
 and the task-array leader checked none.
 
 The fix puts the job path on the scheduler's terms. Each tick the leader
-works out `withheld_nodes`: the nodes whose latest readiness report says not
+works out the withheld nodes: the nodes whose latest readiness report says not
 ready or whose capability report says egress is degraded (`unready_in`), plus
-the retired and cordoned ones from the desired state. A review caught the
+the retired and cordoned ones from the desired state. That function started
+as `withheld_nodes` in the leader; it's now `withheld_causes` in
+`src/bun/withheld.rs`, for a reason the next section gives. A review caught the
 egress one: our first version only read the readiness report, and the app
 scheduler reads both. It hands
 them to `plan_tick` in `TickInputs::withheld`, which plans each of their
@@ -2163,11 +2165,98 @@ first by name gets it, and once that node is withheld the other one does.
 `a_drained_node_keeps_its_chunks_and_its_results_count` cover the other two
 edges, and
 `withheld_nodes_are_the_unready_the_retired_and_the_cordoned` and
-`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` cover the
-reasons. On a real three-node cluster,
+`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` in
+`src/bun/withheld.rs` cover the reasons. On a real three-node cluster,
 `a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node`
 degrades `common0`'s readiness the way Smoker does, fires a cron occurrence
 and checks that the run's one chunk was accepted from another node.
+
+### A wait that says why
+
+The review of that fix found the next problem (#2763). With every node
+withheld, the run waits, and that's right. But the wait was silent. A quota
+wait records `quota_blocked`, and `relish batch-status` prints `waiting for
+quota: …`. A run waiting on withheld nodes printed nothing. On a one-node
+cluster whose node stayed unready, every job sat in the queue until its
+deadline, or for ever without one, and `relish` gave the operator no hint.
+
+Where should the reason live? The quota reason is stored: the leader writes
+it into the run's record through Raft. We could have done the same, but the
+withheld set changes whenever a readiness report does, so the leader would
+write to the log every time a node blinked, and the record's format would
+change, which means bumping the state version in `src/compatibility.rs`. The
+other way is to work the reason out when someone asks. Status reads already
+go to the leader (`GET /v1/batch/{id}` forwards there), and the leader holds
+everything the reason needs. The maintainer picked that: a leader round trip
+per status read, nothing new stored.
+
+So the decision moved out of the tick into its own module,
+`src/bun/withheld.rs`, and now says *why* as well as *who*. `withheld_causes`
+returns a `BTreeMap<NodeId, WithheldCause>` instead of a set, and the tick
+keeps only the keys:
+
+```rust
+withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+    .into_keys()
+    .collect(),
+```
+
+`into_keys()` consumes the map and yields its keys, already sorted, so
+`collect()` builds the `BTreeSet` the tick wanted all along. The tick and the
+status read call the same function, so what `relish` says is what the leader
+did. `WithheldCause` is a plain enum (not ready, egress degraded, retired,
+cordoned by the upgrade, cordoned by the OS rollout) with `#[serde(rename_all
+= "snake_case")]`, so the JSON says `not_ready` and the terminal says "not
+ready" through its `Display`. A node withheld for two reasons gets the more
+lasting one: a node an OS rollout is restarting is also unready, but "cordoned
+by the OS rollout" tells you when it ends.
+
+When does a run count as waiting on withheld nodes? `WithheldView::waiting`
+answers:
+
+```rust
+let mut nodes = Vec::new();
+for node in self.targets.iter().filter(|node| !refused.contains(node)) {
+    let cause = *self.causes.get(node)?;
+    nodes.push(WithheldNode {
+        node: node.clone(),
+        cause,
+    });
+}
+```
+
+The function returns `Option<WithheldWait>`, and `?` works on an `Option` the
+way it does on a `Result`: if `get` finds no cause for a node, the whole
+function returns `None` right there. One node free to take work means the run
+isn't waiting on withheld nodes, so that early return is exactly the rule. A
+node that refused the run (a host array on a node with `mount_isolation`,
+say) is left out first: it can't run the run whether it's withheld or not.
+Before the loop, the function returns `None` for a run with nothing queued, a
+finished or stopping run, one already refused as unrunnable, and one waiting
+on its quota. The quota reason stands; nobody needs two reasons at once.
+
+`GET /v1/batch/{id}` and `GET /v1/batch/summaries` add `withheld_reason` and
+`withheld_nodes` to each run. The run list used to answer from whichever node
+you asked, and the per-node views and rates it shows only exist on the
+leader, so a follower's list had them empty. It forwards to the leader now,
+like the single-run read. `relish batch-status` prints `waiting for a node:
+every node that could run it is withheld from new work: node-1 (not ready)`,
+`relish jobs` adds `| waiting: …` to the run's line, and `relish wtf` raises a
+`jobs-waiting-on-nodes` warning for each such run. Like the rollouts check,
+it has no OK row when nothing waits: most clusters run no jobs, and a row
+saying so would be noise.
+
+The unit tests in `src/bun/withheld.rs` cover each cause, a mix of causes, a
+node that refused the run, a run waiting on its quota, and the cut-off at
+eight named nodes. `a_run_waiting_on_an_unready_node_says_so_until_it_is_ready`
+in `tests/suite/task_arrays.rs` runs a one-node council whose aggregated
+reports say the node isn't ready: the run's status and the run list both name
+it, and once the report flips, the run finishes and the reason goes.
+`a_follower_forwards_the_run_list_to_the_leader` in `src/bun/api/tests.rs`
+checks the round trip itself. On the three-node cluster,
+`a_run_waiting_on_drained_nodes_names_them_from_any_node` drains every node,
+reads the reason through a follower, then readies one node and watches the
+run finish.
 
 ## Short jobs without fresh containers
 

@@ -51,6 +51,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_gitops(inputs, &mut report);
         check_backups(inputs, &mut report);
         check_policies(inputs, &mut report);
+        check_job_waits(inputs, &mut report);
     }
     record_application_unknowns(&inputs.applications, inputs.app.as_deref(), &mut report);
     if let Some(app) = inputs.app.as_deref() {
@@ -185,6 +186,7 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown("gitops", &evidence.gitops, "cluster", report);
     record_unknown("policies", &evidence.policies, "cluster", report);
     record_unknown("backups", &evidence.backups, "cluster", report);
+    record_unknown("job_waits", &evidence.job_waits, "cluster", report);
 }
 
 fn record_application_unknowns(
@@ -2396,6 +2398,37 @@ fn backup_failing(backups: &[super::BackupObservation], now: u64) -> Option<Stri
 /// A new policy never touches running work, so these keep running; the
 /// row says what the next apply of each would meet. A cluster with no
 /// policies says nothing.
+/// Job runs waiting because every node that could run them is withheld
+/// (#2763): one warning per run, naming the nodes and why. Like rollouts,
+/// there's no OK row when none waits: most clusters run no jobs.
+fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(waits) = inputs.cluster.job_waits.value() else {
+        return;
+    };
+    for wait in waits {
+        report.warnings.push(WtfFinding {
+            id: "jobs-waiting-on-nodes".to_string(),
+            title: format!(
+                "job run {} ({}/{}) waits: every node that could run it is withheld",
+                wait.batch_id, wait.namespace, wait.name
+            ),
+            details: if wait.nodes.is_empty() {
+                vec![wait.reason.clone()]
+            } else {
+                wait.nodes.clone()
+            },
+            suggestion: "a node that isn't ready says why in `relish nodes`; a cordon ends \
+                         with its upgrade or OS rollout (`relish upgrade status`, `relish os \
+                         status`); the run starts by itself once one node takes work again"
+                .to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: format!("job.{}/{}", wait.name, wait.namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 fn check_policies(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(audit) = inputs.cluster.policies.value() else {
         return;
@@ -2648,6 +2681,7 @@ pub(super) mod tests {
                         last_failure: None,
                     }),
                 }]),
+                job_waits: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(Vec::new()),
@@ -2707,6 +2741,7 @@ pub(super) mod tests {
                 gitops: gone(),
                 policies: gone(),
                 backups: gone(),
+                job_waits: gone(),
             },
             applications: ApplicationEvidence {
                 restarts: gone(),
@@ -5155,6 +5190,35 @@ pub(super) mod tests {
                 .all(|finding| finding.cause.is_none() && finding.strands.is_empty()),
             "{report:#?}"
         );
+    }
+
+    /// #2763: a run waiting because every node is withheld is a warning
+    /// naming the nodes and why; with none waiting there's no row at all.
+    #[test]
+    fn a_job_run_waiting_on_withheld_nodes_is_a_warning_naming_them() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.job_waits = available(vec![crate::relish::wtf::JobWaitObservation {
+            batch_id: 7,
+            name: "nightly".to_string(),
+            namespace: "ops".to_string(),
+            reason: "every node that could run it is withheld from new work: \
+                     node-1 (not ready)"
+                .to_string(),
+            nodes: vec!["node-1 (not ready)".to_string()],
+        }]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "jobs-waiting-on-nodes", "job.nightly/ops")
+            .expect("a waiting run is a warning");
+        assert_eq!(
+            finding.title,
+            "job run 7 (ops/nightly) waits: every node that could run it is withheld"
+        );
+        assert_eq!(finding.details, vec!["node-1 (not ready)".to_string()]);
+        assert!(report.critical.is_empty());
+
+        let healthy = diagnose(&healthy_inputs());
+        assert!(finding_on(&healthy, "jobs-waiting-on-nodes", "job.nightly/ops").is_none());
+        assert!(!healthy.ok.iter().any(|ok| ok.id == "jobs"));
     }
 
     /// #326: an app its namespace quota keeps unplaced is its own finding,

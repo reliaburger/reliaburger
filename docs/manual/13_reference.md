@@ -387,7 +387,9 @@ Job limits, all enforced by the council:
 | Leader sync call accepted by a node | 8 MiB |
 
 Namespace `cpu`, `memory` and `gpu` quotas also bound the job attempts the
-leader grants; a run waiting on its quota shows `quota_blocked_reason`.
+leader grants; a run waiting on its quota shows `quota_blocked_reason`, and
+one waiting because every node that could run it is withheld (not ready,
+retired or cordoned) shows `withheld_reason` and `withheld_nodes`.
 
 ## Files on a node
 

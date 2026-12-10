@@ -7449,6 +7449,33 @@
       ]
     },
     {
+      "id": "issue-2763-a_run_waiting_on_drained_nodes_names_them_from_any_node",
+      "issue": 2763,
+      "promise": "A job run waiting because every node that could run it is withheld says why, naming each node and its cause, in the status and run list any node serves.",
+      "supported_paths": [
+        "One-off run on a real three-node council with every node's readiness degraded, as relish fault node-drain degrades it, read through a follower."
+      ],
+      "refused_paths": [
+        "The reason is worked out by the leader at read time and never stored; without a leader the read is refused."
+      ],
+      "boundaries": [
+        "Real multi-node consensus and readiness reporting in the declared gate are required."
+      ],
+      "cases": [
+        {
+          "id": "common-a_run_waiting_on_drained_nodes_names_them_from_any_node",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_run_waiting_on_drained_nodes_names_them_from_any_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-680-hung_worker_api_does_not_stall_other_nodes_arrays",
       "issue": 680,
       "promise": "One leader tick commits one Raft entry for every running array, and a worker whose API hangs delays only its own grants.",
