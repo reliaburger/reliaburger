@@ -126,24 +126,25 @@ class DeadlineCommand(unittest.TestCase):
         self.assertEqual(settings(SERVICE)["UnsetEnvironment"], check_unit["UnsetEnvironment"])
 
     def run_deadline(self, complete=False, entry=test_boot_check.SECOND_TRY,
-                     others=(test_boot_check.PREVIOUS,), sync_hangs=False):
+                     others=(test_boot_check.PREVIOUS,), sync_hangs=False, start_late=False):
         with tempfile.TemporaryDirectory() as stub_dir:
             try:
-                return self.run_in(stub_dir, complete, entry, others, sync_hangs)
+                return self.run_in(stub_dir, complete, entry, others, sync_hangs, start_late)
             finally:
                 test_boot_check.end_hung(stub_dir)
 
-    def run_in(self, stub_dir, complete, entry, others, sync_hangs):
+    def run_in(self, stub_dir, complete, entry, others, sync_hangs, start_late):
         stub = Path(stub_dir) / "systemctl"
         stub.write_text(
-            "#!/bin/sh\n"
+            "#!/bin/sh\n" + test_boot_check.START_LATE +
             'echo "$*" >> "$STUB_DIR/systemctl.log"\n'
             'case "$*" in\n'
             '  "is-active -q boot-complete.target") [ -n "${COMPLETE:-}" ] ;;\n'
             "esac\n")
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
         # The check's stand-ins for sync and sleep (each sleep moves the
-        # uptime on 10 s), so a wait for a hung sync takes no time here.
+        # uptime on 10 s, once the check's background steps have returned
+        # or hung), so a wait for a hung sync takes no time here.
         for name in ("sync", "sleep"):
             path = Path(stub_dir) / name
             path.write_text("#!/bin/sh\n" + test_boot_check.STUBS[name])
@@ -167,6 +168,8 @@ class DeadlineCommand(unittest.TestCase):
             env["COMPLETE"] = "1"
         if sync_hangs:
             env["SYNC_HANGS"] = "1"
+        if start_late:
+            env["START_LATE"] = "1"
         result = test_boot_check.run_script(["sh", str(BOOT_CHECK), "deadline"], env,
                                             stub_dir)
         log = Path(stub_dir) / "systemctl.log"
@@ -214,6 +217,15 @@ class DeadlineCommand(unittest.TestCase):
         result, calls = self.run_deadline(entry="reliaburger-os_2026.50.0+0-3.efi")
         self.assertNotIn("out of tries", result.stdout)
         self.assertEqual(calls[-2:], ["reboot --force --force", "sysrq b"])
+
+    def test_steps_slow_to_start_still_get_their_bound(self):
+        # Each sleep here moves the uptime on 10 s at once, so a step that
+        # a loaded host is slow to start would otherwise lose its 10 s, and
+        # the check would go on to sysrq without its call (#2742, #2870).
+        result, calls = self.run_deadline(start_late=True)
+        self.assertEqual(calls, ["is-active -q boot-complete.target", "sync",
+                                 "reboot --force --force", "sysrq b"])
+        self.assertNotIn("hasn't returned", result.stdout)
 
     def test_a_hung_sync_doesn_t_hold_the_deadline_up(self):
         # The deadline is for a boot stuck in a call that doesn't return,
