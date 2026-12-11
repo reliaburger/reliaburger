@@ -21,15 +21,15 @@ pub(super) struct AppSpecWrites {
 
 impl AppSpecWrites {
     /// The write of `spec` as `namespace/app_name`'s recorded spec under
-    /// `directory`, to run on the blocking pool. It writes nothing when a
-    /// write prepared later has already landed.
+    /// `directory`, to run on the blocking pool. It writes nothing, and
+    /// answers `false`, when a write prepared later has already landed.
     pub(super) fn prepare(
         &mut self,
         directory: PathBuf,
         app_name: String,
         namespace: String,
         spec: AppSpec,
-    ) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
+    ) -> impl FnOnce() -> std::io::Result<bool> + Send + 'static {
         self.next += 1;
         let sequence = self.next;
         let landed = Arc::clone(&self.landed);
@@ -39,11 +39,11 @@ impl AppSpecWrites {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = (app_name, namespace);
             if landed.get(&key).is_some_and(|newest| *newest > sequence) {
-                return Ok(());
+                return Ok(false);
             }
             crate::grill::records::write_app_spec(&directory, &key.1, &key.0, &spec)?;
             landed.insert(key, sequence);
-            Ok(())
+            Ok(true)
         }
     }
 }

@@ -1628,12 +1628,69 @@ fn a_recorded_spec_written_late_does_not_replace_a_newer_one() {
         spec("web:v2"),
     );
 
-    newer().unwrap();
-    older().unwrap();
+    // Each says whether it landed, so a superseded spec never reaches
+    // memory either.
+    assert!(newer().unwrap());
+    assert!(!older().unwrap());
 
     let recorded = crate::grill::records::load_app_specs(root.path()).unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].spec.image.as_deref(), Some("web:v2"));
+}
+
+/// #2802 review: a deploy whose spec record can't be written fails, and the
+/// node must still hold the spec its replicas run. Memory used to take the
+/// new spec before the write, so a failed write lost the spec an aborted
+/// rollout restores, and the next deploy answered the wrong one as previous.
+#[tokio::test]
+async fn a_spec_record_that_cannot_be_written_leaves_the_running_spec_in_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(root.path().join("records"));
+    grill.set_pid(std::process::id());
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let key = ("web".to_string(), "default".to_string());
+    let running = agent.deployed_specs[&key].clone();
+    let store_v2 = || {
+        let (reply, answer) = oneshot::channel();
+        let op = crate::bun::agent::deploy_ops::DeployOp::StoreDeployedSpec {
+            app_name: "web".into(),
+            namespace: "default".into(),
+            spec: Box::new(budgeted_web("web:v2", 1).app["web"].clone()),
+            reply,
+        };
+        (op, answer)
+    };
+
+    // A records directory under a regular file can't be created.
+    let blocker = root.path().join("not-a-directory");
+    std::fs::write(&blocker, "").unwrap();
+    agent.set_records_dir(blocker.join("records"));
+    let (op, answer) = store_v2();
+    agent.handle_deploy_op(op).await;
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), answer)
+        .await
+        .expect("no answer")
+        .expect("reply dropped");
+    assert!(answer.is_err(), "a failed record write answered {answer:?}");
+    assert_eq!(agent.deployed_specs.get(&key), Some(&running));
+
+    // With the disk back, the next deploy answers v1 as the previous spec.
+    agent.set_records_dir(root.path().join("records"));
+    let (op, answer) = store_v2();
+    agent.handle_deploy_op(op).await;
+    let commit = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.deploy_ops_rx.recv(),
+    )
+    .await
+    .expect("no commit op")
+    .expect("channel closed");
+    agent.handle_deploy_op(commit).await;
+    let previous = answer.await.expect("reply dropped").expect("write failed");
+    assert_eq!(previous, Some(running));
+    assert_eq!(agent.deployed_specs[&key].image.as_deref(), Some("web:v2"));
 }
 
 /// #2619 review: a halted roll marks the instances it didn't reach, but

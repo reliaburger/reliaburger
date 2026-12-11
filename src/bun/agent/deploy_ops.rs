@@ -34,6 +34,14 @@ pub(super) enum DeployOp {
         spec: Box<AppSpec>,
         reply: oneshot::Sender<Result<Option<AppSpec>, BunError>>,
     },
+    /// The deployed spec's record landed: now memory takes the spec, so a
+    /// failed write leaves the spec the replicas run (#2802).
+    CommitDeployedSpec {
+        app_name: String,
+        namespace: String,
+        spec: Box<AppSpec>,
+        reply: oneshot::Sender<Result<Option<AppSpec>, BunError>>,
+    },
     /// Every owned instance id, including terminal instances awaiting cleanup.
     ListExistingOwned {
         app_name: String,
@@ -316,6 +324,7 @@ impl DeployOp {
             DeployOp::HealthProbeResult { .. } => "health_probe_result",
             DeployOp::EnforceImageSignature { .. } => "enforce_image_signature",
             DeployOp::StoreDeployedSpec { .. } => "store_deployed_spec",
+            DeployOp::CommitDeployedSpec { .. } => "commit_deployed_spec",
             DeployOp::ListExistingOwned { .. } => "list_existing_owned",
             DeployOp::ShareChangeInPlace { .. } => "share_change_in_place",
             DeployOp::NoteOutdatedInstances { .. } => "note_outdated_instances",
@@ -1370,6 +1379,21 @@ impl DeployOps {
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
+    /// Make `spec` the app's deployed spec in memory, forgetting any
+    /// adoption evidence, and answer the spec its instances ran before.
+    fn commit_deployed_spec(
+        &mut self,
+        app_name: &str,
+        namespace: &str,
+        spec: AppSpec,
+    ) -> Option<AppSpec> {
+        let adopted = self.adopted_spec(app_name, namespace);
+        self.forget_adopted_app(app_name, namespace);
+        self.deployed_specs
+            .insert((app_name.to_string(), namespace.to_string()), spec)
+            .or(adopted)
+    }
+
     /// Remember what an app admission on this node says about capacity, so
     /// the next state report tells the leader (#681, #967).
     ///
@@ -1437,13 +1461,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 spec,
                 reply,
             } => {
-                let adopted = self.adopted_spec(&app_name, &namespace);
-                self.forget_adopted_app(&app_name, &namespace);
-                let previous = self
-                    .deployed_specs
-                    .insert((app_name.clone(), namespace.clone()), (*spec).clone())
-                    .or(adopted);
                 let Some(directory) = self.records_dir.clone() else {
+                    let previous = self.commit_deployed_spec(&app_name, &namespace, *spec);
                     let _ = reply.send(Ok(previous));
                     return;
                 };
@@ -1451,24 +1470,48 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // record, not from its instances' records (#2802). The worker
                 // waits for the reply before it launches or retires anything,
                 // so the record is on disk first; the loop doesn't wait.
-                let failed = app_name.clone();
-                let write = self
-                    .app_spec_writes
-                    .prepare(directory, app_name, namespace, *spec);
+                // Memory takes the spec only once the record landed, in
+                // `CommitDeployedSpec`: a failed write fails the deploy and
+                // must leave the spec the replicas run.
+                let write = self.app_spec_writes.prepare(
+                    directory,
+                    app_name.clone(),
+                    namespace.clone(),
+                    (*spec).clone(),
+                );
+                let commits = self.deploy_ops_tx.clone();
                 tokio::spawn(async move {
                     let written = tokio::task::spawn_blocking(write)
                         .await
                         .map_err(|error| error.to_string())
                         .and_then(|written| written.map_err(|error| error.to_string()));
-                    let answer =
-                        written
-                            .map(|()| previous)
-                            .map_err(|reason| BunError::DeployFailed {
-                                app_name: failed,
-                                reason: format!("cannot record the deployed spec: {reason}"),
-                            });
-                    let _ = reply.send(answer);
+                    let reason = match written {
+                        Ok(true) => {
+                            let commit = DeployOp::CommitDeployedSpec {
+                                app_name,
+                                namespace,
+                                spec,
+                                reply,
+                            };
+                            // A closed channel means the loop is gone; the
+                            // dropped reply tells the worker.
+                            let _ = commits.send(commit).await;
+                            return;
+                        }
+                        Ok(false) => "a newer deploy recorded its spec first".to_string(),
+                        Err(reason) => format!("cannot record the deployed spec: {reason}"),
+                    };
+                    let _ = reply.send(Err(BunError::DeployFailed { app_name, reason }));
                 });
+            }
+            DeployOp::CommitDeployedSpec {
+                app_name,
+                namespace,
+                spec,
+                reply,
+            } => {
+                let previous = self.commit_deployed_spec(&app_name, &namespace, *spec);
+                let _ = reply.send(Ok(previous));
             }
             DeployOp::ListExistingOwned {
                 app_name,
