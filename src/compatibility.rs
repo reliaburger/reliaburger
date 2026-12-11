@@ -416,7 +416,10 @@ pub struct Compatibility {
 /// no Raft seat (#2751), and only when the node's generation is behind.
 /// `AcmeState` records account failures and a CA pause, `AcmeAccount` the
 /// contact on file, and `AcmeChange` gains `AccountFailed`, `PauseCa` and
-/// `Forget` (review of #2740).
+/// `Forget` (review of #2740). Each Bun records the spec it last deployed
+/// for each app in `{records_dir}/apps/{namespace}__{app}.json`, which
+/// adoption reads after a restart (#2802); a node of an older state version
+/// never sees it, because this bump refuses that node's data directory.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
