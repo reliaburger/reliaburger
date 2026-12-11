@@ -2121,6 +2121,55 @@ mod tests {
         ));
     }
 
+    /// Absolute paths and hard links are refused too, and an entry under
+    /// a name that would need a link to escape never gets one: nothing
+    /// lands outside `dest`.
+    #[test]
+    fn unpack_context_rejects_absolute_paths_and_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "host").unwrap();
+        let absolute = format!("{}/absolute", outside.display());
+        let secret = format!("{}/secret", outside.display());
+        let cases: [(tar::EntryType, &str, &str); 4] = [
+            (tar::EntryType::Regular, &absolute, ""),
+            (tar::EntryType::Link, "hard", &secret),
+            (tar::EntryType::Link, "hard", "../outside/secret"),
+            (tar::EntryType::Regular, "a/../../outside/nested", ""),
+        ];
+        for (kind, name, target) in cases {
+            let mut archive = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut archive);
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(1);
+                header.set_mode(0o644);
+                let gnu = header.as_gnu_mut().unwrap();
+                gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+                gnu.linkname[..target.len()].copy_from_slice(target.as_bytes());
+                header.set_cksum();
+                builder.append(&header, &b"x"[..]).unwrap();
+                builder.finish().unwrap();
+            }
+            let dest = tmp.path().join("dest");
+            assert!(
+                matches!(
+                    unpack_context(archive.as_slice(), &dest, 1024 * 1024),
+                    Err(BuildError::UnsafeContextEntry { .. })
+                ),
+                "{name}"
+            );
+            let names: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
+            assert_eq!(names.len(), 1, "{name} wrote outside dest");
+            assert_eq!(
+                std::fs::read_to_string(outside.join("secret")).unwrap(),
+                "host"
+            );
+        }
+    }
+
     #[test]
     fn unpack_context_stops_at_the_byte_cap() {
         let big = vec![0u8; 8 * 1024];
