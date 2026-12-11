@@ -69,6 +69,14 @@ it. One layer gets six minutes in all, or as long as it takes at 64 KiB/s
 if that's longer; past that the pull fails with `layer … did not arrive
 within N s`.
 
+A node copying a blob from a peer, for a deploy or for heal, has no
+deadline for the whole blob either. It gives up on that peer, and tries the
+blob's next holder, when the peer sends nothing for 30 seconds (`peer blob
+timed out: no bytes for 30s`) or when the transfer's average rate falls
+below 64 KiB/s after its first 30 seconds (`peer blob fell below the
+throughput floor`). A heal copy still has five minutes for all of an
+image's blobs, about 3 GB at 10 MB/s.
+
 Once a node has pulled and unpacked a digest-pinned image, it doesn't ask any
 registry about it again, nor the cluster's catalogue: a replica of a pushed
 or pull-through image restarts even while the cluster has no council

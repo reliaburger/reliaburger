@@ -367,7 +367,9 @@ async fn replication_copies_layers_to_peer() {
 /// peer before deploy.
 #[tokio::test]
 async fn pull_fetches_missing_layers_from_peer() {
-    use reliaburger::pickle::pull::{image_available_locally, pull_manifest_layers};
+    use reliaburger::pickle::pull::{
+        PeerTransferLimits, image_available_locally, pull_manifest_layers,
+    };
 
     let holder = Registry::start(1, false).await;
     push_test_image(&holder.base_url(), "shared", "v3").await;
@@ -392,7 +394,7 @@ async fn pull_fetches_missing_layers_from_peer() {
         &peers,
         &local_store,
         &reqwest::Client::new(),
-        Duration::from_secs(5),
+        PeerTransferLimits::default(),
     )
     .await
     .unwrap();

@@ -2572,7 +2572,7 @@ mod tests {
                         "ordinary",
                         &digest,
                         &reqwest::Client::new(),
-                        std::time::Duration::from_secs(2)
+                        idle_limits(std::time::Duration::from_secs(2))
                     )
                     .await
                     .is_err()
@@ -2609,7 +2609,7 @@ mod tests {
                     "ordinary",
                     &compute_sha256(b"valid"),
                     &reqwest::Client::new(),
-                    std::time::Duration::from_secs(2),
+                    idle_limits(std::time::Duration::from_secs(2)),
                 )
                 .await
         });
@@ -2677,7 +2677,7 @@ mod tests {
             base_url: "http://127.0.0.1:1".into(),
         };
         let client = reqwest::Client::new();
-        let timeout = std::time::Duration::from_millis(50);
+        let timeout = idle_limits(std::time::Duration::from_millis(50));
         assert!(
             state
                 .pull_peer_blob(&peer, repository, &digest, &client, timeout)
@@ -2760,7 +2760,7 @@ mod tests {
                 &access,
                 &reqwest::Client::new(),
                 1,
-                std::time::Duration::from_secs(1),
+                idle_limits(std::time::Duration::from_secs(1)),
             ),
         )
         .await
@@ -2769,6 +2769,154 @@ mod tests {
         drop(access);
         retire.await.unwrap();
         assert!(state.test_leases.get("run1").await.unwrap().repositories[repository].is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A peer that serves `chunks`, one every `gap`, then either ends the
+    /// body or, with `stall`, holds the connection open sending nothing.
+    async fn serve_paced_peer(
+        chunks: Vec<axum::body::Bytes>,
+        gap: std::time::Duration,
+        stall: bool,
+    ) -> (super::super::replication::Peer, tokio::task::JoinHandle<()>) {
+        use futures_util::StreamExt as _;
+        let app = Router::new().fallback(axum::routing::get(move || {
+            let chunks = chunks.clone();
+            async move {
+                let paced = futures_util::stream::iter(chunks).then(move |chunk| async move {
+                    tokio::time::sleep(gap).await;
+                    Ok::<_, std::io::Error>(chunk)
+                });
+                let tail = futures_util::stream::once(async move {
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, std::io::Error>(axum::body::Bytes::new())
+                });
+                Body::from_stream(paced.chain(tail))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = super::super::replication::Peer {
+            node_id: 2,
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (peer, server)
+    }
+
+    /// The production limits with a test's idle timeout.
+    fn idle_limits(idle: std::time::Duration) -> super::super::pull::PeerTransferLimits {
+        super::super::pull::PeerTransferLimits {
+            idle,
+            ..Default::default()
+        }
+    }
+
+    /// Short limits standing in for the production 30 s idle timeout, so
+    /// the timing tests run in about a second.
+    fn quick_limits() -> super::super::pull::PeerTransferLimits {
+        super::super::pull::PeerTransferLimits {
+            idle: std::time::Duration::from_millis(250),
+            min_bytes_per_second: 2_000,
+            floor_grace: std::time::Duration::from_millis(250),
+        }
+    }
+
+    #[tokio::test]
+    async fn steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout() {
+        // #2773: a pull used to have to finish the whole blob inside one
+        // fixed deadline. Here the transfer takes about four idle windows
+        // but bytes never stop, so it must complete.
+        let (state, _directory) = test_state();
+        let chunks: Vec<axum::body::Bytes> = (0..20u8)
+            .map(|index| axum::body::Bytes::from(vec![index; 4096]))
+            .collect();
+        let whole: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+        let digest = compute_sha256(&whole);
+        let (peer, server) =
+            serve_paced_peer(chunks, std::time::Duration::from_millis(50), false).await;
+        let limits = quick_limits();
+        let started = std::time::Instant::now();
+        state
+            .pull_peer_blob(&peer, "ordinary", &digest, &reqwest::Client::new(), limits)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() > limits.idle * 3,
+            "the transfer must outlast the idle timeout to prove anything: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.store.read_blob(&digest).unwrap(), whole);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn peer_that_stalls_mid_blob_fails_within_the_idle_timeout() {
+        let (state, directory) = test_state();
+        let chunks = vec![axum::body::Bytes::from(vec![7u8; 4096]); 2];
+        let (peer, server) =
+            serve_paced_peer(chunks, std::time::Duration::from_millis(10), true).await;
+        let limits = quick_limits();
+        let started = std::time::Instant::now();
+        let error = state
+            .pull_peer_blob(
+                &peer,
+                "ordinary",
+                &compute_sha256(b"never arrives"),
+                &reqwest::Client::new(),
+                limits,
+            )
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.to_string().contains("no bytes for"), "{error}");
+        assert!(elapsed >= limits.idle, "{elapsed:?}");
+        assert!(elapsed < limits.idle * 4, "{elapsed:?}");
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("uploads"))
+                .unwrap()
+                .count(),
+            0
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn peer_trickling_below_the_throughput_floor_fails() {
+        // One byte every 50 ms never trips the idle timeout, but at 20 B/s
+        // it is far below the 2,000 B/s floor, so the pull gives up soon
+        // after the grace period instead of holding a fetch slot for ever.
+        let (state, directory) = test_state();
+        let chunks = vec![axum::body::Bytes::from_static(b"x"); 1_000];
+        let (peer, server) =
+            serve_paced_peer(chunks, std::time::Duration::from_millis(50), false).await;
+        let limits = quick_limits();
+        let started = std::time::Instant::now();
+        let error = state
+            .pull_peer_blob(
+                &peer,
+                "ordinary",
+                &compute_sha256(b"never arrives"),
+                &reqwest::Client::new(),
+                limits,
+            )
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.to_string().contains("throughput floor"), "{error}");
+        assert!(elapsed < limits.floor_grace * 4, "{elapsed:?}");
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("uploads"))
+                .unwrap()
+                .count(),
+            0
+        );
         server.abort();
         let _ = server.await;
     }
@@ -2795,7 +2943,7 @@ mod tests {
                 "ordinary",
                 &compute_sha256(b"valid"),
                 &reqwest::Client::new(),
-                std::time::Duration::from_millis(150),
+                idle_limits(std::time::Duration::from_millis(150)),
             )
             .await
             .unwrap_err();
@@ -2851,7 +2999,7 @@ mod tests {
                     "ordinary",
                     &requested,
                     &reqwest::Client::new(),
-                    std::time::Duration::from_secs(5),
+                    idle_limits(std::time::Duration::from_secs(5)),
                 )
                 .await
         });

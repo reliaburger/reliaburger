@@ -1006,7 +1006,7 @@ The `move` closure takes ownership of the bytes, so nothing is borrowed across t
 
 Peer replication follows the OCI upload dance: POST to start an upload, read the `Location` header, PUT the blob there. The old code followed whatever absolute URL the peer returned. A compromised peer could therefore hand back `Location: http://attacker.example/collect` and make *this* node PUT the blob bytes — which may be a secret-bearing image — straight to the attacker. That's a textbook SSRF.
 
-`resolve_same_origin_location` constrains the redirect to the peer's own origin: a relative path is resolved against the peer's base URL; an absolute URL is accepted only if its scheme, host, and port all match; a protocol-relative `//host/…` (which quietly swaps the host) is refused outright. The PUT never leaves for anywhere but the peer we were already talking to. Peer body reads are bounded too — a hard cap and the request timeout, so a hostile peer can't stream an unbounded body to exhaust memory or hold the connection open with a slow trickle.
+`resolve_same_origin_location` constrains the redirect to the peer's own origin: a relative path is resolved against the peer's base URL; an absolute URL is accepted only if its scheme, host, and port all match; a protocol-relative `//host/…` (which quietly swaps the host) is refused outright. The PUT never leaves for anywhere but the peer we were already talking to. Peer body reads are bounded too: a hard cap, an idle timeout and a throughput floor (*A big layer on a slow peer*, below), so a hostile peer can't stream an unbounded body to exhaust memory or hold the connection open with a slow trickle.
 
 There was a subtler memory hole behind that hard cap. The pull *enforced* the cap but still buffered the whole blob in a `Vec` before writing it — up to two gigabytes per layer, multiplied by every concurrent pull. The cap stopped a single hostile peer; it did nothing about a handful of honest large pulls landing at once. So the pull now streams: chunks go straight to the upload temp as they arrive, a running SHA-256 hashes them on the way past, and once the digest checks out the temp is committed into the blob store by an atomic rename — no re-read, no second copy. Peak memory per pull is one network chunk, whatever the layer's size. (The push handlers still buffered their request bodies at this point; the release hardening below fixed that too.)
 
@@ -1905,6 +1905,48 @@ Once you count live copies, *Lost* falls out almost for free. The design doc alw
 Heal had a second habit the audit didn't like: it pulled every missing layer onto the *leader* and pushed onwards from there. With `redundancy = 2` that made the leader a holder of every image in the cluster. It filled its `max_storage` first, and from then on every heal failed at the pull step while the followers had room to spare.
 
 Now the leader only plans. It picks targets among live nodes without a full copy, putting itself last, and sends each one `POST /v2/<name>/replicas/<digest>` with the holders it may copy from. The target pulls each blob straight from a holder, checks every digest, and confirms its own copy through Raft, the same `ConfirmImageCopy` a deploy's pull uses. The leader copies only when it's the chosen target. The route answers only the cluster's service principal, so nobody outside the cluster can point a node at an arbitrary URL. `heal_copies_from_holder_to_target_without_the_leader` runs three registries and counts the requests the leader's registry receives: zero.
+
+### A big layer on a slow peer
+
+How long should a peer get to hand over one blob? For a long time the answer was 30 seconds, for the whole blob. `pull_layers_parallel` and `copy_image_from` both passed `Duration::from_secs(30)`, and the pull wrapped the request and every chunk read in one `timeout_at` that deadline set. On a LAN with SSDs that's plenty. A Wyse node's eMMC sustains about 10 MB/s, though, so any layer over about 300 MB could never finish, and a failed pull starts again from byte 0. Heal tried, failed, tried again next tick, and failed the same way. The image stayed on one node, and when that node died the image was lost ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)).
+
+The upstream path had already met this problem (*A layer is a stream, not a buffer*, above): a layer attempt there fails after 60 seconds of silence, not after a fixed time. Peer pulls now work the same way. Their patience is a small `Copy` struct, so it travels by value into every spawned fetch task with no cloning:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+pub struct PeerTransferLimits {
+    pub idle: Duration,
+    pub min_bytes_per_second: u64,
+    pub floor_grace: Duration,
+}
+```
+
+`idle` (30 seconds) bounds each wait: for the response headers, then for every chunk. A peer that keeps sending can take as long as it needs. A peer that stops is dropped 30 seconds after its last byte, and the next holder gets a turn.
+
+An idle timeout alone has a hole, though. A peer (broken, or hostile) that sends one byte every 29 seconds never trips it, and at that rate a 2 GiB layer would take about 2,000 years. So there's a floor as well: once `floor_grace` (30 seconds) has passed, the average rate since the request started must stay at or above 64 KiB/s, the same floor the upstream path uses. That's far below anything a working peer manages, and it still bounds the worst case: the largest blob a peer may send, 2 GiB, gets about nine hours, not for ever. We chose an average over the whole transfer rather than a sliding window because the 2 GiB cap already bounds the burst-then-trickle trick, and the average needs no state beyond a byte count and a start time.
+
+Both limits fold into one deadline per read. Given the bytes received so far, the floor is broken at `started + floor_grace + received / floor`, so each wait ends at the earlier of that and `now + idle`:
+
+```rust
+fn deadline(&self) -> (tokio::time::Instant, TransferStall) {
+    let now = tokio::time::Instant::now();
+    let idle = now.checked_add(self.limits.idle).unwrap_or(now);
+    let Some(floor) = self.floor_deadline() else {
+        return (idle, TransferStall::Idle);
+    };
+    if floor < idle {
+        (floor, TransferStall::BelowFloor)
+    } else {
+        (idle, TransferStall::Idle)
+    }
+}
+```
+
+Returning the reason with the instant means the error can say which limit fired: `peer blob timed out: no bytes for 30s after N bytes`, or `peer blob fell below the throughput floor: N bytes in T, under 65536 bytes/s`. `checked_add` returns `None` instead of panicking when an `Instant` would overflow, which only an absurd configured limit could cause. `floor_deadline` does its division in `u128` nanoseconds, so a large byte count can't overflow either, and a floor of zero turns it off.
+
+The three tests inject their own limits (250 ms idle, 2,000 B/s) and a stand-in peer that paces its chunks with `tokio::time::sleep`, so they finish in about a second. `steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout` streams 80 KiB in twenty chunks 50 ms apart, four idle windows in all, and the pull completes. Under the old code, with the same 250 ms as a whole-blob deadline, it failed. `peer_that_stalls_mid_blob_fails_within_the_idle_timeout` sends two chunks and goes quiet, and the pull gives up between one and four idle windows later with no upload left on disk. `peer_trickling_below_the_throughput_floor_fails` sends a byte every 50 ms, never idle for long, and fails on the floor.
+
+One bound remains. A heal copy runs inside `REPLICA_TIMEOUT`, five minutes for all of an image's blobs, because the leader waits for each target in turn. At 10 MB/s that's about 3 GB per image: a big improvement on 300 MB a layer, but not unlimited. Lifting it means the leader must stop waiting for copies, and that's part of the model-weights work in [#1213](https://github.com/reliaburger/reliaburger/issues/1213), along with resuming a peer pull from the bytes already on disk.
 
 ### An image leaves by losing its tags
 
