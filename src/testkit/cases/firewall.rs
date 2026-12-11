@@ -712,10 +712,22 @@ mod tests {
     #[test]
     fn a_probe_of_the_real_fixture_page_reads_as_reached() {
         use crate::testkit::context::HTTP_PAGE;
-        assert!(!HTTP_PAGE.ends_with('\n'), "the page gained a newline: {HTTP_PAGE:?}");
-        assert_eq!(Outcome::of(&format!("{HTTP_PAGE}\nREACHED\n")), Outcome::Reached);
-        assert_eq!(Outcome::of(&format!("{HTTP_PAGE}REACHED\n")), Outcome::Reached);
-        assert_eq!(Outcome::of(&format!("{HTTP_PAGE}\nBLOCKED\n")), Outcome::Other);
+        assert!(
+            !HTTP_PAGE.ends_with('\n'),
+            "the page gained a newline: {HTTP_PAGE:?}"
+        );
+        assert_eq!(
+            Outcome::of(&format!("{HTTP_PAGE}\nREACHED\n")),
+            Outcome::Reached
+        );
+        assert_eq!(
+            Outcome::of(&format!("{HTTP_PAGE}REACHED\n")),
+            Outcome::Reached
+        );
+        assert_eq!(
+            Outcome::of(&format!("{HTTP_PAGE}\nBLOCKED\n")),
+            Outcome::Other
+        );
     }
 
     /// #2886: a refusal is the caller's node not routing the backend yet,
