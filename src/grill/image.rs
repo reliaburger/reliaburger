@@ -1490,7 +1490,8 @@ fn own_implicit_directories(rootfs: &Path, base: u32) -> std::io::Result<()> {
 /// container id range.
 ///
 /// `chown` clears set-id bits on regular files, so the mode is restored
-/// afterwards. Symlinks are re-owned without following them.
+/// afterwards. Symlinks, including hard links to one, are re-owned
+/// without following them.
 fn shift_owner<R: std::io::Read>(
     entry: &tar::Entry<'_, R>,
     rootfs: &Path,
@@ -1511,7 +1512,12 @@ fn shift_owner<R: std::io::Read>(
     let gid = shifted(header.gid().map_err(|e| e.to_string())?)?;
     let target = rootfs.join(whiteout::relative_path(path).ok_or("unsafe path")?);
     std::os::unix::fs::lchown(&target, Some(uid), Some(gid)).map_err(|e| e.to_string())?;
-    if header.entry_type() != tar::EntryType::Symlink {
+    // Ask the disk, not the header: a hard link to a symlink is a symlink
+    // too, and `set_permissions` follows it. Its text resolves from the
+    // new link's directory, so `d/a -> ../x` (inside) hard-linked to `h`
+    // points out of the rootfs.
+    let on_disk = std::fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+    if !on_disk.file_type().is_symlink() {
         let mode = header.mode().map_err(|e| e.to_string())?;
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777))
             .map_err(|e| e.to_string())?;
@@ -2887,6 +2893,249 @@ mod tests {
             plain.rootfs_generation_path(root, &layers),
             shifted.rootfs_generation_path(root, &layers)
         );
+    }
+
+    // -- Malicious layers: nothing lands outside the rootfs -----------------
+
+    /// One entry of a hand-built layer. Names and link targets go into the
+    /// header verbatim, so a test can write `..` and absolute paths that
+    /// `tar::Builder` refuses, as an attacker's registry could serve them.
+    enum RawEntry<'a> {
+        File(&'a str, &'a [u8]),
+        Directory(&'a str),
+        Symlink(&'a str, &'a str),
+        HardLink(&'a str, &'a str),
+    }
+
+    /// Write a layer of `entries`, every one owned by `owner` (uid, gid)
+    /// and with `mode`.
+    fn create_raw_layer(path: &Path, entries: &[RawEntry<'_>], mode: u32, owner: (u64, u64)) {
+        let file = std::fs::File::create(path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for entry in entries {
+            let (kind, name, target, content): (_, _, &str, &[u8]) = match entry {
+                RawEntry::File(name, content) => (tar::EntryType::Regular, name, "", content),
+                RawEntry::Directory(name) => (tar::EntryType::Directory, name, "", b""),
+                RawEntry::Symlink(name, target) => (tar::EntryType::Symlink, name, target, b""),
+                RawEntry::HardLink(name, target) => (tar::EntryType::Link, name, target, b""),
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(content.len() as u64);
+            header.set_mode(mode);
+            header.set_uid(owner.0);
+            header.set_gid(owner.1);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+            gnu.linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            tar.append(&header, content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    /// A tempdir holding `rootfs` (not yet created) and a sibling `outside`
+    /// directory with a `secret` file (mode 0600) for layers to aim at.
+    fn escape_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let secret = outside.join("secret");
+        std::fs::write(&secret, b"host secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        (tmp, rootfs, outside)
+    }
+
+    /// Assert `outside` still holds only the untouched `secret`, with its
+    /// own mode, content and link count, and keeps its own mode.
+    fn assert_outside_untouched(outside: &Path) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let names: Vec<_> = std::fs::read_dir(outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("secret")],
+            "a layer wrote outside"
+        );
+        let secret = outside.join("secret");
+        assert_eq!(std::fs::read(&secret).unwrap(), b"host secret");
+        let meta = std::fs::symlink_metadata(&secret).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o600,
+            "secret's mode changed"
+        );
+        assert_eq!(meta.nlink(), 1, "a layer hard-linked the secret");
+        let meta = std::fs::symlink_metadata(outside).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o700,
+            "outside's mode changed"
+        );
+    }
+
+    /// Unpack one layer of `entries` into `rootfs`, with mode 0777 and
+    /// owned by the test's own uid and gid, so `owner_shift` of `Some(0)`
+    /// works without root.
+    fn unpack_raw(
+        tmp: &Path,
+        rootfs: &Path,
+        layers: &[&[RawEntry<'_>]],
+        owner_shift: Option<u32>,
+    ) -> Result<(), ImageError> {
+        let owner = (
+            u64::from(nix::unistd::getuid().as_raw()),
+            u64::from(nix::unistd::getgid().as_raw()),
+        );
+        let paths: Vec<PathBuf> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, entries)| {
+                let path = tmp.join(format!("layer-{index}.tar.gz"));
+                create_raw_layer(&path, entries, 0o777, owner);
+                path
+            })
+            .collect();
+        unpack_layers_with_owner(&paths, rootfs, owner_shift, UnpackLimits::default())
+    }
+
+    /// `escape -> /outside` then `escape/passwd`: the file must not land in
+    /// `/outside`, whether the link comes from the same layer or a lower one.
+    #[test]
+    fn a_layer_cannot_write_through_a_symlink_out_of_the_rootfs() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let target = outside.to_str().unwrap();
+            let link = RawEntry::Symlink("escape", target);
+            let file = RawEntry::File("escape/passwd", b"pwned");
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&[link, file]], shift).is_err());
+            assert_outside_untouched(&outside);
+
+            let link = RawEntry::Symlink("escape", target);
+            let file = RawEntry::File("escape/passwd", b"pwned");
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&[link], &[file]], shift).is_err());
+            assert_outside_untouched(&outside);
+
+            // A relative link and a nested file take the same check.
+            let link = RawEntry::Symlink("up", "../outside");
+            let file = RawEntry::File("up/new/passwd", b"pwned");
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&[link, file]], shift).is_err());
+            assert_outside_untouched(&outside);
+        }
+    }
+
+    /// `../x` is skipped and `/abs/x` lands under the rootfs, never at the
+    /// host path it names.
+    #[test]
+    fn parent_and_absolute_entry_paths_stay_inside_the_rootfs() {
+        let (tmp, rootfs, outside) = escape_fixture();
+        let absolute = format!("{}/absolute", outside.display());
+        unpack_raw(
+            tmp.path(),
+            &rootfs,
+            &[&[
+                RawEntry::File("../outside/dotdot", b"pwned"),
+                RawEntry::File("a/../../outside/nested", b"pwned"),
+                RawEntry::File(&absolute, b"inside"),
+            ]],
+            None,
+        )
+        .unwrap();
+        assert_outside_untouched(&outside);
+        let landed = rootfs.join(absolute.trim_start_matches('/'));
+        assert_eq!(std::fs::read(landed).unwrap(), b"inside");
+    }
+
+    /// A hard link to a host file, named by absolute path or with `..`,
+    /// is refused: linking it would let a later layer write the host file.
+    #[test]
+    fn a_hard_link_to_a_file_outside_the_rootfs_is_refused() {
+        let (tmp, rootfs, outside) = escape_fixture();
+        let secret = format!("{}/secret", outside.display());
+        for target in [secret.as_str(), "../outside/secret"] {
+            let link = RawEntry::HardLink("h", target);
+            assert!(
+                unpack_raw(tmp.path(), &rootfs, &[&[link]], None).is_err(),
+                "{target}"
+            );
+            assert_outside_untouched(&outside);
+        }
+        // Through a symlink that points out of the rootfs, too.
+        let link = RawEntry::Symlink("s", &secret);
+        let hard = RawEntry::HardLink("h", "s");
+        assert!(unpack_raw(tmp.path(), &rootfs, &[&[link, hard]], None).is_err());
+        assert_outside_untouched(&outside);
+    }
+
+    /// A symlink then a file of the same name: the file replaces the link
+    /// in the rootfs, and the host file it pointed at keeps its content.
+    #[test]
+    fn a_file_over_a_symlink_replaces_the_link_not_its_target() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let secret = format!("{}/secret", outside.display());
+            let layers: [&[RawEntry<'_>]; 2] = [
+                &[RawEntry::Symlink("x", &secret)],
+                &[RawEntry::File("x", b"layer file")],
+            ];
+            unpack_raw(tmp.path(), &rootfs, &layers, shift).unwrap();
+            assert_outside_untouched(&outside);
+            let x = std::fs::symlink_metadata(rootfs.join("x")).unwrap();
+            assert!(x.is_file());
+            assert_eq!(std::fs::read(rootfs.join("x")).unwrap(), b"layer file");
+
+            let (tmp, rootfs, outside) = escape_fixture();
+            let secret = format!("{}/secret", outside.display());
+            let entries = [
+                RawEntry::Symlink("x", &secret),
+                RawEntry::File("x", b"layer file"),
+            ];
+            unpack_raw(tmp.path(), &rootfs, &[&entries], shift).unwrap();
+            assert_outside_untouched(&outside);
+        }
+    }
+
+    /// A directory entry over a symlink to a host directory must not take
+    /// the host directory as its own, nor change its mode.
+    #[test]
+    fn a_directory_over_a_symlink_does_not_reach_outside() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let entries = [
+                RawEntry::Symlink("d", outside.to_str().unwrap()),
+                RawEntry::Directory("d/"),
+            ];
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&entries], shift).is_err());
+            assert_outside_untouched(&outside);
+        }
+    }
+
+    /// A hard link to a relative symlink copies the link text, which
+    /// resolves from the new link's directory. `d/a -> ../outside/secret`
+    /// points inside the rootfs, so the link passes the check, but `h` at
+    /// the top resolves the same text to the host's `outside/secret`. The
+    /// owner shift used to `chmod` through it and set the host file's mode.
+    #[test]
+    fn a_hard_linked_relative_symlink_cannot_change_a_host_files_mode() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let entries = [
+                RawEntry::Directory("d/"),
+                RawEntry::Directory("outside/"),
+                RawEntry::File("outside/secret", b"image file"),
+                RawEntry::Symlink("d/a", "../outside/secret"),
+                RawEntry::HardLink("h", "d/a"),
+            ];
+            // Whether the unpack succeeds is not the point; the host is.
+            let _ = unpack_raw(tmp.path(), &rootfs, &[&entries], shift);
+            assert_outside_untouched(&outside);
+        }
     }
 
     fn create_test_layer_with_symlinks(
