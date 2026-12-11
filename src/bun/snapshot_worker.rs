@@ -498,6 +498,9 @@ fn spool_archive(
     };
     let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
+    // The workload writes this volume and Bun runs as root: following a
+    // link it planted would archive whatever host file the link names.
+    builder.follow_symlinks(false);
     builder
         .append_dir_all(".", snapshot_dir)
         .map_err(|e| format!("tar: {e}"))?;
@@ -1805,5 +1808,122 @@ mod tests {
             total: 4096 * GIB,
         };
         assert_eq!(spool_quota(large), 0);
+    }
+
+    /// One archive entry: path, type, link target and content.
+    type ArchiveEntry = (PathBuf, tar::EntryType, Option<PathBuf>, Vec<u8>);
+
+    /// Every entry of a `.tar.gz` spool file, plus the whole decompressed
+    /// tar stream.
+    fn archive_entries(path: &Path) -> (Vec<ArchiveEntry>, Vec<u8>) {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_end(&mut raw)
+            .unwrap();
+        let mut tar = tar::Archive::new(raw.as_slice());
+        let mut entries = Vec::new();
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().into_owned();
+            let kind = entry.header().entry_type();
+            let target = entry.link_name().unwrap().map(|link| link.into_owned());
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            entries.push((name, kind, target, content));
+        }
+        (entries, raw)
+    }
+
+    /// A workload owns its volume, so it can plant a symlink there to any
+    /// host path. Bun archives the snapshot as root: following the link
+    /// would copy the host file into the object store. The archive must
+    /// hold the link itself, and nothing behind it.
+    #[test]
+    fn spool_archive_keeps_symlinks_as_links_and_never_reads_their_targets() {
+        let host = tempfile::tempdir().unwrap();
+        let marker = b"HOST-SECRET-7f3a9c";
+        let secret_file = host.path().join("shadow");
+        std::fs::write(&secret_file, marker).unwrap();
+        let secret_dir = host.path().join("private");
+        std::fs::create_dir(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("key"), marker).unwrap();
+
+        let snapshot = tempfile::tempdir().unwrap();
+        std::fs::write(snapshot.path().join("state"), b"ordinary").unwrap();
+        std::os::unix::fs::symlink(&secret_file, snapshot.path().join("file-link")).unwrap();
+        std::os::unix::fs::symlink(&secret_dir, snapshot.path().join("dir-link")).unwrap();
+
+        let spool = tempfile::tempdir().unwrap();
+        let spooled = spool_archive(
+            snapshot.path(),
+            spool.path(),
+            roomy_disk,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let (entries, raw) = archive_entries(spooled.file.path());
+
+        for (link, target) in [("file-link", &secret_file), ("dir-link", &secret_dir)] {
+            let entry = entries
+                .iter()
+                .find(|(name, ..)| name.ends_with(link))
+                .unwrap_or_else(|| panic!("archive has no {link} entry: {entries:?}"));
+            assert_eq!(entry.1, tar::EntryType::Symlink, "{link}");
+            assert_eq!(entry.2.as_deref(), Some(target.as_path()), "{link}");
+            assert!(entry.3.is_empty(), "{link} carries content");
+        }
+        assert!(
+            !entries
+                .iter()
+                .any(|(name, ..)| name.ends_with("dir-link/key")),
+            "the linked directory was descended into: {entries:?}"
+        );
+        assert!(
+            !raw.windows(marker.len()).any(|window| window == marker),
+            "a host file behind a symlink reached the archive"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(name, _, _, content)| name.ends_with("state") && content == b"ordinary")
+        );
+    }
+
+    /// The export pass end to end: a link planted in the snapshot reaches a
+    /// `file://` destination as a link, and the host file it names doesn't.
+    #[tokio::test]
+    async fn exported_archive_holds_a_planted_symlink_not_the_host_file() {
+        let host = tempfile::tempdir().unwrap();
+        let marker = b"HOST-SECRET-c41d08";
+        let secret_file = host.path().join("shadow");
+        std::fs::write(&secret_file, marker).unwrap();
+
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"snapshot-content");
+        let dir = SnapshotManager::new(volumes_dir.path()).snapshot_path(&snapshot);
+        std::os::unix::fs::symlink(&secret_file, dir.join("planted")).unwrap();
+        let uploader = file_uploader(dest.path(), "node-a");
+
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "errors: {:?}", report.errors);
+        let listed = SnapshotManager::new(volumes_dir.path())
+            .list("default", "db")
+            .unwrap();
+        let archive = Path::new("/").join(&listed[0].exports[0].archive);
+        let (entries, raw) = archive_entries(&archive);
+
+        let planted = entries
+            .iter()
+            .find(|(name, ..)| name.ends_with("planted"))
+            .unwrap_or_else(|| panic!("archive has no planted link: {entries:?}"));
+        assert_eq!(planted.1, tar::EntryType::Symlink);
+        assert_eq!(planted.2.as_deref(), Some(secret_file.as_path()));
+        assert!(
+            !raw.windows(marker.len()).any(|window| window == marker),
+            "the host file behind the link reached the destination"
+        );
     }
 }
