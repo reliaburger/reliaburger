@@ -19,7 +19,9 @@ tarball=$(mktemp)
 trap 'rm -f "$tarball"' EXIT
 curl -fsSL --retry 3 -o "$tarball" \
     "https://github.com/opencontainers/runc/releases/download/v$RUNC_VERSION/runc.tar.xz"
-if ! echo "$RUNC_SHA256  $tarball" | sha256sum --check --status; then
+# `-c -`, not `--check --status`: macOS's sha256sum, which image/tests
+# runs this script with, has no long options.
+if ! echo "$RUNC_SHA256  $tarball" | sha256sum -c - >/dev/null 2>&1; then
     echo "runc $RUNC_VERSION: runc.tar.xz doesn't match RUNC_SHA256 in mkosi.conf" >&2
     exit 1
 fi
