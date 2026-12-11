@@ -206,6 +206,34 @@ mod tests {
         );
     }
 
+    /// The runc the appliance image builds (#2909): `RUNC_VERSION=` in the
+    /// image's `mkosi.conf`.
+    fn appliance_runc_pin() -> &'static str {
+        include_str!("../../image/mkosi.conf")
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("RUNC_VERSION="))
+            .expect("image/mkosi.conf pins RUNC_VERSION")
+    }
+
+    #[test]
+    fn the_appliance_s_own_runc_parses_as_its_pin_and_needs_no_note() {
+        let pin = appliance_runc_pin();
+        // `runc --version` as image/mkosi.build.chroot builds it: the tag
+        // as its commit, Ubuntu's Go and the image's libseccomp.
+        let built = format!(
+            "runc version {pin}\ncommit: v{pin}\nspec: 1.3.0\ngo: go1.26.0\nlibseccomp: 2.6.0\n"
+        );
+        let version = RuncVersion::parse(&built).expect("the appliance's runc parses");
+        assert_eq!(version.to_string(), pin);
+        // What Bun keeps and `relish wtf` reads is the first line.
+        assert_eq!(
+            RuncVersion::parse(&format!("runc version {pin}")),
+            Some(version)
+        );
+        assert!(!version.misses_fast_exec_exits(), "{pin}");
+        assert_eq!(fast_exec_exit_note(&built), None);
+    }
+
     #[test]
     fn no_note_for_a_fixed_or_unknown_runc() {
         assert_eq!(fast_exec_exit_note(UPSTREAM_1_3_6), None);

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Fetch the runc release mkosi.build.chroot builds, and check it (#2909).
+#
+# mkosi runs prepare scripts twice: with `final` once the image's packages
+# are in, and with `build` in the build overlay once BuildPackages= are in.
+# Only the `build` run has work to do. It's the last step with the network:
+# the build script runs offline. The source lands in the build overlay, so
+# it never reaches the image.
+#
+# RUNC_VERSION and RUNC_SHA256 are the pin in mkosi.conf's Environment=.
+# The checksum is upstream's runc.tar.xz, the source tarball they attach to
+# each release; their signed runc.sha256sum lists the same one.
+set -euo pipefail
+[ "${1:-}" = build ] || exit 0
+: "${RUNC_VERSION:?mkosi.conf sets RUNC_VERSION}" "${RUNC_SHA256:?mkosi.conf sets RUNC_SHA256}"
+# Tests point this at a scratch directory.
+src=${RUNC_SOURCE_DIR:-/usr/src/runc}
+tarball=$(mktemp)
+trap 'rm -f "$tarball"' EXIT
+curl -fsSL --retry 3 -o "$tarball" \
+    "https://github.com/opencontainers/runc/releases/download/v$RUNC_VERSION/runc.tar.xz"
+if ! echo "$RUNC_SHA256  $tarball" | sha256sum --check --status; then
+    echo "runc $RUNC_VERSION: runc.tar.xz doesn't match RUNC_SHA256 in mkosi.conf" >&2
+    exit 1
+fi
+mkdir -p "$src"
+tar -xJf "$tarball" -C "$src" --strip-components=1
+echo "runc $RUNC_VERSION: source checked against RUNC_SHA256, in $src"

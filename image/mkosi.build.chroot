@@ -1,0 +1,27 @@
+#!/bin/bash
+# Build runc from the source mkosi.prepare.chroot fetched and checked
+# (#2909), and install it where Ubuntu's runc package put it: /usr/bin/runc,
+# on bun's PATH and on Buildah's list of places to look.
+#
+# It's a dynamic build against the image's own libseccomp (libseccomp2 in
+# Packages=), as Ubuntu builds its package, so Ubuntu's libseccomp fixes
+# reach it with every weekly rebuild. Go is the image's golang-go from
+# BuildPackages=, which stays in the build overlay, out of the image.
+set -euo pipefail
+: "${RUNC_VERSION:?mkosi.conf sets RUNC_VERSION}" "${DESTDIR:?mkosi sets DESTDIR}"
+# Tests point this at a scratch directory.
+src=${RUNC_SOURCE_DIR:-/usr/src/runc}
+cd "$src"
+# Offline: the release tarball vendors its Go modules, and Go mustn't go
+# looking for a newer toolchain. The tarball has no git history to name a
+# commit from, so the tag names it.
+export GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOCACHE="$src/.cache/build" GOPATH="$src/.cache/go"
+make runc COMMIT="v$RUNC_VERSION"
+reported=$(./runc --version)
+if [ "${reported%%$'\n'*}" != "runc version $RUNC_VERSION" ]; then
+    echo "built ${reported%%$'\n'*}, but mkosi.conf pins runc $RUNC_VERSION" >&2
+    exit 1
+fi
+mkdir -p "$DESTDIR/usr/bin"
+install -m 0755 runc "$DESTDIR/usr/bin/runc"
+echo "$reported"

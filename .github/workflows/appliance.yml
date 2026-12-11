@@ -355,11 +355,21 @@ jobs:
       - name: Buildah, and only what it needs
         # An appliance cluster builds its own images (#2144). The manifest
         # lists what was really installed: Buildah, its configuration, the
-        # network stack and runtime its RUN steps use, and none of the
-        # recommends the node never uses (GnuPG's agents, fuse-overlayfs,
-        # crun, cpp). The seeded pair below builds the tour's burger on it.
+        # network stack its RUN steps use, and none of the recommends the
+        # node never uses (GnuPG's agents, fuse-overlayfs, crun, cpp). The
+        # seeded pair below builds the tour's burger on it.
         run: |
           python3 image/tests/builder_packages.py manifest \
+            "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.manifest"
+
+      - name: Our runc, not Ubuntu's
+        # The image builds runc from a pinned upstream release (#2909), and
+        # mkosi.build.chroot refuses a build that reports another version.
+        # Ubuntu's package would put its runc ahead of ours on the PATH, and
+        # ours links against libseccomp2. The seeded pair below asks a
+        # booted node's runc for its version.
+        run: |
+          python3 image/tests/runc_pin.py manifest \
             "image/mkosi.output/reliaburger-os_$IMAGE_VERSION.manifest"
 
       - name: Installer drivers

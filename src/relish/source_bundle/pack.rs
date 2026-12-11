@@ -57,6 +57,8 @@ pub const ALLOWLIST: &[&str] = &[
     "image/mkosi.extra/usr/lib/systemd/system/reliaburger.service",
     // relish netboot's scripts are checked against the iPXE one (#2603).
     "image/netboot/embed.ipxe",
+    // The runc parser is checked against the appliance's runc pin (#2909).
+    "image/mkosi.conf",
     "Makefile",
     ".config",
     // The read set.
