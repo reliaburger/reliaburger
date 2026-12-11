@@ -1314,9 +1314,16 @@ enum Command {
         /// spike-signing-key.pub.pem.
         #[arg(long, value_name = "PEM")]
         key: Option<PathBuf>,
-        /// Install again on machines that installed from here already.
+        /// Install again on machines that installed from here already,
+        /// once each in this run. A machine an earlier --reinstall run
+        /// installed in the last 24 hours gets exit instead, so starting
+        /// the same command again doesn't wipe and reinstall it twice.
         #[arg(long)]
         reinstall: bool,
+        /// With --reinstall, install again on the machines an earlier
+        /// --reinstall run installed in the last 24 hours too.
+        #[arg(long, requires = "reinstall")]
+        reinstall_again: bool,
         /// Wipe this machine's disk without asking if it isn't blank
         /// (repeat for more). Other used disks are wiped only after a yes
         /// at this terminal; with no terminal, they're left alone.
@@ -1992,6 +1999,7 @@ async fn netboot(
     duration: std::time::Duration,
     key: Option<PathBuf>,
     reinstall: bool,
+    reinstall_again: bool,
     wipe: Vec<reliaburger::relish::netboot::MacAddress>,
     ipxe: reliaburger::relish::netboot::IpxeBuild,
     dhcp: reliaburger::relish::netboot::DhcpSetup,
@@ -2014,6 +2022,7 @@ async fn netboot(
         duration,
         keys,
         reinstall,
+        reinstall_again,
         wipe,
         ipxe,
         dhcp,
@@ -4040,6 +4049,7 @@ async fn main() -> ExitCode {
             duration,
             key,
             reinstall,
+            reinstall_again,
             wipe,
             ipxe,
             mode_dhcp_proxy,
@@ -4060,6 +4070,7 @@ async fn main() -> ExitCode {
                 duration,
                 key,
                 reinstall,
+                reinstall_again,
                 wipe,
                 ipxe,
                 dhcp,
@@ -7527,6 +7538,7 @@ mod tests {
             duration,
             key,
             reinstall,
+            reinstall_again,
             wipe,
             ipxe,
             mode_dhcp_proxy,
@@ -7546,6 +7558,7 @@ mod tests {
         assert!(macs.is_empty());
         assert_eq!(duration, std::time::Duration::from_secs(3600));
         assert_eq!((key, reinstall, trust_key), (None, false, None));
+        assert!(!reinstall_again);
         assert!(wipe.is_empty());
         assert_eq!(ipxe, reliaburger::relish::netboot::IpxeBuild::Snp);
         assert!(
@@ -7686,6 +7699,30 @@ mod tests {
         assert!(reinstall);
         let wipe: Vec<String> = wipe.iter().map(|m| m.to_string()).collect();
         assert_eq!(wipe, ["52:54:00:12:34:56", "6c:4b:90:00:00:01"]);
+    }
+
+    /// #2885: --reinstall-again overrides --reinstall's hold on machines a
+    /// recent --reinstall run installed, so it means nothing alone.
+    #[test]
+    fn netboot_reinstall_again_needs_reinstall() {
+        assert!(parse(&["relish", "netboot", "os", "--reinstall-again"]).is_err());
+        let cli = parse(&[
+            "relish",
+            "netboot",
+            "os",
+            "--reinstall",
+            "--reinstall-again",
+        ])
+        .unwrap();
+        let Command::Netboot {
+            reinstall,
+            reinstall_again,
+            ..
+        } = cli.command
+        else {
+            panic!("expected netboot");
+        };
+        assert!(reinstall && reinstall_again);
     }
 
     #[test]

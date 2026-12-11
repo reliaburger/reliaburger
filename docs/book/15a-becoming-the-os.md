@@ -508,18 +508,58 @@ A disk that already holds Reliaburger OS never reaches the table: as before, the
 That opened a loop. A machine whose firmware tries the network first, as CI's reinstall test sets up on purpose, would ask relish on every boot, and `--reinstall` would install it every time. So `HttpState` keeps the machines that installed during this run, and `--reinstall` applies to each machine once:
 
 ```rust
-let reinstall = state.reinstall
-    && !state
-        .reinstalled
-        .lock()
-        .await
-        .iter()
-        .any(|machine| machine.same_machine(&client));
+let this_run = state
+    .reinstalled
+    .lock()
+    .await
+    .iter()
+    .any(|machine| machine.same_machine(&client));
 ```
+
+A machine in that list is treated as if `--reinstall` were off, so the record sends it to its disk.
 
 `same_machine` is the rule the declined list already used: the same MAC or the same UUID, and two machines that say nothing about themselves are never the same. It now lives on `BootClient`, and the declined list and the reinstall list both call it.
 
 The log lines lagged behind, and the Wyse lab noticed (#2624): with `--reinstall` on, a machine that had already reinstalled in this run was logged as `exit (installed already; --reinstall to install again)`, advice to pass the flag that was already passed. The `AlreadyInstalled` arm of the `match` now has a guard, `BootDecision::AlreadyInstalled if state.reinstall =>`, ahead of the plain arm. A match guard is an extra `if` on a pattern: the arm runs only when the pattern matches *and* the condition holds, otherwise Rust tries the next arm, so the two wordings sit side by side and the compiler still checks that every `BootDecision` is handled. Under `--reinstall` the line is now `exit (reinstalled already in this run)`, and the "installed" line says it gets exit "for the rest of this run", not "from now on".
+
+"Once per run" had a hole, and the 0.3.5 Wyse lab fell into it on 5 December (#2885). A `relish netboot --reinstall --wipe <mac>...` run stopped for a reason its log doesn't give, and was started again with the same command. The new run began with an empty `reinstalled` list, so every MAC that `--wipe` named was armed again. One of those machines had installed hours earlier, been claimed, and was by then the live cluster's leader. It rebooted, its firmware tried the network, and relish wiped it without a word, exactly as told. The list lived in memory, so it died with the process. The record on disk, `netboot-installed.json`, survived, but `--reinstall` ignored it on purpose.
+
+So a `--reinstall` run now writes to the record too. `InstalledMachine` gained a field:
+
+```rust
+/// When a `--reinstall` run last installed it, in seconds since the
+/// Unix epoch; `None` if none has.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reinstalled_at: Option<u64>,
+```
+
+`InstalledRecord::remember_reinstall` sets it, adding the machine if the record didn't have it, and a later `--reinstall` run gives `exit` to any machine whose `reinstalled_at` is less than 24 hours old (`REINSTALL_HOLD`). Why only installs from a `--reinstall` run, and not every recent install? Because installing a few machines, finding a bug in the image and reinstalling them an hour later is the usual reason to pass `--reinstall`, and it's deliberate. A restarted `--reinstall` run is the case that bites. For the times you really do want the same machines again, `--reinstall-again` lifts the hold. clap's `requires = "reinstall"` refuses it on its own, since without `--reinstall` there's nothing to lift.
+
+The boolean `decide` used to take couldn't hold three answers any more, so it became an enum:
+
+```rust
+pub enum Reinstall {
+    Off,
+    HoldRecent { now: u64 },
+    All,
+}
+```
+
+`HoldRecent` carries the time with it, so `decide` stays a pure function a test can call with any clock it likes. The HTTP handler picks the variant with one `match` on a tuple:
+
+```rust
+let reinstall = match (state.reinstall, this_run, state.reinstall_again) {
+    (false, _, _) | (true, true, _) => Reinstall::Off,
+    (true, false, false) => Reinstall::HoldRecent { now },
+    (true, false, true) => Reinstall::All,
+};
+```
+
+Matching on a tuple checks all three flags at once, `_` matches anything, and `|` joins two patterns into one arm. The compiler checks that the arms cover all eight combinations, which three nested `if`s wouldn't. A held-back machine gets its own `BootDecision::ReinstalledRecently { at }` and its own log line, `exit (a --reinstall run installed it 3 h 5 min ago, within the last 24 h; --reinstall-again to install it again)`, and the startup banner names the held-back machines before anything boots.
+
+The same evening showed a second problem, in the banner. With a terminal attached, it printed `--wipe: wiping the disk of <macs> without asking` and, two lines later, `a machine whose disk isn't blank asks here first`. Read together, the listed machines seem to get a question too. They don't. The question is for every *other* machine, and the line now says `any other machine whose disk isn't blank asks here first` whenever `--wipe` lists anything. Both lines come from `wipe_summary`, a plain function returning `Vec<String>`, so a unit test reads them side by side, not a person squinting at a terminal.
+
+What doesn't this fix? A machine more than a day past its install is still wiped if `--wipe` names it and it reaches the network while relish runs, and so is one installed from a different directory. The lab's run sheet keeps its own guard for that: a wipe script that refuses to run twice. A stronger rule, never wiping a claimed node's data volume without a question, is a decision for the maintainer, since it would cost unattended reinstalls of a running cluster.
 
 #### Why a machine can't approve its own wipe
 
