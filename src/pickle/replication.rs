@@ -417,9 +417,11 @@ pub struct ReplicaRequest {
 
 /// The authenticated cluster HTTP client a node uses to copy blobs from
 /// its peers when the leader asks it to take a replica. Installed on the
-/// registry router as an axum extension.
+/// registry router as an axum extension. It hands out a client per copy, so
+/// a copy after a leaf renewal never reuses a connection opened with the old
+/// leaf (#2770).
 #[derive(Clone)]
-pub struct ReplicaClient(pub reqwest::Client);
+pub struct ReplicaClient(pub crate::cluster::ClusterHttp);
 
 /// How long one replica copy may take end to end, layers included.
 pub const REPLICA_TIMEOUT: Duration = Duration::from_secs(300);

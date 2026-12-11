@@ -1297,7 +1297,7 @@ async fn a_two_platform_build_runs_the_nodes_own_platform_under_runc() {
         registry_port,
         peer_scheme: "http".to_string(),
         concurrency: 4,
-        client: reqwest::Client::new(),
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         upstream: None,
         pull_through: false,
         cache_recheck_secs: 0,

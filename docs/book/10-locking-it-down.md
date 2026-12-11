@@ -2176,6 +2176,7 @@ enum Clients {
 struct LiveClient {
     identity: LiveNodeIdentity,
     crl: CrlHandle,
+    default_bearer: Option<String>,
     built: Mutex<(SerialNumber, Client)>,
 }
 
@@ -2184,7 +2185,11 @@ impl LiveClient {
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         let serial = self.identity.snapshot().serial;
         if built.0 != serial {
-            match build_live_cluster_http_client(&self.identity, self.crl.clone(), None) {
+            match build_live_cluster_http_client(
+                &self.identity,
+                self.crl.clone(),
+                self.default_bearer.as_deref(),
+            ) {
                 Ok(client) => built.1 = client,
                 Err(error) => diag!("cluster http: kept the previous client after a leaf renewal: {error}"),
             }
@@ -2202,6 +2207,12 @@ The serial is read after the lock is taken, not before. Read before, a caller th
 The catch is that a caller has to ask for the client per request. The placement reconciler used to take one at startup and keep it for its whole life, along with its pool, so its retirer now borrows the `ClusterHttp` instead. Bun's cluster client and its registry forwarder, which had been sending the `registry leader refused proposal: 403` lines in the same second, both use `ClusterHttp::live`. The server's 403 with `Connection: close` stays, as the backstop for a client we haven't thought of.
 
 `no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal` in `tests/suite/node_renewal.rs` sends six polls at once before the renewal, after it and after finalise, through a live `ClusterHttp` and through a client built once, the way Bun's was. The live one must get six 200s every time. The one built once must get at least one 403 after finalise; if it didn't, the test's setup would have left no stale connection behind, and the first assertion would prove nothing. The cluster test now polls the leader from every node through `ClusterHttp::live`, four requests at a time, throughout the rotation, and fails if a single poll is refused.
+
+That left one pool with the old habit. Bun's registry client, which the Pickle peer-to-peer pulls, the replica copies the leader asks for and the heal loop all share, was built once at startup with `build_live_cluster_http_client` and kept for the life of the node (#2770). It never caused a 403. The Pickle router isn't behind `refuse_stale_tls_peer`, and it authorises node-to-node writes by the service token, not by the certificate. So after finalise its stale connections went on working, carrying a leaf that no trusted CA vouched for. Nothing failed, which is exactly why it had to change: once a rotation retires a CA, nothing in use should still depend on it.
+
+There were two ways to fix it. Put the Pickle router behind the same stale-peer check, so its stale connections get refused and replaced, or build the registry client from the live identity, so it drops its pool like the cluster client does. We took the second. The first would turn a quiet stale connection into a refused image pull or replica copy, which the caller would have to retry, and the cluster client had just shown how a pool full of them becomes six failures at once. The second never sends the old leaf at all, and it reuses `LiveClient` as it is.
+
+There was one wrinkle. The registry client sends the service token on every request as a default `Authorization` header, because the P2P code calls `reqwest` directly rather than going through `ClusterHttp::get`. A client rebuilt after a renewal with no header would have swapped a leaf problem for a 401. So `ClusterHttp::live_with_default_bearer` stores the token in `LiveClient` and builds every client, the first and each one after a renewal, with it. `ClusterHttp::live` is now that constructor with no token. `ClusterSource` and `ReplicaClient` hold the `ClusterHttp` and take a client per pull or copy, and the heal loop takes one per tick. `the_registry_client_drops_its_pool_when_the_node_renews` in `tests/suite/node_renewal.rs` polls through the client handed out, with no bearer of its own, six at a time. The placement route checks both the leaf and the token, so six 200s after finalise show the new pool carries the new leaf *and* the token. Built once, as before, the same client got six 403s.
 
 Four things went into the Raft log, the snapshot and a node-to-node body (`PendingIntermediate`, `trust_generation`, two `RaftRequest` variants and the acknowledgement), so the protocol and state generations in `src/compatibility.rs` went up by one each.
 
