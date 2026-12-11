@@ -1100,10 +1100,11 @@ async fn version_body(state: &ApiState) -> serde_json::Value {
             // Which release artefact fits this node: `relish upgrade`
             // picks each node's build by it, not by the CLI host's.
             "platform": crate::upgrade::metadata::platform_key(),
-            "upgrade_in_flight": manager.upgrade_in_flight(),
+            // Both read the data directory, on the blocking pool (#2915).
+            "upgrade_in_flight": manager.upgrade_in_flight_off_runtime().await.unwrap_or(false),
             // Ids this node attempted and reverted — the orchestrator
             // reads these to detect node-side reverts.
-            "failed_upgrade_ids": manager.reverted_upgrade_ids(),
+            "failed_upgrade_ids": manager.reverted_upgrade_ids().await.unwrap_or_default(),
             // The leader refuses a cluster upgrade up front when a node
             // reports false, rather than recording a run the node will
             // refuse and leaving it paused.
