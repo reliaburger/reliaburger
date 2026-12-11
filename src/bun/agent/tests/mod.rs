@@ -1522,6 +1522,120 @@ async fn a_replica_restarted_while_its_app_records_a_new_spec_keeps_its_launch_s
     assert_eq!(recorded_cpu(&record), Some(500));
 }
 
+/// A fresh Bun on `records`, as a restart starts it, with `ids` still
+/// running, after it has adopted them.
+async fn adopt_after_a_restart(records: &std::path::Path, ids: &[String]) -> TestAgent {
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records.to_path_buf());
+    for id in ids {
+        grill.set_adopt_result(&InstanceId(id.clone()), true);
+    }
+    assert_eq!(
+        restarted.adopt_recorded_instances().await.unwrap(),
+        ids.len()
+    );
+    restarted
+}
+
+/// #2802: a roll from v1 to v2 halts with both versions on this node, and
+/// Bun restarts. Adoption reads the records in instance-id order, and a
+/// rolled replica's id carries its roll's generation (`web-g9-1`,
+/// `web-g10-0`), so which version's record comes last depends on the
+/// generations: `g10` sorts before `g9`. Adoption used to take the app's
+/// current spec from the last record it read, so from generation 9 on the
+/// node came back reporting v1 and marked the v2 replica outdated. The
+/// current spec must be the one the node recorded, and the marks must name
+/// the v1 replica, whatever order the records come in and however often
+/// Bun restarts.
+#[tokio::test]
+async fn adoption_takes_the_recorded_spec_whatever_order_it_reads_the_records_in() {
+    let key = ("web".to_string(), "default".to_string());
+    let mut a_v1_record_came_last = false;
+    let mut a_v2_record_came_last = false;
+    for generation in [1, 8, 9, 10, 98, 99] {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("records");
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        agent.set_records_dir(records.clone());
+        grill.set_pid(std::process::id());
+        grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        agent
+            .execution_budget()
+            .set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
+        // v1 arrives by a roll, so its replicas carry a generation too.
+        expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v0", 2)).await);
+        agent.next_deploy_gen = generation;
+        let (agent, _grill) = partly_roll_web(agent, grill).await;
+        let recorded = agent.deployed_specs[&key].clone();
+        assert_eq!(recorded.image.as_deref(), Some("web:v2"));
+        let instances = web_instances(&agent);
+        let v1: std::collections::HashSet<InstanceId> = instances
+            .iter()
+            .filter(|(_, image)| image == "web:v1")
+            .map(|(id, _)| InstanceId(id.clone()))
+            .collect();
+        let ids: Vec<String> = instances.iter().map(|(id, _)| id.clone()).collect();
+        // `web_instances` sorts by id, as adoption reads the records.
+        match instances.last().map(|(_, image)| image.as_str()) {
+            Some("web:v1") => a_v1_record_came_last = true,
+            Some("web:v2") => a_v2_record_came_last = true,
+            other => panic!("unexpected last instance {other:?}"),
+        }
+        drop(agent);
+
+        for restart in 0..3 {
+            let restarted = adopt_after_a_restart(&records, &ids).await;
+            assert_eq!(
+                restarted.deployed_specs.get(&key),
+                Some(&recorded),
+                "generation {generation}, restart {restart}: the node came back \
+                 reporting another spec than the one it recorded ({instances:?})"
+            );
+            assert_eq!(
+                restarted.outdated_instances.get(&key),
+                Some(&v1),
+                "generation {generation}, restart {restart}: the outdated marks \
+                 must name the v1 replica ({instances:?})"
+            );
+        }
+    }
+    assert!(
+        a_v1_record_came_last && a_v2_record_came_last,
+        "the generations must put each version's record last at least once"
+    );
+}
+
+/// #2802: each recorded spec is written in a task of its own, so a write
+/// from a deploy cancelled in flight can land after the next deploy's. The
+/// older write must then leave the newer spec on disk.
+#[test]
+fn a_recorded_spec_written_late_does_not_replace_a_newer_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut writes = super::records::AppSpecWrites::default();
+    let spec = |image: &str| budgeted_web(image, 1).app["web"].clone();
+    let older = writes.prepare(
+        root.path().to_path_buf(),
+        "web".into(),
+        "default".into(),
+        spec("web:v1"),
+    );
+    let newer = writes.prepare(
+        root.path().to_path_buf(),
+        "web".into(),
+        "default".into(),
+        spec("web:v2"),
+    );
+
+    newer().unwrap();
+    older().unwrap();
+
+    let recorded = crate::grill::records::load_app_specs(root.path()).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].spec.image.as_deref(), Some("web:v2"));
+}
+
 /// #2619 review: a halted roll marks the instances it didn't reach, but
 /// only those launched from another version than the recorded one. A
 /// halted revert roll leaves instances of the version it reverted to,
@@ -11408,7 +11522,10 @@ async fn rolling_record_failure_retains_cleanup_ownership_until_directory_recove
         let initial = drain_deploy(&mut agent, basic_config()).await;
         assert!(matches!(initial.last(), Some(ApplyEvent::Complete { .. })));
         let allocated_before = agent.supervisor.port_allocator.allocated_count().await;
-        let blocked = tempfile::NamedTempFile::new().unwrap();
+        // Only the replacement's record can't be written: a directory holds
+        // its path. The app's spec record must still be written (#2802).
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(blocked.path().join("default__web-g1-0.json")).unwrap();
         agent.set_records_dir(blocked.path().to_path_buf());
         let replacement = Config::parse(&format!(
                 "[app.web]\nimage = \"web:v2\"\nport = 8080\n[app.web.deploy]\nstrategy = \"{strategy}\"\n"

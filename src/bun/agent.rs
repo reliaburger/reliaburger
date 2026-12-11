@@ -983,6 +983,9 @@ pub struct BunAgent<G: Grill> {
     /// Brioche UI can display environment variables with encrypted values
     /// masked as `[encrypted]`.
     deployed_specs: std::collections::HashMap<(String, String), AppSpec>,
+    /// Orders the on-disk copies of `deployed_specs` a restarted Bun adopts
+    /// from (#2802).
+    app_spec_writes: records::AppSpecWrites,
     /// Apps whose last admission here failed because the execution budget
     /// had no room (job leases may hold it), keyed by (app_name, namespace),
     /// with the replica ordinals the admission tried to start. Every state
@@ -1292,6 +1295,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
+            app_spec_writes: records::AppSpecWrites::default(),
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
@@ -1470,6 +1474,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
+            app_spec_writes: records::AppSpecWrites::default(),
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
