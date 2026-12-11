@@ -74,6 +74,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         Ok(())
     }
 
+    /// The app spec `id` was launched from, which its restarts and its
+    /// record keep (#2619). An instance adopted from a record that names no
+    /// spec falls back to its app's recorded spec, as every record used to.
+    pub(super) fn launch_spec_of(&self, id: &InstanceId) -> Option<AppSpec> {
+        let instance = self.supervisor.get_instance(id)?;
+        instance.launch_spec.clone().or_else(|| {
+            self.deployed_specs
+                .get(&(instance.app_name.clone(), instance.namespace.clone()))
+                .cloned()
+        })
+    }
+
     /// The adoption record for a fresh or restarted instance.
     fn instance_record(
         &self,
@@ -134,10 +146,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .then(|| instance_id.0.clone()),
             log_stem: evidence.log_stem.clone(),
             host_port: instance.host_port,
-            app_spec: self
-                .deployed_specs
-                .get(&(instance.app_name.clone(), instance.namespace.clone()))
-                .cloned(),
+            // The spec this instance was launched from, which a restart
+            // keeps: the app's recorded spec may be a newer version that a
+            // halted rollout never brought to this instance (#2619).
+            app_spec: self.launch_spec_of(instance_id),
             oci_spec,
             rootless_network: evidence.rootless_network.clone(),
             sidecar_restarts: None,
@@ -826,6 +838,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 retry_pending: false,
                 image: record.image.clone(),
                 oci_spec: Some(record.oci_spec.clone()),
+                launch_spec: record.app_spec.clone(),
                 identity,
                 identity_mount,
                 launch_failure: None,

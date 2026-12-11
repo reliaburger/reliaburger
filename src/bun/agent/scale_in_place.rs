@@ -105,14 +105,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Record that a rollout of `app_name` stopped partway with its new spec
-    /// recorded: every instance of the app but `current` runs another
-    /// version. Forgets marked instances that have gone since.
+    /// recorded: every instance of the app but `current` that was launched
+    /// from another version runs it. Forgets marked instances that have
+    /// gone since.
     pub(super) fn note_outdated_instances(
         &mut self,
         app_name: &str,
         namespace: &str,
         current: &[InstanceId],
     ) {
+        let recorded = self
+            .deployed_specs
+            .get(&(app_name.to_string(), namespace.to_string()));
+        // A halted revert roll leaves instances of the version it reverted
+        // to beside the ones it didn't reach. Those already run the recorded
+        // spec, so marking them would cost a needless roll (#2619).
         let outdated: Vec<InstanceId> = self
             .supervisor
             .list_instances()
@@ -121,6 +128,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 instance.app_name == app_name
                     && instance.namespace == namespace
                     && !current.contains(&instance.id)
+                    && !recorded.is_some_and(|recorded| {
+                        runs_version(instance.launch_spec.as_ref(), &instance.image, recorded)
+                    })
             })
             .map(|instance| instance.id.clone())
             .collect();
@@ -142,9 +152,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
     /// After adoption, mark each adopted instance whose record says it was
     /// launched from another version than its app's recorded spec, or with
-    /// another image. A record's spec is the app's recorded spec when the
-    /// instance was launched; a restart rewrites it with the recorded spec
-    /// of the moment, but never changes the image the instance runs.
+    /// another image. A record's spec is the one its instance was launched
+    /// from, and a restart keeps it (#2619).
     pub(super) fn mark_outdated_adoptions(
         &mut self,
         adopted: &[(InstanceId, Option<AppSpec>, String)],
@@ -157,12 +166,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let Some(recorded) = self.deployed_specs.get(&key) else {
                 continue;
             };
-            let same_version = launched.as_ref().is_some_and(|launched| {
-                crate::meat::deploy_types::rollout_fingerprint(launched)
-                    == crate::meat::deploy_types::rollout_fingerprint(recorded)
-            });
-            let same_image = recorded.image.as_deref().unwrap_or_default() == image;
-            if !(same_version && same_image) {
+            if !runs_version(launched.as_ref(), image, recorded) {
                 self.outdated_instances
                     .entry(key)
                     .or_default()
@@ -170,6 +174,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
         }
     }
+}
+
+/// Whether an instance launched from `launched` with `image` runs
+/// `recorded`'s version: the same spec but for its share, and the same
+/// image. An instance whose launch spec is unknown runs some other version.
+fn runs_version(launched: Option<&AppSpec>, image: &str, recorded: &AppSpec) -> bool {
+    let same_version = launched.is_some_and(|launched| {
+        crate::meat::deploy_types::rollout_fingerprint(launched)
+            == crate::meat::deploy_types::rollout_fingerprint(recorded)
+    });
+    same_version && recorded.image.as_deref().unwrap_or_default() == image
 }
 
 /// The ordinals that join and leave this node's share between `previous`

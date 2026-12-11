@@ -412,10 +412,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let create = match (step, launch.as_ref()) {
             (RestartStep::Create, Some(launch)) => Some(CreateInput {
                 oci_spec: launch.oci_spec.clone(),
-                app_spec: self
-                    .deployed_specs
-                    .get(&(launch.app_name.clone(), launch.namespace.clone()))
-                    .cloned(),
+                // The instance's own version, not a newer one its app may
+                // record by now (#2619): its OCI spec is that version's too.
+                app_spec: self.launch_spec_of(&id),
                 egress: self.egress_resolver(),
                 app_name: launch.app_name.clone(),
                 namespace: launch.namespace.clone(),
@@ -808,14 +807,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         // Close the restart window too: the recreated cgroup gets its egress
         // programmed before start (the crash gave the instance a fresh cgroup
-        // id). The AppSpec comes from the stored deploy record, the cgroup
-        // path from the stored OCI spec. On failure the created container is
+        // id). The AppSpec is the one the instance was launched from, the
+        // cgroup path from the stored OCI spec. On failure the created container is
         // stopped and the restart refused — fail closed, same as a fresh
         // deploy.
-        let restart_spec = self
-            .deployed_specs
-            .get(&(launch.app_name.clone(), launch.namespace.clone()))
-            .cloned();
+        let restart_spec = self.launch_spec_of(&id);
         let cgroup_path = launch.oci_spec.linux.host_cgroup_path();
         if cgroup_path.is_none()
             && let Ok(Some(reference)) = retained.as_ref()

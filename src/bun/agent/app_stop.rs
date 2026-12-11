@@ -427,10 +427,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         for id in &instances {
             self.sidecars.cancel_relaunches(id);
         }
-        // A later deploy starts or rolls these replicas afresh, and a fresh
-        // deploy reuses their ids (#2610).
-        self.forget_outdated_instances(app_name, namespace);
-
         Ok(AppStop {
             instances,
             taken_restarts,
@@ -580,6 +576,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         for id in &instances {
             self.retire_instance_artifacts(id).await?;
         }
+        // Every instance has exited and been retired, so a later deploy
+        // starts or rolls these replicas afresh, and a fresh deploy reuses
+        // their ids (#2610). Forgetting the marks any sooner would leave a
+        // stop that fails partway running a mixed-version app without them
+        // (#2619).
+        self.forget_outdated_instances(app_name, namespace);
 
         self.retire_discovery_service(&service_id).await?;
         let _ = self.service_map.unregister(&service_id);

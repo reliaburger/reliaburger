@@ -61,6 +61,12 @@ pub struct WorkloadInstance {
     pub image: String,
     /// Stored OCI spec for restart re-drive. Set during initial startup.
     pub oci_spec: Option<OciSpec>,
+    /// The app spec this instance was launched from (#2619). A restart
+    /// keeps it, as it keeps `oci_spec`, so the instance and its adoption
+    /// record go on naming the version it runs after a newer spec is
+    /// recorded for its app. `None` only for an instance adopted from a
+    /// record that names no spec.
+    pub launch_spec: Option<AppSpec>,
     /// Workload identity (SPIFFE cert + OIDC JWT), if issued.
     /// `None` until the first CSR is signed by the council.
     pub identity: Option<crate::sesame::types::WorkloadIdentity>,
@@ -887,6 +893,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 retry_pending: false,
                 image: spec.image.clone().unwrap_or_default(),
                 oci_spec: None,
+                launch_spec: Some(spec.clone()),
                 identity: None,
                 identity_mount: None,
                 launch_failure: None,
