@@ -30,10 +30,72 @@ ESCAPES = re.compile(
 GREP_FILE = "src/relish/dashboard.rs"
 
 
+# A cursor move to ROW;COL (CSI H or f; both default to 1).
+CURSOR = re.compile(r"\x1b\[(\d*)(?:;(\d*))?[Hf]")
+# Any other escape, for the grid: it changes no cell.
+OTHER = re.compile(
+    r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>78DEHM]"
+)
+
+
+def grid_rows(raw: bytes) -> list[str]:
+    """Every row a cursor-addressed terminal showed, frame after frame.
+
+    A full-screen program like ratatui redraws only the cells that changed,
+    moving the cursor between them, so a name on screen may be written in
+    pieces across frames (#2921). Replaying the moves onto a grid gives the
+    rows as a person saw them; a row is kept each time the cursor moves."""
+    text = raw.decode("utf-8", "replace")
+    cells: dict[tuple[int, int], str] = {}
+    row = col = 0
+    seen: dict[str, None] = {}
+
+    def snapshot() -> None:
+        width = max((c for _, c in cells), default=-1) + 1
+        for r in sorted({r for r, _ in cells}):
+            line = "".join(cells.get((r, c), " ") for c in range(width)).rstrip()
+            if line.strip():
+                seen.setdefault(line, None)
+
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\x1b":
+            move = CURSOR.match(text, i)
+            if move:
+                snapshot()
+                row = int(move.group(1) or 1) - 1
+                col = int(move.group(2) or 1) - 1
+                i = move.end()
+                continue
+            other = OTHER.match(text, i)
+            if other:
+                if other.group().endswith(("2J", "?1049l")):
+                    snapshot()
+                    cells.clear()
+                i = other.end()
+                continue
+            i += 1
+            continue
+        if char == "\r":
+            col = 0
+        elif char == "\n":
+            row += 1
+        elif char >= " " and char != "\x7f":
+            cells[(row, col)] = char
+            col += 1
+        i += 1
+    snapshot()
+    return list(seen)
+
+
 def screen(raw: bytes) -> str:
-    """The text a capture shows, with escapes and control bytes as spaces."""
+    """The text a capture shows: the bytes with escapes and control bytes as
+    spaces, then each row the screen showed, so text a redraw wrote in
+    pieces still reads whole."""
     text = ESCAPES.sub(b" ", raw).decode("utf-8", "replace")
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)
+    flat = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text)
+    return flat + "\n" + "\n".join(grid_rows(raw)) + "\n"
 
 
 def node_names(nodes: list) -> list[str]:
