@@ -1441,9 +1441,34 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.forget_adopted_app(&app_name, &namespace);
                 let previous = self
                     .deployed_specs
-                    .insert((app_name, namespace), *spec)
+                    .insert((app_name.clone(), namespace.clone()), (*spec).clone())
                     .or(adopted);
-                let _ = reply.send(Ok(previous));
+                let Some(directory) = self.records_dir.clone() else {
+                    let _ = reply.send(Ok(previous));
+                    return;
+                };
+                // A restarted Bun takes the app's current spec from this
+                // record, not from its instances' records (#2802). The worker
+                // waits for the reply before it launches or retires anything,
+                // so the record is on disk first; the loop doesn't wait.
+                let failed = app_name.clone();
+                let write = self
+                    .app_spec_writes
+                    .prepare(directory, app_name, namespace, *spec);
+                tokio::spawn(async move {
+                    let written = tokio::task::spawn_blocking(write)
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|written| written.map_err(|error| error.to_string()));
+                    let answer =
+                        written
+                            .map(|()| previous)
+                            .map_err(|reason| BunError::DeployFailed {
+                                app_name: failed,
+                                reason: format!("cannot record the deployed spec: {reason}"),
+                            });
+                    let _ = reply.send(answer);
+                });
             }
             DeployOp::ListExistingOwned {
                 app_name,
