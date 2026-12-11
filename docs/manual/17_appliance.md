@@ -217,6 +217,25 @@ machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
 again. The log says so: `exit (reinstalled already in this run)`.
 
+A `--reinstall` run also writes down, in `netboot-installed.json`, when it
+installed each machine. If you start `--reinstall` again within 24 hours,
+say because the first run stopped, the machines it installed get exit
+rather than a second install and a second wipe. The startup banner names
+them:
+
+```
+  held back: 8c:ec:4b:54:51:92 (3 h 5 min ago) get exit, since a --reinstall run installed them in the last 24 h (listed in os/netboot-installed.json); --reinstall-again to install them again
+```
+
+To install over them anyway, add `--reinstall-again`:
+
+```sh
+sudo relish netboot os --mac 8c:ec:4b:54:51:92 --reinstall --reinstall-again
+```
+
+Only a `--reinstall` run holds a machine back. One that installed in a
+plain run reinstalls with `--reinstall`, however recently it installed.
+
 ### Serving from a Mac
 
 `relish netboot` runs on macOS too. A Mac usually joins a wired LAN through
@@ -387,7 +406,9 @@ sudo relish netboot os --mac 6c:4b:90:12:34:56 --wipe 6c:4b:90:12:34:56
 "wipe everything": each machine is named. When `relish netboot` runs without
 a terminal (from a script, or with its input redirected), there's nobody to
 ask, so it wipes only the disks of `--wipe` machines and leaves every other
-used disk alone. Every decision goes into its log:
+used disk alone. A machine that `--wipe` lists is never asked, terminal or
+not: the banner's "asks here first" line is for the machines it doesn't
+list. Every decision goes into its log:
 
 ```
 21:04:17 http: 6c:4b:90:12:34:56: disk /dev/mmcblk0, 7.8 GB, gpt, 4 partitions: …: wiping it and installing (--wipe lists it)

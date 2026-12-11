@@ -173,7 +173,10 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
   reported.
 - A recorded machine gets `exit 1`, with `reliaburger-next` set, and boots
   its disk on relish's first answer. With `--reinstall` it
-  gets the installer once per run.
+  gets the installer once per run, and the run writes `reinstalled_at` into
+  the record: a later `--reinstall` run gives `exit` to a machine whose
+  `reinstalled_at` is under 24 hours old, unless `--reinstall-again` is
+  passed (#2885).
 - A machine whose wipe was declined this run gets a script that boots its
   disk.
 - With `--stream-logs` (and in `relish machines logs`), boot log lines from

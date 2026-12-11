@@ -33,7 +33,7 @@ use tokio_util::io::ReaderStream;
 use super::artefacts::Artefacts;
 use super::installed::{
     BootClient, BootDecision, DECLINED_SCRIPT, EXIT_SCRIPT, InstallTickets, InstalledRecord,
-    NOT_ALLOWED_SCRIPT, decide, install_script,
+    NOT_ALLOWED_SCRIPT, REINSTALL_HOLD, Reinstall, decide, install_script,
 };
 use super::netlog::SharedPeers;
 use super::wipe::{
@@ -55,6 +55,10 @@ pub struct HttpState {
     pub allowed: Vec<MacAddress>,
     /// Install again even on machines in the record, once each per run.
     pub reinstall: bool,
+    /// With `reinstall`, install again even on machines an earlier
+    /// `--reinstall` run installed within [`REINSTALL_HOLD`]
+    /// (`--reinstall-again`).
+    pub reinstall_again: bool,
     /// Machines that installed this run under `--reinstall`.
     pub reinstalled: Mutex<Vec<BootClient>>,
     /// Machines whose used disk may be wiped without asking (`--wipe`).
@@ -128,13 +132,20 @@ async fn boot_script(
     let declined = state.disks.lock().await.is_declined(&client);
     // `--reinstall` installs each machine once per run, not on every boot
     // of a machine whose firmware tries the network first.
-    let reinstall = state.reinstall
-        && !state
-            .reinstalled
-            .lock()
-            .await
-            .iter()
-            .any(|machine| machine.same_machine(&client));
+    let this_run = state
+        .reinstalled
+        .lock()
+        .await
+        .iter()
+        .any(|machine| machine.same_machine(&client));
+    // And not again in a run restarted soon after one that installed it,
+    // unless it's `--reinstall-again` (#2885).
+    let now = unix_now();
+    let reinstall = match (state.reinstall, this_run, state.reinstall_again) {
+        (false, _, _) | (true, true, _) => Reinstall::Off,
+        (true, false, false) => Reinstall::HoldRecent { now },
+        (true, false, true) => Reinstall::All,
+    };
     let decision = {
         let record = state.installed.lock().await;
         decide(&client, &record, &state.allowed, reinstall, declined)
@@ -182,7 +193,7 @@ async fn boot_script(
                         state.server,
                         state.port,
                         &client,
-                        reinstall,
+                        reinstall != Reinstall::Off,
                         ticket.as_deref(),
                         state.netlog,
                     ),
@@ -208,6 +219,14 @@ async fn boot_script(
         BootDecision::Declined => (
             DECLINED_SCRIPT.to_string(),
             "exit (you kept its disk this session)".to_string(),
+        ),
+        BootDecision::ReinstalledRecently { at } => (
+            EXIT_SCRIPT.to_string(),
+            format!(
+                "exit (a --reinstall run installed it {} ago, within the last {} h; --reinstall-again to install it again)",
+                describe_age(now.saturating_sub(at)),
+                REINSTALL_HOLD.as_secs() / 3600,
+            ),
         ),
     };
     let arch = client.arch.map_or("unknown architecture", Arch::ipxe_name);
@@ -462,11 +481,27 @@ fn content_type(file: &str) -> &'static str {
     }
 }
 
-async fn remember(state: Arc<HttpState>, client: BootClient) {
-    let now = std::time::SystemTime::now()
+/// Seconds since the Unix epoch, or 0 for a clock set before it.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    if state.reinstall {
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `seconds` as `12 min` or `3 h 5 min`, for a log line.
+pub(super) fn describe_age(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    match minutes / 60 {
+        0 => format!("{minutes} min"),
+        hours => format!("{hours} h {} min", minutes % 60),
+    }
+}
+
+async fn remember(state: Arc<HttpState>, client: BootClient) {
+    let now = unix_now();
+    // A `--reinstall` run writes the time into the record as well, so a
+    // run restarted after this one holds the machine back (#2885).
+    let result = if state.reinstall {
         let mut reinstalled = state.reinstalled.lock().await;
         if !reinstalled
             .iter()
@@ -474,8 +509,14 @@ async fn remember(state: Arc<HttpState>, client: BootClient) {
         {
             reinstalled.push(client.clone());
         }
-    }
-    let result = state.installed.lock().await.remember(&client, now);
+        state
+            .installed
+            .lock()
+            .await
+            .remember_reinstall(&client, now)
+    } else {
+        state.installed.lock().await.remember(&client, now)
+    };
     match result {
         Ok(true) if state.reinstall => (state.log)(format!(
             "http: {client} installed; it gets exit for the rest of this run"
@@ -544,6 +585,7 @@ mod tests {
             installed: Mutex::new(InstalledRecord::load(&dir.path().join(RECORD_FILE)).unwrap()),
             allowed,
             reinstall,
+            reinstall_again: false,
             reinstalled: Mutex::new(Vec::new()),
             wipe,
             operator,
@@ -964,6 +1006,72 @@ mod tests {
             "{lines}"
         );
         assert!(!lines.contains("--reinstall to install again"), "{lines}");
+    }
+
+    /// The 5 December wipe (#2885): a `--reinstall --wipe` run installed a
+    /// machine, stopped, and the same command started again. The new run
+    /// reads the record and gives that machine exit, and says how to
+    /// install it again.
+    #[tokio::test]
+    async fn a_restarted_reinstall_run_gives_exit_to_a_machine_the_last_one_installed() {
+        let first = fixture_with(vec![], true);
+        let ticket = install_ticket(&first.state, MAC).await;
+        assert_eq!(
+            installed(&first.state, &format!("mac={MAC}&ticket={ticket}")).await,
+            StatusCode::OK
+        );
+
+        let restarted = fixture_with(vec![], true);
+        *restarted.state.installed.lock().await =
+            InstalledRecord::load(&first.dir.path().join(RECORD_FILE)).unwrap();
+        let (_, _, _, script) = get_path(&restarted.state, &boot_uri(MAC)).await;
+        assert_eq!(script, EXIT_SCRIPT.as_bytes());
+        let lines = restarted.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains(
+                "exit (a --reinstall run installed it 0 min ago, within the last 24 h; --reinstall-again to install it again)"
+            ),
+            "{lines}"
+        );
+
+        // A machine that run didn't install still installs.
+        let (_, _, _, other) = get_path(&restarted.state, &boot_uri("52:54:00:00:00:01")).await;
+        assert!(String::from_utf8(other).unwrap().contains("installer.efi"));
+    }
+
+    /// `--reinstall-again` installs over a machine a recent `--reinstall`
+    /// run installed, once in this run, as `--reinstall` does.
+    #[tokio::test]
+    async fn reinstall_again_installs_a_recently_reinstalled_machine_once() {
+        let mut f = fixture_with(vec![], true);
+        Arc::get_mut(&mut f.state).unwrap().reinstall_again = true;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        f.state
+            .installed
+            .lock()
+            .await
+            .remember_reinstall(&BootClient::from_query(Some(MAC), None, None), now - 60)
+            .unwrap();
+        let ticket = install_ticket(&f.state, MAC).await;
+        assert_eq!(
+            installed(&f.state, &format!("mac={MAC}&ticket={ticket}")).await,
+            StatusCode::OK
+        );
+        let (_, _, _, script) = get_path(&f.state, &boot_uri(MAC)).await;
+        assert_eq!(script, EXIT_SCRIPT.as_bytes());
+        let lines = f.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("exit (reinstalled already in this run)"),
+            "{lines}"
+        );
+        let reinstalled_at = f.state.installed.lock().await.machines()[0].reinstalled_at;
+        assert!(
+            reinstalled_at.is_some_and(|at| at >= now),
+            "{reinstalled_at:?}"
+        );
     }
 
     /// Without `--reinstall`, the hint to pass it stays.

@@ -12,7 +12,9 @@ use tokio::sync::{Mutex, mpsc};
 use super::artefacts::{self, Artefacts};
 use super::dhcp::{self, DhcpContext, ListenPort};
 use super::http::{self, HttpState};
-use super::installed::{InstallTickets, InstalledRecord, RECORD_FILE, chain_script};
+use super::installed::{
+    InstallTickets, InstalledMachine, InstalledRecord, RECORD_FILE, REINSTALL_HOLD, chain_script,
+};
 use super::interface::{self, Interface, udp_socket};
 use super::netlog::{self, NETLOG_PORT, SharedPeers, StreamLogs};
 use super::tftp::{self, Outcome, TftpFiles, TftpSettings};
@@ -89,6 +91,7 @@ pub async fn run(options: NetbootOptions) -> Result<(), NetbootError> {
         installed: Mutex::new(record),
         allowed: options.allowed.clone(),
         reinstall: options.reinstall,
+        reinstall_again: options.reinstall_again,
         reinstalled: Mutex::new(Vec::new()),
         wipe: options.wipe.clone(),
         operator: operator(),
@@ -597,13 +600,6 @@ fn print_summary(
         let macs: Vec<String> = options.allowed.iter().map(|m| m.to_string()).collect();
         println!("  answering only {}", macs.join(", "));
     }
-    if !options.wipe.is_empty() {
-        let macs: Vec<String> = options.wipe.iter().map(|m| m.to_string()).collect();
-        println!(
-            "  --wipe: wiping the disk of {} without asking",
-            macs.join(", ")
-        );
-    }
     if let Some(shown) = options.stream_logs {
         let file = options
             .directory
@@ -611,22 +607,86 @@ fn print_summary(
             .join("<mac>.log");
         println!("{}", stream_logs_summary(shown, server, &file));
     }
-    if std::io::stdin().is_terminal() {
-        println!("  a machine whose disk isn't blank asks here first: answer y to wipe it");
+    for line in wipe_summary(&options.wipe, std::io::stdin().is_terminal()) {
+        println!("{line}");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for line in reinstall_summary(options, record, now) {
+        println!("{line}");
+    }
+}
+
+/// The summary's lines on used disks: which machines `--wipe` wipes
+/// without asking, and what happens to every other used disk. With
+/// `--wipe`, the question is only for the machines it doesn't list, and
+/// the line says so (#2885).
+fn wipe_summary(wipe: &[MacAddress], terminal: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let others = if wipe.is_empty() {
+        "a machine"
     } else {
-        println!(
-            "  no terminal to ask on: a disk that isn't blank is left alone unless --wipe lists its machine"
-        );
-    }
+        let macs: Vec<String> = wipe.iter().map(|m| m.to_string()).collect();
+        lines.push(format!(
+            "  --wipe: the disks of {} are wiped without asking",
+            macs.join(", ")
+        ));
+        "any other machine"
+    };
+    lines.push(if terminal {
+        format!("  {others} whose disk isn't blank asks here first: answer y to wipe it")
+    } else {
+        format!("  no terminal to ask on: {others} whose disk isn't blank keeps its disk")
+    });
+    lines
+}
+
+/// The summary's lines on machines in the record: which get exit, which
+/// install again, and which an earlier `--reinstall` run installed so
+/// recently that this one holds them back (#2885).
+fn reinstall_summary(options: &NetbootOptions, record: &InstalledRecord, now: u64) -> Vec<String> {
+    let file = options.directory.join(RECORD_FILE);
     let installed = record.machines().len();
-    if options.reinstall {
-        println!("  --reinstall: machines that installed already install again");
-    } else if installed > 0 {
-        println!(
+    if !options.reinstall {
+        if installed == 0 {
+            return Vec::new();
+        }
+        return vec![format!(
             "  {installed} machine(s) installed already get exit (listed in {}; --reinstall to ignore it)",
-            options.directory.join(RECORD_FILE).display()
-        );
+            file.display()
+        )];
     }
+    let hours = REINSTALL_HOLD.as_secs() / 3600;
+    let recent = record.reinstalled_since(now.saturating_sub(REINSTALL_HOLD.as_secs()) + 1);
+    let describe = |machines: &[&InstalledMachine]| -> String {
+        machines
+            .iter()
+            .map(|machine| {
+                let ago = now.saturating_sub(machine.reinstalled_at.unwrap_or(now));
+                format!("{} ({} ago)", machine.name(), http::describe_age(ago))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines =
+        vec!["  --reinstall: machines that installed already install again, once each".to_string()];
+    if recent.is_empty() {
+        return lines;
+    }
+    if options.reinstall_again {
+        lines.push(format!(
+            "  --reinstall-again: {} install again too, though a --reinstall run installed them in the last {hours} h",
+            describe(&recent)
+        ));
+    } else {
+        lines.push(format!(
+            "  held back: {} get exit, since a --reinstall run installed them in the last {hours} h (listed in {}); --reinstall-again to install them again",
+            describe(&recent),
+            file.display()
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -666,6 +726,105 @@ mod tests {
         assert_eq!(
             stream_logs_summary(StreamLogs::Units, server, file),
             "  --stream-logs=units: installs send their boot logs to 10.42.0.1:6666; the boot units' lines and kernel panics print here as log <mac>:, and every line goes to os/logs/<mac>.log"
+        );
+    }
+
+    /// #2885: the `--wipe` line and the question line read together. A
+    /// listed machine is wiped without a question, so the question is for
+    /// every other machine, and the line says "any other".
+    #[test]
+    fn the_wipe_lines_do_not_promise_a_question_to_listed_machines() {
+        let listed: Vec<MacAddress> = vec![
+            "8c:ec:4b:54:51:92".parse().unwrap(),
+            "8c:ec:4b:55:2b:c4".parse().unwrap(),
+        ];
+        assert_eq!(
+            wipe_summary(&listed, true),
+            [
+                "  --wipe: the disks of 8c:ec:4b:54:51:92, 8c:ec:4b:55:2b:c4 are wiped without asking",
+                "  any other machine whose disk isn't blank asks here first: answer y to wipe it",
+            ]
+        );
+        assert_eq!(
+            wipe_summary(&listed, false)[1],
+            "  no terminal to ask on: any other machine whose disk isn't blank keeps its disk"
+        );
+        assert_eq!(
+            wipe_summary(&[], true),
+            ["  a machine whose disk isn't blank asks here first: answer y to wipe it"]
+        );
+        assert_eq!(
+            wipe_summary(&[], false),
+            ["  no terminal to ask on: a machine whose disk isn't blank keeps its disk"]
+        );
+    }
+
+    fn options_for(directory: &Path, reinstall: bool, reinstall_again: bool) -> NetbootOptions {
+        NetbootOptions {
+            directory: directory.to_path_buf(),
+            interface: super::super::InterfaceChoice::DefaultRoute,
+            http_port: 8080,
+            allowed: vec![],
+            duration: Duration::from_secs(3600),
+            keys: vec![],
+            reinstall,
+            reinstall_again,
+            wipe: vec![],
+            ipxe: IpxeBuild::Snp,
+            dhcp: DhcpSetup::Router,
+            stream_logs: None,
+        }
+    }
+
+    /// #2885: a `--reinstall` run says at start which machines it holds
+    /// back, why, and how to install them anyway.
+    #[test]
+    fn the_summary_names_the_machines_a_reinstall_run_holds_back() {
+        use crate::relish::netboot::installed::BootClient;
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_790_000_000;
+        let mut record = InstalledRecord::load(&dir.path().join(RECORD_FILE)).unwrap();
+        let recent = BootClient::from_query(Some("8c:ec:4b:54:51:92"), None, None);
+        let long_ago = BootClient::from_query(Some("8c:ec:4b:55:2b:c4"), None, None);
+        let plain = BootClient::from_query(Some("8c:ec:4b:54:7d:8b"), None, None);
+        record
+            .remember_reinstall(&recent, now - 3 * 3600 - 300)
+            .unwrap();
+        record
+            .remember_reinstall(&long_ago, now - 25 * 3600)
+            .unwrap();
+        record.remember(&plain, now - 60).unwrap();
+        let file = dir.path().join(RECORD_FILE);
+
+        let lines = reinstall_summary(&options_for(dir.path(), true, false), &record, now);
+        assert_eq!(
+            lines,
+            [
+                "  --reinstall: machines that installed already install again, once each"
+                    .to_string(),
+                format!(
+                    "  held back: 8c:ec:4b:54:51:92 (3 h 5 min ago) get exit, since a --reinstall run installed them in the last 24 h (listed in {}); --reinstall-again to install them again",
+                    file.display()
+                ),
+            ]
+        );
+        let again = reinstall_summary(&options_for(dir.path(), true, true), &record, now);
+        assert_eq!(
+            again[1],
+            "  --reinstall-again: 8c:ec:4b:54:51:92 (3 h 5 min ago) install again too, though a --reinstall run installed them in the last 24 h"
+        );
+        let plain_run = reinstall_summary(&options_for(dir.path(), false, false), &record, now);
+        assert_eq!(
+            plain_run,
+            [format!(
+                "  3 machine(s) installed already get exit (listed in {}; --reinstall to ignore it)",
+                file.display()
+            )]
+        );
+        let empty = InstalledRecord::load(&dir.path().join("none.json")).unwrap();
+        assert_eq!(
+            reinstall_summary(&options_for(dir.path(), true, false), &empty, now),
+            ["  --reinstall: machines that installed already install again, once each"]
         );
     }
 
