@@ -409,7 +409,8 @@ Once the autoscaler has scaled an app, its count is the app's desired
 replicas everywhere: `relish status`, `relish apps`, `relish inspect` and
 `relish wtf` judge `api` at 4 replicas against the 4 the autoscaler wants, not
 the `replicas` in your file. Applying a spec that changes `replicas`, or drops
-`[autoscale]`, hands the count back to the file.
+`[autoscale]`, hands the count back to the file. A stopped app shows the
+file's `replicas` as its desired count.
 
 Every 30 seconds the leader averages each replica's use over
 `evaluation_window` (default `5m`) and compares it with `target`. Each node

@@ -506,7 +506,9 @@ pub(super) fn council_app_evidence(
             // The autoscaler's override is the count the scheduler targets
             // (`effective_replicas`), so it's the one to judge against
             // (#2895). The council drops it when the spec re-declares the
-            // count or loses `[autoscale]`.
+            // count or loses `[autoscale]`. A stopped app runs nothing for the
+            // autoscaler to judge, so it shows its file's count (maintainer
+            // decision, 10 December 2026).
             let override_replicas = desired
                 .autoscale_overrides
                 .iter()
@@ -515,9 +517,11 @@ pub(super) fn council_app_evidence(
             crate::bun::diagnostics::DesiredAppEvidence {
                 app: app_id.name.clone(),
                 namespace: app_id.namespace.clone(),
-                desired_replicas: override_replicas.unwrap_or_else(|| {
-                    crate::bun::diagnostics::desired_replica_count(spec.replicas, live_nodes)
-                }),
+                desired_replicas: override_replicas
+                    .filter(|_| !desired.stopped_apps.contains(app_id))
+                    .unwrap_or_else(|| {
+                        crate::bun::diagnostics::desired_replica_count(spec.replicas, live_nodes)
+                    }),
                 scheduled_replicas: desired.scheduling.get(app_id).map_or(0, |placements| {
                     placements.len().try_into().unwrap_or(u32::MAX)
                 }),

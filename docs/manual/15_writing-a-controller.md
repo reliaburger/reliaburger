@@ -185,7 +185,7 @@ token can see, sorted by namespace and name:
 | Field | Means |
 |-------|-------|
 | `app`, `namespace` | The app |
-| `desired_replicas` | Replicas the spec asks for (one per node for `"*"`) |
+| `desired_replicas` | Replicas the spec asks for (one per node for `"*"`), or the autoscaler's current target for a running app with `[app.NAME.autoscale]` |
 | `scheduled_replicas` | Replicas the scheduler has placed |
 | `placements` | Placed replicas per node name |
 | `service_port` | The app's `port`, or `null` |
