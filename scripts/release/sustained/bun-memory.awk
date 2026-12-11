@@ -28,6 +28,13 @@
 # kernel merges an arena with an anonymous neighbour below it, the merged
 # mapping doesn't start aligned and counts as other anonymous memory.
 #
+# The part in use can also come as several contiguous anonymous rw
+# mappings: the 26.04 guests (kernel 7.0) show every arena heap as a 2 MiB
+# mapping on the boundary and the rest after it (#2890). Such a run counts
+# as one arena heap when it starts 64 MiB-aligned and either totals 64 MiB
+# or is followed directly by the `---p` reserve ending 64 MiB-aligned;
+# otherwise each of its mappings is other anonymous memory.
+#
 # Stacks: `[stack]` (the main thread) and, for other threads, an anonymous
 # rw mapping directly after an anonymous `---p` guard of 64 KiB or less;
 # glibc puts a thread's guard page below its stack. A guard ending on a
@@ -40,6 +47,7 @@
 BEGIN {
     for (i = 1; i <= 5; i++) { top_rss[i] = 0; top_start[i] = ""; top_kind[i] = "" }
     have_current = 0
+    run_n = 0; run_kb = 0
 }
 
 # The low 26 bits of a hex address are zero: the last six digits, and the
@@ -60,10 +68,44 @@ function remember(start, rss, kind,   i) {
     top_rss[i] = rss; top_start[i] = start; top_kind[i] = kind
 }
 
+function count_kind(kind, start, rss) {
+    if (kind == "heap") heap_kb += rss
+    else if (kind == "arena") arena_kb += rss
+    else if (kind == "stack") { stack_kb += rss; stacks++ }
+    else other_anon_kb += rss
+    remember(start, rss, kind)
+}
+
+# The next mapping is anonymous, read-write and starts where p ends.
+function next_continues_run() {
+    return n_name == "" && n_perms ~ /^rw/ && n_start == p_end
+}
+
+# The next mapping is an arena's `---p` reserve, ending on a 64 MiB boundary.
+function next_is_reserve() {
+    return n_name == "" && n_perms ~ /^---/ && n_start == p_end && aligned(n_end)
+}
+
+# Adds p to the run of mappings that may be one arena heap, and settles the
+# run once it can't grow any more.
+function extend_run(   i, kind) {
+    run_n++; run_start[run_n] = p_start; run_rss[run_n] = p_rss; run_kb += p_size
+    if (run_kb < 65536 && !aligned(p_end) && next_continues_run()) return
+    kind = (run_kb == 65536 || (run_kb < 65536 && next_is_reserve())) ? "arena" : "other"
+    if (kind == "arena") arenas++
+    for (i = 1; i <= run_n; i++) count_kind(kind, run_start[i], run_rss[i])
+    run_n = 0; run_kb = 0
+}
+
 # Classifies the previous mapping (p_*), now that the one before it (b_*)
 # and the header of the one after it (n_*) are known.
 function classify(   kind) {
     if (substr(p_name, 1, 1) == "/") { file_kb += p_rss; return }
+    # p continues a run that started on a 64 MiB boundary.
+    if (run_n > 0) { extend_run(); return }
+    if (p_name == "" && p_perms ~ /^rw/ && aligned(p_start) && p_size < 65536 && next_continues_run()) {
+        extend_run(); return
+    }
     kind = "other"
     if (p_name == "[heap]") kind = "heap"
     else if (p_name ~ /malloc arena/) kind = "arena"
@@ -74,11 +116,8 @@ function classify(   kind) {
         else if (b_name == "" && b_perms ~ /^---/ && b_end == p_start && b_size <= 64 && !aligned(b_end))
             kind = "stack"
     }
-    if (kind == "heap") heap_kb += p_rss
-    else if (kind == "arena") { arena_kb += p_rss; arenas++ }
-    else if (kind == "stack") { stack_kb += p_rss; stacks++ }
-    else other_anon_kb += p_rss
-    remember(p_start, p_rss, kind)
+    if (kind == "arena") arenas++
+    count_kind(kind, p_start, p_rss)
 }
 
 function shift_mappings() {

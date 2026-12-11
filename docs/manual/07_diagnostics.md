@@ -552,16 +552,24 @@ a known reason, such as a capability this node lacks. A node with
 host workloads, because it refuses them until #714 lands; its host
 `process-workloads` and `jobs` cases skip with that reason rather than
 waiting for work that never starts. The workload cases launch
-`bun testapp` as an `exec` app of `/usr/local/bin/bun`, so on the process
-runtime the node's `allowed_binaries` must name that path. Bun doesn't add it
-for you: that would let anyone who can deploy run the node agent's own binary
-as root.
+`bun testapp` as an `exec` app of `/usr/local/bin/bun`, and the job cases run
+`/bin/sh`, so on the process runtime the node's `allowed_binaries` must name
+both. Bun doesn't add them for you: that would let anyone who can deploy run
+the node agent's own binary, or a shell, as root.
 
 ```toml
 [process_workloads]
-allowed_binaries = ["/usr/local/bin/bun"]
+allowed_binaries = ["/usr/local/bin/bun", "/bin/sh"]
 mount_isolation = false
 ```
+
+The `image-registry` cases need the cluster's mTLS: the registry refuses
+replication over plaintext transports. On a one-node cluster, also set
+`[images] redundancy = 1`, or a push waits for a second copy that no node
+can hold. A probe that hangs from the start is given up on after 60 failed
+probes. At the cases' 1 s interval and 1 s timeout that's about three
+minutes, longer than the default `--timeout 120s`, so the full profiles
+want `--timeout 300s`.
 
 The full profiles
 (`full-runc`, `process-grill`) fail on required skips, unknown evidence,
