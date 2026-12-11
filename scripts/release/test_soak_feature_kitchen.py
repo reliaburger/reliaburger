@@ -154,8 +154,19 @@ class JournalContract(unittest.TestCase):
         uuid = directory / "uuid"
         if not uuid.exists():
             uuid.write_text("0123abcd-0000-0000-0000-000000000000\n")
-        return (text.replace("/proc/sys/kernel/random/uuid", str(uuid)).replace("/kitchen/", f"{directory}/")
-                .replace("/tmp/", f"{directory}/tmp-"))
+        # Swap each path for a placeholder first and fill them in last: on
+        # Linux the test directory is itself under /tmp, so rewriting /tmp/
+        # after inserting a path under it would rewrite that path too.
+        swaps = [
+            ("/proc/sys/kernel/random/uuid", "\0UUID\0", str(uuid)),
+            ("/tmp/", "\0TMP\0", f"{directory}/tmp-"),
+            ("/kitchen/", "\0KITCHEN\0", f"{directory}/"),
+        ]
+        for original, placeholder, _ in swaps:
+            text = text.replace(original, placeholder)
+        for _, placeholder, replacement in swaps:
+            text = text.replace(placeholder, replacement)
+        return text
 
     def test_a_stop_journals_prestop_then_the_signal_then_exit(self):
         app = expanded(4)["app"]["soak-kitchen"]

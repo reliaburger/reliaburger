@@ -124,7 +124,7 @@ capacity_quota_probe() {
     deadline=$(( $(date +%s) + $(feature_wait "$CAPACITY_QUOTA_SECONDS") ))
     while :; do
         status=$(capacity_sample quota "$file") || status=unknown
-        [ "$status" != blocked ] && [ "$(date +%s)" -lt "$deadline" ] || break
+        if ! { [ "$status" != blocked ] && [ "$(date +%s)" -lt "$deadline" ]; }; then break; fi
         wait_until $(( $(date +%s) + 5 ))
     done
     # A second look a sample later: blocked must stay blocked, not be a
@@ -140,7 +140,7 @@ capacity_quota_probe() {
     local gone=unknown
     while :; do
         gone=$(capacity_sample quota "$file") || gone=unknown
-        [ "$gone" != gone ] && [ "$(date +%s)" -lt "$deadline" ] || break
+        if ! { [ "$gone" != gone ] && [ "$(date +%s)" -lt "$deadline" ]; }; then break; fi
         wait_until $(( $(date +%s) + 5 ))
     done
     capacity_close "$file" || return 1
@@ -163,7 +163,7 @@ capacity_autoscale_episode() {
     while :; do
         replicas=$(capacity_sample autoscale "$file") || replicas=unknown
         tries=$(( tries + 1 ))
-        [ "$replicas" = unknown ] && [ "$tries" -lt "$CAPACITY_READ_TRIES" ] || break
+        if ! { [ "$replicas" = unknown ] && [ "$tries" -lt "$CAPACITY_READ_TRIES" ]; }; then break; fi
         wait_until $(( $(date +%s) + 5 ))
     done
     if [ "$replicas" = unknown ]; then
