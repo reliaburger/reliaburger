@@ -10347,6 +10347,17 @@ doesn't fit can leave up to 4 KiB free, room for 40 more lines. After
 that, the very first `eprintln!` blocks, whatever the host's load. The
 test asserts that the sleep never ends, rather than that it ends late.
 
+The other half, the same sleep beside `diag!`, had the opposite problem.
+It asserted that the sleep ended within a second, and on the Mac Studio
+at load 18 it once didn't. A busy host can leave any process off the CPU
+for that long, so the bound measured the host, not `diag!`. Stopping the
+fixture with `SIGSTOP` for 1.2 s in the middle of its sleep makes the
+same failure every time. The question the test asks is whether the
+worker was stuck, and a stuck worker never fires the timer at all. So
+that half now asserts only that the sleep ends, and the fixture waits
+30 s before it calls the worker stuck. The two halves are now the same
+check with opposite answers.
+
 The project's rule is that diagnostics are lines on stderr, with no
 logging crate, and we kept it. `tracing` or `log` would bring levels,
 targets and subscribers we don't need, and a non-blocking appender is
