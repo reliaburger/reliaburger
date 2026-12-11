@@ -9884,11 +9884,33 @@ lines below the marker read #1870 had just moved off the runtime. runc's
 `apply_image_config` resolved the image's user from the rootfs and
 chowned the identity directory, on the task that started the container.
 Now the visitor resolves `self.m()` through the enclosing `impl`, and
-both are on the blocking pool: `reverted_upgrade_ids_off_runtime` reads
+both are on the blocking pool: `reverted_upgrade_ids_off_runtime` (now
+`reverted_upgrade_ids`) reads
 the history in `spawn_blocking`, and `apply_image_config` became a free
 function, since all it needed from `self` was one `bool`. It moves the
 spec into the closure and hands it back as the result, so nothing on the
 runtime borrows it in the meantime.
+
+That fix covered `prepare` but left the method it sat beside. The 0.3.6
+candidate's eight-hour final caught an 805 ms agent-loop stall with a
+runtime worker in `read()` of `upgrade/history.jsonl`, a page-cache miss
+under I/O pressure (#2915). `UpgradeManager::status()` read the marker
+and the history on the calling thread, and the agent loop called it to
+answer `relish upgrade status`; the version endpoint the leader polls
+read the reverted ids and stat'ed the marker the same way. The rule
+missed both because they're methods on a value, `manager.status()`, and
+`status` is too common a name to list: every HTTP response has one. So
+the async API now has the plain names. `status()`,
+`reverted_upgrade_ids()` and `upgrade_in_flight_off_runtime()` are
+`async fn`s that read in `spawn_blocking`, and the agent loop answers
+the status from a spawned task, the way it answers `relish status`. The
+one synchronous reader left is `status_blocking()`, whose name is long
+enough to put in the rule's `BLOCKING_HELPERS` list along with
+`upgrade_in_flight`. Calling either from async code now fails the check.
+The test that proves the read moved puts a FIFO where the history file
+goes: reading a FIFO waits until something opens its write end, so a
+read on the test's single runtime thread would stop a 50 ms timer from
+firing first.
 
 The rest came down to three reads the kernel answers from memory. The
 job runtime asks `executor_support` on the agent loop, and its first
