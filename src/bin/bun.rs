@@ -3929,15 +3929,23 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // The registry replication/P2P client presents the internal service token
     // as a bearer: Pickle authorises node-to-node writes by that token, not by
     // the client certificate, so it is required even under mTLS (M2).
+    //
+    // Under mTLS it follows the node's live identity, as `cluster_http` does,
+    // and starts a new connection pool when the node renews its leaf, so no
+    // P2P pull, replica copy or heal request goes out on a connection that
+    // handshook with a leaf from a retired Node CA (#2770). Its users take a
+    // client from it per request rather than keeping one.
     let registry_client = match &api_identity {
-        Some(identity) => reliaburger::sesame::mtls::build_live_cluster_http_client(
-            identity,
+        Some(identity) => reliaburger::cluster::ClusterHttp::live_with_default_bearer(
+            identity.clone(),
             crl_refresh.clone().unwrap_or_default(),
             service_token.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("failed to build registry mTLS client: {e}"))?,
-        None => reliaburger::sesame::mtls::build_bearer_http_client(service_token.as_deref())
-            .map_err(|e| anyhow::anyhow!("failed to build registry client: {e}"))?,
+        None => reliaburger::cluster::ClusterHttp::plaintext_with_client(
+            reliaburger::sesame::mtls::build_bearer_http_client(service_token.as_deref())
+                .map_err(|e| anyhow::anyhow!("failed to build registry client: {e}"))?,
+        ),
     };
 
     // Cluster-first image pulls (Phase 12 C2): the grill consults the
@@ -4342,7 +4350,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     &live,
                     redundancy,
                     10,
-                    &client,
+                    // Per tick, so a tick after a renewal starts a new pool.
+                    &client.client(),
                 )
                 .await;
 

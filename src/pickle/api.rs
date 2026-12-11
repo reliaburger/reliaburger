@@ -877,7 +877,7 @@ async fn dispatch_v2(
             if let Err(response) = authorise_internal(&state, &headers, &name).await {
                 return response;
             }
-            let Some(axum::Extension(super::replication::ReplicaClient(client))) = replica_client
+            let Some(axum::Extension(super::replication::ReplicaClient(http))) = replica_client
             else {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -906,7 +906,7 @@ async fn dispatch_v2(
             };
             match tokio::time::timeout(
                 super::replication::REPLICA_TIMEOUT,
-                state.copy_image_from(&name, &digest, &request.sources, &client),
+                state.copy_image_from(&name, &digest, &request.sources, &http.client()),
             )
             .await
             {
@@ -2511,7 +2511,7 @@ mod tests {
     async fn a_running_replica_copy_leaves_every_client_write_slot_free() {
         let (state, _dir) = test_state();
         let app = router(state).layer(axum::Extension(super::super::replication::ReplicaClient(
-            reqwest::Client::new(),
+            crate::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         )));
         let digest = compute_sha256(b"image");
         let replica = axum::http::Request::builder()

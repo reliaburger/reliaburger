@@ -1845,6 +1845,76 @@ async fn no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal()
     fixture.council.shutdown().await.unwrap();
 }
 
+/// Send [`CONCURRENT_REQUESTS`] placement polls at once through the client
+/// `http` hands out now, with no bearer of its own: the client's default
+/// `Authorization` header has to carry the service token, as the registry
+/// client's does.
+async fn poll_with_default_bearer(
+    http: &reliaburger::cluster::ClusterHttp,
+    url: &str,
+) -> Vec<StatusCode> {
+    let client = http.client();
+    futures_util::future::join_all(
+        (0..CONCURRENT_REQUESTS).map(|_| async { client.get(url).send().await.unwrap().status() }),
+    )
+    .await
+}
+
+/// #2770: Bun's registry client, which the Pickle P2P pulls, the replica
+/// copies and the heal loop share, was built once with the service token as
+/// a default header, so its pool outlived every renewal and kept presenting
+/// the retired leaf after finalise. Built from the live identity, it starts
+/// a new pool when the leaf is renewed, and the new client still carries
+/// the token.
+///
+/// The placement route refuses a connection with a retired leaf (#2719) and
+/// a request without the token, so it shows both. The Pickle router checks
+/// neither the leaf's CA after the handshake nor anything but the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_registry_client_drops_its_pool_when_the_node_renews() {
+    use reliaburger::{cluster::ClusterHttp, sesame::mtls};
+    let mut fixture = RotationFixture::start().await;
+    let token = Some("internal-token");
+    let registry = ClusterHttp::live_with_default_bearer(
+        fixture.follower.clone(),
+        mtls::CrlHandle::default(),
+        token,
+    )
+    .unwrap();
+    // How Bun built it before: one client for the life of the node.
+    let built_once = ClusterHttp::secure(
+        mtls::build_live_cluster_http_client(&fixture.follower, mtls::CrlHandle::default(), token)
+            .unwrap(),
+    );
+    for http in [&registry, &built_once] {
+        assert_eq!(
+            poll_with_default_bearer(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.renew_both().await;
+    for http in [&registry, &built_once] {
+        assert_eq!(
+            poll_with_default_bearer(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.finalise().await;
+    assert_eq!(
+        poll_with_default_bearer(&registry, &fixture.url).await,
+        vec![StatusCode::OK; CONCURRENT_REQUESTS],
+        "the registry client sent a request with the retired leaf, or without its token"
+    );
+    let stale = poll_with_default_bearer(&built_once, &fixture.url).await;
+    assert!(
+        stale.contains(&StatusCode::FORBIDDEN),
+        "the client built once kept no stale connection, so this test shows nothing: {stale:?}"
+    );
+    fixture.council.shutdown().await.unwrap();
+}
+
 /// #2720: the council allocates a renewal's serial before the node installs
 /// the leaf. When the response is lost (or the node crashes in between), the
 /// node still holds only its old-CA leaf, so finalise must wait until the

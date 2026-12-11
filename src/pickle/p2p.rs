@@ -214,7 +214,9 @@ pub struct ClusterSource {
     pub peer_scheme: String,
     /// Parallel fetches per image pull (`[images] p2p_concurrency`).
     pub concurrency: usize,
-    pub client: reqwest::Client,
+    /// The authenticated peer client. Take a client from it per pull, never
+    /// keep one: it starts a new pool when the node renews its leaf (#2770).
+    pub client: crate::cluster::ClusterHttp,
     /// Upstream client for the pull-through cache; `None` disables it.
     pub upstream: Option<Arc<dyn super::upstream::UpstreamRegistry>>,
     /// `[images] pull_through` — the cache's master switch.
@@ -442,7 +444,7 @@ impl ClusterSource {
             peers,
             &self.state,
             &access,
-            &self.client,
+            &self.client.client(),
             self.concurrency,
             Duration::from_secs(30),
         )

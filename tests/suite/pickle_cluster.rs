@@ -84,8 +84,9 @@ impl Registry {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
-        let app =
-            router(state.clone()).layer(axum::Extension(ReplicaClient(reqwest::Client::new())));
+        let app = router(state.clone()).layer(axum::Extension(ReplicaClient(
+            reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
+        )));
         let serve_shutdown = shutdown.clone();
         tokio::spawn(async move {
             axum::serve(listener, app)
@@ -729,7 +730,7 @@ fn cluster_source_for(registry: &Registry) -> reliaburger::pickle::p2p::ClusterS
         registry_port: 0,
         peer_scheme: "http".to_string(),
         concurrency: 4,
-        client: reqwest::Client::new(),
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         upstream: None,
         pull_through: true,
         cache_recheck_secs: 3600,
