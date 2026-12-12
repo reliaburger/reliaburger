@@ -137,6 +137,7 @@ expression: render(answer)
     ],
     "namespace": null,
     "omitted": 0,
+    "redactions": null,
     "sources": [
       {
         "entries": 2,

@@ -9,8 +9,19 @@
 //!
 //! It presents the node certificate so the transport is mutually
 //! authenticated. Route authorisation remains the service token's job.
+//!
+//! A TLS handshake sends the client's leaf once, when the connection opens,
+//! and the client pools the connection afterwards. So when the node renews its
+//! leaf, the client built from the live identity starts a fresh pool: a
+//! connection opened with the old leaf is never used again. Otherwise it stays
+//! idle in the pool until a Node CA rotation retires the old CA, and the next
+//! request on it is refused (#2713).
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use reqwest::Client;
+
+use crate::sesame::{credentials::LiveNodeIdentity, mtls::CrlHandle, types::SerialNumber};
 
 /// How long a peer call may take to connect. Without it a black-holed
 /// address waits out the kernel's SYN retries, about two minutes (#2416).
@@ -22,7 +33,7 @@ pub const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_
 #[derive(Clone)]
 pub struct ClusterHttp {
     scheme: &'static str,
-    client: Client,
+    client: Clients,
     /// The internal service token, presented as `Authorization: Bearer` on
     /// requests that go through [`Self::get`]. `None` when the node has no
     /// master key (single-node / keyless). Route authorisation on the peer
@@ -39,11 +50,13 @@ impl ClusterHttp {
             // `build` fails only on a TLS identity or root that won't load.
             // This client adds neither, and `http_client` keeps only the
             // bundled roots that parsed, so it can't fail here.
-            client: crate::http_client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(PEER_CONNECT_TIMEOUT)
-                .build()
-                .expect("valid plaintext cluster HTTP configuration"),
+            client: Clients::Fixed(
+                crate::http_client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(PEER_CONNECT_TIMEOUT)
+                    .build()
+                    .expect("valid plaintext cluster HTTP configuration"),
+            ),
             bearer: None,
         }
     }
@@ -53,7 +66,7 @@ impl ClusterHttp {
     pub fn plaintext_with_client(client: Client) -> Self {
         Self {
             scheme: "http",
-            client,
+            client: Clients::Fixed(client),
             bearer: None,
         }
     }
@@ -62,9 +75,31 @@ impl ClusterHttp {
     pub fn secure(client: Client) -> Self {
         Self {
             scheme: "https",
-            client,
+            client: Clients::Fixed(client),
             bearer: None,
         }
+    }
+
+    /// `https` with mTLS from this node's live identity, which is how Bun
+    /// reaches its peers. The client presents whatever leaf `identity` holds,
+    /// and starts a new connection pool whenever that leaf is renewed, so no
+    /// request goes out on a connection that handshook with an older leaf.
+    pub fn live(
+        identity: LiveNodeIdentity,
+        crl: CrlHandle,
+    ) -> Result<Self, crate::sesame::mtls::MtlsError> {
+        let serial = identity.snapshot().serial;
+        let client =
+            crate::sesame::mtls::build_live_cluster_http_client(&identity, crl.clone(), None)?;
+        Ok(Self {
+            scheme: "https",
+            client: Clients::Live(Arc::new(LiveClient {
+                identity,
+                crl,
+                built: Mutex::new((serial, client)),
+            })),
+            bearer: None,
+        })
     }
 
     /// Attach the internal service token as a default bearer for
@@ -80,16 +115,21 @@ impl ClusterHttp {
         self.bearer.as_deref()
     }
 
-    /// The shared reqwest client.
-    pub fn client(&self) -> &Client {
-        &self.client
+    /// The client to send the next request with. Take it per request rather
+    /// than keeping it: under mTLS a client kept across a leaf renewal would
+    /// keep reusing connections that present the old leaf.
+    pub fn client(&self) -> Client {
+        match &self.client {
+            Clients::Fixed(client) => client.clone(),
+            Clients::Live(live) => live.client(),
+        }
     }
 
     /// A `GET` to `url` carrying the attached bearer (if any). Callers that
     /// build their own requests can read [`Self::bearer`] and apply it
     /// themselves; this is the convenience path for a plain authenticated GET.
     pub fn get(&self, url: &str) -> reqwest::RequestBuilder {
-        let request = self.client.get(url);
+        let request = self.client().get(url);
         match &self.bearer {
             Some(token) => request.bearer_auth(token),
             None => request,
@@ -108,6 +148,55 @@ impl ClusterHttp {
     /// [`peer_path`]: never interpolate a caller's value into it.
     pub fn url(&self, authority: &str, path: &str) -> String {
         format!("{}://{authority}{path}", self.scheme)
+    }
+}
+
+/// Where [`ClusterHttp`] gets its client.
+#[derive(Clone)]
+enum Clients {
+    /// One client for the life of the value.
+    Fixed(Client),
+    /// A client rebuilt from the live identity each time its leaf changes.
+    Live(Arc<LiveClient>),
+}
+
+/// The client for the leaf `identity` holds now, and the serial of the leaf
+/// it was built for.
+struct LiveClient {
+    identity: LiveNodeIdentity,
+    crl: CrlHandle,
+    // A std mutex: it's held only inside the synchronous `client()`, for a
+    // comparison and, once per renewal, a client build; never across an await.
+    built: Mutex<(SerialNumber, Client)>,
+}
+
+impl LiveClient {
+    /// The client for the current leaf. After a renewal the first caller
+    /// builds a new client; the old one, with its pooled connections, is
+    /// dropped once the requests still using it finish.
+    fn client(&self) -> Client {
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read the serial under the lock. Read before it, a caller holding
+        // the old serial could take the lock after another caller had built
+        // for the new one, and build again, dropping that caller's pool.
+        let serial = self.identity.snapshot().serial;
+        if built.0 != serial {
+            match crate::sesame::mtls::build_live_cluster_http_client(
+                &self.identity,
+                self.crl.clone(),
+                None,
+            ) {
+                Ok(client) => built.1 = client,
+                // The identity was validated when it was installed, so this
+                // doesn't happen. If it did, the old pool is the best we have,
+                // and the leader closes a connection it no longer trusts.
+                Err(error) => crate::diag!(
+                    "cluster http: kept the previous client after a leaf renewal: {error}"
+                ),
+            }
+            built.0 = serial;
+        }
+        built.1.clone()
     }
 }
 

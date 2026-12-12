@@ -108,7 +108,7 @@ pub fn workload_variables(target: PolicyTarget) -> &'static [&'static str] {
 /// (#1682). The proposal's `reason` isn't one: it's the author's own
 /// words, and a guardrail that read them could be talked round. A test
 /// checks this list against `crate::policy::ProposalFacts`.
-pub const PROPOSAL_FIELDS: [&str; 10] = [
+pub const PROPOSAL_FIELDS: [&str; 11] = [
     "kind",
     "namespace",
     "apps",
@@ -119,6 +119,7 @@ pub const PROPOSAL_FIELDS: [&str; 10] = [
     "reversibility",
     "fields",
     "images",
+    "host_access",
 ];
 
 /// The fields of `author`: who made the proposal (#1682). A test checks

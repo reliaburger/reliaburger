@@ -452,18 +452,25 @@ impl Serialize for EnvValue {
     }
 }
 
+impl EnvValue {
+    /// Read `text` as a manifest's env value: `ENC[AGE:...]` is ciphertext,
+    /// `PROVIDER[...]` a reference that must parse, and anything else plain.
+    pub fn parse(text: String) -> Result<Self, String> {
+        if text.starts_with(Self::ENCRYPTED_PREFIX) {
+            Ok(EnvValue::Encrypted(text))
+        } else if crate::sesame::secret_provider::SecretReference::is_reference(&text) {
+            crate::sesame::secret_provider::SecretReference::parse(&text)
+                .map(EnvValue::Provider)
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(EnvValue::Plain(text))
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for EnvValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        if s.starts_with(Self::ENCRYPTED_PREFIX) {
-            Ok(EnvValue::Encrypted(s))
-        } else if crate::sesame::secret_provider::SecretReference::is_reference(&s) {
-            crate::sesame::secret_provider::SecretReference::parse(&s)
-                .map(EnvValue::Provider)
-                .map_err(serde::de::Error::custom)
-        } else {
-            Ok(EnvValue::Plain(s))
-        }
+        EnvValue::parse(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 

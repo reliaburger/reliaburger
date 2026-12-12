@@ -835,6 +835,67 @@ async fn manual_apply_and_gitops_converge_identically() {
 
 The first time we ran it, it failed — and it failed for a *real* reason. Manual apply keyed an app on its declared namespace (`prod/web`), but the GitOps path hardcoded `default` when it built the app's identity. Same config, two different `AppId`s, two different rooms. The shared write function fixed the manual side; the GitOps translation had to learn to read the app's own namespace instead of assuming `default`. That's the whole point of an acceptance test written against the property you care about: it doesn't care *how* the paths differ, only *that* they agree, so it catches drift you didn't think to look for.
 
+## Three more doors to the same path
+
+The agent benchmark (#1679) watched an agent try to fix a slow app by raising one setting, `POOL_SIZE`, from 5 to 12. On Kubernetes that's `kubectl set env deploy/web POOL_SIZE=12`. On Reliaburger it was "write the whole manifest out, edit one line, apply it", and an agent session often can't write files at all. So 0.3.6 added `relish set env` and `relish apply -f -` (#2858). `relish scale` already existed (#2176).
+
+The tempting way to build `set env` is in `relish`: fetch the app's spec, change the map, send the result to `/v1/apply`. It doesn't work, and the reason is a good one. The spec route redacts every env value before it answers (#2400), because env is where secrets live, so the spec `relish` would fetch says `DB_PASSWORD = "[redacted]"`. Send that back and apply refuses it, because `[redacted]` is a placeholder, not a password; with a looser check, it would have replaced the password. It also has a lost-update window as wide as the network: someone else's apply can land between the fetch and the send, and ours would quietly undo it. Apply has no per-app generation or ETag to guard against that; the only generations it checks are the policies' and the leases'.
+
+So the change happens on the leader, the way `relish scale` already did it. `POST /v1/env/{app}/{namespace}` carries the change, not the spec: `{"set": {"POOL_SIZE": "12"}, "unset": ["DEBUG"]}`. The leader reads the spec it holds, secrets still in it as ciphertext, makes the change, and hands a one-app `Config` to `cluster_apply`, the function `/v1/apply` calls. Validation, policies, owners, agent leases, the Raft write and the rolling deploy are all the apply's. There's no second deploy path to drift. The read and the write happen inside one request on the one node that writes, so the window shrinks from a network round trip to the time between the leader's read and its Raft write. It's narrower, not closed.
+
+Scale and env needed the same thirty lines around that: the role check, the token's scope, the `[permission]` block, forwarding a follower's request to the leader, refusing an app another controller owns or GitOps manages, and ending the progress stream if the token is revoked. Copying them would have been the first step towards two paths that disagree, so they live in one generic function:
+
+```rust
+pub(super) struct StoredSpecChange<R> {
+    pub(super) verb: &'static str,
+    pub(super) action: crate::config::PermissionAction,
+    pub(super) body_shape: &'static str,
+    pub(super) standalone: &'static str,
+    pub(super) build: BuildChangedConfig<R>,
+}
+
+pub(super) type BuildChangedConfig<R> =
+    fn(&DesiredState, &AppId, R) -> Result<Config, (StatusCode, String)>;
+
+pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
+    state: ApiState,
+    caller: SpecChangeCaller,
+    app: String,
+    namespace: String,
+    force: bool,
+    body: String,
+    change: StoredSpecChange<R>,
+) -> Response
+```
+
+Two bits of Rust are worth a look. `StoredSpecChange<R>` is generic over `R`, the request body's type: `ScaleRequest` for a scale, `EnvRequest` for env. The bound `R: serde::de::DeserializeOwned` says "serde can build an `R` from bytes it doesn't have to keep borrowing", which is what `serde_json::from_str(&body)` needs. The compiler writes one copy of the function per `R` (monomorphisation), so there's no runtime dispatch, much like a C++ template and unlike a Go interface.
+
+`build` is a function pointer, `fn(...) -> ...`, which is C's `Config (*build)(...)` with the types checked. The `type` alias gives it a name, the way a C `typedef` would; clippy asks for one when a type gets this long to read. Scale passes a closure, `|desired, app_id, request: ScaleRequest| scaled_config(desired, app_id, request.replicas, request.current_replicas)`. A closure that captures nothing from its surroundings coerces to a plain `fn` pointer, so the struct doesn't need a second type parameter for it. If a closure did capture something, the compiler would refuse the coercion, and we'd reach for `impl Fn` instead.
+
+The audit record had one choice to make. The layer records every successful `POST /v1/env/...` as `app.env_changed`, and `env_config` adds the details with `audit::annotate`, just as a scale adds its old and new counts. A scale's details are harmless numbers. An env change's values may be a password someone typed on the command line, so the record names only the keys: `env_set = "DB_PASSWORD,POOL_SIZE"`, `env_unset = "DEBUG"`. `relish set env`'s own output and its `-o json` answer do the same. A test sets `DB_PASSWORD=hunter2` and checks that neither the response nor the serialised audit record contains `hunter2`. Encrypted values don't need anything special: the body's `set` map is a `BTreeMap<String, EnvValue>`, and `EnvValue`'s `Deserialize` already reads `ENC[AGE:...]` as ciphertext, so the value goes into the spec the way a manifest's would.
+
+The permission is `deploy`, not `scale`. A scale changes how many instances run the same spec; new env means new instances running a new spec, which is what a `[permission]` block's `deploy` grants. The route's row in `authz::ROUTE_MATRIX` says `App(DEPLOY)`, and the permission tests, which drive one request per row in that table, picked it up with no new test.
+
+`relish apply -f -` was the small one. `ManifestSource` gained a `Stdin` variant, and `-` parses to it. The read is bounded like a download, at 1 MiB, and refuses an empty pipe: an agent that runs `relish apply -f -` with nothing on standard input should hear that, not get an apply of no apps. The reader is generic too:
+
+```rust
+async fn read_stdin<R>(input: R, limit: usize) -> Result<String, RelishError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+```
+
+`AsyncRead` is tokio's trait for "something you can read from without blocking a thread". `Unpin` says the reader can be moved in memory while a read is in flight, so the function doesn't have to pin it first; a byte slice and tokio's `Stdin` both qualify. That lets the unit test pass `"[app.web]...".as_bytes()` instead of the real standard input. `take(limit + 1)` reads one byte past the limit, which is how the function tells a manifest of exactly 1 MiB from a bigger one. A suite test runs the real binary twice, once with `-f app.toml` and once with the same text piped into `-f -`, and checks that the two `--dry-run -o json` plans are identical.
+
+The first version had a hole, which the security review found before it merged. "Through the apply's path" turned out to mean "through `cluster_apply`", and `cluster_apply` isn't the whole of the apply. Two checks live in `apply_handler`, in front of it. One is `authorize_workload`: an app that runs on the host (an `exec` or `script` app, a host-path volume, a runtime knob) needs the `host-exec` permission as well as `deploy`. The other refuses the `[redacted]` placeholder as a value. `set env` skipped both. So a deployer allowed to deploy but not to run host code could set `LD_PRELOAD=/tmp/x.so` on a process app, and ProcessGrill hands an app's env to the host process as it is. That's host code execution with one command. And an agent that read `DB_PASSWORD = "[redacted]"` from a spec could send it straight back and replace the real password.
+
+The fix runs both checks on the spec the change produces, in `change_stored_spec`, before `cluster_apply` sees it: the placeholder check for every change, and `authorize_workload` for a change that, like env, decides what code runs (`StoredSpecChange::judge_as_workload`). A scale doesn't, since it runs more of the same thing. The tests that caught nothing the first time were all about what `set env` does; the ones added after the review are about what a caller is allowed to do through it: a deployer without `host-exec` on a process app, the placeholder, an agent token, an app-scoped token, a lease, a policy denial and the event stream. Each one ran red before its fix. The lesson is an old one with a new shape: when you reuse a path, check where its checks actually live. A function that's called "apply" from two places may hold only half of what "apply" means.
+
+The review also made `--unset` forgiving. Unsetting a key that isn't set used to be a 404, which made a retry after a lost answer fail. Now it succeeds and changes nothing, as `kubectl set env X-` does. And it put numbers on the edges: a key is at most 256 bytes, a value at most 128 KiB (Linux refuses a longer `KEY=VALUE` string at `execve` anyway), a change at most 100 keys, and no NUL anywhere.
+
+Doing the change on the leader narrows the lost-update window; it doesn't close it. Another apply can still commit between the leader's read and its write, and `relish scale` has the same gap. Closing it needs a per-app generation that an apply can be conditional on, which is a format change, so it's a 0.4.0 follow-up.
+
+We left one piece for later: a proposal kind, `relish agent propose set-env`, so that an agent token can propose an env change for a person to approve. It lives in the agent commands, which another change was rewriting at the time, and it followed a few days later; chapter 19 tells it ("One setting, proposed").
+
 ## Why "applied" must mean "all of it applied"
 
 GitOps has a second failure mode that's subtler and nastier. A sync isn't one write; it's a batch. A single commit might add a namespace, update a permission, and create three apps. What happens if the second write fails?
@@ -1987,6 +2048,22 @@ Retiring an outdated replica is fine, though. If the leader moves the refused or
 
 The same review found the leader's side of a restart after such a halt. `retain_live_assignments` rechecks every converged entry against the running instances when the reconciler starts, and turned any count mismatch into `Pending`. A halt that kept an extra replica is exactly such a mismatch, and a held assignment never deploys over `Pending`, so the leftover replica was never retired. An `Applied` entry means the last deploy here finished on that version, so a node that still runs some of its replicas still runs that version. Now the entry keeps it without a share, through `version_without_share`, and only a node running nothing of the app goes back to `Pending`.
 
+That last clause hid the same trap one step further on, and the 0.3.5 jobs soak walked into it (#2700). A blue-green app pinned to node 3 had a rollout fail there for room, and rolled back: both old replicas kept serving, and the leader held the app on its previous spec. Then the soak powered node 3 off for 22 seconds. Bun came back with no instances of the app, so `retain_live_assignments` set its entry to `Pending`, and the leader, reading a report with nothing of the app in it, handed the node the held spec. A held assignment deploys only from no entry or a converged one, so the reconciler skipped it every cycle. The app ran nowhere for 51 minutes, until the soak's next step happened to be `relish rollback`, which cleared the failed mark and with it the hold. A failed rollout is meant to stop the cluster retrying the new spec, not to stop a node running the old one.
+
+The leader was already right: a node whose report shows nothing of the app is handed the previous spec, never the failed one. The node had to tell "a deploy that halted part-way" from "a share I lost". Both leave `Pending`; only the first leaves instances behind. So for a held assignment with a pending entry, the reconciler now asks the agent for its instances, and if none of the app is starting, running or unhealthy, it treats the share as a first placement again:
+
+```rust
+let lost = matches!(applied.get(&key), Some(AssignmentState::Pending))
+    && runs_no_instance_of(&cmd_tx, &key, io_timeout).await;
+if !held_assignment_applies(applied.get(&key), &spec, lost) {
+    continue; // the rollout hasn't reached this node yet
+}
+```
+
+`&&` short-circuits as in C, so the agent is asked only for a held app whose entry is pending, which is rare, and never in steady state. An agent that doesn't answer in time counts as "it may run something", so the node leaves the share alone rather than deploy over instances it can't see. `active_instances`, the count `retain_live_assignments` already made, moved into a function of its own so both questions use the same list of live states.
+
+`a_held_app_restarts_the_share_a_power_off_lost` runs the reconciler against a stand-in leader that holds `web` on v1 and an agent with nothing running, from a checkpoint that says the node had converged on v1, and checks that it deploys v1. It never deployed before the fix. `a_held_app_restarts_a_pending_share_with_nothing_running` starts from a pending entry instead, and `a_held_app_leaves_a_pending_share_that_still_runs` checks that one surviving instance still means "don't touch". On the leader's side, `a_node_that_lost_a_held_apps_share_is_handed_the_held_spec` in `src/cluster/placement_index.rs` checks that both nodes of an app whose v2 rollout failed are handed v1, held, including the one whose report shows nothing.
+
 Writing the test turned up one more thing. The first runs passed without the fix about half the time. A rolling redeploy starts ordinal 0's replacement and then retires `existing[0]`, but `existing` came from the supervisor's `HashMap` in no particular order, so the "first" old replica was sometimes `web-1`. The halt then left `web-0` and `web-g1-0` both claiming ordinal 0 and nothing at ordinal 1, which is wrong in its own way, and which happened to make the in-place check refuse. The worker now gets the old instances in ordinal order (`by_ordinal`, a `sort_by_cached_key` on the parsed ordinal), so a roll retires the old replica of the ordinal it has just replaced, and the test is deterministic.
 
 Four tests pin all this. `the_retry_of_a_partly_halted_roll_rolls_the_replica_it_left_behind` builds the halt for real, with a 1700m budget that fits v2's 700m replacement for ordinal 0 but not ordinal 1's after the old 0 retires, then retries v2 with room and checks both replicas run it. `a_partly_halted_roll_whose_share_grows_rolls_every_replica` grows the share to three after the same halt. Both fail every time with the outdated check switched off. `a_partly_halted_roll_whose_refused_replica_moves_retires_it_in_place` shrinks the share to {0} and checks the v2 replica is kept, not rolled. `a_restart_that_finds_a_halts_leftover_keeps_the_version_for_a_held_assignment` checks the restart case in `src/cluster/orchestrate.rs`, and failed before its fix. The review's three follow-ups have a test each: `after_a_restart_a_partly_halted_roll_whose_share_grows_still_rolls` adopts the halted node's records into a new agent and grows the share, `a_fresh_deploy_after_a_retirement_does_not_inherit_outdated_marks` retires the halted app, deploys it fresh and grows the share in place, and `a_rollout_that_stops_before_starting_keeps_the_previous_spec_recorded` spends the generation counter.
@@ -2175,3 +2252,33 @@ for chunk in ids.chunks(RETIREMENT_CONCURRENCY) {
 `join_all` polls every future in the chunk on the deploy task, the way `tokio::join!` polls two, so a chunk costs its slowest retirement, not the sum. Our first version used a stream's `buffered(16)`, which keeps all 16 slots busy instead of waiting for a whole chunk. It didn't compile, with "implementation of `FnOnce` is not general enough", pointing at the `tokio::spawn` that starts the deploy task. `tokio::spawn` needs a future that's `Send`, and the compiler has to prove that for every lifetime of the borrowed `id`. With the closure stored inside a stream adapter it can't, a known limit of today's trait solver. Chunks lose a little overlap and keep the borrow checker happy. Now 100 replicas cost seven waits, not a hundred. Why 16 and not all of them? Each waiting retirement asks through the agent loop every 500 ms, and each stop drives the runtime.
 
 A rolling step still retires one old instance at a time, on purpose: `max_unavailable` is what decides how many may be down at once, and the rollout already waits on it. Scale-down changed in one more way. One failure used to stop the loop, and the rest weren't touched. Now they've all been stopped by the time we see the failure, so the worker finishes the bookkeeping for every one that stopped, then reports the first failure (`a_failed_retirement_in_a_batch_leaves_the_others_retired`). `a_batch_of_retirements_waits_out_the_patience_once` retires six instances while the loop's side answers "pending" for ever. On the serial code it took 27 seconds of paused tokio time. Now it's one patience.
+
+### "I don't know" isn't "no"
+
+The 0.4.0 integration soak found one more way for a release to sink a rollout (#2710). It rolled a blue-green app back on a node that had booted two minutes earlier, after the harness cut power to the whole cluster. The green fleet came up healthy and took the traffic, and blue stopped. Then the finalisation, the one op that swaps the bookkeeping over, failed:
+
+```text
+rollout finalisation failed: cannot retire artifacts for default__soak-bluegreen-1:
+producer runtime inventory timed out; started replacements retained for cleanup
+```
+
+The release after the stop has to prove which launch held the old instance's address, so `confirm_producer_release` reads the runtime's launch inventory first. On the loop that read ends with the turn's deadline (#418). Every finalise turn on that node had already spent its 500 ms on journal writes and a firewall sync, so the read timed out before the runtime got a chance to answer. The journal's own meter says so: "runtime inventory 1 ms" in a turn that took 500.
+
+A timeout came back as `RetirementState`, the error for "this retirement can't go ahead". `finalise_rolling_deploy` deferred only `ProducerReleasePending` and `StillRunning`, so `?` failed the whole rollout. The orchestrator retried it, and a retry is a new deploy. The retained greens counted as instances to replace, so each attempt started another green fleet, retired the last one (taking traffic away from instances that served it; the ingress answered `502` 71 times meanwhile) and failed on the same timeout. When the run ended, the node held greens from three attempts, the newest still starting.
+
+But a read that ran out of time doesn't tell you anything about the launch. It's "I don't know", not "no". So `confirm_producer_release` now asks for the read in a form that keeps the two apart:
+
+```rust
+pub(super) enum InventoryRead {
+    Answered(Option<Vec<RuntimeLaunch>>),
+    TimedOut,
+}
+```
+
+and turns `TimedOut` into `ProducerReleasePending`, the same answer an unanswered leader gives. Every caller already knew what to do with that one. A rolling step asks again for up to five seconds and then defers. The pre-stop wait does the same and stops the instance anyway. Finalisation defers the retirement, and the rollout completes. The old instance stays stopped, withdrawn and owned, keeping its address, and the health tick's `drive_deferred_retirements` finishes the release in a later turn, one with time for the read.
+
+Could we have matched on the error's text instead, `reason.contains("timed out")`? It would have worked until somebody reworded the message. A variant is something the compiler checks. That's the same reason `Option<bool>` beat a pair of booleans above: the type says which questions have answers.
+
+What about an inventory that never answers? The rollout doesn't wait for it any more, so there's nothing for it to time out. The old instance stays a deferred retirement for as long as the runtime is wedged. That's an owned, stopped instance with its address held, which is exactly right: until something proves which launch held that address, reusing it is the bug the producer release exists to prevent.
+
+The tests are in `src/bun/agent/tests/finalise_inventory.rs`. `a_rollout_completes_when_the_runtime_inventory_answers_late` rolls a one-replica app, rolling and blue-green, with an inventory slower than the loop's patience. The rollout completes with one replacement started, the old instance is deferred with its port held, a second tick that times out changes nothing, and the tick after the inventory answers releases the port. `a_rollout_completes_and_keeps_owning_the_old_instance_while_the_inventory_never_answers` keeps the inventory slow throughout and checks that the rollout finishes within a bound, that it started one replacement, and that a later rollout doesn't count the deferred instance among those to replace. `a_rollout_with_a_prompt_inventory_retires_the_old_instance_at_once` is the control: a prompt inventory retires the old instance in the finalisation, as before. Both slow-inventory tests failed on the old code with the soak's error.

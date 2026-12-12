@@ -161,7 +161,8 @@ pub async fn handle_websocket_upgrade(
             _ = tokio::io::copy_bidirectional(&mut client_io, &mut backend_stream) => false,
         };
         if terminated {
-            // F08: a drain deadline ends the connection, so tell the client
+            // F08: a drain deadline ends the connection, or for a backend
+            // another node runs, its withdrawal here (#2712). Tell the client
             // why: Close with 1001 Going Away, so it reconnects rather than
             // reporting an error. The splice copies bytes, not frames, so if
             // the deadline fell in the middle of a backend frame the client

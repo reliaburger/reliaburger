@@ -6,7 +6,7 @@
 //! reads before approving is computed here, from what the cluster holds, so
 //! an agent can't describe a smaller change than the one it makes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -27,8 +27,8 @@ pub struct ProposalRequest {
     /// The namespace; `default` when absent. For `undo`, the original's.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// The app, for `scale`, `rollback`, `stop`, `delete`, `restart` and
-    /// `cancel_deploy`.
+    /// The app, for `scale`, `rollback`, `stop`, `delete`, `restart`,
+    /// `cancel_deploy` and `set_env`.
     #[serde(default)]
     pub app: Option<String>,
     /// The new replica count, for `scale`.
@@ -48,6 +48,14 @@ pub struct ProposalRequest {
     /// hold a fault with the same id.
     #[serde(default)]
     pub node: Option<String>,
+    /// For `set_env`, the keys to add or change, with their new values. A
+    /// value is read as a manifest's is: `ENC[AGE:...]` stays ciphertext.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(with = "BTreeMap<String, String>")]
+    pub set: BTreeMap<String, crate::config::EnvValue>,
+    /// For `set_env`, the keys to remove.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
     /// Why, in the author's words. At most 1 KiB; secrets are redacted and
     /// control characters removed.
     pub reason: String,
@@ -82,6 +90,8 @@ pub enum RequestKind {
     ClearFault,
     /// Undo an applied proposal.
     Undo,
+    /// Set or unset keys in an app's `env`.
+    SetEnv,
 }
 
 /// What the leader looked up for a request before building it: things the
@@ -94,6 +104,9 @@ pub struct BuildContext {
     pub history_target: Option<AppSpec>,
     /// For a `clear_fault`, the fault, as the nodes listed it.
     pub fault: Option<FaultTarget>,
+    /// The building node's `[security] spec_redaction`: what the diff
+    /// hides (#2861).
+    pub spec_redaction: crate::bun::spec_read::SpecRedaction,
 }
 
 /// The longest idempotency key, in bytes.
@@ -129,6 +142,7 @@ pub fn build_with_history(
     let context = BuildContext {
         history_target: history_target.cloned(),
         fault: None,
+        spec_redaction: Default::default(),
     };
     build_with_context(desired, request, author, now_unix_ms, fill, &context)
 }
@@ -160,6 +174,10 @@ pub fn build_with_context(
             || key.chars().any(char::is_control))
     {
         return invalid("an idempotency key is 1 to 128 bytes with no control characters");
+    }
+    if request.kind != RequestKind::SetEnv && !(request.set.is_empty() && request.unset.is_empty())
+    {
+        return invalid("`set` and `unset` go with set_env only");
     }
     if request.kind == RequestKind::ClearFault {
         let Some(fault) = context.fault.as_ref() else {
@@ -201,7 +219,7 @@ pub fn build_with_context(
                 desired,
                 one_app,
                 &app,
-                request.replicas,
+                request,
                 context.history_target.as_ref(),
                 now_unix_ms,
             )?;
@@ -216,7 +234,7 @@ pub fn build_with_context(
     }
     let reversibility = reversibility_of(kind, &changes);
     let blast_radius = blast_radius(desired, &changes);
-    let diff = field_diff(&changes);
+    let diff = field_diff(&changes, context.spec_redaction);
     let summary = summary(kind, &changes, &blast_radius, reversibility);
     let undo = UndoPlan {
         command: None,
@@ -406,7 +424,7 @@ fn one_app_change(
     desired: &DesiredState,
     kind: RequestKind,
     app: &AppId,
-    replicas: Option<u32>,
+    request: &ProposalRequest,
     history_target: Option<&AppSpec>,
     now_unix_ms: u64,
 ) -> Result<(ProposalKind, AppChange), ProposalRefusal> {
@@ -419,7 +437,7 @@ fn one_app_change(
     check_owned(desired, app)?;
     let (kind, after) = match kind {
         RequestKind::Scale => {
-            let Some(replicas) = replicas else {
+            let Some(replicas) = request.replicas else {
                 return invalid("a scale names the new count in `replicas`");
             };
             if let Some(refusal) = spec.scale_refusal(replicas) {
@@ -495,6 +513,13 @@ fn one_app_change(
                 AppRevision::new(Some(target), before.stopped),
             )
         }
+        RequestKind::SetEnv => {
+            let after = env_changed(app, spec, request)?;
+            (
+                ProposalKind::SetEnv,
+                AppRevision::new(Some(after), before.stopped),
+            )
+        }
         RequestKind::Apply | RequestKind::Undo | RequestKind::ClearFault => {
             return invalid("apply, undo and clear_fault don't name a single app");
         }
@@ -507,6 +532,42 @@ fn one_app_change(
             after,
         },
     ))
+}
+
+/// `spec` with a `set_env` request's change made to its env, checked as
+/// `relish set env` checks it (#2858): the limits on keys and values, and
+/// the `[redacted]` placeholder a spec read shows in place of a secret,
+/// which would overwrite the secret it stands for.
+fn env_changed(
+    app: &AppId,
+    mut spec: AppSpec,
+    request: &ProposalRequest,
+) -> Result<AppSpec, ProposalRefusal> {
+    let change = crate::config::env_change::EnvChange {
+        set: request.set.clone(),
+        unset: request.unset.clone(),
+    };
+    change.check().map_err(|error| ProposalRefusal::Invalid {
+        reason: error.to_string(),
+    })?;
+    change.apply_to(&mut spec);
+    refuse_placeholder(app, &spec)?;
+    Ok(spec)
+}
+
+/// Refuse a spec that holds the `[redacted]` placeholder a spec read shows
+/// in place of a secret, as `relish apply` refuses it: written back, it
+/// would replace the secret.
+fn refuse_placeholder(app: &AppId, spec: &AppSpec) -> Result<(), ProposalRefusal> {
+    let config = Config {
+        app: [(app.name.clone(), spec.clone())].into(),
+        ..Config::default()
+    };
+    config
+        .refuse_redaction_placeholders()
+        .map_err(|error| ProposalRefusal::Invalid {
+            reason: error.to_string(),
+        })
 }
 
 /// The spec cancelling `app`'s rollout goes back to: the newest one that
@@ -586,6 +647,11 @@ fn apply_changes(
         .validate()
         .map_err(|error| ProposalRefusal::Invalid {
             reason: format!("the config isn't valid: {error}"),
+        })?;
+    config
+        .refuse_redaction_placeholders()
+        .map_err(|error| ProposalRefusal::Invalid {
+            reason: error.to_string(),
         })?;
     let mut changes = Vec::new();
     for (name, spec) in &config.app {
@@ -745,9 +811,16 @@ pub fn blast_radius(desired: &DesiredState, changes: &[AppChange]) -> BlastRadiu
     radius
 }
 
-/// The field-by-field diff, through `relish diff`'s flattening, with every
-/// value redacted and a secret's shown as `(secret)`.
-fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
+/// The field-by-field diff, through `relish diff`'s flattening. The paths
+/// that changed come from the specs as they are; the values shown come
+/// from the same specs redacted by the spec read's rule under `mode`
+/// (#2861), so a secret in an env, a sidecar, an init container, a config
+/// file or a command never reaches the diff. A field whose value that rule
+/// hid reads `(secret)`.
+fn field_diff(
+    changes: &[AppChange],
+    mode: crate::bun::spec_read::SpecRedaction,
+) -> Vec<FieldChange> {
     let mut diff = Vec::new();
     for change in changes {
         let app = change.app.to_string();
@@ -766,22 +839,20 @@ fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
                 to: None,
             }),
             (Some(old), Some(new)) => {
+                let old_shown = RedactedSpec::new(old, mode);
+                let new_shown = RedactedSpec::new(new, mode);
                 for field in crate::relish::diff::diff_app_specs(old, new) {
-                    let secret = secret_field(old, &field.path) || secret_field(new, &field.path);
-                    let shown = |value: Option<String>| {
-                        value.map(|value| {
-                            if secret {
-                                "(secret)".to_string()
-                            } else {
-                                crate::redact::redact_secrets(&value)
-                            }
-                        })
-                    };
                     diff.push(FieldChange {
                         app: app.clone(),
+                        from: field
+                            .old
+                            .as_ref()
+                            .and_then(|_| old_shown.value(&field.path)),
+                        to: field
+                            .new
+                            .as_ref()
+                            .and_then(|_| new_shown.value(&field.path)),
                         field: field.path,
-                        from: shown(field.old),
-                        to: shown(field.new),
                     });
                 }
             }
@@ -799,15 +870,39 @@ fn field_diff(changes: &[AppChange]) -> Vec<FieldChange> {
     diff
 }
 
-/// Whether `path` is an environment variable whose value is a secret.
-fn secret_field(spec: &AppSpec, path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("env.") else {
-        return false;
-    };
-    let key = rest.split('.').next().unwrap_or(rest);
-    spec.env
-        .get(key)
-        .is_some_and(|value| !matches!(value, crate::config::types::EnvValue::Plain(_)))
+/// One spec redacted by the spec read's rule, flattened the way `relish
+/// diff` flattens it, with the fields the rule hid.
+struct RedactedSpec {
+    flat: std::collections::BTreeMap<String, String>,
+    hidden: BTreeSet<String>,
+}
+
+impl RedactedSpec {
+    fn new(spec: &AppSpec, mode: crate::bun::spec_read::SpecRedaction) -> Self {
+        let mut redactions = crate::bun::spec_read::Redactions::default();
+        let redacted = crate::bun::spec_read::redact_spec(spec, "spec", mode, &mut redactions);
+        let hidden = redactions
+            .paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("spec.").map(str::to_string))
+            .collect();
+        Self {
+            flat: crate::relish::diff::flatten_spec(&redacted),
+            hidden,
+        }
+    }
+
+    /// The value shown for `path`: `(secret)` when the rule hid it,
+    /// otherwise the redacted spec's value with any secret the text rules
+    /// still recognise taken out.
+    fn value(&self, path: &str) -> Option<String> {
+        if self.hidden.contains(path) {
+            return Some("(secret)".to_string());
+        }
+        self.flat
+            .get(path)
+            .map(|value| crate::redact::redact_secrets(value))
+    }
 }
 
 /// How a summary names each end of a change between two specs, `before`
@@ -888,6 +983,7 @@ fn summary(
                 first.app
             )
         }
+        ProposalKind::SetEnv => env_summary(first),
         // `clear_fault_proposal` writes a fault's summary; it changes no app.
         ProposalKind::ClearFault => format!("Clear a fault on {}.", first.app),
         ProposalKind::Apply => {
@@ -965,6 +1061,40 @@ fn summary(
         lines.push(format!("Unknown: {unknown}."));
     }
     lines
+}
+
+/// "Change the environment of shop/web: set POOL_SIZE; unset DEBUG.", from
+/// the specs, naming keys only: a value may be a secret.
+fn env_summary(change: &AppChange) -> String {
+    let env = |end: &AppRevision| {
+        end.spec
+            .as_deref()
+            .map(|spec| spec.env.clone())
+            .unwrap_or_default()
+    };
+    let (before, after) = (env(&change.before), env(&change.after));
+    let set: Vec<&str> = after
+        .iter()
+        .filter(|(key, value)| before.get(*key) != Some(value))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let unset: Vec<&str> = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .map(String::as_str)
+        .collect();
+    let mut parts = Vec::new();
+    if !set.is_empty() {
+        parts.push(format!("set {}", set.join(", ")));
+    }
+    if !unset.is_empty() {
+        parts.push(format!("unset {}", unset.join(", ")));
+    }
+    format!(
+        "Change the environment of {}: {}.",
+        change.app,
+        parts.join("; ")
+    )
 }
 
 /// "starts 2 instances", with what the scheduler's dry run said about
@@ -1098,6 +1228,7 @@ fn undo_effect(kind: ProposalKind, changes: &[AppChange], reversibility: Reversi
             ends_of(first).0
         ),
         ProposalKind::ClearFault => "a cleared fault can't be put back".to_string(),
+        ProposalKind::SetEnv => format!("puts {}'s environment back as it was", first.app.name),
         ProposalKind::Undo { of } => format!("puts proposal {of}'s change back"),
     };
     match reversibility {

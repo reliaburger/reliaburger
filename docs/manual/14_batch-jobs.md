@@ -106,7 +106,11 @@ skips new occurrences even when overlap is allowed. When every active-run slot
 is taken, reserved headroom included, the occurrence is skipped rather than
 lost: the cursor advances, the definition records `skipped: capacity` with the
 minute and a running count, and the leader emits one `job-skipped` event.
-`relish jobs` shows the latest skip beside the schedule.
+An occurrence held back by an earlier run is recorded the same way, naming
+that run: `skipped: run 33 still active` under `forbid`, or `skipped: run 33
+has an unknown outcome` until you acknowledge it. The leader logs each skip
+and emits a `job-skipped` event for it too, so a stuck run can't stop a
+schedule unseen. `relish jobs` shows the latest skip beside the schedule.
 
 The schedule dialect is the one Kubernetes CronJob uses:
 
@@ -155,6 +159,10 @@ worker's reusable runtime slot. `relish apps --instances` reports a live singlet
 indexed batches stay in summary views. Select `--instance run-ID` when several
 retained runs share a logical name. Live logs follow the owning worker and
 completed singleton output remains bounded by the task-output retention policy.
+A singleton reports its outcome once its task exits, whatever its log stream
+does: the stream gets five seconds after the attempt ends to forward its last
+lines, then the attempt stops it. The run's captured output is complete either
+way.
 Apps, reusable job definitions and retained job runs cannot share the same name
 and namespace across workload kinds. Delete the definition and wait for its run
 receipts to be pruned before reusing that identity for an app.
@@ -603,10 +611,18 @@ retire when their command ends, and no new attempt or executor starts into the
 claimed room. Its placement reconciler retries every five seconds, and the
 replica starts as soon as the room is free. Running attempts are never stopped.
 
+A rolling or blue-green replacement gets the same treatment. When job work
+holds the room for the next replacement, the node claims that one
+replacement's request and the rollout waits, saying `waiting for job work on
+this node to make room for ...`, instead of rolling back. It goes on as soon as
+the room is free. If job work doesn't give it back within the minute, the
+rollout rolls back as before, and its error ends `job work on this node did not
+give back the room within 60s`. Cancelling the deploy drops the claim.
+
 If job work can't free enough (other apps hold the room, or the claim lapses
 after a minute), the agent reports the refusal and the leader moves the
 replica to another node; that node won't claim for the same app again for five
-minutes. The same report covers a replica that loses the race: jobs taking a
+minutes. A rollout that other apps leave no room for rolls back at once. The same report covers a replica that loses the race: jobs taking a
 node's room between the leader placing it and the node starting it. Capacity a
 job held returns to the budget only once its attempt has positively retired.
 
@@ -789,8 +805,8 @@ after old executors retire at startup. Losing the source binding stops its
 original runtime owner.
 
 Local packing is non-preemptive. Existing applications have reserved requests;
-rolling replacements also need free capacity. A refused new replica makes job
-work yield its room at the next task boundary (see "Apps and jobs share each
+rolling replacements also need free capacity. A refused new replica or rolling
+replacement makes job work yield its room at the next task boundary (see "Apps and jobs share each
 node"), but nothing running is stopped for it, and there's no DRF tenant
 fairness. Batch admission uses FIFO waiting so smaller tasks cannot repeatedly overtake
 a larger waiting request. This can leave capacity idle behind a large request. Reserve service capacity and allow

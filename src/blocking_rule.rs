@@ -122,6 +122,11 @@ const BLOCKING_HELPERS: &[&str] = &[
     "reclaim_ingested",
     "atomic_write",
     "write_checkpoint",
+    // The upgrade manager's synchronous reads of its marker and history
+    // (#2915); async code calls `status`, `reverted_upgrade_ids` and
+    // `upgrade_in_flight_off_runtime`, which read on the blocking pool.
+    "status_blocking",
+    "upgrade_in_flight",
 ];
 
 /// Reads on a handle the async code already holds (#2565). Only in async
@@ -1680,6 +1685,32 @@ fn the_rule_sees_through_use_aliases_and_borrowed_names() {
     assert!(found_in("src/bun/other.rs", importer).is_empty());
     let parent = "async fn go(path: &Path) { super::blocking(move || std::fs::read(path)).await; }";
     assert!(found_in("src/bun/reusable_executor/pool/child.rs", parent).is_empty());
+}
+
+/// The upgrade manager's synchronous status reads are flagged in async
+/// code by name, since the rule can't know a method's receiver; the async
+/// versions pass (#2915).
+#[test]
+fn the_rule_flags_the_upgrade_managers_sync_reads_in_async_code() {
+    let source = r#"
+        async fn answer(manager: Arc<UpgradeManager>) {
+            manager.status_blocking();
+            manager.upgrade_in_flight();
+            manager.status().await;
+            manager.reverted_upgrade_ids().await;
+            manager.upgrade_in_flight_off_runtime().await;
+        }
+        fn sync_code(manager: &UpgradeManager) {
+            manager.status_blocking();
+        }
+    "#;
+    assert_eq!(
+        found_in("src/bun/x.rs", source),
+        pairs(&[
+            ("answer", ".status_blocking()"),
+            ("answer", ".upgrade_in_flight()"),
+        ])
+    );
 }
 
 /// A sync function that does blocking I/O makes every caller blocking,

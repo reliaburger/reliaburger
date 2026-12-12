@@ -1682,6 +1682,7 @@ mod tests {
     fn build_node_list_uses_advertised_addresses_overrides_and_roles() {
         let nodes = vec![
             crate::bun::agent::NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: "n1".to_string(),
                 address: "10.0.0.1:9443".to_string(),
                 api_address: None,
@@ -1692,6 +1693,7 @@ mod tests {
                 labels: Default::default(),
             },
             crate::bun::agent::NodeStatus {
+                unreachable_since_unix_ms: None,
                 node_id: "n2".to_string(),
                 address: "[2001:db8::2]:9443".to_string(),
                 api_address: Some("[2001:db8::2]:19443".parse().unwrap()),
@@ -1822,6 +1824,7 @@ mod tests {
 
     fn member(node_id: &str, gossip: &str) -> crate::bun::agent::NodeStatus {
         crate::bun::agent::NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: node_id.to_string(),
             address: gossip.to_string(),
             api_address: None,

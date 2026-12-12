@@ -136,6 +136,24 @@ fn narrow_why(whole: usize, ceiling: usize) -> String {
 /// `--max-bytes`; a trimmed answer suggests running it again with a bigger
 /// budget. A budget below [`MIN_MAX_BYTES`] counts as [`MIN_MAX_BYTES`].
 pub fn render<T: Serialize>(envelope: &Envelope<T>, max_bytes: usize, rerun: &str) -> Rendered {
+    render_expendable(envelope, max_bytes, rerun, &[])
+}
+
+/// [`render`], where `expendable` names arrays in `data`, as JSON Pointers
+/// such as `/timeline/items`, that the command can lose from the back
+/// without the answer being incomplete: `relish agent context`'s oldest
+/// events, which `relish agent timeline` has.
+///
+/// When cutting only those makes the answer fit, it fits that way, with a
+/// warning per cut and no step offering a bigger budget. A small model
+/// takes that offer as a to-do item, and the rerun would only add old
+/// events (#2828). Otherwise it trims as [`render`] does.
+pub fn render_expendable<T: Serialize>(
+    envelope: &Envelope<T>,
+    max_bytes: usize,
+    rerun: &str,
+    expendable: &[&str],
+) -> Rendered {
     let max_bytes = max_bytes.max(MIN_MAX_BYTES);
     let value = match serde_json::to_value(envelope) {
         Ok(value) => value,
@@ -155,7 +173,8 @@ pub fn render<T: Serialize>(envelope: &Envelope<T>, max_bytes: usize, rerun: &st
         };
     }
     let trimmed = match envelope.exit_status() {
-        ExitStatus::Answered => trim_answer(value, max_bytes, whole, rerun),
+        ExitStatus::Answered => trim_expendable(&value, max_bytes, expendable)
+            .or_else(|| trim_answer(value, max_bytes, whole, rerun)),
         _ => trim_failure(value, max_bytes),
     };
     match trimmed {
@@ -282,6 +301,56 @@ fn trim_answer(value: Value, max_bytes: usize, whole: usize, rerun: &str) -> Opt
         } else {
             return None;
         }
+    }
+}
+
+/// Cut only the `expendable` arrays in an answer's `data`, from the back,
+/// until the envelope fits; `None` when that isn't enough, or when there's
+/// nothing expendable. The envelope's own `next` and warnings stay whole,
+/// and a warning names each cut.
+fn trim_expendable(value: &Value, max_bytes: usize, expendable: &[&str]) -> Option<Value> {
+    if expendable.is_empty() {
+        return None;
+    }
+    let mut value = value.clone();
+    let Value::Object(top) = &mut value else {
+        return None;
+    };
+    let mut data = top.remove("data").unwrap_or(Value::Null);
+    let own_warnings = take_array(top, "warnings");
+    top.insert("truncated".to_string(), Value::Bool(true));
+    let mut cuts: Vec<Cut> = Vec::new();
+    loop {
+        let mut shell = top.clone();
+        let mut warnings = own_warnings.clone();
+        warnings.extend(cut_notes(&cuts, &data).into_iter().map(Value::String));
+        shell.insert("warnings".to_string(), Value::Array(warnings));
+        shell.insert("data".to_string(), Value::Null);
+        let mut shell = Value::Object(shell);
+        let size = line_length(&shell) - "null".len() + json_length(&data);
+        if size <= max_bytes {
+            shell["data"] = data;
+            return Some(shell);
+        }
+        let excess = size - max_bytes;
+        let pointer = expendable
+            .iter()
+            .filter(|pointer| {
+                matches!(data.pointer(pointer), Some(Value::Array(items)) if !items.is_empty())
+            })
+            .max_by_key(|pointer| data.pointer(pointer).map(json_length))?;
+        let Some(Value::Array(items)) = data.pointer_mut(pointer) else {
+            return None;
+        };
+        let original = items.len();
+        let mut removed = 0;
+        while removed < excess {
+            let Some(last) = items.pop() else {
+                break;
+            };
+            removed += json_length(&last) + 1;
+        }
+        record_cut(&mut cuts, (*pointer).to_string(), original, CutKind::Items);
     }
 }
 
@@ -595,6 +664,75 @@ mod tests {
             "{hint}"
         );
         assert_eq!(hint["read_only"], json!(true));
+    }
+
+    /// `relish agent context`'s oldest events are expendable: a rerun
+    /// with a bigger budget would only add old events, and a small model
+    /// takes the offer as a to-do item (#2828). The cut is still named.
+    #[test]
+    fn cutting_only_expendable_items_offers_no_bigger_budget() {
+        let events: Vec<Value> = (0..200)
+            .map(|index| json!({"event": format!("event-{index:03}")}))
+            .collect();
+        let envelope = answered(json!({"critical": ["crashloop"], "timeline": {"items": events}}))
+            .with_next(NextStep {
+                run: "relish agent logs web --tail 20".to_string(),
+                why: "the app's last lines".to_string(),
+                read_only: true,
+            });
+        let text = render_expendable(
+            &envelope,
+            2048,
+            "relish agent context",
+            &["/timeline/items"],
+        )
+        .json;
+        assert!(text.len() <= 2048, "{} bytes", text.len());
+        let value = parse(&text);
+        assert_eq!(value["truncated"], json!(true));
+        assert_eq!(value["data"]["critical"], json!(["crashloop"]));
+        let kept = value["data"]["timeline"]["items"].as_array().unwrap();
+        assert!(!kept.is_empty(), "keeps the newest that fit");
+        assert_eq!(kept[0]["event"], json!("event-000"));
+        let runs: Vec<&str> = value["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["run"].as_str().unwrap())
+            .collect();
+        assert_eq!(runs, vec!["relish agent logs web --tail 20"]);
+        let note = format!("/data/timeline/items: kept {} of 200 items", kept.len());
+        assert!(
+            value["warnings"].as_array().unwrap().contains(&json!(note)),
+            "{}",
+            value["warnings"]
+        );
+    }
+
+    /// When cutting the expendable arrays isn't enough, the answer is
+    /// trimmed as any other, and offers the bigger budget.
+    #[test]
+    fn cutting_more_than_expendable_items_still_offers_a_bigger_budget() {
+        let findings: Vec<Value> = (0..200)
+            .map(|index| json!({"finding": format!("finding-{index:03}")}))
+            .collect();
+        let envelope = answered(json!({"critical": findings, "timeline": {"items": [1, 2, 3]}}));
+        let text = render_expendable(
+            &envelope,
+            2048,
+            "relish agent context",
+            &["/timeline/items"],
+        )
+        .json;
+        let value = parse(&text);
+        assert!(
+            value["next"][0]["run"]
+                .as_str()
+                .unwrap()
+                .starts_with("relish agent context --max-bytes "),
+            "{}",
+            value["next"]
+        );
     }
 
     #[test]

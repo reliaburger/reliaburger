@@ -407,6 +407,7 @@ pub struct FakeRunner {
     running: AtomicU32,
     peak: AtomicU32,
     attempts: AtomicU64,
+    gate: Option<Arc<Semaphore>>,
 }
 
 impl FakeRunner {
@@ -421,7 +422,16 @@ impl FakeRunner {
             running: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             attempts: AtomicU64::new(0),
+            gate: None,
         }
+    }
+
+    /// Hold every attempt until `gate` gives it a permit, which it keeps,
+    /// so a test decides how many attempts may finish however fast or slow
+    /// the host is. Cancellation still ends an attempt waiting at the gate.
+    pub fn with_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// A fake where every attempt succeeds at once.
@@ -450,7 +460,22 @@ impl TaskRunner for FakeRunner {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
-        let outcome = if self.delay.is_zero() {
+        let admitted = match &self.gate {
+            None => true,
+            Some(gate) => tokio::select! {
+                permit = gate.acquire() => {
+                    // A closed gate lets everything through.
+                    if let Ok(permit) = permit {
+                        permit.forget();
+                    }
+                    true
+                }
+                () = cancel.cancelled() => false,
+            },
+        };
+        let outcome = if !admitted {
+            AttemptOutcome::Cancelled
+        } else if self.delay.is_zero() {
             // Yield once so concurrent attempts really overlap.
             tokio::task::yield_now().await;
             (self.outcome)(task)
@@ -1746,6 +1771,24 @@ mod tests {
                 .succeeded()
         );
         assert_eq!(runner.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_gated_fake_runner_finishes_one_attempt_per_permit() {
+        let gate = Arc::new(Semaphore::new(1));
+        let runner = FakeRunner::new(Duration::ZERO, |_| AttemptOutcome::Exited { code: 0 })
+            .with_gate(gate.clone());
+        let task = invocation("/unused", &[]);
+        let cancel = CancellationToken::new();
+        let first = runner.run(&task, Duration::from_secs(1), &cancel).await;
+        assert!(first.outcome.succeeded());
+        // No permit left: the next attempt waits until it's cancelled.
+        let held = runner.run(&task, Duration::from_secs(1), &cancel);
+        tokio::pin!(held);
+        assert!(futures_util::poll!(held.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(matches!(held.await.outcome, AttemptOutcome::Cancelled));
+        assert_eq!(gate.available_permits(), 0);
     }
 
     // -- M3.2: the pool --------------------------------------------------

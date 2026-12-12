@@ -1,0 +1,55 @@
+# The long forms of ports, volumes and deploy, and the smaller keys that
+# map one to one.
+services:
+  app:
+    image: registry.example.com/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    entrypoint: /docker-entrypoint.sh --config "/etc/app/app config.yaml"
+    working_dir: /srv/app
+    user: "1000:1000"
+    stop_signal: SIGINT
+    stop_grace_period: 1m30s
+    ports:
+      - target: 8443
+        published: "443"
+        protocol: tcp
+        mode: host
+      - name: metrics
+        target: 9090
+    volumes:
+      - type: volume
+        source: appdata
+        target: /var/lib/app
+        volume:
+          nocopy: true
+      - type: bind
+        source: ./certs
+        target: /etc/app/certs
+        read_only: true
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 64m
+      - /var/cache/app
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+      update_config:
+        parallelism: 1
+
+  agent:
+    image: ghcr.io/example/node-agent:1
+    user: nobody
+    deploy:
+      mode: global
+    restart: on-failure:3
+
+volumes:
+  appdata:
+    driver: local
+    driver_opts:
+      type: nfs
+      o: addr=10.0.0.5,rw
+      device: ":/exports/app"

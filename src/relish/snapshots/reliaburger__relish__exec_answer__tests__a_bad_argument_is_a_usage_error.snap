@@ -1,0 +1,22 @@
+---
+source: src/relish/exec_answer.rs
+expression: envelope
+---
+{
+  "schema": "relish.agent/v1",
+  "command": "exec",
+  "ok": false,
+  "relish": {
+    "version": "0.3.6",
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "dirty": null,
+    "source_digest": null
+  },
+  "error": {
+    "code": "usage",
+    "message": "invalid app name \"Web App\": a name is a lowercase DNS label of 1–63 bytes, with letters or digits at both ends and only letters, digits or hyphens within",
+    "endpoint": null,
+    "status": null,
+    "hint": null
+  }
+}

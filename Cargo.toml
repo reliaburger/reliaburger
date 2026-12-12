@@ -1,6 +1,6 @@
 [package]
 name = "reliaburger"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
@@ -39,6 +39,9 @@ schemars = "1"
 # over stdio only. No HTTP transport feature, so there's no listener to open.
 rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io"] }
 yaml_serde = "0.10"
+# Splits a Compose `command: npm run worker` the way a shell would (#2110);
+# already in the lock file.
+shlex = "2"
 semver = "1"
 thiserror = "2"
 tempfile = "3"

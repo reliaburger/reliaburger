@@ -82,6 +82,12 @@ pub enum RestartCause {
     /// stopped and then marked failed, not restarted: a probe aimed at the
     /// wrong path or port fails the same way every time.
     NeverHealthy,
+    /// It never passed its health check during its startup grace while it
+    /// still had no workload identity, because the leader couldn't sign its
+    /// CSR. An app that waits for its certificate before it serves its
+    /// health check can't pass one until then, so it is restarted under its
+    /// restart policy, not failed, while the identity is retried (#2756).
+    IdentityMissing,
 }
 
 /// The decision a restart records: `rule`, the instance, which attempt this

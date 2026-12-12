@@ -140,6 +140,43 @@ mod tests {
         }
     }
 
+    /// #2755: a node's `/v1/exec` only runs in that node's own instances,
+    /// so a case that execs straight through its entry client passes only
+    /// while the scheduler puts the app on the entry node. The volume cases
+    /// were fixed for this, and the firewall probe still did it. Cases go
+    /// through `exec_in_workload`, or `node_running` and `exec_on_node`.
+    #[test]
+    fn no_case_execs_through_the_entry_client() {
+        let sources = [
+            (
+                "cluster_coordination",
+                include_str!("cluster_coordination.rs"),
+            ),
+            ("deployments", include_str!("deployments.rs")),
+            ("firewall", include_str!("firewall.rs")),
+            ("health_checks", include_str!("health_checks.rs")),
+            ("image_registry", include_str!("image_registry.rs")),
+            ("ingress", include_str!("ingress.rs")),
+            ("jobs", include_str!("jobs.rs")),
+            ("process_workloads", include_str!("process_workloads.rs")),
+            ("scheduling", include_str!("scheduling.rs")),
+            ("secrets_config", include_str!("secrets_config.rs")),
+            ("service_discovery", include_str!("service_discovery.rs")),
+            ("volumes", include_str!("volumes.rs")),
+            ("workload_identity", include_str!("workload_identity.rs")),
+        ];
+        for (group, source) in sources {
+            let cases = source.split("#[cfg(test)]").next().unwrap_or(source);
+            let compact: String = cases.chars().filter(|c| !c.is_whitespace()).collect();
+            for call in [".client.exec(", ".client.exec_with_timeout("] {
+                assert!(
+                    !compact.contains(call),
+                    "a {group} case calls `{call}` on its entry client"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_catalogue_is_the_expected_size() {
         // All thirteen groups, three cases each, and the firewall's

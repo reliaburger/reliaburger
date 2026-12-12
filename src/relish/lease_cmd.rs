@@ -90,8 +90,9 @@ fn target_of(target: &TargetArgs) -> Result<crate::proposal::lease::LeaseTarget,
     })
 }
 
-/// The API's own sentence for a refused lease write, not its JSON.
-fn plain_error(error: RelishError) -> RelishError {
+/// The API's own sentence for a refused write (a lease, an exec), not its
+/// JSON. Any other error comes back unchanged.
+pub(crate) fn plain_error(error: RelishError) -> RelishError {
     let RelishError::ApiError { status, body } = &error else {
         return error;
     };

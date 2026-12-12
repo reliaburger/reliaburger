@@ -2127,18 +2127,13 @@ mod tests {
         // "in flight" and planned nothing, so the third node never joined.
         use crate::council::log_store::MemLogStore;
         use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
-        let fast = CouncilConfig {
-            heartbeat_interval_ms: 50,
-            election_timeout_min_ms: 200,
-            election_timeout_max_ms: 400,
-            ..CouncilConfig::default()
-        };
+        let config = stable_council_config();
         let router = InMemoryRaftRouter::new();
         let mut nodes = Vec::new();
         for id in 1..=2 {
             let council = CouncilNode::new(
                 id,
-                fast.clone(),
+                config.clone(),
                 InMemoryRaftNetworkFactory::new(id, router.clone()),
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2166,7 +2161,7 @@ mod tests {
         .await;
         assert!(abandoned.is_err(), "the promotion should still be pending");
         router.heal().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while nodes[0].unfinished_membership_change().is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2206,13 +2201,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciler_grows_onto_slow_learners_without_timing_out() {
+    async fn reconciler_grows_onto_slow_learners_without_waiting_for_their_catch_up() {
         // #779: on a slow disk, a new learner's catch-up takes as long as its
         // log gap needs. The reconciler waited for it inside its bounded
         // operation, so every add timed out. Each operation is now a few
-        // commits; the catch-up runs between ticks, and promotion waits for it.
+        // commits; the catch-up runs between ticks, and promotion waits for
+        // it.
+        //
+        // #2801: this test used to check that each operation finished inside
+        // a 1 s bound, which a starved host broke without any bug. It now
+        // checks the order of events instead: when the tick that adds a
+        // learner returns, that learner is still further behind than
+        // openraft's blocking add would wait for. An add that waited for the
+        // catch-up can't return that early, however fast or slow the host.
         use crate::council::log_store::MemLogStore;
         use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+
+        // Long enough for a host that is only starved, short enough to fail
+        // a hung reconciler with a message of its own before nextest's 60 s
+        // limit ends the test.
+        const HANG_GUARD: Duration = Duration::from_secs(50);
+        const GAP: u64 = 8_000;
 
         let router = InMemoryRaftRouter::new();
         let names = ["node-1", "node-2", "node-3"];
@@ -2221,19 +2230,14 @@ mod tests {
             let id = raft_id_from_name(name);
             let log_store = MemLogStore::new();
             if name != "node-1" {
-                // 8,000 entries at half a millisecond each: four seconds to
-                // catch up, 1.5 s of it before the learner is within
-                // openraft's 5,000-entry `replication_lag_threshold`.
+                // Half a millisecond per entry: at least four seconds to
+                // replay the gap, however fast the host, and at least 1.5 s
+                // before the learner is within openraft's catch-up threshold.
                 log_store.slow_entry_writes(Duration::from_micros(500));
             }
             let node = CouncilNode::new(
                 id,
-                CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    ..CouncilConfig::default()
-                },
+                stable_council_config(),
                 InMemoryRaftNetworkFactory::new(id, router.clone()),
                 log_store,
                 CouncilStateMachine::new(),
@@ -2250,19 +2254,30 @@ mod tests {
             .initialize(BTreeMap::from([(self_id, self_info.clone())]))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !nodes[0].is_leader().await {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .unwrap();
-        for _ in 0..8_000 {
-            nodes[0]
-                .write(crate::council::RaftRequest::Noop)
-                .await
-                .unwrap();
+        .expect("node-1 never led its own council");
+        // A hundred writes at a time, so a slow host spends its time on the
+        // catch-up under test, not on building the gap one commit at a time.
+        for _ in 0..GAP / 100 {
+            let writes = (0..100).map(|_| nodes[0].write(crate::council::RaftRequest::Noop));
+            for written in futures_util::future::join_all(writes).await {
+                written.unwrap();
+            }
         }
+        let leader_log = nodes[0].metrics().borrow().last_log_index.unwrap_or(0);
+        // openraft's blocking `add_learner` returns once the learner trails
+        // the leader by at most this many entries; the council doesn't change
+        // it.
+        let caught_up_lag = openraft::Config::default().replication_lag_threshold;
+        assert!(
+            leader_log > GAP && GAP > caught_up_lag,
+            "the gap must be wider than a blocking add's catch-up threshold"
+        );
 
         let now = Instant::now();
         let mut peer_a = snap("node-2", 9445, now);
@@ -2272,49 +2287,81 @@ mod tests {
         let (_membership_tx, mut membership_rx) = watch::channel(vec![peer_a, peer_b]);
 
         let mut config = fast_reconciler_config();
-        config.op_timeout = Duration::from_secs(1);
+        // The bound mustn't cut a waiting add short: an add that waited for
+        // the catch-up has to show up as a learner that caught up, not as a
+        // timeout that hid it.
+        config.op_timeout = HANG_GUARD;
         config.selection.max_promotion_lag = 8;
         let mut tracker = HealthTracker::default();
         let mut deposition_throttle = DepositionThrottle::default();
         let mut candidates = ReconcilerCandidates::default();
         let no_pressure = BTreeSet::new();
         let expected: BTreeSet<u64> = names.iter().map(|n| raft_id_from_name(n)).collect();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let started = tokio::time::Instant::now();
-            reconcile_council_once(
-                &nodes[0],
-                &mut membership_rx,
-                1,
-                self_id,
-                &self_info,
-                &config,
-                &mut tracker,
-                &mut deposition_throttle,
-                &mut candidates,
-                &no_pressure,
-            )
-            .await;
-            assert!(
-                started.elapsed() < config.op_timeout,
-                "a reconciler operation ran into its bound"
-            );
+        // Each learner, with how far its log matched the leader's when a
+        // tick first returned with it in the membership.
+        let mut matched_when_added: BTreeMap<u64, u64> = BTreeMap::new();
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                reconcile_council_once(
+                    &nodes[0],
+                    &mut membership_rx,
+                    1,
+                    self_id,
+                    &self_info,
+                    &config,
+                    &mut tracker,
+                    &mut deposition_throttle,
+                    &mut candidates,
+                    &no_pressure,
+                )
+                .await;
 
-            let voters: BTreeSet<u64> = nodes[0]
-                .metrics()
-                .borrow()
-                .membership_config
-                .membership()
-                .voter_ids()
-                .collect();
-            if voters == expected {
-                break;
+                // Copy everything out of one borrow before the next
+                // statement takes another (#1273).
+                let (members, voters, replication) = {
+                    let metrics = nodes[0].metrics().borrow().clone();
+                    let membership = metrics.membership_config.membership();
+                    (
+                        membership
+                            .nodes()
+                            .map(|(id, _)| *id)
+                            .collect::<BTreeSet<u64>>(),
+                        membership.voter_ids().collect::<BTreeSet<u64>>(),
+                        metrics.replication.clone().unwrap_or_default(),
+                    )
+                };
+                // A learner counts as added at the first tick after which
+                // the leader's metrics show it, at most one tick late.
+                for added in members.into_iter().filter(|id| *id != self_id) {
+                    matched_when_added.entry(added).or_insert_with(|| {
+                        replication
+                            .get(&added)
+                            .copied()
+                            .flatten()
+                            .map_or(0, |log_id| log_id.index)
+                    });
+                }
+                if voters == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        })
+        .await
+        .expect("the council did not grow to 3 voters");
+
+        let learners: BTreeSet<u64> = matched_when_added.keys().copied().collect();
+        let expected_learners: BTreeSet<u64> = ["node-2", "node-3"]
+            .iter()
+            .map(|n| raft_id_from_name(n))
+            .collect();
+        assert_eq!(learners, expected_learners, "each peer joined as a learner");
+        for (learner, matched) in &matched_when_added {
             assert!(
-                tokio::time::Instant::now() < deadline,
-                "council did not grow to 3 voters; got {voters:?}"
+                leader_log.saturating_sub(*matched) > caught_up_lag,
+                "adding learner {learner} returned with its log at {matched} of \
+                 {leader_log}: the add waited for the catch-up"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         for node in &nodes {
             node.shutdown().await.unwrap();
@@ -2466,6 +2513,21 @@ mod tests {
         assert_eq!(peer.info.addr, "127.0.0.1:9446".parse().unwrap());
     }
 
+    /// Raft timings for a council these tests only need as a stable
+    /// leader. A heartbeat starved for a few hundred milliseconds on a busy
+    /// or instrumented host would end a 200 ms election timeout and depose
+    /// the leader the test took once; one to two seconds leaves room for
+    /// that (#2801). Snapshots keep their defaults, so a learner catches up
+    /// from the log, as the slow-learner test needs.
+    fn stable_council_config() -> CouncilConfig {
+        CouncilConfig {
+            heartbeat_interval_ms: 50,
+            election_timeout_min_ms: 1000,
+            election_timeout_max_ms: 2000,
+            ..CouncilConfig::default()
+        }
+    }
+
     /// Reconciler config with zero hysteresis so in-memory growth tests run
     /// fast; the windows themselves are covered by the planner unit tests.
     fn fast_reconciler_config() -> CouncilReconcilerConfig {
@@ -2494,13 +2556,7 @@ mod tests {
             let network = InMemoryRaftNetworkFactory::new(id, router.clone());
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 network,
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2584,13 +2640,7 @@ mod tests {
             let network = InMemoryRaftNetworkFactory::new(id, router.clone());
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 network,
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2688,13 +2738,7 @@ mod tests {
             let network = InMemoryRaftNetworkFactory::new(id, router.clone());
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 network,
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2903,13 +2947,7 @@ mod tests {
             let id = raft_id_from_name(name);
             let node = CouncilNode::new(
                 id,
-                crate::council::types::CouncilConfig {
-                    heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 200,
-                    election_timeout_max_ms: 400,
-                    snapshot_threshold: 100,
-                    max_in_snapshot_log_to_keep: 50,
-                },
+                stable_council_config(),
                 InMemoryRaftNetworkFactory::new(id, router.clone()),
                 MemLogStore::new(),
                 CouncilStateMachine::new(),
@@ -2922,7 +2960,7 @@ mod tests {
             nodes.push(node);
         }
         nodes[0].initialize(members).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(index) = nodes.iter().position(|node| {
                 let metrics = node.raft().metrics().borrow().clone();

@@ -529,6 +529,7 @@ mod tests {
             },
             cpu_percent: None,
             memory_bytes: None,
+            cpu_throttled_percent: None,
             tasks,
         }
     }

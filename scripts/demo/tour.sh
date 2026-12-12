@@ -530,7 +530,7 @@ agent_step() {
     # The apps' counts come from the cluster summary, with the worst listed;
     # after the lost node every app may be running again, so the list can
     # be empty and the counts still say something.
-    show "relish agent context | jq -c '.data.status.value.summary.apps.value | {total, running, degraded, down, worst}'"
+    show "relish agent context | jq -c '.data.status.value.apps.value | {total, running, degraded, down, worst}'"
     show "relish agent diagnose | jq -c '.data.findings[] | {id, severity, title}'"
     say "The manual chapter an agent reads first, from the binary itself:"
     show "relish agent guide | jq -r '.data.sections[].heading' | head -n 8"

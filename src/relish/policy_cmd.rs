@@ -265,6 +265,7 @@ pub fn judge_proposal_json(
             unknown: &unknown,
             unplaced,
             warned: !judged.verdict.warnings.is_empty(),
+            host_access: file.policy_input.proposal.host_access,
         }) {
             Some(why) => held = Some(format!("policy {name} matched, but {why}")),
             None => approve = Some(name),
