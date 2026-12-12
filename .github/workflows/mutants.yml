@@ -76,6 +76,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get remove -y -qq buildah
           sudo apt-get install -y -qq clang libbpf-dev llvm
+      # Every mutant rebuilds the lib tests, whose one rustc peaks at about
+      # 15.6 GB on a 16 GB runner (#2622). With only the image's own swap the
+      # runner stopped answering in six of the seven nightlies from 4 to
+      # 10 December 2026 ("The hosted runner lost communication with the
+      # server", runs 47273046966 to 48632902453): no summary, no artefact,
+      # and no saved cache, so the next night built cold again. Every other
+      # job that builds the lib tests has this top-up. It runs before the
+      # checkout below, so the script is main's copy whatever the train has;
+      # give-swap uses zram on a device-mapper root.
+      - name: Give the build swap
+        run: |
+          scripts/ci/give-swap 8388608 /
+          free -h
+          swapon --show
+          df -h /
       # The newest release train, when it has work main doesn't, else main.
       # Release trains are release-<x>-<y>-<z>; sort -V puts the newest last.
       - name: Choose what to mutate
