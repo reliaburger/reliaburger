@@ -976,8 +976,8 @@ switch. A `LogFrame` is either a line *or* a warning, never both and never
 neither, and `match` won't compile until you've said what happens to each. By
 default serde writes an enum like this "externally tagged": the variant name
 becomes the JSON key, so a WebSocket frame reads
-`{"line":"[node-2 web-1] ready"}` or `{"warning":"node node-3 left the
-cluster; no longer following its logs"}`. The SSE side maps `Warning` to an
+`{"line":"[node-2 web-1] ready"}` or `{"warning":"node node-3: gossip
+marks it left; no longer following its logs"}`. The SSE side maps `Warning` to an
 `event: warning` block, exactly as before, so `relish logs -f` didn't change.
 
 The TUI decodes each frame and shows a warning in line, where it happened,

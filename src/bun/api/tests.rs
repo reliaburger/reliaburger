@@ -12644,7 +12644,7 @@ async fn hung_failed_hook_settlement_is_bounded_and_preserves_the_exact_failure_
 /// refuse the plan with "admission revision changed" (#735, #1331), so the
 /// fixture plans again, as `tests/suite/admission_fixture.rs` does. Every
 /// other response is returned unchanged.
-async fn write_admission_fixture(
+pub(super) async fn write_admission_fixture(
     council: &crate::council::CouncilNode,
     request: crate::council::RaftRequest,
 ) -> Result<crate::council::CouncilResponse, crate::council::CouncilError> {

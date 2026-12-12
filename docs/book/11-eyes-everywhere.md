@@ -465,6 +465,7 @@ So the reason is now a type, not a string:
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeFailureReason {
     NotInMembership,
+    MemberDown { state: NodeState },
     TimedOut { after_ms: u64 },
     Transport { detail: String },
     HttpStatus { status: u16, body: String },
@@ -473,7 +474,7 @@ pub enum NodeFailureReason {
 }
 ```
 
-Each kind points somewhere different. `NotInMembership` is a gossip question: the app is placed there, but there's no live address to ask. `TimedOut` is a slow or stuck node. `Transport` is the network or the certificates. `HttpStatus` and `BadBody` are the node's own API. `#[serde(tag = "kind")]` makes serde write the variant name *inside* the object (`{"kind": "timed_out", ...}`) rather than wrapping it (`{"TimedOut": {...}}`), which reads better in JSON and is what most non-Rust clients expect. `rename_all = "snake_case"` turns `TimedOut` into `timed_out`.
+Each kind points somewhere different. `NotInMembership` and `MemberDown` are gossip questions: the app is placed there, but gossip has never heard of the node, or marks it dead or left. `TimedOut` is a slow or stuck node. `Transport` is the network or the certificates. `HttpStatus` and `BadBody` are the node's own API. `#[serde(tag = "kind")]` makes serde write the variant name *inside* the object (`{"kind": "timed_out", ...}`) rather than wrapping it (`{"TimedOut": {...}}`), which reads better in JSON and is what most non-Rust clients expect. `rename_all = "snake_case"` turns `TimedOut` into `timed_out`.
 
 Two details make the reasons worth reading. First, reqwest's top-level error says "error sending request for url (...)"; the useful part ("connection refused", "invalid peer certificate: UnknownIssuer") sits further down the `source()` chain, so `error_chain` walks it and joins every level. Second, a non-2xx answer keeps the first 200 characters of its body, because the body is usually where the node says *why* it refused.
 
@@ -484,6 +485,23 @@ warning: no logs from node wolf4: timed out after 10s
 warning: no logs from node wolf4: request failed (connect or TLS): ...: invalid peer certificate: UnknownIssuer
 warning: no logs from node wolf4: answered HTTP 500: {"error":"..."}
 ```
+
+### Which nodes to ask
+
+An app's history is spread over every node it ever ran on, so the query asks every member, not just where the app is placed now. "Every member" first meant every member gossip calls alive, and that cost us a stale tail ([#2926](https://github.com/reliaburger/reliaburger/issues/2926)). In a soak, a fault window closed and, a second later, the node running the app was slow enough that gossip marked it suspect. `relish logs --tail 20` left it out and printed another node's lines from an instance that had stopped 35 minutes earlier, under `warning: no logs from node ...-2: not in the membership table`. Both halves were wrong. The node was in the table, as suspect, and it would have answered: suspect means "missed a probe", not "gone".
+
+So the query now asks every member that's alive or suspect. A suspect node that really has gone costs one per-node deadline, ten seconds, and nothing more: each node's request runs in its own task under `tokio::time::timeout`, which covers the connection, the headers and the whole body, so the other nodes' answers arrive regardless. Only dead and departed members are skipped, and a placed one is named with the state gossip gives it:
+
+```text
+warning: no logs from node wolf4: gossip marks it dead
+warning: no logs from node wolf4 (gossip marks it suspect): timed out after 10s
+```
+
+The live-only table other fan-outs read couldn't say which state a missing node was in, because it holds live members only. The node keeps a second table, of every member gossip has told it about with its last state, for relaying to a dead node and listing it in `relish nodes`. The log query reads that one. The suspect flag on the warning is a plain `bool` with `#[serde(default, skip_serializing_if = "std::ops::Not::not")]`: `skip_serializing_if` takes the path of a function that returns `true` when the field should be left out, and `std::ops::Not::not` is the `!` operator as a function, so `false` is never written; `default` reads a missing field back as `false`.
+
+`relish logs -f` had the same blind spot in a worse form. A follow re-reads placements and membership every two seconds (`LOG_FOLLOW_REFRESH`), opens a stream to each placed node it isn't following yet, and drops the stream of any node that has gone. It read the live-only table, so "gone" included suspect. A node that missed one probe had its stream cut, the reader got `node ... left the cluster`, and the lines it wrote until gossip called it alive again were lost, because a reconnect carries on from new lines rather than replaying the tail. Now the follow reads the same remembered-member table through the same `log_query_members`. Alive and suspect nodes are followed; a dead or departed one is dropped with one warning that names its state, `node wolf4: gossip marks it dead; no longer following its logs`. A placed node that was already down when the follow started, which the follow used to skip in silence, gets the same warning ending `not following its logs`. Coming back works as before: the set of warned nodes forgets a node as soon as gossip calls it alive or suspect again, so the next refresh opens a new stream to it.
+
+Asking suspect nodes has a cost the one-shot query doesn't have. A follow retries a failed stream every refresh, so a suspect node that really has gone would fail to connect every two seconds until gossip declares it dead, and each failure used to be a warning. The follow keeps a set of suspect nodes it has already warned about and says it once, `node wolf4 (gossip marks it suspect): log stream failed: ...`; the set forgets a node when its state changes. The tests in `src/bun/api/cluster_view_tests.rs` drive a real router whose council places `web` on a fake peer that streams a tick every 100 ms. `a_follow_keeps_a_suspect_node_and_names_a_dead_one_until_it_returns` moves the peer through alive, suspect, dead and alive again, checking that the ticks keep coming while it's suspect, stop with one warning when it's dead and resume when it's back. Two more check the warning for a placed node that's already down and the single warning for a suspect node that refuses connections.
 
 The warning is part of the API response between `relish` and bun, not something nodes exchange with each other (they swap plain `Vec<LogEntry>`), so the protocol generation didn't need a bump. The tests give each kind its own expected sentence, and the fan-out tests check that a refused connection, a 500, a bad body and a stalled body each land in the right variant.
 

@@ -134,6 +134,10 @@ struct Setup {
     council: Option<Arc<crate::council::CouncilNode>>,
     service_token: Option<String>,
     spec_redaction: crate::bun::spec_read::SpecRedaction,
+    /// This node's gossip name; a cluster-wide log follow needs one.
+    node_name: Option<String>,
+    /// The remembered-member table `bun` layers onto its router.
+    known: Option<KnownMembers>,
 }
 
 impl Setup {
@@ -147,6 +151,8 @@ impl Setup {
             council: None,
             service_token: None,
             spec_redaction: crate::bun::spec_read::SpecRedaction::Secrets,
+            node_name: None,
+            known: None,
         }
     }
 
@@ -158,7 +164,7 @@ impl Setup {
             *store.write().await = self.tokens;
             Some(store)
         };
-        router_with_upgrade(
+        let router = router_with_upgrade(
             self.cmd_tx,
             None,
             None,
@@ -177,7 +183,7 @@ impl Setup {
             None,
             None,
             "default".to_string(),
-            None,
+            self.node_name,
             crate::bun::build_runner::BuildSettings::with_timeout(900),
             crate::cluster::ClusterHttp::plaintext(),
             5050,
@@ -193,7 +199,11 @@ impl Setup {
             None,
             None,
             None,
-        )
+        );
+        match self.known {
+            Some(known) => router.layer(axum::Extension(known)),
+            None => router,
+        }
     }
 }
 
@@ -905,6 +915,275 @@ async fn websocket_log_frames_are_tagged_lines() {
             crate::ketchup::follow::LogFrame::Line("world".into()),
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cluster-wide log follow and gossip state (#2926)
+// ---------------------------------------------------------------------------
+
+/// A peer that, asked to follow `web` with `local=true`, streams
+/// `[peer web-0] tick N` every 100 ms for as long as the stream stays open.
+async fn ticking_log_peer() -> SocketAddr {
+    serve_peer(Router::new().route(
+        "/v1/logs/web/default",
+        axum::routing::get(|Query(params): Params| async move {
+            require_local(&params)?;
+            let ticks = futures_util::stream::unfold(0u64, |tick| async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let event = Event::default().data(format!("[peer web-0] tick {tick}"));
+                Some((Ok::<_, std::convert::Infallible>(event), tick + 1))
+            });
+            Ok::<_, StatusCode>(Sse::new(ticks).into_response())
+        }),
+    ))
+    .await
+}
+
+/// What gossip says about each member, as `bun` publishes it: the
+/// remembered-member table with every state, and the live-only table.
+struct Gossip {
+    known: KnownMembers,
+    live: Arc<RwLock<Vec<NodeMembershipInfo>>>,
+}
+
+impl Gossip {
+    fn new() -> Self {
+        Self {
+            known: KnownMembers::default(),
+            live: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    async fn set(&self, members: &[(&str, SocketAddr, crate::mustard::state::NodeState)]) {
+        let roster: Vec<RosterMember> = members
+            .iter()
+            .map(|(name, address, state)| RosterMember {
+                info: NodeMembershipInfo {
+                    node_id: crate::meat::NodeId::new(*name),
+                    address: *address,
+                    api_advertised: true,
+                    jobs: None,
+                },
+                gossip_address: *address,
+                state: *state,
+                incarnation: 1,
+                labels: Default::default(),
+            })
+            .collect();
+        *self.live.write().await = roster
+            .iter()
+            .filter(|member| member.state == crate::mustard::state::NodeState::Alive)
+            .map(|member| member.info.clone())
+            .collect();
+        self.known
+            .refresh(roster, &Default::default(), std::time::Instant::now())
+            .await;
+    }
+}
+
+/// A router for node `local` whose council places `web` on node `peer`.
+async fn follow_entry(tag: &str, gossip: &Gossip) -> SocketAddr {
+    use crate::meat::types::{Placement, Resources, SchedulingDecision};
+    let council = super::tests::seeded_council(tag).await;
+    let placed = super::tests::write_admission_fixture(
+        &council,
+        crate::council::RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: AppId::new("web", "default"),
+            placements: vec![Placement {
+                node_id: crate::meat::NodeId::new("peer"),
+                resources: Resources::new(100, 64 * 1024 * 1024, 0),
+                ordinal: 0,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(placed, crate::council::CouncilResponse::Refused { .. }),
+        "{placed:?}"
+    );
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.council = Some(council);
+    setup.members = Some(Arc::clone(&gossip.live));
+    setup.known = Some(gossip.known.clone());
+    setup.node_name = Some("local".to_string());
+    serve_peer(setup.router().await).await
+}
+
+/// Open `relish logs web -f`'s stream through the node at `address`; each
+/// event arrives on the returned channel.
+async fn follow_web(address: SocketAddr) -> mpsc::Receiver<crate::ketchup::sse::SseEvent> {
+    use futures_util::StreamExt as _;
+    let response = reqwest::get(format!("http://{address}/v1/logs/web/default?follow=true"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (events_tx, events_rx) = mpsc::channel(4096);
+    tokio::spawn(async move {
+        let mut body = response.bytes_stream();
+        let mut decoder = crate::ketchup::sse::SseDecoder::default();
+        while let Some(Ok(chunk)) = body.next().await {
+            for event in decoder.push(&chunk) {
+                if events_tx.send(event).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    events_rx
+}
+
+fn is_warning(event: &crate::ketchup::sse::SseEvent) -> bool {
+    event.event.as_deref() == Some(crate::ketchup::sse::WARNING_EVENT)
+}
+
+fn is_peer_tick(event: &crate::ketchup::sse::SseEvent) -> bool {
+    !is_warning(event) && event.data.starts_with("[peer web-0] tick ")
+}
+
+/// Read events until one `wanted` accepts, which is returned; panics with
+/// everything seen if none arrives within `within`.
+async fn wait_for_event(
+    events: &mut mpsc::Receiver<crate::ketchup::sse::SseEvent>,
+    within: Duration,
+    wanted: impl Fn(&crate::ketchup::sse::SseEvent) -> bool,
+) -> crate::ketchup::sse::SseEvent {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut seen = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(event)) if wanted(&event) => return event,
+            Ok(Some(event)) => seen.push(event),
+            Ok(None) => panic!("the follow ended; saw {seen:?}"),
+            Err(_) => panic!("no such event within {within:?}; saw {seen:?}"),
+        }
+    }
+}
+
+/// Every event that arrives within `window`.
+async fn events_within(
+    events: &mut mpsc::Receiver<crate::ketchup::sse::SseEvent>,
+    window: Duration,
+) -> Vec<crate::ketchup::sse::SseEvent> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut seen = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+        seen.push(event);
+    }
+    seen
+}
+
+/// #2926: the follow read the live-only membership, so a node gossip
+/// marked suspect for a moment was dropped with "left the cluster" and its
+/// new lines were lost until it was alive again. A suspect node is still
+/// followed; a dead one is named as dead, and followed again once it's back.
+#[tokio::test]
+async fn a_follow_keeps_a_suspect_node_and_names_a_dead_one_until_it_returns() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let peer = ticking_log_peer().await;
+    let gossip = Gossip::new();
+    let local = dead_address();
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Alive)])
+        .await;
+    let entry = follow_entry("follow-suspect", &gossip).await;
+    let mut events = follow_web(entry).await;
+    wait_for_event(&mut events, Duration::from_secs(10), is_peer_tick).await;
+
+    // Suspect for two refreshes: no warning, and the lines keep coming.
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Suspect)])
+        .await;
+    let while_suspect = events_within(
+        &mut events,
+        2 * super::logs::LOG_FOLLOW_REFRESH + Duration::from_millis(500),
+    )
+    .await;
+    let warnings: Vec<_> = while_suspect
+        .iter()
+        .filter(|event| is_warning(event))
+        .collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let tail = &while_suspect[while_suspect.len().saturating_sub(5)..];
+    assert!(
+        tail.len() == 5 && tail.iter().all(is_peer_tick),
+        "the suspect node's lines stopped: {tail:?}"
+    );
+
+    // Dead: one warning naming the state, and its stream stops.
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Dead)])
+        .await;
+    let warning = wait_for_event(&mut events, Duration::from_secs(10), is_warning).await;
+    assert_eq!(
+        warning.data,
+        "node peer: gossip marks it dead; no longer following its logs"
+    );
+    let while_dead = events_within(
+        &mut events,
+        super::logs::LOG_FOLLOW_REFRESH + Duration::from_millis(500),
+    )
+    .await;
+    assert!(while_dead.is_empty(), "{while_dead:?}");
+
+    // Back: followed again.
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Alive)])
+        .await;
+    wait_for_event(&mut events, Duration::from_secs(10), is_peer_tick).await;
+}
+
+/// #2926: a placed node gossip marks down was skipped in silence, so the
+/// follow looked complete without it. It's named once, with its state.
+#[tokio::test]
+async fn a_follow_names_the_gossip_state_of_a_placed_node_it_cannot_follow() {
+    use crate::mustard::state::NodeState::{Alive, Left};
+    let gossip = Gossip::new();
+    gossip
+        .set(&[
+            ("local", dead_address(), Alive),
+            ("peer", dead_address(), Left),
+        ])
+        .await;
+    let entry = follow_entry("follow-left", &gossip).await;
+    let mut events = follow_web(entry).await;
+    let warning = wait_for_event(&mut events, Duration::from_secs(10), is_warning).await;
+    assert_eq!(
+        warning.data,
+        "node peer: gossip marks it left; not following its logs"
+    );
+    let later = events_within(&mut events, 2 * super::logs::LOG_FOLLOW_REFRESH).await;
+    assert!(later.is_empty(), "warned more than once: {later:?}");
+}
+
+/// #2926: a suspect node is asked, but one that really has gone fails to
+/// connect on every refresh. Its warning says gossip suspects it, once.
+#[tokio::test]
+async fn a_suspect_nodes_failed_stream_is_named_as_suspect_once() {
+    use crate::mustard::state::NodeState::{Alive, Suspect};
+    let gossip = Gossip::new();
+    gossip
+        .set(&[
+            ("local", dead_address(), Alive),
+            ("peer", dead_address(), Suspect),
+        ])
+        .await;
+    let entry = follow_entry("follow-suspect-fails", &gossip).await;
+    let mut events = follow_web(entry).await;
+    let warning = wait_for_event(&mut events, Duration::from_secs(10), is_warning).await;
+    assert!(
+        warning
+            .data
+            .starts_with("node peer (gossip marks it suspect): log stream failed"),
+        "{}",
+        warning.data
+    );
+    let later = events_within(
+        &mut events,
+        2 * super::logs::LOG_FOLLOW_REFRESH + Duration::from_millis(500),
+    )
+    .await;
+    assert!(later.is_empty(), "warned more than once: {later:?}");
 }
 
 // ---------------------------------------------------------------------------
