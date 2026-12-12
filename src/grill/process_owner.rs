@@ -733,7 +733,7 @@ pub(crate) fn complete_retirement(directory: &Path, record: &mut OwnerRecord) ->
     // housekeeping, though: the launch retires whether or not it works, and
     // startup recovery tries again (#2363).
     if let Err(error) = remove_leftovers(directory) {
-        eprintln!(
+        crate::diag!(
             "process owner: cannot tidy {} on retirement: {error}",
             directory.display()
         );

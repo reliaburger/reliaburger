@@ -30,7 +30,7 @@ impl ProcessControl {
             for entry in std::fs::read_dir(&this.root)? {
                 let path = entry?.path();
                 if let Err(error) = this.tidy_entry(&path) {
-                    eprintln!("bun: cannot tidy {}: {error}", path.display());
+                    crate::diag!("bun: cannot tidy {}: {error}", path.display());
                 }
             }
             Ok(())
