@@ -134,6 +134,39 @@ class WriterAndRedis(Evidence):
         code, verdict = self.evaluate(self.snapshot(**{"redis__log_txt": "ERR Could not connect\nINCR 3\nINCR 4\n"}))
         self.assertIn("redis-log-order", self.failures(verdict))
 
+    PARTIAL = "warning: no logs from node rb-a-2: not in the membership table\n"
+
+    def test_a_dip_in_a_view_that_left_a_node_out_is_info_and_keeps_the_baseline(self):
+        # 0.3.6 jobs final, 12 Dec 2026: node 1's fan-out left node 2 out, and
+        # the tail was the client's old run on node 1 (#2926).
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15178\nINCR 15179\n"}))
+        code, verdict = self.evaluate(self.snapshot(ts=NOW + 6, **{
+            "redis__log_txt": self.PARTIAL + "INCR 13376\nINCR 13377\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        detail = next(item["detail"] for item in verdict["findings"] if item["check"] == "redis-log-order")
+        self.assertIn("rb-a-2", detail)
+        # The baseline didn't move: a complete view still below 15179 fails.
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 36, **{"redis__log_txt": "INCR 13400\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    def test_a_complete_view_after_a_partial_one_is_judged_against_the_old_baseline(self):
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15179\n"}))
+        self.evaluate(self.snapshot(ts=NOW + 6, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 36, **{"redis__log_txt": "INCR 15212\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_view_that_stays_partial_past_the_grace_period_fails(self):
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15179\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 6, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        late = NOW + 6 + checker.PARTIAL_LOG_VIEW_GRACE + 1
+        _, verdict = self.evaluate(self.snapshot(ts=late, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    def test_a_partial_view_going_backwards_within_a_run_still_fails(self):
+        _, verdict = self.evaluate(self.snapshot(**{"redis__log_txt": self.PARTIAL + "INCR 42\nINCR 41\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
     def test_one_instance_on_two_nodes_is_ordered_per_node(self):
         # V02 final tier, 28 Sep 2026 (ff854cb): the rollback walk moved
         # soak-redis-client-0 from rb-2 to rb-3 under the same name. The tail
