@@ -647,33 +647,36 @@ promises more, each with its issue.
   protocol from 62 to 63 and the state format from 77 to 78, so a 0.3.4
   cluster starts afresh
   ([upgrading from 0.3.4](releasing.md#upgrading-from-034)).
-- [ ] **0.3.6: reliability and the everyday tools**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/40),
-  merge train `release-1-3-6`). The train that was going to be 0.4.0 ships
-  as 0.3.6, so 0.4.0 keeps its headline (maintainer, 6 December 2026). It
-  carries the fixes the freeze and the soak rehearsals found, a release gate
-  that exercises about 30 more features
-  ([plan](plans/2026-12-05-plan-soak-coverage.md)), and four everyday tools:
-  interactive `relish exec` ([#710](https://github.com/reliaburger/reliaburger/issues/710)),
+- [x] **0.3.6: reliability and the everyday tools.** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6)
+  on 12 December 2026
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/40)).
+  The train that was going to be 0.4.0 shipped as 0.3.6, so 0.4.0 keeps its
+  headline (maintainer, 6 December 2026). It carries the fixes the freeze
+  and the soak rehearsals found, a release gate that exercises about 30 more
+  features ([plan](plans/2026-12-05-plan-soak-coverage.md)), and four
+  everyday tools: interactive `relish exec`
+  ([#710](https://github.com/reliaburger/reliaburger/issues/710)),
   `relish port-forward` ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)),
   `relish import` for Compose files
   ([#2110](https://github.com/reliaburger/reliaburger/issues/2110)), and
   `relish cluster export` and `import` to carry a cluster's configuration
   across a format bump
-  ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). Memory
-  alerts move to 85% and 95% and become configurable, as does Bun's lock on
-  its own code in memory
-  ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)). So far
-  0.3.6 moves the state format from 78 to 79
-  ([#2703](https://github.com/reliaburger/reliaburger/pull/2703)), so a
-  0.3.5 cluster will start afresh. In progress.
+  ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). One
+  candidate passed the full gate, with three agent-loop turns over the 1 s
+  budget and a stale log tail accepted for 0.3.6 and fixed in 0.4.0
+  ([#2924](https://github.com/reliaburger/reliaburger/issues/2924),
+  [#2726](https://github.com/reliaburger/reliaburger/issues/2726),
+  [#2926](https://github.com/reliaburger/reliaburger/issues/2926);
+  [closure](qualification/2026-12-11-v0.3.6-release-closure.md)). 0.3.6
+  moves the state format from 78 to 79, so a 0.3.5 cluster starts afresh
+  ([upgrading from 0.3.5](releasing.md#upgrading-from-035)).
 - [ ] **Positioning**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/38)).
   Docs only, with no versioned release: everything ships by merging to
   `main`. Who the site speaks to, claims that carry their caveats, a features
   page reviewed against the release, pages that can't go stale, a cloud
   walkthrough, 1.0 criteria and a place to talk. Its first wave has merged;
-  the rest runs beside 0.3.6, before 0.4.0 starts.
+  the rest runs beside 0.4.0.
 - [ ] **0.4.0: "The front door"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
@@ -691,7 +694,7 @@ promises more, each with its issue.
   address that fails over hold that team back more than missing drain does.
   Interactive exec, port-forward, Compose import and the configuration
   export were planned here too; on 6 December 2026 they moved to 0.3.6 with
-  the rest of the train. Next after 0.3.6.
+  the rest of the train. In progress.
 - [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
@@ -844,11 +847,13 @@ What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
 
-- **Sidecars and Bun restarts (0.3.5).** On an eBPF node running an app with
-  a sidecar, Bun can't restart after a crash, a restart or `relish upgrade`:
-  the sidecar's isolation entries in the kernel have no ownership record
-  ([#2693](https://github.com/reliaburger/reliaburger/issues/2693)). The fix
-  is on the 0.4.0 train; until then, keep sidecars off eBPF nodes you need.
+- **Agent-loop turns that wait on the disk (0.3.6).** Under heavy write
+  load, a runtime worker can still block on the ext4 journal (closing an
+  executor's control socket, or faulting in cold code after a restart) and
+  hold one agent-loop turn past its 1 s budget
+  ([#2924](https://github.com/reliaburger/reliaburger/issues/2924),
+  [#2726](https://github.com/reliaburger/reliaburger/issues/2726), both
+  planned for 0.4.0).
 
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes

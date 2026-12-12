@@ -196,7 +196,7 @@ so it can't touch yours:
 
 ```sh
 RELIABURGER_HOME=~/.rbtour scripts/demo/tour.sh \
-  --record docs/website/assets/tour.cast --install v0.3.5
+  --record docs/website/assets/tour.cast --install v0.3.6
 RELIABURGER_HOME=~/.rbtour ~/.rbtour/bin/relish local destroy --yes
 RELIABURGER_HOME=~/.rbtour ~/.rbtour/bin/relish uninstall --yes
 rm -rf ~/.rbtour
@@ -562,11 +562,11 @@ link when you promote a release. The source quickstart intentionally matches
 Both it and the generated installer are POSIX sh, so `curl … | sh` works where
 `sh` is dash or busybox, not only bash. `scripts/release/test_package.py` runs
 them under every POSIX shell it finds and under `shellcheck -s sh` when present.
-It installs `v0.3.5` unless `RELIABURGER_VERSION` names another release; bump
-that default when you promote a newer one. 0.3.5 changes the cluster formats
-(protocol 63, state 78), so a 0.3.4 cluster starts afresh on it rather than
+It installs `v0.3.6` unless `RELIABURGER_VERSION` names another release; bump
+that default when you promote a newer one. 0.3.6 changes the cluster formats
+(protocol 63, state 79), so a 0.3.5 cluster starts afresh on it rather than
 rolling on in place
-([upgrading from 0.3.4](../releasing.md#upgrading-from-034)); the
+([upgrading from 0.3.5](../releasing.md#upgrading-from-035)); the
 installer says nothing about an existing install, and before 1.0 there's no
 upgrade path to add. Every line the site shows names a
 mode (`sh -s -- --laptop`): with no arguments both scripts only explain the
