@@ -841,7 +841,7 @@ $ relish agent patch try ./fix</span>
               <span class="recording-chapters" role="group" aria-label="Tour recording chapters" hidden></span>
               <span>The whole tour on a real laptop cluster, run by
                 <a href="https://github.com/reliaburger/reliaburger/blob/main/scripts/demo/tour.sh">scripts/demo/tour.sh</a>
-                against the published 0.3.5 install.
+                against the published 0.3.6 install.
                 Setup plays four times faster and idle time is cut to two seconds; every wait
                 says how long it really took. Jump to a step with the buttons above, or the marks on the progress bar.</span>
               <span class="recording-speed" role="group" aria-label="Playback speed" hidden>speed
@@ -1448,22 +1448,22 @@ relish setup --quickstart</code></pre>
           <a href="features#jobs">What’s ready in jobs</a></p>
         <p class="tour-note">What does each kind of isolation cost? Here’s the same command, run
           four ways on the same VM with the same concurrency.</p>
-        <figure id="throughput-recording" class="recording" data-cast="./assets/job-throughput.cast" data-poster="npt:254.926">
+        <figure id="throughput-recording" class="recording" data-cast="./assets/job-throughput.cast" data-poster="npt:245.630">
           <div class="recording-screen"></div>
           <noscript><p class="recording-fallback">The demonstration plays with JavaScript.
             <a href="./assets/job-throughput.cast">Download the recording</a> and play it
             with <code>asciinema play job-throughput.cast</code>.</p></noscript>
           <figcaption>
-            <span>Recorded on 0.3.5, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio
-              (4 December 2026). Four real 60-second windows: 966,839 VM baseline exits, then
-              624 fresh containers, 444,000 shared containers and 767,000 host jobs accepted.
+            <span>Recorded on 0.3.6, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio
+              (12 December 2026). Four real 60-second windows: 975,612 VM baseline exits, then
+              638 fresh containers, 421,000 shared containers and 758,000 host jobs accepted.
               Chapter jumps and playback speed change only your view; preparation and cleanup
               stay visible.</span>
             <span class="recording-chapters" role="group" aria-label="Throughput recording chapters" hidden>
-              <button type="button" data-start="0.000192">VM baseline</button>
-              <button type="button" data-start="60.007424">Fresh containers</button>
-              <button type="button" data-start="130.839580">Shared containers</button>
-              <button type="button" data-start="193.370340">Host jobs</button></span>
+              <button type="button" data-start="0.000190">VM baseline</button>
+              <button type="button" data-start="60.006614">Fresh containers</button>
+              <button type="button" data-start="121.795595">Shared containers</button>
+              <button type="button" data-start="183.569130">Host jobs</button></span>
             <span class="recording-speed" role="group" aria-label="Throughput playback speed" hidden>speed
               <button type="button" data-speed="1" aria-pressed="true">1×</button>
               <button type="button" data-speed="4" aria-pressed="false">4×</button>
@@ -1562,7 +1562,7 @@ relish setup --quickstart</code></pre>
         <p>The published v0.2.0 binaries, 4 vCPU / 8 GiB, Ubuntu 24.04
               aarch64, beside a 500m BusyBox web app. Pinned BusyBox commands, warm
               images and cold executors. The recording above is one run of the
-              published 0.3.5 on a different host, an Apple M5 Max Mac Studio, so its
+              published 0.3.6 on a different host, an Apple M5 Max Mac Studio, so its
               rates aren't comparable with this table's.
               All public paths request 25m CPU / 32 MiB and enforce a one-core limit;
               native/shared helpers reserve another 10m / 8 MiB. One active submission
@@ -1575,7 +1575,7 @@ relish setup --quickstart</code></pre>
 
         <p><a href="https://github.com/reliaburger/reliaburger/tree/main/docs/qualification/2026-10-17-v0.2.0-job-throughput">v0.2.0 measurements</a> ·
           <a href="./assets/job-throughput-report.json">Recording's report</a> ·
-          <a href="https://github.com/reliaburger/reliaburger/tree/main/docs/qualification/2026-12-04-v0.3.5-job-throughput-recording">The recording's raw results</a> ·
+          <a href="https://github.com/reliaburger/reliaburger/tree/main/docs/qualification/2026-12-12-v0.3.6-job-throughput-recording">The recording's raw results</a> ·
           <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/manual/14_batch-jobs.md">Job manual</a></p>
         <p>Arrays suit data preparation, offline evaluation and independent inference
           commands. Each job still starts a process; keeping an AI model resident is a

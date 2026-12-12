@@ -233,7 +233,7 @@ published tarball holds exactly that directory. Until a promotion's site
 change deploys, the live tarball is the previous release's, so a re-record
 always shows the repository copy, and says so on screen. The build step runs in a scratch directory, so
 `burger/` never lands in the checkout. The published recording was made with
-`--install v0.3.5` on the default ports.
+`--install v0.3.6` on the default ports.
 `asciinema play docs/website/assets/tour.cast` plays the result in a terminal.
 
 After `relish wtf` the script adds one step the page's tour list doesn't
@@ -243,7 +243,7 @@ can read the JSON. They aren't `data-tour` commands, because the agent
 section has its own steps. Without `jq` the script skips the step.
 
 `--record` writes the installed version into the cast's title (`Reliaburger
-0.3.5: the five-minute tour`), and the caption under the player names it too.
+0.3.6: the five-minute tour`), and the caption under the player names it too.
 `tests/suite/website.rs` checks that both match `install.sh`'s default, so a
 promotion that forgets the re-record fails CI.
 
@@ -312,7 +312,7 @@ byte copies of a recording's `jobs.cast` and `report.json` in
 `docs/qualification/`, and `scripts/ci/test_job_demo.py` names that
 directory (`RECORDING`), checks the copies, and checks that the caption
 says which release ran and that the chapter buttons and poster match the
-report. The [0.3.5 recording's README](../qualification/2026-12-04-v0.3.5-job-throughput-recording/README.md)
+report. The [0.3.6 recording's README](../qualification/2026-12-12-v0.3.6-job-throughput-recording/README.md)
 is the method: on the quiet Studio, install the published release into a
 throwaway `RELIABURGER_HOME`, `relish setup --quickstart --nodes 1 --yes`,
 resize the VM to the section's 4 vCPU / 8 GiB with `limactl edit`, allowlist
