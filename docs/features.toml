@@ -279,11 +279,11 @@ evidence = "The staged install applies examples/kubernetes/podinfo.yaml (2026-11
 name = "Run a command in an instance"
 status = "ready"
 since = "0.1.0"
-summary = "`relish exec` runs one command inside a running instance and exits with its exit code."
-restrictions = "Not interactive: no stdin and no terminal. Interactive exec is planned for 0.4.0 (#710)."
-issues = [710]
+summary = "`relish exec` runs a command inside a running instance and exits with its exit code; from 0.3.6 its output streams, `-i` sends stdin, `-t` gives it a terminal and `--instance` picks one instance."
+restrictions = "`-o json` is the one-shot form agents use. Streaming isn't on Apple Container, the idle timeout and the per-node session limit are fixed, and a command killed by a signal makes relish exit 1. Without `--instance` it runs on the lowest-named node with an instance, whichever node's API it was given (#2682)."
+issues = [2682]
 docs = ["docs/manual/01_deploy-an-app.md#the-everyday-loop"]
-evidence = "Gate: each soak's heavy check reads soak-identity's certificate through `relish exec` into identity-*.txt (scripts/release/qualify-sustained.sh), and the workload-identity rotation gate in scripts/release/sustained_check.py counts each node's renewals from those files and fails the tier below the expected count, so a broken exec fails the release. The soak's other exec reads (the writer's sequence file, Redis's lists) end in `|| true` or `rm -f`, and the checker skips a missing file, so they don't gate it. The 0.3.5 acceptance tier, the 8-hour jobs final (qualify-jobs-sustained.sh --tier final), passed that gate with 22 rotations per node against 19 needed (qualification/2026-12-03-v0.3.5-jobs-final.md; its one failure, an agent-loop turn, was accepted in qualification/2026-12-03-v0.3.5-release-closure.md). Interactive exec (#710, 0.4.0) is a feature still to come, not a defect."
+evidence = "Gate: each soak's heavy check reads soak-identity's certificate through `relish exec` into identity-*.txt (scripts/release/qualify-sustained.sh), and the workload-identity rotation gate in scripts/release/sustained_check.py counts each node's renewals from those files and fails the tier below the expected count, so a broken exec fails the release. The soak's other exec reads (the writer's sequence file, Redis's lists) end in `|| true` or `rm -f`, and the checker skips a missing file, so they don't gate it. The 0.3.5 acceptance tier, the 8-hour jobs final (qualify-jobs-sustained.sh --tier final), passed that gate with 22 rotations per node against 19 needed (qualification/2026-12-03-v0.3.5-jobs-final.md; its one failure, an agent-loop turn, was accepted in qualification/2026-12-03-v0.3.5-release-closure.md). Interactive exec shipped in 0.3.6 (#710), with runc and relay tests; the gate doesn't drive an interactive session yet."
 
 [[group.feature]]
 name = "Cordon, drain and moving workloads"
