@@ -550,6 +550,22 @@ stops if it reads the terminal, so the child swaps a terminal standard input for
 script. The test runs a shell that ignores `SIGALRM` and `SIGTERM` and leaves a grandchild
 holding standard output, and expects status 124 within the deadline.
 
+The 0.3.6 gate's 8-hour final turned up a third, in how a snapshot is taken
+([#2925](https://github.com/reliaburger/reliaburger/issues/2925)). The leak check
+compares each node's kernel inventory (runc containers, network namespaces,
+leases, veths, cgroups) with the instances the cluster says that node runs, and a
+container nobody owns is a leak. But the two reads aren't atomic. `collect` read
+the instance list once, then walked the nodes one by one, and node 2's inventory
+landed ten seconds later. An autoscale burn placed a new replica on node 2 in
+between: the inventory saw its container, the list didn't, and five leak
+findings came out of one healthy instance. The race only runs one way. An
+instance retired between the reads takes its resources with it, and one placed
+between them always trips the check. So `collect` reads the list again after the
+inventories, and `leak_findings` takes an owner from either list and the veth and
+cgroup allowance from the longer one. A container whose owner is in neither list
+still fails, which is the case a leak actually is. We didn't open a fault window
+over the burn instead: that would turn a real scale-down leak into `info`.
+
 
 Here's a bug that a passing test hid for a while. Bun can run a workload as a plain host
 process, not just a container. You tell it a binary path and it runs it. Obviously you don't

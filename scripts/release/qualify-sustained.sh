@@ -1473,6 +1473,11 @@ collect() {
             guest_report | sed '/^section ingress/,$d' | gsh_in "$node" 2>/dev/null | split_report "$directory" "${vm[node]}" || true
         fi
     done
+    # The instance list again, now the inventories are in: one read before
+    # them misses an instance placed while they were read, and the checker
+    # took its runc, netns and lease for leaks (#2925). The checker accepts
+    # an owner from either list.
+    instances_json > "$directory/status-after.json" 2>/dev/null || rm -f "$directory/status-after.json"
     if [ "$kind" = heavy ]; then
         # The writer's volume lives on node 2; exec reaches the local instance.
         # One pass over the whole file: the first line out of place, then
