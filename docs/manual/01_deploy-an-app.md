@@ -793,7 +793,10 @@ changes the spec the council holds, the same one `relish apply` writes, and
 leaves the rest of the spec alone: the image stays the digest it was bound
 to. It isn't an override. Apply the file again and the file's count comes
 back, and until you do, `relish apply app.toml --dry-run` shows the app as
-changed. If the new count should stay, put it in the file.
+changed. If the new count should stay, put it in the file. A scale and a
+`relish set env` at the same moment both land; a scale that an apply beats
+to the write changes nothing and fails with status 409, as
+[`set env`](#changing-env-without-editing-the-file) does, so run it again.
 
 ```sh
 relish scale web --replicas 3
@@ -846,9 +849,14 @@ through the same path as `relish apply`: validation, policies, owners,
 agent leases, the audit record and a [rolling deploy](#rolling-deploys).
 Because the leader reads and writes the spec in one request, the change
 lands on the spec the cluster has now, not on a copy someone fetched a
-minute ago. An apply that commits in the moment between that read and
-write can still be lost, as with `relish scale`. The rest of the spec stays as it was, and the image stays the
-digest it was bound to. As with a scale, the file wins in the end: apply it
+minute ago. Two changes at once, two `relish set env` calls or a
+`set env` and a `relish scale`, take turns on the leader, so both land.
+If an apply or a GitOps sync changes the app in the moment between the
+leader's read and its write, nothing is written, and the command fails
+with `app web changed while this change was being made: another write
+committed first, and nothing was written; run it again` (status 409).
+Running it again makes the change on the app as it is now. The rest of
+the spec stays as it was, and the image stays the digest it was bound to. As with a scale, the file wins in the end: apply it
 again and its env comes back, and until you do, `relish apply app.toml
 --dry-run` shows the app as changed. If the new value should stay, put it
 in the file.

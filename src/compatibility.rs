@@ -431,6 +431,11 @@ pub struct Compatibility {
 /// out when unset (#1309). The intent's own `version` stays 5: an older
 /// binary refuses an intent that carries the new field, and this bump
 /// already refuses its data directory.
+/// `RaftRequest::RevisionFenced` carries a stored-spec change (`relish
+/// scale`, `relish set env`) fenced on the app's revision, and
+/// `CouncilResponse::RevisionMoved` answers one built from a spec that has
+/// changed since (#2872). An older node can't read the entry; this bump
+/// already keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

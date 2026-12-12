@@ -567,6 +567,13 @@ pub struct ApiState {
     /// One permit per streaming exec session this node may run at once
     /// (#710).
     pub exec_sessions: Arc<tokio::sync::Semaphore>,
+    /// Held by a stored-spec change (`relish scale`, `relish set env`)
+    /// from its read of the spec to its Raft write, so two of them on the
+    /// leader take turns and neither writes back a spec the other already
+    /// replaced (#2872). They are short, and one lock for all apps keeps it
+    /// simple. A write that doesn't take it, an apply, is caught by the
+    /// revision fence instead.
+    pub stored_spec_changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Build the API router.
@@ -708,6 +715,7 @@ pub fn router_with_upgrade(
             crate::bun::audit::refusals::RefusalLimiter::new(),
         )),
         exec_sessions: Arc::new(tokio::sync::Semaphore::new(exec_session::MAX_EXEC_SESSIONS)),
+        stored_spec_changes: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     spawn_node_fault_reaper(state.clone());
