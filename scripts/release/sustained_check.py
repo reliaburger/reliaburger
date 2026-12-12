@@ -486,11 +486,18 @@ def rotation_findings(state, node, rotation_state, now):
 
 
 def leak_findings(baseline, current, baseline_instances, current_instances, node, job_inventory=None,
-                  lingering=()):
+                  lingering=(), later_instances=None):
     """Resources beyond the baseline plus the node's current instances.
 
     A live job owner's temporary setup peer (`vtc-<hash>`) is excused, unless
-    it is in `lingering`: present in the previous inventory too (#944)."""
+    it is in `lingering`: present in the previous inventory too (#944).
+
+    `current_instances` is the instance list read before the node's
+    inventory and `later_instances` the one read after it. An instance
+    placed between the two reads owns resources the first list doesn't name
+    (#2925), so an owner in either list counts, and the veth and cgroup
+    allowance comes from the longer list. A resource whose owner is in
+    neither is still a leak."""
     findings = []
     if job_inventory is not None:
         owned = job_soak_inventory.exemptions(job_inventory)
@@ -498,12 +505,14 @@ def leak_findings(baseline, current, baseline_instances, current_instances, node
         # Compare the reconciled kernel snapshot with exact live owner proofs.
         current = dict(current, **{kind:[v for v in values if v not in owned[kind]]
                                   for kind,values in job_inventory["resources"].items()})
-    instances = set(current_instances)
+    before = set(current_instances)
+    after = set(later_instances) if later_instances is not None else before
+    instances = before | after
     for kind, prefix in (("runc", ""), ("netns", "rb-"), ("lease", "")):
         for value in current.get(kind, []):
             if not value.startswith(prefix) or value[len(prefix):] not in instances:
                 findings.append(finding("leak-" + kind, "fail", f"{value} has no instance", node))
-    extra_instances = len(instances) - len(set(baseline_instances))
+    extra_instances = max(len(before), len(after)) - len(set(baseline_instances))
     for kind in ("veth", "cgroup"):
         allowed = len(baseline.get(kind, [])) + extra_instances
         if len(current.get(kind, [])) > allowed:
@@ -1158,6 +1167,9 @@ def evaluate(evidence, snapshot):
 
     status = read_json(snapshot, "status.json")
     by_node = instances_by_node(status) if isinstance(status, list) else None
+    # The same list read again after the per-node inventories (#2925).
+    status_after = read_json(snapshot, "status-after.json")
+    by_node_after = instances_by_node(status_after) if isinstance(status_after, list) else None
     baseline = state.get("baseline", {})
     leaks = []
     metadata = read_json(evidence, "metadata.json") or {}
@@ -1216,8 +1228,10 @@ def evaluate(evidence, snapshot):
                 # A setup peer lasts milliseconds; one seen by two inventories leaked.
                 state.setdefault("setup_peers",{})[node]=sorted(v for v in owned["resources"].get("veth",[]) if v.startswith("vtc-"))
             if by_node is not None and node in baseline:
+                later = by_node_after.get(node, []) if by_node_after is not None else None
                 leaks += leak_findings(baseline[node]["inventory"], inventory,
-                                       baseline[node]["instances"], by_node.get(node, []), node,owned,lingering)
+                                       baseline[node]["instances"], by_node.get(node, []), node,owned,lingering,
+                                       later)
         elif jobs_enabled and not fault_window and meta.get("kind") in INVENTORY_KINDS:
             # Light snapshots don't collect guest inventories (#943).
             problem=finding("job-inventory","fail","kernel/storage inventory missing",node)

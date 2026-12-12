@@ -794,6 +794,34 @@ class Leaks(Evidence):
             "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
         self.assertEqual(self.failures(verdict), [])
 
+    def test_an_instance_placed_while_the_inventories_were_read_is_not_a_leak(self):
+        # The instance list is read before the per-node inventories and again
+        # after them; an autoscaler placed web-1 in between (#2925).
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\nnetns rb-default__web-1\nlease default__web-1\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_container_in_neither_instance_list_is_still_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nveth veth-3\nrunc default__old-0\nnetns rb-default__old-0\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+        self.assertIn("leak-netns", self.failures(verdict))
+        # web-1 brings one veth, not two.
+        self.assertIn("leak-veth", self.failures(verdict))
+
+    def test_the_larger_instance_list_sets_the_veth_allowance(self):
+        # An instance retired between the two reads still had its veth when
+        # its node's inventory was read.
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
     def test_new_listeners_and_bpf_pins_are_leaks(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
