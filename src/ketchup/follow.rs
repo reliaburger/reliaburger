@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// One item of a followed log stream.
 ///
 /// Serialised externally tagged: `{"line":"[n1 web-0] hello"}` or
-/// `{"warning":"node n2 left the cluster; no longer following its logs"}`.
+/// `{"warning":"node n2: gossip marks it left; no longer following its logs"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogFrame {

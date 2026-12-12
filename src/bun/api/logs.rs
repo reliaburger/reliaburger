@@ -179,6 +179,7 @@ async fn owned_follow_node(
 /// Supports `?tail=N` to return only the last N lines of each instance, and
 /// `?follow=true` to stream new lines as an SSE stream.
 pub(super) async fn logs_handler(
+    known: Option<axum::Extension<super::KnownMembers>>,
     watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -245,6 +246,7 @@ pub(super) async fn logs_handler(
         if !query.local.unwrap_or(false)
             && let Some(frames) = spawn_cluster_log_follow(
                 &state,
+                known.map(|extension| extension.0),
                 &app,
                 &namespace,
                 query.tail,
@@ -471,6 +473,7 @@ pub(super) async fn follow_local_logs(
 /// browser, `relish logs -f` and the TUI see the same merged stream.
 pub(super) fn spawn_cluster_log_follow(
     state: &ApiState,
+    known: Option<super::KnownMembers>,
     app: &str,
     namespace: &str,
     tail: Option<usize>,
@@ -486,6 +489,7 @@ pub(super) fn spawn_cluster_log_follow(
     tokio::spawn(follow_cluster_logs(
         state.clone(),
         Arc::clone(council),
+        known,
         Arc::clone(membership),
         self_name.clone(),
         app.to_string(),
@@ -522,16 +526,20 @@ pub(super) struct LogSourceEnded {
 
 /// Merge the log streams of every node that runs an app into `events`.
 ///
-/// Every [`LOG_FOLLOW_REFRESH`] it re-reads ordinary app placements and live
-/// membership. A selected batch uses its proven allocation instead of app
-/// placements. It opens a stream to each selected node it isn't following yet
-/// and drops the streams of nodes that left. A node that goes away produces a
-/// [`LogFrame::Warning`] and the follow carries on with the rest. It returns
-/// when the client disconnects.
+/// Every [`LOG_FOLLOW_REFRESH`] it re-reads ordinary app placements and what
+/// gossip says about each member, through [`log_query_members`]. A selected
+/// batch uses its proven allocation instead of app placements. It opens a
+/// stream to each selected node gossip calls alive or suspect that it isn't
+/// following yet, and drops the streams of nodes gossip marks dead or left
+/// (#2926). A node that goes away, or a placed node that is already down,
+/// produces one [`LogFrame::Warning`] naming its gossip state, and the follow
+/// carries on with the rest. A node that comes back is followed again. It
+/// returns when the client disconnects.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn follow_cluster_logs(
     state: ApiState,
     council: Arc<crate::council::CouncilNode>,
+    known: Option<super::KnownMembers>,
     membership: Arc<RwLock<Vec<NodeMembershipInfo>>>,
     self_name: String,
     app: String,
@@ -545,7 +553,11 @@ pub(super) async fn follow_cluster_logs(
     let mut sources: std::collections::HashMap<String, tokio::task::AbortHandle> =
         std::collections::HashMap::new();
     let mut connected_before: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Nodes already named as down, so each down spell warns once.
     let mut departed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Suspect nodes whose failed stream was already named, so a suspect node
+    // that really has gone doesn't warn on every retry.
+    let mut suspect_warned: std::collections::HashSet<String> = std::collections::HashSet::new();
     // When each node's last stream ended, so a node with nothing to stream
     // yet is retried once per refresh rather than in a tight loop.
     let mut ended_at: std::collections::HashMap<String, tokio::time::Instant> =
@@ -564,24 +576,54 @@ pub(super) async fn follow_cluster_logs(
                     .map(|placements| placements.iter().map(|p| p.node_id.clone()).collect())
                     .unwrap_or_default()
             };
-        let members = membership.read().await.clone();
+        let members = log_query_members(known.as_ref(), &membership).await;
+        let gossip_state = |node: &str| {
+            members
+                .iter()
+                .find(|(member, _)| member.node_id.0 == node)
+                .map(|(_, member_state)| *member_state)
+        };
+        // Suspect nodes are followed too: a suspect node usually still
+        // answers, and cutting its stream lost its new lines (#2926).
+        let followable = |node: &str| {
+            matches!(
+                gossip_state(node),
+                Some(crate::mustard::state::NodeState::Alive)
+                    | Some(crate::mustard::state::NodeState::Suspect)
+            )
+        };
+        departed.retain(|node| !followable(node));
+        suspect_warned
+            .retain(|node| gossip_state(node) == Some(crate::mustard::state::NodeState::Suspect));
 
-        // A node we followed that dropped out of the live membership gets
-        // one warning, whether its stream broke, ended cleanly (a graceful
-        // shutdown) or is still hanging on a dead connection.
-        let alive = |node: &str| members.iter().any(|member| member.node_id.0 == node);
-        departed.retain(|node| !alive(node));
-        let newly_departed: Vec<String> = connected_before
+        // A node we followed, or should follow, that gossip marks dead or
+        // left (or has never heard of) gets one warning naming that state,
+        // whether its stream broke, ended cleanly (a graceful shutdown) or
+        // is still hanging on a dead connection.
+        let mut newly_down: Vec<(String, bool)> = connected_before
             .iter()
-            .filter(|node| **node != self_name && !alive(node) && !departed.contains(*node))
-            .cloned()
+            .map(|node| (node.clone(), true))
             .collect();
-        for node in newly_departed {
+        newly_down.extend(
+            placed
+                .iter()
+                .filter(|node| !connected_before.contains(&node.0))
+                .map(|node| (node.0.clone(), false)),
+        );
+        newly_down.retain(|(node, _)| {
+            *node != self_name && !followable(node) && !departed.contains(node)
+        });
+        for (node, followed) in newly_down {
             if let Some(source) = sources.remove(&node) {
                 source.abort();
             }
-            let warning = format!("node {node} left the cluster; no longer following its logs");
-            if !send_log_warning(&events, warning).await {
+            let reason = match gossip_state(&node) {
+                Some(member_state) => crate::ketchup::types::NodeFailureReason::MemberDown {
+                    state: member_state,
+                },
+                None => crate::ketchup::types::NodeFailureReason::NotInMembership,
+            };
+            if !send_log_warning(&events, follow_down_warning(&node, &reason, followed)).await {
                 return;
             }
             departed.insert(node);
@@ -596,10 +638,10 @@ pub(super) async fn follow_cluster_logs(
             }
             // Only the first connection replays the tail; a reconnect after
             // a replica restart carries on from new lines.
-            let tail = if connected_before.insert(node.0.clone()) {
-                tail
-            } else {
+            let tail = if connected_before.contains(&node.0) {
                 None
+            } else {
+                tail
             };
             let source = if node.0 == self_name {
                 spawn_local_log_source(
@@ -614,7 +656,12 @@ pub(super) async fn follow_cluster_logs(
                 )
                 .await
             } else {
-                let Some(member) = members.iter().find(|member| member.node_id == node) else {
+                // A down node was named above; it's followed again once
+                // gossip calls it alive or suspect.
+                let Some((member, _)) = members
+                    .iter()
+                    .find(|(member, _)| member.node_id == node && followable(&node.0))
+                else {
                     continue;
                 };
                 // A placed app's name always encodes; one that can't has no
@@ -639,6 +686,7 @@ pub(super) async fn follow_cluster_logs(
                 ))
             };
             if let Some(source) = source {
+                connected_before.insert(node.0.clone());
                 sources.insert(node.0, source);
             }
         }
@@ -648,8 +696,17 @@ pub(super) async fn follow_cluster_logs(
             Some(ended) = ended_rx.recv() => {
                 sources.remove(&ended.node);
                 ended_at.insert(ended.node.clone(), tokio::time::Instant::now());
+                let suspect =
+                    gossip_state(&ended.node) == Some(crate::mustard::state::NodeState::Suspect);
+                // A suspect node that has really gone fails every retry;
+                // say so once while it stays suspect.
                 if let Some(error) = ended.error
-                    && !send_log_warning(&events, format!("node {}: {error}", ended.node)).await
+                    && (!suspect || suspect_warned.insert(ended.node.clone()))
+                    && !send_log_warning(
+                        &events,
+                        follow_stream_warning(&ended.node, &error, suspect),
+                    )
+                    .await
                 {
                     break;
                 }
@@ -659,6 +716,30 @@ pub(super) async fn follow_cluster_logs(
     }
     for source in sources.into_values() {
         source.abort();
+    }
+}
+
+/// The warning for a node a follow can't stream from because gossip marks it
+/// down: `followed` when it was streaming and has stopped.
+fn follow_down_warning(
+    node: &str,
+    reason: &crate::ketchup::types::NodeFailureReason,
+    followed: bool,
+) -> String {
+    if followed {
+        format!("node {node}: {reason}; no longer following its logs")
+    } else {
+        format!("node {node}: {reason}; not following its logs")
+    }
+}
+
+/// The warning for a node whose stream failed, saying whether gossip
+/// suspected it.
+fn follow_stream_warning(node: &str, error: &str, suspect: bool) -> String {
+    if suspect {
+        format!("node {node} (gossip marks it suspect): {error}")
+    } else {
+        format!("node {node}: {error}")
     }
 }
 
@@ -767,6 +848,7 @@ pub(super) async fn relay_peer_log_stream(
 /// A cluster member follows every node that runs the app, exactly as the SSE
 /// follow does; each text frame is one [`LogFrame`] as JSON.
 pub(super) async fn ws_logs_handler(
+    known: Option<axum::Extension<super::KnownMembers>>,
     watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -823,6 +905,7 @@ pub(super) async fn ws_logs_handler(
     } else {
         spawn_cluster_log_follow(
             &state,
+            known.map(|extension| extension.0),
             &app,
             &namespace,
             query.tail,

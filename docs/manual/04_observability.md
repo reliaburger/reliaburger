@@ -41,8 +41,15 @@ pattern with `$` rather than `^`.
 
 `-f` follows every replica on every node and prefixes each line with its node
 and instance, like `[rb-4f2a9c1e07b3-2 default__web-0] GET /healthz 200`. It
-picks up replicas scheduled onto new nodes as they appear. If a node goes
-away mid-stream, you get a `warning:` on stderr and the rest keep streaming.
+picks up replicas scheduled onto new nodes as they appear. A node gossip
+marks suspect is still followed, since it usually still answers. If a node
+goes away mid-stream, you get one `warning:` on stderr naming what gossip
+says about it, like `warning: node rb-4f2a9c1e07b3-2: gossip marks it dead;
+no longer following its logs`, and the rest keep streaming. When it comes
+back, its new lines join the stream again. A node the app is placed on that
+is already down when you start gets the same warning, ending `not following
+its logs`. If a suspect node's stream fails, the warning says
+`(gossip marks it suspect)` after its name, once, while it stays suspect.
 
 Without `-f`, lines from one instance print bare. Once the tail spans more
 than one instance, each line starts with `[default__web-0]`, and an instance
