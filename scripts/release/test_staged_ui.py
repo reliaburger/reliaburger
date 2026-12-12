@@ -51,6 +51,17 @@ class ScreenTest(unittest.TestCase):
         self.assertIn("node-1", text)
         self.assertNotIn("frontendnode-1", text.replace(" ", "x"))
 
+    def test_a_name_a_redraw_wrote_in_pieces_reads_whole(self):
+        # #2921: frame one writes rb-ec01-1 at row 2; frame two moves to row 2
+        # col 1 and rewrites only the changed cells, skipping the unchanged
+        # "e" at col 4, as ratatui does.
+        raw = (b"\x1b[?1049h\x1b[2;1Hrb-ec01-1\x1b[3;1Hrb-ec01-2"
+               b"\x1b[2;1Hrb-\x1b[2;5Hc01-3\x1b[?1049l")
+        text = staged_ui.screen(raw)
+        self.assertIn("rb-ec01-3", text)
+        self.assertIn("rb-ec01-1", text)
+        self.assertEqual(staged_ui.missing(text, [{"node_id": "rb-ec01-3"}], []), [])
+
     def test_bytes_that_are_not_utf8_do_not_stop_it(self):
         self.assertIn("ok", staged_ui.screen(b"\xffok"))
 
