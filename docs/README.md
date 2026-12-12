@@ -265,7 +265,7 @@ The TUI scales an app with `+` and `-` on its Instances tab, after asking, as
 app's spec, so the next apply of its file puts back the file's count.
 `relish set env web POOL_SIZE=12` changes one env value the same way, as a
 rolling deploy in the history and the audit log, and `relish apply -f -`
-reads a manifest from a pipe *(both 0.3.6, not in 0.3.5)*.
+reads a manifest from a pipe *(both 0.4.0, not in 0.3.5)*.
 
 **The manual ships in the binary.** `relish manual` is a searchable reader with
 runnable examples, and `relish source` fuzzy-searches the exact source the

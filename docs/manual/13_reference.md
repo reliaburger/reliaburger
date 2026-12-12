@@ -130,7 +130,7 @@ an agent that ran them can quote it. `exec` isn't one of them either: with
 what it said, where a person at a terminal gets the output as it comes. It
 takes a deployer token with `exec` permission on the app, so an agent with a
 read-only token reads an app's configuration with `relish agent spec APP`
-(0.3.6, not in 0.3.5) instead. Nor is
+(0.4.0, not in 0.3.5) instead. Nor is
 `port-forward`: it prints where it listens and what it reaches, as data, then
 serves until it's stopped. `-f` on
 `logs` refuses `-o json` until a followed line carries its time and stream.
@@ -142,7 +142,7 @@ Three commands answer "is it all right?" at three depths:
 | Command | Flags | What it shows |
 |---|---|---|
 | `relish status` | `--quick` skips `wtf`'s checks (otherwise run with a 2 s budget); `--check` sets the exit code from the verdict; `-n`/`--namespace NS` counts only that namespace's apps | one screen: a verdict (`HEALTHY`, `DEGRADED` or `DOWN`), then one line per part of the cluster, each needing attention ending in the command that shows the detail |
-| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.3.6, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML: plain configuration values are shown; secret values (by name or shape) read `[redacted]` (a read-only token may; `-o json` lists each in `redacted` with a reason) |
+| `relish apps [NAME]` | `--namespace NS`, `--unhealthy` (not running and ready), `--node NODE`, `--instances`, `--spec` (with `NAME`; 0.4.0, not in 0.3.5) | one row per app, problems first, then why each isn't fully running; with `NAME` or `--instances`, one row per instance with its PID, restarts and age, and its sidecars under it; with `NAME --spec`, the spec the cluster runs as TOML: plain configuration values are shown; secret values (by name or shape) read `[redacted]` (a read-only token may; `-o json` lists each in `redacted` with a reason) |
 | `relish nodes` | `--unhealthy` (not alive, cordoned, under disk pressure or not answering) | one row per node: gossip state, council seat, leader, version, CPU, memory and disk use, and what the scheduler allocated |
 
 An app's state in `relish apps` is, worst first, `down` (it wants replicas
@@ -551,7 +551,7 @@ the app; `command_not_found` means the instance is there but the command
 isn't, so check its name or give its full path. A command can exit with any of
 those numbers itself, so read `ok` before the exit code.
 
-`relish port-forward` (0.3.6, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
+`relish port-forward` (0.4.0, not in 0.3.5) exits `0` when you stop it with Ctrl-C, and `1` with
 `error: the forward has closed: ...` when its instance stops or is replaced.
 It exits `1` before it listens when it can't find a running instance, when
 the node refuses (`403` for a token that can't exec into the app, `400` for
@@ -595,8 +595,8 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish init [DIR]`: Initialise a new cluster (generates CAs, age keypair, node identity)
 - `relish cluster`: Create a cluster of bare-metal appliances (`relish manual appliance`), or export a cluster's configuration and import it into another
   - `relish cluster create --bare-metal --name <NAME> --operator <OPERATORS>... <DIRECTORY> <MACHINES>...`: Create a cluster for appliance machines: its PKI and admin token on this machine, and a seed per machine for an RBSEED stick
-  - `relish cluster export <DIRECTORY>`: Write the cluster's apps, scheduled jobs, namespaces, permissions and policies as `relish apply` TOML, to carry them to a fresh cluster. Changes nothing on the cluster, and says what it left out *(0.3.6, not in 0.3.5)*
-  - `relish cluster import <DIRECTORY>`: Apply a `relish cluster export` directory to this cluster *(0.3.6, not in 0.3.5)*
+  - `relish cluster export <DIRECTORY>`: Write the cluster's apps, scheduled jobs, namespaces, permissions and policies as `relish apply` TOML, to carry them to a fresh cluster. Changes nothing on the cluster, and says what it left out *(0.4.0, not in 0.3.5)*
+  - `relish cluster import <DIRECTORY>`: Apply a `relish cluster export` directory to this cluster *(0.4.0, not in 0.3.5)*
 - `relish image`: Appliance OS images: download, write to a disk, and seed machines
   - `relish image download`: Download the newest OS build for every architecture and check it against the release key
   - `relish image write <IMAGE> <DEVICE>`: Write a disk image (.raw or .raw.zst) onto a device, erasing it
@@ -642,8 +642,8 @@ See [deploy an app](01_deploy-an-app.md) and [writing a controller](15_writing-a
 - `relish history <APP>`: Show deploy history for an app, from every node
 - `relish rollback <APP>`: Rollback an app to the previous version
 - `relish scale --replicas <REPLICAS> <APP>`: Set an app's replica count. It lasts until the app's file is applied again, which puts back the file's count
-- `relish set`: Change one of an app's settings without a manifest, as a deploy *(0.3.6, not in 0.3.5)*
-  - `relish set env <APP> [KEY=VALUE]...`: Set or unset an app's environment variables. It's a deploy like any other: the cluster changes the app's stored spec and rolls it out, and `relish history` and the audit log show it. It lasts until the app's file is applied again, which puts back the file's env. Output names the keys, never their values *(0.3.6, not in 0.3.5)*
+- `relish set`: Change one of an app's settings without a manifest, as a deploy *(0.4.0, not in 0.3.5)*
+  - `relish set env <APP> [KEY=VALUE]...`: Set or unset an app's environment variables. It's a deploy like any other: the cluster changes the app's stored spec and rolls it out, and `relish history` and the audit log show it. It lasts until the app's file is applied again, which puts back the file's env. Output names the keys, never their values *(0.4.0, not in 0.3.5)*
 - `relish stop <APP>`: Scale an app to zero, keeping its configuration; `relish apply` starts it again
 - `relish delete <APP>`: Remove an app from the cluster; each node then stops its instances
 - `relish release <APP>`: Take an app back from the controller that owns it, so `relish apply` and GitOps manage it again (owner or admin)
@@ -675,8 +675,8 @@ See [networking and ingress](03_networking.md).
 
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
 - `relish routes`: Show the ingress routing table as the answering node serves it, with each route's request body limit there
-- `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced *(0.3.6, not in 0.3.5)*
-- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only) *(0.3.6, not in 0.3.5)*
+- `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced *(0.4.0, not in 0.3.5)*
+- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only) *(0.4.0, not in 0.3.5)*
 
 ### Watch what's running
 
@@ -716,7 +716,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
     - `relish agent source show <TARGET>`: Print up to 400 numbered lines of one file: `path` or `path:from-to`
     - `relish agent source extract <DIR>`: Write the source into a new or empty directory, as a git repository when git is installed
   - `relish agent logs <APP>`: An app's newest log lines, as untrusted text: usually why it fails
-  - `relish agent spec <APP>`: An app's settings, labels and resources, declared and running, secrets redacted *(0.3.6, not in 0.3.5)*
+  - `relish agent spec <APP>`: An app's settings, labels and resources, declared and running, secrets redacted *(0.4.0, not in 0.3.5)*
   - `relish agent manual`: The manual compiled into this binary: search it, show a section
     - `relish agent manual search <WORDS>...`: Up to ten sections that mention every word, best first, with excerpts
     - `relish agent manual show <TARGET>`: One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`
@@ -740,7 +740,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
     - `relish agent lease take <app|namespace> <NAME>`: Take a lease before changing an app or a namespace, or renew yours
     - `relish agent lease renew <app|namespace> <NAME>`: Extend a lease you hold
     - `relish agent lease release <app|namespace> <NAME>`: Give up a lease you hold
-  - `relish agent propose --reason <REASON> <apply|scale|rollback|stop|delete|restart|cancel-deploy|set-env|clear-fault> <TARGET> [KEY=VALUE]...`: Propose a change for a person to approve, with its blast radius and undo command *(0.3.6, not in 0.3.5)*
+  - `relish agent propose --reason <REASON> <apply|scale|rollback|stop|delete|restart|cancel-deploy|set-env|clear-fault> <TARGET> [KEY=VALUE]...`: Propose a change for a person to approve, with its blast radius and undo command *(0.4.0, not in 0.3.5)*
   - `relish agent proposals [ID]`: Proposals you can see, newest first; one when given its number
   - `relish agent withdraw <ID>`: Withdraw a pending proposal you made
   - `relish agent undo --reason <REASON> <ID>`: Propose undoing an applied proposal, for a person to approve
@@ -796,7 +796,7 @@ See [security and access](10_security.md).
 - `relish secret`: Manage secrets (encrypt values for use in app configs)
   - `relish secret pubkey [DIR]`: Print the cluster's age public key (for `relish secret encrypt`)
   - `relish secret encrypt --pubkey <PUBKEY> [VALUE]`: Encrypt a plaintext value for use in app config ENC[AGE:...] fields
-  - `relish secret keygen --out <OUT>`: Write a new age key pair for `relish cluster export --seal-to` *(0.3.6, not in 0.3.5)*
+  - `relish secret keygen --out <OUT>`: Write a new age key pair for `relish cluster export --seal-to` *(0.4.0, not in 0.3.5)*
   - `relish secret rotate`: Rotate the secret encryption key (start or finalise)
 - `relish ca`: Back up the cluster's root CA, check the backup, and rotate intermediates
   - `relish ca backup --from <FROM> --out <OUT>`: Re-seal a root CA backup to a new passphrase or age recipient
