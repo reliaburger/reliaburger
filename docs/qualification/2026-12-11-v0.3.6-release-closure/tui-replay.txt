@@ -1,0 +1,21 @@
+# #2921: the staged installs' Terminal UI check, replayed on both gate captures
+#
+# Replayed on the Studio on 12 December 2026, 09:35 GMT, with Python only
+# (no build, no cluster). Each capture is the staged install's own evidence:
+# tui.raw (the pseudo-terminal capture of `relish tui`) and ui-nodes.json
+# (`relish nodes -o json`, taken just before), in
+#   install 1: /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-qualify.19vLoG
+#   install 2: /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-qualify.h9ZRIV
+#
+# "old" is scripts/release/staged_ui.py at the candidate, 06aaf4609 (what the
+# gate ran). "fixed" is the same file after #2922 (427d820d3, merged into
+# release-1-3-6 as f5f329795), which replays the cursor moves onto a grid.
+#
+#   python3 -I staged_ui.py screen tui.raw > tui.txt
+#   python3 -I staged_ui.py missing tui.txt ui-nodes.json frontend
+#
+# An empty list means the screen showed `frontend` and every node.
+
+capture    tui.raw SHA-256                                                    ui-nodes.json SHA-256                                              old checker missing   fixed checker missing
+install 1  5f529fd7d292e4f69e68cf53806d9eb3f44285cad4407482490241179dafa6ee  1db0bfe809738b21a89b8d42688453cc806e11fa2248fb6f5663ce99a48a03b1  rb-d9205c2b3bd0-2     (none)
+install 2  15ec265429136bc7fbd12807392f7f84bcf978ed9517818cc5fe09a0d9c97a7c  d9bd4259c2461241eaccf98f405a3087961a15e9731881981efcd3ed338afbbd  rb-ec37678391c2-3     (none)

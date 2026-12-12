@@ -1030,6 +1030,46 @@ Three things to check before you start the fresh cluster:
   the rest wait with `host_port_taken`. Lower `replicas`, or give each app
   its own port, before you apply it to the new cluster.
 
+### Upgrading from 0.3.5
+
+0.3.6 can't roll onto a 0.3.5 cluster, which keeps state format 78. The
+release makes one bump for all its changes: the state format moves from 78
+to 79, and the protocol stays at 63. Among other things, a deployment record
+now carries the order deployments began in
+([#2637](https://github.com/reliaburger/reliaburger/issues/2637)), the
+egress ownership checkpoint records each sidecar's cgroups
+([#2693](https://github.com/reliaburger/reliaburger/issues/2693)), and the
+council stores a `set_env` proposal kind and a placement `strategy`; the full
+list is in `src/compatibility.rs`. Nodes refuse 63/78 peers and data
+directories, and a 0.3.5 leader refuses `relish upgrade start v0.3.6`
+before it records a run.
+
+The move is a fresh cluster, as [from 0.2.0](#upgrading-from-020), with the
+same steps and the same losses. `relish cluster export` is new in 0.3.6, so
+a 0.3.5 cluster can't export itself: keep your manifests, as before. From
+0.3.6 on, export before the next format bump and import into the new
+cluster ([compatibility before 1.0.0](#compatibility-before-100)).
+
+Three things to check before you start the fresh cluster:
+
+- **Appliance clusters.** Reinstall the machines on the 0.3.6 OS image with
+  `relish netboot` and `relish machines claim`. 0.3.5's `relish os upgrade`
+  refuses an image whose Bun speaks other formats than the cluster
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)), so
+  it refuses 0.3.6's.
+- **Placement spreads by default.** An app with no `[placement] strategy`
+  now goes to the emptiest node that fits, where 0.3.5 packed it onto the
+  fullest, and an app with no CPU or memory request counts as 100m and
+  200 MiB when nodes are ranked
+  ([#2859](https://github.com/reliaburger/reliaburger/issues/2859)). Set
+  `strategy = "pack"` on an app that relied on packing.
+- **Memory alerts and small nodes.** `memory_high` now fires above 85% and
+  `oom_risk` above 95% (were 70% and 85%), and Bun locks its code pages,
+  about 100 MB, by default. On a 2 GB node, `[node] lock_code_in_memory =
+  false` gives that back at the cost of slower turns under memory pressure,
+  and `[alerts.thresholds]` sets the four built-in rules per node
+  ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub

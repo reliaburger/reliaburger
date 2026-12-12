@@ -1,0 +1,149 @@
+# 0.3.6 freeze: the issues the train resolves
+#
+# Collected on 12 December 2026 from `git log origin/main..origin/release-1-3-6`
+# (423 commits, the train tip f5f329795: the frozen candidate 06aaf4609 plus
+# #2922's TUI-check fix) and `gh pr list --base release-1-3-6 --state merged`
+# (82 PR bodies), then checked against each issue open in the 0.3.6 milestone
+# on GitHub the same day (docs/releasing.md, "Every issue closes itself").
+# Paste the "Fixes" block into the gate PR's body when it's rebuilt. Lines
+# that start with "#" are notes, not part of the block.
+#
+# The train's commits mostly say "Part of #N", so the gate PR's body is what
+# closes these. Some commits already carry a closing keyword of their own
+# (for #2108, #2110, #2293, #2637, #2835, #2844, #2862, #2863, #2870, #2902,
+# #2910, #2915 and #2921), and every one of those is in the block below. No
+# commit carries one for an issue that stays open.
+#
+# #2917 and #2918 are added by hand: their PRs, #2913 and #2914, name them
+# only as "Part of". Both fixes are on the train (4e6527998, 457201bc6).
+#
+# Each of #2293 #2626 #2689 #2700 #2710 #2711 was checked against its fix
+# commit (code and tests, not only a mention):
+#   #2293  7efa4a498 (#2695) and eec3c0fc4: a bounded re-ask, a hard deadline
+#   #2626  c9217c4c4 (#2724): validatefs ordered after repart, reboots timed
+#          by the last console line; 40 green appliance runs since 6 Dec, no
+#          hung-check failure. The flakes register row still says "Open":
+#          mark it fixed by #2724 in the post-release docs PR.
+#   #2689  7327c1bff (#2696): a failed runc launch fails the start
+#   #2700  1addb55c1 (#2715): a held app's replicas are restored
+#   #2710  00aa80718 (#2721): finalisation waits out a slow inventory
+#   #2711  c3da3b8e2 (#2718): autoscaling reads the instance's cgroup,
+#          children included
+# #2636 is already closed (maintainer, on the Wyse numbers), so it isn't in
+# the block.
+
+# --- Fixes: the train resolves these; each is open in the 0.3.6 milestone ---
+
+Fixes #710
+Fixes #2108
+Fixes #2110
+Fixes #2111
+Fixes #2293
+Fixes #2626
+Fixes #2637
+Fixes #2689
+Fixes #2693
+Fixes #2700
+Fixes #2710
+Fixes #2711
+Fixes #2712
+Fixes #2713
+Fixes #2714
+Fixes #2722
+Fixes #2727
+Fixes #2742
+Fixes #2748
+Fixes #2754
+Fixes #2755
+Fixes #2756
+Fixes #2757
+Fixes #2758
+Fixes #2764
+Fixes #2767
+Fixes #2771
+Fixes #2778
+Fixes #2783
+Fixes #2789
+Fixes #2792
+Fixes #2793
+Fixes #2794
+Fixes #2795
+Fixes #2796
+Fixes #2804
+Fixes #2809
+Fixes #2810
+Fixes #2815
+Fixes #2822
+Fixes #2826
+Fixes #2828
+Fixes #2835
+Fixes #2841
+Fixes #2842
+Fixes #2843
+Fixes #2844
+Fixes #2847
+Fixes #2857
+Fixes #2858
+Fixes #2859
+Fixes #2861
+Fixes #2862
+Fixes #2863
+Fixes #2870
+Fixes #2876
+Fixes #2877
+Fixes #2878
+Fixes #2879
+Fixes #2880
+Fixes #2881
+Fixes #2882
+Fixes #2886
+Fixes #2889
+Fixes #2890
+Fixes #2895
+Fixes #2902
+Fixes #2910
+Fixes #2915
+Fixes #2917
+Fixes #2918
+Fixes #2921
+
+# --- Doubtful: no keyword yet; each needs a check or a decision ---
+#
+# #2646  The soak coverage plan's process-runtime lane (process-runtime.yml,
+#        one and three nodes, both architectures) is on the train but hasn't
+#        run against this candidate. Add its line once the lane passes on
+#        nightly-v0.3.6-48846144937-1 (or the release build's staging), or
+#        move the issue to 0.4.0.
+# #2699  The rolling and blue-green half is fixed (cb183fbc5, #2716). The
+#        issue's last comment (6 Dec) asks to trace, before closing, whether
+#        a brand-new app's first deploy takes a path that skips the #1967
+#        claim (`soak-secret-thief-ns` was refused as Full). Not traced yet.
+# #2645  In the 0.4.0 milestone, but the train has its work: soak coverage
+#        H1 (3a1206534) drafts a report against gate-leaky in the staged
+#        install, and both gate installs passed "Bug reports an agent
+#        drafts". The maintainer may want it back in 0.3.6 with its own line.
+#
+# --- Part of: the train works on these, and they stay open on purpose ---
+#
+# #2726  Bun's code pages: #2732 locks them with MLOCK_ONFAULT, but the jobs
+#        final's failure 2 (02:53 GMT, node 3) was a first-touch fault after
+#        a restart. Pending the maintainer: accept for 0.3.6, move to 0.4.0
+#        with eager locking.
+# #2888  Bun's RSS rises during a 3-minute write stall: accepted (10 Dec).
+# #2924  An executor's control-socket close on a runtime worker: the V02
+#        fast tier's two slow turns, accepted (maintainer, 11 Dec); 0.4.0.
+# #2923  relish mcp's diagnose and its own token, on probation in both
+#        staged installs; 0.4.0. Check before the tag that relish mcp
+#        doesn't serve under the admin token.
+# #2925  The jobs final's failure 1, a harness artefact (a stale instance
+#        list); 0.4.0.
+# #2926  The jobs final's failure 3: a harness artefact, plus a minor
+#        product issue (relish logs skips a Suspect node). Pending the
+#        maintainer; 0.4.0.
+#
+# --- Stay open, nothing to close on the train: move at release ---
+#
+# #1679  The agent-versus-Kubernetes benchmark: its runs go against the
+#        published 0.3.6 (13-14 December), so it moves on.
+# #2036  The audit exceptions: reviewed, with the next review on 10 February
+#        2027 (#2776); chrono and humantime still have no fixed release.
