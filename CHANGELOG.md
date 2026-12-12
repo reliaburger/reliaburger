@@ -11,9 +11,15 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [Unreleased] - 0.3.6
+## [Unreleased] - 0.4.0
 
 Not released yet: this is what the train carries.
+
+### Upgrading
+
+- 0.4.0 moves the wire protocol from 63 to 64 and the state format from 79 to 80 (64/80), once for the whole release, so a 0.3.6 cluster can't roll onto it in place: nodes refuse 63/79 peers and data directories. Start a fresh cluster.
+
+## [0.3.6] - 2026-12-12
 
 ### Added
 
