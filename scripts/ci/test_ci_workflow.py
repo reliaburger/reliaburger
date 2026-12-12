@@ -582,6 +582,19 @@ class TrainAndQueueTests(unittest.TestCase):
                 self.assertIn("git branch -r --list 'origin/release-*'", text)
                 self.assertIn("sort -V | tail -n 1", text)
 
+    def test_the_mutants_nightly_gets_swap_before_it_builds(self):
+        # It builds the lib tests for the baseline and again for every
+        # mutant: about 15.6 GB in one rustc (#2622). Without the top-up
+        # its runner was lost on six nights out of seven, 4 to 10 December
+        # 2026, and a lost runner leaves no summary and no cache. The step
+        # comes before the job switches to the train, so it runs the copy
+        # of give-swap that came with this workflow.
+        text = (WORKFLOWS / "mutants.yml").read_text()
+        swap = text.index("scripts/ci/give-swap 8388608 /")
+        self.assertLess(swap, text.index('git checkout --quiet --detach "$ref"'))
+        self.assertLess(swap, text.index("cargo mutants --list"))
+        self.assertIn("swapon --show", text[swap:text.index("- name: Choose what to mutate")])
+
     def test_a_merge_group_is_judged_against_the_commit_it_sits_on(self):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
                       self.jobs["changes"])
