@@ -241,9 +241,9 @@
   },
   {
     "source": "src/bun/resident_code.rs",
-    "function": "resident_code_is_locked_once_it_has_run",
+    "function": "every_page_of_the_code_is_locked_from_the_start",
     "binary": "reliaburger",
-    "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run"
+    "test": "bun::resident_code::tests::every_page_of_the_code_is_locked_from_the_start"
   },
   {
     "source": "src/sesame/identity.rs",

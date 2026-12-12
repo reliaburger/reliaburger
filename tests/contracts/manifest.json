@@ -4580,9 +4580,9 @@
           ]
         },
         {
-          "id": "issue-2726-resident_code_is_locked_once_it_has_run",
+          "id": "issue-2726-every_page_of_the_code_is_locked_from_the_start",
           "binary": "reliaburger",
-          "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run",
+          "test": "bun::resident_code::tests::every_page_of_the_code_is_locked_from_the_start",
           "requires": [
             "linux-root-storage"
           ],
