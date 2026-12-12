@@ -595,6 +595,74 @@ async fn an_agent_token_is_never_admin_and_short_lived() {
     );
 }
 
+/// #2923: `relish mcp`, started from an admin context, makes its own agent
+/// tokens through this API: a read-only one, and a deployer one for
+/// `--propose`. Its stand-in clusters took any lifetime, so it asked for
+/// one in days, which an agent token refuses, and on a real cluster every
+/// tool that needs the cluster failed with `api`. Here it asks the real
+/// router.
+#[tokio::test]
+async fn relish_mcp_makes_its_own_agent_tokens_on_a_real_cluster() {
+    use crate::relish::mcp::credentials::{self, Credential, Obtained, Purpose, Scope};
+
+    let cluster = cluster("proposal-relish-mcp-token").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = cluster.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let admin = crate::relish::client::BunClient::new_with_token(&endpoint, Some(&cluster.alice));
+    let directory = tempfile::tempdir().unwrap();
+    for (purpose, namespace, role) in [
+        (Purpose::Read, None, ApiRole::ReadOnly),
+        (Purpose::Propose, Some("shop"), ApiRole::Deployer),
+    ] {
+        let scope = Scope {
+            owner: "laptop".to_string(),
+            endpoint: endpoint.clone(),
+            namespace: namespace.map(str::to_string),
+            purpose,
+        };
+        let path = directory.path().join(format!("{role}.json"));
+        let now = credentials::now();
+        let (credential, obtained) = credentials::obtain(&path, &scope, &admin, now, None)
+            .await
+            .unwrap_or_else(|error| panic!("{role}: {error}"));
+        assert_eq!(obtained, Obtained::Minted, "{role}");
+        let Credential::Minted(token) = credential else {
+            panic!("{role}: the admin context minted nothing");
+        };
+
+        let stored = credentials::StoredToken::load(&path).unwrap().unwrap();
+        assert!(credentials::made_by_relish_mcp(&stored.name), "{role}");
+        let day = credentials::TOKEN_TTL_DAYS * 24 * 60 * 60;
+        let expires = stored.expires_at.expect("an agent token expires");
+        assert!(
+            (now + day - 60..=now + day + 60).contains(&expires),
+            "{role}: expires at {expires}, not a day after {now}"
+        );
+
+        // The cluster holds it as an agent token with the role asked for.
+        let security = cluster.council.security_state().await;
+        let made = security
+            .api_tokens
+            .iter()
+            .find(|token| token.name == stored.name)
+            .unwrap_or_else(|| panic!("{role}: {} isn't on the cluster", stored.name));
+        assert_eq!(made.role, role);
+        assert_eq!(made.kind, TokenKind::Agent);
+
+        // And the agent's tools can read with it.
+        let (status, body) = cluster.get("/v1/apps", &token).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {body}");
+    }
+}
+
 /// The example guardrails (#1682).
 const GUARDRAILS: &str = include_str!("../../../examples/agents/guardrails.toml");
 

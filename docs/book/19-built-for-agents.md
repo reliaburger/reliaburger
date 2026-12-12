@@ -5787,8 +5787,8 @@ that records what it was asked to do, so they check "the preview makes
 nothing" and "`--yes` makes it once" without a cluster.
 
 The tests for `credentials` run against a stand-in API with an admin bearer
-and a read-only one: an admin context makes a `read-only` token with
-`ttl_days: 1` and stores it with mode 0600; a stored token is reused with no
+and a read-only one: an admin context makes a `read-only` token that lives
+a day and stores it with mode 0600; a stored token is reused with no
 request at all; a read-only context makes nothing; an expired token, one
 about to expire and one from another cluster are replaced, the old one
 revoked; a namespace confines the token and gets its own file, and a
@@ -10452,6 +10452,26 @@ server wants is one enum, `credentials::Purpose`, with the role and the file
 name as methods on it, so the two can't be mixed up. The read-only token is
 an agent token now too, so the audit log names everything an MCP connection
 does as an agent's.
+
+That last change broke the read-only token, and nothing noticed for a month.
+An agent token's lifetime goes in `ttl_seconds`, at most seven days, and the
+cluster refuses one given in `ttl_days` with a 400: days are for people's
+tokens, which may live for months. `obtain` kept asking for
+`TokenLifetime::Days(1)`, as it had for a person's token. The stand-in API in
+`credentials/tests.rs` accepted anything, and its test even asserted
+`ttl_days: 1`, so every test passed while every `relish mcp` started from an
+admin context failed: no token, so each tool that needs the cluster answered
+`api`. It failed closed, which is the one thing it got right: the admin
+token was never sent instead. The 0.3.6 gate's staged install found it
+([#2923](https://github.com/reliaburger/reliaburger/issues/2923)), by
+calling `diagnose` through `relish mcp` against a real cluster and then
+looking for a `relish-mcp-` token in `relish token list`. The fix asks for
+`TokenLifetime::Seconds(TOKEN_TTL_DAYS * 24 * 60 * 60)`. The test that would
+have caught it lives on the other side, in `src/bun/api/proposal_tests.rs`:
+it serves the real router on a loopback port and runs `credentials::obtain`
+against it, for both purposes, so the request relish builds meets the rules
+the cluster enforces. A stand-in is only as strict as whoever wrote it, and
+this one was written before the rule existed.
 
 "Confined to `--namespace`" was a promise the first version didn't keep.
 `--namespace` is optional, and without it `obtain` asked for a token with
