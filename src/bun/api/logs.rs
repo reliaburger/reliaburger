@@ -1035,13 +1035,34 @@ fn log_query_error(error: crate::ketchup::types::KetchupError) -> Response {
         .into_response()
 }
 
+/// The members a cluster log query chooses from, with what gossip last said
+/// about each: every member gossip remembers, so a suspect one is asked and
+/// a dead one is named as dead (#2926). Without that table (small embedded
+/// routers), the live members alone.
+pub(super) async fn log_query_members(
+    known: Option<&super::KnownMembers>,
+    live: &RwLock<Vec<super::NodeMembershipInfo>>,
+) -> Vec<(super::NodeMembershipInfo, crate::mustard::state::NodeState)> {
+    match known {
+        Some(known) => known.members().await,
+        None => live
+            .read()
+            .await
+            .iter()
+            .map(|member| (member.clone(), crate::mustard::state::NodeState::Alive))
+            .collect(),
+    }
+}
+
 /// `GET /v1/logs/query/{app}/{namespace}?start=S&end=E&grep=G&tail=N`
 ///
-/// Cross-node log query. Fans out to every live member (an app's lines stay
-/// on each node it ever ran on, see [`crate::ketchup::query::query_targets`])
-/// and merges the answers in ingest order.
+/// Cross-node log query. Fans out to every live or suspect member (an app's
+/// lines stay on each node it ever ran on, see
+/// [`crate::ketchup::query::query_targets`]) and merges the answers in ingest
+/// order.
 pub(super) async fn logs_cross_node_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<super::KnownMembers>>,
     State(state): State<ApiState>,
     Path((app, namespace)): Path<(String, String)>,
     Query(mut query): Query<LogsQuery>,
@@ -1119,25 +1140,32 @@ pub(super) async fn logs_cross_node_handler(
                     .unwrap_or_default()
             })
             .await;
-        let live: Vec<(String, String)> = membership
-            .read()
-            .await
-            .iter()
-            .map(|member| {
-                (
-                    member.node_id.0.clone(),
-                    state.cluster_http.url(&member.address.to_string(), ""),
+        // Suspect members are asked too: a suspect node usually answers, and
+        // leaving it out returned a stale tail with no sign of why (#2926).
+        // Each node's deadline bounds what a suspect one that doesn't answer
+        // costs.
+        let members: Vec<crate::ketchup::query::QueryMember> =
+            log_query_members(known.as_deref(), membership)
+                .await
+                .into_iter()
+                .map(
+                    |(member, member_state)| crate::ketchup::query::QueryMember {
+                        node_id: member.node_id.0,
+                        address: state.cluster_http.url(&member.address.to_string(), ""),
+                        state: member_state,
+                    },
                 )
-            })
-            .collect();
-        let targets = crate::ketchup::query::query_targets(&placed, &live);
-        let nodes = targets.reachable;
-        // A placed node with no membership entry can't be reached at all.
+                .collect();
+        let targets = crate::ketchup::query::query_targets(&placed, &members);
+        // A placed node gossip marks dead or left, or doesn't list at all,
+        // can't be asked; the warning names which.
         let mut warnings: Vec<LogQueryWarning> = targets
             .unreachable
-            .into_iter()
+            .iter()
+            .cloned()
             .map(LogQueryWarning::from)
             .collect();
+        let nodes = &targets.reachable;
 
         let node_count = nodes.len() + warnings.len();
 
@@ -1145,7 +1173,7 @@ pub(super) async fn logs_cross_node_handler(
         let timeout = std::time::Duration::from_secs(10);
         match fan_out_query(
             &log_query,
-            &nodes,
+            nodes,
             &state.cluster_http.client(),
             timeout,
             state.service_token.as_deref(),
@@ -1157,7 +1185,12 @@ pub(super) async fn logs_cross_node_handler(
                 // Each node that failed the fan-out becomes a warning that
                 // keeps its cause, so the caller sees "wolf4 timed out after
                 // 10s", not a silent empty or a bare "did not respond" (#282).
-                warnings.extend(result.failures.into_iter().map(LogQueryWarning::from));
+                warnings.extend(
+                    result
+                        .failures
+                        .into_iter()
+                        .map(|failure| targets.warning(failure)),
+                );
                 // Apply tail after merge (fan_out already merge-sorted)
                 warnings.extend(cap_entries(&mut entries, query.tail));
                 Json(LogQueryResult {

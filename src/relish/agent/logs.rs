@@ -685,6 +685,7 @@ mod tests {
         result.warnings.push(LogQueryWarning::NodeFailed {
             node_id: "node-3".to_string(),
             reason: crate::ketchup::types::NodeFailureReason::TimedOut { after_ms: 10_000 },
+            suspect: false,
         });
         let value = answer_json(&request, result, 4096);
         let summary = &value["data"]["summary"];

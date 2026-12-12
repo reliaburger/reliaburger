@@ -2154,3 +2154,40 @@ async fn a_forward_reaches_the_instance_on_the_node_relish_is_connected_to() {
     assert_eq!(located.node, "node-1");
     assert_eq!(located.target.instance, "default__web-0");
 }
+
+/// #2926: the log query read the live-only table, so a member gossip
+/// suspected for a moment wasn't asked and a dead one looked absent. It
+/// now takes every remembered member with its state.
+#[tokio::test]
+async fn a_log_query_sees_suspect_and_dead_members_with_their_state() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let known = KnownMembers::default();
+    let none = std::collections::BTreeSet::new();
+    let now = std::time::Instant::now();
+    let mut roster = roster_of(&[known_member("n1", 9101)], Alive);
+    roster.extend(roster_of(&[known_member("n2", 9102)], Suspect));
+    roster.extend(roster_of(&[known_member("n3", 9103)], Dead));
+    known.refresh(roster, &none, now).await;
+    let live = RwLock::new(vec![known_member("n1", 9101)]);
+
+    let mut members: Vec<(String, u16, crate::mustard::state::NodeState)> =
+        super::logs::log_query_members(Some(&known), &live)
+            .await
+            .into_iter()
+            .map(|(info, state)| (info.node_id.0, info.address.port(), state))
+            .collect();
+    members.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        members,
+        vec![
+            ("n1".to_string(), 9101, Alive),
+            ("n2".to_string(), 9102, Suspect),
+            ("n3".to_string(), 9103, Dead),
+        ]
+    );
+
+    // Without the remembered-member table, the live members alone.
+    let fallback = super::logs::log_query_members(None, &live).await;
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].1, Alive);
+}

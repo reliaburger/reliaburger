@@ -1477,6 +1477,7 @@ mod tests {
                 warnings: vec![LogQueryWarning::NodeFailed {
                     node_id: "wolf4".to_string(),
                     reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+                    suspect: false,
                 }],
             },
             &mut builder,

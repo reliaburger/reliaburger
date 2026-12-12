@@ -414,6 +414,17 @@ impl KnownMembers {
             .collect()
     }
 
+    /// Every remembered member, live or down, with its API endpoint and what
+    /// gossip last said about it.
+    pub async fn members(&self) -> Vec<(NodeMembershipInfo, crate::mustard::state::NodeState)> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .map(|known| (known.member.info.clone(), known.member.state))
+            .collect()
+    }
+
     /// Remembered members that are down: dead to gossip, or reaped by it.
     pub async fn down(&self) -> Vec<RosterMember> {
         self.0

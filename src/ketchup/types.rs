@@ -178,6 +178,11 @@ pub enum LogQueryWarning {
     NodeFailed {
         node_id: String,
         reason: NodeFailureReason,
+        /// Gossip marked the node suspect when the query asked it. A
+        /// suspect node is still asked, since it usually answers; when it
+        /// doesn't, the warning says what gossip thought of it (#2926).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        suspect: bool,
     },
     /// The caller named no tail and the answer reached the default cap, or
     /// asked for more than the maximum: only the newest `limit` lines came
@@ -188,9 +193,19 @@ pub enum LogQueryWarning {
 impl std::fmt::Display for LogQueryWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NodeFailed { node_id, reason } => {
-                write!(f, "no logs from node {node_id}: {reason}")
-            }
+            Self::NodeFailed {
+                node_id,
+                reason,
+                suspect: false,
+            } => write!(f, "no logs from node {node_id}: {reason}"),
+            Self::NodeFailed {
+                node_id,
+                reason,
+                suspect: true,
+            } => write!(
+                f,
+                "no logs from node {node_id} (gossip marks it suspect): {reason}"
+            ),
             Self::Truncated { limit } => write!(
                 f,
                 "showing the newest {limit} lines; use --since or --tail to choose others"
@@ -207,9 +222,14 @@ impl std::fmt::Display for LogQueryWarning {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeFailureReason {
-    /// The app is placed there, but the node has no live membership entry,
-    /// so there's no address to ask.
+    /// The app is placed there, but gossip has no entry for the node at
+    /// all, so there's no address to ask.
     NotInMembership,
+    /// The app is placed there, but gossip marks the node dead or left, so
+    /// it isn't asked (#2926).
+    MemberDown {
+        state: crate::mustard::state::NodeState,
+    },
     /// No complete answer (headers and body) within the per-node deadline.
     TimedOut { after_ms: u64 },
     /// The request never got an HTTP answer: refused or reset connection,
@@ -227,6 +247,7 @@ impl std::fmt::Display for NodeFailureReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotInMembership => write!(f, "not in the membership table"),
+            Self::MemberDown { state } => write!(f, "gossip marks it {state}"),
             Self::TimedOut { after_ms } if after_ms % 1000 == 0 => {
                 write!(f, "timed out after {}s", after_ms / 1000)
             }
@@ -281,6 +302,7 @@ mod tests {
             warnings: vec![LogQueryWarning::NodeFailed {
                 node_id: "node-2".to_string(),
                 reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+                suspect: false,
             }],
         };
         let json = serde_json::to_string(&result).unwrap();
@@ -298,6 +320,7 @@ mod tests {
                 status: 503,
                 body: "draining".to_string(),
             },
+            suspect: false,
         };
         let json = serde_json::to_value(&w).unwrap();
         assert_eq!(
@@ -363,9 +386,83 @@ mod tests {
             let warning = LogQueryWarning::NodeFailed {
                 node_id: "wolf4".to_string(),
                 reason,
+                suspect: false,
             };
             assert_eq!(warning.to_string(), expected);
         }
+    }
+
+    /// #2926: a placed node gossip marks dead or left was reported as "not
+    /// in the membership table", though the table lists it. The warning now
+    /// names the state gossip gives it.
+    #[test]
+    fn a_down_member_warning_names_its_gossip_state() {
+        use crate::mustard::state::NodeState;
+        for (state, expected) in [
+            (
+                NodeState::Dead,
+                "no logs from node wolf4: gossip marks it dead",
+            ),
+            (
+                NodeState::Left,
+                "no logs from node wolf4: gossip marks it left",
+            ),
+        ] {
+            let warning = LogQueryWarning::NodeFailed {
+                node_id: "wolf4".to_string(),
+                reason: NodeFailureReason::MemberDown { state },
+                suspect: false,
+            };
+            assert_eq!(warning.to_string(), expected);
+        }
+    }
+
+    /// #2926: a suspect node is asked; when it doesn't answer, the warning
+    /// says gossip suspected it, so the reader knows why it was slow.
+    #[test]
+    fn a_suspect_members_failure_says_gossip_suspects_it() {
+        let warning = LogQueryWarning::NodeFailed {
+            node_id: "wolf4".to_string(),
+            reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+            suspect: true,
+        };
+        assert_eq!(
+            warning.to_string(),
+            "no logs from node wolf4 (gossip marks it suspect): timed out after 10s"
+        );
+    }
+
+    /// The suspect flag travels only when set, and a down member's state
+    /// travels with its reason.
+    #[test]
+    fn suspect_and_member_state_travel_on_the_wire() {
+        let suspect = LogQueryWarning::NodeFailed {
+            node_id: "n1".to_string(),
+            reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+            suspect: true,
+        };
+        let json = serde_json::to_value(&suspect).unwrap();
+        assert_eq!(json["NodeFailed"]["suspect"], true);
+        let decoded: LogQueryWarning = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, suspect);
+
+        let down = LogQueryWarning::NodeFailed {
+            node_id: "n1".to_string(),
+            reason: NodeFailureReason::MemberDown {
+                state: crate::mustard::state::NodeState::Dead,
+            },
+            suspect: false,
+        };
+        let json = serde_json::to_value(&down).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"NodeFailed": {
+                "node_id": "n1",
+                "reason": {"kind": "member_down", "state": "Dead"},
+            }})
+        );
+        let decoded: LogQueryWarning = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, down);
     }
 
     #[test]

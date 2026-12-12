@@ -51,12 +51,17 @@ that moved nodes keeps its name, so its two runs show as
 wrote them. Lines from different runs are interleaved by their nodes' clocks,
 so near-simultaneous lines from two runs can appear in either order.
 
-A node that contributes nothing gets a `warning:` line on stderr naming it and
-the reason, and you still get every other node's lines:
+The query asks every node gossip calls alive or suspect. A suspect node
+usually still answers, so its lines are in the answer; if it doesn't answer
+within 10 seconds, the rest still come back. A node that contributes nothing
+gets a `warning:` line on stderr naming it and the reason, and you still get
+every other node's lines. A suspect node's warning says so, like
+`warning: no logs from node rb-4f2a9c1e07b3-2 (gossip marks it suspect): timed out after 10s`.
 
 | Warning ends with | What to look at |
 |---|---|
-| `not in the membership table` | the app is placed there but gossip doesn't see the node; `relish nodes` |
+| `gossip marks it dead` or `gossip marks it left` | the app is placed there but the node is down, so it wasn't asked; `relish nodes` |
+| `not in the membership table` | the app is placed there but gossip has never heard of the node; `relish nodes` |
 | `timed out after 10s` | the node is up but slow or stuck; its journal, `relish wtf` |
 | `request failed (connect or TLS): …` | network, firewall or certificates between the nodes |
 | `answered HTTP 403: …` (or another status) | the node refused or failed; the body says why |

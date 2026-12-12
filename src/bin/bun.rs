@@ -2036,7 +2036,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 };
                 // Live members for fan-out; every known member for the relay,
                 // fault reversal and the nodes listing, which must reach and
-                // report a node-killed peer.
+                // report a node-killed peer, and for the log query, which
+                // asks suspect members too and names a dead one (#2926).
                 let live: Vec<api::NodeMembershipInfo> = roster
                     .iter()
                     .filter(|member| member.state == NodeState::Alive)

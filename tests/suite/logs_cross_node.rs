@@ -13,14 +13,27 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 
 use reliaburger::ketchup::log_store::LogStore;
-use reliaburger::ketchup::query::fan_out_query;
+use reliaburger::ketchup::query::{QueryMember, fan_out_query};
 use reliaburger::ketchup::types::{LogEntry, LogQuery, LogStream};
+use reliaburger::mustard::state::NodeState;
 
 /// Pair each server URL with a stable node id, as the API layer does.
 fn nodes(urls: &[String]) -> Vec<(String, String)> {
     urls.iter()
         .enumerate()
         .map(|(i, u)| (format!("node{}", i + 1), u.clone()))
+        .collect()
+}
+
+/// Every node as a member gossip calls alive.
+fn alive_members(nodes: &[(String, String)]) -> Vec<QueryMember> {
+    nodes
+        .iter()
+        .map(|(node_id, address)| QueryMember {
+            node_id: node_id.clone(),
+            address: address.clone(),
+            state: NodeState::Alive,
+        })
         .collect()
 }
 
@@ -101,7 +114,7 @@ async fn tail_after_an_app_moves_back_includes_the_nodes_it_ran_on_meanwhile() {
     let (meanwhile, _dir2) = store_with_entries(&[200, 201, 202], "INCR").await;
     let url1 = start_server(test_router(old_home)).await;
     let url2 = start_server(test_router(meanwhile)).await;
-    let members = nodes(&[url1, url2]);
+    let members = alive_members(&nodes(&[url1, url2]));
 
     let targets = reliaburger::ketchup::query::query_targets(&["node1".to_string()], &members);
     let query = LogQuery {
@@ -120,6 +133,44 @@ async fn tail_after_an_app_moves_back_includes_the_nodes_it_ran_on_meanwhile() {
     .await
     .unwrap();
 
+    let mut entries = result.entries;
+    let newest = entries.split_off(entries.len().saturating_sub(2));
+    let timestamps: Vec<u64> = newest.iter().map(|e| e.timestamp).collect();
+    assert_eq!(timestamps, vec![201, 202]);
+}
+
+/// #2926: the app runs on node 2, which gossip marked suspect for a moment
+/// after a fault window closed. Node 2 still answered, but the query left it
+/// out, so the tail was node 1's lines from an earlier instance. A suspect
+/// member is asked, and its newer lines make the tail.
+#[tokio::test]
+async fn tail_includes_a_suspect_node_that_still_answers() {
+    let (earlier, _dir1) = store_with_entries(&[100, 101, 102], "INCR").await;
+    let (current, _dir2) = store_with_entries(&[200, 201, 202], "INCR").await;
+    let url1 = start_server(test_router(earlier)).await;
+    let url2 = start_server(test_router(current)).await;
+    let mut members = alive_members(&nodes(&[url1, url2]));
+    members[1].state = NodeState::Suspect;
+
+    let targets = reliaburger::ketchup::query::query_targets(&["node2".to_string()], &members);
+    assert!(targets.unreachable.is_empty());
+    let query = LogQuery {
+        app: "web".to_string(),
+        namespace: "default".to_string(),
+        tail: Some(2),
+        ..Default::default()
+    };
+    let result = fan_out_query(
+        &query,
+        &targets.reachable,
+        &reqwest::Client::new(),
+        std::time::Duration::from_secs(5),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(result.failures.is_empty());
     let mut entries = result.entries;
     let newest = entries.split_off(entries.len().saturating_sub(2));
     let timestamps: Vec<u64> = newest.iter().map(|e| e.timestamp).collect();
