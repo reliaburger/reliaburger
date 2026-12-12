@@ -425,6 +425,12 @@ pub struct Compatibility {
 /// keep_tags` retention finds beyond a repository's newest tags (#2539). An
 /// older node can't read the entry or the reordered snapshot; this bump
 /// already keeps it out of the cluster.
+/// `StopPolicy::signal` is optional in every `OciSpec` (instance records,
+/// runtime intents, process owner records), left out when unset, and a
+/// runtime intent gains `image_stop_signal`, the image's `STOPSIGNAL`, left
+/// out when unset (#1309). The intent's own `version` stays 5: an older
+/// binary refuses an intent that carries the new field, and this bump
+/// already refuses its data directory.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

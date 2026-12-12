@@ -415,7 +415,7 @@ impl RuncGrill {
             image_stop_signal = match pulled.config.stop_signal_for(spec.stop.as_ref()) {
                 Ok(signal) => signal,
                 Err(error) => {
-                    eprintln!(
+                    crate::diag!(
                         "grill: {instance}: the image's STOPSIGNAL can't be used, so a stop \
                          sends SIGTERM; set stop_signal in the app to choose another: {error}"
                     );
