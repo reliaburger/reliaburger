@@ -10561,9 +10561,10 @@ heartbeat mustn't wait on a disk to run its own code. Linux gives us
 `mlock2(addr, len, MLOCK_ONFAULT)`: the pages in that range stay
 resident once they've been touched, and pages never touched are never
 read in. Locking the whole binary with plain `mlock` would read all of
-it in at once, a few hundred megabytes of code Bun mostly never runs.
+it in at once, most of it code Bun never runs, we thought.
 `MLOCK_ONFAULT` keeps what Bun actually uses, about 80 MiB, which is the
-steady state the soak's snapshots show.
+steady state the soak's snapshots show. (That reasoning didn't survive
+the next gate; see "The first touch" below.)
 
 Which ranges? `/proc/self/maps` lists every mapping of the process, one
 line each:
@@ -10778,6 +10779,132 @@ some (or all) tasks were waiting for memory or for I/O. A worker in
 `filemap_fault` with a climbing fault count, under memory pressure, is
 paged-out code. We'd rather the next one says so than leaves us reading
 `el0_ia` out of a stack.
+
+#### The first touch
+
+The 0.3.6 release gate's 8-hour jobs final failed on one slow turn, and the
+snapshot had all the new instrumentation in it:
+
+```
+pressure io:     some avg10=32.70 avg60=43.56 avg300=46.17; full avg10=0.00 avg60=10.90 avg300=14.37
+tid 3961127 tokio-rt-worker S majflt=4 wchan=futex_do_wait
+tid 3961128 tokio-rt-worker D majflt=2 wchan=__wait_on_buffer syscall=not in a syscall [ran the agent loop]
+    __wait_on_buffer
+    ext4_read_bh
+    __read_extent_tree_block
+    ext4_find_extent
+    ...
+    do_sync_mmap_readahead
+    ... 13 more
+```
+
+A worker in a file fault again, with the lock in place and working
+(`Mlocked:` 100 MiB on that node, and Bun's file-backed memory never fell).
+So it wasn't an evicted page. To find the page's disk block, ext4 had to
+read an extent-tree block, which only a file with more than four extents
+has. The small libraries fit in their inode; Bun's 127 MB binary, written
+fresh by an upgrade an hour before, doesn't. The page was Bun's own code,
+and it had never been read in at all.
+
+That is what `MLOCK_ONFAULT` promises, read the other way. A page is
+locked once it has run, so a page that hasn't run yet comes from the
+disk the first time it does. Bun had been killed and restarted 33
+minutes earlier by the soak. Three seconds before the stall, the new
+process ran its first catalogue pulse, which drives volumes, ingress,
+firewall and secrets: code this process had never touched. The old
+process had touched it, but its lock ended with it, and on a node with
+70 MB free the kernel had long since reclaimed those pages. The first
+touch queued behind a disk that had spent 46% of the last five minutes
+stalled on fsyncs. The other worker was parked on tokio's condition
+variable, not on the I/O driver, so nobody ran the timer wheel, and a
+turn bounded at 500 ms took 1184.
+
+So we dropped the flag. `mlock2(start, length, 0)` faults in every page of
+the range before it returns, and keeps them all. The worry that stopped us
+the first time was size, and it was wrong: a release Bun's code segment is
+116.6 MiB, not hundreds. `.text` is 87.8 of that, and the rest is
+read-only data, unwinding tables and relocations. Bun touches about 85
+MiB of it in a day's work. On a Lima VM, a release Bun's mappings came
+to 122.7 MiB: 116.6 of code segment, 3.7 of read-only data and 2.4 of
+library code. The first version held about 85 MiB of Bun's own pages
+(the soak's `RssFile`), so the whole lot costs roughly 38 MiB more.
+
+Reading 120 MiB from a disk takes time, under a second on a healthy one
+and much longer on the disk that caused all this. `main` used to lock
+before building the runtime, which was fine when locking read nothing.
+Now it starts a thread for it:
+
+```rust
+pub fn keep_code_resident(wanted: bool) {
+    let spawned = std::thread::Builder::new()
+        .name("bun-code-lock".to_string())
+        .spawn(move || lock_and_say(wanted));
+    if spawned.is_err() {
+        lock_and_say(wanted);
+    }
+}
+```
+
+`std::thread::Builder` is the long form of `std::thread::spawn`; it lets
+us name the thread, so a stall snapshot taken during startup says what
+the thread is, and it returns a `Result` instead of panicking when the
+OS can't make a thread. The closure takes `wanted` by `move`. A `bool`
+is `Copy`, so moving it into the closure copies it, and the fallback
+call on the next line can still use the original. With a `String` that
+second use wouldn't compile: the value would belong to the closure. We
+don't wait for the thread (the `JoinHandle` in `spawned` is dropped,
+which detaches it), and it doesn't need to finish before Bun starts
+work. Until it does, Bun's code faults in as it always did.
+
+Two holes closed in the same change. The shared libraries' code (libc,
+libm, libgcc_s, the dynamic loader) was never locked, and Bun's
+file-backed memory did dip by a few hundred KiB now and then on every
+node, which is those pages being reclaimed. `code_mappings` now also
+takes every `r-xp` mapping of any other file, which is a path starting
+with `/`. That leaves out `[vdso]`, the kernel's own page of code mapped
+into every process, which can't be locked or evicted. The portable tests
+check the selection on a fixture with libc, the loader and a vDSO in it.
+
+And the gated test now asks for all of it, not some of it:
+`every_page_of_the_code_is_locked_from_the_start` locks the test binary's
+code and reads the `smaps` blocks of its text mapping and libc's. The old
+test, `Locked:` above zero, passed on the version with the hole. Our
+first try at the new one asked for `Locked:` equal to `Rss:` equal to
+`Size:`, and failed on Linux with every page locked: libc showed 127 kB
+locked out of 1,640. `Locked:` turns out to be proportional, like `Pss:`
+(the proportional set size): a page shared by thirteen processes counts
+a thirteenth in each. libc is shared by everything, and under nextest so
+is the test binary, whose other tests run from the same file at the same
+time. So the test asks three things that don't depend on sharing:
+`Rss:` equal to `Size:` (every page is resident), `Locked:` equal to
+`Pss:` (every resident page is locked) and `lo` among the mapping's
+`VmFlags`.
+
+The snapshot left one question open: the faulting frame was cut off by
+`... 13 more`. `parse_stack` kept the top twelve frames, which say what
+the kernel was waiting for. The bottom ones say how the thread got into
+the kernel: `el0_ia` for an instruction fetch, `el0_da` for a data load.
+That one frame would have told us "code" without the extent-tree
+detective work. So `parse_stack` now keeps the top twelve, a
+`... N more` line, and the bottom three:
+
+```rust
+if frames.len() <= MAX_STACK_FRAMES + STACK_TAIL_FRAMES {
+    return frames.iter().map(|frame| frame.to_string()).collect();
+}
+let tail_start = frames.len() - STACK_TAIL_FRAMES;
+let mut kept: Vec<String> = frames[..MAX_STACK_FRAMES]
+    .iter()
+    .map(|frame| frame.to_string())
+    .collect();
+kept.push(format!("... {} more", tail_start - MAX_STACK_FRAMES));
+kept.extend(frames[tail_start..].iter().map(|frame| frame.to_string()));
+```
+
+`frames[..MAX_STACK_FRAMES]` and `frames[tail_start..]` are slices: views
+into the vector, with no copy, and a range that runs past the end
+panics. The early return is what makes them safe. Past it, `frames` is
+longer than the head and tail together, so both ranges are in bounds.
 
 #### The lock that went to the back of the queue
 

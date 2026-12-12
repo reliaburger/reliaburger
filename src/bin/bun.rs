@@ -943,8 +943,9 @@ fn main() -> anyhow::Result<()> {
     if let Err(error) = reliaburger::diag::start() {
         eprintln!("bun: warning: diagnostics write directly to stderr: {error}");
     }
-    // Before any worker runs: a page of Bun's code that the kernel evicts
-    // under memory pressure holds whichever worker runs it next (#2726).
+    // A page of Bun's code that isn't in memory holds whichever worker runs
+    // it next (#2726). The lock reads all of it in on a thread of its own,
+    // started before any worker, so startup doesn't wait for the disk.
     // Only the node agent: the testapp and appliance steps have no loop.
     // node.toml can turn it off (#2757); run_agent reads the file again
     // below and refuses one that doesn't parse.

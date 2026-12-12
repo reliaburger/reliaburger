@@ -785,9 +785,10 @@ pub struct NodeSection {
     pub loop_stall_snapshot_ms: u64,
     /// Whether Bun locks its own code pages in memory at startup, so the
     /// kernel can't page them out under memory pressure and stall the agent
-    /// loop (#2726). Default true. It pins the code Bun has run, about
-    /// 100 MB on a busy node, which the kernel can't reclaim; a small node
-    /// may turn it off and accept slow turns under pressure instead (#2757).
+    /// loop (#2726). Default true. It pins all of Bun's code and its
+    /// libraries' code, about 120 MiB, which the kernel can't reclaim; a
+    /// small node may turn it off and accept slow turns under pressure
+    /// instead (#2757).
     /// A written node.toml leaves the default out.
     #[serde(skip_serializing_if = "is_true")]
     pub lock_code_in_memory: bool,
