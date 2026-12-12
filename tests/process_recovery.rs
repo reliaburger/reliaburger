@@ -1131,6 +1131,7 @@ async fn an_exec_whose_runc_misses_the_commands_exit_answers_with_that_exit() {
         reliaburger::grill::ExecOutput {
             output: "started finished".into(),
             exit_code: 3,
+            start_failure: None,
         }
     );
     assert!(took < Duration::from_secs(15), "took {took:?}");
