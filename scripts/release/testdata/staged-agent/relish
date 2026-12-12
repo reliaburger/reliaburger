@@ -49,7 +49,7 @@ def caller(state):
 
 
 def envelope(command, data, ok=True, error=None):
-    answer = {"schema": "relish.agent/v1", "command": command, "ok": ok,
+    answer = {"schema": "relish.agent/v2", "command": command, "ok": ok,
               "relish": {"version": "0.0.0", "commit": None, "dirty": False, "source_digest": None}}
     if ok:
         answer.update(data=data, truncated=False, next=[], warnings=[])
@@ -278,10 +278,10 @@ def mcp(state, who, argv):
         else:
             name = message["params"]["name"]
             if name == "propose" and who:
-                answer = {"schema": "relish.agent/v1", "command": "propose", "ok": False,
+                answer = {"schema": "relish.agent/v2", "command": "propose", "ok": False,
                           "error": {"code": "forbidden", "message": "read-only"}}
             else:
-                answer = {"schema": "relish.agent/v1", "command": name, "ok": True, "data": {},
+                answer = {"schema": "relish.agent/v2", "command": name, "ok": True, "data": {},
                           "truncated": False, "next": [], "warnings": []}
             result = {"isError": not answer["ok"], "structuredContent": answer,
                       "content": [{"type": "text", "text": json.dumps(answer)}]}

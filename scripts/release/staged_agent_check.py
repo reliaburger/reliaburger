@@ -32,7 +32,7 @@ import sys
 import time
 import tomllib
 
-ENVELOPE_SCHEMA = "relish.agent/v1"
+ENVELOPE_SCHEMA = "relish.agent/v2"
 GYM_SCHEMA = "reliaburger.gym.report/v1"
 # `relish agent`'s default answer budget (24 KiB), from the manual's "Byte budgets".
 DEFAULT_BUDGET = 24 * 1024
