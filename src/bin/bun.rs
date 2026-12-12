@@ -141,7 +141,9 @@ enum Command {
     /// standalone `testapp` binary is the same code; this subcommand means a
     /// node needs nothing but `bun` on its PATH.
     Testapp {
-        /// Behaviour: healthy, unhealthy-after, hang, exit-after, slow, alloc.
+        /// Behaviour: healthy, unhealthy-after, hang, exit-after, slow, alloc,
+        /// shop-web, shop-db, loadgen (the agent benchmark's shop, set up by
+        /// environment variables).
         #[arg(long, default_value = "healthy")]
         mode: String,
         /// Port to listen on.
@@ -829,19 +831,9 @@ async fn run_testapp(
     delay_ms: u64,
     alloc_mib: usize,
 ) -> anyhow::Result<()> {
-    let parsed = reliaburger::bun::testapp::parse_mode(mode, count, delay_ms, alloc_mib)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let app = reliaburger::bun::testapp::TestApp::start_on_port(parsed, port)
+    reliaburger::bun::testapp::run_until_interrupted(mode, port, count, delay_ms, alloc_mib)
         .await
-        .with_context(|| format!("failed to bind testapp on port {port}"))?;
-    reliaburger::diag_stdout!(
-        "testapp: listening on 0.0.0.0:{} (mode: {mode})",
-        app.port()
-    );
-    tokio::signal::ctrl_c().await.ok();
-    reliaburger::diag_stdout!("testapp: shutting down");
-    app.shutdown();
-    Ok(())
+        .map_err(|e| anyhow::anyhow!(e))
 }
 
 fn main() -> anyhow::Result<()> {
