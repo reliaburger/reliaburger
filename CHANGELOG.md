@@ -21,6 +21,10 @@ Not released yet: this is what the train carries.
 
 ## [0.3.6] - 2026-12-12
 
+### Upgrading
+
+- 0.3.6 moves the state format from 78 to 79 (63/79), once for the whole release, so a 0.3.5 cluster can't roll onto it in place: nodes refuse a 0.3.5 data directory. Start a fresh cluster ([cluster compatibility](docs/releasing.md#compatibility-before-100)).
+
 ### Added
 
 - `relish port-forward <namespace>/<app>[:instance] <local>:<remote>` tunnels a local port to one port of one running instance over the API connection, with the caller's token and `relish exec`'s authorisation. TCP only; each connection is audited as `app.port_forward`, nothing is published or left on the node, and the forward ends, saying so, when its instance stops or is replaced. A runc instance is reached on any port in its own network namespace, a host app only on its own `port`. The node relay streams the tunnel to the node that runs the instance ([#2111](https://github.com/reliaburger/reliaburger/issues/2111)).
