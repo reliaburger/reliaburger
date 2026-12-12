@@ -171,7 +171,7 @@ all use one rule. An env value reads `[redacted]` when it's:
   `X-Amz-Signature=`, or one long random-looking token.
 
 Inline config file content always reads `[redacted]`. Plain config, such as
-`POOL_SIZE = "5"`, is shown, because that's what you need to diagnose an
+`WORKERS = "4"`, is shown, because that's what you need to diagnose an
 app. The rule leans towards hiding: `SESSION_TIMEOUT` is hidden too. The
 answer's `reasons` says why each field went. A secret kept as plain text
 under a bland name, in no shape the rules know, gets through: encrypt it,
