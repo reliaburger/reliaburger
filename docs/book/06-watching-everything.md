@@ -424,7 +424,7 @@ Four built-in alert rules catch the most common failure modes:
 
 Until 0.3.6 the memory rules were 85% and 70%, and the thresholds were baked
 into the code. Then #2732 had Bun lock its own code into memory (Chapter 15
-tells that story), which pins about 100 MB the kernel can't reclaim, and the
+tells that story), which pins 100 MB or more the kernel can't reclaim, and the
 2 GB soak nodes sat above 70% and raised `memory_high` for no fault at all. A
 warning that fires on a healthy node teaches people to ignore warnings. So the
 defaults moved to 85% and 95% ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)),

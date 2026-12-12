@@ -540,13 +540,13 @@ without it Bun runs at 0 and can lose to any daemon that asked for less.
 
 ### Small devices
 
-Bun locks the code pages it has run into memory. Without the lock, a node
-short of memory has the kernel drop pages of Bun's own code and read them back
-from disk when they next run, and Bun's agent loop stalls while it waits. The
-lock costs memory the kernel can't reclaim: about 100 MB on a 2 GB node,
-measured in the 0.3.6 rehearsal, which is 5% of the machine.
+Bun reads all of its code, and the code of the libraries it links, into memory
+at startup and locks it there. Without the lock, a node short of memory has
+the kernel drop pages of Bun's own code and read them back from disk when they
+next run, and Bun's agent loop stalls while it waits. The lock costs memory
+the kernel can't reclaim: about 120 MiB, which is 6% of a 2 GB node.
 
-On a node where that 100 MB matters more than the stalls, turn the lock off:
+On a node where that 120 MiB matters more than the stalls, turn the lock off:
 
 ```toml
 [node]
