@@ -37,6 +37,11 @@ use crate::relish::client::{BunClient, TokenAccess, TokenLifetime, TokenRequest}
 /// `relish token create --ttl-days 1` suggests.
 pub const TOKEN_TTL_DAYS: u64 = 1;
 
+/// [`TOKEN_TTL_DAYS`] in seconds, the unit an agent token's lifetime is
+/// asked for in: the cluster refuses an agent token's lifetime in days
+/// (#2923).
+const TOKEN_TTL_SECONDS: u64 = TOKEN_TTL_DAYS * 24 * 60 * 60;
+
 /// A token this close to its expiry is renewed rather than used.
 const RENEW_MARGIN_SECONDS: u64 = 5 * 60;
 
@@ -267,7 +272,7 @@ pub fn shape(scope: &Scope, stored: Option<&StoredToken>, now: u64) -> String {
         namespace: scope.namespace.clone(),
         name: token_name(scope.purpose, now),
         token: String::new(),
-        expires_at: Some(now.saturating_add(TOKEN_TTL_DAYS * 24 * 60 * 60)),
+        expires_at: Some(now.saturating_add(TOKEN_TTL_SECONDS)),
     });
     preview.token = crate::redact::REDACTED.to_string();
     // Strings, numbers and options only: serialising it can't fail.
@@ -415,7 +420,7 @@ pub async fn obtain(
         role: scope.purpose.role().to_string(),
         apps: None,
         namespaces: scope.namespace.clone().map(|namespace| vec![namespace]),
-        lifetime: TokenLifetime::Days(TOKEN_TTL_DAYS),
+        lifetime: TokenLifetime::Seconds(TOKEN_TTL_SECONDS),
         inherit_permissions: false,
         // An agent's MCP connection carries an agent token (#1682): the
         // audit log names it as one, and a deployer one only proposes.
