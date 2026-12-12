@@ -238,7 +238,7 @@ One subtlety: when we receive a gossip update about a node we've never seen, we 
 
 ### Piggyback dissemination
 
-SWIM doesn't use dedicated broadcast messages. Instead, membership updates piggyback on the PING/ACK messages that are already flowing. Each message carries up to `MAX_PIGGYBACK_UPDATES` (8) updates, or fewer when they don't fit in the datagram (we'll get to that budget shortly), and each update is broadcast `3 * ceil(log2(cluster_size))` times, and at least 6, before it expires.
+SWIM doesn't use dedicated broadcast messages. Instead, membership updates piggyback on the PING/ACK messages that are already flowing. Each message carries up to `MAX_PIGGYBACK_UPDATES` (8) updates, 32 when they're failure news (more on that below), or fewer when they don't fit in the datagram (we'll get to that budget shortly), and each update is broadcast `3 * ceil(log2(cluster_size))` times, and at least 6, before it expires.
 
 Why `ceil(log2(N))`? Because SWIM's mathematical properties guarantee that an update will reach every node within O(log N) protocol periods with high probability. The 3 is the SWIM paper's λ: every round spends a broadcast on both the PING and the ACK, and not every broadcast lands on a node that hasn't heard yet, so we pay a constant factor for headroom. The floor of 6 keeps an update alive while a young cluster is still tiny. For a 10,000-node cluster, `ceil(log2(N))` is 14, so each update goes out 42 times. Convergence still takes O(log N) rounds of 500 ms, a few seconds.
 
@@ -278,6 +278,48 @@ That lane was first called `enqueue_refutation`, and only the refuting node used
 The fix ranks an `Alive` that overturns a failure the same at every hop. `handle_message` checks the member's state before applying the update, and when it goes from `Suspect`, `Dead` or `Left` to `Alive`, it re-queues with `enqueue_urgent`, hence the rename. The simulation then turned up a second, quieter hole. The peers that hear the refutation *from h itself* never re-queued it at all: `add_node` registers the sender first and already raises its incarnation and state, so by the time the same `Alive` is read from the piggyback list there's nothing left to change, and a change is what triggers a re-queue. Those peers now notice that the sender was down or suspect to them at a lower incarnation and queue its `Alive` as urgent too. A plain join, an unknown node turning up `Alive`, stays at normal priority, or a mass join would starve failure news. The same simulation now finishes inside the ten-round budget for three seeds. One more small change: a node probing a target it already holds `Suspect` now says so in the PING, as its ACKs already did, so the target hears the claim from its suspecter and refutes straight away.
 
 The other half is superseding. The queue used to happily send `n1 Suspect@5` after it already held `n1 Alive@6`: both went out, the stale one first because Suspect outranks Alive, and every receiver discarded it after spending datagram space on it. Now the queue keeps the best-ranked update it holds for each node (incarnation first, then state, the same order `resolve_conflict` uses) in a `HashMap`. An update that ranks below what's held is never queued, and an older entry that's still in the heap is thrown away when it's popped rather than sent. Why not remove it from the heap straight away? Because a binary heap can't find an element without scanning all of it, and on a 10,000-member cluster's first dissemination that's 10,000 scans of 10,000 entries. Marking stale and skipping later costs one hash lookup.
+
+### A bigger budget for bad news
+
+The 1,000-node runs in "A thousand nodes in one process" below left one question open: when a tenth of the fleet stopped at once, the council took about a minute to stop listing those nodes as alive. The suspect was this queue. A hundred dead nodes means a hundred `Dead` rumours on every survivor, thirty sends each, through eight slots a datagram. In December we measured it before changing anything (#2605).
+
+Measuring needed two things the code didn't have. The first is counters in the queue: how long a failure rumour waits for its first send, how many sends it gets, and how full each datagram leaves. They live in `GossipStats`, next to the counters `relish status` already reads, as atomics the gossip task bumps without a lock. The wait comes from a timestamp each queued update now carries:
+
+```rust
+let first_wait =
+    (!entry.sent).then(|| now.saturating_duration_since(entry.enqueued_at));
+self.stats.record_rumour_sent(class, first_wait);
+```
+
+`bool::then` turns a `bool` into an `Option`: `Some` of the closure's result when it's `true`, `None` when it's `false`, and the closure only runs in the first case. So only a rumour's first send records a wait. The second thing is a timeline in the hollow-node harness: for every stopped node, when some survivor first holds it suspect, when one first holds it dead, when half and then all of them hold it down, and when the council does. A thread of its own reads every hollow node's roster watch twice a second, so the scan doesn't steal time from the fleet's runtime.
+
+The minute didn't come back. On a 12-core laptop the council listed all hundred down in 13.7 s and 16.8 s, and in 16.3 s with six CPU spinners pushing the load average to 20. Those runs are on newer code than the ones that took a minute, and the record (`docs/qualification/2026-12-12-gossip-1000-rumour-queue.md`) says what that does and doesn't tell us. But the timeline showed where the 14 to 17 seconds went. Stopping a hundred nodes took the harness a second. Some survivor suspected each of them within 1.6 s at the median and 4.8 s at worst: probes are quick. The rest was spreading the news. Half the fleet held a typical node down by about 5 s, the council saw the last of them after 14 to 17 s, and twenty seconds in, most of the hundred still weren't held down by every survivor.
+
+The counters said the queue wasn't slow, it was crowded. A failure rumour waited about 0.1 s for its first send, so nothing was stuck behind anything. But every datagram left full, eight of eight, with about 1,100 updates still queued (most of them the mass join's `Alive` rumours, still spending their thirty sends minutes later, behind the failures). The ordering is why a short wait and slow news go together. Among updates of equal priority the one with the most broadcasts left goes first, which deals sends out round-robin. A node holding a hundred fresh failure rumours and sending about 36 slots a second gives each of them a send every three seconds, and news that has to double ten times to reach 1,000 nodes takes ten of those steps.
+
+A deterministic simulation in `tests/gossip_10k.rs`, `rounds_until_a_correlated_failure_is_known`, takes the CPU out of it. Every node knows every other, one survivor per dead node has just suspected it, and each round every survivor pings a random one and gets an ACK back. At 1,000 nodes, news of one failure reached every survivor in 7 to 9 rounds, of ten failures in 10 or 11, and of a hundred in 77 to 88. Once the failures outnumber the slots, ten times the failures cost ten times the rounds.
+
+So failure news gets a bigger budget. Updates that are failure rumours (`Suspect`, `Dead`, `Left`) or urgent refutations may fill up to `MAX_FAILURE_PIGGYBACK_UPDATES` (32) slots; ordinary updates still stop at eight:
+
+```rust
+let failure_count =
+    max_count.saturating_add(MAX_FAILURE_PIGGYBACK_UPDATES - MAX_PIGGYBACK_UPDATES);
+while selected.len() < failure_count {
+    let Some(mut entry) = self.queue.pop() else { break };
+    let class = rumour_class(entry.update.state);
+    if class.is_none() && !entry.urgent && selected.len() >= max_count {
+        self.queue.push(entry);
+        break;
+    }
+    // ... the byte budget and the broadcast count, as before
+}
+```
+
+The heap already hands out urgent updates and failure rumours before anything else, so the first ordinary update past the ordinary count ends the datagram. A slot the caller keeps back (`probe_message` keeps one for its claim about the peer) comes off both counts. `saturating_add` stops at `usize::MAX` instead of overflowing: a plain `+` panics on overflow in a debug build and wraps round in a release one, and neither is what a caller passing a huge count means. The byte budget still decides how many really fit: with 63-byte names, IPv6 addresses and a full label set it can still be one, and with the hollow fleet's short names it's about 27. Why 32 and not more? A datagram's update list starts with its length as a varint, one byte up to 127 entries, so anything under 128 keeps the size arithmetic from earlier in this chapter exact. And why only failure news? Because a mass join queues a thousand `Alive` rumours on every node, and they'd fill every datagram to the byte limit for minutes. Failures are rare and urgent; joins can wait, as they always could.
+
+Why not send each rumour fewer than thirty times instead? Because the resends aren't what crowds the queue. Fresh rumours already go first; the trouble is that a hundred of them arrive at once.
+
+The same simulation now spreads a hundred failures in 21 to 24 rounds, and `a_correlated_failure_reaches_every_survivor_within_twelve_rounds` checks 30 of 300 in at most twelve (it took 20 to 24 before). In the hollow fleet, datagrams carried about 26 updates on average during the failure, the council listed all hundred down in 6.6 to 7.7 s instead of 14 to 17 s, every survivor held every one of them down within 11 to 12 s, and the fleet's CPU didn't go up.
 
 ### The queue that had no ceiling, and the ceiling that was wrong
 
@@ -1101,7 +1143,7 @@ Before and after, on the same Mac Studio with `qualify-hollow-nodes.sh --sizes 5
 | Restarted nodes seen alive again | 6.6 s | 3.4 s | 30 s | 3.9 s |
 | Report admissions that failed | 0 | 0 | 22,053 | 1,992 |
 
-Two things the table doesn't fix. Failure handling at 1,000 nodes still takes a minute, as it did before. The likeliest cause is the dissemination budget rather than CPU: a hundred `Dead` rumours, thirty sends each, drain through eight slots per datagram. We haven't measured that yet. And the failed admissions that are left are all resets on connect, the listen queue overflow the reporting section describes. Both runs are one process for the fleet on one shared machine, so the numbers are upper bounds for real hardware, as before.
+Two things the table doesn't fix. Failure handling at 1,000 nodes still took a minute, as it did before. The suspect was the dissemination budget: a hundred `Dead` rumours, thirty sends each, through eight slots per datagram. When we measured it in December the minute was gone, but the budget still set the pace; "A bigger budget for bad news" above has the measurement and the fix. And the failed admissions that are left are all resets on connect, the listen queue overflow the reporting section describes. Both runs are one process for the fleet on one shared machine, so the numbers are upper bounds for real hardware, as before.
 
 ### What's next
 
