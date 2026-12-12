@@ -306,10 +306,10 @@ fn lock_and_say(wanted: bool) {
 mod tests {
     use super::*;
 
-    /// The `field` total (such as `Locked`), in KiB, of the
+    /// The value of `field` (such as `Locked` or `VmFlags`) in the
     /// `/proc/<pid>/smaps` block for the mapping that starts at `start`, or
     /// `None` if there's no such block or field.
-    fn smaps_kib(smaps: &str, start: u64, field: &str) -> Option<u64> {
+    fn smaps_field<'a>(smaps: &'a str, start: u64, field: &str) -> Option<&'a str> {
         let mut in_block = false;
         for line in smaps.lines() {
             if let Some(mapping) = parse_line(line) {
@@ -323,10 +323,19 @@ mod tests {
                 continue;
             };
             if name == field {
-                return value.trim().trim_end_matches("kB").trim().parse().ok();
+                return Some(value.trim());
             }
         }
         None
+    }
+
+    /// A `smaps` size field, such as `Rss`, in KiB.
+    fn smaps_kib(smaps: &str, start: u64, field: &str) -> Option<u64> {
+        smaps_field(smaps, start, field)?
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()
     }
 
     #[test]
@@ -480,6 +489,7 @@ zz-10 r-xp 0 0 0 /bin/x
 Size:               4096 kB
 Rss:                2048 kB
 Locked:             2040 kB
+VmFlags: rd ex mr mw me lo dw
 00800000-00900000 rw-p 00400000 fd:01 77 /usr/local/bin/bun
 Size:               1024 kB
 Locked:                0 kB
@@ -490,12 +500,22 @@ Locked:                0 kB
         assert_eq!(smaps_kib(smaps, 0x80_0000, "Locked"), Some(0));
         assert_eq!(smaps_kib(smaps, 0x80_0000, "Rss"), None);
         assert_eq!(smaps_kib(smaps, 0x90_0000, "Locked"), None);
+        assert_eq!(
+            smaps_field(smaps, 0x40_0000, "VmFlags"),
+            Some("rd ex mr mw me lo dw")
+        );
     }
 
     /// The real thing, in this test process: lock the test binary's code,
     /// then read `/proc/self/smaps` and find every page of its text mapping
     /// resident and locked, not just the pages that have run (#2726). Needs
     /// root (or `CAP_IPC_LOCK`), like Bun on a node.
+    ///
+    /// `Locked:` in smaps is proportional, like `Pss:`: a page shared with
+    /// another process (libc, or this binary while nextest runs another test
+    /// from it) counts in part. So "every page locked" is `Locked:` equal to
+    /// `Pss:` with `lo` in `VmFlags`, and "every page resident" is `Rss:`
+    /// equal to `Size:`.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root for mlock2; run with make test-linux"]
@@ -512,16 +532,6 @@ Locked:                0 kB
                     && mapping.path.as_deref() == Some(&*executable.to_string_lossy())
             })
             .unwrap();
-        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-        let field = |start, name| smaps_kib(&smaps, start, name).unwrap();
-        let (size, rss, locked_kib) = (
-            field(text.start, "Size"),
-            field(text.start, "Rss"),
-            field(text.start, "Locked"),
-        );
-        eprintln!("text mapping: Size {size} kB, Rss {rss} kB, Locked {locked_kib} kB");
-        assert_eq!(locked_kib, rss, "text mapping at {:#x}", text.start);
-        assert_eq!(rss, size, "text mapping at {:#x}", text.start);
         // And libc's code, which every test binary links.
         let libc = mappings
             .iter()
@@ -533,11 +543,21 @@ Locked:                0 kB
                         .is_some_and(|path| path.contains("libc.so"))
             })
             .unwrap();
-        assert_eq!(
-            field(libc.start, "Locked"),
-            field(libc.start, "Size"),
-            "libc's code at {:#x}",
-            libc.start
-        );
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        for (what, mapping) in [("text", text), ("libc", libc)] {
+            let kib = |name| smaps_kib(&smaps, mapping.start, name).unwrap();
+            let (size, rss, pss, locked_kib) = (kib("Size"), kib("Rss"), kib("Pss"), kib("Locked"));
+            eprintln!(
+                "{what} mapping at {:#x}: Size {size} kB, Rss {rss} kB, Pss {pss} kB, Locked {locked_kib} kB",
+                mapping.start
+            );
+            let flags = smaps_field(&smaps, mapping.start, "VmFlags").unwrap();
+            assert!(
+                flags.split_whitespace().any(|flag| flag == "lo"),
+                "{what}: VmFlags {flags}"
+            );
+            assert_eq!(rss, size, "{what}: not every page is resident");
+            assert_eq!(locked_kib, pss, "{what}: not every resident page is locked");
+        }
     }
 }

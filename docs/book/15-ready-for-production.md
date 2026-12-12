@@ -10823,9 +10823,18 @@ check the selection on a fixture with libc, the loader and a vDSO in it.
 
 And the gated test now asks for all of it, not some of it:
 `every_page_of_the_code_is_locked_from_the_start` locks the test binary's
-code and expects its text mapping's `smaps` block to show `Locked:`
-equal to `Rss:` equal to `Size:`, and libc's code locked whole. The old
-test, `Locked:` above zero, passed on the version with the hole.
+code and reads the `smaps` blocks of its text mapping and libc's. The old
+test, `Locked:` above zero, passed on the version with the hole. Our
+first try at the new one asked for `Locked:` equal to `Rss:` equal to
+`Size:`, and failed on Linux with every page locked: libc showed 127 kB
+locked out of 1,640. `Locked:` turns out to be proportional, like `Pss:`
+(the proportional set size): a page shared by thirteen processes counts
+a thirteenth in each. libc is shared by everything, and under nextest so
+is the test binary, whose other tests run from the same file at the same
+time. So the test asks three things that don't depend on sharing:
+`Rss:` equal to `Size:` (every page is resident), `Locked:` equal to
+`Pss:` (every resident page is locked) and `lo` among the mapping's
+`VmFlags`.
 
 The snapshot left one question open: the faulting frame was cut off by
 `... 13 more`. `parse_stack` kept the top twelve frames, which say what
