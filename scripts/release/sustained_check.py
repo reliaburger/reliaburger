@@ -76,6 +76,9 @@ WTF_WARNING_LIMIT = 600
 # are recorded, not gated. `memory_high` stays gated: it is a leak signal.
 UNGATED_ALERTS = {"cpu_throttle"}
 NO_LEADER_LIMIT = 30
+# How long a log tail may leave a node out (`warning: no logs from node`)
+# before a dip in it counts again (#2926).
+PARTIAL_LOG_VIEW_GRACE = 300
 RSS_WARMUP = 3600
 RSS_GROWTH = 1.25
 # leak-rss's warm sample outside a final (#1417). Bun's malloc grows with
@@ -299,11 +302,15 @@ def view_end(runs):
     return max((values[-1] for values in runs.values() if values), default=None)
 
 
-def sequence_findings(check, runs, highest, source, target=None):
+def sequence_findings(check, runs, highest, source, target=None, missing=()):
     """Log-view ordering: the writer's ACKs and redis INCRs, as `relish logs`
     returns them, must keep rising within each run (see `parse_runs`). Still
     failures, but about the order the log view shows, not what was stored;
-    `source` says what decides that."""
+    `source` says what decides that.
+
+    `missing` names the nodes the view left out, still within their grace
+    period: the newest lines may be on one of them, so ending below is
+    `info` (#2926). Going backwards within a run fails either way."""
     findings = []
     for label, values in runs.items():
         run = f" in run {label}" if label else ""
@@ -312,8 +319,20 @@ def sequence_findings(check, runs, highest, source, target=None):
                 findings.append(finding(check, "fail", f"log view went backwards from {before} to {after}{run} ({source})", target))
     end = view_end(runs)
     if end is not None and highest is not None and end < highest:
-        findings.append(finding(check, "fail", f"log view ends at {end}, below the {highest} an earlier check saw ({source})", target))
+        detail = f"log view ends at {end}, below the {highest} an earlier check saw ({source})"
+        if missing:
+            findings.append(finding(check, "info", detail + "; a partial view, with no logs from node "
+                                    + ", ".join(missing) + ", judged again once every node answers", target))
+        else:
+            findings.append(finding(check, "fail", detail, target))
     return findings
+
+
+def missing_log_nodes(text):
+    """The nodes a `relish logs` answer says it has no logs from: it prints
+    `warning: no logs from node NAME: reason` for each node of the fan-out
+    that didn't answer."""
+    return sorted(set(re.findall(r"^warning: no logs from node (\S+?):", text, re.MULTILINE)))
 
 
 def writer_file_findings(text, highest_ack):
@@ -1098,7 +1117,19 @@ def evaluate(evidence, snapshot):
         runs = parse_runs(text, prefix)
         end = view_end(runs)
         baseline = baselines.get(check, state.get(check))
-        order = sequence_findings(order_check, runs, baseline, source)
+        # A view that left a node out may lack the newest lines; it is
+        # excused for PARTIAL_LOG_VIEW_GRACE, so a node that never comes
+        # back into the fan-out still fails (#2926).
+        missing = missing_log_nodes(text)
+        partial_since = state.setdefault("partial-log-view", {})
+        if missing:
+            since = partial_since.setdefault(check, now)
+        else:
+            partial_since.pop(check, None)
+        if missing and now - since > PARTIAL_LOG_VIEW_GRACE:
+            missing = []
+        partial_dip = bool(missing) and end is not None and baseline is not None and end < baseline
+        order = sequence_findings(order_check, runs, baseline, source, missing=missing)
         if state.get("power_cut") and end is not None and baseline is not None and end < baseline:
             # A powered-off node loses the stdout it hadn't synced yet, as any
             # log does; the tail may end below what an earlier check saw. Only
@@ -1115,6 +1146,10 @@ def evaluate(evidence, snapshot):
             # unchanged baseline, so a dip that never recovers still fails.
             order = [dict(item, severity="info", detail=item["detail"] + "; inside a fault window, judged again once it settles")
                      if "below the" in item["detail"] else item for item in order]
+        elif partial_dip:
+            # Like a fault window: the baseline stays, and the next complete
+            # view is judged against it.
+            pass
         elif end is not None:
             advanced = advanced or baseline is None or end > baseline
             baselines[check] = max(end, baseline or 0)
@@ -1123,7 +1158,8 @@ def evaluate(evidence, snapshot):
             if end == state.get(check) and not fault_window:
                 findings.append(finding(check, "warn", f"not advancing at {end}"))
             state[check] = max(end, state.get(check, 0))
-            state.setdefault("progress", {})[check] = end
+            if not partial_dip:
+                state.setdefault("progress", {})[check] = end
     if state.get("power_cut") and not fault_window and advanced and not power_cut_excused:
         state.pop("power_cut")
 

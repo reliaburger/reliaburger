@@ -535,6 +535,23 @@ is durable, and any entry fails the soak. The unit test that matters is the scen
 a file whole to 1,500, `ACK 1000` before the cut and a resume point of 900. The old check
 passes it and the new one fails it, both in the same test.
 
+The log-order checks judge what `relish logs --tail 20` shows, and the view can
+be partial. A query fans out to every live member, and a member that doesn't
+answer, or that the API node doesn't count as live, gets a line of its own:
+`warning: no logs from node rb-…-2: not in the membership table`. In the 0.3.6
+gate's final, node 2 was under I/O pressure, gossip held it suspect for a few
+seconds after a fault settled, and node 1's fan-out skipped it
+([#2926](https://github.com/reliaburger/reliaburger/issues/2926)). The Redis
+client runs on node 2, so the tail was the last twenty lines of its previous run,
+35 minutes old and still in node 1's store, ending at 13377 against a baseline of
+15179. Thirty seconds later the view was whole again at 15212. Nothing was lost,
+and the answer had said so on its first line, which the checker didn't read.
+Now it does. A tail that names a node it has no logs from is treated like one
+inside a fault window: ending below the baseline is `info`, the baseline stays
+where it was, and the next complete view is judged against it. A node that stays
+out of the fan-out for more than five minutes (`PARTIAL_LOG_VIEW_GRACE`) fails as
+before, and lines going backwards within one run fail whatever the warning says.
+
 The same work found a second bug in the harness. `with_timeout` bounded each `limactl`
 and `relish` call with `perl -e 'alarm shift; exec @ARGV'`: arm a timer, then replace perl
 with the command, so `SIGALRM` lands on the command itself. A C program dies of it, since
