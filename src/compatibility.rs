@@ -420,6 +420,11 @@ pub struct Compatibility {
 /// for each app in `{records_dir}/apps/{namespace}__{app}.json`, which
 /// adoption reads after a restart (#2802); a node of an older state version
 /// never sees it, because this bump refuses that node's data directory.
+/// The image catalogue stores its tables as `BTreeMap`s, so they serialise
+/// in a fixed order, and `RaftRequest::PruneTag` untags what `[images]
+/// keep_tags` retention finds beyond a repository's newest tags (#2539). An
+/// older node can't read the entry or the reordered snapshot; this bump
+/// already keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
