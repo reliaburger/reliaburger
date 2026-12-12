@@ -544,15 +544,19 @@ impl UpgradeManager {
         &self.store
     }
 
-    /// Upgrade ids this node attempted and reverted (recent history).
-    /// The leader polls these to detect node-side reverts.
-    pub fn reverted_upgrade_ids(&self) -> Vec<String> {
-        reverted_ids(self.read_history())
+    /// [`Self::upgrade_in_flight`], checked on the blocking pool for async
+    /// callers (#2915).
+    pub async fn upgrade_in_flight_off_runtime(&self) -> Result<bool, UpgradeError> {
+        let path = self.marker_path.clone();
+        tokio::task::spawn_blocking(move || path.exists())
+            .await
+            .map_err(|error| UpgradeError::Io(std::io::Error::other(error)))
     }
 
-    /// [`Self::reverted_upgrade_ids`], read on the blocking pool for async
-    /// callers (#1887).
-    async fn reverted_upgrade_ids_off_runtime(&self) -> Result<Vec<String>, UpgradeError> {
+    /// Upgrade ids this node attempted and reverted (recent history).
+    /// The leader polls these to detect node-side reverts. The history is
+    /// read on the blocking pool (#1887, #2915).
+    pub async fn reverted_upgrade_ids(&self) -> Result<Vec<String>, UpgradeError> {
         let path = self.history_path.clone();
         tokio::task::spawn_blocking(move || reverted_ids(read_history_file(&path)))
             .await
@@ -560,14 +564,31 @@ impl UpgradeManager {
     }
 
     /// Node-level status: running version, in-flight marker, recent history.
-    pub fn status(&self) -> NodeUpgradeStatus {
-        let in_flight = UpgradeMarker::load(&self.marker_path).ok().flatten();
-        let history = self.read_history();
-        NodeUpgradeStatus {
-            running_version: self.running_version.clone(),
-            in_flight,
-            history,
-        }
+    ///
+    /// The marker and the history are files in the data directory, read on
+    /// the blocking pool: the agent loop asks for this, and under I/O
+    /// pressure a page-cache miss on the history held a runtime worker for
+    /// 805 ms (#2915).
+    pub async fn status(&self) -> Result<NodeUpgradeStatus, UpgradeError> {
+        let marker_path = self.marker_path.clone();
+        let history_path = self.history_path.clone();
+        let running_version = self.running_version.clone();
+        tokio::task::spawn_blocking(move || {
+            status_from_files(&marker_path, &history_path, running_version)
+        })
+        .await
+        .map_err(|error| UpgradeError::Io(std::io::Error::other(error)))
+    }
+
+    /// [`Self::status`] on the calling thread, for synchronous code. It
+    /// reads two files, so async code calls [`Self::status`] instead; the
+    /// blocking rule flags this name in async code.
+    pub fn status_blocking(&self) -> NodeUpgradeStatus {
+        status_from_files(
+            &self.marker_path,
+            &self.history_path,
+            self.running_version.clone(),
+        )
     }
 
     /// The in-flight marker, read on a blocking thread: it is a file in the
@@ -608,7 +629,7 @@ impl UpgradeManager {
         // leader-retried) directive would crash-loop the node forever.
         // Retries get a fresh id (orchestrator::resume renames the run).
         if self
-            .reverted_upgrade_ids_off_runtime()
+            .reverted_upgrade_ids()
             .await?
             .contains(&directive.upgrade_id)
         {
@@ -1248,10 +1269,6 @@ impl UpgradeManager {
         }
         Ok(())
     }
-
-    fn read_history(&self) -> Vec<UpgradeHistoryEntry> {
-        read_history_file(&self.history_path)
-    }
 }
 
 /// Fill `cell` with the running binary's digest unless it already holds one.
@@ -1367,6 +1384,19 @@ fn read_history_file(path: &Path) -> Vec<UpgradeHistoryEntry> {
         entries.drain(..entries.len() - STATUS_HISTORY_LIMIT);
     }
     entries
+}
+
+/// The node's upgrade status from its marker and history files.
+fn status_from_files(
+    marker_path: &Path,
+    history_path: &Path,
+    running_version: BinaryVersion,
+) -> NodeUpgradeStatus {
+    NodeUpgradeStatus {
+        running_version,
+        in_flight: UpgradeMarker::load(marker_path).ok().flatten(),
+        history: read_history_file(history_path),
+    }
 }
 
 /// The ids of the upgrades in `history` that this node reverted.
@@ -1785,6 +1815,70 @@ mod tests {
         );
     }
 
+    /// Put a FIFO where the upgrade history lives and run `read` on this
+    /// test's single-threaded runtime. A read of the FIFO waits until its
+    /// write end opens, so a `read` that opened it on the runtime thread
+    /// would hold the runtime and the short timer below could not fire
+    /// first. A writer thread opens it once told to, or after five seconds
+    /// so a regression fails instead of hanging. Returns what `read` gave.
+    async fn read_history_through_a_fifo<T>(
+        fixture: &Fixture,
+        read: impl std::future::Future<Output = T>,
+    ) -> T {
+        let history = fixture.manager.history_path.clone();
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        nix::unistd::mkfifo(&history, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let line = serde_json::to_string(&UpgradeHistoryEntry {
+            upgrade_id: "upg-2915".into(),
+            from_version: v("0.1.0"),
+            to_version: v("0.2.0"),
+            outcome: UpgradeOutcome::Reverted,
+            detail: "verification failed".into(),
+            recorded_at: std::time::SystemTime::now(),
+        })
+        .unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            std::fs::write(&history, format!("{line}\n")).unwrap();
+        });
+
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("the history was read on the runtime thread (#2915)"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        go.send(()).unwrap();
+        let answer = read.await;
+        writer.join().unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn status_reads_the_history_off_the_runtime() {
+        // #2915: under I/O pressure a page-cache miss on history.jsonl held
+        // a runtime worker for 805 ms while the agent loop waited.
+        let fixture = fixture();
+        let status = read_history_through_a_fifo(&fixture, fixture.manager.status())
+            .await
+            .unwrap();
+        assert_eq!(status.history.len(), 1);
+        assert_eq!(status.history[0].upgrade_id, "upg-2915");
+        assert!(status.in_flight.is_none());
+    }
+
+    #[tokio::test]
+    async fn reverted_upgrade_ids_read_the_history_off_the_runtime() {
+        // The version endpoint the leader polls asks for these (#2915).
+        let fixture = fixture();
+        let reverted =
+            read_history_through_a_fifo(&fixture, fixture.manager.reverted_upgrade_ids())
+                .await
+                .unwrap();
+        assert_eq!(reverted, vec!["upg-2915".to_string()]);
+    }
+
     #[tokio::test]
     async fn installed_versions_lists_the_binary_store() {
         let fixture = fixture();
@@ -1985,7 +2079,7 @@ mod tests {
             fixture.manager.store().current_target().unwrap(),
             v("0.1.0")
         );
-        let status = fixture.manager.status();
+        let status = fixture.manager.status_blocking();
         let marker = status.in_flight.unwrap();
         assert_eq!(marker.phase, MarkerPhase::Staged);
         assert_eq!(marker.pre_upgrade_instances, inventory());
@@ -2006,7 +2100,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let marker = fixture.manager.status().in_flight.unwrap();
+        let marker = fixture.manager.status_blocking().in_flight.unwrap();
         assert_eq!(marker.membership_at_start, MembershipAtStart::SoleMember);
     }
 
@@ -2169,7 +2263,7 @@ mod tests {
         fixture.manager.commit(&prepared.marker).unwrap();
 
         assert!(!fixture.manager.upgrade_in_flight());
-        let status = fixture.manager.status();
+        let status = fixture.manager.status_blocking();
         assert_eq!(status.history.len(), 1);
         assert_eq!(status.history[0].outcome, UpgradeOutcome::Committed);
         // retain_versions default 3, previous version protected: the very
@@ -2291,7 +2385,7 @@ mod tests {
             .mark_revert_pending(&prepared.marker, "adopted instances missing")
             .unwrap();
 
-        let status = fixture.manager.status();
+        let status = fixture.manager.status_blocking();
         assert_eq!(status.in_flight.unwrap().phase, MarkerPhase::RevertPending);
     }
 
@@ -3141,7 +3235,7 @@ mod tests {
                 panic!("boot {attempt} was not counted: {early:?}");
             };
             assert_eq!(marker.boot_attempts, attempt);
-            let stored = fixture.manager.status().in_flight.unwrap();
+            let stored = fixture.manager.status_blocking().in_flight.unwrap();
             assert_eq!(stored.boot_attempts, attempt, "the count is on disk");
             assert_eq!(stored.phase, MarkerPhase::Verifying);
         }
@@ -3162,7 +3256,7 @@ mod tests {
             std::fs::read_link(&symlink).unwrap(),
             Path::new("bun-v0.1.0")
         );
-        let stored = fixture.manager.status().in_flight.unwrap();
+        let stored = fixture.manager.status_blocking().in_flight.unwrap();
         assert_eq!(stored.phase, MarkerPhase::RevertPending);
     }
 
@@ -3187,7 +3281,10 @@ mod tests {
             panic!("expected verification, got {action:?}");
         };
         assert_eq!(marker.boot_attempts, 1);
-        assert_eq!(manager.status().in_flight.unwrap().boot_attempts, 1);
+        assert_eq!(
+            manager.status_blocking().in_flight.unwrap().boot_attempts,
+            1
+        );
     }
 
     /// #2415: with no swap in flight there is nothing to count, and a

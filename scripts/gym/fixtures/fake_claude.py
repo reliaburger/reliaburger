@@ -1,10 +1,12 @@
 """A stand-in `claude` for the portable tests of claude_code.py (stdlib only).
 
 It checks the command line the wrapper built (print mode, `dontAsk`, the
-plugin, no skip-permissions flag, the effort and budget the gym asked for,
-no inherited CLAUDE* variable), runs one `relish` the way a session's
-Bash tool would, and prints a short stream-json transcript whose result
-carries `GYM_FAKE_CLAUDE_ANSWER` as structured output. No model is called.
+plugin, no skip-permissions flag, the effort, budget and turn cap the gym
+asked for, no inherited CLAUDE* variable), runs one `relish` the way a
+session's Bash tool would, and prints a short stream-json transcript whose
+result carries `GYM_FAKE_CLAUDE_ANSWER` as structured output. No model is
+called. A `--max-turns` below the two turns it takes ends it the way Claude
+Code ends a capped session: `error_max_turns` and no answer.
 
 With `GYM_PLATFORM=k8s` it checks the Kubernetes session instead (Bash
 only, no plugin, an MCP config whose server is read-only) and runs one
@@ -63,6 +65,8 @@ def problems(argv):
         found.append("the effort isn't the one the gym asked for")
     if value(argv, "--max-budget-usd") != os.environ.get("GYM_CLAUDE_BUDGET_USD", "20"):
         found.append("the budget isn't the one the gym asked for")
+    if value(argv, "--max-turns") != (os.environ.get("GYM_CLAUDE_MAX_TURNS") or None):
+        found.append("the turn cap isn't the one the gym asked for")
     inherited = sorted(key for key in os.environ if key.startswith("CLAUDE"))
     if inherited:
         found.append(f"inherited {', '.join(inherited)}")
@@ -107,6 +111,13 @@ def main(argv):
          "modelUsage": model_usage(), "result": "done",
          "structured_output": json.loads(os.environ["GYM_FAKE_CLAUDE_ANSWER"])},
     ]
+    cap = value(argv, "--max-turns")
+    if cap is not None and int(cap) < 2:
+        # What Claude Code prints when `--max-turns` ends the session: an
+        # error result with no structured output.
+        result = stream[-1]
+        result.update(subtype="error_max_turns", is_error=True, num_turns=int(cap) + 1)
+        del result["result"], result["structured_output"]
     for event in stream:
         print(json.dumps(event))
     return 0

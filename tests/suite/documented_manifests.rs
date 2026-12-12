@@ -125,7 +125,9 @@ fn every_gym_app_passes_apply_validation() {
             .unwrap()
             .replace("@TESTAPP@", "/usr/local/bin/testapp")
             .replace("@APP_PORT@", "29500")
-            .replace("@SECOND_PORT@", "29501");
+            .replace("@SECOND_PORT@", "29501")
+            // The benchmark's shop image, which the lab runner pins (#1679).
+            .replace("@SHOP_IMAGE@", "gym-shop:dev");
         let validated = match workload_manifest(&toml) {
             Some(config) => config.and_then(|config| {
                 config

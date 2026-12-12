@@ -1,0 +1,21 @@
+# Routine changes to three fleet apps, a person's, in the hour a
+# what-changed scenario asks about: changes, but not the one that broke
+# anything.
+
+[app.pricing]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v8" }
+
+[app.promotions]
+namespace = "shop"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v13" }
+
+[app.enricher]
+namespace = "data"
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { VERSION = "v5" }

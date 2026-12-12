@@ -12,7 +12,7 @@
 //! ([`crate::redact::is_secret_env_name`]: `DB_PASS`, `APP_KEY`,
 //! `BASIC_AUTH`) or when it looks like a credential
 //! ([`crate::redact::looks_like_credential`]: a vendor token, a JWT, a URL's
-//! password, a long random string). Plain config such as `POOL_SIZE = "5"`
+//! password, a long random string). Plain config such as `WORKERS = "4"`
 //! stays, because it's what you need to see to diagnose an app (#2857).
 //! `[security] spec_redaction = "all"` hides every env value instead, and
 //! the strictest mode of the nodes an answer passes through wins. A

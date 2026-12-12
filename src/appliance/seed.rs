@@ -534,6 +534,30 @@ advertise = "192.168.1.51"
         ));
     }
 
+    /// A hard link, even to a seed file of its own, is not a plain file.
+    #[test]
+    fn hard_links_are_refused() {
+        for target in ["/etc/shadow", "../etc/shadow", "seed.toml"] {
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            ));
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.as_gnu_mut().unwrap().name[..9].copy_from_slice(b"node.toml");
+            header.as_gnu_mut().unwrap().linkname[..target.len()]
+                .copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            assert!(
+                matches!(Seed::from_tar_gz(&bytes), Err(SeedError::UnsafePath(_))),
+                "{target}"
+            );
+        }
+    }
+
     #[test]
     fn bad_configs_are_refused_with_a_reason() {
         for (from, to) in [
