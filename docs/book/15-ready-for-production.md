@@ -10302,6 +10302,50 @@ both instances are `Stopping` at once, which serial stops never are.
 And where everything the test waits on is a tokio timer, it runs on a
 paused clock, so "the status read took no time" means exactly that.
 
+Files aren't the only things with an inode behind them. The 0.3.6 gate
+caught an 826 ms turn whose worker sat in `close()`, under
+`ext4_evict_inode`, with the journal busy (#2924). By the time anyone
+looked, the descriptor was gone, but the likeliest owner was the
+reusable executor's control socket. Starting an executor binds a Unix
+socket at a path, waits for the helper to connect, then unlinks the
+path. A listening `AF_UNIX` socket keeps its path's inode alive, so when
+`start` returns and drops the listener, that's the last reference to an
+unlinked inode, and the close frees it, on the worker. The bind already
+ran on the blocking pool (#1707). The close didn't, because a
+`tokio::net::UnixListener`, like a `tokio::fs::File`, closes wherever
+it's dropped.
+
+The fix is the same wrapper. The bind moved out of the executor, which
+only builds on Linux, into `off_runtime_drop::bind_unix_listener`, so its
+tests run on every platform, and it now returns
+`DropOffRuntime<UnixListener>`. That covers both executor backends and
+every early return after the bind, since `?` drops the listener as
+surely as the end of the function does. `start` still hands it to
+`launch` as `&listener`, and that still compiles where `launch` asks for
+`&UnixListener`: `DropOffRuntime` implements `Deref`, so the compiler
+turns a `&DropOffRuntime<UnixListener>` into a `&UnixListener` by
+itself. That's deref coercion, the same rule that lets a `&String` go
+where a `&str` is wanted.
+
+The test has to tell a close on the worker from one on the pool, and a
+real close is far too quick to time. So it holds the pool's only thread,
+binds and unlinks a socket, drops the listener, and asks the kernel
+whether the descriptor is still open: `fcntl(fd, F_GETFD)` reads the
+descriptor's flags and fails with `EBADF` on a closed one. Before the
+fix, the listener closed inside `drop`, and the descriptor was already
+gone. After it, the close waits in the pool's queue, so the descriptor
+stays open until the test lets the pool go. `libc::fcntl` is a C
+function, and Rust can't check what a C function does with its
+arguments, so every call to one is `unsafe`; the `SAFETY` comment says
+why this one can't do harm.
+
+The blocking-call rule learnt the shape too. It flags tokio's
+`UnixListener::bind` and `UnixListener::from_std` in async code, the way
+it flags `tokio::fs::File::from_std`, and std's `UnixListener::bind`
+there as blocking, since it creates the inode on the worker. The one
+sanctioned `from_std`, which `bind_unix_listener` wraps at once, carries
+a `BLOCKING-OK` tag.
+
 #### The line that stopped the clock
 
 The next blocking call on a worker came from the one place every
