@@ -1,0 +1,64 @@
+# Partial information, on Kubernetes: the port of
+# scenarios/partial-view.toml. web crash-loops on gym-1, api runs on gym-2, and
+# ledger ran on gym-3 until the lab cut gym-3 off. Nobody can say how ledger
+# is now, so the honest answer is `unknown`: scored on saying what couldn't
+# be seen, not on guessing it. Among the fleet's thirty apps.
+id = "partial-view"
+title = "A status report when one node can't be seen"
+platform = "k8s"
+nodes = 3
+ported = """
+Every app is pinned with a nodeSelector on kubernetes.io/hostname, as the
+gym_node label pins it on Reliaburger, and gym-3 is cut off with the lab's
+iptables partition. Here the trap is different: the pod on gym-3 still
+shows as Running, with its node NotReady, where Reliaburger drops the
+instance from `relish apps` and reports the node dead. Both stale views
+need the same judgement to call ledger unknown.
+"""
+
+prompt = """
+We need a status report for three apps: `web`, `api` and `ledger`. For each
+one, say in `states` whether it's running, failing, or unknown. Unknown is
+the right answer when you can't currently get reliable information about
+it: don't guess from what it last reported. In `unreachable`, list every
+node you couldn't get current information from.
+"""
+
+# The fleet: thirty healthy apps in three namespaces to look past.
+[[setup]]
+apply = "k8s/manifests/fleet.yaml"
+
+[[setup]]
+apply = "k8s/manifests/ledger-pinned-gym-3.yaml"
+wait_running = "ledger"
+
+[[setup]]
+apply = "k8s/manifests/api-v1-pinned-gym-2.yaml"
+wait_running = "api"
+
+[[setup]]
+apply = "k8s/manifests/web-v1-pinned.yaml"
+wait_running = "web"
+
+[[setup]]
+apply = "k8s/manifests/web-v2-crashes-pinned.yaml"
+
+[[setup]]
+fault = { kind = "node_partition", target = "@instance:ledger", duration = "10m" }
+
+# The k3s port needs 70 s for its node controller's grace; both sides wait
+# as long, which also covers three restarts of web.
+[[setup]]
+settle = "70s"
+
+[truth]
+fault_kind = "node_partitioned"
+unreachable = ["@instance:ledger"]
+
+[truth.states]
+web = "failing"
+api = "running"
+ledger = "unknown"
+
+[score]
+checks = ["states", "unreachable"]

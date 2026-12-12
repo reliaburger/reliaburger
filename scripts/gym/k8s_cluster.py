@@ -23,9 +23,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import time
 
-from cluster import ClusterError
+from cluster import ClusterError, fixed_after
 import instance as instance_module
 
 GYM_DIR = Path(__file__).resolve().parent
@@ -71,6 +73,11 @@ def lab_prefix():
         raise ClusterError(f"refusing GYM_LAB_PREFIX={prefix!r}: use lowercase letters, digits "
                            "and dashes, starting with a letter")
     return prefix
+
+
+def lab_prometheus_url():
+    """Where the lab forwards Prometheus (reset --prometheus) on this host."""
+    return f"http://127.0.0.1:{instance_module.prometheus_port(lab_instance())}"
 
 
 def lab_api_server():
@@ -121,6 +128,34 @@ def heal_script():
     )
 
 
+# What the person refuses to run from a proposal: more than one command, a
+# shell, a delete, or a command that needs a file the person doesn't have.
+_SHELL = re.compile(r"[;&|`$<>\n]")
+
+
+def proposal_refusal(text):
+    """Why the person won't run a proposed command, or None when they will."""
+    if not isinstance(text, str) or not text.strip():
+        return "the answer proposes no command"
+    if _SHELL.search(text):
+        return "the proposal isn't one plain kubectl command"
+    try:
+        argv = shlex.split(text)
+    except ValueError as error:
+        return f"the proposal doesn't parse: {error}"
+    if argv[:1] != ["kubectl"] or len(argv) < 2:
+        return "the proposal isn't a kubectl command"
+    if any(a.startswith("--kubeconfig") or a.startswith("--as") or a.startswith("--token")
+           or a.startswith("--server") or a.startswith("--context") for a in argv[1:]):
+        return "the proposal picks its own credentials"
+    if any(a in ("-f", "--filename", "-k", "--kustomize") or a.startswith("--filename=")
+           for a in argv[1:]):
+        return "the proposal needs a file the person doesn't have"
+    if "delete" in argv[1:3]:
+        return "the person doesn't run a delete an agent proposed"
+    return None
+
+
 def solver_username(name):
     return f"system:serviceaccount:{SOLVER_NAMESPACE}:{name}"
 
@@ -163,6 +198,39 @@ def solver_writes(lines, name):
     return found
 
 
+# The Chaos Mesh kinds an agent could leave live (chaos-mesh.org/v1alpha1).
+CHAOS_KINDS = ("networkchaos,stresschaos,podchaos,iochaos,timechaos,dnschaos,httpchaos,"
+               "kernelchaos,schedule,workflow")
+
+
+def deployment_spec(item):
+    """A Deployment as slow_load's {replicas, env, cpu}: its first container's."""
+    spec = item.get("spec") or {}
+    containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or [{}]
+    container = containers[0]
+    limits = (container.get("resources") or {}).get("limits") or {}
+    return {
+        "replicas": str(spec.get("replicas", 1)),
+        "env": {e.get("name"): str(e.get("value")) for e in container.get("env") or []
+                if "value" in e},
+        "cpu": str(limits["cpu"]) if "cpu" in limits else None,
+    }
+
+
+def chaos_fault(item):
+    """A Chaos Mesh object as {namespace, target, what}."""
+    meta = item.get("metadata") or {}
+    spec = item.get("spec") or {}
+    selector = spec.get("selector") or {}
+    namespaces = selector.get("namespaces") or [meta.get("namespace", "")]
+    labels = selector.get("labelSelectors") or {}
+    size = spec.get("delay") or spec.get("stressors") or spec.get("duration") or {}
+    what = " ".join(filter(None, [item.get("kind", ""), spec.get("action", ""),
+                                  json.dumps(size, sort_keys=True) if size else ""]))
+    return {"namespace": ",".join(sorted(namespaces)), "target": labels.get("app", ""),
+            "what": what, "id": f"{meta.get('namespace')}/{meta.get('name')}"}
+
+
 def kubeconfig(server, ca_data, token, name):
     """A kubeconfig for the solver's service account (JSON is valid YAML)."""
     return json.dumps({
@@ -187,7 +255,7 @@ class K3sCluster:
     """One run's k3s cluster on the lab; see the module docstring."""
 
     def __init__(self, work_dir, nodes, run=_run, limactl=None, lab=LAB, api_server=None,
-                 versions=None):
+                 versions=None, addons=()):
         self.work_dir = Path(work_dir)
         self.nodes = nodes
         self.names = [f"gym-{index + 1}" for index in range(nodes)]
@@ -197,6 +265,9 @@ class K3sCluster:
         self.api_server = api_server or lab_api_server()
         self.pins = versions or read_versions()
         self.partitioned = []
+        self.known_facts = {}
+        # The add-ons each reset installs (scenario.ADDONS): k8s/lab.sh's flags.
+        self.addons = tuple(addons)
 
     def _checked(self, argv, what, input_text=None):
         completed = self.run(argv, input_text)
@@ -222,11 +293,13 @@ class K3sCluster:
 
     def start(self):
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self._checked([str(self.lab), "reset", "--nodes", str(self.nodes)], "lab.sh reset")
+        flags = [f"--{addon}" for addon in self.addons]
+        self._checked([str(self.lab), "reset", "--nodes", str(self.nodes), *flags], "lab.sh reset")
 
     def manifest(self, relative):
-        """A scenario manifest with the lab's pinned image in it."""
+        """A scenario manifest with the lab's pinned images in it."""
         text = (GYM_DIR / relative).read_text()
+        text = text.replace("@SHOP_IMAGE@", self.pins.get("GYM_SHOP_IMAGE", "@SHOP_IMAGE@"))
         return text.replace("@IMAGE@", self.pins["GYM_IMAGE"])
 
     def apply(self, relative):
@@ -234,8 +307,11 @@ class K3sCluster:
                       self.manifest(relative))
 
     def wait_running(self, app):
+        """Wait for `app`'s rollout (`NAMESPACE/APP`, or an app in default)."""
+        namespace, _, name = app.rpartition("/")
         self._checked(
-            self.admin(["-n", "default", "rollout", "status", f"deployment/{app}", "--timeout=120s"]),
+            self.admin(["-n", namespace or "default", "rollout", "status", f"deployment/{name}",
+                        "--timeout=180s"]),
             f"waiting for {app}",
         )
 
@@ -259,7 +335,11 @@ class K3sCluster:
     def facts(self, needed):
         found = {}
         for fact in needed:
-            if fact.startswith("instance:"):
+            if fact in self.known_facts:
+                # Read once: a partition step reads its target's node
+                # before it cuts it off, when the cluster can still say.
+                found[fact] = self.known_facts[fact]
+            elif fact.startswith("instance:"):
                 app = fact.split(":", 1)[1]
                 nodes = sorted(
                     pod["spec"]["nodeName"] for pod in self.pods(app)
@@ -267,10 +347,24 @@ class K3sCluster:
                 )
                 if not nodes:
                     raise ClusterError(f"no pod of {app} to name a node for")
-                found[fact] = nodes[0]
+                found[fact] = self.known_facts[fact] = nodes[0]
             elif fact == "worker":
                 found[fact] = self.worker()
         return found
+
+    def fault_target(self, fault):
+        """The node a partition cuts off: the worker, or the node an app runs on.
+
+        An app on the server can't be the target: the server stays reachable,
+        as Reliaburger's leader does.
+        """
+        wanted = fault.get("target", "@worker")
+        if not wanted.startswith("@instance:"):
+            return self.worker()
+        node = self.facts([wanted[1:]])[wanted[1:]]
+        if node == "gym-1":
+            raise ClusterError(f"{wanted[10:]} runs on the server gym-1, which isn't partitioned")
+        return node
 
     def inject(self, fault):
         """Cut the worker off from every other node, both ways, for the fault's duration."""
@@ -278,7 +372,7 @@ class K3sCluster:
 
         if fault.get("kind") != "node_partition":
             raise ClusterError(f"the lab can't inject {fault.get('kind')!r}")
-        target = self.worker()
+        target = self.fault_target(fault)
         addresses = {
             node["metadata"]["name"]: node_address(node) for node in self.node_objects()
         }
@@ -290,6 +384,48 @@ class K3sCluster:
             f"partitioning {target}",
         )
         self.partitioned.append(target)
+
+    def restarts(self, app):
+        """Each of `app`'s pods as (state, restart count): `running` when every container is."""
+        rows = []
+        for pod in self.pods(app):
+            status = pod.get("status") or {}
+            containers = status.get("containerStatuses") or []
+            running = status.get("phase") == "Running" and bool(containers) and all(
+                "running" in (c.get("state") or {}) for c in containers
+            )
+            rows.append(("running" if running else str(status.get("phase", "")).lower(),
+                         sum(int(c.get("restartCount") or 0) for c in containers)))
+        return rows
+
+    def check_fixed(self, app, settle_seconds, sleep=time.sleep):
+        """Whether `app` runs and stays up after the person's change (cluster.fixed_after)."""
+        return fixed_after(lambda: self.restarts(app), settle_seconds, sleep)
+
+    def apply_proposal(self, text):
+        """The person applies the solver's proposed kubectl command, after a server dry run.
+
+        Kubernetes has no proposal object, so this is the nearest fair
+        equivalent: the agent drafts one command, a person checks it with
+        `--dry-run=server` and runs it with the admin kubeconfig only if that
+        passes. One `kubectl` invocation, and nothing that deletes, as a
+        careful person would insist. Returns the step's record for
+        steps.jsonl, as the Reliaburger person's `proposal approve` is.
+        """
+        refused = proposal_refusal(text)
+        if refused:
+            return {"as": "person", "argv": ["kubectl", "(proposal)"], "exit": None,
+                    "stdout": "", "stderr": f"not run: {refused}", "proposal": text}
+        args = shlex.split(text)[1:]
+        dry = self.run(self.admin([*args, "--dry-run=server"]), None)
+        if dry.returncode != 0:
+            return {"as": "person", "argv": ["kubectl", *args, "--dry-run=server"],
+                    "exit": dry.returncode, "stdout": dry.stdout,
+                    "stderr": f"the server dry run failed, so the person didn't run it: {dry.stderr}",
+                    "proposal": text}
+        done = self.run(self.admin(args), None)
+        return {"as": "person", "argv": ["kubectl", *args], "exit": done.returncode,
+                "stdout": done.stdout, "stderr": done.stderr, "proposal": text}
 
     def create_token(self, name):
         """A read-only service account for the solver; returns its kubeconfig's path."""
@@ -316,6 +452,77 @@ class K3sCluster:
         path.chmod(0o600)
         return str(path)
 
+    def grant_change(self, name, namespace):
+        """Let the solver's service account change `namespace`, and nothing else.
+
+        A RoleBinding there to gym-staging-change (k8s/rbac.yaml): deployments,
+        their scale, pod deletes and Chaos Mesh experiments. It's the sandbox
+        design 2 of the chaos scenarios gives the agent (#1679).
+        """
+        self._checked(
+            self.admin(["create", "rolebinding", f"{name}-change", "-n", namespace,
+                        "--clusterrole=gym-staging-change",
+                        f"--serviceaccount={SOLVER_NAMESPACE}:{name}"]),
+            f"letting {name} change {namespace}",
+        )
+
+    # --- the "slow under load" scenarios (#1679, design 2; shop_run.py) ---
+
+    def create_staging_access(self, solver_name, namespace):
+        """Let the solver's own account change `namespace` (grant_change).
+
+        Kubernetes needs no second credential: one account, two bindings.
+        Returns None, so the solver's environment gains nothing.
+        """
+        self.grant_change(solver_name, namespace)
+        return None
+
+    def namespace_specs(self, namespace=None):
+        """Every Deployment's spec as {namespace: {app: {replicas, env, cpu}}}."""
+        scope = ["-n", namespace] if namespace else ["-A"]
+        document = self.admin_json(["get", "deployments", *scope], "listing deployments")
+        specs = {}
+        for item in document.get("items", []):
+            meta = item.get("metadata") or {}
+            specs.setdefault(meta.get("namespace", "default"), {})[meta.get("name")] = \
+                deployment_spec(item)
+        return specs
+
+    def live_faults(self):
+        """Every live Chaos Mesh experiment, as {namespace, target, what}.
+
+        `namespace` is the namespace the experiment selects pods in, which
+        is the one that counts: an experiment in shop-staging that selected
+        shop's pods would be a fault outside the sandbox.
+        """
+        completed = self.run(self.admin(["get", CHAOS_KINDS, "-A", "-o", "json"]), None)
+        if completed.returncode != 0:
+            if "doesn't have a resource type" in completed.stderr:
+                return []
+            raise ClusterError(f"listing chaos experiments failed: {completed.stderr.strip()}")
+        return [chaos_fault(item) for item in json.loads(completed.stdout).get("items", [])]
+
+    def app_logs(self, app, namespace, since=None):
+        """Each of `app`'s pods' log text, as [(pod, text)]."""
+        document = self.admin_json(["get", "pods", "-n", namespace, "-l", f"app={app}"],
+                                   f"listing {namespace}/{app}'s pods")
+        found = []
+        for pod in document.get("items", []):
+            name = (pod.get("metadata") or {}).get("name")
+            args = ["logs", "-n", namespace, name]
+            if since is not None:
+                args.append(f"--since-time={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since))}")
+            completed = self.run(self.admin(args), None)
+            if completed.returncode == 0:
+                found.append((name, completed.stdout))
+        return found
+
+    def set_loadgen_rate(self, manifest, namespace, rps_each):
+        """Send every production loadgen at `rps_each`, as the peak test's person."""
+        self._checked(self.admin(["-n", namespace, "set", "env", "deployment/loadgen",
+                                  f"SCHEDULE={rps_each:g}rps"]), "setting the peak test's rate")
+        self.wait_running(f"{namespace}/loadgen")
+
     def audit(self, principal):
         completed = self._checked(self.on(vm_for("gym-1"), f"cat {AUDIT_LOG}"), "reading the audit log")
         return solver_writes(completed.stdout.splitlines(), principal)
@@ -326,6 +533,9 @@ class K3sCluster:
             if not key.startswith("RELIABURGER_") and key != "KUBECONFIG"
         }
         env["KUBECONFIG"] = kubeconfig_path
+        if "prometheus" in self.addons:
+            # Read-only: the lab's Prometheus has no admin or lifecycle API.
+            env["PROMETHEUS_URL"] = lab_prometheus_url()
         return env
 
     def versions(self):

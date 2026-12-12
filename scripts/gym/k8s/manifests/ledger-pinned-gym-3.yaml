@@ -1,0 +1,22 @@
+# ledger on gym-3: the port of apps/ledger-pinned-gym-3.toml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger
+  namespace: default
+  labels: {app: ledger}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: ledger}
+  template:
+    metadata:
+      labels: {app: ledger}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: gym-3
+      containers:
+        - name: ledger
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]

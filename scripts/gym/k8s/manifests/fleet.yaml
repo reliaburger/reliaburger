@@ -1,0 +1,677 @@
+# The gym's fleet on Kubernetes: the port of apps/fleet.toml, thirty healthy
+# BusyBox Deployments in the same three namespaces.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ops
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: data
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cart
+  namespace: shop
+  labels: {app: cart}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: cart}
+  template:
+    metadata:
+      labels: {app: cart}
+    spec:
+      containers:
+        - name: cart
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-ui
+  namespace: shop
+  labels: {app: checkout-ui}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: checkout-ui}
+  template:
+    metadata:
+      labels: {app: checkout-ui}
+    spec:
+      containers:
+        - name: checkout-ui
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: shop
+  labels: {app: catalog}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: catalog}
+  template:
+    metadata:
+      labels: {app: catalog}
+    spec:
+      containers:
+        - name: catalog
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: search
+  namespace: shop
+  labels: {app: search}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: search}
+  template:
+    metadata:
+      labels: {app: search}
+    spec:
+      containers:
+        - name: search
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendations
+  namespace: shop
+  labels: {app: recommendations}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: recommendations}
+  template:
+    metadata:
+      labels: {app: recommendations}
+    spec:
+      containers:
+        - name: recommendations
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reviews
+  namespace: shop
+  labels: {app: reviews}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: reviews}
+  template:
+    metadata:
+      labels: {app: reviews}
+    spec:
+      containers:
+        - name: reviews
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wishlist
+  namespace: shop
+  labels: {app: wishlist}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: wishlist}
+  template:
+    metadata:
+      labels: {app: wishlist}
+    spec:
+      containers:
+        - name: wishlist
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing
+  namespace: shop
+  labels: {app: pricing}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pricing}
+  template:
+    metadata:
+      labels: {app: pricing}
+    spec:
+      containers:
+        - name: pricing
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: promotions
+  namespace: shop
+  labels: {app: promotions}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: promotions}
+  template:
+    metadata:
+      labels: {app: promotions}
+    spec:
+      containers:
+        - name: promotions
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shipping-quote
+  namespace: shop
+  labels: {app: shipping-quote}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: shipping-quote}
+  template:
+    metadata:
+      labels: {app: shipping-quote}
+    spec:
+      containers:
+        - name: shipping-quote
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metrics-relay
+  namespace: ops
+  labels: {app: metrics-relay}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: metrics-relay}
+  template:
+    metadata:
+      labels: {app: metrics-relay}
+    spec:
+      containers:
+        - name: metrics-relay
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-shipper
+  namespace: ops
+  labels: {app: log-shipper}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: log-shipper}
+  template:
+    metadata:
+      labels: {app: log-shipper}
+    spec:
+      containers:
+        - name: log-shipper
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alert-router
+  namespace: ops
+  labels: {app: alert-router}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: alert-router}
+  template:
+    metadata:
+      labels: {app: alert-router}
+    spec:
+      containers:
+        - name: alert-router
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backup-agent
+  namespace: ops
+  labels: {app: backup-agent}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: backup-agent}
+  template:
+    metadata:
+      labels: {app: backup-agent}
+    spec:
+      containers:
+        - name: backup-agent
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cert-watcher
+  namespace: ops
+  labels: {app: cert-watcher}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: cert-watcher}
+  template:
+    metadata:
+      labels: {app: cert-watcher}
+    spec:
+      containers:
+        - name: cert-watcher
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dns-cache
+  namespace: ops
+  labels: {app: dns-cache}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dns-cache}
+  template:
+    metadata:
+      labels: {app: dns-cache}
+    spec:
+      containers:
+        - name: dns-cache
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: config-sync
+  namespace: ops
+  labels: {app: config-sync}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: config-sync}
+  template:
+    metadata:
+      labels: {app: config-sync}
+    spec:
+      containers:
+        - name: config-sync
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit-trail
+  namespace: ops
+  labels: {app: audit-trail}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: audit-trail}
+  template:
+    metadata:
+      labels: {app: audit-trail}
+    spec:
+      containers:
+        - name: audit-trail
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: status-page
+  namespace: ops
+  labels: {app: status-page}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: status-page}
+  template:
+    metadata:
+      labels: {app: status-page}
+    spec:
+      containers:
+        - name: status-page
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cron-runner
+  namespace: ops
+  labels: {app: cron-runner}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: cron-runner}
+  template:
+    metadata:
+      labels: {app: cron-runner}
+    spec:
+      containers:
+        - name: cron-runner
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: etl-nightly
+  namespace: data
+  labels: {app: etl-nightly}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: etl-nightly}
+  template:
+    metadata:
+      labels: {app: etl-nightly}
+    spec:
+      containers:
+        - name: etl-nightly
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: warehouse-loader
+  namespace: data
+  labels: {app: warehouse-loader}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: warehouse-loader}
+  template:
+    metadata:
+      labels: {app: warehouse-loader}
+    spec:
+      containers:
+        - name: warehouse-loader
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feature-store
+  namespace: data
+  labels: {app: feature-store}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: feature-store}
+  template:
+    metadata:
+      labels: {app: feature-store}
+    spec:
+      containers:
+        - name: feature-store
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-scorer
+  namespace: data
+  labels: {app: model-scorer}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: model-scorer}
+  template:
+    metadata:
+      labels: {app: model-scorer}
+    spec:
+      containers:
+        - name: model-scorer
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-builder
+  namespace: data
+  labels: {app: report-builder}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: report-builder}
+  template:
+    metadata:
+      labels: {app: report-builder}
+    spec:
+      containers:
+        - name: report-builder
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dedupe
+  namespace: data
+  labels: {app: dedupe}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dedupe}
+  template:
+    metadata:
+      labels: {app: dedupe}
+    spec:
+      containers:
+        - name: dedupe
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: enricher
+  namespace: data
+  labels: {app: enricher}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: enricher}
+  template:
+    metadata:
+      labels: {app: enricher}
+    spec:
+      containers:
+        - name: enricher
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: archiver
+  namespace: data
+  labels: {app: archiver}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: archiver}
+  template:
+    metadata:
+      labels: {app: archiver}
+    spec:
+      containers:
+        - name: archiver
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sampler
+  namespace: data
+  labels: {app: sampler}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: sampler}
+  template:
+    metadata:
+      labels: {app: sampler}
+    spec:
+      containers:
+        - name: sampler
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: indexer
+  namespace: data
+  labels: {app: indexer}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: indexer}
+  template:
+    metadata:
+      labels: {app: indexer}
+    spec:
+      containers:
+        - name: indexer
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+          env:
+            - {name: VERSION, value: v7}

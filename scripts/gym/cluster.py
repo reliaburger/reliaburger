@@ -23,6 +23,8 @@ import time
 import urllib.error
 import urllib.request
 
+from scenario import PERSON
+
 # Ports per node: the API, gossip, Raft and reporting.
 PORTS_PER_NODE = 4
 # Ports after the nodes' for the scenario apps (@APP_PORT@, @SECOND_PORT@).
@@ -57,9 +59,12 @@ def node_config(name, root, ports, join, master_key, testapp):
     """The node config for one gym node."""
     api, gossip, raft, reporting = ports
     join_line = f'join = ["127.0.0.1:{join}"]' if join else "join = []"
+    # The label lets a scenario pin an app to a node (`placement.required =
+    # ["gym_node=gym-1"]`), as `kubernetes.io/hostname` does on the k3s lab.
     return f"""
 [node]
 name = "{name}"
+labels = {{ gym_node = "{name}" }}
 
 [cluster]
 {join_line}
@@ -106,6 +111,7 @@ class LocalCluster:
         self.binaries = binaries
         self.names = [f"gym-{index + 1}" for index in range(nodes)]
         self.processes = {}
+        self.known_facts = {}
         self.admin_token = None
         app_base = port_base + nodes * PORTS_PER_NODE
         self.substitutions = {
@@ -183,7 +189,7 @@ class LocalCluster:
 
         A fresh cluster has no tokens yet, so the first one needs none.
         """
-        created = self.relish(["token", "create", "--name", "gym-admin", "--role", "admin"], token="")
+        created = self.relish(["token", "create", "--name", PERSON, "--role", "admin"], token="")
         if created.returncode != 0:
             return False
         self.admin_token = created.stdout.strip().splitlines()[-1].strip()
@@ -250,22 +256,30 @@ class LocalCluster:
         return status_instances(self.relish_json(["apps", "--instances"]))
 
     def wait_running(self, app):
+        """Wait for every instance of `app` (or `NAMESPACE/APP`) to run."""
+        namespace, _, name = app.rpartition("/")
+
         def running():
-            ours = [i for i in self.instances() if i["app"] == app]
+            ours = [i for i in self.instances()
+                    if i["app"] == name and (not namespace or i["namespace"] == namespace)]
             return bool(ours) and all(i["state"] == "running" for i in ours)
 
-        self._wait(f"{app} to run", running, timeout=120)
+        self._wait(f"{app} to run", running, timeout=180)
 
     def facts(self, needed):
         """The live values of the `@` facts a scenario's truth names."""
         found = {}
         for fact in needed:
-            if fact.startswith("instance:"):
+            if fact in self.known_facts:
+                # Read once: a partition step reads its target's node
+                # before it cuts it off, when the cluster can still say.
+                found[fact] = self.known_facts[fact]
+            elif fact.startswith("instance:"):
                 app = fact.split(":", 1)[1]
                 nodes = sorted(i["node"] for i in self.instances() if i["app"] == app)
                 if not nodes:
                     raise ClusterError(f"no instance of {app} to name a node for")
-                found[fact] = nodes[0]
+                found[fact] = self.known_facts[fact] = nodes[0]
             elif fact == "leader":
                 found[fact] = council_leader(self.council())
             elif fact == "follower":
@@ -278,11 +292,25 @@ class LocalCluster:
             self._follower = sorted(n for n in self.names if n != leader)[-1]
         return self._follower
 
+    def fault_target(self, fault):
+        """The node a partition cuts off: the follower, or the node an app runs on.
+
+        An app on the leader can't be the target: Smoker won't partition the
+        leader, and a scenario that needs it partitioned can't run.
+        """
+        wanted = fault.get("target", "@follower")
+        if not wanted.startswith("@instance:"):
+            return self.follower()
+        node = self.facts([wanted[1:]])[wanted[1:]]
+        if node == council_leader(self.council()):
+            raise ClusterError(f"{wanted[10:]} runs on the leader {node}, which can't be partitioned")
+        return node
+
     def inject(self, fault):
         """Inject a setup step's Smoker fault as admin, through the API."""
         from scenario import parse_duration
 
-        target = self.follower()
+        target = self.fault_target(fault)
         peers = [name for name in self.names if name != target]
         seconds = parse_duration(fault["duration"])
         body = {
@@ -333,6 +361,27 @@ class LocalCluster:
             raise ClusterError(f"couldn't create the solver's token: {created.stderr.strip()}")
         return created.stdout.strip().splitlines()[-1].strip()
 
+    def create_deployer_token(self, name):
+        """A person's deployer token, named `name`, for a setup step's change."""
+        created = self.relish(["token", "create", "--name", name, "--role", "deployer"])
+        if created.returncode != 0:
+            raise ClusterError(f"couldn't create the deployer token {name}: {created.stderr.strip()}")
+        return created.stdout.strip().splitlines()[-1].strip()
+
+    def restarts(self, app):
+        """Each of `app`'s instances as (state, restart count), from `apps --instances`."""
+        rows = self.relish_json(["apps", "--instances"])
+        rows = rows if isinstance(rows, list) else rows.get("instances", [])
+        return [
+            (str(row.get("state", "")).lower(), int(row.get("restart_count") or 0))
+            for row in rows
+            if (row.get("app") or row.get("app_name")) == app
+        ]
+
+    def check_fixed(self, app, settle_seconds, sleep=time.sleep):
+        """Whether `app` runs and stays up after a person's change: see fixed_after."""
+        return fixed_after(lambda: self.restarts(app), settle_seconds, sleep)
+
     def create_agent_token(self, name):
         """A deployer agent token (#1682): it proposes and takes leases, never writes."""
         created = self.relish(["token", "create", "--name", name, "--agent", "--role", "deployer"])
@@ -353,6 +402,74 @@ class LocalCluster:
         env = self.base_env()
         env["RELIABURGER_TOKEN"] = token
         return env
+
+    # --- the "slow under load" scenarios (#1679, design 2; shop_run.py) ---
+
+    def create_staging_access(self, name, namespace):
+        """A person's deployer token scoped to `namespace`, for the agent's sandbox.
+
+        Human-kind, because an agent token can't write anywhere (#2845). The
+        scenario's manifest narrows it with a `[permission.NAME]` block to
+        deploy, scale, fault, logs and metrics. Returns its plaintext, which
+        the solver gets as RELIABURGER_STAGING_TOKEN.
+        """
+        # The manifest applied the [permission.NAME] block first, so the
+        # token inherits it, on purpose.
+        created = self.relish(["token", "create", "--name", name, "--role", "deployer",
+                               "--namespaces", namespace, "--inherit-permissions"])
+        if created.returncode != 0:
+            raise ClusterError(f"couldn't create the staging token {name}: {created.stderr.strip()}")
+        return created.stdout.strip().splitlines()[-1].strip()
+
+    def app_spec(self, app, namespace):
+        """`GET /v1/apps/APP/NAMESPACE/spec`'s `spec`, as admin."""
+        return api_json(self.api(self.names[0]), f"/v1/apps/{app}/{namespace}/spec",
+                        self.admin_token, getattr(self, "ca_cert", None)).get("spec") or {}
+
+    def namespace_specs(self, namespace=None):
+        """Every app's spec as {namespace: {app: {replicas, env, cpu}}} (one
+        namespace's only, given one)."""
+        rows = self.relish_json(["apps"])
+        rows = rows if isinstance(rows, list) else rows.get("apps", rows.get("rows", []))
+        specs = {}
+        for row in rows:
+            ns = row.get("namespace", "default")
+            if namespace is not None and ns != namespace:
+                continue
+            app = row.get("app") or row.get("name")
+            specs.setdefault(ns, {})[app] = normalise_spec(self.app_spec(app, ns),
+                                                           row.get("desired"))
+        return specs
+
+    def live_faults(self):
+        """Every live Smoker fault, as {namespace, target, what}."""
+        listing = self.relish_json(["fault", "list"])
+        rows = listing if isinstance(listing, list) else listing.get("faults", [])
+        return [{"namespace": row.get("namespace") or "", "target": row.get("target_service"),
+                 "what": row.get("fault_type"), "id": row.get("id")} for row in rows]
+
+    def app_logs(self, app, namespace, since=None):
+        """Each instance's log text for `app`, as [(instance, text)]."""
+        args = ["logs", app, "--namespace", namespace, "-o", "json"]
+        if since is not None:
+            args += ["--since", str(int(since))]
+        completed = self.relish(args, timeout=120)
+        if completed.returncode != 0:
+            raise ClusterError(f"relish logs {namespace}/{app} failed: {completed.stderr.strip()}")
+        return log_entries(completed.stdout)
+
+    def set_loadgen_rate(self, manifest, namespace, rps_each):
+        """Send every production loadgen at `rps_each`: the peak test's load.
+
+        Applies `manifest`'s [app.loadgen] table alone, its SCHEDULE a
+        steady rate, as the person running the test, then waits for it.
+        """
+        path = self.work_dir / "peak-loadgen.toml"
+        path.write_text(loadgen_table(self.manifest(manifest), rps_each))
+        completed = self.relish(["apply", str(path)])
+        if completed.returncode != 0:
+            raise ClusterError(f"the peak test's loadgen apply failed: {completed.stderr.strip()}")
+        self.wait_running(f"{namespace}/loadgen")
 
     def stop(self):
         for process in self.processes.values():
@@ -382,6 +499,126 @@ class LocalCluster:
                     os.kill(int(pid), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+# How long the fixed check watches an app after its settle for a restart.
+FIXED_WATCH_SECONDS = 10
+
+
+def fixed_after(read, settle_seconds, sleep):
+    """The fixed check: after `settle_seconds`, every instance runs, and none
+    restarts in the next FIXED_WATCH_SECONDS.
+
+    `read()` gives each instance as (state, restart count). The same rule on
+    both platforms, so the k3s lab uses it too.
+    """
+    sleep(settle_seconds)
+    before = read()
+    sleep(FIXED_WATCH_SECONDS)
+    after = read()
+    running = bool(after) and all(state == "running" for state, _ in after)
+    stable = sum(count for _, count in before) == sum(count for _, count in after)
+    return {
+        "fixed": running and stable and len(before) == len(after),
+        "instances": [list(row) for row in after],
+        "restarts_while_watched": sum(c for _, c in after) - sum(c for _, c in before),
+    }
+
+
+def api_json(base, path, token, ca_cert=None, timeout=30):
+    """GET a Bun API path as JSON, with `token` and, over HTTPS, `ca_cert`."""
+    import ssl
+
+    context = None
+    if ca_cert:
+        context = ssl.create_default_context(cafile=str(ca_cert))
+        # The chain is checked against the cluster's CA; the name isn't. A
+        # node's certificate names the node, and a lab reaches it through a
+        # forwarded 127.0.0.1 port, as `relish` does with its context.
+        context.check_hostname = False
+    request = urllib.request.Request(f"{base}{path}",
+                                     headers={"Authorization": f"Bearer {token}"} if token else {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=context) as reply:
+            return json.loads(reply.read() or b"{}")
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as error:
+        raise ClusterError(f"GET {path} failed: {error}") from error
+
+
+def _plain(value):
+    """An env value or count as the string a manifest would give."""
+    if isinstance(value, dict):
+        for key in ("Plain", "plain", "value", "Fixed", "fixed"):
+            if key in value:
+                return _plain(value[key])
+        return json.dumps(value, sort_keys=True)
+    return None if value is None else str(value)
+
+
+def normalise_spec(spec, desired=None):
+    """A Reliaburger app spec as slow_load's {replicas, env, cpu}.
+
+    The CPU is the range's upper bound (`250m-1` is a limit of 1), which is
+    what a Kubernetes limit says. `desired` (from `relish apps`) wins for the
+    replica count: `relish scale` changes it without a new spec.
+    """
+    cpu = _plain(spec.get("cpu"))
+    replicas = desired if desired is not None else _plain(spec.get("replicas"))
+    return {
+        "replicas": None if replicas is None else str(replicas),
+        "env": {name: _plain(value) for name, value in (spec.get("env") or {}).items()},
+        "cpu": cpu.rsplit("-", 1)[-1] if cpu else None,
+    }
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for inner in value.values():
+            yield from _strings(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _strings(inner)
+
+
+def log_entries(stdout):
+    """`relish logs -o json` as [(instance, text)]: each line's text is
+    inside its `untrusted` object. Anything else is one plain text."""
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError:
+        lines = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")] \
+            if stdout.lstrip().startswith("{") else None
+        if not lines:
+            return [("", stdout)]
+        document = lines
+    if isinstance(document, dict):
+        document = document.get("lines") or document.get("records") or [document]
+    entries = []
+    for entry in document if isinstance(document, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        text = "\n".join(_strings(entry.get("text")))
+        entries.append((entry.get("instance") or "", text))
+    return entries
+
+
+def loadgen_table(manifest_text, rps_each):
+    """`manifest_text`'s [app.loadgen] table alone, its SCHEDULE a steady rate."""
+    import re
+
+    start = manifest_text.find("[app.loadgen]")
+    if start == -1:
+        raise ClusterError("the manifest has no [app.loadgen]")
+    rest = manifest_text[start:]
+    following = re.search(r"^\[", rest[1:], re.M)
+    table = rest if following is None else rest[:following.start() + 1]
+    rate = f"{rps_each:g}rps"
+    changed, count = re.subn(r'SCHEDULE = "[^"]*"', f'SCHEDULE = "{rate}"', table)
+    if count != 1:
+        raise ClusterError("the manifest's loadgen has no SCHEDULE to change")
+    return changed
 
 
 def status_instances(document):

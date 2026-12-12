@@ -1,0 +1,7 @@
+# api, version 1: healthy (noisy-neighbour, what-changed).
+
+[app.api]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "@SECOND_PORT@"]
+port = @SECOND_PORT@
+env = { CACHE_TTL = "30" }

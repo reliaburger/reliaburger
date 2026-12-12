@@ -1,0 +1,186 @@
+# The gym's fleet on the Reliaburger Linux lab: apps/fleet.toml's thirty
+# healthy apps in shop, ops and data, as BusyBox containers on runc, line for
+# line the k3s lab's k8s/manifests/fleet.yaml (the same image, command and
+# environment), so the two platforms' "slow under load" runs (#1679, design
+# 2) look past the same fleet. The local process-runtime clusters keep
+# apps/fleet.toml. test_shop.py checks the three agree.
+
+[app.cart]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.checkout-ui]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.catalog]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.search]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.recommendations]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.reviews]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.wishlist]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.pricing]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.promotions]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.shipping-quote]
+namespace = "shop"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.metrics-relay]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.log-shipper]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.alert-router]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.backup-agent]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.cert-watcher]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.dns-cache]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.config-sync]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.audit-trail]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.status-page]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.cron-runner]
+namespace = "ops"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.etl-nightly]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.warehouse-loader]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.feature-store]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.model-scorer]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.report-builder]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.dedupe]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.enricher]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.archiver]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.sampler]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
+
+[app.indexer]
+namespace = "data"
+image = "@IMAGE@"
+command = ["httpd", "-f", "-p", "8080", "-h", "/tmp"]
+env = { VERSION = "v7" }
