@@ -10780,8 +10780,10 @@ the range before it returns, and keeps them all. The worry that stopped us
 the first time was size, and it was wrong: a release Bun's code segment is
 116.6 MiB, not hundreds. `.text` is 87.8 of that, and the rest is
 read-only data, unwinding tables and relocations. Bun touches about 85
-MiB of it in a day's work, so reading all of it costs about 35 MiB more
-than the first version did, about 120 MiB in all.
+MiB of it in a day's work. On a Lima VM, a release Bun's mappings came
+to 122.7 MiB: 116.6 of code segment, 3.7 of read-only data and 2.4 of
+library code. The first version held about 85 MiB of Bun's own pages
+(the soak's `RssFile`), so the whole lot costs roughly 38 MiB more.
 
 Reading 120 MiB from a disk takes time, under a second on a healthy one
 and much longer on the disk that caused all this. `main` used to lock
