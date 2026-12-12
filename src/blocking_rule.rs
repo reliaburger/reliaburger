@@ -31,6 +31,11 @@
 //!   it's dropped, and the last close of an unlinked file waits on the
 //!   filesystem journal. Async code opens through
 //!   `crate::off_runtime_drop`, whose files close on the blocking pool;
+//! - making a tokio `UnixListener` (`bind`, `from_std`) in async code
+//!   (#2924), which keeps its path's inode alive, so closing it once the
+//!   path is unlinked frees the inode the same way; and std's
+//!   `UnixListener::bind`, which creates the inode on the worker. Async
+//!   code binds through `crate::off_runtime_drop::bind_unix_listener`;
 //! - owning a `std::fs::File` in async code, which closes it where it's
 //!   dropped (#2565), wherever the type says so: a by-value parameter of
 //!   an async function, a trait's default `async fn` or an `async`
@@ -174,6 +179,16 @@ const ASYNC_FILE_OPENERS: &[&str] = &[
     "tokio::fs::File::open",
     "tokio::fs::File::create",
     "tokio::fs::File::from_std",
+];
+
+/// Calls in async code whose value closes where it's dropped, on the
+/// worker: a `tokio::fs::File` made from a std one, and a tokio Unix
+/// socket listener, which keeps its path's inode alive, so its close frees
+/// an unlinked one and waits on the journal (#2565, #2924).
+const CLOSED_WHERE_DROPPED_CALLS: &[&str] = &[
+    "tokio::fs::File::from_std",
+    "tokio::net::UnixListener::bind",
+    "tokio::net::UnixListener::from_std",
 ];
 
 /// What a hit on a file opened in async code says after the call.
@@ -494,6 +509,10 @@ impl FileVisitor<'_> {
         // A scope blocks until its threads finish; a sleep blocks for its
         // whole duration.
         if joined == "std::thread::scope" || joined == "std::thread::sleep" {
+            return true;
+        }
+        // Binding a Unix socket creates its inode (#1707).
+        if joined == "std::os::unix::net::UnixListener::bind" {
             return true;
         }
         if NIX_FILE_CALLS.contains(&last)
@@ -1196,7 +1215,7 @@ impl<'ast> Visit<'ast> for FileVisitor<'_> {
             let joined = callee.join("::");
             if HANDLE_READ_FUNCTIONS.contains(&joined.as_str()) {
                 self.record_in_async(path_text(&function.path), call.span());
-            } else if joined == "tokio::fs::File::from_std" {
+            } else if CLOSED_WHERE_DROPPED_CALLS.contains(&joined.as_str()) {
                 let call_text = format!("{}{CLOSED_WHERE_DROPPED}", path_text(&function.path));
                 self.record_in_async(call_text, call.span());
             }
@@ -2056,6 +2075,42 @@ fn the_rule_flags_std_files_dropped_in_async_code() {
         async fn owns(file: File) {}
     "#;
     assert_eq!(found_in("src/x.rs", tokio_file), pairs(&[]));
+}
+
+/// A listening Unix socket holds its path's inode, so closing one whose
+/// path was unlinked frees that inode, the way closing an unlinked file
+/// does, and on ext4 it waits for the journal (#2924). A tokio
+/// `UnixListener` that async code makes (`bind`, `from_std`) closes where
+/// it's dropped, on the worker. A std `bind` in async code creates the
+/// inode there too. A listener wrapped in `DropOffRuntime` at once is
+/// tagged instead, the way `crate::off_runtime_drop::from_std` is.
+#[test]
+fn the_rule_flags_unix_listeners_made_in_async_code() {
+    let source = r#"
+        use tokio::net::UnixListener;
+        async fn listens(path: &Path, std_listener: std::os::unix::net::UnixListener) {
+            let bound = UnixListener::bind(path)?;
+            let converted = tokio::net::UnixListener::from_std(std_listener)?;
+            let inline = std::os::unix::net::UnixListener::bind(path)?;
+            let pooled = tokio::task::spawn_blocking(move || std::os::unix::net::UnixListener::bind(&path)).await;
+            // BLOCKING-OK: wrapped at once, so the close runs on the blocking pool
+            let kept = DropOffRuntime::new(UnixListener::from_std(other)?);
+        }
+        fn registers(path: &Path) {
+            let bound = UnixListener::bind(path);
+        }
+    "#;
+    assert_eq!(
+        found_in("src/x.rs", source),
+        pairs(&[
+            ("listens", "UnixListener::bind (closed where it's dropped)"),
+            (
+                "listens",
+                "tokio::net::UnixListener::from_std (closed where it's dropped)"
+            ),
+            ("listens", "std::os::unix::net::UnixListener::bind"),
+        ])
+    );
 }
 
 /// The same holds wherever an async body takes a file by value: a trait's

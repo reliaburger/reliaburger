@@ -1618,16 +1618,13 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Listen on a new control socket at `path`. Binding creates the socket's
-/// inode, and on a journalling filesystem busy with another fsync that can
-/// wait for the journal commit, so it runs on the blocking pool (#1707).
-async fn bind_control_socket(path: PathBuf) -> Result<UnixListener, ExecutorError> {
-    let listener = blocking(move || {
-        let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
-    })
-    .await?;
-    Ok(UnixListener::from_std(listener)?)
+/// inode, which can wait for the journal commit (#1707), and once `start`
+/// unlinks the path, closing the listener frees that inode, which can wait
+/// too (#2924). Both run on the blocking pool.
+async fn bind_control_socket(
+    path: PathBuf,
+) -> Result<crate::off_runtime_drop::OffRuntimeUnixListener, ExecutorError> {
+    Ok(crate::off_runtime_drop::bind_unix_listener(path).await?)
 }
 
 /// Write an executor helper binary and make it and its directory entry

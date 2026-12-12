@@ -16,12 +16,14 @@
 //! the way `ScopedDir` hands off its `remove_dir_all` (#1871). The opening
 //! helpers ([`open`], [`create`], [`open_with`], [`from_std`]) are what
 //! async code uses instead of `tokio::fs::File::open` and friends; the
-//! blocking-call rule flags those (`src/blocking_rule.rs`).
+//! blocking-call rule flags those (`src/blocking_rule.rs`). A Unix socket
+//! listener holds an inode the same way, so [`bind_unix_listener`] wraps
+//! its listener too (#2924).
 
 use std::io;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -169,6 +171,29 @@ pub fn from_std(file: std::fs::File) -> OffRuntimeFile {
     DropOffRuntime::new(tokio::fs::File::from_std(file))
 }
 
+/// A Unix socket listener whose close runs on the blocking pool.
+pub type OffRuntimeUnixListener = DropOffRuntime<tokio::net::UnixListener>;
+
+/// Listen on a new Unix socket at `path`. Binding creates the socket's
+/// inode, and on a journalling filesystem busy with another fsync that can
+/// wait for the journal commit, so it runs on the blocking pool (#1707).
+/// Closing it can wait on the journal too: a listener keeps its path's
+/// inode alive, so once the path is unlinked its close frees the inode
+/// (#2924). So the listener closes on the blocking pool as well.
+pub async fn bind_unix_listener(path: PathBuf) -> io::Result<OffRuntimeUnixListener> {
+    let listener = tokio::task::spawn_blocking(move || {
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        Ok::<_, io::Error>(listener)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    // BLOCKING-OK: wrapped at once, so the close runs on the blocking pool
+    Ok(DropOffRuntime::new(tokio::net::UnixListener::from_std(
+        listener,
+    )?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +277,72 @@ mod tests {
         .await;
         let thread = dropped_on.try_recv().unwrap();
         assert_ne!(thread, std::thread::current().id());
+    }
+
+    /// #1707: binding a control socket creates an inode, which can wait
+    /// for the journal, so it must not run on a runtime worker.
+    #[test]
+    fn a_unix_listener_is_bound_off_the_runtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control");
+        crate::off_runtime::assert_runs_on_blocking_pool(bind_unix_listener(path.clone())).unwrap();
+        assert!(path.exists(), "the socket was not bound");
+    }
+
+    /// Whether `descriptor` is an open file descriptor in this process.
+    fn descriptor_is_open(descriptor: std::os::fd::RawFd) -> bool {
+        // SAFETY: `F_GETFD` only reads the descriptor's flags; on a closed
+        // descriptor it fails with `EBADF` and touches nothing.
+        unsafe { libc::fcntl(descriptor, libc::F_GETFD) != -1 }
+    }
+
+    /// #2924: a listening Unix socket keeps its path's inode alive, so
+    /// closing one whose path was unlinked frees the inode, and on ext4
+    /// under journal load that waited 826 ms on a runtime worker in the
+    /// 0.3.6 gate. Dropped in async code, the listener must close on the
+    /// blocking pool. The pool's only thread is held here, so a listener
+    /// closed off the runtime is still open when the drop returns, and one
+    /// closed in place is already gone.
+    #[test]
+    fn a_unix_listener_dropped_in_async_code_is_closed_off_the_worker() {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = bind_unix_listener(path.clone()).await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let descriptor = listener.as_raw_fd();
+            let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let occupant = tokio::task::spawn_blocking(move || {
+                holding_tx.send(()).unwrap();
+                // Returns when the test sends, or drops the sender on a panic.
+                let _ = release_rx.recv();
+            });
+            holding_rx.await.unwrap();
+
+            drop(listener);
+            assert!(
+                descriptor_is_open(descriptor),
+                "the listener was closed on the runtime thread"
+            );
+
+            release_tx.send(()).unwrap();
+            occupant.await.unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while descriptor_is_open(descriptor) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the listener was never closed"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
     }
 
     #[test]
