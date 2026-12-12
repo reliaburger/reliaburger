@@ -4235,10 +4235,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                         .await
                     {
                         Ok(pruned) if !pruned.is_empty() => {
-                            println!("bun: untagged {} old tag(s)", pruned.len());
+                            reliaburger::diag_stdout!("bun: untagged {} old tag(s)", pruned.len());
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!("bun: tag retention will retry: {error}"),
+                        Err(error) => reliaburger::diag!("bun: tag retention will retry: {error}"),
                     }
                 }
 

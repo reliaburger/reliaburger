@@ -2321,9 +2321,10 @@ impl PickleState {
                     .map_err(|error| PickleError::ReplicationFailed(error.to_string()))?
                 {
                     crate::council::CouncilResponse::Refused { reason } => {
-                        eprintln!(
+                        crate::diag!(
                             "pickle: untagging {}:{} refused: {reason}",
-                            prune.repository, prune.tag
+                            prune.repository,
+                            prune.tag
                         );
                     }
                     _ => pruned.push(prune),
