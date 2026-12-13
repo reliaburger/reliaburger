@@ -68,6 +68,21 @@ the `ufw` rule to add, or the SSH tunnel to use instead. The
 [Linux servers guide](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md)
 covers doing all this by hand.
 
+Setup uses your own `ssh`, with your keys, `~/.ssh/config` and
+`known_hosts`, and never asks a question, so a machine whose host key your
+`known_hosts` doesn't hold yet stops it before anything changes
+(`host_key_unknown`). Check that machine's SSH host key fingerprint on its
+console or in your provider's panel, then add `--accept-new-host-keys`.
+Setup then records each new key on first contact, as OpenSSH's
+`StrictHostKeyChecking=accept-new` does, and its report lists every
+machine's fingerprints and marks the ones it just accepted, so you can
+compare them. A key that changed since it was recorded is refused even with
+the flag (`host_key_changed`). If you reinstalled that machine, check its new
+key and forget the old one with `ssh-keygen -R HOST`; if you didn't,
+something may be intercepting the connection. `--remove` takes the same
+flag. On a new cloud machine, setup waits for cloud-init to finish before it
+installs packages, so the two don't fight over `apt`.
+
 To remove such a cluster, name the same machines with `--remove`:
 
 ```sh

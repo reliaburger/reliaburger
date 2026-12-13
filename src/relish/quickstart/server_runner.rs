@@ -26,7 +26,7 @@ use super::{
     },
     security::Bootstrap,
     server::{Facts, PACKAGES, PREFLIGHT},
-    ssh::{Ssh, SshTarget, Tunnel},
+    ssh::{HostKey, HostKeyProblem, HostKeyRefused, Ssh, SshTarget, Tunnel, host_key_problem},
     state::{ClusterSpec, NodePhase, Operation},
 };
 use crate::relish::{
@@ -64,16 +64,26 @@ pub struct Options {
     pub release_mirror: Option<String>,
     /// What every node is sized for: `lite` for 1 GiB machines (#2561).
     pub profile: crate::config::node::NodeProfile,
+    /// `--accept-new-host-keys`: record a machine's unknown SSH host key
+    /// on first contact; a changed one is still refused (#2557, gap 1).
+    pub accept_new_host_keys: bool,
     /// Lines for people, or the [`SetupReport`] as JSON or YAML with the
     /// progress on standard error.
     pub output: OutputFormat,
 }
 
 /// The shell that installs what a node needs from the distribution.
+///
+/// A new cloud machine may still be running cloud-init, which installs
+/// packages of its own, and two `apt-get`s fight over its lock. So it waits
+/// for cloud-init first, whatever cloud-init's verdict: exit 2 is "done,
+/// with warnings", often from the provider's own config (#2557).
 fn package_script() -> String {
     format!(
-        "set -eu\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\n\
-         apt-get install -y -qq {}\n",
+        "set -eu\nexport DEBIAN_FRONTEND=noninteractive\n\
+         if command -v cloud-init >/dev/null 2>&1; then \
+         cloud-init status --wait >/dev/null 2>&1 || true; fi\n\
+         apt-get update -qq\napt-get install -y -qq {}\n",
         PACKAGES.join(" ")
     )
 }
@@ -107,40 +117,51 @@ fn server_files(
         .collect()
 }
 
-/// What every machine reported, or everything wrong with them.
-fn judge(
-    reports: &[(SshTarget, Result<Facts>, bool)],
-    profile: crate::config::node::NodeProfile,
-) -> Result<()> {
+/// One machine's pre-flight: its destination, what it reported (with
+/// whatever else was read alongside), and whether this operation already
+/// changed it.
+type MachineCheck<T> = (SshTarget, Result<(Facts, T)>, bool);
+
+/// What every machine reported, or everything wrong with them. A refused
+/// host key stays findable with [`host_key_problem`], so the answer gets its
+/// own error code; a changed key outranks an unknown one.
+fn judge<T>(reports: &[MachineCheck<T>], profile: crate::config::node::NodeProfile) -> Result<()> {
     let mut problems = Vec::new();
-    for (target, facts, resuming) in reports {
-        match facts {
-            Ok(facts) => problems.extend(
+    let mut host_keys = None;
+    for (target, checked, resuming) in reports {
+        match checked {
+            Ok((facts, _)) => problems.extend(
                 facts
                     .problems(*resuming, profile)
                     .into_iter()
                     .map(|problem| format!("{target} {problem}")),
             ),
-            Err(error) => problems.push(format!("{error:#}")),
+            Err(error) => {
+                host_keys = host_keys.max(host_key_problem(error));
+                problems.push(format!("{error:#}"));
+            }
         }
     }
     if problems.is_empty() {
         return Ok(());
     }
-    bail!(
+    let message = format!(
         "nothing was changed on any machine. Fix these and run the same command again:\n  {}",
         problems.join("\n  ")
-    )
+    );
+    Err(match host_keys {
+        Some(problem) => HostKeyRefused { problem, message }.into(),
+        None => anyhow::anyhow!(message),
+    })
 }
 
-/// Say what's needed when `ssh` couldn't get in, which is usually first contact.
-fn connection_hint(error: anyhow::Error) -> anyhow::Error {
-    let text = format!("{error:#}");
-    if text.contains("Host key verification failed") {
-        return error.context(
-            "ssh doesn't know this machine yet; connect to it once by hand to accept its host key",
-        );
+/// Say what's needed when `ssh` couldn't get in to `target`, which is
+/// usually first contact.
+fn connection_hint(target: &SshTarget, error: anyhow::Error) -> anyhow::Error {
+    if let Some(problem) = host_key_problem(&error) {
+        return error.context(super::ssh::host_key_hint(problem, target));
     }
+    let text = format!("{error:#}");
     if text.contains("Permission denied") {
         return error.context("ssh couldn't log in without a password; load a key into your agent");
     }
@@ -335,6 +356,27 @@ async fn enrol(
     result
 }
 
+/// What [`prepare`] found: each machine's facts and host key, in `--ssh`
+/// order, and the binaries for each architecture among them.
+struct Prepared {
+    facts: Vec<Facts>,
+    host_keys: Vec<HostKey>,
+    binaries: Vec<(String, PathBuf, PathBuf)>,
+}
+
+/// Run pre-flight on `target`, and read its host key before and after that
+/// first contact, which records it with `--accept-new-host-keys`.
+async fn check_machine(ssh: &Ssh, target: &SshTarget) -> Result<(Facts, HostKey)> {
+    let before = ssh.known_host_keys(target).await?;
+    let facts = ssh
+        .user_script(target, PREFLIGHT, &[])
+        .await
+        .map(|report| Facts::parse(&report))
+        .map_err(|error| connection_hint(target, error))?;
+    let after = ssh.known_host_keys(target).await?;
+    Ok((facts, HostKey::from_contact(&before, after)))
+}
+
 /// Check every machine, then fetch binaries for each architecture among them.
 async fn prepare(
     root: &Path,
@@ -344,16 +386,12 @@ async fn prepare(
     development: Option<&Path>,
     downloader: &Downloader,
     progress: &Progress,
-) -> Result<(Vec<Facts>, Vec<(String, PathBuf, PathBuf)>)> {
+) -> Result<Prepared> {
     let spec = operation.state.spec.clone();
     let step = progress.step(Stage::Host, "check machines");
-    let checks = futures_util::future::join_all(spec.ssh.iter().map(|target| async move {
-        ssh.user_script(target, PREFLIGHT, &[])
-            .await
-            .map(|report| Facts::parse(&report))
-            .map_err(connection_hint)
-    }))
-    .await;
+    let checks =
+        futures_util::future::join_all(spec.ssh.iter().map(|target| check_machine(ssh, target)))
+            .await;
     let reports: Vec<_> = spec
         .ssh
         .iter()
@@ -362,10 +400,20 @@ async fn prepare(
         .map(|((target, facts), node)| (target.clone(), facts, node.phase != NodePhase::Planned))
         .collect();
     step.record(judge(&reports, spec.profile))?;
-    let facts: Vec<Facts> = reports
+    let (facts, host_keys): (Vec<Facts>, Vec<HostKey>) = reports
         .into_iter()
-        .map(|(_, facts, _)| facts)
-        .collect::<Result<_>>()?;
+        .map(|(_, checked, _)| checked)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    for (target, key) in spec.ssh.iter().zip(&host_keys) {
+        if key.newly_accepted {
+            progress.note(format!(
+                "{target}: accepted its new SSH host key {}",
+                key.fingerprints.join(", ")
+            ));
+        }
+    }
     for (index, facts) in facts.iter().enumerate() {
         let address = match advertise.get(index) {
             Some(address) => *address,
@@ -417,7 +465,11 @@ async fn prepare(
         let (bun, relish) = step.record(fetched)?;
         binaries.push((arch.clone(), bun, relish));
     }
-    Ok((facts, binaries))
+    Ok(Prepared {
+        facts,
+        host_keys,
+        binaries,
+    })
 }
 
 /// Configure every machine, then prove the cluster runs a container.
@@ -662,9 +714,16 @@ fn saved_operator(config: &Path) -> Option<Ipv4Addr> {
     cidr.strip_suffix("/32")?.parse().ok()
 }
 
+/// What [`provision_cluster`] tells the report.
+struct Provisioned {
+    /// Anything to deal with first.
+    warnings: Vec<String>,
+    /// Each machine's SSH host key, in `--ssh` order.
+    host_keys: Vec<HostKey>,
+}
+
 /// Check every machine, then configure them and prove the cluster works:
-/// everything `relish setup --ssh` does to machines, through `ssh`. Returns
-/// the warnings for the report.
+/// everything `relish setup --ssh` does to machines, through `ssh`.
 async fn provision_cluster(
     root: &Path,
     ssh: &Ssh,
@@ -673,8 +732,12 @@ async fn provision_cluster(
     options: &Options,
     downloader: &Downloader,
     progress: &Progress,
-) -> Result<Vec<String>> {
-    let (facts, binaries) = prepare(
+) -> Result<Provisioned> {
+    let Prepared {
+        facts,
+        host_keys,
+        binaries,
+    } = prepare(
         root,
         ssh,
         operation,
@@ -686,7 +749,10 @@ async fn provision_cluster(
     .await?;
     let mut warnings = build(root, ssh, operation, bootstrap, &facts, &binaries, progress).await?;
     warnings.extend(Facts::no_builder_warning(&facts));
-    Ok(warnings)
+    Ok(Provisioned {
+        warnings,
+        host_keys,
+    })
 }
 
 /// `relish setup --ssh` as the command line gives it, before parsing.
@@ -707,6 +773,8 @@ pub struct Request {
     pub release_mirror: Option<String>,
     /// What every node is sized for.
     pub profile: crate::config::node::NodeProfile,
+    /// `--accept-new-host-keys`.
+    pub accept_new_host_keys: bool,
     /// Lines for people, or the agent envelope.
     pub output: OutputFormat,
 }
@@ -750,6 +818,7 @@ fn options_from(request: Request) -> Result<Options> {
         development_binaries: request.development_binaries,
         release_mirror: request.release_mirror,
         profile: request.profile,
+        accept_new_host_keys: request.accept_new_host_keys,
         output: request.output,
     })
 }
@@ -777,10 +846,19 @@ pub async fn run_command(request: Request) -> Result<CommandOutcome, RelishError
         ),
         Err(stopped) => {
             let mut error = AgentError::new(stopped.code, format!("{:#}", stopped.error));
-            if stopped.code == ErrorCode::SetupStopped {
-                error = error.with_hint(
-                    "fix what the message names, then run the same command again: it resumes",
-                );
+            match stopped.code {
+                ErrorCode::SetupStopped => {
+                    error = error.with_hint(
+                        "fix what the message names, then run the same command again: it resumes",
+                    );
+                }
+                ErrorCode::HostKeyUnknown => {
+                    error = error.with_hint(HOST_KEY_UNKNOWN_HINT);
+                }
+                ErrorCode::HostKeyChanged => {
+                    error = error.with_hint(HOST_KEY_CHANGED_HINT);
+                }
+                _ => {}
             }
             let envelope =
                 Envelope::<()>::failed(CommandName::SetupSsh, BuildInfo::current(), error);
@@ -793,6 +871,23 @@ pub async fn run_command(request: Request) -> Result<CommandOutcome, RelishError
     };
     super::server_removal::print_envelope(&envelope, output)?;
     Ok(CommandOutcome::Exited(code))
+}
+
+/// The envelope's hint when setup or its removal met a machine whose host
+/// key this computer has never seen.
+pub(super) const HOST_KEY_UNKNOWN_HINT: &str = "ask your human to compare each machine's SSH host key fingerprint with its console or the \
+     provider's panel; with their yes, run the same command with --accept-new-host-keys";
+
+/// The envelope's hint when a machine's host key changed.
+pub(super) const HOST_KEY_CHANGED_HINT: &str = "a recorded host key changed, and no flag accepts that: tell your human, who checks the \
+     machine before anyone removes the old key";
+
+/// The envelope's code for a refused host key.
+pub(super) fn host_key_code(problem: HostKeyProblem) -> ErrorCode {
+    match problem {
+        HostKeyProblem::Unknown => ErrorCode::HostKeyUnknown,
+        HostKeyProblem::Changed => ErrorCode::HostKeyChanged,
+    }
 }
 
 /// Build or resume a cluster on the machines in `options`, and say what it
@@ -831,7 +926,7 @@ async fn run(options: Options) -> Result<SetupReport, Stopped> {
     };
     let (mut operation, bootstrap, _setup_lock) =
         open_operation(&root, spec).await.map_err(stopped)?;
-    let ssh = Ssh::new(COMMAND_DEADLINE);
+    let ssh = Ssh::new(COMMAND_DEADLINE).accepting_new_host_keys(options.accept_new_host_keys);
     let progress = Progress::for_output(options.output);
     let result = provision_cluster(
         &root,
@@ -845,11 +940,15 @@ async fn run(options: Options) -> Result<SetupReport, Stopped> {
     .await;
     let timings = progress.finish().await;
     output::progress(options.output, timings.summary());
-    let warnings = result.map_err(|error| {
-        stopped(error.context(format!(
-            "setup stopped; checkpoints are in {}. Run the same setup command to resume",
-            operation.directory.display()
-        )))
+    let provisioned = result.map_err(|error| {
+        let code = host_key_problem(&error).map_or(ErrorCode::SetupStopped, host_key_code);
+        Stopped {
+            code,
+            error: error.context(format!(
+                "setup stopped; checkpoints are in {}. Run the same setup command to resume",
+                operation.directory.display()
+            )),
+        }
     })?;
     let context = root.join("context.json");
     let relish = crate::relish::install::invocation();
@@ -867,7 +966,8 @@ async fn run(options: Options) -> Result<SetupReport, Stopped> {
         api: saved_endpoint(&context).await,
         context,
         back_up: bootstrap.directory.clone(),
-        warnings,
+        warnings: provisioned.warnings,
+        host_keys: provisioned.host_keys,
         relish: &relish,
         root_backup: bootstrap.root_backup.clone(),
     })
@@ -946,7 +1046,7 @@ mod tests {
         let target = |text: &str| -> SshTarget { text.parse().unwrap() };
         let error = judge(
             &[
-                (target("u@a"), Ok(Facts::parse("sudo=yes")), false),
+                (target("u@a"), Ok((Facts::parse("sudo=yes"), ())), false),
                 (
                     target("u@b"),
                     Err(anyhow::anyhow!("u@b: no route to host")),
@@ -965,10 +1065,20 @@ mod tests {
 
     #[test]
     fn a_host_key_or_login_failure_says_what_to_do() {
-        let hint = |text: &str| format!("{:#}", connection_hint(anyhow::anyhow!(text.to_owned())));
-        assert!(hint("Host key verification failed.").contains("accept its host key"));
-        assert!(hint("Permission denied (publickey).").contains("load a key"));
-        assert_eq!(hint("no route to host"), "no route to host");
+        let target: SshTarget = "u@a".parse().unwrap();
+        let hint = |error: anyhow::Error| format!("{:#}", connection_hint(&target, error));
+        let unknown = hint(
+            HostKeyRefused {
+                problem: HostKeyProblem::Unknown,
+                message: "u@a: Host key verification failed.".to_string(),
+            }
+            .into(),
+        );
+        assert!(unknown.contains("--accept-new-host-keys"), "{unknown}");
+        assert!(!unknown.contains("by hand"), "{unknown}");
+        let text = |text: &str| hint(anyhow::anyhow!(text.to_owned()));
+        assert!(text("Permission denied (publickey).").contains("load a key"));
+        assert_eq!(text("no route to host"), "no route to host");
     }
 
     /// A node's capability report with Pickle in the state `registry`.
@@ -1060,14 +1170,46 @@ mod tests {
     /// already holds an identity, so enrolment needs no API. Any step fails
     /// while `fail/<host>-<step>` exists.
     ///
+    /// It plays OpenSSH's host-key checks too: each machine offers the key
+    /// in `hostkeys/<host>`, `known_hosts` is this computer's record, `-G`
+    /// points at it, and `StrictHostKeyChecking=accept-new` records an
+    /// unknown key but never replaces a changed one.
+    ///
     /// It can't stand in for Bun, so a tunnel to a node's API always closes:
     /// that's where these tests stop. Readiness, the council and the demo
     /// need a real cluster (`scripts/release/qualify-ssh-setup.sh`).
     const FAKE_SSH: &str = r#"tunnel=no
-while [ "$1" != -- ]; do [ "$1" = -N ] && tunnel=yes; shift; done
+config=no
+accept=no
+while [ "$1" != -- ]; do
+  case "$1" in
+    -N) tunnel=yes;;
+    -G) config=yes;;
+    StrictHostKeyChecking=accept-new) accept=yes;;
+  esac
+  shift
+done
 shift
 host=${1#*@}
 remote=$2
+if [ "$config" = yes ]; then
+  printf 'hostname %s\nport 22\nuserknownhostsfile %s/known_hosts\n' "$host" "$FAKE"
+  exit 0
+fi
+offered=$(cat "$FAKE/hostkeys/$host")
+recorded=$(awk -v host="$host" '$1 == host { print $2 " " $3 }' "$FAKE/known_hosts")
+if [ -z "$recorded" ] && [ "$accept" = yes ]; then
+  echo "$host $offered" >> "$FAKE/known_hosts"
+elif [ -z "$recorded" ]; then
+  echo "No ED25519 host key is known for $host and you have requested strict checking." >&2
+  echo "Host key verification failed." >&2
+  exit 255
+elif [ "$recorded" != "$offered" ]; then
+  echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2
+  echo "Host key for $host has changed and you have requested strict checking." >&2
+  echo "Host key verification failed." >&2
+  exit 255
+fi
 machine="$FAKE/machines/$host"
 mkdir -p "$machine"
 case "$remote" in "sudo -n "*) as=root;; *) as=user;; esac
@@ -1095,6 +1237,27 @@ exit 0
 
     const HOSTS: [&str; 3] = ["a", "b", "c"];
 
+    /// Each machine's SSH host key, and its fingerprint as `ssh-keygen -l`
+    /// prints it; the last is a reinstalled machine's new key.
+    const HOST_KEYS: [(&str, &str); 4] = [
+        (
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOygeqkyPfBX8AzaTI6KF33p5RMJtj7qirhvFUaVKm3",
+            "SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)",
+        ),
+        (
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHHM8+hR1bVgyha9JtWmpmxtleuJ06f9O9Wvqa6/ye6q",
+            "SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 (ED25519)",
+        ),
+        (
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC2kDj8j/GHoymPYDjxRXXqYmNin1tQOEHbQiUCS1M4e",
+            "SHA256:W1o4enN2u46Q5OAIWSh/9Y+KHvSnei6JujsLKknaoeA (ED25519)",
+        ),
+        (
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEnrNdFXbFH3iDXf6MuDNTNnd8KqH2REzRjLEBdpgFio",
+            "SHA256:k7yx/Gw/o6/djBoejsT+J7nYiANqeusehtEFny46Usk (ED25519)",
+        ),
+    ];
+
     /// Three fake machines, and a `RELIABURGER_HOME` to set them up from.
     struct Machines {
         fake: tempfile::TempDir,
@@ -1109,9 +1272,16 @@ exit 0
             let script = fake.path().join("ssh");
             let preamble = format!("FAKE='{}'\n", fake.path().display());
             std::fs::write(&script, format!("{preamble}{FAKE_SSH}")).unwrap();
-            for directory in ["facts", "fail", "bin"] {
+            for directory in ["facts", "fail", "bin", "hostkeys"] {
                 std::fs::create_dir(fake.path().join(directory)).unwrap();
             }
+            // Every machine is known here, as after a first `ssh` by hand.
+            let mut known_hosts = String::new();
+            for (host, (key, _)) in HOSTS.iter().zip(HOST_KEYS) {
+                std::fs::write(fake.path().join("hostkeys").join(host), key).unwrap();
+                known_hosts.push_str(&format!("{host} {key}\n"));
+            }
+            std::fs::write(fake.path().join("known_hosts"), known_hosts).unwrap();
             for (index, host) in HOSTS.iter().enumerate() {
                 let facts = format!(
                     "os=ubuntu\nkernel=6.8.0-45-generic\narch=aarch64\ncpus=4\n\
@@ -1159,6 +1329,7 @@ exit 0
                 development_binaries: Some(self.fake.path().join("bin")),
                 release_mirror: None,
                 profile: crate::config::node::NodeProfile::Standard,
+                accept_new_host_keys: false,
                 output: OutputFormat::Human,
             }
         }
@@ -1195,7 +1366,25 @@ exit 0
             )
             .await;
             progress.finish().await;
-            result
+            result.map(|provisioned| provisioned.warnings)
+        }
+
+        /// This computer forgets `host`'s key, as if it had never met it.
+        fn forget_host_key(&self, host: &str) {
+            let path = self.fake.path().join("known_hosts");
+            let kept: String = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{host} ")))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            std::fs::write(path, kept).unwrap();
+        }
+
+        /// `host` offers another key, as a reinstalled machine (or someone
+        /// in the middle) does.
+        fn change_host_key(&self, host: &str) {
+            std::fs::write(self.fake.path().join("hostkeys").join(host), HOST_KEYS[3].0).unwrap();
         }
 
         fn fail(&self, host: &str, step: &str) {
@@ -1257,7 +1446,9 @@ exit 0
         let progress = super::super::progress::tests_support::silent();
         let downloader = Downloader::new(DOWNLOAD_STALL).unwrap();
         let options = machines.options();
-        let (facts, binaries) = prepare(
+        let Prepared {
+            facts, binaries, ..
+        } = prepare(
             machines.home.path(),
             &machines.ssh,
             &mut operation,
@@ -1366,6 +1557,105 @@ exit 0
             ["a user preflight", "b user preflight", "c user preflight"]
         );
         assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// A machine this computer has never met stops setup before anything
+    /// changes, with its own code and a hint that names the flag, not
+    /// "connect to it once by hand" (#2557, gap 1).
+    #[tokio::test]
+    async fn an_unknown_host_key_stops_setup_and_names_the_flag() {
+        let machines = Machines::new();
+        machines.forget_host_key("b");
+        let error = machines.set_up().await.unwrap_err();
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Unknown));
+        let message = format!("{error:#}");
+        assert!(message.contains("nothing was changed"), "{message}");
+        assert!(message.contains("--accept-new-host-keys"), "{message}");
+        assert!(
+            message.contains("Host key verification failed"),
+            "{message}"
+        );
+        let calls = machines.take_calls();
+        assert!(calls.iter().all(|call| call.ends_with("user preflight")));
+        assert!(
+            !calls.iter().any(|call| call.starts_with("b ")),
+            "{calls:?}"
+        );
+        assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// With the flag, the first contact records a new machine's key, and
+    /// setup says which keys it accepted, with their fingerprints, and
+    /// which it already knew.
+    #[tokio::test]
+    async fn with_the_flag_a_new_host_key_is_recorded_and_reported() {
+        let mut machines = Machines::new();
+        machines.forget_host_key("b");
+        machines.ssh = machines.ssh.clone().accepting_new_host_keys(true);
+        let (mut operation, _bootstrap, _lock) =
+            open_operation(machines.home.path(), machines.spec())
+                .await
+                .unwrap();
+        let progress = super::super::progress::tests_support::silent();
+        let downloader = Downloader::new(DOWNLOAD_STALL).unwrap();
+        let prepared = prepare(
+            machines.home.path(),
+            &machines.ssh,
+            &mut operation,
+            &[],
+            machines.options().development_binaries.as_deref(),
+            &downloader,
+            &progress,
+        )
+        .await
+        .unwrap();
+        progress.finish().await;
+        let keys: Vec<(Vec<String>, bool)> = prepared
+            .host_keys
+            .into_iter()
+            .map(|key| (key.fingerprints, key.newly_accepted))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (vec![HOST_KEYS[0].1.to_string()], false),
+                (vec![HOST_KEYS[1].1.to_string()], true),
+                (vec![HOST_KEYS[2].1.to_string()], false),
+            ]
+        );
+        let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
+        assert!(known.contains(&format!("b {}", HOST_KEYS[1].0)), "{known}");
+    }
+
+    /// A key that changed since this computer recorded it is refused even
+    /// with the flag, and the recorded key stays.
+    #[tokio::test]
+    async fn a_changed_host_key_is_refused_even_with_the_flag() {
+        let mut machines = Machines::new();
+        machines.change_host_key("a");
+        machines.ssh = machines.ssh.clone().accepting_new_host_keys(true);
+        let error = machines.set_up().await.unwrap_err();
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Changed));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("never replaces a recorded key"),
+            "{message}"
+        );
+        assert!(message.contains("ssh-keygen -R a"), "{message}");
+        let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
+        assert!(known.contains(&format!("a {}", HOST_KEYS[0].0)), "{known}");
+        assert!(!known.contains(HOST_KEYS[3].0), "{known}");
+        assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// The package step waits for cloud-init first, so a new cloud machine's
+    /// own `apt-get` and setup's don't fight over the lock (#2557).
+    #[test]
+    fn the_package_step_waits_for_cloud_init_before_apt() {
+        let script = package_script();
+        let wait = script.find("cloud-init status --wait").unwrap();
+        assert!(wait < script.find("apt-get update").unwrap(), "{script}");
+        assert!(script.contains("command -v cloud-init"), "{script}");
     }
 
     #[tokio::test]

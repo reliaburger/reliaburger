@@ -14,16 +14,32 @@ expression: "serde_json::to_string_pretty(&json).unwrap()"
     "nodes": [
       {
         "address": "10.0.0.1",
+        "host_key": {
+          "fingerprints": [
+            "SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)"
+          ],
+          "newly_accepted": true
+        },
         "name": "rb-servers-1",
         "ssh": "ubuntu@10.0.0.1"
       },
       {
         "address": "10.0.0.2",
+        "host_key": {
+          "fingerprints": [
+            "SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 (ED25519)"
+          ],
+          "newly_accepted": false
+        },
         "name": "rb-servers-2",
         "ssh": "ubuntu@10.0.0.2"
       },
       {
         "address": "10.0.0.3",
+        "host_key": {
+          "fingerprints": [],
+          "newly_accepted": false
+        },
         "name": "rb-servers-3",
         "ssh": "ubuntu@10.0.0.3:2222"
       }

@@ -55,15 +55,34 @@ mv "$STUB/mounts.next" "$STUB/mounts""#,
         );
         // Skip ssh's options, then run the remote command with this
         // destination's directory as its root. A destination with a `down`
-        // file refuses the login, as an unreachable machine does.
+        // file refuses the login, as an unreachable machine does. One with
+        // a `new-key` file is a machine ssh hasn't met, which
+        // `StrictHostKeyChecking=accept-new` records; one with a
+        // `changed-key` file offers a key other than the recorded one,
+        // which nothing accepts (#2557, gap 1).
         let script = base.path().join("ssh");
         std::fs::write(
             &script,
             format!(
-                r#"while [ "$1" != -- ]; do shift; done
+                r#"accept=no
+while [ "$1" != -- ]; do [ "$1" = StrictHostKeyChecking=accept-new ] && accept=yes; shift; done
 host=${{2#*@}}
 machine={base}/$host
 [ -e "$machine.down" ] && {{ echo "connection refused" >&2; exit 255; }}
+if [ -e "$machine.changed-key" ]; then
+    echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2
+    echo "Host key for $host has changed and you have requested strict checking." >&2
+    echo "Host key verification failed." >&2
+    exit 255
+fi
+if [ -e "$machine.new-key" ]; then
+    if [ $accept = no ]; then
+        echo "No ED25519 host key is known for $host and you have requested strict checking." >&2
+        echo "Host key verification failed." >&2
+        exit 255
+    fi
+    rm "$machine.new-key"
+fi
 export STUB=$machine/.stub PATH={bin}:$PATH
 command=$(printf '%s' "$3" | sed "s#{MACHINE}#$machine#g")
 sudo() {{ shift; "$@"; }}
@@ -267,6 +286,7 @@ fn options(hosts: &[&str], confirmed: bool) -> Options {
         name: "servers".to_string(),
         targets: hosts.iter().map(|host| target(host)).collect(),
         confirmed,
+        accept_new_host_keys: false,
         output: OutputFormat::Json,
     }
 }
@@ -387,6 +407,77 @@ async fn a_machine_that_fails_its_check_stops_everything() {
     let message = format!("{:#}", refusal.error);
     assert!(message.contains("nothing changed"), "{message}");
     assert!(message.contains("connection refused"), "{message}");
+    assert!(machines.root("a").join("etc/reliaburger").exists());
+}
+
+/// A machine whose host key this computer hasn't recorded isn't
+/// unreachable: the removal answers `host_key_unknown`, names the flag that
+/// records it, and changes nothing anywhere (#2557, gap 1).
+#[tokio::test]
+async fn an_unknown_host_key_has_its_own_code_and_names_the_flag() {
+    let machines = Machines::new();
+    machines.built("a");
+    machines.built("b");
+    std::fs::write(machines.base.path().join("b.new-key"), "").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let refusal = remove(
+        &machines.ssh,
+        home.path(),
+        &options(&["a", "b"], true),
+        false,
+        &mut never_asked,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::HostKeyUnknown);
+    let message = format!("{:#}", refusal.error);
+    assert!(message.contains("--accept-new-host-keys"), "{message}");
+    assert!(
+        message.contains("Host key verification failed"),
+        "{message}"
+    );
+    assert!(!message.contains("by hand"), "{message}");
+    assert!(machines.root("a").join("etc/reliaburger").exists());
+
+    // With the flag, ssh records the key and the removal goes ahead.
+    let ssh = machines.ssh.clone().accepting_new_host_keys(true);
+    let data = remove(
+        &ssh,
+        home.path(),
+        &options(&["a", "b"], true),
+        false,
+        &mut never_asked,
+    )
+    .await
+    .unwrap();
+    assert!(data.complete());
+    assert!(!machines.root("b").join("etc/reliaburger").exists());
+}
+
+/// A changed host key is refused with the flag too, with its own code, and
+/// the hint doesn't offer the flag as the way out.
+#[tokio::test]
+async fn a_changed_host_key_is_refused_even_with_the_flag() {
+    let machines = Machines::new();
+    machines.built("a");
+    std::fs::write(machines.base.path().join("a.changed-key"), "").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let ssh = machines.ssh.clone().accepting_new_host_keys(true);
+    let refusal = remove(
+        &ssh,
+        home.path(),
+        &options(&["a"], true),
+        false,
+        &mut never_asked,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::HostKeyChanged);
+    let message = format!("{:#}", refusal.error);
+    assert!(
+        message.contains("never replaces a recorded key"),
+        "{message}"
+    );
     assert!(machines.root("a").join("etc/reliaburger").exists());
 }
 

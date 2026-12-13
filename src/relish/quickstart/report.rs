@@ -14,6 +14,7 @@ use std::{fmt, net::Ipv4Addr, path::PathBuf};
 use super::{
     progress::{StageTiming, Timings},
     security::RootBackupFiles,
+    ssh::HostKey,
     state::Operation,
 };
 use crate::relish::agent::{BuildInfo, CommandName, Envelope, NextStep};
@@ -37,6 +38,10 @@ pub struct BuiltNode {
     pub address: Option<Ipv4Addr>,
     /// The SSH destination setup used, for a cluster built over SSH.
     pub ssh: Option<String>,
+    /// The machine's SSH host key, for a cluster built over SSH: compare a
+    /// newly accepted one with the machine's console (#2557, gap 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<HostKey>,
 }
 
 /// How to take the cluster down again.
@@ -137,13 +142,15 @@ pub struct ServerFacts<'a> {
     /// What to deal with first: why `relish` can't reach the API yet, when
     /// it can't, then anything else setup noticed.
     pub warnings: Vec<String>,
+    /// Each machine's SSH host key, in `--ssh` order.
+    pub host_keys: Vec<HostKey>,
     /// How to invoke this `relish`.
     pub relish: &'a str,
     /// The root CA backup and its identity.
     pub root_backup: Option<RootBackupFiles>,
 }
 
-fn nodes(operation: &Operation) -> Vec<BuiltNode> {
+fn nodes(operation: &Operation, host_keys: &[HostKey]) -> Vec<BuiltNode> {
     let targets = &operation.state.spec.ssh;
     operation
         .state
@@ -154,6 +161,7 @@ fn nodes(operation: &Operation) -> Vec<BuiltNode> {
             name: node.name.clone(),
             address: node.address,
             ssh: targets.get(index).map(ToString::to_string),
+            host_key: host_keys.get(index).cloned(),
         })
         .collect()
 }
@@ -185,7 +193,7 @@ impl SetupReport {
                 version: version(facts.operation),
                 seconds: facts.timings.total_seconds,
                 stages: facts.timings.stages(),
-                nodes: nodes(facts.operation),
+                nodes: nodes(facts.operation, &[]),
                 api: facts.api,
                 context: facts.context,
                 app: format!("http://localhost:{}", spec.ingress_port),
@@ -229,7 +237,7 @@ impl SetupReport {
                 version: version(facts.operation),
                 seconds: facts.timings.total_seconds,
                 stages: facts.timings.stages(),
-                nodes: nodes(facts.operation),
+                nodes: nodes(facts.operation, &facts.host_keys),
                 api: facts.api,
                 context: facts.context,
                 app,
@@ -293,6 +301,22 @@ impl fmt::Display for SetupReport {
         }
         let Teardown::Command { run } = &data.teardown;
         writeln!(f, "  remove it: {run}")?;
+        for node in &data.nodes {
+            let (Some(ssh), Some(key)) = (&node.ssh, &node.host_key) else {
+                continue;
+            };
+            let accepted = if key.newly_accepted {
+                ", accepted now: compare it with the machine's console"
+            } else {
+                ""
+            };
+            let fingerprints = if key.fingerprints.is_empty() {
+                "not recorded".to_string()
+            } else {
+                key.fingerprints.join(", ")
+            };
+            writeln!(f, "  host key of {ssh}: {fingerprints}{accepted}")?;
+        }
         if let Some(directory) = &data.back_up {
             writeln!(
                 f,
@@ -423,6 +447,24 @@ mod tests {
             context: PathBuf::from("/home/me/.reliaburger/context.json"),
             back_up: PathBuf::from("/home/me/.reliaburger/clusters/servers/security"),
             warnings,
+            host_keys: vec![
+                HostKey {
+                    fingerprints: vec![
+                        "SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)".to_string(),
+                    ],
+                    newly_accepted: true,
+                },
+                HostKey {
+                    fingerprints: vec![
+                        "SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 (ED25519)".to_string(),
+                    ],
+                    newly_accepted: false,
+                },
+                HostKey {
+                    fingerprints: Vec::new(),
+                    newly_accepted: false,
+                },
+            ],
             relish: "relish",
             root_backup: Some(RootBackupFiles {
                 backup: PathBuf::from(
@@ -478,6 +520,46 @@ mod tests {
         let next = json["next"].as_array().unwrap();
         assert!(!next.is_empty());
         assert!(next.iter().all(|step| step["read_only"] == true), "{json}");
+    }
+
+    /// Each machine's host key fingerprint is in the report, and whether
+    /// this run accepted it, so the human can compare a new one with the
+    /// machine's console (#2557, gap 1).
+    #[test]
+    fn a_setup_over_ssh_lists_each_machines_host_key_and_whether_it_is_new() {
+        let report = servers_report(Vec::new());
+        let json = serde_json::to_value(report.clone().into_envelope()).unwrap();
+        let first = &json["data"]["nodes"][0]["host_key"];
+        assert_eq!(
+            first["fingerprints"],
+            serde_json::json!(["SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)"])
+        );
+        assert_eq!(first["newly_accepted"], true);
+        assert_eq!(
+            json["data"]["nodes"][1]["host_key"]["newly_accepted"],
+            false
+        );
+
+        let human = report.to_string();
+        assert!(
+            human.contains(
+                "host key of ubuntu@10.0.0.1: SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac \
+                 (ED25519), accepted now: compare it with the machine's console"
+            ),
+            "{human}"
+        );
+        assert!(
+            human.contains(
+                "host key of ubuntu@10.0.0.2: SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 \
+                 (ED25519)\n"
+            ),
+            "{human}"
+        );
+        assert!(
+            human.contains("host key of ubuntu@10.0.0.3:2222: not recorded\n"),
+            "{human}"
+        );
+        assert!(!laptop_report().to_string().contains("host key"));
     }
 
     #[test]

@@ -234,6 +234,13 @@ struct SetupOptions {
         conflicts_with_all = ["quickstart", "advertise", "api_port", "ingress_port", "development_binaries", "release_mirror"]
     )]
     remove: bool,
+    /// Trust a --ssh machine's SSH host key the first time this computer
+    /// meets it, and record it in your known_hosts (OpenSSH's
+    /// StrictHostKeyChecking=accept-new). A key that changed since it was
+    /// recorded is still refused. The report lists each fingerprint: compare
+    /// them with the machines' consoles.
+    #[arg(long, requires = "ssh", conflicts_with = "quickstart")]
+    accept_new_host_keys: bool,
 
     /// Accept the default answer to every question (non-interactive).
     #[arg(long)]
@@ -4330,6 +4337,7 @@ async fn main() -> ExitCode {
                 timings,
                 profile,
                 remove,
+                accept_new_host_keys,
                 yes,
                 ref dir,
                 ref release_url,
@@ -4350,6 +4358,7 @@ async fn main() -> ExitCode {
                         name: name.unwrap_or_else(|| "servers".into()),
                         targets,
                         confirmed: yes,
+                        accept_new_host_keys,
                         output: cli.output,
                     })
                     .await,
@@ -4367,6 +4376,7 @@ async fn main() -> ExitCode {
                         development_binaries,
                         release_mirror,
                         profile: profile.into(),
+                        accept_new_host_keys,
                         output: cli.output,
                     })
                     .await,
@@ -6821,6 +6831,27 @@ mod tests {
             Command::Setup(ref options) if options.remove && options.yes
         ));
         assert!(parse(&["relish", "setup", "--remove"]).is_err());
+        // #2557, gap 1: trusting a new host key goes with --ssh, building
+        // or removing, and nothing else.
+        for args in [
+            &["relish", "setup", "--ssh", "u@a", "--accept-new-host-keys"][..],
+            &[
+                "relish",
+                "setup",
+                "--ssh",
+                "u@a",
+                "--remove",
+                "--accept-new-host-keys",
+            ],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Setup(ref options) if options.accept_new_host_keys
+            ));
+        }
+        assert!(parse(&["relish", "setup", "--quickstart", "--accept-new-host-keys"]).is_err());
+        assert!(parse(&["relish", "setup", "--accept-new-host-keys"]).is_err());
         assert!(parse(&["relish", "setup", "--quickstart", "--remove"]).is_err());
         for flag in [
             ["--advertise", "10.0.0.1"],

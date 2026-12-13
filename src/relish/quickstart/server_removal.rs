@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::{
     security,
-    ssh::{Ssh, SshTarget},
+    ssh::{Ssh, SshTarget, host_key_hint, host_key_problem},
     state::Operation,
 };
 use crate::relish::agent::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep};
@@ -132,6 +132,9 @@ pub struct Options {
     pub targets: Vec<SshTarget>,
     /// `--yes`: remove without asking.
     pub confirmed: bool,
+    /// `--accept-new-host-keys`: record a machine's unknown SSH host key on
+    /// first contact; a changed one is still refused.
+    pub accept_new_host_keys: bool,
     /// Lines for people, or an agent envelope.
     pub output: OutputFormat,
 }
@@ -289,7 +292,7 @@ fn ask_terminal() -> Result<bool> {
 /// was confirmed.
 pub async fn run(options: Options) -> Result<CommandOutcome, RelishError> {
     let root = local_context::root_directory()?;
-    let ssh = Ssh::new(MACHINE_DEADLINE);
+    let ssh = Ssh::new(MACHINE_DEADLINE).accepting_new_host_keys(options.accept_new_host_keys);
     let narrate = options.output == OutputFormat::Human;
     let outcome = remove(&ssh, &root, &options, narrate, &mut ask_terminal).await;
     if narrate {
@@ -320,7 +323,16 @@ pub async fn run(options: Options) -> Result<CommandOutcome, RelishError> {
             (answered(&options, data)?, code)
         }
         Err(refusal) => {
-            let error = AgentError::new(refusal.code, format!("{:#}", refusal.error));
+            let mut error = AgentError::new(refusal.code, format!("{:#}", refusal.error));
+            match refusal.code {
+                ErrorCode::HostKeyUnknown => {
+                    error = error.with_hint(super::server_runner::HOST_KEY_UNKNOWN_HINT);
+                }
+                ErrorCode::HostKeyChanged => {
+                    error = error.with_hint(super::server_runner::HOST_KEY_CHANGED_HINT);
+                }
+                _ => {}
+            }
             let envelope =
                 Envelope::<()>::failed(CommandName::SetupRemove, BuildInfo::current(), error);
             let code = envelope.exit_status().code();
@@ -395,8 +407,17 @@ async fn remove(
             .await
             .and_then(|output| parse_found(&output))
             .map_err(|error| {
+                // A refused host key isn't an unreachable machine: it gets
+                // its own code, and the hint names the flag (#2557, gap 1).
+                let (code, error) = match host_key_problem(&error) {
+                    Some(problem) => (
+                        super::server_runner::host_key_code(problem),
+                        error.context(host_key_hint(problem, target)),
+                    ),
+                    None => (ErrorCode::Unreachable, error),
+                };
                 Refusal::new(
-                    ErrorCode::Unreachable,
+                    code,
                     error.context("a machine failed its check, so nothing changed on any of them"),
                 )
             })?;

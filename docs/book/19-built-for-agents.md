@@ -6384,10 +6384,14 @@ and installs the packages a node needs. Then the agent runs `relish setup
 over SSH, good for one use in five minutes. The only key anywhere in the user
 data is a public one.
 
-One trap the playbook warns about: cloud-init's own `apt` run can still be
-going when the machine first answers SSH, and setup's `apt-get` would then
-fail on the package lock. So the agent waits with `cloud-init status --wait`
-first.
+One trap: cloud-init's own `apt` run can still be going when the machine
+first answers SSH, and setup's `apt-get` would then fail on the package lock.
+The playbook used to have the agent wait with `ssh ... cloud-init status
+--wait` first. That `ssh` was the agent's first contact with a new machine,
+so it stopped at the host key (below), and setup's package step now waits
+for cloud-init itself before it runs `apt-get`, whatever cloud-init's
+verdict: exit 2 means "done, with warnings", often from the provider's own
+config, and that's no reason to stop.
 
 ### What an agent following it found
 
@@ -6395,9 +6399,72 @@ The playbook was Beta, and the 0.3.6 gate ran it the way it's meant to run:
 an agent, three throwaway Lima VMs from the playbook's own cloud-init, and
 nothing but the guide (#2557, recorded in
 `docs/qualification/2026-12-13-v0.3.6-agent-setup-ssh-session.md`). The
-cluster came up, but the record lists thirteen gaps. Two need people (how an
-agent should meet a new machine's host key, and the tour's version strings);
-the rest are fixed in code or in the playbook.
+cluster came up, but the record lists thirteen gaps. One needs the
+post-release docs pass (the tour's version strings); the rest are fixed in
+code or in the playbook.
+
+**Meeting a machine for the first time.** On fresh machines, the first `ssh`
+stopped at `Host key verification failed.`, and so did setup. Setup runs
+`ssh` with `BatchMode`, so it never asks, and an unknown host key is a
+question. Its hint said "connect to it once by hand", which an agent can't do
+without its human or switching the check off, and the removal called the
+same failure `unreachable`. This one was the maintainer's decision, as it's
+about trust, and the answer is a flag: `--accept-new-host-keys` passes
+OpenSSH's `StrictHostKeyChecking=accept-new`. That's the policy `ssh` offers
+for exactly this case: a key it has never seen is recorded in the person's
+own `known_hosts`, and a key that differs from a recorded one is still
+refused. The flag is never `StrictHostKeyChecking=no` and never a throwaway
+`known_hosts`; a test records the arguments setup passes and holds it to
+that. We considered keeping setup's keys in a `known_hosts` of its own, and
+didn't: plain `ssh` to the machines afterwards wouldn't know them, and
+anyone's `~/.ssh/config` would stop applying.
+
+Trust on first use is only as good as the check that follows, so setup's
+report lists each machine's fingerprints and whether this run accepted them,
+for the human to compare with the machine's console. Setup doesn't parse
+`known_hosts` itself, which can be hashed, can hold patterns, and can live
+anywhere `~/.ssh/config` says. It asks OpenSSH twice: `ssh -G` prints the
+configuration it would use for the machine, including `userknownhostsfile`
+and the name the key is filed under (`[host]:port` off port 22, or a
+`HostKeyAlias`), and `ssh-keygen -l -F NAME -f FILE` prints the fingerprint
+of each key filed under that name. Setup reads them before and after the
+pre-flight contact; a machine with nothing recorded before and a key after
+was newly accepted.
+
+A refused key is its own error, not text to search for:
+
+```rust
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct HostKeyRefused {
+    pub problem: HostKeyProblem,
+    pub message: String,
+}
+
+pub fn host_key_problem(error: &anyhow::Error) -> Option<HostKeyProblem> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HostKeyRefused>())
+        .map(|refused| refused.problem)
+}
+```
+
+An `anyhow::Error` wraps any error type, and each `.context(...)` adds a
+layer on top. `chain()` walks the layers from the outside in, and
+`downcast_ref::<HostKeyRefused>()` asks each one whether it's really a
+`HostKeyRefused`, much like `errors.As` in Go. So however many layers of
+"setup stopped" and "nothing was changed" go on top, the code that builds the
+envelope still finds the cause and answers `host_key_unknown` or
+`host_key_changed`, both exit 4 like any other refusal, with a hint that
+names the flag only for the first. Pre-flight checks every machine before it
+gives up, so several can fail at once; `HostKeyProblem` derives `Ord`, which
+orders an enum's variants as they're declared, so `Option::max` keeps the
+worst of them, `Changed` over `Unknown` over `None`.
+
+The playbook now has the agent ask its human before it adds the flag, and
+show them the report's fingerprints beside the console's; cloud-init prints
+them there. Plain `ssh` works once setup has recorded the keys, which is why
+the cloud-init wait moved into setup.
 
 **The report became an envelope.** The guide tells an agent to "read `ok`,
 then `data` or `error.code`", and `setup --ssh -o json` printed a bare

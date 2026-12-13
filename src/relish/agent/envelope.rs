@@ -371,6 +371,14 @@ pub enum ErrorCode {
     /// says on which machine and why. Running the same command again
     /// resumes from its checkpoints.
     SetupStopped,
+    /// `relish setup --ssh` (or its `--remove`) met a machine whose SSH host
+    /// key this computer has never recorded. A human compares the
+    /// fingerprint, then the command runs again with
+    /// `--accept-new-host-keys`.
+    HostKeyUnknown,
+    /// A machine's SSH host key isn't the one this computer recorded for
+    /// it. No flag accepts that: a human checks the machine.
+    HostKeyChanged,
 }
 
 /// The process exit status of a `relish agent` command.
@@ -416,9 +424,11 @@ impl ErrorCode {
             | ErrorCode::TlsUntrusted
             | ErrorCode::Timeout
             | ErrorCode::Unauthenticated => ExitStatus::Unreachable,
-            ErrorCode::Forbidden | ErrorCode::LeaseHeld | ErrorCode::Guardrail => {
-                ExitStatus::Refused
-            }
+            ErrorCode::Forbidden
+            | ErrorCode::LeaseHeld
+            | ErrorCode::Guardrail
+            | ErrorCode::HostKeyUnknown
+            | ErrorCode::HostKeyChanged => ExitStatus::Refused,
             ErrorCode::NotFound
             | ErrorCode::Conflict
             | ErrorCode::Stale

@@ -418,6 +418,16 @@ expression: "schema_of::<Envelope<Value>>()"
           "const": "setup_stopped",
           "description": "`relish setup --ssh` stopped before the cluster was up; `message`\nsays on which machine and why. Running the same command again\nresumes from its checkpoints.",
           "type": "string"
+        },
+        {
+          "const": "host_key_unknown",
+          "description": "`relish setup --ssh` (or its `--remove`) met a machine whose SSH host\nkey this computer has never recorded. A human compares the\nfingerprint, then the command runs again with\n`--accept-new-host-keys`.",
+          "type": "string"
+        },
+        {
+          "const": "host_key_changed",
+          "description": "A machine's SSH host key isn't the one this computer recorded for\nit. No flag accepts that: a human checks the machine.",
+          "type": "string"
         }
       ]
     },

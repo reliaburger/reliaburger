@@ -79,11 +79,17 @@ fn setup_logs_in_as_the_user_the_user_data_creates() {
             "{line}"
         );
     }
-    let wait = read(CHAPTER);
+    // A fresh machine's host key is unknown, so the agent's own first
+    // `ssh` stopped at "Host key verification failed" (#2557, gap 1).
+    // Setup waits for cloud-init now, and meets each machine first, with
+    // --accept-new-host-keys once the human has said yes.
+    let chapter = read(CHAPTER);
     assert!(
-        wait.contains(&format!("`ssh {name}@<address> cloud-init status --wait`")),
-        "the playbook waits for cloud-init as {name}"
+        !chapter.contains(&format!("`ssh {name}@<address> cloud-init status --wait`")),
+        "the playbook has the agent ssh to a machine before setup has its host key"
     );
+    assert!(chapter.contains("waits for cloud-init"), "{name}");
+    assert!(chapter.contains("--accept-new-host-keys"));
 }
 
 /// Setup's packages, then Buildah, without which the tour's first
