@@ -228,7 +228,7 @@ impl Operation {
             }
         }
         lock.remove(&path)?;
-        std::fs::remove_dir(&self.directory)?;
+        remove_emptied_directory(&self.directory)?;
         Ok(())
     }
 
@@ -409,6 +409,17 @@ fn lock_directory(
     let path = directory.join("operation.lock");
     let lock = lock_opened(&path, options.open(&path)?, name)?;
     Ok((directory, lock))
+}
+
+/// Remove an operation's directory once its own files are gone and its lock
+/// is released. A setup of the same name may have created a fresh lock file
+/// there meanwhile: that file is the newcomer's, and everything of the
+/// removed operation is already gone, so that's done too (#2938).
+fn remove_emptied_directory(directory: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 
 /// Lock `file`, opened from `path`, refusing a file that `path` no longer
@@ -791,6 +802,25 @@ mod tests {
         assert!(!directory.exists(), "{}", directory.display());
         let again = Operation::open(root.path(), &spec()).unwrap();
         assert!(again.directory.join("operation.lock").exists());
+    }
+
+    /// Between releasing its lock and removing the directory, a removal can
+    /// meet a setup of the same name that just created a fresh lock file
+    /// there. Everything of the removed cluster is gone by then, so the
+    /// removal succeeds and leaves the newcomer's file alone, rather than
+    /// failing "directory not empty" after removing everything (#2938).
+    #[test]
+    fn a_removal_leaves_a_lock_file_a_newcomer_made_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("clusters/local");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("operation.lock"), "").unwrap();
+        remove_emptied_directory(&directory).unwrap();
+        assert!(directory.join("operation.lock").exists());
+
+        std::fs::remove_file(directory.join("operation.lock")).unwrap();
+        remove_emptied_directory(&directory).unwrap();
+        assert!(!directory.exists());
     }
 
     /// A lock taken on a file someone deleted meanwhile is no lock at all:

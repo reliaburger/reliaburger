@@ -6577,6 +6577,17 @@ uses `Arc::try_unwrap`, which hands back the value inside an `Arc` only when
 no other clone exists. A checkpoint write still running holds a clone, and
 then removal says so instead of deleting under it.
 
+Review found one gap left (#2938). Removing the lock file releases the lock,
+and only then can the directory go, because `rmdir` needs it empty. In
+between, a `setup --ssh` of the same name can create a fresh
+`operation.lock` there, and the removal failed "directory not empty" after
+removing everything. Everything of the removed cluster is gone by then, so
+`Operation::remove` now treats `ErrorKind::DirectoryNotEmpty` from that last
+`rmdir` as done, and leaves the newcomer's file alone. We considered
+renaming the directory aside first, which closes the window, and didn't: it
+adds a name nobody chose, and a crash between the rename and the delete
+leaves a stray copy of the state beside the clusters.
+
 ### The install tabs
 
 The homepage's install section gets two tabs: "Kick the tyres", the one-line
