@@ -1532,9 +1532,11 @@ Run `relish status`, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as
 `08_five-minute-tour.md` from `llms.txt`. The tour changes only its own demo
 app. Its fault commands take `--acknowledge`, so say
-what they'll break first. Its addresses are a laptop cluster's; on machines
-over SSH, use the `app` address from the report, and skip the faults, which
-those nodes refuse.
+what they'll break first. Its addresses are a laptop cluster's. Over SSH,
+use `curl -H 'Host: burger.localhost' <app>` and skip the faults (refused
+there), "Lose a node" and "Clean up"; the dashboard is your human's. You
+hold setup's admin context, so your human runs `relish proposal approve`
+and `relish undo`: never approve your own proposal.
 
 ### 6. Leave a summary and the way out
 
@@ -1543,7 +1545,8 @@ the app, where the admin credential lives, what to back up and move offline,
 what it costs per month, and how to remove it: the report's `teardown` (quote
 its `run`, and ask before you run it), plus the provider's delete command for
 every machine you made. Then suggest a
-read-only token for your next session (see "A read-only token"), and
+read-only token for the rest of this session and the next (see "A
+read-only token"), and
 `relish agent setup` to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add `--yes`:
 

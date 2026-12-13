@@ -6389,6 +6389,89 @@ going when the machine first answers SSH, and setup's `apt-get` would then
 fail on the package lock. So the agent waits with `cloud-init status --wait`
 first.
 
+### What an agent following it found
+
+The playbook was Beta, and the 0.3.6 gate ran it the way it's meant to run:
+an agent, three throwaway Lima VMs from the playbook's own cloud-init, and
+nothing but the guide (#2557, recorded in
+`docs/qualification/2026-12-13-v0.3.6-agent-setup-ssh-session.md`). The
+cluster came up, but the record lists thirteen gaps. Two need people (how an
+agent should meet a new machine's host key, and the tour's version strings);
+the rest are fixed in code or in the playbook.
+
+**The report became an envelope.** The guide tells an agent to "read `ok`,
+then `data` or `error.code`", and `setup --ssh -o json` printed a bare
+report with no `ok`, and on failure nothing at all on stdout. Its own
+`--remove` was already an envelope, so the two halves of one command
+disagreed. The report now has two parts:
+
+```rust
+pub struct SetupReport {
+    #[serde(flatten)]
+    pub data: SetupData,
+    pub next: Vec<NextStep>,
+    pub warnings: Vec<String>,
+}
+```
+
+`#[serde(flatten)]` writes `data`'s fields into the report's own object,
+so the laptop's JSON keeps its shape. Over SSH, `into_envelope` moves
+`data` into an envelope whose command is `setup ssh`, and `next` and
+`warnings` into the envelope's own fields. `NextStep` is now the envelope's
+type, so every step says `read_only`. A failure is an envelope too, with a
+new code, `setup_stopped`: setup checkpoints every step, so "run it again"
+is the useful answer, and none of the old codes said that. Arguments that
+can't work (two `--advertise` lists of the wrong length, say) are `usage`
+and exit 2, before anything touches a machine.
+
+**Setup says what's missing for the tour.** The tour's first `relish build`
+answered 503: no node had Buildah. Setup doesn't install it, because it's
+large and only builds use it. But the pre-flight script, which already reads
+each machine's facts over SSH, now also runs `buildah --version` with the
+`PATH` systemd gives Bun, which is exactly how Bun decides it can build. When
+no machine passes, the report's `warnings` says so and names the package.
+The playbook's cloud-init installs it, and `tests/suite/cloud_init.rs` now
+wants setup's packages followed by `server::BUILD_PACKAGES`.
+
+Setup also waits for Pickle. Right after setup, `relish wtf` warned that
+Pickle was degraded on every node: the demo's image had five layers with
+one copy each, and two minutes later Pickle had made the rest. An agent
+reports that to its human as a fault. Setup's verify stage now asks every
+node, through `GET /v1/capabilities/cluster`, until each registry is ready,
+reachable and has no layer short of copies, for up to three minutes. Running
+out of time isn't a failed setup, just a warning that says why `wtf` may
+complain for a while.
+
+**Smaller things, each with its test.** The admin token was `laptop-admin`
+on servers; `security::prepare` now names it `<cluster>-admin` when the
+cluster has SSH machines. A refused fault said only "cluster policy does not
+allow this operation"; `SafetyError::OperationNotAllowed` now carries the
+operation, and its message says that fault injection is off and names
+`[testing] allowed_operations`. Agent tokens live an hour or a day, so `wtf`
+called the tour's token "expiring soon" from the moment it was made; the
+token list now carries each token's `kind`, and `wtf` leaves an agent
+token's near expiry alone. `relish status` counted only named jobs' runs, so
+a finished `relish batch submit` was missing from its jobs line while
+`relish jobs` listed it; it now counts runs as `relish jobs` lists them, a
+manifest as one run. `relish agent setup` wrote a bare `relish` into every
+agent's config, which an editor started from the Dock can't find on its
+`PATH`; it now writes the running binary's absolute path, plus
+`RELIABURGER_HOME` when that's set, and still recognises its old entries as
+its own, so a rerun replaces them without `--force`.
+
+The last fix is about a lock. The removal said it deleted the cluster's
+state directory, and left the directory with an empty `operation.lock` in
+it. The lock had been kept on purpose: delete a lock file someone else has
+open, and they can lock the deleted file while a newcomer locks a new one
+under the same name. `FileLock` already had the cure, `still_names`, which
+compares the inode it holds with the one the path names now. Every opener
+of `operation.lock` now checks it after locking and refuses a file that was
+deleted under it, so `Operation::remove` can delete the directory, lock
+last, while it still holds the lock. Taking the lock out of the operation
+uses `Arc::try_unwrap`, which hands back the value inside an `Arc` only when
+no other clone exists. A checkpoint write still running holds a clone, and
+then removal says so instead of deleting under it.
+
 ### The install tabs
 
 The homepage's install section gets two tabs: "Kick the tyres", the one-line

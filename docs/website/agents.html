@@ -1307,16 +1307,19 @@ done). If setup stops, rerun it: it resumes.</p>
 command at a time, saying what each shows before you run the next. Read it as
 <code>08_five-minute-tour.md</code> from <code>llms.txt</code>. The tour changes only its own demo
 app. Its fault commands take <code>--acknowledge</code>, so say
-what they'll break first. Its addresses are a laptop cluster's; on machines
-over SSH, use the <code>app</code> address from the report, and skip the faults, which
-those nodes refuse.</p>
+what they'll break first. Its addresses are a laptop cluster's. Over SSH,
+use <code>curl -H 'Host: burger.localhost' &lt;app&gt;</code> and skip the faults (refused
+there), "Lose a node" and "Clean up"; the dashboard is your human's. You
+hold setup's admin context, so your human runs <code>relish proposal approve</code>
+and <code>relish undo</code>: never approve your own proposal.</p>
 <h3>6. Leave a summary and the way out</h3>
 <p>Finish with a short summary: where the cluster runs, its nodes, the API and
 the app, where the admin credential lives, what to back up and move offline,
 what it costs per month, and how to remove it: the report's <code>teardown</code> (quote
 its <code>run</code>, and ask before you run it), plus the provider's delete command for
 every machine you made. Then suggest a
-read-only token for your next session (see "A read-only token"), and
+read-only token for the rest of this session and the next (see "A
+read-only token"), and
 <code>relish agent setup</code> to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add <code>--yes</code>:</p>
 <pre><code class="language-sh">relish agent setup
