@@ -753,6 +753,12 @@ rel_on() {{
     {answers}
     return 0
 }}
+node_exec() {{
+    echo "node_exec $1 $2 $3" >> "$CALLS"
+    set -- exec "$@"
+    {answers}
+    return 0
+}}
 rotation_checker() {{
     case $1 in
         fingerprint) printf 'sha256:leaf\\nsha256:ca\\n' ;;
@@ -854,6 +860,19 @@ echo 'key=k-new retiring=k-old retire_after=99999999999' > "$evidence/rotation/j
         self.assertEqual(status, "0")
         self.assertFalse(any("--finalize" in call for call in log))
         self.assertEqual(notes.count("NOTE served"), 3)
+        self.assertEqual(notes.count("NOTE identity"), 4)
+
+    def test_each_node_reads_its_own_soak_mtls_a_instance(self):
+        # soak-mtls-a runs on every node, and each identity note names the
+        # node it was read on. `relish exec` falls back to another node's
+        # instance when the node has none running (#2682).
+        status, log, notes, _ = self.run_hooks("feature_rotation_applied && rotation_identities")
+        self.assertEqual(status, "0")
+        self.assertEqual([call for call in log if call.startswith("node_exec")],
+                         [f"node_exec {node} soak-mtls-a soak-mtls" for node in (1, 2, 3)])
+        self.assertFalse(any(call.startswith("rel_on") and "soak-mtls-a" in call for call in log), log)
+        # soak-mtls-b runs on one node, so relish finds it wherever it is.
+        self.assertTrue(any(call.startswith("rel_on") and "soak-mtls-b" in call for call in log), log)
         self.assertEqual(notes.count("NOTE identity"), 4)
 
     def test_a_settle_check_does_nothing(self):
