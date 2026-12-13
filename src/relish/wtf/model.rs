@@ -600,6 +600,9 @@ pub struct TokenObservation {
     pub name: String,
     /// `admin`, `deployer` or `read-only`.
     pub role: String,
+    /// A person's token or an agent's.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// When its current secret was issued, Unix seconds.
     pub created_at: u64,
     /// When it expires, Unix seconds; `None` for never.

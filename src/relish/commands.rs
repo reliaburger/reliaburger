@@ -5276,6 +5276,11 @@ fn token_expiry_warnings(tokens: &[super::client::TokenSummary], now: u64) -> Ve
         .filter_map(|token| {
             let at = token.expires_at.filter(|at| *at <= horizon)?;
             let name = &token.name;
+            // An agent token is short-lived on purpose (#2557): only its
+            // expiry is news.
+            if at > now && token.kind == crate::sesame::types::TokenKind::Agent {
+                return None;
+            }
             Some(if at <= now {
                 format!(
                     "token {name} has expired; create a replacement, or rotate it with \
@@ -6458,6 +6463,7 @@ mod tests {
             TokenSummary {
                 name: "ci-bot".to_string(),
                 role: "deployer".to_string(),
+                kind: Default::default(),
                 scope: TokenScopeSummary {
                     apps: None,
                     namespaces: Some(vec!["shop".to_string()]),
@@ -6469,6 +6475,7 @@ mod tests {
             TokenSummary {
                 name: "admin".to_string(),
                 role: "admin".to_string(),
+                kind: Default::default(),
                 scope: TokenScopeSummary::default(),
                 created_at: now - 3 * 86_400,
                 expires_at: None,
@@ -6477,6 +6484,7 @@ mod tests {
             TokenSummary {
                 name: "old-reader".to_string(),
                 role: "read-only".to_string(),
+                kind: Default::default(),
                 scope: TokenScopeSummary {
                     apps: Some(vec!["web".to_string(), "api".to_string()]),
                     namespaces: Some(vec!["shop".to_string()]),
@@ -6488,6 +6496,7 @@ mod tests {
             TokenSummary {
                 name: "short".to_string(),
                 role: "read-only".to_string(),
+                kind: Default::default(),
                 scope: TokenScopeSummary::default(),
                 created_at: now,
                 expires_at: Some(now + 5_400),
@@ -6528,6 +6537,7 @@ mod tests {
         let summary = |name: &str, expires_at: Option<u64>| TokenSummary {
             name: name.to_string(),
             role: "deployer".to_string(),
+            kind: Default::default(),
             scope: TokenScopeSummary::default(),
             created_at: now - 80 * 86_400,
             expires_at,
@@ -6553,7 +6563,8 @@ mod tests {
 
     /// The tokens `relish mcp` makes live a day and renew themselves, so
     /// they'd always be in the window, and rotating one only gets it
-    /// rejected under `relish mcp` (#1763 review).
+    /// rejected under `relish mcp` (#1763 review). An agent token's short
+    /// life is by design too (#2557).
     #[test]
     fn token_list_doesnt_warn_about_the_tokens_relish_mcp_makes() {
         use super::super::client::{TokenScopeSummary, TokenSummary};
@@ -6561,15 +6572,19 @@ mod tests {
         let summary = |name: &str, expires_at: u64| TokenSummary {
             name: name.to_string(),
             role: "read-only".to_string(),
+            kind: Default::default(),
             scope: TokenScopeSummary::default(),
             created_at: now - 3_600,
             expires_at: Some(expires_at),
             last_used: None,
         };
+        let mut agent_token = summary("burger-agent", now + 3_000);
+        agent_token.kind = crate::sesame::types::TokenKind::Agent;
         let tokens = [
             summary("relish-mcp-1790334000-4242", now + 23 * 3_600),
             summary("relish-mcp-1790000000-17", now - 60),
             summary("agent", now + 23 * 3_600),
+            agent_token,
         ];
         assert_eq!(
             token_expiry_warnings(&tokens, now),
