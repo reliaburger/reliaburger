@@ -251,8 +251,9 @@ pub struct GitOpsOwnership {
     pub permissions: BTreeSet<String>,
     /// Policies GitOps wrote, by name (#1117).
     pub policies: BTreeSet<String>,
-    /// Failover addresses GitOps declared, by name (#2109).
-    #[serde(default)]
+    /// Failover addresses GitOps declared, by name (#2109). Left out when
+    /// empty, so a cluster without them stores what it stored before.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub addresses: BTreeSet<String>,
 }
 

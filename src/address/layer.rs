@@ -941,6 +941,26 @@ mod netns_tests {
             }
         });
     }
+
+    /// #2109: a node that doesn't hold an address listens the whole probe
+    /// for every device answering; its own looped-back frames aren't one.
+    /// A namespace with only loopback has no Ethernet MAC to report.
+    #[test]
+    #[ignore = "requires Linux root and RELIABURGER_NETNS_TESTS=1; run with make test-linux"]
+    fn netns_failover_address_observes_who_answers_and_lists_the_nodes_macs() {
+        assert!(
+            netns_tests_enabled(),
+            "set RELIABURGER_NETNS_TESTS=1 after provisioning Linux network tools and root access"
+        );
+        in_fresh_netns(|| {
+            let layer = LinuxLayer::new();
+            for text in ["198.51.100.50/24", "2001:db8::50/64"] {
+                let network: AddressNetwork = text.parse().unwrap();
+                assert_eq!(layer.observe(&network, "lo").unwrap(), Vec::<String>::new());
+            }
+            assert_eq!(layer.macs().unwrap(), Vec::<String>::new());
+        });
+    }
 }
 
 #[cfg(test)]
