@@ -3610,7 +3610,14 @@ harmless, but a `busybox true` takes well under one, so every command now cost
 about 11 ms. Host jobs fell from the roughly 4,000 a second we'd measured
 before to 1,233 a second, the same in every round. The check now runs before
 polling. A gated test times 200 quiet commands on one warm executor: 2.35
-seconds with the bug, 0.17 seconds without, against a two-second limit.
+seconds with the bug, 0.17 seconds without. It used to hold the whole run to
+two seconds, which a busy host could break with no bug at all, since every
+command it slows counts against the total ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)).
+Now it times each command and counts those under 10 ms. The bug was a `poll`
+timeout, and a `poll` with nothing to read never returns before its timeout,
+so with the bug not one command can beat 10 ms. Without it most take about a
+millisecond, and a loaded host slows some of them, never all. The test asks
+for 20 of the 200.
 
 The third bug showed up once on a CI runner (#715). The gated test runs
 `yes & sleep 0.2; exit 0` and expects the truncation line after 16 MiB. One
