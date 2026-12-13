@@ -1348,8 +1348,9 @@ async fn losing_a_singleton_worker_requires_exact_operator_replay_before_another
 /// Ports one wired node binds: gossip, Raft, reporting and the API.
 const HUNG_ARRAYS: usize = 16;
 // 16 arrays of 4,000 tasks at 20 ms each on 3 × 16 slots take at least
-// 27 s however fast the host is: three times the ~9 s from submitting them
-// to the end of the hung window, and 13 s less than 6,000 tasks took (#760).
+// 27 s however fast the host is: about twice the ~14 s from submitting them
+// to the end of the longest hung window (#2801), and 13 s less than 6,000
+// tasks took (#760).
 const HUNG_TASKS: u32 = 4_000;
 const HUNG_SYNC_INTERVAL: Duration = Duration::from_millis(200);
 
