@@ -6506,6 +6506,20 @@ the paused clock and answers yielding, yielding, full, and
 `a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim` checks
 the claim goes and leaves no cooldown behind.
 
+The issue had one loose end. The same soak refused a brand-new app,
+`soak-secret-thief-ns`, with "RolloutFailed ... node capacity cannot admit
+cpu=0m mem=4Mi". A first deploy is a fresh placement, and fresh placement
+claims, so had a path slipped past `claim_for_app`? Tracing it said no. The
+soak applied that app once, and it's meant to fail: it asks for a secret from
+another namespace, so its start can't decrypt it. The failed start left the
+replica owned by the node, and the placement reconciler's retry found it
+there. A deploy that finds owned replicas rolls over them, so the retry went
+down the rolling path, the one that refused in full. Every way a replica gets
+room (fresh, added beside running ones, rolled or swapped blue-green) now
+reaches `claim_for_app`. `a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield`
+pins down that route: a first start fails, job work takes all the room, and
+the retry has to wait for it and finish rather than roll back.
+
 The lesson is about comments that state rules. "Always a full one" was a
 fact about the caller, written as if it were a fact about the world. When the
 caller's rule changed in #1967, the comment didn't, and it took a soak to
