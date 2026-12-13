@@ -608,6 +608,20 @@ jobs:
         timeout-minutes: 25
         run: image/tests/claimed-pair.sh image/mkosi.output "$IMAGE_VERSION" source-bin/relish-linux-x86_64
 
+      - name: Failover trio (x86-64, KVM)
+        # Three appliances hand a failover ingress address between them
+        # (#2109): a graceful move, a power cut (the holder's QEMU killed)
+        # within the 15 s budget, and the address staying put when the
+        # machine comes back. The runner probes the address five times a
+        # second (image/tests/failover_gaps.py).
+        if: matrix.arch == 'x86_64' && env.BROKEN_BUN != '1' && hashFiles('source-bin/relish-linux-x86_64') != ''
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq dnsmasq-base
+          chmod +x source-bin/relish-linux-x86_64
+          image/tests/failover-trio.sh image/mkosi.output "$IMAGE_VERSION" source-bin/relish-linux-x86_64
+
       - name: Record the netboot demo (x86-64, KVM)
         # The homepage's netboot recording (scripts/demo/netboot.sh): three
         # blank VMs netboot from the commit's relish and are claimed into a
