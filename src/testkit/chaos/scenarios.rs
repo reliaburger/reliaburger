@@ -784,10 +784,10 @@ mod tests {
             .next()
             .expect("httpd serves a named directory")
             .trim();
+        let path = health.path.as_deref().expect("an HTTP health check");
         assert!(
-            script.contains(&format!("> {root}{}", health.path)),
-            "{script:?} never writes the {} it is health-checked on",
-            health.path
+            script.contains(&format!("> {root}{path}")),
+            "{script:?} never writes the {path} it is health-checked on"
         );
         for step in script.split(';') {
             let program = step

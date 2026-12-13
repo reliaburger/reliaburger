@@ -436,6 +436,12 @@ pub struct Compatibility {
 /// `CouncilResponse::RevisionMoved` answers one built from a spec that has
 /// changed since (#2872). An older node can't read the entry; this bump
 /// already keeps it out of the cluster.
+/// The health lifecycle (#634): `HealthSpec`, inside every `AppSpec` in
+/// council state, instance records and `POST /v1/apply`, has an optional
+/// `path` (a `tcp` check has none), `protocol` values `tcp` and `exec`, and
+/// optional `command`, `startup_timeout`, `restart_after` and `restart`.
+/// An older node can't read a spec without a path or with the new
+/// protocols; this bump already keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

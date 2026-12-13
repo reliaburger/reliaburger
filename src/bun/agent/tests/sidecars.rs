@@ -458,6 +458,7 @@ async fn a_sidecar_restarting_when_its_instance_is_given_up_does_not_survive() {
     // Meanwhile the startup grace runs out, and the cleanup stops the
     // instance and its sidecars.
     let created_at = agent.supervisor.get_instance(&web).unwrap().created_at;
+    super::age_startup_window(&mut agent, &web);
     while agent.supervisor.get_instance(&web).unwrap().state == ContainerState::HealthWait {
         agent
             .complete_health_probe(

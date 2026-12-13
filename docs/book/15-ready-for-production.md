@@ -4260,7 +4260,7 @@ cluster.
 
 ### The cases are the tests
 
-The ordinary catalogue is now 41 cases across 13 groups: scheduling, service
+The ordinary catalogue is now 42 cases across 13 groups: scheduling, service
 discovery, deployments, health checks, secrets and config, firewall, workload
 identity, ingress, volumes, process workloads, jobs, image registry and cluster
 coordination. Each name is a behaviour sentence
@@ -4867,7 +4867,7 @@ Pickle under the lease's namespace, deploys it by digest and checks that its
 HTTP server answers from inside the container. A successful upload alone can't
 pass it.
 
-That completes the catalogue: thirteen groups, thirty-nine cases (forty-one since #2206 and #2216, below). Not all of
+That completes the catalogue: thirteen groups, thirty-nine cases (forty-one since #2206 and #2216, below, and forty-two since #634 added `a_failing_check_withdraws_without_a_restart`). Not all of
 them run everywhere — the process-runtime cases skip on runc and the container
 cases skip on a process cluster; firewall wants eBPF, ingress wants the proxy,
 the registry cases need a declared reachable endpoint. But every skip names its reason, every

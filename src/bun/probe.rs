@@ -1,12 +1,13 @@
-/// HTTP health probing.
+/// Health probing.
 ///
-/// Performs an HTTP GET against a health endpoint and classifies the
-/// response into a `HealthStatus`. Uses `reqwest` with configurable
-/// timeout. Separates effectful I/O (this module) from pure decision
-/// logic (`health.rs`).
+/// Runs one probe of the kind a check declares and classifies the outcome
+/// into a `HealthStatus`: an HTTP `GET` with `reqwest`, or a TCP connect
+/// with `tokio::net::TcpStream`. Separates effectful I/O (this module) from
+/// pure decision logic (`health.rs`).
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use super::health::{HealthCheckConfig, HealthStatus};
+use super::health::{HealthCheckConfig, HealthStatus, ProbeKind};
 
 /// A local failure which must not be attributed to the workload.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -17,6 +18,9 @@ pub enum ProbeError {
     /// The configured probe cannot form a valid HTTP request.
     #[error("invalid health probe request: {0}")]
     Request(String),
+    /// This node can't run this kind of probe.
+    #[error("{0} health checks aren't supported on this node yet")]
+    Unsupported(&'static str),
 }
 
 fn probe_client() -> &'static Result<reqwest::Client, ProbeError> {
@@ -37,34 +41,50 @@ fn probe_client() -> &'static Result<reqwest::Client, ProbeError> {
 /// `@` or `//` would make it name another host (#2401); admission refuses
 /// such a path, and this refuses one that skipped admission (a spec already
 /// in desired state).
-fn probe_url(config: &HealthCheckConfig, host: &str) -> Result<reqwest::Url, ProbeError> {
-    crate::config::validate::check_http_path(&config.path)
+fn probe_url(path: &str, tls: bool, port: u16, host: &str) -> Result<reqwest::Url, ProbeError> {
+    crate::config::validate::check_http_path(path)
         .map_err(|reason| ProbeError::Request(format!("health {reason}")))?;
-    let mut url = reqwest::Url::parse(&format!("{}://{}:{}/", config.protocol, host, config.port))
+    let scheme = if tls { "https" } else { "http" };
+    let mut url = reqwest::Url::parse(&format!("{scheme}://{host}:{port}/"))
         .map_err(|error| ProbeError::Request(error.to_string()))?;
-    let (path, query) = match config.path.split_once('?') {
+    let (path, query) = match path.split_once('?') {
         Some((path, query)) => (path, Some(query)),
-        None => (config.path.as_str(), None),
+        None => (path, None),
     };
     url.set_path(path);
     url.set_query(query);
     Ok(url)
 }
 
+/// Probe the instance at `host` once, the way its check says, within the
+/// check's timeout. The same function serves steady-state checks and the
+/// deploy gate, so a replacement is judged by the probe that will route to
+/// it. A local error (a bad request, a kind this node can't run) is a
+/// [`ProbeError`], never a failure of the workload.
+pub async fn probe(config: &HealthCheckConfig, host: &str) -> Result<HealthStatus, ProbeError> {
+    match &config.kind {
+        ProbeKind::Http { path, tls, port } => {
+            probe_http(path, *tls, *port, host, config.timeout).await
+        }
+        ProbeKind::Tcp { port } => Ok(probe_tcp(host, *port, config.timeout).await),
+        // TODO(#634): exec probes, through `Grill::exec` with the timeout
+        // killing the command. Admission refuses them until then.
+        ProbeKind::Exec { .. } => Err(ProbeError::Unsupported("exec")),
+    }
+}
+
 /// Probe the local workload with a shared HTTP pool and a per-request deadline.
 /// Local configuration errors are distinct from workload health failures.
-pub async fn probe_health(
-    config: &HealthCheckConfig,
+async fn probe_http(
+    path: &str,
+    tls: bool,
+    port: u16,
     host: &str,
+    timeout: Duration,
 ) -> Result<HealthStatus, ProbeError> {
-    let url = probe_url(config, host)?;
+    let url = probe_url(path, tls, port, host)?;
     let client = probe_client().as_ref().map_err(Clone::clone)?;
-    match tokio::time::timeout(
-        config.timeout,
-        client.get(url).timeout(config.timeout).send(),
-    )
-    .await
-    {
+    match tokio::time::timeout(timeout, client.get(url).timeout(timeout).send()).await {
         Ok(Ok(response)) => Ok(if response.status().is_success() {
             HealthStatus::Healthy
         } else {
@@ -80,35 +100,149 @@ pub async fn probe_health(
     }
 }
 
+/// Connect to `host:port` and close the connection: an accepted connect
+/// passes. Nothing is sent or read, because a TCP service (Redis,
+/// PostgreSQL) needn't speak first and a probe that did would have to know
+/// its protocol.
+async fn probe_tcp(host: &str, port: u16, timeout: Duration) -> HealthStatus {
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
+        // Dropping the stream closes it.
+        Ok(Ok(_stream)) => HealthStatus::Healthy,
+        Ok(Err(_)) => HealthStatus::ConnectionRefused,
+        Err(_) => HealthStatus::Timeout,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bun::health::HealthCheckConfig;
-    use crate::config::app::HealthProtocol;
+    use crate::bun::health::{HealthCheckConfig, ProbeKind};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     fn test_config(port: u16) -> HealthCheckConfig {
         HealthCheckConfig {
-            path: "/healthz".to_string(),
-            port,
-            protocol: HealthProtocol::Http,
+            kind: ProbeKind::Http {
+                path: "/healthz".to_string(),
+                tls: false,
+                port,
+            },
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(2),
             threshold_unhealthy: 3,
             threshold_healthy: 1,
             initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        }
+    }
+
+    fn set_path(config: &mut HealthCheckConfig, new_path: String) {
+        if let ProbeKind::Http { path, .. } = &mut config.kind {
+            *path = new_path;
+        }
+    }
+
+    fn tcp_config(port: u16, timeout: Duration) -> HealthCheckConfig {
+        HealthCheckConfig {
+            kind: ProbeKind::Tcp { port },
+            timeout,
+            ..test_config(port)
         }
     }
 
     #[tokio::test]
-    async fn malformed_probe_target_is_a_local_error_not_connection_refused() {
+    async fn a_tcp_probe_passes_when_the_port_accepts() {
+        // The listener never reads or writes: a TCP service needn't speak
+        // first, and the kernel completes the handshake before `accept`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = probe(&tcp_config(port, Duration::from_secs(2)), "127.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(status, HealthStatus::Healthy);
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_tcp_probe_fails_on_a_refusing_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let status = probe(&tcp_config(port, Duration::from_secs(2)), "127.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(status, HealthStatus::ConnectionRefused);
+    }
+
+    /// Linux only: macOS rounds a tiny backlog up and keeps accepting.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_tcp_probe_fails_within_its_timeout_when_the_backlog_is_full() {
+        // A listener with a backlog of one that never accepts: once its
+        // queue is full, Linux drops the next SYN, so the connect hangs.
+        // The probe fails, and in no more than its timeout.
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        socket
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        socket.listen(0).unwrap();
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::net::TcpStream::connect(address),
+            )
+            .await
+            {
+                held.push(stream);
+            }
+        }
+        let timeout = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let status = probe(&tcp_config(address.port(), timeout), "127.0.0.1")
+            .await
+            .unwrap();
         assert!(
-            probe_health(&test_config(8080), "invalid host")
-                .await
-                .is_err()
+            matches!(
+                status,
+                HealthStatus::Timeout | HealthStatus::ConnectionRefused
+            ),
+            "{status:?}"
         );
+        assert!(started.elapsed() < timeout + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn an_exec_probe_is_a_local_error_until_exec_probes_land() {
+        let config = HealthCheckConfig {
+            kind: ProbeKind::Exec {
+                command: vec!["true".to_string()],
+            },
+            ..test_config(1)
+        };
+        let result = probe(&config, "127.0.0.1").await;
+        assert!(
+            matches!(result, Err(ProbeError::Unsupported("exec"))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_probe_target_is_a_local_error_not_connection_refused() {
+        assert!(probe(&test_config(8080), "invalid host").await.is_err());
     }
 
     #[tokio::test]
@@ -119,9 +253,9 @@ mod tests {
         let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let b_port = b.local_addr().unwrap().port();
         let mut config = test_config(a.local_addr().unwrap().port());
-        config.path = format!("@127.0.0.1:{b_port}/");
+        set_path(&mut config, format!("@127.0.0.1:{b_port}/"));
         config.timeout = Duration::from_millis(500);
-        let result = probe_health(&config, "127.0.0.1").await;
+        let result = probe(&config, "127.0.0.1").await;
         assert!(matches!(result, Err(ProbeError::Request(_))), "{result:?}");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), b.accept())
@@ -147,9 +281,9 @@ mod tests {
             String::from_utf8_lossy(&request[..n]).to_string()
         });
         let mut config = test_config(port);
-        config.path = "/healthz?full=1".to_string();
+        set_path(&mut config, "/healthz?full=1".to_string());
         assert_eq!(
-            probe_health(&config, "127.0.0.1").await.unwrap(),
+            probe(&config, "127.0.0.1").await.unwrap(),
             HealthStatus::Healthy
         );
         let request = server.await.unwrap();
@@ -186,7 +320,7 @@ mod tests {
         let config = test_config(port);
         for _ in 0..2 {
             assert_eq!(
-                probe_health(&config, "127.0.0.1").await.unwrap(),
+                probe(&config, "127.0.0.1").await.unwrap(),
                 HealthStatus::Healthy
             );
         }
@@ -205,7 +339,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n\r\n").await.unwrap();
         });
         assert_eq!(
-            probe_health(&test_config(port), "127.0.0.1").await.unwrap(),
+            probe(&test_config(port), "127.0.0.1").await.unwrap(),
             HealthStatus::Unhealthy
         );
         server.await.unwrap();
@@ -226,7 +360,7 @@ mod tests {
         });
 
         let config = test_config(port);
-        let status = probe_health(&config, "127.0.0.1").await.unwrap();
+        let status = probe(&config, "127.0.0.1").await.unwrap();
         assert_eq!(status, HealthStatus::Healthy);
     }
 
@@ -244,7 +378,7 @@ mod tests {
         });
 
         let config = test_config(port);
-        let status = probe_health(&config, "127.0.0.1").await.unwrap();
+        let status = probe(&config, "127.0.0.1").await.unwrap();
         assert_eq!(status, HealthStatus::Unhealthy);
     }
 
@@ -261,7 +395,7 @@ mod tests {
 
         let mut config = test_config(port);
         config.timeout = Duration::from_millis(200);
-        let status = probe_health(&config, "127.0.0.1").await.unwrap();
+        let status = probe(&config, "127.0.0.1").await.unwrap();
         assert!(
             status == HealthStatus::Timeout || status == HealthStatus::ConnectionRefused,
             "expected timeout or connection refused, got {status:?}"
@@ -272,7 +406,7 @@ mod tests {
     async fn connection_refused_on_closed_port() {
         // Use a port that nothing is listening on
         let config = test_config(1);
-        let status = probe_health(&config, "127.0.0.1").await.unwrap();
+        let status = probe(&config, "127.0.0.1").await.unwrap();
         assert_eq!(status, HealthStatus::ConnectionRefused);
     }
 
@@ -298,7 +432,7 @@ mod tests {
         });
 
         let config = test_config(port);
-        let status = probe_health(&config, "127.0.0.1").await.unwrap();
+        let status = probe(&config, "127.0.0.1").await.unwrap();
         assert_eq!(status, HealthStatus::Healthy);
     }
 }
