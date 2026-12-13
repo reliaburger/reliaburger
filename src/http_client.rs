@@ -17,7 +17,7 @@
 pub fn builder() -> reqwest::ClientBuilder {
     // reqwest asks rustls for the process provider before its own aws-lc
     // fallback. Installing ring fails harmlessly once one is in place.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     reqwest::Client::builder()
         .http1_only()
         .tls_certs_only(bundled_roots().iter().cloned())
@@ -72,7 +72,7 @@ mod tests {
     async fn spawn_server(
         pki: &TestPki,
     ) -> (std::net::SocketAddr, Arc<Mutex<Vec<Option<Vec<u8>>>>>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring().install_default();
         let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -182,7 +182,7 @@ mod tests {
 
         let installed = rustls::crypto::CryptoProvider::get_default()
             .expect("a process crypto provider is installed");
-        let ring = rustls::crypto::ring::default_provider();
+        let ring = crate::tls_provider::ring();
         let names = |provider: &rustls::crypto::CryptoProvider| {
             provider
                 .cipher_suites

@@ -204,7 +204,7 @@ impl RevocationCheckingClientVerifier {
             trust,
             crl,
             mandatory,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::tls_provider::ring()),
         }
     }
 }
@@ -323,7 +323,7 @@ impl PinnedChainServerVerifier {
             trust,
             crl,
             expected_node_id: None,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::tls_provider::ring()),
         }
     }
 
@@ -334,7 +334,7 @@ impl PinnedChainServerVerifier {
             trust,
             crl,
             expected_node_id: Some(expected_node_id),
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::tls_provider::ring()),
         }
     }
 }
@@ -455,7 +455,7 @@ fn server_config(
     mandatory: bool,
 ) -> Result<Arc<ServerConfig>, MtlsError> {
     // Install the ring crypto provider (idempotent)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
 
     // Chain building goes through WebPKI over the trusted Node CAs;
     // revocation through the CRL handle.
@@ -520,7 +520,7 @@ pub fn build_cluster_http_client(
 /// skipped (the same as node-to-node calls — members are dialled by IP), and an
 /// empty CRL is used because a joiner has no revocation list yet.
 pub fn build_ca_pinned_client(trust: TrustSet) -> Result<reqwest::Client, MtlsError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     let verifier = Arc::new(PinnedChainServerVerifier::new(
         TrustSource::fixed(trust),
         CrlHandle::new(Crl::default()),
@@ -548,7 +548,7 @@ pub fn build_cluster_http_client_with_bearer(
     crl: CrlHandle,
     bearer: Option<&str>,
 ) -> Result<reqwest::Client, MtlsError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     let verifier = Arc::new(PinnedChainServerVerifier::new(
         TrustSource::fixed(identity.trust.clone()),
         crl,
@@ -628,7 +628,7 @@ fn client_config(
     verifier: PinnedChainServerVerifier,
 ) -> Result<Arc<ClientConfig>, MtlsError> {
     // Install the ring crypto provider (idempotent)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
 
     let (chain, key) = identity_chain_and_key(identity)?;
     let config = ClientConfig::builder()
@@ -728,7 +728,7 @@ pub(super) fn identity_chain_and_key(
 pub fn build_server_auth_only_client_config(
     root_ca_der: &[u8],
 ) -> Result<Arc<ClientConfig>, MtlsError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
 
     let mut root_store = RootCertStore::empty();
     root_store

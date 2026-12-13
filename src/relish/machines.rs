@@ -218,7 +218,7 @@ impl ServerCertVerifier for ClaimKeyVerifier {
 fn claim_client(
     expected: Option<String>,
 ) -> Result<(reqwest::Client, SeenFingerprint), RelishError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls_provider::ring());
     let seen = Arc::new(Mutex::new(None));
     let verifier = Arc::new(ClaimKeyVerifier {
         expected,

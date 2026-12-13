@@ -154,7 +154,7 @@ impl Pebble {
 
     /// A client that trusts the directory's root.
     pub fn client(&self) -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = reliaburger::tls_provider::ring().install_default();
         reqwest::Client::builder()
             .tls_certs_only([
                 reqwest::Certificate::from_pem(self.directory_root_pem.as_bytes()).unwrap(),

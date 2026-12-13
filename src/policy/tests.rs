@@ -1844,8 +1844,8 @@ fn nesting_is_capped_before_the_cel_parser_runs() {
 /// that's the budget a parse has. Every shape of deep input an
 /// `[app]` manifest can carry is refused there with an error: CEL brackets
 /// and conditionals (bounded by `nesting`), long operator chains (bounded
-/// by `MAX_EXPRESSION_BYTES`), and nested TOML (the `toml` crate's own
-/// limit). `make test` runs this unoptimised, with `cel` and `antlr4rust`
+/// by `MAX_EXPRESSION_BYTES`, and from `cel` 0.15.1 by its own limit of 96
+/// nested operators), and nested TOML (the `toml` crate's own limit). `make test` runs this unoptimised, with `cel` and `antlr4rust`
 /// optimised as `Cargo.toml` asks; a release build uses less stack.
 #[test]
 fn deep_input_is_refused_on_a_two_mebibyte_thread() {
@@ -1888,26 +1888,43 @@ fn deep_input_is_refused_on_a_two_mebibyte_thread() {
             ),
         ));
     }
-    // The longest operator chains that fit in an expression: valid CEL,
-    // each parsed to a tree as deep as the chain, without a bracket.
-    let chain = |head: &str, step: &str| {
+    // Operator chains, each parsed to a tree one level deeper per operator,
+    // without a bracket. `cel` refuses more than 96 nested operators, so a
+    // chain of 96 is the deepest tree a policy can hold: it compiles and is
+    // judged. The longest chains that fit in an expression are judged too
+    // when `cel` keeps them flat (`&&`, prefix operators) and refused when
+    // they nest past its limit; either way the 2 MiB stack holds.
+    const CEL_OPERATOR_LIMIT: usize = 96;
+    let longest = |head: &str, step: &str| {
         let steps = (MAX_EXPRESSION_BYTES - head.len()) / step.len();
         format!("{}{head}", step.repeat(steps))
     };
-    for (head, step) in [
-        ("1", "1+"),
-        ("1", "1<"),
-        ("1", "1*"),
-        ("1", "1-"),
-        ("1", "1=="),
-        ("true", "true&&"),
-        ("true", "!"),
-        ("true", "-"),
+    for (head, step, longest_accepted) in [
+        ("1", "1+", false),
+        ("1", "1<", false),
+        ("1", "1*", false),
+        ("1", "1-", false),
+        ("1", "1==", false),
+        ("true", "true&&", true),
+        ("true", "!", true),
+        ("true", "-", true),
     ] {
-        manifests.push((format!("chain {step:?}"), policy(chain(head, step))));
+        manifests.push((
+            format!("chain {step:?} x {CEL_OPERATOR_LIMIT}"),
+            policy(format!("{}{head}", step.repeat(CEL_OPERATOR_LIMIT))),
+        ));
+        let expect = if longest_accepted { "chain" } else { "refused" };
+        manifests.push((
+            format!("{expect} {step:?} longest"),
+            policy(longest(head, step)),
+        ));
     }
     manifests.push((
-        "chain \".size()\"".to_string(),
+        format!("chain \".size()\" x {CEL_OPERATOR_LIMIT}"),
+        policy(format!("'a'{}", ".size()".repeat(CEL_OPERATOR_LIMIT))),
+    ));
+    manifests.push((
+        "refused \".size()\" longest".to_string(),
         policy(format!(
             "'a'{}",
             ".size()".repeat((MAX_EXPRESSION_BYTES - 3) / 7)

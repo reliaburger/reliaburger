@@ -84,7 +84,7 @@ fn answer(answer: Answer, granted: impl FnOnce() -> Response) -> Response {
 impl FakeCa {
     /// Start one on a loopback port.
     pub(crate) async fn start(accounts: Answer, orders: Answer) -> FakeCa {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring().install_default();
         let root_key = rcgen::KeyPair::generate().unwrap();
         let mut root_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

@@ -278,7 +278,7 @@ pub fn build_tls_config(
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<ServerConfig>, TlsError> {
     // Ensure the ring crypto provider is installed (idempotent)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
 
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
@@ -307,7 +307,7 @@ pub fn build_tls_config(
 pub fn build_tls_config_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
 ) -> Result<Arc<ServerConfig>, TlsError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -1077,7 +1077,7 @@ mod tests {
 
     /// The leaf a listener with `config` presents to one fresh client.
     async fn presented_leaf(config: Arc<ServerConfig>) -> Vec<u8> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls_provider::ring());
         let client = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServer(provider)))
@@ -1105,7 +1105,7 @@ mod tests {
     /// that's already running, and the next handshake sees the new one.
     #[tokio::test]
     async fn a_reloaded_resolver_answers_the_next_handshake() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring().install_default();
         let old = Arc::new(resolver_with(empty_routes()));
         let new = Arc::new(resolver_with(empty_routes()));
         let reloadable = Arc::new(ReloadableCertResolver::new(old.clone()));

@@ -20,6 +20,7 @@ use openraft::{Raft, RaftNetwork, RaftNetworkFactory};
 use tokio::sync::Mutex;
 
 use super::admission::{CouncilRoster, PeerIdentity, RaftAdmission, Standing};
+use super::append_gate::{AppendGate, append_in_slot};
 use super::connection_pool::{
     PeerKey, RaftConnection, RaftConnectionPool, ReuseCheck, SERVER_CONNECTION_MAX_AGE,
     SERVER_IDLE_TIMEOUT,
@@ -656,6 +657,8 @@ pub async fn serve_raft_rpc_with_limit_and_node_gate(
     // wait between requests has SERVER_IDLE_TIMEOUT, and no connection
     // outlives SERVER_CONNECTION_MAX_AGE by more than one request.
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
+    // One gate for every connection: the leader's retries come on new ones.
+    let appends = AppendGate::default();
     loop {
         let permit = tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -684,6 +687,7 @@ pub async fn serve_raft_rpc_with_limit_and_node_gate(
                         let connection_gate = node_gate.clone();
                         let connection_blocklist = blocklist.clone();
                         let admission = admission.clone();
+                        let appends = appends.clone();
                         match tls.clone() {
                             Some(acceptor) => {
                                 let crl = crl.clone();
@@ -728,6 +732,7 @@ pub async fn serve_raft_rpc_with_limit_and_node_gate(
                                             fence,
                                             blocklist: connection_blocklist,
                                             admission,
+                                            appends,
                                             identity: peer,
                                         },
                                         connection_gate,
@@ -747,6 +752,7 @@ pub async fn serve_raft_rpc_with_limit_and_node_gate(
                                             fence,
                                             blocklist: connection_blocklist,
                                             admission,
+                                            appends,
                                             identity: PeerIdentity::Plaintext,
                                         },
                                         connection_gate,
@@ -851,6 +857,8 @@ struct Connection {
     fence: RecoveryFence,
     blocklist: RaftBlocklist,
     admission: RaftAdmission,
+    /// How many of the leader's appends may be inside Raft at once (#2888).
+    appends: AppendGate,
     identity: PeerIdentity,
 }
 
@@ -867,6 +875,7 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
         fence,
         blocklist,
         admission,
+        appends,
         identity,
     } = connection;
     // JSON, not a binary format: AppendEntries carries log entries whose
@@ -950,15 +959,29 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
     }
 
     let response = match rpc {
-        RaftRpc::AppendEntries(req) => match raft.append_entries(req).await {
-            Ok(resp) => {
-                if counts_as_leader_contact(&resp) {
-                    contact.note();
+        RaftRpc::AppendEntries(req) => {
+            // While Raft already holds earlier appends (its log write is
+            // slow), close this one unanswered rather than queue another
+            // copy of the batch inside Raft (#2888). The leader sends it
+            // again.
+            let slot = if req.entries.is_empty() {
+                appends.try_enter_heartbeat()
+            } else {
+                appends.try_enter()
+            };
+            let Some(slot) = slot else {
+                return false;
+            };
+            match append_in_slot(raft, req, slot).await {
+                Some(Ok(resp)) => {
+                    if counts_as_leader_contact(&resp) {
+                        contact.note();
+                    }
+                    RaftRpcResponse::AppendEntries(resp)
                 }
-                RaftRpcResponse::AppendEntries(resp)
+                _ => return false,
             }
-            Err(_) => return false,
-        },
+        }
         RaftRpc::Vote(req) => match raft.vote(req).await {
             Ok(resp) => RaftRpcResponse::Vote(resp),
             Err(_) => return false,
@@ -3794,5 +3817,307 @@ mod tests {
         );
         assert!(vote(&mut network).await);
         assert_eq!(peer.connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// #2888: a follower whose log write is stuck (a slow disk, the soak's
+    /// `node-slow-fsync`) took every AppendEntries the leader sent meanwhile.
+    /// openraft drops an append at its 150 ms heartbeat deadline and sends
+    /// it again, so a few seconds of stall queued hundreds of copies of the
+    /// same batch inside the follower's Raft, and its memory rose by
+    /// 60-130 MiB. The follower now holds at most `APPENDS_IN_RAFT`: the
+    /// one Raft is working on and a few behind it. The rest are closed at
+    /// once, unanswered, and the leader sends them again after its backoff.
+    mod follower_backlog {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+
+        use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+
+        use super::*;
+        use crate::council::log_store::MemLogStore;
+        use crate::council::node::CouncilNode;
+        use crate::council::state_machine::CouncilStateMachine;
+        use crate::council::types::{CouncilConfig, RaftRequest};
+
+        /// How long the follower's log takes to write each entry.
+        const STUCK_WRITE: Duration = Duration::from_secs(4);
+
+        /// A follower of a council {1, 2} that has never heard from node 1,
+        /// serving Raft in plaintext on a loopback port, with a log store
+        /// whose writes take [`STUCK_WRITE`] an entry.
+        async fn stuck_follower(
+            shutdown: &tokio_util::sync::CancellationToken,
+        ) -> (CouncilNode, SocketAddr) {
+            let store = MemLogStore::new();
+            let node = CouncilNode::new(
+                2,
+                CouncilConfig::default(),
+                TcpRaftNetworkFactory::new(2),
+                store.clone(),
+                CouncilStateMachine::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let members: BTreeMap<u64, CouncilNodeInfo> = [1, 2]
+                .into_iter()
+                .map(|id| {
+                    let info = CouncilNodeInfo {
+                        addr: nowhere,
+                        name: format!("n{id}"),
+                    };
+                    (id, info)
+                })
+                .collect();
+            node.initialize(members).await.unwrap();
+            store.slow_entry_writes(STUCK_WRITE);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let raft = node.raft().clone();
+            let serving = shutdown.clone();
+            tokio::spawn(async move {
+                serve_raft_rpc(listener, raft, serving, None, RecoveryFence::serving(0)).await;
+            });
+            (node, address)
+        }
+
+        /// Leader 1's append of one new entry after the initial membership.
+        fn append_frame() -> Vec<u8> {
+            let entry = Entry {
+                log_id: LogId::new(CommittedLeaderId::new(100, 1), 1),
+                payload: EntryPayload::Normal(RaftRequest::ConfigSet {
+                    key: "k".into(),
+                    value: "v".into(),
+                }),
+            };
+            let request = AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(100, 1),
+                prev_log_id: Some(LogId::new(CommittedLeaderId::new(0, 0), 0)),
+                entries: vec![entry],
+                leader_commit: None,
+            };
+            serde_json::to_vec(&envelope_of(RaftRpc::AppendEntries(request))).unwrap()
+        }
+
+        /// What became of one append sent on a fresh connection.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Fate {
+            /// The follower answered it.
+            Answered,
+            /// The follower closed the connection without an answer.
+            Refused,
+            /// Still waiting after `patience`.
+            Held,
+        }
+
+        /// Leader 1's heartbeat: an append with no entries.
+        fn heartbeat_frame() -> Vec<u8> {
+            let request = AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(100, 1),
+                prev_log_id: Some(LogId::new(CommittedLeaderId::new(0, 0), 0)),
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            serde_json::to_vec(&envelope_of(RaftRpc::AppendEntries(request))).unwrap()
+        }
+
+        async fn send_append(address: SocketAddr, patience: Duration) -> Fate {
+            send_frame(address, append_frame(), patience).await
+        }
+
+        async fn send_frame(address: SocketAddr, frame: Vec<u8>, patience: Duration) -> Fate {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            write_frame(&mut stream, &frame).await.unwrap();
+            let mut length = [0u8; 4];
+            match tokio::time::timeout(patience, stream.read_exact(&mut length)).await {
+                Ok(Ok(_)) => Fate::Answered,
+                Ok(Err(_)) => Fate::Refused,
+                Err(_) => Fate::Held,
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_stuck_on_a_log_write_holds_only_a_few_appends() {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (_node, address) = stuck_follower(&shutdown).await;
+
+            // The first append reaches Raft, which starts the slow write.
+            let first = tokio::spawn(send_append(address, Duration::from_secs(30)));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            // The leader's retries, each on a new connection as openraft's
+            // deadline drops the old one.
+            let started = Instant::now();
+            let mut retries = Vec::new();
+            for _ in 0..8 {
+                retries.push(tokio::spawn(send_append(address, Duration::from_secs(1))));
+            }
+            let mut fates = Vec::new();
+            for retry in retries {
+                fates.push(retry.await.unwrap());
+            }
+            assert!(
+                started.elapsed() < STUCK_WRITE,
+                "the write must still be stuck while the retries arrive"
+            );
+            let held = fates.iter().filter(|fate| **fate == Fate::Held).count();
+            let behind_the_first = crate::council::append_gate::APPENDS_IN_RAFT - 1;
+            assert!(
+                held <= behind_the_first,
+                "a follower busy with one append held {held} more of 8: {fates:?}"
+            );
+
+            // Once the write lands, the follower answers again.
+            assert_eq!(first.await.unwrap(), Fate::Answered);
+            assert_eq!(
+                send_append(address, Duration::from_secs(10)).await,
+                Fate::Answered
+            );
+            shutdown.cancel();
+        }
+
+        /// A heartbeat isn't turned away just because batches fill the
+        /// gate: it carries no entries, so queueing it costs next to
+        /// nothing, and it's what tells a follower stuck on a write that
+        /// the leader is still there once the write lands. On the VM, a
+        /// follower that turned heartbeats away along with batches started
+        /// an election and bumped the term (#2888).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_full_of_batches_still_takes_a_heartbeat() {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (_node, address) = stuck_follower(&shutdown).await;
+            let first = tokio::spawn(send_append(address, Duration::from_secs(30)));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Fill the gate with batches, and one more that's turned away.
+            let mut batches = Vec::new();
+            for _ in 0..crate::council::append_gate::APPENDS_IN_RAFT {
+                batches.push(tokio::spawn(send_append(address, Duration::from_secs(1))));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let heartbeat = send_frame(address, heartbeat_frame(), Duration::from_secs(1)).await;
+            assert_eq!(
+                heartbeat,
+                Fate::Held,
+                "a heartbeat must wait for Raft, not be turned away"
+            );
+            let fates: Vec<Fate> = futures_util::future::join_all(batches)
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                fates.contains(&Fate::Refused),
+                "the batches past the gate's limit must still be turned away: {fates:?}"
+            );
+            assert_eq!(first.await.unwrap(), Fate::Answered);
+            shutdown.cancel();
+        }
+
+        /// A council member serving Raft in plaintext on a loopback port.
+        async fn serving_member(
+            id: u64,
+            store: MemLogStore,
+            shutdown: &tokio_util::sync::CancellationToken,
+        ) -> (CouncilNode, CouncilNodeInfo) {
+            let node = CouncilNode::new(
+                id,
+                CouncilConfig::default(),
+                TcpRaftNetworkFactory::new(id),
+                store,
+                CouncilStateMachine::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = CouncilNodeInfo {
+                addr: listener.local_addr().unwrap(),
+                name: format!("n{id}"),
+            };
+            let raft = node.raft().clone();
+            let serving = shutdown.clone();
+            tokio::spawn(async move {
+                serve_raft_rpc(listener, raft, serving, None, RecoveryFence::serving(0)).await;
+            });
+            (node, info)
+        }
+
+        /// The leader's term and who each node thinks leads, copied out of
+        /// the metrics in one statement each.
+        fn terms_and_leaders(nodes: &[&CouncilNode]) -> Vec<(u64, Option<u64>)> {
+            nodes
+                .iter()
+                .map(|node| {
+                    let metrics = node.metrics();
+                    let view = metrics.borrow();
+                    (view.current_term, view.current_leader)
+                })
+                .collect()
+        }
+
+        /// The gate turns away the leader's heartbeats too, since they're
+        /// appends with no entries. A follower that hears nothing for an
+        /// election timeout starts an election, and without pre-vote its
+        /// higher term unseats a healthy leader. This pins that a follower
+        /// whose appends are being turned away, while its log writes take
+        /// longer than the election timeout, never bumps the term (#2888).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_turning_appends_away_starts_no_election() {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (leader, leader_info) = serving_member(1, MemLogStore::new(), &shutdown).await;
+            let slow = MemLogStore::new();
+            let (follower, follower_info) = serving_member(2, slow.clone(), &shutdown).await;
+            leader
+                .initialize([(1, leader_info)].into_iter().collect())
+                .await
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while terms_and_leaders(&[&leader])[0].1 != Some(1) {
+                assert!(Instant::now() < deadline, "node 1 never led");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            leader.add_learner(2, follower_info).await.unwrap();
+            leader
+                .change_membership([1, 2].into_iter().collect())
+                .await
+                .unwrap();
+            let settled = terms_and_leaders(&[&leader, &follower]);
+            let term = settled[0].0;
+            assert_eq!(settled, vec![(term, Some(1)), (term, Some(1))]);
+
+            // Each entry now takes 1.5 s to write, longer than the 1-2 s
+            // election timeout, and the leader keeps writing, so the
+            // follower's Raft stays busy and the gate turns appends away.
+            slow.slow_entry_writes(Duration::from_millis(1500));
+            let writer = {
+                let leader = leader.raft().clone();
+                tokio::spawn(async move {
+                    for index in 0..40 {
+                        let request = RaftRequest::ConfigSet {
+                            key: format!("k{index}"),
+                            value: "v".into(),
+                        };
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            leader.client_write(request),
+                        )
+                        .await;
+                    }
+                })
+            };
+            let watched = Instant::now();
+            while watched.elapsed() < Duration::from_secs(10) {
+                assert_eq!(
+                    terms_and_leaders(&[&leader, &follower]),
+                    vec![(term, Some(1)), (term, Some(1))],
+                    "the term or the leader moved {:?} into the stall",
+                    watched.elapsed()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            writer.abort();
+            shutdown.cancel();
+        }
     }
 }

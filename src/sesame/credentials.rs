@@ -20,7 +20,7 @@ impl ValidatedIdentity {
         let identity = validate_identity(identity)
             .map_err(|error| MtlsError::InvalidCert(error.to_string()))?;
         let (chain, key) = super::mtls::identity_chain_and_key(&identity)?;
-        let key = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+        let key = CertifiedKey::from_der(chain, key, &crate::tls_provider::ring())
             .map_err(|error| MtlsError::ConfigFailed(error.to_string()))?;
         Ok(Self {
             identity: Arc::new(identity),
@@ -298,12 +298,8 @@ mod tests {
         expired.certificate_der = params.signed_by(&key, &issuer).unwrap().der().to_vec();
         expired.private_key_der = key.serialize_der();
         let (chain, private_key) = super::super::mtls::identity_chain_and_key(&expired).unwrap();
-        let expired_key = CertifiedKey::from_der(
-            chain,
-            private_key,
-            &rustls::crypto::ring::default_provider(),
-        )
-        .unwrap();
+        let expired_key =
+            CertifiedKey::from_der(chain, private_key, &crate::tls_provider::ring()).unwrap();
 
         let server = super::super::mtls::build_api_server_config(
             &server_identity,
