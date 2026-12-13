@@ -186,6 +186,36 @@ impl LeaderLink for HttpLeaderLink {
     }
 }
 
+/// An agent loop turn that has run this long makes the node's ingress
+/// unready, so its failover addresses move (#2109). Ten times the loop's
+/// one-second turn budget: slow turns of a second or two happen on a busy
+/// node and shouldn't move an address, a loop wedged for ten seconds has
+/// stopped following the cluster.
+pub const STALLED_LOOP_UNREADY: Duration = Duration::from_secs(10);
+
+/// A readiness check for [`HolderSettings::unready`]: the reason, while
+/// the agent loop's turn in progress has run longer than `after`.
+pub fn stalled_loop_check(
+    heartbeat: Arc<crate::bun::loop_watchdog::LoopHeartbeat>,
+    after: Duration,
+) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+    Arc::new(move || {
+        let turn = heartbeat.current()?;
+        let ran = Duration::from_millis(heartbeat.now_ms().saturating_sub(turn.started_ms));
+        if ran <= after {
+            return None;
+        }
+        let what = match turn.detail {
+            Some(detail) => format!("{} ({detail})", turn.branch.label()),
+            None => turn.branch.label().to_string(),
+        };
+        Some(format!(
+            "the agent loop has been stuck in {what} for {} s",
+            ran.as_secs()
+        ))
+    })
+}
+
 /// What the holder loop needs to know about its node.
 #[derive(Clone)]
 pub struct HolderSettings {
@@ -1131,6 +1161,24 @@ mod tests {
             !*drain.subscribe().borrow(),
             "still draining after the handover"
         );
+    }
+
+    /// #2109: an agent loop wedged in one turn stops the node routing new
+    /// deploys, so its ingress counts as unready and its addresses move.
+    /// A turn within the limit, or no turn at all, is healthy.
+    #[test]
+    fn a_stalled_agent_loop_makes_the_ingress_unready() {
+        let heartbeat = Arc::new(crate::bun::loop_watchdog::LoopHeartbeat::new());
+        let check = stalled_loop_check(Arc::clone(&heartbeat), Duration::from_millis(50));
+        assert_eq!(check(), None, "unready with no turn in progress");
+        heartbeat.begin(crate::bun::loop_meter::LoopBranch::Command, Some("deploy"));
+        assert_eq!(check(), None, "unready as soon as a turn began");
+        std::thread::sleep(Duration::from_millis(80));
+        let detail = check().expect("a stalled turn left the ingress ready");
+        assert!(detail.contains("agent loop"), "{detail}");
+        assert!(detail.contains("deploy"), "{detail}");
+        heartbeat.finish();
+        assert_eq!(check(), None, "still unready after the turn finished");
     }
 
     #[tokio::test]

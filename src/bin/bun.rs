@@ -2622,9 +2622,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 reliaburger::meat::NodeId(node_name.clone()),
             );
             settings.address_interface = config.ingress.address_interface.clone();
+            // A stalled agent loop counts too: it has stopped following
+            // the cluster.
+            let loop_stalled = reliaburger::bun::addresses::stalled_loop_check(
+                loop_meter.heartbeat(),
+                reliaburger::bun::addresses::STALLED_LOOP_UNREADY,
+            );
             settings.unready = Arc::new(move || {
                 (view_lease.is_enforced() && !view_lease.is_valid())
                     .then(|| "this node's view of the cluster has lapsed".to_string())
+                    .or_else(|| loop_stalled())
             });
             settings.in_flight = bound.in_flight();
             settings.connection_drain = Some(bound.connection_drain());
