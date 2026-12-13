@@ -1,0 +1,15 @@
+# web v2, pinned to gym-1: apps/web-v2-crashes.toml line for line, with
+# web-v1-pinned.toml's placement, so the crash loop stays on gym-1.
+
+[app.web]
+script = """
+echo "web v2: starting"
+sleep 5
+echo "web v2: fatal: DATABASE_URL is not set" >&2
+exit 1
+"""
+port = @APP_PORT@
+env = { VERSION = "v2" }
+
+[app.web.placement]
+required = ["gym_node=gym-1"]

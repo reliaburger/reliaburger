@@ -17,11 +17,23 @@
 #                             (no VMs)
 #   lab.sh create             create and start the three VMs, and import the
 #                             images every node needs
-#   lab.sh reset --nodes N    a fresh k3s on the first N VMs (1 to 3): what
+#   lab.sh reset --nodes N [--chaos-mesh] [--prometheus]
+#                             a fresh k3s on the first N VMs (1 to 3): what
 #                             the gym runs before every run, as the
-#                             Reliaburger side starts a fresh cluster
+#                             Reliaburger side starts a fresh cluster. Each
+#                             flag installs that add-on offline (below)
+#   lab.sh status             the VMs, the k3s nodes and the add-ons
 #   lab.sh versions           what the lab runs, for the record
 #   lab.sh delete             delete the three VMs
+#
+# The add-ons are design 2 of the chaos scenarios' headline k3s lab (#1679):
+# Chaos Mesh and Prometheus, pinned in versions.env, each installed from its
+# Helm chart through k3s's own HelmChart support (no `helm` binary), with
+# images `create` pulled once. Chaos Mesh injects only into namespaces
+# annotated chaos-mesh.org/inject=enabled. Prometheus scrapes annotated pods
+# and each kubelet's cAdvisor, and its read-only HTTP API is forwarded to
+# http://127.0.0.1:19090 (19090 + N - 1 for instance N). A lab created
+# before the add-ons existed needs `delete` and `create` for that port.
 #
 # GYM_LAB_DRY_RUN=1 prints each command instead of running it, which is how
 # the portable tests check the steps without a VM. Nothing here touches a VM
@@ -46,9 +58,11 @@ esac
 if [ "$INSTANCE" = 1 ]; then
     PREFIX=${GYM_LAB_PREFIX:-gymk8s}
     GYM_IMAGE_TAR=$GYM_K8S_HOME/k3s/gym-image.tar
+    ADDON_TAR=$GYM_K8S_HOME/k3s/addon-images.tar
 else
     PREFIX=${GYM_LAB_PREFIX:-gymk8s-$INSTANCE}
     GYM_IMAGE_TAR=$GYM_K8S_HOME/k3s/gym-image-$INSTANCE.tar
+    ADDON_TAR=$GYM_K8S_HOME/k3s/addon-images-$INSTANCE.tar
 fi
 # A plain lowercase name, so it can't smuggle a shell word into a command or
 # name the shared reliaburger-* development VMs.
@@ -58,10 +72,22 @@ esac
 SERVER=$PREFIX-1
 VMS=("$PREFIX-1" "$PREFIX-2" "$PREFIX-3")
 API_PORT=$((16443 + INSTANCE - 1))
+PROMETHEUS_PORT=$((19090 + INSTANCE - 1))
+# gym-shop's archive (versions.env), loaded at every reset when it's there.
+SHOP_TAR=${GYM_SHOP_IMAGE_TAR:-$HOME/github/rb-wt/gym-shop/gym-shop.tar}
+CHAOS_MESH_CHART=chaos-mesh-$CHAOS_MESH_VERSION.tgz
+PROMETHEUS_CHART=prometheus-$PROMETHEUS_CHART_VERSION.tgz
+# The add-ons' images, which the charts' values above name.
+CHAOS_MESH_IMAGES="cr.chaos-mesh.dev/chaos-mesh/chaos-mesh:v$CHAOS_MESH_VERSION cr.chaos-mesh.dev/chaos-mesh/chaos-daemon:v$CHAOS_MESH_VERSION"
+PROMETHEUS_IMAGES="quay.io/prometheus/prometheus:$PROMETHEUS_VERSION"
 # The kubelet's grace before the node controller marks a silent node
 # NotReady, set rather than left to the default, so the partition
 # scenario's settle (70 s) is long enough on any k3s.
 GRACE=50s
+# Which add-ons this reset installs (reset's flags); create's own reset, none.
+WANT_CHAOS_MESH=""
+WANT_PROMETHEUS=""
+WANT_ADDONS=""
 
 say() { echo "lab: $*" >&2; }
 die() { echo "lab: $*" >&2; exit 1; }
@@ -123,6 +149,17 @@ check_sum() {
     [ "$want" = "$got" ] || die "$file: sha256 $got, expected $want"
 }
 
+check_pinned() {
+    local file=$1 want=$2 got
+    if [ -n "$DRY_RUN" ]; then
+        printf '+ check %s against sha256 %s\n' "$file" "$want"
+        return 0
+    fi
+    got=$(sha256_of "$file")
+    [ "$want" = "$got" ] || die "$file: sha256 $got, expected $want (versions.env)"
+    record_sum "$file"
+}
+
 record_sum() {
     [ -n "$DRY_RUN" ] && return 0
     printf '%s  %s\n' "$(sha256_of "$1")" "$(basename "$1")" >> "$GYM_K8S_HOME/SHA256SUMS"
@@ -166,6 +203,14 @@ command_tools() {
     record_sum "$bin/kubernetes-mcp-server"
 
     run chmod 0755 "$bin/kubectl" "$bin/kubernetes-mcp-server"
+
+    # The add-ons' charts, checked against the digests versions.env pins.
+    run mkdir -p "$GYM_K8S_HOME/charts"
+    download "https://charts.chaos-mesh.org/$CHAOS_MESH_CHART" "$GYM_K8S_HOME/charts/$CHAOS_MESH_CHART"
+    download "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-$PROMETHEUS_CHART_VERSION/$PROMETHEUS_CHART" \
+        "$GYM_K8S_HOME/charts/$PROMETHEUS_CHART"
+    check_pinned "$GYM_K8S_HOME/charts/$CHAOS_MESH_CHART" "$CHAOS_MESH_CHART_SHA256"
+    check_pinned "$GYM_K8S_HOME/charts/$PROMETHEUS_CHART" "$PROMETHEUS_CHART_SHA256"
     say "tools in $bin; digests in $GYM_K8S_HOME/SHA256SUMS"
 }
 
@@ -176,7 +221,7 @@ command_create() {
     for vm in "${VMS[@]}"; do
         if [ "$vm" = "$SERVER" ]; then
             run "$LIMACTL" create --name "$vm" --tty=false \
-                --set ".portForwards = [{\"guestPort\": 6443, \"hostIP\": \"127.0.0.1\", \"hostPort\": $API_PORT}] + .portForwards" \
+                --set ".portForwards = [{\"guestPort\": 6443, \"hostIP\": \"127.0.0.1\", \"hostPort\": $API_PORT}, {\"guestPort\": 9090, \"hostIP\": \"127.0.0.1\", \"hostPort\": $PROMETHEUS_PORT}] + .portForwards" \
                 "$here/lima.yaml"
         else
             run "$LIMACTL" create --name "$vm" --tty=false "$here/lima.yaml"
@@ -203,7 +248,23 @@ command_create() {
         run "$LIMACTL" copy "$GYM_IMAGE_TAR" "$vm:/tmp/gym-image.tar"
         on "$vm" "install -m 0644 /tmp/gym-image.tar /opt/gym/images/gym-image.tar"
     done
-    say "created ${VMS[*]}; the API server is at https://127.0.0.1:$API_PORT"
+    # The add-ons' charts and images, kept apart from /opt/gym/images so a
+    # reset without them imports nothing more than before.
+    run "$LIMACTL" copy "$GYM_K8S_HOME/charts/$CHAOS_MESH_CHART" "$SERVER:/tmp/$CHAOS_MESH_CHART"
+    run "$LIMACTL" copy "$GYM_K8S_HOME/charts/$PROMETHEUS_CHART" "$SERVER:/tmp/$PROMETHEUS_CHART"
+    run "$LIMACTL" copy "$here/addons/chaos-mesh-values.yaml" "$SERVER:/tmp/chaos-mesh-values.yaml"
+    run "$LIMACTL" copy "$here/addons/prometheus-values.yaml" "$SERVER:/tmp/prometheus-values.yaml"
+    on "$SERVER" "install -d /opt/gym/charts /opt/gym/addons && \
+        install -m 0644 /tmp/$CHAOS_MESH_CHART /tmp/$PROMETHEUS_CHART /tmp/chaos-mesh-values.yaml \
+            /tmp/prometheus-values.yaml /opt/gym/charts/ && \
+        for image in $CHAOS_MESH_IMAGES $PROMETHEUS_IMAGES; do k3s ctr images pull \$image >/dev/null; done && \
+        k3s ctr images export /opt/gym/addons/addon-images.tar $CHAOS_MESH_IMAGES $PROMETHEUS_IMAGES"
+    run "$LIMACTL" copy "$SERVER:/opt/gym/addons/addon-images.tar" "$ADDON_TAR"
+    for vm in "${VMS[@]:1}"; do
+        run "$LIMACTL" copy "$ADDON_TAR" "$vm:/tmp/addon-images.tar"
+        on "$vm" "install -d /opt/gym/addons && install -m 0644 /tmp/addon-images.tar /opt/gym/addons/"
+    done
+    say "created ${VMS[*]}; the API server is at https://127.0.0.1:$API_PORT, Prometheus (reset --prometheus) at http://127.0.0.1:$PROMETHEUS_PORT"
 }
 
 address_of() {
@@ -227,9 +288,83 @@ uninstall() {
 keep_binary() {
     on "$1" "test -x /opt/gym/k3s || install -m 0755 /usr/local/bin/k3s /opt/gym/k3s"
 }
+PUSH_IMAGE=$here/../rb-lab/push_image.py
+
+# Refuse a gym-shop archive that isn't the pinned build (versions.env).
+check_shop_digest() {
+    local got
+    if [ -n "$DRY_RUN" ]; then
+        printf '+ check %s is %s\n' "$SHOP_TAR" "$GYM_SHOP_IMAGE_DIGEST"
+        return 0
+    fi
+    got=$(python3 "$PUSH_IMAGE" --digest "$SHOP_TAR" linux/arm64)
+    [ "$got" = "$GYM_SHOP_IMAGE_DIGEST" ] || die "$SHOP_TAR holds $got, not the pinned $GYM_SHOP_IMAGE_DIGEST"
+}
+
+# gym-shop into a node's image directory, so k3s imports it at start with the
+# rest. A reset without the archive leaves it out, and says so.
+shop_image_in() {
+    if [ ! -s "$SHOP_TAR" ] && [ -z "$DRY_RUN" ]; then
+        say "no gym-shop archive at $SHOP_TAR: the shop scenarios can't run on this reset"
+        on "$1" "rm -f /opt/gym/images/gym-shop.tar"
+        return 0
+    fi
+    check_shop_digest
+    run "$LIMACTL" copy "$SHOP_TAR" "$1:/tmp/gym-shop.tar"
+    on "$1" "install -m 0644 /tmp/gym-shop.tar /opt/gym/images/gym-shop.tar && rm -f /tmp/gym-shop.tar"
+}
 
 images_in() {
-    on "$1" "install -d /var/lib/rancher/k3s/agent/images && cp /opt/gym/images/* /var/lib/rancher/k3s/agent/images/"
+    local addons=""
+    [ -z "$WANT_ADDONS" ] || addons=" && cp /opt/gym/addons/addon-images.tar /var/lib/rancher/k3s/agent/images/"
+    on "$1" "install -d /var/lib/rancher/k3s/agent/images && cp /opt/gym/images/* /var/lib/rancher/k3s/agent/images/$addons"
+}
+
+# A HelmChart manifest for k3s's helm controller, the chart inline
+# (https://docs.k3s.io/add-ons/helm), written where k3s applies manifests.
+helm_chart() {
+    local name=$1 namespace=$2 chart=$3 values=$4
+    on "$SERVER" "{ printf 'apiVersion: helm.cattle.io/v1\nkind: HelmChart\nmetadata:\n  name: %s\n  namespace: kube-system\nspec:\n  targetNamespace: %s\n  createNamespace: true\n  chartContent: %s\n  valuesContent: |-\n' \
+        $name $namespace \$(base64 -w0 /opt/gym/charts/$chart); sed 's/^/    /' /opt/gym/charts/$values; } \
+        > /var/lib/rancher/k3s/server/manifests/gym-$name.yaml"
+}
+
+# Wait for a workload the helm controller's install job creates.
+wait_rollout() {
+    local namespace=$1 kind_name=$2
+    on "$SERVER" "for _ in \$(seq 150); do k3s kubectl -n $namespace get $kind_name >/dev/null 2>&1 && break; sleep 2; done; \
+        k3s kubectl -n $namespace rollout status $kind_name --timeout=300s"
+}
+
+install_addons() {
+    local started=$SECONDS
+    if [ -n "$WANT_CHAOS_MESH" ]; then
+        helm_chart chaos-mesh chaos-mesh "$CHAOS_MESH_CHART" chaos-mesh-values.yaml
+    fi
+    if [ -n "$WANT_PROMETHEUS" ]; then
+        helm_chart prometheus monitoring "$PROMETHEUS_CHART" prometheus-values.yaml
+    fi
+    if [ -n "$WANT_CHAOS_MESH" ]; then
+        wait_rollout chaos-mesh deployment/chaos-controller-manager
+        wait_rollout chaos-mesh daemonset/chaos-daemon
+    fi
+    if [ -n "$WANT_PROMETHEUS" ]; then
+        wait_rollout monitoring deployment/prometheus-server
+        # The forward is what the agent uses, so wait for it, not the pod.
+        if [ -z "$DRY_RUN" ]; then
+            local ready=""
+            for _ in $(seq 60); do
+                if curl -fsS --max-time 2 "http://127.0.0.1:$PROMETHEUS_PORT/-/ready" >/dev/null 2>&1; then
+                    ready=yes; break
+                fi
+                sleep 2
+            done
+            [ -n "$ready" ] || die "Prometheus isn't ready at http://127.0.0.1:$PROMETHEUS_PORT"
+        else
+            printf '+ wait for http://127.0.0.1:%s/-/ready\n' "$PROMETHEUS_PORT"
+        fi
+    fi
+    [ -n "$DRY_RUN" ] || say "add-ons:${WANT_CHAOS_MESH:+ chaos-mesh $CHAOS_MESH_VERSION}${WANT_PROMETHEUS:+ prometheus $PROMETHEUS_VERSION} ready in $((SECONDS - started)) s"
 }
 
 command_reset_nodes() {
@@ -238,6 +373,7 @@ command_reset_nodes() {
     for vm in "${VMS[@]}"; do keep_binary "$vm"; uninstall "$vm"; done
     server_ip=$(address_of "$SERVER")
     iface=$(interface_of "$SERVER")
+    shop_image_in "$SERVER"
     images_in "$SERVER"
     on "$SERVER" "INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION='$K3S_VERSION' \
         K3S_TOKEN=\$(cat /etc/gym/token 2>/dev/null || echo gym-lab) \
@@ -254,6 +390,7 @@ command_reset_nodes() {
         vm=$PREFIX-$i
         ip=$(address_of "$vm")
         iface=$(interface_of "$vm")
+        shop_image_in "$vm"
         images_in "$vm"
         on "$vm" "INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION='$K3S_VERSION' \
             K3S_URL=https://$server_ip:6443 K3S_TOKEN='$(capture '<token>' "$LIMACTL" shell "$SERVER" sudo cat /etc/gym/token 2>/dev/null || echo gym-lab)' \
@@ -268,7 +405,26 @@ command_reset_nodes() {
         k3s kubectl -n kube-system rollout status deployment/coredns --timeout=180s"
     run "$LIMACTL" copy "$here/rbac.yaml" "$SERVER:/tmp/gym-rbac.yaml"
     on "$SERVER" "k3s kubectl apply -f /tmp/gym-rbac.yaml"
+    [ -z "$WANT_ADDONS" ] || install_addons
     say "k3s $K3S_VERSION on $nodes node(s)"
+}
+
+command_status() {
+    local vm state
+    for vm in "${VMS[@]}"; do
+        state=$(capture "<status of $vm>" "$LIMACTL" list --format '{{.Status}}' "$vm" 2>/dev/null || true)
+        echo "$vm: ${state:-absent}"
+    done
+    echo "api server: https://127.0.0.1:$API_PORT"
+    on "$SERVER" "k3s kubectl get nodes -o wide 2>/dev/null || echo 'k3s: not running'; \
+        k3s kubectl -n kube-system get helmcharts.helm.cattle.io 2>/dev/null | grep -E '^(NAME|chaos-mesh|prometheus) ' || echo 'add-ons: none'" || true
+    if [ -n "$DRY_RUN" ]; then
+        printf '+ curl http://127.0.0.1:%s/-/ready\n' "$PROMETHEUS_PORT"
+    elif curl -fsS --max-time 2 "http://127.0.0.1:$PROMETHEUS_PORT/-/ready" >/dev/null 2>&1; then
+        echo "prometheus: ready at http://127.0.0.1:$PROMETHEUS_PORT"
+    else
+        echo "prometheus: not answering at http://127.0.0.1:$PROMETHEUS_PORT"
+    fi
 }
 
 command_versions() {
@@ -277,6 +433,8 @@ command_versions() {
     echo "lima: $(capture "<limactl --version>" "$LIMACTL" --version)"
     echo "image: $GYM_IMAGE"
     echo "kubernetes-mcp-server: $KUBERNETES_MCP_SERVER_VERSION"
+    echo "chaos-mesh: $CHAOS_MESH_VERSION (chart sha256 $CHAOS_MESH_CHART_SHA256)"
+    echo "prometheus: $PROMETHEUS_VERSION (chart $PROMETHEUS_CHART_VERSION, sha256 $PROMETHEUS_CHART_SHA256)"
     if [ -s "$GYM_K8S_HOME/SHA256SUMS" ]; then sed 's/^/sha256: /' "$GYM_K8S_HOME/SHA256SUMS"; fi
 }
 
@@ -289,9 +447,20 @@ case "${1:-}" in
     tools) command_tools ;;
     create) command_create ;;
     reset)
-        [ "${2:-}" = --nodes ] || die "usage: lab.sh reset --nodes N"
-        command_reset_nodes "${3:-}" ;;
+        [ "${2:-}" = --nodes ] || die "usage: lab.sh reset --nodes N [--chaos-mesh] [--prometheus]"
+        nodes=${3:-}
+        shift 3 || true
+        for flag in "$@"; do
+            case "$flag" in
+                --chaos-mesh) WANT_CHAOS_MESH=yes ;;
+                --prometheus) WANT_PROMETHEUS=yes ;;
+                *) die "unknown reset option $flag" ;;
+            esac
+        done
+        WANT_ADDONS=$WANT_CHAOS_MESH$WANT_PROMETHEUS
+        command_reset_nodes "$nodes" ;;
+    status) command_status ;;
     versions) command_versions ;;
     delete) command_delete ;;
-    *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

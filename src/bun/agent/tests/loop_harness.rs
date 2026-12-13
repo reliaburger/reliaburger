@@ -5159,7 +5159,7 @@ impl VerifyingUpgrade {
 
     fn committed_history(&self) -> usize {
         self.manager
-            .status()
+            .status_blocking()
             .history
             .iter()
             .filter(|entry| entry.outcome == crate::upgrade::types::UpgradeOutcome::Committed)

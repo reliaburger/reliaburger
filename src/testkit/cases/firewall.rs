@@ -71,10 +71,13 @@ enum Outcome {
 
 impl Outcome {
     /// Classify a probe's output: `wget`'s own lines, then `REACHED` or
-    /// `BLOCKED` from the probe script.
+    /// `BLOCKED` from the probe script. The script puts the marker on its
+    /// own line, but a page without a trailing newline (the test fixture's
+    /// is one) would still glue an older script's marker to it, so a last
+    /// line that ends in `REACHED` counts (#2910).
     fn of(output: &str) -> Self {
         let last = output.lines().map(str::trim).rfind(|line| !line.is_empty());
-        if last == Some("REACHED") {
+        if last.is_some_and(|line| line.ends_with("REACHED")) {
             Outcome::Reached
         } else if output.contains("Operation not permitted") {
             Outcome::Denied
@@ -167,7 +170,7 @@ async fn probe_on(
     port: u16,
 ) -> Result<Probe, String> {
     let script = format!(
-        "wget -q -O- -T 3 http://{vip}:{port}/hostname 2>&1 && echo REACHED || echo BLOCKED"
+        "wget -q -O- -T 3 http://{vip}:{port}/hostname 2>&1 && echo && echo REACHED || echo BLOCKED"
     );
     let out = from
         .exec_on_node(
@@ -701,6 +704,30 @@ mod tests {
         assert_eq!(Outcome::of(""), Outcome::Other);
         // Only the script's last line says the fetch worked.
         assert_eq!(Outcome::of("REACHED\nBLOCKED\n"), Outcome::Other);
+    }
+
+    /// #2910: the fixture's page has no trailing newline, so the marker
+    /// can share its line. What the probe printed against the real page
+    /// counts as reached, both as the script now prints it and as it did.
+    #[test]
+    fn a_probe_of_the_real_fixture_page_reads_as_reached() {
+        use crate::testkit::context::HTTP_PAGE;
+        assert!(
+            !HTTP_PAGE.ends_with('\n'),
+            "the page gained a newline: {HTTP_PAGE:?}"
+        );
+        assert_eq!(
+            Outcome::of(&format!("{HTTP_PAGE}\nREACHED\n")),
+            Outcome::Reached
+        );
+        assert_eq!(
+            Outcome::of(&format!("{HTTP_PAGE}REACHED\n")),
+            Outcome::Reached
+        );
+        assert_eq!(
+            Outcome::of(&format!("{HTTP_PAGE}\nBLOCKED\n")),
+            Outcome::Other
+        );
     }
 
     /// #2886: a refusal is the caller's node not routing the backend yet,
