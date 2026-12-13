@@ -163,8 +163,9 @@ A failure carries `error` instead of `data`:
 `code` is one of a fixed list: `usage`, `no_endpoint`, `unreachable`, `dns`,
 `tls_untrusted`, `timeout`, `unauthenticated`, `forbidden`, `not_found`,
 `conflict`, `api`, `source_mismatch`, `build_failed`, `unsupported_platform`,
-`internal`, `lease_held`, `stale`, `guardrail` and `command_not_found`
-(`relish exec`'s command isn't there; exit `127`). `status` is the HTTP status when the API answered with one,
+`internal`, `lease_held`, `stale`, `guardrail`, `command_not_found`
+(`relish exec`'s command isn't there; exit `127`) and `setup_stopped`
+(`relish setup --ssh` stopped; rerun it to resume). `status` is the HTTP status when the API answered with one,
 and `endpoint` the address `relish` dialled when the connection failed.
 `code` and `message` are always there; `endpoint`, `status` and `hint` only
 when they apply, and `error.lease`, the lease in the way, only with
@@ -1470,6 +1471,7 @@ packages:
   - btrfs-progs
   - nftables
   - curl
+  - buildah
 ```
 <!-- agent-cloud-init:end -->
 
@@ -1529,9 +1531,10 @@ the cluster is up, one JSON document to stdout: `nodes`, the `api` endpoint,
 the `app` address, the `context` file holding the admin credential (never the
 credential itself), `back_up` for a cluster over SSH, `root_backup` (the
 root CA key), `next`, `teardown` and `warnings`. Quote it; don't
-paraphrase. A warning means the `next` commands will fail until it's dealt
-with, and it says how, usually a firewall rule. If setup stops, rerun
-it: it resumes.
+paraphrase. Over SSH it's the envelope: those fields are in `data`, with
+`next` and `warnings` beside it. Each warning says what to fix: a firewall
+rule, Buildah for builds, or Pickle still copying (`wtf` warns until it's
+done). If setup stops, rerun it: it resumes.
 
 ### 5. Show them around
 

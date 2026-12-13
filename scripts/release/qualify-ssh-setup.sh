@@ -24,7 +24,7 @@
 #
 #   0. cloud-init finishes, and the user logs in by key with BatchMode and
 #      runs sudo without a password;
-#   1. stdout is one JSON document with the fields the playbook quotes, and
+#   1. stdout is one relish.agent envelope with the fields the playbook quotes, and
 #      its teardown is the `setup --ssh ... --remove --yes` command;
 #   5. each `next` command succeeds and the `app` address answers;
 #   6. the teardown command removes the cluster from every machine (#2574):
@@ -272,7 +272,8 @@ bun_pid() {
     ssh -p "$port" "$login@127.0.0.1" 'systemctl show -p MainPID --value reliaburger'
 }
 
-# 1. Setup. With -o json the report alone goes to stdout, progress to stderr.
+# 1. Setup. With -o json the relish.agent envelope alone goes to stdout, with
+# the report's facts as data, and progress to stderr.
 : >"$work/setup.log"
 if [[ $failed == yes ]]; then
     fail "setup --ssh" "not run: the machines weren't ready"
@@ -280,7 +281,7 @@ elif [[ $agent == yes ]]; then
     if RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.json" 2>"$work/setup.log"; then
         pass "setup --ssh -o json" "exit 0, in $(python3 "$here/agent_setup.py" get "$work/setup.json" seconds 2>/dev/null || echo '?') s"
         if problems=$(python3 "$here/agent_setup.py" check "$work/setup.json" --kind servers 2>&1); then
-            pass "the JSON report" "one document on stdout, with nodes (each with ssh), api, app, context, back_up, root_backup, next, teardown {kind: command, run: setup --ssh ... --remove --yes} and warnings"
+            pass "the JSON report" "one relish.agent/v2 envelope on stdout (command setup ssh, ok true), data with nodes (each with ssh), api, app, context, back_up, root_backup and teardown {kind: command, run: setup --ssh ... --remove --yes}, next (each with read_only) and warnings"
         else
             fail "the JSON report" "$(tr '\n' ';' <<<"$problems")"
         fi

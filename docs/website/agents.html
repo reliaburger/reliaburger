@@ -198,8 +198,9 @@ that is the answer, like <code>findings</code>, is there even when empty.</p>
 <p><code>code</code> is one of a fixed list: <code>usage</code>, <code>no_endpoint</code>, <code>unreachable</code>, <code>dns</code>,
 <code>tls_untrusted</code>, <code>timeout</code>, <code>unauthenticated</code>, <code>forbidden</code>, <code>not_found</code>,
 <code>conflict</code>, <code>api</code>, <code>source_mismatch</code>, <code>build_failed</code>, <code>unsupported_platform</code>,
-<code>internal</code>, <code>lease_held</code>, <code>stale</code>, <code>guardrail</code> and <code>command_not_found</code>
-(<code>relish exec</code>'s command isn't there; exit <code>127</code>). <code>status</code> is the HTTP status when the API answered with one,
+<code>internal</code>, <code>lease_held</code>, <code>stale</code>, <code>guardrail</code>, <code>command_not_found</code>
+(<code>relish exec</code>'s command isn't there; exit <code>127</code>) and <code>setup_stopped</code>
+(<code>relish setup --ssh</code> stopped; rerun it to resume). <code>status</code> is the HTTP status when the API answered with one,
 and <code>endpoint</code> the address <code>relish</code> dialled when the connection failed.
 <code>code</code> and <code>message</code> are always there; <code>endpoint</code>, <code>status</code> and <code>hint</code> only
 when they apply, and <code>error.lease</code>, the lease in the way, only with
@@ -1252,6 +1253,7 @@ packages:
   - btrfs-progs
   - nftables
   - curl
+  - buildah
 </code></pre>
 <p>It carries nothing secret: the provider and anything on the machine may
 read it. Setup makes each node's join
@@ -1296,9 +1298,10 @@ the cluster is up, one JSON document to stdout: <code>nodes</code>, the <code>ap
 the <code>app</code> address, the <code>context</code> file holding the admin credential (never the
 credential itself), <code>back_up</code> for a cluster over SSH, <code>root_backup</code> (the
 root CA key), <code>next</code>, <code>teardown</code> and <code>warnings</code>. Quote it; don't
-paraphrase. A warning means the <code>next</code> commands will fail until it's dealt
-with, and it says how, usually a firewall rule. If setup stops, rerun
-it: it resumes.</p>
+paraphrase. Over SSH it's the envelope: those fields are in <code>data</code>, with
+<code>next</code> and <code>warnings</code> beside it. Each warning says what to fix: a firewall
+rule, Buildah for builds, or Pickle still copying (<code>wtf</code> warns until it's
+done). If setup stops, rerun it: it resumes.</p>
 <h3>5. Show them around</h3>
 <p>Run <code>relish status</code>, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as

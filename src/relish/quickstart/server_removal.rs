@@ -330,17 +330,26 @@ pub async fn run(options: Options) -> Result<CommandOutcome, RelishError> {
             )
         }
     };
-    match options.output {
+    print_envelope(&envelope, options.output)?;
+    Ok(CommandOutcome::Exited(code))
+}
+
+/// Print an envelope as YAML for `yaml`, and pretty JSON otherwise.
+pub(super) fn print_envelope(
+    envelope: &serde_json::Value,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    match output {
         OutputFormat::Yaml => print!(
             "{}",
-            yaml_serde::to_string(&envelope).map_err(RelishError::SerialiseYaml)?
+            yaml_serde::to_string(envelope).map_err(RelishError::SerialiseYaml)?
         ),
         _ => println!(
             "{}",
-            serde_json::to_string_pretty(&envelope).map_err(RelishError::SerialiseJson)?
+            serde_json::to_string_pretty(envelope).map_err(RelishError::SerialiseJson)?
         ),
     }
-    Ok(CommandOutcome::Exited(code))
+    Ok(())
 }
 
 /// The envelope for an answer, as a JSON value so success and failure print

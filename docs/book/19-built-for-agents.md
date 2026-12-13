@@ -6438,7 +6438,8 @@ the order can't outlive the evidence for it (#2551).
 - `src/bin/relish.rs`'s refusal test now has the guided `setup` refusing JSON
   and `setup --quickstart` and `setup --ssh` taking it.
 - `tests/suite/cloud_init.rs` holds the snippet to the code it serves, since
-  nothing in CI boots it: the packages are exactly `server::PACKAGES`, the
+  nothing in CI boots it: the packages are exactly `server::PACKAGES` and
+  then `server::BUILD_PACKAGES`, the
   user it makes is the one the playbook's `setup --ssh` line logs in as, with
   passwordless `sudo` and no password login, it mentions no token or key
   file, and the install and setup lines beside it use flags the installer and
@@ -6459,8 +6460,9 @@ block, with only a throwaway key changed. Lima writes its own user-data, so
 the block can't be a VM's first boot. It goes in as a second cloud-init
 instance: a NoCloud seed with a new instance-id, and a real reboot. From
 then on the harness logs in only as the `reliaburger` user the block made.
-It runs `setup --ssh -o json`, checks that stdout is one document with every
-field the playbook quotes, runs each `next` command, and fetches the `app`.
+It runs `setup --ssh -o json`, checks that stdout is one `setup ssh`
+envelope with every field the playbook quotes and `read_only` on each
+`next` step, runs each `next` command, and fetches the `app`.
 Then it does what the report's `teardown` says: it runs `teardown.run`,
 checks every machine is clean before a reboot and again after one, and runs
 it a second time, which must find every machine already clean and no state

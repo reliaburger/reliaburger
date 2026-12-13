@@ -1,83 +1,95 @@
 ---
 source: src/relish/quickstart/report.rs
-expression: "format_output(&servers_report(None), OutputFormat::Json).unwrap()"
+expression: "serde_json::to_string_pretty(&json).unwrap()"
 ---
 {
-  "cluster": "servers",
-  "kind": "servers",
-  "version": "0.2.7",
-  "seconds": 187.25,
-  "stages": [
-    {
-      "stage": "host",
-      "seconds": 0.5,
-      "bytes": 0
+  "command": "setup ssh",
+  "data": {
+    "api": "https://10.0.0.1:9117",
+    "app": "http://10.0.0.1",
+    "back_up": "/home/me/.reliaburger/clusters/servers/security",
+    "cluster": "servers",
+    "context": "/home/me/.reliaburger/context.json",
+    "kind": "servers",
+    "nodes": [
+      {
+        "address": "10.0.0.1",
+        "name": "rb-servers-1",
+        "ssh": "ubuntu@10.0.0.1"
+      },
+      {
+        "address": "10.0.0.2",
+        "name": "rb-servers-2",
+        "ssh": "ubuntu@10.0.0.2"
+      },
+      {
+        "address": "10.0.0.3",
+        "name": "rb-servers-3",
+        "ssh": "ubuntu@10.0.0.3:2222"
+      }
+    ],
+    "root_backup": {
+      "backup": "/home/me/.reliaburger/clusters/servers/security/root-ca-backup.age",
+      "identity": "/home/me/.reliaburger/root-backup-keys/root-fedcba9876543210.age-identity"
     },
-    {
-      "stage": "download",
-      "seconds": 60.0,
-      "bytes": 629145600
+    "seconds": 187.25,
+    "stages": [
+      {
+        "bytes": 0,
+        "seconds": 0.5,
+        "stage": "host"
+      },
+      {
+        "bytes": 629145600,
+        "seconds": 60.0,
+        "stage": "download"
+      },
+      {
+        "bytes": 0,
+        "seconds": 50.0,
+        "stage": "boot"
+      },
+      {
+        "bytes": 0,
+        "seconds": 40.0,
+        "stage": "configure"
+      },
+      {
+        "bytes": 0,
+        "seconds": 36.25,
+        "stage": "verify"
+      }
+    ],
+    "state_directory": "/home/me/.reliaburger/clusters/servers",
+    "teardown": {
+      "kind": "command",
+      "run": "relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3:2222 --name servers --remove --yes"
     },
-    {
-      "stage": "boot",
-      "seconds": 50.0,
-      "bytes": 0
-    },
-    {
-      "stage": "configure",
-      "seconds": 40.0,
-      "bytes": 0
-    },
-    {
-      "stage": "verify",
-      "seconds": 36.25,
-      "bytes": 0
-    }
-  ],
-  "nodes": [
-    {
-      "name": "rb-servers-1",
-      "address": "10.0.0.1",
-      "ssh": "ubuntu@10.0.0.1"
-    },
-    {
-      "name": "rb-servers-2",
-      "address": "10.0.0.2",
-      "ssh": "ubuntu@10.0.0.2"
-    },
-    {
-      "name": "rb-servers-3",
-      "address": "10.0.0.3",
-      "ssh": "ubuntu@10.0.0.3:2222"
-    }
-  ],
-  "api": "https://10.0.0.1:9117",
-  "context": "/home/me/.reliaburger/context.json",
-  "app": "http://10.0.0.1",
-  "state_directory": "/home/me/.reliaburger/clusters/servers",
-  "timings_file": null,
-  "back_up": "/home/me/.reliaburger/clusters/servers/security",
-  "root_backup": {
-    "backup": "/home/me/.reliaburger/clusters/servers/security/root-ca-backup.age",
-    "identity": "/home/me/.reliaburger/root-backup-keys/root-fedcba9876543210.age-identity"
+    "timings_file": null,
+    "version": "0.2.7"
   },
   "next": [
     {
+      "read_only": true,
       "run": "relish status",
       "why": "every app and node"
     },
     {
+      "read_only": true,
       "run": "relish logs hello",
       "why": "the demo app's logs"
     },
     {
+      "read_only": true,
       "run": "relish wtf",
       "why": "anything that needs attention"
     }
   ],
-  "teardown": {
-    "kind": "command",
-    "run": "relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3:2222 --name servers --remove --yes"
+  "ok": true,
+  "relish": {
+    "version": "0.0.0"
   },
+  "schema": "relish.agent/v2",
+  "truncated": false,
   "warnings": []
 }

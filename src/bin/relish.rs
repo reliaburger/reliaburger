@@ -4356,31 +4356,21 @@ async fn main() -> ExitCode {
                 );
             }
             if let Some(machines) = ssh {
-                let run = async {
-                    let targets = reliaburger::relish::quickstart::ssh::parse_targets(&machines)?;
-                    let advertise = advertise
-                        .iter()
-                        .flat_map(|list| list.split(','))
-                        .map(str::parse)
-                        .collect::<Result<Vec<std::net::Ipv4Addr>, _>>()?;
-                    reliaburger::relish::quickstart::server_runner::run(
-                        reliaburger::relish::quickstart::server_runner::Options {
-                            name: name.unwrap_or_else(|| "servers".into()),
-                            targets,
-                            advertise,
-                            api_port: api_port.unwrap_or(19117),
-                            ingress_port: ingress_port.unwrap_or(18080),
-                            development_binaries,
-                            release_mirror,
-                            profile: profile.into(),
-                            output: cli.output,
-                        },
-                    )
-                    .await
-                };
-                run.await.map_err(|error: anyhow::Error| {
-                    reliaburger::relish::RelishError::InitFailed(format!("{error:#}"))
-                })
+                use reliaburger::relish::quickstart::server_runner;
+                return finish_outcome(
+                    server_runner::run_command(server_runner::Request {
+                        machines,
+                        advertise: advertise.into_iter().collect(),
+                        name: name.unwrap_or_else(|| "servers".into()),
+                        api_port: api_port.unwrap_or(19117),
+                        ingress_port: ingress_port.unwrap_or(18080),
+                        development_binaries,
+                        release_mirror,
+                        profile: profile.into(),
+                        output: cli.output,
+                    })
+                    .await,
+                );
             } else if quickstart {
                 reliaburger::relish::quickstart::runner::run(
                     reliaburger::relish::quickstart::runner::Options {

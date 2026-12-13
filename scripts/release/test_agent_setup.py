@@ -55,6 +55,24 @@ def servers_report(**changes):
     return report
 
 
+def servers_envelope(**changes):
+    """What `setup --ssh -o json` prints: the report's facts as `data`, its
+    `next` and `warnings` in the envelope (#2557)."""
+    report = servers_report(**changes)
+    next_steps = [dict(step, read_only=True) for step in report.pop("next") or []]
+    warnings = report.pop("warnings")
+    return {
+        "schema": "relish.agent/v2",
+        "command": "setup ssh",
+        "ok": True,
+        "relish": {"version": "0.4.0"},
+        "data": report,
+        "truncated": False,
+        "next": next_steps,
+        "warnings": warnings,
+    }
+
+
 def laptop_report(**changes):
     report = servers_report(
         cluster="quickstart",
@@ -105,19 +123,19 @@ class CloudInitTests(unittest.TestCase):
 
 class ReportTests(unittest.TestCase):
     def test_a_complete_servers_report_passes(self):
-        self.assertEqual(problems(json.dumps(servers_report(), indent=2) + "\n", "servers"), [])
+        self.assertEqual(problems(json.dumps(servers_envelope(), indent=2) + "\n", "servers"), [])
 
     def test_a_complete_laptop_report_passes(self):
         self.assertEqual(problems(json.dumps(laptop_report()), "laptop"), [])
 
     def test_two_documents_on_stdout_fail(self):
-        text = json.dumps(servers_report()) + "\n" + json.dumps({"ok": True})
+        text = json.dumps(servers_envelope()) + "\n" + json.dumps({"ok": True})
         self.assertEqual(
             problems(text, "servers"), ["stdout holds more than one JSON document"]
         )
 
     def test_a_progress_line_on_stdout_fails(self):
-        text = "cluster servers ready in 300.0s\n" + json.dumps(servers_report())
+        text = "cluster servers ready in 300.0s\n" + json.dumps(servers_envelope())
         self.assertEqual(len(problems(text, "servers")), 1)
         self.assertIn("not one JSON document", problems(text, "servers")[0])
 
@@ -125,10 +143,10 @@ class ReportTests(unittest.TestCase):
         self.assertIn("not one JSON document", problems("", "servers")[0])
 
     def test_every_missing_field_is_named(self):
-        report = servers_report()
-        del report["root_backup"]
-        del report["teardown"]
-        found = problems(json.dumps(report), "servers")
+        envelope = servers_envelope()
+        del envelope["data"]["root_backup"]
+        del envelope["data"]["teardown"]
+        found = problems(json.dumps(envelope), "servers")
         self.assertIn("missing field root_backup", found)
         self.assertIn("missing field teardown", found)
 
@@ -143,7 +161,7 @@ class ReportTests(unittest.TestCase):
         nodes = [{"name": "node-1", "address": None, "ssh": None}]
         self.assertIn(
             "node 1 has no ssh destination",
-            problems(json.dumps(servers_report(nodes=nodes)), "servers"),
+            problems(json.dumps(servers_envelope(nodes=nodes)), "servers"),
         )
 
     def test_a_servers_teardown_must_be_the_remove_command(self):
@@ -153,7 +171,7 @@ class ReportTests(unittest.TestCase):
             {"kind": "command", "run": "relish local destroy --name servers --yes"},
             {"kind": "command", "run": "relish setup --ssh a,b --name other --remove --yes"},
         ]:
-            found = problems(json.dumps(servers_report(teardown=teardown)), "servers")
+            found = problems(json.dumps(servers_envelope(teardown=teardown)), "servers")
             self.assertEqual(len(found), 1, teardown)
 
     def test_a_laptop_teardown_must_be_the_destroy_command(self):
@@ -163,11 +181,41 @@ class ReportTests(unittest.TestCase):
         self.assertIn("local destroy --name quickstart --yes", found[0])
 
     def test_no_next_commands_fails(self):
-        self.assertIn("next lists no commands", problems(json.dumps(servers_report(next=[])), "servers"))
+        self.assertIn("next lists no commands", problems(json.dumps(servers_envelope(next=[])), "servers"))
 
-    def test_an_enveloped_report_fails(self):
-        text = json.dumps({"ok": True, "data": servers_report()})
-        self.assertIn("missing field nodes", problems(text, "servers"))
+    def test_a_bare_report_over_ssh_fails(self):
+        """Setup over SSH answers in the envelope the guide tells agents to
+        read, as its removal does (#2557, gap 3)."""
+        self.assertEqual(
+            problems(json.dumps(servers_report()), "servers"),
+            ["over SSH, stdout is not the relish.agent envelope"],
+        )
+
+    def test_a_next_step_without_read_only_fails(self):
+        envelope = servers_envelope()
+        del envelope["next"][0]["read_only"]
+        self.assertIn(
+            "next step 1 doesn't say whether it's read_only",
+            problems(json.dumps(envelope), "servers"),
+        )
+
+    def test_a_failure_envelope_over_ssh_names_its_code(self):
+        envelope = {
+            "schema": "relish.agent/v2",
+            "command": "setup ssh",
+            "ok": False,
+            "relish": {"version": "0.4.0"},
+            "error": {"code": "setup_stopped", "message": "a: apt-get failed"},
+        }
+        found = problems(json.dumps(envelope), "servers")
+        self.assertEqual(len(found), 1)
+        self.assertIn("setup_stopped", found[0])
+
+    def test_an_enveloped_laptop_report_fails(self):
+        text = json.dumps({"ok": True, "schema": "relish.agent/v2", "data": laptop_report()})
+        self.assertEqual(
+            problems(text, "laptop"), ["a laptop setup prints its report, not an envelope"]
+        )
 
 
 class CommandLineTests(unittest.TestCase):
@@ -184,15 +232,23 @@ class CommandLineTests(unittest.TestCase):
         return path
 
     def test_check_exits_1_and_names_each_problem(self):
-        path = self.write("setup.json", json.dumps(servers_report(next=[], warnings=None)))
+        path = self.write("setup.json", json.dumps(servers_envelope(next=[], warnings=None)))
         status, _, stderr = self.run_main("check", str(path), "--kind", "servers")
         self.assertEqual(status, 1)
         self.assertIn("next lists no commands", stderr)
         self.assertIn("warnings is not a list", stderr)
 
     def test_next_prints_one_command_a_line(self):
-        path = self.write("setup.json", json.dumps(servers_report()))
-        self.assertEqual(self.run_main("next", str(path)), (0, "relish status\nrelish wtf\n", ""))
+        for document in (servers_envelope(), laptop_report(next=servers_report()["next"])):
+            path = self.write("setup.json", json.dumps(document))
+            self.assertEqual(
+                self.run_main("next", str(path)), (0, "relish status\nrelish wtf\n", "")
+            )
+
+    def test_get_reads_the_envelopes_data(self):
+        path = self.write("setup.json", json.dumps(servers_envelope()))
+        self.assertEqual(self.run_main("get", str(path), "app")[1], "http://127.0.0.1\n")
+        self.assertEqual(self.run_main("get", str(path), "seconds")[1], "300.0\n")
 
     def test_get_prints_the_app_and_the_teardown_command(self):
         path = self.write("setup.json", json.dumps(laptop_report()))

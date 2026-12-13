@@ -22,7 +22,7 @@ pub struct Bootstrap {
 /// The only copy of the root CA's key, on the operator's machine, and the
 /// age identity that opens it, kept in another directory (#709). No node
 /// ever gets either.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct RootBackupFiles {
     /// The sealed backup, in the cluster's bootstrap directory.
     pub backup: PathBuf,

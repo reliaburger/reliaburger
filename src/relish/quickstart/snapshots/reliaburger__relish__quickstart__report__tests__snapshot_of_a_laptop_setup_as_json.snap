@@ -61,27 +61,31 @@ expression: "format_output(&laptop_report(), OutputFormat::Json).unwrap()"
     "backup": "/home/me/.reliaburger/clusters/laptop/security/root-ca-backup.age",
     "identity": "/home/me/.reliaburger/root-backup-keys/root-0123456789abcdef.age-identity"
   },
-  "next": [
-    {
-      "run": "relish manual tour",
-      "why": "the five-minute tour of this cluster"
-    },
-    {
-      "run": "relish status",
-      "why": "every app and node"
-    },
-    {
-      "run": "relish logs hello",
-      "why": "the demo app's logs"
-    },
-    {
-      "run": "relish local status --name laptop",
-      "why": "each VM and its API"
-    }
-  ],
   "teardown": {
     "kind": "command",
     "run": "relish local destroy --name laptop --yes"
   },
+  "next": [
+    {
+      "run": "relish manual tour",
+      "why": "the five-minute tour of this cluster",
+      "read_only": true
+    },
+    {
+      "run": "relish status",
+      "why": "every app and node",
+      "read_only": true
+    },
+    {
+      "run": "relish logs hello",
+      "why": "the demo app's logs",
+      "read_only": true
+    },
+    {
+      "run": "relish local status --name laptop",
+      "why": "each VM and its API",
+      "read_only": true
+    }
+  ],
   "warnings": []
 }

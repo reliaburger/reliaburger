@@ -30,6 +30,8 @@ use super::{
     state::{ClusterSpec, NodePhase, Operation},
 };
 use crate::relish::{
+    CommandOutcome, RelishError,
+    agent::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode},
     client::BunClient,
     local_context::LocalContext,
     output::{self, OutputFormat},
@@ -420,8 +422,10 @@ async fn prepare(
 
 /// Configure every machine, then prove the cluster runs a container.
 ///
-/// Returns what to tell the operator when this machine can't reach the API
-/// directly, which the rest of `relish` needs once setup's tunnels close.
+/// Returns the warnings for the report: what to tell the operator when this
+/// machine can't reach the API directly, which the rest of `relish` needs
+/// once setup's tunnels close, and Pickle still copying the demo's image
+/// when setup stopped waiting for it.
 async fn build(
     root: &Path,
     ssh: &Ssh,
@@ -430,7 +434,7 @@ async fn build(
     facts: &[Facts],
     binaries: &[(String, PathBuf, PathBuf)],
     progress: &Progress,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let setup = Setup::new(ssh, progress, operation, bootstrap, facts, binaries).await?;
     let spec = setup.spec.clone();
     let names: Vec<_> = operation
@@ -441,6 +445,7 @@ async fn build(
         .collect();
     let first = spec.ssh.first().context("no machines")?;
     let client = bootstrap.client(&setup.tunnel_endpoint(0))?;
+    let mut warnings = Vec::new();
     {
         // Peers enrol through the first node, so it must be ready first.
         let checkpoints = tokio::sync::Mutex::new(&mut *operation);
@@ -462,6 +467,10 @@ async fn build(
         }
         .await;
         demo_step.record(result)?;
+        let pickle_step = progress.step(Stage::Verify, "Pickle copies the demo's image");
+        let copied = wait_for_pickle(&client, spec.nodes, PICKLE_DEADLINE).await;
+        pickle_step.record(Ok::<_, anyhow::Error>(()))?;
+        warnings.extend(copied);
     }
     let context = machines_context(
         &operation.state.id,
@@ -473,14 +482,74 @@ async fn build(
     save_context(context, root.join("context.json")).await?;
     let direct = bootstrap.client(&endpoint)?;
     let reachable = tokio::time::timeout(Duration::from_secs(5), direct.node_version()).await;
-    if matches!(reachable, Ok(Ok(_))) {
-        return Ok(None);
+    if !matches!(reachable, Ok(Ok(_))) {
+        // First: until it's dealt with, nothing else in the report works.
+        warnings.insert(
+            0,
+            format!(
+                "the cluster is up, but relish on this machine can't reach its API at \
+                 {endpoint}, and every relish command needs it.\n{}",
+                unreachable_api_advice(first, spec.api_port, &bootstrap.directory, setup.operator)
+            ),
+        );
     }
-    Ok(Some(format!(
-        "the cluster is up, but relish on this machine can't reach its API at {endpoint}, \
-         and every relish command needs it.\n{}",
-        unreachable_api_advice(first, spec.api_port, &bootstrap.directory, setup.operator)
-    )))
+    Ok(warnings)
+}
+
+/// How long setup waits for Pickle to hold every layer of the demo's image
+/// on as many nodes as it should. The 0.3.6 session saw it settle within
+/// two minutes (#2557, gap 6).
+const PICKLE_DEADLINE: Duration = Duration::from_secs(180);
+
+/// Wait until every node's Pickle is ready, reachable and holds each layer
+/// it knows as often as it should, so `relish wtf` straight after setup
+/// doesn't report a registry that is only still copying (#2557, gap 6).
+///
+/// One node has nothing to copy to. A cluster that's still copying at
+/// `deadline` isn't broken, so that's a warning for the report, not a
+/// failed setup.
+async fn wait_for_pickle(client: &BunClient, nodes: usize, deadline: Duration) -> Option<String> {
+    if nodes < 2 {
+        return None;
+    }
+    let settled = tokio::time::timeout(deadline, async {
+        loop {
+            if let Ok(Ok(report)) =
+                tokio::time::timeout(Duration::from_secs(10), client.cluster_capabilities()).await
+                && pickle_settled(&report)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+    settled.err().map(|_| {
+        format!(
+            "Pickle was still copying the demo's image between nodes after {} s, so `relish wtf` \
+             may say \"Pickle is degraded\" until it finishes, usually within minutes",
+            deadline.as_secs()
+        )
+    })
+}
+
+/// Whether every node's Pickle is ready, reachable, and missing no copy it
+/// could make. A node whose registry is off has nothing to copy.
+fn pickle_settled(report: &crate::bun::capabilities::ClusterCapabilityReport) -> bool {
+    use crate::bun::capabilities::CollectedNodeCapability;
+    !report.nodes.is_empty()
+        && report.nodes.iter().all(|node| match node {
+            CollectedNodeCapability::Evidence { report, .. } if !report.registry => true,
+            CollectedNodeCapability::Evidence { report, .. } => {
+                report.placement.as_ref().is_some_and(|placement| {
+                    let registry = &placement.registry;
+                    registry.ready
+                        && registry.peer_reachable
+                        && (!registry.redundancy_possible || registry.under_replicated_layers == 0)
+                })
+            }
+            CollectedNodeCapability::Unknown { .. } => false,
+        })
 }
 
 /// The relish context for the cluster on `machines`: the first machine's
@@ -594,7 +663,8 @@ fn saved_operator(config: &Path) -> Option<Ipv4Addr> {
 }
 
 /// Check every machine, then configure them and prove the cluster works:
-/// everything `relish setup --ssh` does to machines, through `ssh`.
+/// everything `relish setup --ssh` does to machines, through `ssh`. Returns
+/// the warnings for the report.
 async fn provision_cluster(
     root: &Path,
     ssh: &Ssh,
@@ -603,7 +673,7 @@ async fn provision_cluster(
     options: &Options,
     downloader: &Downloader,
     progress: &Progress,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let (facts, binaries) = prepare(
         root,
         ssh,
@@ -614,28 +684,141 @@ async fn provision_cluster(
         progress,
     )
     .await?;
-    build(root, ssh, operation, bootstrap, &facts, &binaries, progress).await
+    let mut warnings = build(root, ssh, operation, bootstrap, &facts, &binaries, progress).await?;
+    warnings.extend(Facts::no_builder_warning(&facts));
+    Ok(warnings)
 }
 
-/// Build or resume a cluster on the machines in `options`.
-pub async fn run(options: Options) -> Result<()> {
-    if options.release_mirror.is_some() && options.development_binaries.is_some() {
+/// `relish setup --ssh` as the command line gives it, before parsing.
+pub struct Request {
+    /// The machines, comma separated, as `--ssh` names them.
+    pub machines: String,
+    /// `--advertise` lists, each comma separated.
+    pub advertise: Vec<String>,
+    /// Stable cluster name.
+    pub name: String,
+    /// First loopback port setup tunnels each machine's API through.
+    pub api_port: u16,
+    /// Loopback port setup tunnels the first machine's ingress through.
+    pub ingress_port: u16,
+    /// Directory of explicitly supplied Linux binaries.
+    pub development_binaries: Option<PathBuf>,
+    /// HTTPS directory of unchanged signed release candidate assets.
+    pub release_mirror: Option<String>,
+    /// What every node is sized for.
+    pub profile: crate::config::node::NodeProfile,
+    /// Lines for people, or the agent envelope.
+    pub output: OutputFormat,
+}
+
+/// Why setup stopped, with the envelope's code.
+struct Stopped {
+    code: ErrorCode,
+    error: anyhow::Error,
+}
+
+impl Stopped {
+    fn usage(error: anyhow::Error) -> Self {
+        Self {
+            code: ErrorCode::Usage,
+            error,
+        }
+    }
+}
+
+/// The options `request` describes, or why they're wrong.
+fn options_from(request: Request) -> Result<Options> {
+    let targets = super::ssh::parse_targets(&request.machines)?;
+    let advertise = request
+        .advertise
+        .iter()
+        .flat_map(|list| list.split(','))
+        .map(str::parse)
+        .collect::<Result<Vec<Ipv4Addr>, _>>()?;
+    if request.release_mirror.is_some() && request.development_binaries.is_some() {
         bail!("a release mirror cannot be combined with development binaries");
     }
-    if !options.advertise.is_empty() && options.advertise.len() != options.targets.len() {
+    if !advertise.is_empty() && advertise.len() != targets.len() {
         bail!("--advertise needs one address for each machine, in the same order");
     }
-    let version = env!("CARGO_PKG_VERSION").parse::<BinaryVersion>()?;
+    Ok(Options {
+        name: request.name,
+        targets,
+        advertise,
+        api_port: request.api_port,
+        ingress_port: request.ingress_port,
+        development_binaries: request.development_binaries,
+        release_mirror: request.release_mirror,
+        profile: request.profile,
+        output: request.output,
+    })
+}
+
+/// Run `relish setup --ssh` as `relish` does: the report's lines, or with
+/// `-o json` or `yaml` the `relish.agent` envelope on stdout, for a failure
+/// too, with the envelope's exit code (#2557, gap 3). Progress goes to
+/// stderr then.
+pub async fn run_command(request: Request) -> Result<CommandOutcome, RelishError> {
+    let output = request.output;
+    let result = match options_from(request) {
+        Ok(options) => run(options).await,
+        Err(error) => Err(Stopped::usage(error)),
+    };
+    if output == OutputFormat::Human {
+        let report =
+            result.map_err(|stopped| RelishError::InitFailed(format!("{:#}", stopped.error)))?;
+        output::print_output(&report, output)?;
+        return Ok(CommandOutcome::Clean);
+    }
+    let (envelope, code) = match result {
+        Ok(report) => (
+            serde_json::to_value(report.into_envelope()).map_err(RelishError::SerialiseJson)?,
+            0,
+        ),
+        Err(stopped) => {
+            let mut error = AgentError::new(stopped.code, format!("{:#}", stopped.error));
+            if stopped.code == ErrorCode::SetupStopped {
+                error = error.with_hint(
+                    "fix what the message names, then run the same command again: it resumes",
+                );
+            }
+            let envelope =
+                Envelope::<()>::failed(CommandName::SetupSsh, BuildInfo::current(), error);
+            let code = envelope.exit_status().code();
+            (
+                serde_json::to_value(envelope).map_err(RelishError::SerialiseJson)?,
+                code,
+            )
+        }
+    };
+    super::server_removal::print_envelope(&envelope, output)?;
+    Ok(CommandOutcome::Exited(code))
+}
+
+/// Build or resume a cluster on the machines in `options`, and say what it
+/// built.
+async fn run(options: Options) -> Result<SetupReport, Stopped> {
+    let version = env!("CARGO_PKG_VERSION")
+        .parse::<BinaryVersion>()
+        .map_err(|error| Stopped::usage(error.into()))?;
     check_release_source(
         &version,
         options.development_binaries.is_some(),
         options.release_mirror.is_some(),
-    )?;
-    let mut downloader = Downloader::new(DOWNLOAD_STALL)?;
+    )
+    .map_err(Stopped::usage)?;
+    let stopped = |error: anyhow::Error| Stopped {
+        code: ErrorCode::SetupStopped,
+        error,
+    };
+    let mut downloader = Downloader::new(DOWNLOAD_STALL).map_err(stopped)?;
     if let Some(mirror) = &options.release_mirror {
-        downloader = downloader.with_release_mirror(&version, mirror)?;
+        downloader = downloader
+            .with_release_mirror(&version, mirror)
+            .map_err(Stopped::usage)?;
     }
-    let root = crate::relish::local_context::root_directory()?;
+    let root =
+        crate::relish::local_context::root_directory().map_err(|error| stopped(error.into()))?;
     let spec = ClusterSpec {
         name: options.name.clone(),
         nodes: options.targets.len(),
@@ -646,7 +829,8 @@ pub async fn run(options: Options) -> Result<()> {
         ssh: options.targets.clone(),
         profile: options.profile,
     };
-    let (mut operation, bootstrap, _setup_lock) = open_operation(&root, spec).await?;
+    let (mut operation, bootstrap, _setup_lock) =
+        open_operation(&root, spec).await.map_err(stopped)?;
     let ssh = Ssh::new(COMMAND_DEADLINE);
     let progress = Progress::for_output(options.output);
     let result = provision_cluster(
@@ -661,37 +845,33 @@ pub async fn run(options: Options) -> Result<()> {
     .await;
     let timings = progress.finish().await;
     output::progress(options.output, timings.summary());
-    match result {
-        Ok(unreachable) => {
-            let context = root.join("context.json");
-            let relish = crate::relish::install::invocation();
-            // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
-            let warning = crate::relish::overrides::warning_after_saving(
-                &context,
-                &crate::relish::overrides::Environment::from_process(),
-            );
-            if let Some(warning) = &warning {
-                eprintln!("warning: {warning}");
-            }
-            let report = SetupReport::servers(ServerFacts {
-                operation: &operation,
-                timings: &timings,
-                api: saved_endpoint(&context).await,
-                context,
-                back_up: bootstrap.directory.clone(),
-                unreachable,
-                relish: &relish,
-                root_backup: bootstrap.root_backup.clone(),
-            })
-            .with_override_warning(warning, options.output);
-            output::print_output(&report, options.output)?;
-            Ok(())
-        }
-        Err(error) => Err(error.context(format!(
+    let warnings = result.map_err(|error| {
+        stopped(error.context(format!(
             "setup stopped; checkpoints are in {}. Run the same setup command to resume",
             operation.directory.display()
-        ))),
+        )))
+    })?;
+    let context = root.join("context.json");
+    let relish = crate::relish::install::invocation();
+    // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
+    let warning = crate::relish::overrides::warning_after_saving(
+        &context,
+        &crate::relish::overrides::Environment::from_process(),
+    );
+    if let Some(warning) = &warning {
+        eprintln!("warning: {warning}");
     }
+    Ok(SetupReport::servers(ServerFacts {
+        operation: &operation,
+        timings: &timings,
+        api: saved_endpoint(&context).await,
+        context,
+        back_up: bootstrap.directory.clone(),
+        warnings,
+        relish: &relish,
+        root_backup: bootstrap.root_backup.clone(),
+    })
+    .with_override_warning(warning, options.output))
 }
 
 #[cfg(test)]
@@ -789,6 +969,76 @@ mod tests {
         assert!(hint("Host key verification failed.").contains("accept its host key"));
         assert!(hint("Permission denied (publickey).").contains("load a key"));
         assert_eq!(hint("no route to host"), "no route to host");
+    }
+
+    /// A node's capability report with Pickle in the state `registry`.
+    async fn node_with(
+        name: &str,
+        registry: crate::pickle::capability::RegistryCapabilityEvidence,
+    ) -> crate::bun::capabilities::CollectedNodeCapability {
+        let tracker = crate::bun::readiness::ReadinessTracker::new();
+        tracker.set_registry(registry).await;
+        crate::bun::capabilities::CollectedNodeCapability::Evidence {
+            node_id: name.to_string(),
+            address: format!("{name}:9117"),
+            report: Box::new(crate::bun::capabilities::ClusterCapabilities {
+                registry: true,
+                placement: Some(tracker.capability_snapshot().await),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn report(
+        nodes: Vec<crate::bun::capabilities::CollectedNodeCapability>,
+    ) -> crate::bun::capabilities::ClusterCapabilityReport {
+        crate::bun::capabilities::ClusterCapabilityReport {
+            schema_version: 3,
+            collected_by: "node-1".to_string(),
+            observed_at_unix_ms: 1,
+            deadline_at_unix_ms: 2,
+            nodes,
+        }
+    }
+
+    /// Setup waits until every node's Pickle has copied what it should, so
+    /// `relish wtf` right after setup doesn't call it degraded (#2557,
+    /// gap 6).
+    #[tokio::test]
+    async fn pickle_has_settled_only_when_every_node_holds_enough_copies() {
+        let settled = crate::pickle::capability::RegistryCapabilityEvidence {
+            ready: true,
+            peer_reachable: true,
+            redundancy_target: 2,
+            known_nodes: 3,
+            redundancy_possible: true,
+            under_replicated_layers: 0,
+            ..Default::default()
+        };
+        let copying = crate::pickle::capability::RegistryCapabilityEvidence {
+            under_replicated_layers: 5,
+            ..settled.clone()
+        };
+        let all = report(vec![
+            node_with("node-1", settled.clone()).await,
+            node_with("node-2", settled.clone()).await,
+        ]);
+        assert!(pickle_settled(&all));
+        let one_copying = report(vec![
+            node_with("node-1", settled.clone()).await,
+            node_with("node-2", copying).await,
+        ]);
+        assert!(!pickle_settled(&one_copying));
+        let unknown = report(vec![
+            node_with("node-1", settled).await,
+            crate::bun::capabilities::CollectedNodeCapability::Unknown {
+                node_id: "node-2".to_string(),
+                address: "node-2:9117".to_string(),
+                reason: "deadline expired".to_string(),
+            },
+        ]);
+        assert!(!pickle_settled(&unknown));
+        assert!(!pickle_settled(&report(Vec::new())));
     }
 
     #[test]
@@ -928,7 +1178,7 @@ exit 0
         }
 
         /// What `run` does after parsing its options, up to the first tunnel.
-        async fn set_up(&self) -> Result<Option<String>> {
+        async fn set_up(&self) -> Result<Vec<String>> {
             let options = self.options();
             let (mut operation, bootstrap, _lock) =
                 open_operation(self.home.path(), self.spec()).await?;
