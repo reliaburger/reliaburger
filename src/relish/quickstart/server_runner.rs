@@ -26,7 +26,9 @@ use super::{
     },
     security::Bootstrap,
     server::{Facts, PACKAGES, PREFLIGHT},
-    ssh::{HostKey, HostKeyProblem, HostKeyRefused, Ssh, SshTarget, Tunnel, host_key_problem},
+    ssh::{
+        HostKey, HostKeyProblem, HostKeyRefused, RunAs, Ssh, SshTarget, Tunnel, host_key_problem,
+    },
     state::{ClusterSpec, NodePhase, Operation},
 };
 use crate::relish::{
@@ -367,14 +369,11 @@ struct Prepared {
 /// Run pre-flight on `target`, and read its host key before and after that
 /// first contact, which records it with `--accept-new-host-keys`.
 async fn check_machine(ssh: &Ssh, target: &SshTarget) -> Result<(Facts, HostKey)> {
-    let before = ssh.known_host_keys(target).await?;
-    let facts = ssh
-        .user_script(target, PREFLIGHT, &[])
+    let (report, host_key) = ssh
+        .first_contact(target, PREFLIGHT, &[], RunAs::User)
         .await
-        .map(|report| Facts::parse(&report))
         .map_err(|error| connection_hint(target, error))?;
-    let after = ssh.known_host_keys(target).await?;
-    Ok((facts, HostKey::from_contact(&before, after)))
+    Ok((Facts::parse(&report), host_key))
 }
 
 /// Check every machine, then fetch binaries for each architecture among them.
@@ -976,6 +975,7 @@ async fn run(options: Options) -> Result<SetupReport, Stopped> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ssh::test_support::{HOST_KEY_CHECKS, HOST_KEYS, OTHER_TYPE, REINSTALLED};
     use super::*;
 
     fn version() -> BinaryVersion {
@@ -1170,8 +1170,9 @@ mod tests {
     /// already holds an identity, so enrolment needs no API. Any step fails
     /// while `fail/<host>-<step>` exists.
     ///
-    /// It plays OpenSSH's host-key checks too: each machine offers the key
-    /// in `hostkeys/<host>`, `known_hosts` is this computer's record, `-G`
+    /// It plays OpenSSH's host-key checks too, with
+    /// [`HOST_KEY_CHECKS`]: each machine offers the key in
+    /// `offered/<host>`, `known_hosts` is this computer's record, `-G`
     /// points at it, and `StrictHostKeyChecking=accept-new` records an
     /// unknown key but never replaces a changed one.
     ///
@@ -1193,23 +1194,10 @@ shift
 host=${1#*@}
 remote=$2
 if [ "$config" = yes ]; then
-  printf 'hostname %s\nport 22\nuserknownhostsfile %s/known_hosts\n' "$host" "$FAKE"
+  ssh_config "$host"
   exit 0
 fi
-offered=$(cat "$FAKE/hostkeys/$host")
-recorded=$(awk -v host="$host" '$1 == host { print $2 " " $3 }' "$FAKE/known_hosts")
-if [ -z "$recorded" ] && [ "$accept" = yes ]; then
-  echo "$host $offered" >> "$FAKE/known_hosts"
-elif [ -z "$recorded" ]; then
-  echo "No ED25519 host key is known for $host and you have requested strict checking." >&2
-  echo "Host key verification failed." >&2
-  exit 255
-elif [ "$recorded" != "$offered" ]; then
-  echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2
-  echo "Host key for $host has changed and you have requested strict checking." >&2
-  echo "Host key verification failed." >&2
-  exit 255
-fi
+check_host_key "$host" "$accept" || exit 255
 machine="$FAKE/machines/$host"
 mkdir -p "$machine"
 case "$remote" in "sudo -n "*) as=root;; *) as=user;; esac
@@ -1237,27 +1225,6 @@ exit 0
 
     const HOSTS: [&str; 3] = ["a", "b", "c"];
 
-    /// Each machine's SSH host key, and its fingerprint as `ssh-keygen -l`
-    /// prints it; the last is a reinstalled machine's new key.
-    const HOST_KEYS: [(&str, &str); 4] = [
-        (
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOygeqkyPfBX8AzaTI6KF33p5RMJtj7qirhvFUaVKm3",
-            "SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)",
-        ),
-        (
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHHM8+hR1bVgyha9JtWmpmxtleuJ06f9O9Wvqa6/ye6q",
-            "SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 (ED25519)",
-        ),
-        (
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC2kDj8j/GHoymPYDjxRXXqYmNin1tQOEHbQiUCS1M4e",
-            "SHA256:W1o4enN2u46Q5OAIWSh/9Y+KHvSnei6JujsLKknaoeA (ED25519)",
-        ),
-        (
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEnrNdFXbFH3iDXf6MuDNTNnd8KqH2REzRjLEBdpgFio",
-            "SHA256:k7yx/Gw/o6/djBoejsT+J7nYiANqeusehtEFny46Usk (ED25519)",
-        ),
-    ];
-
     /// Three fake machines, and a `RELIABURGER_HOME` to set them up from.
     struct Machines {
         fake: tempfile::TempDir,
@@ -1270,15 +1237,15 @@ exit 0
         fn new() -> Self {
             let fake = tempfile::tempdir().unwrap();
             let script = fake.path().join("ssh");
-            let preamble = format!("FAKE='{}'\n", fake.path().display());
-            std::fs::write(&script, format!("{preamble}{FAKE_SSH}")).unwrap();
-            for directory in ["facts", "fail", "bin", "hostkeys"] {
+            let preamble = format!("FAKE='{0}'\nkeys='{0}'\n", fake.path().display());
+            std::fs::write(&script, format!("{preamble}{HOST_KEY_CHECKS}{FAKE_SSH}")).unwrap();
+            for directory in ["facts", "fail", "bin", "offered"] {
                 std::fs::create_dir(fake.path().join(directory)).unwrap();
             }
             // Every machine is known here, as after a first `ssh` by hand.
             let mut known_hosts = String::new();
             for (host, (key, _)) in HOSTS.iter().zip(HOST_KEYS) {
-                std::fs::write(fake.path().join("hostkeys").join(host), key).unwrap();
+                std::fs::write(fake.path().join("offered").join(host), key).unwrap();
                 known_hosts.push_str(&format!("{host} {key}\n"));
             }
             std::fs::write(fake.path().join("known_hosts"), known_hosts).unwrap();
@@ -1384,7 +1351,13 @@ exit 0
         /// `host` offers another key, as a reinstalled machine (or someone
         /// in the middle) does.
         fn change_host_key(&self, host: &str) {
-            std::fs::write(self.fake.path().join("hostkeys").join(host), HOST_KEYS[3].0).unwrap();
+            self.offer(host, REINSTALLED);
+        }
+
+        /// `host` offers the key `HOST_KEYS[index]`.
+        fn offer(&self, host: &str, index: usize) {
+            let path = self.fake.path().join("offered").join(host);
+            std::fs::write(path, HOST_KEYS[index].0).unwrap();
         }
 
         fn fail(&self, host: &str, step: &str) {
@@ -1644,8 +1617,37 @@ exit 0
         assert!(message.contains("ssh-keygen -R a"), "{message}");
         let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
         assert!(known.contains(&format!("a {}", HOST_KEYS[0].0)), "{known}");
-        assert!(!known.contains(HOST_KEYS[3].0), "{known}");
+        assert!(!known.contains(HOST_KEYS[REINSTALLED].0), "{known}");
         assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// A machine this computer knows, offering a key of a type nothing is
+    /// recorded for, is a changed key, with the flag or without: someone in
+    /// the middle may offer only a type the operator never recorded. The
+    /// flag never applies to a machine with recorded keys, so it isn't
+    /// recorded, and the hint doesn't offer the flag as the way out (#2938).
+    #[tokio::test]
+    async fn a_known_machine_offering_a_key_of_another_type_is_refused_as_changed() {
+        for accept in [true, false] {
+            let mut machines = Machines::new();
+            machines.offer("a", OTHER_TYPE);
+            machines.ssh = machines.ssh.clone().accepting_new_host_keys(accept);
+            let error = machines.set_up().await.unwrap_err();
+            let message = format!("{error:#}");
+            assert_eq!(
+                host_key_problem(&error),
+                Some(HostKeyProblem::Changed),
+                "accept={accept}: {message}"
+            );
+            assert!(
+                message.contains("never replaces a recorded key"),
+                "{message}"
+            );
+            assert!(message.contains(HOST_KEYS[0].1), "{message}");
+            let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
+            assert!(!known.contains(HOST_KEYS[OTHER_TYPE].0), "{known}");
+            assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+        }
     }
 
     /// The package step waits for cloud-init first, so a new cloud machine's

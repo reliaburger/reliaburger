@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::{
     security,
-    ssh::{Ssh, SshTarget, host_key_hint, host_key_problem},
+    ssh::{RunAs, Ssh, SshTarget, host_key_hint, host_key_problem},
     state::Operation,
 };
 use crate::relish::agent::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep};
@@ -402,10 +402,10 @@ async fn remove(
     let state_directory = root.join("clusters").join(&options.name);
     let mut plan = Vec::with_capacity(options.targets.len());
     for target in &options.targets {
-        let output = ssh
-            .root_script(target, MACHINE_SCRIPT, &["check", ssh.root()])
+        let (output, _host_key) = ssh
+            .first_contact(target, MACHINE_SCRIPT, &["check", ssh.root()], RunAs::Root)
             .await
-            .and_then(|output| parse_found(&output))
+            .and_then(|(output, host_key)| Ok((parse_found(&output)?, host_key)))
             .map_err(|error| {
                 // A refused host key isn't an unreachable machine: it gets
                 // its own code, and the hint names the flag (#2557, gap 1).

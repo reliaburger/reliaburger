@@ -236,9 +236,10 @@ struct SetupOptions {
     remove: bool,
     /// Trust a --ssh machine's SSH host key the first time this computer
     /// meets it, and record it in your known_hosts (OpenSSH's
-    /// StrictHostKeyChecking=accept-new). A key that changed since it was
-    /// recorded is still refused. The report lists each fingerprint: compare
-    /// them with the machines' consoles.
+    /// StrictHostKeyChecking=accept-new). Only a machine with no recorded
+    /// key: a key that changed since it was recorded is still refused, and so
+    /// is a known machine's key of another type. The report lists each
+    /// fingerprint: compare them with the machines' consoles.
     #[arg(long, requires = "ssh", conflicts_with = "quickstart")]
     accept_new_host_keys: bool,
 

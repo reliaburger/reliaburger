@@ -73,11 +73,12 @@ Setup uses your own `ssh`, with your keys, `~/.ssh/config` and
 `known_hosts` doesn't hold yet stops it before anything changes
 (`host_key_unknown`). Check that machine's SSH host key fingerprint on its
 console or in your provider's panel, then add `--accept-new-host-keys`.
-Setup then records each new key on first contact, as OpenSSH's
-`StrictHostKeyChecking=accept-new` does, and its report lists every
-machine's fingerprints and marks the ones it just accepted, so you can
-compare them. A key that changed since it was recorded is refused even with
-the flag (`host_key_changed`). If you reinstalled that machine, check its new
+Setup then records the key of each machine your `known_hosts` holds no key
+for, on first contact, as OpenSSH's `StrictHostKeyChecking=accept-new` does,
+and its report lists every machine's fingerprints and marks the ones it just
+accepted, so you can compare them. A key that changed since it was recorded
+is refused even with the flag (`host_key_changed`), and so is a key of
+another type from a machine you already know. If you reinstalled that machine, check its new
 key and forget the old one with `ssh-keygen -R HOST`; if you didn't,
 something may be intercepting the connection. `--remove` takes the same
 flag. On a new cloud machine, setup waits for cloud-init to finish before it

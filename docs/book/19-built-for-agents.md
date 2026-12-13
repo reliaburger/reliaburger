@@ -6428,8 +6428,34 @@ configuration it would use for the machine, including `userknownhostsfile`
 and the name the key is filed under (`[host]:port` off port 22, or a
 `HostKeyAlias`), and `ssh-keygen -l -F NAME -f FILE` prints the fingerprint
 of each key filed under that name. Setup reads them before and after the
-pre-flight contact; a machine with nothing recorded before and a key after
-was newly accepted.
+pre-flight contact; any fingerprint after that wasn't there before was newly
+accepted.
+
+The first version passed `accept-new` for every machine, and review found
+the hole in that (#2938). `known_hosts` files keys by type, and the textbook
+reading of `accept-new` is that a machine offering a key of a type nothing
+is recorded for is "new", not "changed". Then someone in the middle of a
+machine you know, offering only ECDSA where you recorded Ed25519, would be
+accepted, and the report wouldn't even flag it, because the machine had
+keys before. We tried it against a throwaway `sshd` with only an ECDSA key:
+OpenSSH 9.6 on Ubuntu and 10.2 on macOS both call that key changed and
+refuse it, `accept-new` or not. But that's `ssh`'s choice, and setup drives
+whatever `ssh` the person has. So the flag now applies only where it's
+meant to: setup reads a machine's recorded keys first, and passes
+`accept-new` only to the first contact with a machine that has none. Every
+other call, including the later steps of the same run, gets `ssh`'s strict
+checks. And an `ssh` that does say "No ECDSA host key is known" for a
+machine with recorded keys is answered as a changed key, never as an
+unknown one whose hint offers the flag.
+
+```rust
+let before = self.known_host_keys(target).await?;
+let accept_new = self.accept_new_host_keys && before.is_empty();
+```
+
+The fake `ssh` that setup's tests drive plays the laxer reading on purpose,
+so the test for this case fails on the old code: with the flag, the old
+setup recorded the ECDSA key and carried on.
 
 A refused key is its own error, not text to search for:
 

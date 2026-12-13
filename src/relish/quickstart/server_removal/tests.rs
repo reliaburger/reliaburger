@@ -1,4 +1,7 @@
 use super::*;
+use crate::relish::quickstart::ssh::test_support::{
+    HOST_KEY_CHECKS, HOST_KEYS, OTHER_TYPE, REINSTALLED,
+};
 use crate::relish::quickstart::state::ClusterSpec;
 use std::os::unix::fs::PermissionsExt;
 
@@ -55,34 +58,31 @@ mv "$STUB/mounts.next" "$STUB/mounts""#,
         );
         // Skip ssh's options, then run the remote command with this
         // destination's directory as its root. A destination with a `down`
-        // file refuses the login, as an unreachable machine does. One with
-        // a `new-key` file is a machine ssh hasn't met, which
-        // `StrictHostKeyChecking=accept-new` records; one with a
-        // `changed-key` file offers a key other than the recorded one,
-        // which nothing accepts (#2557, gap 1).
+        // file refuses the login, as an unreachable machine does. Host keys
+        // are checked as OpenSSH does (`HOST_KEY_CHECKS`): `known_hosts`
+        // records machines a, b and c, `offered/<host>` is each one's key,
+        // and `StrictHostKeyChecking=accept-new` records an unknown one
+        // (#2557, gap 1).
         let script = base.path().join("ssh");
         std::fs::write(
             &script,
             format!(
-                r#"accept=no
-while [ "$1" != -- ]; do [ "$1" = StrictHostKeyChecking=accept-new ] && accept=yes; shift; done
+                r#"keys={base}
+{HOST_KEY_CHECKS}
+accept=no
+config=no
+while [ "$1" != -- ]; do
+    case "$1" in
+        -G) config=yes;;
+        StrictHostKeyChecking=accept-new) accept=yes;;
+    esac
+    shift
+done
 host=${{2#*@}}
 machine={base}/$host
+[ $config = yes ] && {{ ssh_config "$host"; exit 0; }}
 [ -e "$machine.down" ] && {{ echo "connection refused" >&2; exit 255; }}
-if [ -e "$machine.changed-key" ]; then
-    echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2
-    echo "Host key for $host has changed and you have requested strict checking." >&2
-    echo "Host key verification failed." >&2
-    exit 255
-fi
-if [ -e "$machine.new-key" ]; then
-    if [ $accept = no ]; then
-        echo "No ED25519 host key is known for $host and you have requested strict checking." >&2
-        echo "Host key verification failed." >&2
-        exit 255
-    fi
-    rm "$machine.new-key"
-fi
+check_host_key "$host" $accept || exit 255
 export STUB=$machine/.stub PATH={bin}:$PATH
 command=$(printf '%s' "$3" | sed "s#{MACHINE}#$machine#g")
 sudo() {{ shift; "$@"; }}
@@ -93,8 +93,37 @@ eval "$command"
             ),
         )
         .unwrap();
+        std::fs::create_dir(base.path().join("offered")).unwrap();
+        let mut known_hosts = String::new();
+        for (host, (key, _)) in ["a", "b", "c"].into_iter().zip(HOST_KEYS) {
+            std::fs::write(base.path().join("offered").join(host), key).unwrap();
+            known_hosts.push_str(&format!("{host} {key}\n"));
+        }
+        std::fs::write(base.path().join("known_hosts"), known_hosts).unwrap();
         let ssh = Ssh::shell_script(script, Duration::from_secs(20), MACHINE);
         Self { base, ssh }
+    }
+
+    /// This computer forgets `host`'s key, as if it had never met it.
+    fn forget_host_key(&self, host: &str) {
+        let path = self.base.path().join("known_hosts");
+        let kept: String = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{host} ")))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(path, kept).unwrap();
+    }
+
+    /// `host` offers the key `HOST_KEYS[index]`.
+    fn offer(&self, host: &str, index: usize) {
+        let path = self.base.path().join("offered").join(host);
+        std::fs::write(path, HOST_KEYS[index].0).unwrap();
+    }
+
+    fn known_hosts(&self) -> String {
+        std::fs::read_to_string(self.base.path().join("known_hosts")).unwrap()
     }
 
     fn root(&self, host: &str) -> PathBuf {
@@ -418,7 +447,7 @@ async fn an_unknown_host_key_has_its_own_code_and_names_the_flag() {
     let machines = Machines::new();
     machines.built("a");
     machines.built("b");
-    std::fs::write(machines.base.path().join("b.new-key"), "").unwrap();
+    machines.forget_host_key("b");
     let home = tempfile::tempdir().unwrap();
     let refusal = remove(
         &machines.ssh,
@@ -460,7 +489,7 @@ async fn an_unknown_host_key_has_its_own_code_and_names_the_flag() {
 async fn a_changed_host_key_is_refused_even_with_the_flag() {
     let machines = Machines::new();
     machines.built("a");
-    std::fs::write(machines.base.path().join("a.changed-key"), "").unwrap();
+    machines.offer("a", REINSTALLED);
     let home = tempfile::tempdir().unwrap();
     let ssh = machines.ssh.clone().accepting_new_host_keys(true);
     let refusal = remove(
@@ -479,6 +508,33 @@ async fn a_changed_host_key_is_refused_even_with_the_flag() {
         "{message}"
     );
     assert!(machines.root("a").join("etc/reliaburger").exists());
+}
+
+/// A known machine offering a key of a type nothing is recorded for is
+/// refused as changed, with the flag too: the flag is for machines this
+/// computer has no key for, and the key isn't recorded (#2938).
+#[tokio::test]
+async fn a_known_machine_offering_a_key_of_another_type_is_refused_as_changed() {
+    let machines = Machines::new();
+    machines.built("a");
+    machines.offer("a", OTHER_TYPE);
+    let home = tempfile::tempdir().unwrap();
+    for accept in [true, false] {
+        let ssh = machines.ssh.clone().accepting_new_host_keys(accept);
+        let refusal = remove(
+            &ssh,
+            home.path(),
+            &options(&["a"], true),
+            false,
+            &mut never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::HostKeyChanged, "accept={accept}");
+        let known = machines.known_hosts();
+        assert!(!known.contains(HOST_KEYS[OTHER_TYPE].0), "{known}");
+        assert!(machines.root("a").join("etc/reliaburger").exists());
+    }
 }
 
 #[tokio::test]
