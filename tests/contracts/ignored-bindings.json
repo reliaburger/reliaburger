@@ -2490,6 +2490,12 @@
     "test": "address::layer::netns_tests::netns_failover_address_probes_and_announces_through_a_packet_socket"
   },
   {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_observes_who_answers_and_lists_the_nodes_macs",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_observes_who_answers_and_lists_the_nodes_macs"
+  },
+  {
     "source": "tests/cluster_failover.rs",
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
