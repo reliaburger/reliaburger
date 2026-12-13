@@ -921,15 +921,27 @@ async fn a_memory_request_smaller_than_runc_init_does_not_hold_the_start() {
     if started.is_ok() {
         wait_file(&root.path().join("shared/started")).await;
     }
+    // Read after the workload has started, so the count covers runc init.
+    let memory_events = std::fs::read_to_string(format!("{host_path}/memory.events"));
     runtime.kill(&id).await.unwrap();
     if Path::new(&host_path).exists() {
         std::fs::remove_dir(&host_path).unwrap();
     }
     assert_absent(root.path(), &id);
     started.unwrap();
-    assert!(took < Duration::from_secs(5), "start took {took:?}");
+    // The kernel's own record of throttling, not a wall-clock guess at it:
+    // a cgroup pushed past `memory.high` counts a `high` event each time
+    // its tasks are throttled into reclaim (#1955, #2801).
+    let memory_events = memory_events.unwrap();
+    let throttled = memory_events
+        .lines()
+        .find_map(|line| line.strip_prefix("high "))
+        .map(|count| count.trim().parse::<u64>().unwrap());
+    assert_eq!(throttled, Some(0), "memory.events: {memory_events}");
     assert_eq!(memory_high.unwrap().trim(), "max");
     assert_eq!(memory_max.unwrap().trim(), (64u64 << 20).to_string());
+    // A hang guard only: the throttling itself is the `high` count above.
+    assert!(took < Duration::from_secs(30), "start took {took:?}");
 }
 
 /// A program runc can't execute fails the start, naming the program. An
