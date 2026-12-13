@@ -302,6 +302,13 @@ machine. Clean up what you add: a lane that makes network namespaces, a
 bridge or `/usr/local/bin/bun` removes them on exit, as
 `qualify-process-runtime.sh --nodes 3` does.
 
+Run `make test-linux` and `make test-rootless-runc` in the VM with a
+`CARGO_TARGET_DIR` on the VM's own disk, under `/var/tmp/` or `/tmp/` as
+`relish dev` does, never one under the virtiofs-mounted `/Users` path. On
+virtiofs every `open()` of the test binary drops its page cache, locked pages
+included, so when nextest starts the next test process from that binary,
+`resident_code`'s check that every page of the code stays locked fails.
+
 ### `make test-linux` in an arm64 Lima VM
 
 On a Mac, the Linux gates run in an arm64 Lima VM, such as the Studio's
