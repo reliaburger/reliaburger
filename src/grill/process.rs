@@ -2443,6 +2443,114 @@ mod tests {
         assert_eq!(resolved.unwrap().output.trim(), "found");
     }
 
+    /// #634: an exec health check on the process runtime runs with the
+    /// workload's own environment, so a check that reads its settings
+    /// (a port, a password file) sees what the workload does.
+    #[tokio::test]
+    async fn an_exec_health_check_runs_with_the_workloads_environment() {
+        use std::time::Duration;
+        let grill = ProcessGrill::new();
+        let id = InstanceId("exec-probe-env-1".to_string());
+        let mut spec = sleep_spec("30");
+        spec.process.env = vec!["DB_READY=yes".into(), "PATH=/usr/bin:/bin".into()];
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let check = |script: &str| crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            },
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        };
+        let slots = tokio::sync::Semaphore::new(1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill: &grill,
+            instance: &id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+        };
+        let ready =
+            crate::bun::probe::probe_instance(&check("test \"$DB_READY\" = yes"), &target).await;
+        let not_ready =
+            crate::bun::probe::probe_instance(&check("echo not yet; exit 3"), &target).await;
+        grill.kill(&id).await.unwrap();
+        assert_eq!(
+            ready.unwrap().status,
+            crate::bun::health::HealthStatus::Healthy
+        );
+        let not_ready = not_ready.unwrap();
+        assert_eq!(
+            not_ready.status,
+            crate::bun::health::HealthStatus::Unhealthy
+        );
+        assert_eq!(not_ready.output.as_deref(), Some("exited 3: not yet"));
+    }
+
+    /// #634: an exec health check that hangs fails at its timeout, and its
+    /// command is gone soon after: a hung check every ten seconds mustn't
+    /// leave a process behind each time.
+    #[tokio::test]
+    async fn a_hanging_exec_health_check_leaves_no_process_behind() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("probe.pid");
+        let grill = ProcessGrill::new();
+        let id = InstanceId("exec-probe-hang-1".to_string());
+        grill.create(&id, &sleep_spec("30")).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let config = crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo $$ > {}; exec sleep 30", pid_file.display()),
+                ],
+            },
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(1),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        };
+        let slots = tokio::sync::Semaphore::new(1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill: &grill,
+            instance: &id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+        };
+        let report = crate::bun::probe::probe_instance(&config, &target).await;
+        assert_eq!(
+            report.unwrap().status,
+            crate::bun::health::HealthStatus::Timeout
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut alive = true;
+        while alive && std::time::Instant::now() < deadline {
+            alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+            if alive {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        grill.kill(&id).await.unwrap();
+        assert!(
+            !alive,
+            "the hung check's command {pid} outlived its timeout"
+        );
+    }
+
     /// #2392: past 1 MiB an exec's output is cut, and the caller gets the
     /// first mebibyte and a marker, not an error and nothing.
     #[tokio::test]

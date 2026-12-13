@@ -115,6 +115,18 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_an_exec_health_check_follows_the_redis_server",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_an_exec_health_check_follows_the_redis_server"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_hanging_exec_health_check_leaves_no_process_in_the_container"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_local_user_cannot_reach_a_containers_set_id_files",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_local_user_cannot_reach_a_containers_set_id_files"

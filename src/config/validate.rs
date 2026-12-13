@@ -898,16 +898,7 @@ fn validate_health(
                 "an exec health check's command needs a program to run".to_string(),
             ));
         }
-        // TODO(#634): exec probes run through `Grill::exec`, with the
-        // timeout killing the command and a per-node cap. Until that lands
-        // the node can't run one, so refuse it rather than leave the app
-        // starting for its whole window.
-        (HealthProtocol::Exec, Some(_)) => {
-            return Err(refuse(
-                "health.protocol",
-                "exec health checks aren't available yet; use tcp or http".to_string(),
-            ));
-        }
+        (HealthProtocol::Exec, Some(_)) => {}
         (_, Some(_)) => {
             return Err(refuse(
                 "health.command",
@@ -956,6 +947,17 @@ fn validate_health(
     let interval = health
         .interval
         .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS);
+    // Each exec probe starts a process, on runc a `runc exec` too (#634).
+    let min_exec = crate::bun::health::MIN_EXEC_INTERVAL_SECS;
+    if protocol == HealthProtocol::Exec && interval < min_exec {
+        return Err(refuse(
+            "health.interval",
+            format!(
+                "an exec health check's interval ({interval}s) must be at least {min_exec}s: \
+                 each probe starts a process"
+            ),
+        ));
+    }
     let timeout = crate::bun::health::timeout_secs(health.timeout, interval);
     // A probe that may outlast the interval overlaps the next one. Equal is
     // allowed: seconds are whole, so a 1 s interval needs a 1 s timeout.
@@ -3618,12 +3620,33 @@ exec = "/usr/bin/python3""#,
     }
 
     #[test]
-    fn an_exec_check_is_refused_until_exec_probes_land() {
+    fn an_exec_check_with_a_command_is_accepted() {
+        validate_app_toml(
+            "image = \"postgres:17\"\nport = 5432\n[app.web.health]\nprotocol = \"exec\"\n\
+             command = [\"pg_isready\", \"-q\"]",
+        )
+        .unwrap();
+        // Exec probes nothing over the network, so it needs no port.
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]",
+        )
+        .unwrap();
+    }
+
+    /// An exec probe is a process, so it can't run more often than every
+    /// five seconds (#634, decision 7).
+    #[test]
+    fn an_exec_check_faster_than_every_five_seconds_is_refused() {
         assert_health_refused(
-            "protocol = \"exec\"\ncommand = [\"pg_isready\", \"-q\"]",
-            "health.protocol",
-            "exec health checks aren't available yet",
+            "protocol = \"exec\"\ncommand = [\"true\"]\ninterval = 4\ntimeout = 2",
+            "health.interval",
+            "at least 5s",
         );
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+             interval = 5",
+        )
+        .unwrap();
     }
 
     #[test]

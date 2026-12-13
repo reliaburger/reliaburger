@@ -2524,7 +2524,7 @@ Bind to port 0 (the OS picks an ephemeral port), spawn a minimal HTTP server tha
 
 Until 0.4.0 that function was the only probe, so Redis, PostgreSQL, MySQL and most TCP services couldn't have a health check at all (#634). A TCP check is the simplest probe there is: connect, and pass if the connection is accepted. The interesting part is how the config says which probe to run.
 
-`[health]` in the app file is `HealthSpec`, where everything is an `Option` because TOML lets you leave things out. The resolved config the probe reads used to be a struct with a `path`, a `port` and a `protocol`. A TCP check has no path, and an exec check (coming next) has a command and no port. A struct with optional fields for all of them would let a TCP check carry a path by accident, and every reader would have to wonder which fields mean something. So the kind became an enum whose variants carry their own data:
+`[health]` in the app file is `HealthSpec`, where everything is an `Option` because TOML lets you leave things out. The resolved config the probe reads used to be a struct with a `path`, a `port` and a `protocol`. A TCP check has no path, and an exec check has a command and no port. A struct with optional fields for all of them would let a TCP check carry a path by accident, and every reader would have to wonder which fields mean something. So the kind became an enum whose variants carry their own data:
 
 ```rust
 pub enum ProbeKind {
@@ -2548,7 +2548,7 @@ pub async fn probe(config: &HealthCheckConfig, host: &str) -> Result<HealthStatu
 }
 ```
 
-`match &config.kind` borrows the enum, so `path` and `port` are references into it; `*tls` and `*port` copy the small values out. `{ .. }` ignores a variant's fields. The steady-state checks and the deploy gate both call `probe`, so a replacement is judged by exactly the probe that will route to it. `HealthCheckConfig::resolve` builds the kind from the spec and returns `None` for a combination validation refuses (an HTTP check with no path); `?` on an `Option` returns `None` from the function early, the same way it returns an `Err` on a `Result`.
+`match &config.kind` borrows the enum, so `path` and `port` are references into it; `*tls` and `*port` copy the small values out. `{ .. }` ignores a variant's fields. The exec arm refuses here because an exec probe needs more than an address: it needs the runtime, which comes in the next section. The steady-state checks and the deploy gate both go through the same dispatcher, so a replacement is judged by exactly the probe that will route to it. `HealthCheckConfig::resolve` builds the kind from the spec and returns `None` for a combination validation refuses (an HTTP check with no path); `?` on an `Option` returns `None` from the function early, the same way it returns an `Err` on a `Result`.
 
 The TCP probe itself is four lines of [`tokio::net::TcpStream`](https://docs.rs/tokio/latest/tokio/net/struct.TcpStream.html):
 
@@ -2566,7 +2566,65 @@ Nothing is sent or read. A TCP service needn't speak first, and a probe that did
 
 Three tests in `src/bun/probe.rs` cover it against real sockets: a listener that never calls `accept` (the kernel finishes the handshake anyway, so the probe passes), a port that refuses, and a listener with a full backlog. The last one is Linux-only. Linux drops a SYN that finds the accept queue full, so the connect hangs until the probe's timeout, but macOS rounds a tiny backlog up and keeps accepting, and a test that passes for different reasons on different machines isn't testing anything.
 
-Exec probes, a command run inside the instance, are in the format already (`protocol = "exec"` with a `command`), so they won't need another format change, but `relish apply` refuses them until they land: they need a per-node cap, a timeout that kills the command, and care on runc to leave no process behind.
+### Probes that run a command
+
+A TCP connect says PostgreSQL is listening. It doesn't say PostgreSQL will answer a query: during crash recovery it accepts the connection and then refuses you. `pg_isready` knows the difference, and so do `redis-cli ping` and `mysqladmin ping`. Kubernetes calls this an exec probe, and so do we: run a command inside the instance, and pass on exit status 0.
+
+It's the expensive kind, and the one that can hurt the node, so it got rules the other two don't need. A probe is a process. On runc it's two, since `runc exec` starts, joins the container's namespaces and runs the command. Forty instances probing every ten seconds start four processes a second, for ever, on nodes the soak runs with 2 GiB of memory. So:
+
+- **Never on the loop.** Like the HTTP probe, an exec probe runs in a spawned task and sends its result back over the deploy-op channel. The agent's turn only processes results. Nothing in a turn waits on a process or a pipe.
+- **At most four at once per node**, with a [`tokio::sync::Semaphore`](https://docs.rs/tokio/latest/tokio/sync/struct.Semaphore.html) (chapter 3 met it). A probe that can't get a permit waits in its own task, and that wait doesn't count against the app: the timeout starts once it holds one.
+- **No faster than every five seconds.** Validation refuses `interval = 4` for exec.
+- **A timeout kills the command, not just the wait.**
+
+The dispatcher grows a second entry point that knows the instance and the runtime:
+
+```rust
+pub async fn probe_instance<G: Grill>(
+    config: &HealthCheckConfig,
+    target: &ProbeTarget<'_, G>,
+) -> Result<ProbeReport, ProbeError> {
+    match &config.kind {
+        ProbeKind::Exec { command } => probe_exec(target, command, config.timeout).await,
+        _ => probe(config, target.host).await.map(ProbeReport::from),
+    }
+}
+```
+
+`ProbeTarget<'_, G>` is a struct of borrows: the runtime, the instance's ID, its address and the node's exec slots. The `'_` says "some lifetime, I don't care to name it": the struct can't outlive what it borrows, and the compiler checks that for us. `G: Grill` makes the function generic over the runtime, so the tests pass a `MockGrill` and production passes runc or the process runtime, with no trait object in between.
+
+The semaphore is a `static`:
+
+```rust
+pub fn exec_probe_slots() -> &'static Semaphore {
+    static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_EXEC_PROBES);
+    &SLOTS
+}
+```
+
+A `static` in Rust lives for the whole program, like a C global, but it can only be built by a `const fn`, code the compiler can run at compile time. `Semaphore::const_new` is one, so there's no `OnceLock` and no first-use race. One Bun is one node, so a process-wide semaphore is exactly a per-node cap. The function takes the semaphore as a parameter rather than reaching for the static itself, so a test can hand in a semaphore of its own.
+
+And the probe:
+
+```rust
+let _slot = target.exec_slots.acquire().await.map_err(...)?;
+let ran = tokio::time::timeout(timeout, target.grill.exec(target.instance, command)).await;
+let Ok(ran) = ran else {
+    return Ok(ProbeReport { status: HealthStatus::Timeout, output: Some(...) });
+};
+```
+
+`_slot` holds the permit, and the permit goes back to the semaphore when `_slot` is dropped at the end of the function, on every path, early returns included. That's the same `Drop` trick as the `TcpStream` above, and it's why there's no `release()` call to forget.
+
+The kill is the part that needed thought. In Go you'd pass a `context.Context` into the exec and hope everything underneath honours it. In Rust, a future that's dropped simply stops: `tokio::time::timeout` drops the `exec` future when the time runs out, and whatever that future owned is dropped with it. Here it owned a Unix socket to the instance's runtime owner, the separate process that actually runs the command and outlives a Bun restart. The closed socket is the owner's signal to cancel. It kills the command's process group and then walks `/proc` for anything that left the group, because `runc exec` runs its command in a session of its own inside the container (#710). So the plan's idea of passing `runc exec --pid-file` and killing that pid by hand turned out to be unnecessary: `relish exec` had already needed the same guarantee, and the probe gets it for free by dropping a future.
+
+`runc_a_hanging_exec_health_check_leaves_no_process_in_the_container` is the proof on real runc: a `sleep 3637` probe with a one-second timeout, and then a scan of the host's `/proc` until no process has that command line. Its process-runtime twin, `a_hanging_exec_health_check_leaves_no_process_behind`, does the same with a pid file and `kill(pid, 0)`, which sends no signal but fails with `ESRCH` once the process has gone.
+
+Three outcomes aren't obvious. A command that ran and exited non-zero fails the probe. A command that couldn't start, because the image has no `pg_isready`, fails it too: that's the check's fault, and it says `couldn't start: No such file or directory`. But a runtime that couldn't run anything (the instance isn't in its inventory, the owner didn't answer) is a `ProbeError::Exec`, the node's problem, which moves the clocks but never counts against the app. The first 4 KiB of what the command printed go into the restart decision as `probe_output`. The app wrote that text, so `relish` moves it out of the decision's details into an `untrusted` object (chapter 19), where an agent reading it knows not to take it as instructions.
+
+On the process runtime the command runs on the host, beside the app. So `admit_host_inits` holds its program to `[process_workloads] allowed_binaries`, as it already did for init containers and `pre_stop`, and placement asks the same question through `host_health_binary`. It's the same exposure as the workload it checks, which is why the maintainer allowed it before mount isolation lands.
+
+The loop harness got a scenario for the worst case: forty instances whose exec probes all hang to their timeout, on a node whose consumer journal write has stalled. Every result turn has to end inside the budget and journal at most two writes. It passed first time, which is the point of the "never on the loop" rule: the turn has nothing to wait for.
 
 ## The main event loop
 

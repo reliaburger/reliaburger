@@ -4010,6 +4010,102 @@ async fn a_not_ready_instance_is_withdrawn_at_once_and_restarted_after_restart_a
     assert_eq!(decision.details["probe"], "http port 8080 path /healthz");
 }
 
+/// #634: an exec check's restart says what the command printed, as
+/// evidence the app wrote.
+#[tokio::test]
+async fn an_exec_checks_restart_carries_what_the_command_said() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into(), "-q".into()],
+    };
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    let fail = Ok(super::super::health::HealthStatus::Unhealthy);
+    let said = || Some("exited 2: no response".to_string());
+    agent
+        .complete_probe(id.clone(), created_at, fail.clone(), said())
+        .await;
+    age_not_ready(&mut agent, &id);
+    agent
+        .complete_probe(id.clone(), created_at, fail, said())
+        .await;
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.health_failed")
+        })
+        .unwrap_or_else(|| panic!("no restart.health_failed in {recorded:?}"));
+    assert_eq!(decision.details["probe"], "exec pg_isready -q");
+    assert_eq!(decision.details["probe_output"], "exited 2: no response");
+}
+
+/// #634, decision 7: however many instances are due an exec probe, the
+/// node runs at most four at once, and the rest wait in their own tasks
+/// rather than in the turn.
+#[tokio::test]
+async fn forty_exec_checks_run_no_more_than_four_probes_at_once() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    let mut config = basic_config();
+    config.app.get_mut("web").unwrap().replicas = crate::config::Replicas::Fixed(40);
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    grill.block_execs();
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into()],
+    };
+    health.timeout = std::time::Duration::from_secs(30);
+    let now = Instant::now();
+    let ids: Vec<InstanceId> = agent
+        .supervisor
+        .list_instances()
+        .iter()
+        .map(|instance| instance.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 40);
+    for id in &ids {
+        agent
+            .supervisor
+            .register_health(id.clone(), health.clone(), now);
+    }
+    let started = std::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    agent.run_health_checks().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "the tick waited for its probes"
+    );
+    grill
+        .wait_for_execs(crate::bun::probe::MAX_CONCURRENT_EXEC_PROBES as u32)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let execs = grill
+        .calls()
+        .iter()
+        .filter(|(operation, _)| operation == "exec")
+        .count();
+    assert_eq!(execs, crate::bun::probe::MAX_CONCURRENT_EXEC_PROBES);
+    agent.shutdown.cancel();
+}
+
 /// #634: a dependency outage makes the check fail for a while, then pass
 /// again. The instance leaves traffic and comes back without a restart.
 #[tokio::test]

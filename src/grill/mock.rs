@@ -54,6 +54,9 @@ pub struct MockGrill {
     cgroup_paths: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     rootless_network: Arc<Mutex<Option<crate::grill::records::RootlessNetworkRecord>>>,
     exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Whole answers for successive `exec()` calls, taken before
+    /// `exec_outputs`: an exit code and a start failure as well as output.
+    exec_results: Arc<Mutex<std::collections::VecDeque<super::ExecOutput>>>,
     /// Deterministic gate for tests that need `exec()` to remain in flight.
     block_exec: Arc<AtomicBool>,
     block_network_release: Arc<AtomicBool>,
@@ -177,6 +180,7 @@ impl Default for MockGrill {
             cgroup_paths: Arc::default(),
             rootless_network: Arc::default(),
             exec_outputs: Arc::default(),
+            exec_results: Arc::default(),
             block_exec: Arc::new(AtomicBool::new(false)),
             block_network_release: Arc::new(AtomicBool::new(false)),
             network_release_started: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -470,6 +474,12 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_exec_outputs(&self, outputs: impl IntoIterator<Item = String>) {
         *self.exec_outputs.lock().unwrap() = outputs.into_iter().collect();
+    }
+
+    /// Queue a whole answer, exit code included, for the next `exec()` call
+    /// that finds none queued before it.
+    pub fn push_exec_result(&self, result: super::ExecOutput) {
+        self.exec_results.lock().unwrap().push_back(result);
     }
 
     /// Hold future `exec()` calls until [`Self::release_execs`] is called.
@@ -1214,6 +1224,9 @@ impl super::Grill for MockGrill {
             self.exec_started.add_permits(1);
             let permit = self.exec_release.acquire().await.expect("exec gate closed");
             permit.forget();
+        }
+        if let Some(result) = self.exec_results.lock().unwrap().pop_front() {
+            return Ok(result);
         }
         self.exec_outputs
             .lock()

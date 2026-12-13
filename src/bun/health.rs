@@ -33,6 +33,10 @@ pub const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 300;
 /// `health.restart_after` is unset: see [`restart_after_secs`].
 pub const DEFAULT_RESTART_AFTER_SECS: u64 = 60;
 
+/// The shortest `health.interval` an exec check may have, in seconds: each
+/// exec probe starts a process (#634, decision 7).
+pub const MIN_EXEC_INTERVAL_SECS: u64 = 5;
+
 /// The longest `health.interval`, `health.initial_delay`,
 /// `health.startup_timeout` or `health.restart_after` validation accepts,
 /// in seconds: one day.
@@ -245,6 +249,10 @@ pub struct HealthCounters {
     /// never counted against the app); a probe that runs clears it. It's
     /// evidence for the decision that gives the instance up or restarts it.
     pub last_probe_error: Option<String>,
+    /// What the last exec probe's command said (its exit and the start of
+    /// its output), as evidence. The app wrote it. `None` for the network
+    /// kinds.
+    pub last_probe_output: Option<String>,
 }
 
 impl HealthCounters {
@@ -256,6 +264,7 @@ impl HealthCounters {
             starting_since: None,
             not_ready_since: None,
             last_probe_error: None,
+            last_probe_output: None,
         }
     }
 

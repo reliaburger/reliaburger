@@ -198,14 +198,46 @@ port = 6379
 protocol = "tcp"          # probes health.port, or the app's port
 ```
 
-`exec` (a command run inside the instance, passing on exit status 0) is
-parsed, with its `command`, but `relish apply` refuses it until exec probes
-land (#634).
+`exec` runs a `command` inside the instance, where the app runs, with the
+app's own environment, and passes when it exits 0 within `timeout`. It's for
+the services whose own client says whether they're up:
+
+```toml
+[app.db]
+image = "postgres:17"
+port = 5432
+
+[app.db.health]
+protocol = "exec"
+command = ["pg_isready", "-q"]
+interval = 10             # at least 5 for exec
+startup_timeout = 600     # a database replaying its log may need longer than 300
+```
+
+`redis-cli ping` and `mysqladmin ping` work the same way, and so does
+`grpc_health_probe` for a gRPC service. An exec probe is a process, and on
+runc a `runc exec` too, so it costs more than a TCP connect: `relish apply`
+refuses an `interval` under 5 seconds for one, and a node runs at most four
+exec probes at once. A probe waiting for its turn isn't failing; its
+`timeout` starts once it runs. A command that doesn't exit within its
+`timeout` fails the probe and is killed, along with anything it started.
+Use commands that don't leave a daemon behind. A program the image doesn't
+have fails the probe too, and the decision says `couldn't start`. The first
+4 KiB of what the command printed, and its exit status, go into the
+`restart.health_failed` and `restart.never_healthy` decisions as
+`probe_output`, which `relish ... -o json` shows inside `untrusted`: the app
+wrote it.
+
+On an `exec` or `script` app the check runs on the host, beside the app, so
+the node's `[process_workloads] allowed_binaries` must name its program, as it
+must the app's own (placement and the node both check). Until mount isolation
+lands (#714), it sees the host as the app does.
 
 `health.port` works without an app `port`, so an app can probe a separate
 admin listener. `relish apply` refuses an `http` or `https` check without a
 `path`, a `path` on a `tcp` or `exec` check, a `command` on anything but
-`exec`, a check with no port to probe, a zero interval, timeout, threshold,
+`exec`, an `exec` check without one or with an `interval` under 5 seconds, a
+check with no port to probe, a zero interval, timeout, threshold,
 `startup_timeout` or `restart_after`, an `interval`, `initial_delay`,
 `startup_timeout` or `restart_after` over a day (86400 seconds), a
 `timeout` longer than the `interval`, a `startup_timeout` shorter than

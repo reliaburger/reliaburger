@@ -4434,6 +4434,32 @@
           ]
         },
         {
+          "id": "issue-634-runc_an_exec_health_check_follows_the_redis_server",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_an_exec_health_check_follows_the_redis_server",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/bun/probe.rs",
+            "src/grill/process_owner/exec.rs"
+          ]
+        },
+        {
+          "id": "issue-634-runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/bun/probe.rs",
+            "src/grill/process_owner/exec.rs"
+          ]
+        },
+        {
           "id": "issue-2420-runc_a_hostname_change_leaves_live_containers_under_control",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_hostname_change_leaves_live_containers_under_control",
