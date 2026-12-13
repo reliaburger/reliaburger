@@ -111,6 +111,46 @@ pub trait AddressLayer: Send + Sync + 'static {
     /// Take the address off `interface`. Removing an absent address is not
     /// an error.
     fn remove(&self, network: &AddressNetwork, interface: &str) -> Result<(), LayerError>;
+    /// Probe for `network` and listen for the whole probe, returning every
+    /// hardware address that answered, lowercase. A node that doesn't hold
+    /// the address runs this to see who answers for it.
+    fn observe(
+        &self,
+        network: &AddressNetwork,
+        interface: &str,
+    ) -> Result<Vec<String>, LayerError> {
+        let _ = (network, interface);
+        Err(LayerError::Unsupported(
+            "observing addresses needs Linux".into(),
+        ))
+    }
+    /// The hardware addresses of this host's Ethernet interfaces,
+    /// lowercase.
+    fn macs(&self) -> Result<Vec<String>, LayerError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The Ethernet hardware addresses in `ip -j link show`'s output,
+/// lowercase, without duplicates (a bond's members share one).
+pub fn parse_link_macs(json: &[u8]) -> Result<Vec<String>, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Link {
+        #[serde(default)]
+        link_type: Option<String>,
+        #[serde(default)]
+        address: Option<String>,
+    }
+    let links: Vec<Link> = serde_json::from_slice(json)?;
+    let mut macs: Vec<String> = links
+        .into_iter()
+        .filter(|link| link.link_type.as_deref() == Some("ether"))
+        .filter_map(|link| link.address)
+        .map(|mac| mac.to_lowercase())
+        .collect();
+    macs.sort();
+    macs.dedup();
+    Ok(macs)
 }
 
 /// Put `network` on `interface` until `lease_until`, working the lifetime
@@ -225,6 +265,8 @@ struct Recorded {
     interfaces: Vec<InterfaceAddress>,
     present: BTreeMap<IpAddr, Instant>,
     conflicts: BTreeMap<IpAddr, String>,
+    answers: BTreeMap<IpAddr, Vec<String>>,
+    macs: Vec<String>,
     calls: Vec<LayerCall>,
     fail_removes: bool,
     probe_delay: Duration,
@@ -272,6 +314,18 @@ impl RecordingLayer {
     /// Make probes for `address` hear `mac`.
     pub fn set_conflict(&self, address: IpAddr, mac: &str) {
         self.with(|recorded| recorded.conflicts.insert(address, mac.to_string()));
+    }
+
+    /// Make `observe` for `address` hear these hardware addresses.
+    pub fn set_answers(&self, address: IpAddr, macs: &[&str]) {
+        let macs = macs.iter().map(|mac| mac.to_string()).collect();
+        self.with(|recorded| recorded.answers.insert(address, macs));
+    }
+
+    /// This fake host's own hardware addresses.
+    pub fn set_macs(&self, macs: &[&str]) {
+        let macs = macs.iter().map(|mac| mac.to_string()).collect();
+        self.with(|recorded| recorded.macs = macs);
     }
 
     /// Whether `address` is on the interface now, as the kernel would say.
@@ -345,6 +399,25 @@ impl AddressLayer for RecordingLayer {
     fn announce(&self, network: &AddressNetwork, _interface: &str) -> Result<(), LayerError> {
         self.with(|recorded| recorded.calls.push(LayerCall::Announce(network.address)));
         Ok(())
+    }
+
+    fn observe(
+        &self,
+        network: &AddressNetwork,
+        _interface: &str,
+    ) -> Result<Vec<String>, LayerError> {
+        Ok(self.with(|recorded| {
+            recorded.calls.push(LayerCall::Probe(network.address));
+            recorded
+                .answers
+                .get(&network.address)
+                .cloned()
+                .unwrap_or_default()
+        }))
+    }
+
+    fn macs(&self) -> Result<Vec<String>, LayerError> {
+        Ok(self.with(|recorded| recorded.macs.clone()))
     }
 
     fn remove(&self, network: &AddressNetwork, _interface: &str) -> Result<(), LayerError> {
@@ -630,6 +703,54 @@ mod linux {
             }
         }
 
+        fn observe(
+            &self,
+            network: &AddressNetwork,
+            interface: &str,
+        ) -> Result<Vec<String>, LayerError> {
+            let mac = mac_of(interface)?;
+            let (socket, probe, probed) = match network.address {
+                IpAddr::V4(address) => (
+                    PacketSocket::open(interface, ETHERTYPE_ARP)?,
+                    frame::arp_probe(mac, address).to_vec(),
+                    Probed::V4(address),
+                ),
+                IpAddr::V6(address) => (
+                    PacketSocket::open(interface, ETHERTYPE_IPV6)?,
+                    frame::neighbour_probe(mac, address).to_vec(),
+                    Probed::V6(address),
+                ),
+            };
+            socket.send(&probe)?;
+            let deadline = Instant::now() + PROBE_WAIT;
+            let mut buffer = [0u8; 1514];
+            let mut heard: Vec<String> = Vec::new();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    heard.sort();
+                    return Ok(heard);
+                }
+                let Some(read) = socket.receive(&mut buffer, left)? else {
+                    continue;
+                };
+                if let Some(theirs) = frame::conflict_in(&buffer[..read], probed, mac) {
+                    let theirs = frame::format_mac(&theirs);
+                    if !heard.contains(&theirs) {
+                        heard.push(theirs);
+                    }
+                }
+            }
+        }
+
+        fn macs(&self) -> Result<Vec<String>, LayerError> {
+            let json = run_ip(&["-j", "link", "show"])?;
+            super::parse_link_macs(&json).map_err(|error| LayerError::Command {
+                command: "ip -j link show".into(),
+                detail: error.to_string(),
+            })
+        }
+
         fn add(
             &self,
             network: &AddressNetwork,
@@ -910,6 +1031,24 @@ mod tests {
             .map(|own| own.managed)
             .collect();
         assert_eq!(managed, [false, false, false, true]);
+    }
+
+    /// #2109: the leader tells the holder's answers from another device's
+    /// by the holder's own hardware addresses: every Ethernet link's, not
+    /// loopback's, lowercase, once each.
+    #[test]
+    fn the_node_reports_each_ethernet_mac_once() {
+        let json = br#"[
+            {"ifname":"lo","link_type":"loopback","address":"00:00:00:00:00:00"},
+            {"ifname":"enp1s0","link_type":"ether","address":"52:54:00:AB:CD:01"},
+            {"ifname":"bond0","link_type":"ether","address":"52:54:00:ab:cd:01"},
+            {"ifname":"wg0","link_type":"none"},
+            {"ifname":"wlan0","link_type":"ether","address":"52:54:00:ab:cd:02"}
+        ]"#;
+        assert_eq!(
+            parse_link_macs(json).unwrap(),
+            ["52:54:00:ab:cd:01", "52:54:00:ab:cd:02"]
+        );
     }
 
     /// A layer whose `add` takes as long as a stalled `ip` would.

@@ -565,6 +565,18 @@ uses it, the node about to take it hears that device answer its probe, gives
 the address back, and `relish wtf` names the device's MAC. The cluster doesn't
 fight a device for an address; it tries again every 30 seconds.
 
+A device can also take the address after a node holds it. So every 30
+seconds each other ingress node on the segment probes the address, the same
+probe the holder ran, and the leader compares the hardware addresses that
+answered with the holder's own: any other is an `address-intruder` in
+`relish wtf`, naming the device and the node that heard it. Each of those
+nodes also sends the address a plain HTTP request on the ingress port, and
+expects any answer, a 404 included. When none of them gets one, `relish wtf`
+reports `address-unreachable` as critical, and as a warning when only some
+don't: the holder renews with the leader but the address isn't arriving, on a
+network that ignores gratuitous ARP, say, or a node whose cluster traffic
+takes another network than its clients.
+
 Which nodes can hold it: a Linux node running Bun as root, with `[ingress]`
 enabled and an address of its own on the segment (`192.168.1.11/24`, say).
 When the interface can't be found that way, name it:
@@ -583,7 +595,7 @@ What happens when things go wrong:
 | The holder was also the leader | A new leader is elected, waits the full lease from its election, then grants it | about 10 s |
 | Bun stops, upgrades or reboots | The holder closes kept-alive connections, drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
 | The holder's ingress stops serving: its view of the cluster lapses, or its agent loop is stuck in one turn for 10 s | As a stop | 2 to 3 s |
-| Another device takes the address | `relish wtf` goes critical and names its MAC | it doesn't move |
+| Another device takes the address | The other nodes' probes hear it; `relish wtf` goes critical and names its MAC | it doesn't move |
 
 During a graceful handover the holder ends the connections clients keep
 open between requests: an HTTP/1 answer carries `Connection: close`, and an

@@ -2635,6 +2635,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             });
             settings.in_flight = bound.in_flight();
             settings.connection_drain = Some(bound.connection_drain());
+            settings.ingress_http_port = Some(bound.http_addr.port());
             settings.declared = Some(Arc::new(declared_tx));
             #[cfg(target_os = "linux")]
             let (handover, _) = {
