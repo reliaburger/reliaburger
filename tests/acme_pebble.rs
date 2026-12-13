@@ -345,7 +345,7 @@ fn acme_routes(backend_port: u16) -> Arc<RwLock<RoutingTable>> {
 /// GET `https://HOST/` from the ingress on `https_port`, trusting only
 /// `root_pem`.
 async fn fetch_over_tls(root_pem: &str, https_port: u16) -> Result<String, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = reliaburger::tls_provider::ring().install_default();
     let client = reqwest::Client::builder()
         .tls_certs_only([reqwest::Certificate::from_pem(root_pem.as_bytes()).unwrap()])
         .resolve(
@@ -496,7 +496,7 @@ async fn three_nodes_serve_the_certificate_the_leader_ordered() {
 /// The leaf certificate the ingress on `https_port` serves for [`HOST`], as
 /// DER, from a handshake that trusts only `root_pem`.
 async fn served_leaf(root_pem: &str, https_port: u16) -> Result<Vec<u8>, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = reliaburger::tls_provider::ring().install_default();
     let mut roots = rustls::RootCertStore::empty();
     for block in pem::parse_many(root_pem).map_err(|error| error.to_string())? {
         roots
@@ -638,7 +638,7 @@ async fn renewal_under_live_traffic_fails_no_request() {
         );
         let root = issuing_root.clone();
         drivers.push(tokio::spawn(async move {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = reliaburger::tls_provider::ring().install_default();
             let client = reqwest::Client::builder()
                 .tls_certs_only([reqwest::Certificate::from_pem(root.as_bytes()).unwrap()])
                 .resolve(HOST, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
