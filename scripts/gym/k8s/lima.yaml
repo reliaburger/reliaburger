@@ -4,9 +4,11 @@
 # they reach each other directly. No mounts: lab.sh copies what a node needs,
 # so nothing on the host is visible inside.
 #
-# Every guest port is ignored here; lab.sh adds the one forward the solver
-# needs (the API server, gymk8s-1's 6443, to 127.0.0.1:16443 on the host)
-# when it creates the server.
+# Every guest port is ignored here, TCP and UDP; lab.sh adds the forwards the
+# solver needs when it creates the first VM: on the k3s lab the API server
+# (gymk8s-1's 6443, to 127.0.0.1:16443 on the host) and Prometheus (9090, to
+# 19090); on the Reliaburger lab (../rb-lab/lab.sh, the same template) node
+# 1's API (9117, to 17117).
 images:
   - location: "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img"
     arch: "aarch64"
@@ -23,4 +25,7 @@ networks:
   - lima: user-v2
 portForwards:
   - guestPortRange: [1, 65535]
+    ignore: true
+  - guestPortRange: [1, 65535]
+    proto: udp
     ignore: true

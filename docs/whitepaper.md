@@ -1472,9 +1472,9 @@ throughput target was qualified for 0.2.0: 12 hours at 4,600 accepted a second,
 alongside apps and faults
 ([record](qualification/2026-10-17-v0.2.0-job-qualification.md),
 [#668](https://github.com/reliaburger/reliaburger/issues/668)). Every release gate
-since runs a jobs soak above that rate, and the 0.2.8 day run accepted
-2,649,391,295 no-op host-job tasks in 24 hours on three VMs
-([record](qualification/2026-11-14-v0.2.8-memory-run.md)).
+since runs a jobs soak above that rate, and the 0.3.5 day run accepted
+2,357,254,429 no-op host-job tasks in 24 hours on three VMs
+([record](qualification/2026-12-05-v0.3.5-day-run.md)).
 
 ### Short commands in reusable containers
 
