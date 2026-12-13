@@ -1287,7 +1287,7 @@ fn check_health(inputs: &WtfInputs, report: &mut WtfReport) {
                     .collect(),
                 suggestion: format!(
                     "the same check fails the same way after every restart, so the node \
-                     stopped trying: run `relish why restart {}` for the probe and its \
+                     stopped trying: run `relish agent explain --restart {}` for the probe and its \
                      error, fix the check's path, port or command (or give a slow starter \
                      a longer startup_timeout) and apply again",
                     app.never_ready[0].instance
@@ -5726,7 +5726,7 @@ pub(super) mod tests {
         assert!(
             finding
                 .suggestion
-                .contains("relish why restart default__db-0")
+                .contains("relish agent explain --restart default__db-0")
         );
     }
 
