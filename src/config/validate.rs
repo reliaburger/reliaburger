@@ -196,6 +196,38 @@ impl Config {
                 }
             })?;
         }
+        self.validate_addresses()
+    }
+
+    /// `[address.<name>]` tables (#2109): DNS-label names, at most
+    /// [`crate::address::MAX_ADDRESSES`], no IP declared twice. The
+    /// council checks the same again against what is already declared.
+    fn validate_addresses(&self) -> Result<(), ConfigError> {
+        let refuse = |name: &str, reason: String| ConfigError::Validation {
+            field: format!("address.{name}"),
+            context: "address".into(),
+            reason,
+        };
+        if self.address.len() > crate::address::MAX_ADDRESSES {
+            return Err(refuse(
+                "*",
+                format!(
+                    "a cluster may declare at most {} addresses",
+                    crate::address::MAX_ADDRESSES
+                ),
+            ));
+        }
+        let mut seen = std::collections::BTreeMap::new();
+        for (name, spec) in &self.address {
+            name.parse::<crate::address::AddressName>()
+                .map_err(|error| refuse(name, error.to_string()))?;
+            if let Some(other) = seen.insert(spec.network.address, name) {
+                return Err(refuse(
+                    name,
+                    format!("{} is already address.{other}", spec.network.address),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -2960,6 +2992,64 @@ exec = "/usr/bin/python3""#,
     // -----------------------------------------------------------------------
     // Namespace / permission / build validation (12b.2 T6)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn address_tables_parse_and_validate() {
+        let config = Config::parse(
+            r#"
+            [address.front]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+
+            [address.front6]
+            network = "2001:db8::50/64"
+            serves = "ingress"
+            "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.address.len(), 2);
+    }
+
+    #[test]
+    fn address_tables_refuse_bad_names_duplicates_and_unknown_purposes() {
+        let duplicate = Config::parse(
+            r#"
+            [address.a]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+            [address.b]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+            "#,
+        )
+        .unwrap();
+        let error = duplicate.validate().unwrap_err().to_string();
+        assert!(error.contains("already address.a"), "{error}");
+
+        let bad_name =
+            Config::parse("[address.Front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"")
+                .unwrap();
+        assert!(bad_name.validate().is_err());
+
+        for toml in [
+            "[address.front]\nnetwork = \"192.168.1.50/32\"\nserves = \"ingress\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"workload\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"\nport = 80",
+        ] {
+            assert!(Config::parse(toml).is_err(), "{toml}");
+        }
+
+        let mut many = String::new();
+        for index in 0..=crate::address::MAX_ADDRESSES {
+            many.push_str(&format!(
+                "[address.a{index}]\nnetwork = \"10.0.0.{}/24\"\nserves = \"ingress\"\n",
+                index + 10
+            ));
+        }
+        assert!(Config::parse(&many).unwrap().validate().is_err());
+    }
 
     #[test]
     fn validate_namespace_negative_quota_rejected() {

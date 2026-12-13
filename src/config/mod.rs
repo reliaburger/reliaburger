@@ -73,6 +73,10 @@ pub struct Config {
     /// field has another name.
     #[serde(rename = "use", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uses: BTreeMap<String, UseSpec>,
+    /// Failover addresses keyed by name (#2109): a cluster address that one
+    /// ingress node holds at a time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub address: BTreeMap<String, crate::address::AddressSpec>,
 }
 
 impl Config {

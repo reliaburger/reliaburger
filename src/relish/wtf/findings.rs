@@ -387,6 +387,18 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "address-unheld",
+        severities: CRITICAL,
+        meaning: "no node holds a failover address, so nothing answers the router's port forward",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "address-conflict",
+        severities: CRITICAL,
+        meaning: "another device answers for a failover address, so the cluster won't take it",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "acme-no-account",
         severities: CRITICAL,
         meaning: "the cluster's leader can't create or open its ACME account, so no tls = \"acme\" host gets a certificate",

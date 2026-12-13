@@ -30,7 +30,7 @@ App scheduling, batch jobs, ingress, mTLS, service discovery, metrics, logs, a r
 
 Small & simple.
 
-8 resource kinds and a tenth of the code: 202,730 lines of Rust, against 2,134,280 of Go for the same features on Kubernetes, [counted the same way](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-10-loc-comparison.md).
+9 resource kinds and a tenth of the code: 202,730 lines of Rust, against 2,134,280 of Go for the same features on Kubernetes, [counted the same way](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-11-10-loc-comparison.md).
 
 THE WHITEPAPER
 
@@ -93,7 +93,7 @@ Raft for leadership, capped at seven voters. SWIM gossip to spread the news. eBP
 
 - ### Small enough to hold in a context window.
 
-  Reliaburger has 8 resource kinds and 221 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
+  Reliaburger has 9 resource kinds and 224 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
 
 - ### Rules it can’t talk its way past.
 

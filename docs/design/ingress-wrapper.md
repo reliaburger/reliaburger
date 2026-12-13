@@ -27,7 +27,7 @@ Wrapper provides:
 
 Wrapper runs as a set of async tasks inside the Bun agent process (not a separate process). When enabled, it binds to ports 80 and 443 on the host network namespace and proxies incoming requests to backend containers identified by their dynamically allocated host ports. The routing table is derived from the service map. When instances are added, removed, or rescheduled, Wrapper rebuilds its routing table.
 
-Wrapper is disabled by default. Operators enable it on selected nodes with `[ingress] enabled = true` in `node.toml`. An external load balancer (cloud LB, DNS round-robin, or BGP anycast) can sit in front of those nodes.
+Wrapper is disabled by default. Operators enable it on selected nodes with `[ingress] enabled = true` in `node.toml`. On one LAN, a *failover address* (`[address.<name>]`, #2109) gives those nodes one address that the council keeps on exactly one of them and moves when it stops or dies, so a router's port forward needs no load balancer (§3.6). A cloud load balancer or DNS round robin can still sit in front of the nodes instead; BGP anycast isn't built.
 
 ---
 
@@ -95,6 +95,10 @@ Every accepted connection gets the deadlines in `sesame::connection::ConnectionT
                     │         └──► api-1 @ 127.0.0.1:28934        │
                     └─────────────────────────────────────────────┘
 ```
+
+### 3.1.1 IPv6
+
+Each listener has a twin on `[::]` with the same port and `IPV6_V6ONLY` set (`bind_v6` in `src/wrapper/proxy.rs`), so an IPv6 failover address reaches the ingress and IPv4 clients keep plain IPv4 peer addresses for `X-Forwarded-For` and the per-source limits. A host without IPv6 logs once and serves IPv4 only. Backends stay IPv4: the cluster's internals are IPv4 (`node_ip: Ipv4Addr` in `src/onion/catalog.rs`), and only the front door changes.
 
 ### 3.2 Routing Table Design
 
@@ -269,6 +273,16 @@ Drain coordination is event-driven: Bun publishes a `DrainBackend { app, instanc
 > WebSockets get Close 1001 at once, its HTTP requests keep the 30 s drain,
 > and the receipt follows when they finish. A backend this node runs keeps
 > the local rule: 1001 at its `drain_timeout` deadline.
+
+### 3.6 Failover Addresses (#2109)
+
+A failover address is one LAN address that the council keeps on exactly one ingress node. The record lives in council state (`DesiredState::addresses`, `src/address/types.rs`): the address and its segment's prefix, its purpose (only `ingress` in 0.4.0; #662 adds workloads), the holder, and a generation bumped on every grant and release. Grants and releases are `RaftRequest::Address` entries that name the generation they were decided at; the state machine refuses one whose generation has moved on.
+
+Renewals are not Raft writes. Every ingress node posts `POST /v1/addresses/renew` to the leader once a second, with a report of whether it could hold an address (ingress ready, Linux, rootful, its own interface addresses). The leader answers only after a leadership proof that started after the renewal arrived (`CouncilNode::is_leader`, shared per round by `SharedProof`), records the time in `AddressContacts`, and lists the addresses the node holds. With no address declared, it answers at once without a proof.
+
+Three fences keep two holders apart: the holder drops the address `LEASE` (5 s) after it *sent* the last answered renewal; the kernel drops it by itself when its `valid_lft` (what's left of the lease, in whole seconds, rounded down) runs out, so a crashed or hung Bun is fenced too; and the leader moves an address only after `LEASE + MARGIN` (7 s) without answering its holder, counting a new term as an answer to everyone. `src/address/model_tests.rs` checks the three with a proptest model of partitions, lost and late messages, crashes, leader changes, 1% clock skew and a late kernel.
+
+The leader's assigner (`src/address/assign.rs`) grants an unheld address to an eligible node, preferring one that isn't the leader, then the one holding fewest addresses, then the lowest id. An address never moves back to a node that returns. The holder (`src/address/holder.rs`, driven by `src/bun/addresses.rs`) probes first (an ARP probe from `0.0.0.0`, or a neighbour solicitation from `::`), adds the address as a `/32` or `/128` with `preferred_lft 0` so it's never a source address, and sends three gratuitous ARPs or unsolicited neighbour advertisements a second apart. Another device answering the probe makes the node give the grant back (`ReleaseReason::Conflict`), and the leader tries again after 30 s. A node that is stopping, upgrading or whose ingress is unhealthy drains requests in flight for up to `HANDOVER_DRAIN` (5 s), removes the address and commits a release, and the leader grants it on at its next pass, without waiting out a lease (a handover took about 2 s in the in-process cluster test; the leader telling the new holder directly, as the plan has it, is a follow-up).
 
 ---
 
@@ -929,6 +943,9 @@ Wrapper validates ingress configuration at deploy time:
 | **rustls handshake failure** | Client sends unsupported TLS version or cipher suite | Connection dropped during handshake | Client-side fix (upgrade TLS version). Wrapper logs the failure at debug level to avoid log flooding. |
 | **Upstream connection refused** | Backend process crashed between service-map update and request routing | Wrapper retries the request on up to two other backends, because a connection that never opened is safe to replay (§3.3). It returns 502 only when every candidate refuses. A 5xx from a backend that did answer is returned as-is. | Automatic: the backend is dropped from the pool when the service map marks it unhealthy; subsequent requests pick a healthy backend. Bun's container supervision restarts the crashed process. |
 | **Pooled connection closed by the backend** | The backend's keep-alive idle timeout closed a connection just as Wrapper reused it | Idempotent requests, and requests whose body was never sent, are retried once on a fresh connection; a streamed `POST` answers 502 rather than risk running twice. | Automatic. Wrapper's 50 s pool idle timeout sits under common backend keep-alive defaults, so the race is rare. |
+| **Failover address holder dies** | The leader stops hearing its renewals | Traffic to the address goes nowhere until another node takes it: about 8 to 10 s, more if a client or router ignores gratuitous ARP. Established connections to the dead node are lost. | Automatic after `LEASE + MARGIN` (7 s); the new holder announces the address |
+| **Failover address taken by another device** | The holder's probe hears another MAC | No node holds the address; `relish wtf` names the MAC | Operator moves the device or picks another address; the leader retries every 30 s |
+| **Failover address removed from the interface** (systemd-networkd reconfiguring the link) | The holder's once-a-second check | Up to a second of refused connections | Automatic: the holder adds it back with what's left of its lease |
 
 ---
 
@@ -979,6 +996,10 @@ Limitations:
 Below the rate limiter, the listeners bound what a flood can cost Bun itself (#2383). The two listeners share a cap on open connections (`max_open_connections`, 32,768); a connection accepted past it is closed before it costs a task. `max_connections` (10,000) is a separate cap on requests in flight. The TLS listener allows 512 handshakes in progress, and at most `max_tls_handshakes_per_source` (16) from one client address, so one host opening silent sockets can't keep every slot full. When `accept` fails because the process is out of file descriptors or kernel memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), every accept loop in `sesame::connection` and the ingress pauses 100 ms instead of retrying at once: the pending connection stays queued, so an immediate retry fails the same way and spins a core. The API and registry listeners share the back-off but have no connection cap, except a lite node's API, which holds at most 256 connections (`NodeProfile::api_max_connections`, #2561).
 
 For production deployments facing DDoS risk, operators should place a dedicated DDoS mitigation service (Cloudflare, AWS Shield, etc.) in front of the cluster. Wrapper's rate limiting protects against application-layer abuse, not network-layer floods.
+
+### 8.3.1 The Failover Address Answers the Ingress Only
+
+The perimeter (`src/firewall/rules.rs`) drops anything sent to a failover address except TCP to the ingress ports, before the rule that lets cluster members reach every port, so the address published in DNS never answers on the management API, DNS or the cluster ports, whoever asks. ICMP passes, for ping and neighbour discovery.
 
 ### 8.4 Header Security
 

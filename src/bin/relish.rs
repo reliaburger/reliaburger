@@ -1259,6 +1259,12 @@ enum Command {
         #[command(subcommand)]
         action: PolicyAction,
     },
+    /// The cluster's failover addresses: who holds each, and moving or
+    /// removing one.
+    Addresses {
+        #[command(subcommand)]
+        action: Option<AddressesAction>,
+    },
     /// Back up the cluster's root CA, check the backup, and rotate intermediates.
     Ca {
         #[command(subcommand)]
@@ -2180,6 +2186,24 @@ enum GitopsAction {
     /// Turn GitOps off for the whole cluster (admin only; audited). What
     /// GitOps wrote stays in place.
     Disable,
+}
+
+#[derive(Subcommand)]
+enum AddressesAction {
+    /// Hand an address over to another node (admin only), gracefully:
+    /// the holder drains, gives it up, and the leader grants it on.
+    Move {
+        /// The address's name.
+        name: String,
+        /// The node to hand it to; the best eligible node when left out.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Remove an address (admin only). Its holder gives it up first.
+    Remove {
+        /// The address's name.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3715,6 +3739,16 @@ async fn main() -> ExitCode {
                 LeaseAction::Break { target } => lease_cmd::lease_break(target, cli.output).await,
             }
         }
+        Command::Addresses { action } => match &action {
+            None => reliaburger::relish::addresses_cmd::addresses_list(cli.output).await,
+            Some(AddressesAction::Move { name, to }) => {
+                reliaburger::relish::addresses_cmd::addresses_move(name, to.as_deref(), cli.output)
+                    .await
+            }
+            Some(AddressesAction::Remove { name }) => {
+                reliaburger::relish::addresses_cmd::addresses_remove(name, cli.output).await
+            }
+        },
         Command::Policy { action } => match &action {
             PolicyAction::List => reliaburger::relish::policy_cmd::policy_list(cli.output).await,
             PolicyAction::Audit => reliaburger::relish::policy_cmd::policy_audit(cli.output).await,
@@ -4678,6 +4712,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::Gitops { .. }
         | Command::Acme { .. }
         | Command::Policy { .. }
+        | Command::Addresses { .. }
         | Command::Lease { .. }
         | Command::Proposal { .. }
         | Command::Undo { .. }
@@ -4896,6 +4931,7 @@ mod tests {
         "secret",
         "gitops",
         "acme",
+        "addresses",
         "policy",
         "lease",
         "ca",

@@ -55,6 +55,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_isolation(inputs, &mut report);
         check_gitops(inputs, &mut report);
         check_acme(inputs, &mut report);
+        check_addresses(inputs, &mut report);
         check_backups(inputs, &mut report);
         check_policies(inputs, &mut report);
         check_job_waits(inputs, &mut report);
@@ -191,6 +192,7 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown("isolation", &evidence.isolation, "cluster", report);
     record_unknown("gitops", &evidence.gitops, "cluster", report);
     record_unknown("acme", &evidence.acme, "cluster", report);
+    record_unknown("addresses", &evidence.addresses, "cluster", report);
     record_unknown("policies", &evidence.policies, "cluster", report);
     record_unknown("backups", &evidence.backups, "cluster", report);
     record_unknown("job_waits", &evidence.job_waits, "cluster", report);
@@ -2683,6 +2685,79 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// Failover addresses (#2109). One nobody holds is critical: nothing
+/// answers the router's port forward. The leader says why: no eligible node
+/// (each node's reason, a rootless Bun or no interface on the segment among
+/// them), or another device answering for the address, whose MAC is named.
+fn check_addresses(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(listing) = inputs.cluster.addresses.value() else {
+        return;
+    };
+    if listing.addresses.is_empty() {
+        return;
+    }
+    let mut found = false;
+    for address in &listing.addresses {
+        if let (None, Some(conflict)) = (&address.holder, &address.conflict) {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "address-conflict".to_string(),
+                title: format!(
+                    "another device answers for {} ({})",
+                    address.network.address, address.name
+                ),
+                details: vec![format!(
+                    "{} answered {}'s probe; the cluster doesn't fight it and tries again \
+                     every {} s",
+                    conflict.mac,
+                    conflict.seen_by,
+                    crate::address::CONFLICT_BACKOFF.as_secs()
+                )],
+                suggestion: format!(
+                    "find the device with MAC {} (often the router's DHCP pool hands the \
+                     address out): pick an address outside the pool, or reserve this one",
+                    conflict.mac
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: format!("address.{}", address.name),
+                cause: None,
+                strands: Vec::new(),
+            });
+            continue;
+        }
+        if address.holder.is_none() {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "address-unheld".to_string(),
+                title: format!(
+                    "no node holds {} ({})",
+                    address.network.address, address.name
+                ),
+                details: vec![
+                    address
+                        .unheld
+                        .clone()
+                        .unwrap_or_else(|| "the leader didn't say why".to_string()),
+                ],
+                suggestion: "an ingress node with an address of its own on the segment, \
+                             running Bun as root on Linux, can hold it; `relish addresses` \
+                             shows each node's reason"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("address.{}", address.name),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+    }
+    if !found {
+        report.ok.push(WtfOk {
+            id: "addresses".to_string(),
+            description: "every failover address has a holder".to_string(),
+        });
+    }
+}
+
 /// Council backups (#2016): configured but unable to run is critical, since
 /// nothing will be there to restore from. A voter without `[cluster.backup]`
 /// while others have it, a failing export, or none for
@@ -3112,6 +3187,7 @@ pub(super) mod tests {
                 }),
                 gitops: available(GitOpsObservation::default()),
                 acme: available(Default::default()),
+                addresses: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(vec![BackupObservation {
                     node_id: "node-1".to_string(),
@@ -3183,6 +3259,7 @@ pub(super) mod tests {
                 isolation: gone(),
                 gitops: gone(),
                 acme: gone(),
+                addresses: gone(),
                 policies: gone(),
                 backups: gone(),
                 job_waits: gone(),
@@ -4958,6 +5035,68 @@ pub(super) mod tests {
                 .iter()
                 .any(|(id, _)| id.starts_with("policy"))
         );
+    }
+
+    /// #2109: an unheld failover address is critical, and a conflict names
+    /// the MAC that answered.
+    #[test]
+    fn an_unheld_address_is_critical_and_a_conflict_names_the_device() {
+        use crate::address::status::{AddressListing, AddressStatus};
+        let entry = |name: &str, holder: Option<&str>| AddressStatus {
+            name: name.parse().unwrap(),
+            network: "192.168.1.50/24".parse().unwrap(),
+            purpose: crate::address::AddressPurpose::Ingress,
+            holder: holder.map(|node| crate::meat::NodeId(node.into())),
+            generation: 3,
+            held_since_unix_ms: None,
+            last_move: None,
+            conflict: None,
+            removing: false,
+            move_requested: None,
+            eligible: Vec::new(),
+            unheld: holder
+                .is_none()
+                .then(|| "no eligible node (wyse-2: Bun runs rootless)".to_string()),
+        };
+        let mut inputs = healthy_inputs();
+        inputs.cluster.addresses = available(AddressListing {
+            from_leader: true,
+            addresses: vec![entry("front", Some("wyse-1"))],
+        });
+        let report = diagnose(&inputs);
+        assert!(report.ok.iter().any(|ok| ok.id == "addresses"));
+
+        let mut conflicted = entry("back", None);
+        conflicted.conflict = Some(crate::address::types::AddressConflict {
+            seen_by: crate::meat::NodeId("wyse-3".into()),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            at_unix_ms: 0,
+        });
+        inputs.cluster.addresses = available(AddressListing {
+            from_leader: true,
+            addresses: vec![entry("front", None), conflicted],
+        });
+        let report = diagnose(&inputs);
+        let found: std::collections::BTreeSet<(&str, &str)> = report
+            .critical
+            .iter()
+            .filter(|finding| finding.id.starts_with("address"))
+            .map(|finding| (finding.id.as_str(), finding.affected_resource.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            std::collections::BTreeSet::from([
+                ("address-unheld", "address.front"),
+                ("address-conflict", "address.back")
+            ])
+        );
+        let conflict = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "address-conflict")
+            .unwrap();
+        assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
     }
 
     /// #1667: what `wtf` says about each `acme` host, at a fixed "now".

@@ -178,7 +178,7 @@ pub(super) async fn apply_handler(
     // write policies is refused first and their expressions never reach
     // the parser. The same check runs again below for permissions and
     // namespaces.
-    if !config.policy.is_empty()
+    if (!config.policy.is_empty() || !config.address.is_empty())
         && let Err(response) = authorize_operator_policy(&state, auth.as_deref()).await
     {
         return response;
@@ -262,6 +262,7 @@ pub(super) async fn apply_handler(
             || !config.namespace.is_empty()
             || !config.permission.is_empty()
             || !config.policy.is_empty()
+            || !config.address.is_empty()
             || !config.build.is_empty()
             || config
                 .app
@@ -306,6 +307,7 @@ pub(super) async fn apply_handler(
         if wrong_kind
             || !config.permission.is_empty()
             || !config.policy.is_empty()
+            || !config.address.is_empty()
             || !config.build.is_empty()
         {
             return lease_error_response(crate::testkit::lease::LeaseError::InvalidScope);
@@ -384,6 +386,7 @@ pub(super) async fn apply_handler(
     // affect other tenants.
     let operator_policy = !config.permission.is_empty()
         || !config.policy.is_empty()
+        || !config.address.is_empty()
         || (lease_id.is_none() && !config.namespace.is_empty());
     if operator_policy
         && let Err(response) = authorize_operator_policy(&state, auth.as_deref()).await
@@ -414,6 +417,17 @@ pub(super) async fn apply_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "policies apply only to a cluster, in a manifest without jobs"
+            })),
+        )
+            .into_response();
+    }
+    // Failover addresses, the same (#2109): a cluster fact, held by a node
+    // the council picks.
+    if !config.address.is_empty() && (!config.job.is_empty() || state.council.is_none()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "addresses apply only to a cluster, in a manifest without jobs"
             })),
         )
             .into_response();
@@ -536,6 +550,7 @@ pub(super) async fn apply_handler(
             || !config.namespace.is_empty()
             || !config.permission.is_empty()
             || !config.policy.is_empty()
+            || !config.address.is_empty()
             || !config.build.is_empty())
     {
         let response = cluster_apply(
@@ -1776,6 +1791,10 @@ pub(super) fn describe_write(request: &crate::council::types::RaftRequest) -> St
         RaftRequest::TestLeaseNamespaceSpec { name, .. } => {
             format!("leased namespace {name}")
         }
+        RaftRequest::Address(change) => match change.as_ref() {
+            crate::address::AddressChange::Declare { name, .. } => format!("address {name}"),
+            _ => "address".to_string(),
+        },
         _ => "resource".to_string(),
     }
 }

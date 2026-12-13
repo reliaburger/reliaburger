@@ -1,0 +1,980 @@
+//! Bun's two failover address loops (#2109).
+//!
+//! - [`run_address_leader`] runs on every node; only the leader acts. Once a
+//!   second it proves it leads, notes the term in its renewal contacts, and
+//!   proposes what [`crate::address::assign::assign`] decides: a grant for
+//!   an unheld address, a release for one whose holder went silent.
+//! - [`run_address_holder`] runs on every ingress node. Once a second it
+//!   renews with the leader, reporting whether it could hold an address,
+//!   and drives one [`Holder`] machine per address the leader says it holds,
+//!   carrying out the machine's actions on an [`AddressLayer`]. It also
+//!   removes any declared address it finds on its interfaces that it
+//!   doesn't hold, and puts back one it holds that something else removed
+//!   (systemd-networkd, say).
+//!
+//! A graceful stop, an upgrade or an OS reboot asks the holder loop to hand
+//! its addresses over first, through a [`HandoverHandle`].
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::address::holder::{Granted, Holder, HolderAction, HolderEvent};
+use crate::address::layer::{AddressLayer, InterfaceAddress, ProbeOutcome, pick_interface};
+use crate::address::types::{ReleaseOutcome, ReleaseRequest};
+use crate::address::{
+    AddressName, AddressNetwork, HANDOVER_DRAIN, HolderReport, RENEW_EVERY, ReleaseReason,
+    RenewAnswer, RenewRequest,
+};
+use crate::council::{CouncilNode, CouncilResponse, RaftRequest};
+use crate::meat::NodeId;
+
+/// How long one renewal or release request may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many announcements follow the first, one a round, so a switch or
+/// router that missed the first still learns the new MAC.
+const EXTRA_ANNOUNCEMENTS: u8 = 2;
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// The leader's loop: grant unheld addresses, take them from silent
+/// holders. Every node runs it; followers only wait.
+pub async fn run_address_leader(
+    council: Arc<CouncilNode>,
+    node_id: NodeId,
+    shutdown: CancellationToken,
+) {
+    let mut interval = tokio::time::interval(RENEW_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        leader_round(&council, &node_id).await;
+    }
+}
+
+/// One pass of the leader's loop.
+pub async fn leader_round(council: &CouncilNode, node_id: &NodeId) {
+    let declared = council
+        .read_desired(|desired| !desired.addresses.records.is_empty())
+        .await;
+    // A background loop: a round followers answer late only skips a tick
+    // (#1393).
+    if !declared || !council.is_leader().await {
+        return;
+    }
+    let addresses = council
+        .read_desired(|desired| desired.addresses.clone())
+        .await;
+    let changes = {
+        let mut contacts = council.address_contacts().lock().await;
+        let now = Instant::now();
+        contacts.observe_term(council.current_term(), now);
+        crate::address::assign::assign(&addresses, &contacts, node_id, now, now_unix_ms())
+    };
+    for change in changes {
+        let described = format!("{change:?}");
+        match council
+            .write_within(
+                Duration::from_secs(3),
+                RaftRequest::Address(Box::new(change)),
+            )
+            .await
+        {
+            Ok(CouncilResponse::Refused { reason }) => {
+                crate::diag!("addresses: refused {described}: {reason}");
+                return;
+            }
+            Ok(_) => crate::diag!("addresses: {described}"),
+            Err(error) => {
+                crate::diag!("addresses: could not write {described}: {error}");
+                return;
+            }
+        }
+    }
+}
+
+/// The holder loop's way to the leader.
+pub trait LeaderLink: Send + Sync + 'static {
+    /// Renew; `None` when no leader answered.
+    fn renew(&self, request: RenewRequest) -> impl Future<Output = Option<RenewAnswer>> + Send;
+    /// Release; `None` when no leader answered.
+    fn release(
+        &self,
+        request: ReleaseRequest,
+    ) -> impl Future<Output = Option<ReleaseOutcome>> + Send;
+}
+
+/// The real [`LeaderLink`]: HTTP to whichever node leads.
+pub struct HttpLeaderLink {
+    cluster_http: crate::cluster::ClusterHttp,
+    metrics_rx: crate::cluster::directory::MetricsReceiver,
+    directory_rx: watch::Receiver<crate::mustard::directory::NodeDirectory>,
+    raft_to_api_offset: i32,
+}
+
+impl HttpLeaderLink {
+    /// A link that finds the leader the way the placement poll does.
+    pub fn new(
+        cluster_http: crate::cluster::ClusterHttp,
+        metrics_rx: crate::cluster::directory::MetricsReceiver,
+        directory_rx: watch::Receiver<crate::mustard::directory::NodeDirectory>,
+        raft_to_api_offset: i32,
+    ) -> Self {
+        Self {
+            cluster_http,
+            metrics_rx,
+            directory_rx,
+            raft_to_api_offset,
+        }
+    }
+
+    fn leader_url(&self, path: &str) -> Option<String> {
+        let view = crate::cluster::directory::resolve_leader(
+            &self.metrics_rx,
+            &self.directory_rx,
+            self.raft_to_api_offset,
+            0,
+        )?;
+        let address = view.api_address?;
+        Some(self.cluster_http.url(&address.to_string(), path))
+    }
+
+    async fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Option<T> {
+        let url = self.leader_url(path)?;
+        let mut request = self.cluster_http.client().post(url).json(body);
+        if let Some(token) = self.cluster_http.bearer() {
+            request = request.bearer_auth(token);
+        }
+        let exchange = async { request.send().await?.error_for_status()?.json::<T>().await };
+        tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
+impl LeaderLink for HttpLeaderLink {
+    async fn renew(&self, request: RenewRequest) -> Option<RenewAnswer> {
+        self.post("/v1/addresses/renew", &request).await
+    }
+
+    async fn release(&self, request: ReleaseRequest) -> Option<ReleaseOutcome> {
+        self.post("/v1/addresses/release", &request).await
+    }
+}
+
+/// What the holder loop needs to know about its node.
+#[derive(Clone)]
+pub struct HolderSettings {
+    /// This node.
+    pub node_id: NodeId,
+    /// `[ingress] address_interface`, if set.
+    pub address_interface: Option<String>,
+    /// Why this node can never hold an address (rootless, not Linux).
+    pub cannot_hold: Option<String>,
+    /// Why the ingress isn't ready now, or `None` when it is.
+    pub unready: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// How many ingress requests are in flight, for the handover drain.
+    pub in_flight: Arc<dyn Fn() -> usize + Send + Sync>,
+    /// How long the handover drain waits at most.
+    pub drain: Duration,
+    /// Where the declared addresses go, for the perimeter firewall.
+    pub declared: Option<Arc<watch::Sender<std::collections::BTreeSet<std::net::IpAddr>>>>,
+}
+
+impl HolderSettings {
+    /// Settings for an ingress node that is always ready and has nothing
+    /// in flight: for tests, and the base the real settings start from.
+    pub fn new(node_id: NodeId) -> Self {
+        Self {
+            node_id,
+            address_interface: None,
+            cannot_hold: None,
+            unready: Arc::new(|| None),
+            in_flight: Arc::new(|| 0),
+            drain: HANDOVER_DRAIN,
+            declared: None,
+        }
+    }
+}
+
+/// One address on this node.
+struct Slot {
+    holder: Holder,
+    network: AddressNetwork,
+    interface: Option<String>,
+    announcements_left: u8,
+}
+
+/// The holder loop's state between rounds.
+pub struct HolderTask<L: LeaderLink, A: AddressLayer> {
+    settings: HolderSettings,
+    link: L,
+    layer: Arc<A>,
+    slots: BTreeMap<AddressName, Slot>,
+    declared: Vec<AddressNetwork>,
+    /// Set once Bun is going away: report unready, take nothing new.
+    leaving: Option<ReleaseReason>,
+}
+
+impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
+    /// A holder loop that holds nothing yet.
+    pub fn new(settings: HolderSettings, link: L, layer: Arc<A>) -> Self {
+        Self {
+            settings,
+            link,
+            layer,
+            slots: BTreeMap::new(),
+            declared: Vec::new(),
+            leaving: None,
+        }
+    }
+
+    /// The addresses this node should have on its interface now.
+    pub fn holding(&self) -> Vec<AddressName> {
+        let now = Instant::now();
+        self.slots
+            .iter()
+            .filter(|(_, slot)| slot.holder.should_be_present(now))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    async fn interfaces(&self) -> Vec<InterfaceAddress> {
+        let layer = Arc::clone(&self.layer);
+        match tokio::task::spawn_blocking(move || layer.interfaces()).await {
+            Ok(Ok(interfaces)) => interfaces,
+            Ok(Err(error)) => {
+                crate::diag!("addresses: could not list interfaces: {error}");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn report(&self, interfaces: &[InterfaceAddress]) -> HolderReport {
+        let unready = match &self.leaving {
+            Some(reason) => Some(format!("leaving: {reason}")),
+            None => (self.settings.unready)(),
+        };
+        HolderReport {
+            unready,
+            cannot_hold: self.settings.cannot_hold.clone(),
+            interfaces: interfaces
+                .iter()
+                .filter(|own| !own.is_host())
+                .map(InterfaceAddress::as_report)
+                .collect(),
+            interface_named: self.settings.address_interface.is_some(),
+            upgrading: matches!(self.leaving, Some(ReleaseReason::Upgrading)),
+        }
+    }
+
+    /// One round: renew, follow the answer, check leases, sweep.
+    pub async fn round(&mut self) {
+        // With nothing declared and nothing held there's nothing to report
+        // a segment for, so skip spawning `ip` twice a second on every
+        // ingress node. The first round after a declaration reports them.
+        let idle = self.declared.is_empty() && self.slots.is_empty();
+        let interfaces = if idle {
+            Vec::new()
+        } else {
+            self.interfaces().await
+        };
+        let report = self.report(&interfaces);
+        let unready = report.unready.clone();
+        let sent_at = Instant::now();
+        let answer = self
+            .link
+            .renew(RenewRequest {
+                node_id: self.settings.node_id.0.clone(),
+                report,
+            })
+            .await;
+        // A first answer that declares something, after an idle round,
+        // needs the interfaces the round skipped.
+        let mut interfaces = interfaces;
+        if idle
+            && answer
+                .as_ref()
+                .is_some_and(|answer| !answer.declared.is_empty() || !answer.held.is_empty())
+        {
+            interfaces = self.interfaces().await;
+        }
+        if let Some(answer) = answer {
+            self.follow(answer, sent_at, &interfaces).await;
+        }
+        let names: Vec<AddressName> = self.slots.keys().cloned().collect();
+        for name in &names {
+            self.feed(name, HolderEvent::Tick, &interfaces).await;
+        }
+        // An ingress that stopped serving gives its addresses up.
+        if let Some(detail) = unready
+            && self.leaving.is_none()
+        {
+            for name in &names {
+                self.feed(
+                    name,
+                    HolderEvent::Leave(ReleaseReason::Unhealthy {
+                        detail: detail.clone(),
+                    }),
+                    &interfaces,
+                )
+                .await;
+            }
+        }
+        self.announce_again().await;
+        self.sweep().await;
+        self.slots
+            .retain(|_, slot| slot.holder.state() != &crate::address::holder::HolderState::Idle);
+    }
+
+    async fn follow(
+        &mut self,
+        answer: RenewAnswer,
+        sent_at: Instant,
+        interfaces: &[InterfaceAddress],
+    ) {
+        self.declared = answer.declared;
+        if let Some(declared) = &self.settings.declared {
+            let addresses: std::collections::BTreeSet<std::net::IpAddr> = self
+                .declared
+                .iter()
+                .map(|network| network.address)
+                .collect();
+            declared.send_if_modified(|current| {
+                let changed = *current != addresses;
+                if changed {
+                    *current = addresses;
+                }
+                changed
+            });
+        }
+        match self.leaving.clone() {
+            None => {
+                for held in &answer.held {
+                    self.slots.entry(held.name.clone()).or_insert_with(|| Slot {
+                        holder: Holder::new(),
+                        network: held.network,
+                        interface: None,
+                        announcements_left: 0,
+                    });
+                }
+            }
+            // A node on its way out hands back any grant it didn't hold
+            // before, without probing or adding it: otherwise the address
+            // would sit granted to a node that never takes it, renewed for
+            // as long as the node keeps renewing.
+            Some(reason) => {
+                for held in &answer.held {
+                    if self.slots.contains_key(&held.name) {
+                        continue;
+                    }
+                    let _ = self
+                        .link
+                        .release(ReleaseRequest {
+                            node_id: self.settings.node_id.0.clone(),
+                            name: held.name.clone(),
+                            generation: held.generation,
+                            reason: reason.clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+        let names: Vec<AddressName> = self.slots.keys().cloned().collect();
+        for name in names {
+            let held = answer
+                .held
+                .iter()
+                .find(|held| held.name == name)
+                .map(|held| Granted {
+                    generation: held.generation,
+                    release_requested: held.release_requested,
+                });
+            self.feed(&name, HolderEvent::Answered { held, sent_at }, interfaces)
+                .await;
+        }
+    }
+
+    /// Give every address up: drain, remove, commit. Used on a graceful
+    /// stop, an upgrade and a reboot.
+    pub async fn leave_all(&mut self, reason: ReleaseReason) {
+        self.leaving = Some(reason.clone());
+        let interfaces = self.interfaces().await;
+        let names: Vec<AddressName> = self.slots.keys().cloned().collect();
+        for name in names {
+            self.feed(&name, HolderEvent::Leave(reason.clone()), &interfaces)
+                .await;
+        }
+    }
+
+    /// Take addresses again after [`Self::leave_all`]: the reason to leave
+    /// went away (an upgrade that failed before its exec).
+    pub fn resume(&mut self) {
+        self.leaving = None;
+    }
+
+    /// Feed one event to one slot's machine and carry out what it asks,
+    /// feeding back the events those actions produce.
+    async fn feed(
+        &mut self,
+        name: &AddressName,
+        event: HolderEvent,
+        interfaces: &[InterfaceAddress],
+    ) {
+        let mut events = vec![event];
+        while let Some(event) = events.pop() {
+            let Some(slot) = self.slots.get_mut(name) else {
+                return;
+            };
+            let actions = slot.holder.on(event, Instant::now());
+            for action in actions {
+                if let Some(next) = self.act(name, action, interfaces).await {
+                    events.push(next);
+                }
+            }
+        }
+    }
+
+    async fn act(
+        &mut self,
+        name: &AddressName,
+        action: HolderAction,
+        interfaces: &[InterfaceAddress],
+    ) -> Option<HolderEvent> {
+        let slot = self.slots.get_mut(name)?;
+        let network = slot.network;
+        if slot.interface.is_none() {
+            slot.interface = pick_interface(
+                interfaces,
+                &network,
+                self.settings.address_interface.as_deref(),
+            );
+        }
+        let interface = slot.interface.clone();
+        let layer = Arc::clone(&self.layer);
+        let unhealthy =
+            |detail: String| Some(HolderEvent::Leave(ReleaseReason::Unhealthy { detail }));
+        match action {
+            HolderAction::Probe => {
+                let Some(interface) = interface else {
+                    return unhealthy(format!("no interface on {network}"));
+                };
+                let outcome =
+                    tokio::task::spawn_blocking(move || layer.probe(&network, &interface)).await;
+                match outcome {
+                    Ok(Ok(ProbeOutcome::Clear)) => Some(HolderEvent::ProbeClear),
+                    Ok(Ok(ProbeOutcome::Conflict(mac))) => {
+                        crate::diag!("addresses: {mac} already answers for {network}");
+                        Some(HolderEvent::ProbeConflict { mac })
+                    }
+                    Ok(Err(error)) => unhealthy(format!("probe failed: {error}")),
+                    Err(error) => unhealthy(format!("probe failed: {error}")),
+                }
+            }
+            HolderAction::Add { lifetime } | HolderAction::Refresh { lifetime } => {
+                let adding = matches!(action, HolderAction::Add { .. });
+                let interface = interface?;
+                let result =
+                    tokio::task::spawn_blocking(move || layer.add(&network, &interface, lifetime))
+                        .await;
+                match result {
+                    Ok(Ok(())) => {
+                        if adding {
+                            crate::diag!("addresses: holding {name} ({network})");
+                            if let Some(slot) = self.slots.get_mut(name) {
+                                slot.announcements_left = EXTRA_ANNOUNCEMENTS;
+                            }
+                        }
+                        None
+                    }
+                    Ok(Err(error)) => unhealthy(format!("could not add the address: {error}")),
+                    Err(error) => unhealthy(format!("could not add the address: {error}")),
+                }
+            }
+            HolderAction::Announce => {
+                let interface = interface?;
+                if let Ok(Err(error)) =
+                    tokio::task::spawn_blocking(move || layer.announce(&network, &interface)).await
+                {
+                    crate::diag!("addresses: could not announce {network}: {error}");
+                }
+                None
+            }
+            HolderAction::Drain => {
+                let deadline = Instant::now() + self.settings.drain;
+                while (self.settings.in_flight)() > 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                None
+            }
+            HolderAction::Remove => {
+                let interface = interface?;
+                if let Ok(Err(error)) =
+                    tokio::task::spawn_blocking(move || layer.remove(&network, &interface)).await
+                {
+                    crate::diag!("addresses: could not remove {network}: {error}");
+                }
+                crate::diag!("addresses: no longer holding {name} ({network})");
+                None
+            }
+            HolderAction::CommitRelease { generation, reason } => {
+                let outcome = self
+                    .link
+                    .release(ReleaseRequest {
+                        node_id: self.settings.node_id.0.clone(),
+                        name: name.clone(),
+                        generation,
+                        reason,
+                    })
+                    .await;
+                outcome.map(|_| HolderEvent::ReleaseCommitted)
+            }
+        }
+    }
+
+    async fn announce_again(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(AddressNetwork, String)> = self
+            .slots
+            .values_mut()
+            .filter(|slot| slot.announcements_left > 0 && slot.holder.should_be_present(now))
+            .filter_map(|slot| {
+                slot.announcements_left -= 1;
+                Some((slot.network, slot.interface.clone()?))
+            })
+            .collect();
+        for (network, interface) in due {
+            let layer = Arc::clone(&self.layer);
+            let _ = tokio::task::spawn_blocking(move || layer.announce(&network, &interface)).await;
+        }
+    }
+
+    /// Remove any declared address on an interface that this node doesn't
+    /// hold, and put back one it holds that something else removed.
+    async fn sweep(&mut self) {
+        if self.declared.is_empty() {
+            return;
+        }
+        let interfaces = self.interfaces().await;
+        let now = Instant::now();
+        for network in self.declared.clone() {
+            let found = interfaces
+                .iter()
+                .find(|own| own.is_host() && own.address == network.address)
+                .map(|own| own.interface.clone());
+            let slot = self
+                .slots
+                .values()
+                .find(|slot| slot.network.address == network.address);
+            let should = slot.is_some_and(|slot| slot.holder.should_be_present(now));
+            let layer = Arc::clone(&self.layer);
+            match (found, should) {
+                (Some(interface), false) => {
+                    crate::diag!("addresses: removing {network}, which this node doesn't hold");
+                    let _ = tokio::task::spawn_blocking(move || layer.remove(&network, &interface))
+                        .await;
+                }
+                (None, true) => {
+                    let Some(slot) = slot else { continue };
+                    let (
+                        Some(interface),
+                        crate::address::holder::HolderState::Holding { lease_until, .. },
+                    ) = (slot.interface.clone(), slot.holder.state().clone())
+                    else {
+                        continue;
+                    };
+                    crate::diag!(
+                        "addresses: {network} went missing from {interface}; adding it back"
+                    );
+                    let lifetime = lease_until.saturating_duration_since(now);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        layer.add(&network, &interface, lifetime)
+                    })
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What a [`HandoverHandle`] asks of the holder loop.
+enum Control {
+    /// Give every address up, and take no new one until resumed.
+    Leave(ReleaseReason, oneshot::Sender<()>),
+    /// The node isn't going after all (an upgrade that failed before its
+    /// exec): it may hold addresses again.
+    Resume,
+}
+
+/// Asks the holder loop to hand its addresses over before Bun goes away.
+#[derive(Clone)]
+pub struct HandoverHandle {
+    tx: mpsc::Sender<Control>,
+}
+
+impl HandoverHandle {
+    /// Hand every address over and wait, at most `within`, until done.
+    pub async fn hand_over(&self, reason: ReleaseReason, within: Duration) {
+        let (done_tx, done_rx) = oneshot::channel();
+        if self.tx.send(Control::Leave(reason, done_tx)).await.is_err() {
+            return;
+        }
+        let _ = tokio::time::timeout(within, done_rx).await;
+    }
+
+    /// Let the node hold addresses again after a handover that turned out
+    /// not to be needed.
+    pub async fn resume(&self) {
+        let _ = self.tx.send(Control::Resume).await;
+    }
+}
+
+/// How long a stop waits for the handover: the drain plus a release.
+pub const HANDOVER_WAIT: Duration = Duration::from_secs(HANDOVER_DRAIN.as_secs() + 4);
+
+/// Start the holder loop. It runs until `shutdown`; a handover through the
+/// returned handle gives every address up and stops taking new ones.
+pub fn spawn_address_holder<L: LeaderLink, A: AddressLayer>(
+    mut task: HolderTask<L, A>,
+    shutdown: CancellationToken,
+) -> (HandoverHandle, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<Control>(4);
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(RENEW_EVERY);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    // A stop that skipped the handover still gives the
+                    // addresses up rather than leave them to the kernel.
+                    let _ = tokio::time::timeout(
+                        HANDOVER_WAIT,
+                        task.leave_all(ReleaseReason::Stopping),
+                    )
+                    .await;
+                    return;
+                }
+                Some(control) = rx.recv() => match control {
+                    Control::Leave(reason, done) => {
+                        task.leave_all(reason).await;
+                        let _ = done.send(());
+                    }
+                    Control::Resume => task.resume(),
+                },
+                _ = interval.tick() => task.round().await,
+            }
+        }
+    });
+    (HandoverHandle { tx }, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::address::layer::{LayerCall, RecordingLayer};
+    use crate::address::types::{AddressChange, AddressPurpose, AddressSpec, FailoverAddresses};
+
+    /// A leader in a box: committed state, and whether it answers.
+    #[derive(Default)]
+    struct FakeLeader {
+        state: Mutex<FailoverAddresses>,
+        reports: Mutex<Vec<HolderReport>>,
+        silent: std::sync::atomic::AtomicBool,
+    }
+
+    impl LeaderLink for Arc<FakeLeader> {
+        async fn renew(&self, request: RenewRequest) -> Option<RenewAnswer> {
+            if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            self.reports.lock().unwrap().push(request.report);
+            Some(
+                self.state
+                    .lock()
+                    .unwrap()
+                    .answer_for(&NodeId(request.node_id)),
+            )
+        }
+
+        async fn release(&self, request: ReleaseRequest) -> Option<ReleaseOutcome> {
+            if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let change = AddressChange::Release {
+                name: request.name,
+                node: NodeId(request.node_id),
+                generation: request.generation,
+                reason: request.reason,
+                at_unix_ms: 0,
+            };
+            Some(match self.state.lock().unwrap().apply(&change) {
+                Ok(()) => ReleaseOutcome::Released,
+                Err(_) => ReleaseOutcome::AlreadyMoved,
+            })
+        }
+    }
+
+    fn lan() -> Vec<InterfaceAddress> {
+        vec![InterfaceAddress {
+            interface: "eth0".into(),
+            address: "192.168.1.11".parse().unwrap(),
+            prefix: 24,
+        }]
+    }
+
+    fn front() -> AddressNetwork {
+        "192.168.1.50/24".parse().unwrap()
+    }
+
+    fn granted_to(node: &str) -> Arc<FakeLeader> {
+        let leader = Arc::new(FakeLeader::default());
+        {
+            let mut state = leader.state.lock().unwrap();
+            state
+                .apply(&AddressChange::Declare {
+                    name: "front".parse().unwrap(),
+                    spec: AddressSpec {
+                        network: front(),
+                        serves: AddressPurpose::Ingress,
+                    },
+                })
+                .unwrap();
+            state
+                .apply(&AddressChange::Grant {
+                    name: "front".parse().unwrap(),
+                    node: NodeId(node.into()),
+                    generation: 0,
+                    at_unix_ms: 0,
+                })
+                .unwrap();
+        }
+        leader
+    }
+
+    #[tokio::test]
+    async fn a_granted_node_probes_adds_and_announces_the_address() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        assert!(layer.is_present(front().address));
+        let calls = layer.calls();
+        assert_eq!(calls[0], LayerCall::Probe(front().address));
+        assert_eq!(calls[1], LayerCall::Add(front().address, 4));
+        assert_eq!(calls[2], LayerCall::Announce(front().address));
+        // The next rounds announce again, twice, then stop.
+        task.round().await;
+        task.round().await;
+        task.round().await;
+        let announced = layer
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, LayerCall::Announce(_)))
+            .count();
+        assert_eq!(announced, 3);
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_device_makes_the_node_give_the_grant_back() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        layer.set_conflict(front().address, "aa:bb:cc:dd:ee:ff");
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        assert!(!layer.is_present(front().address));
+        let state = leader.state.lock().unwrap();
+        let record = &state.records[&"front".parse::<AddressName>().unwrap()];
+        assert_eq!(record.holder, None);
+        assert_eq!(record.conflict.as_ref().unwrap().mac, "aa:bb:cc:dd:ee:ff");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_does_not_hold_an_address_removes_it_from_its_interface() {
+        // Left behind by a Bun that crashed while holding it.
+        let leader = granted_to("n2");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        layer
+            .add(&front(), "eth0", Duration::from_secs(60))
+            .unwrap();
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        assert!(!layer.is_present(front().address));
+    }
+
+    #[tokio::test]
+    async fn the_holder_puts_back_an_address_something_else_removed() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        // networkd reconfigures the link and drops the address.
+        layer.remove(&front(), "eth0").unwrap();
+        task.round().await;
+        assert!(layer.is_present(front().address));
+    }
+
+    #[tokio::test]
+    async fn a_holder_the_leader_stops_answering_drops_the_address_when_its_lease_ends() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        assert!(layer.is_present(front().address));
+        leader
+            .silent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Lease ends five seconds after the last answered renewal was sent.
+        tokio::time::sleep(crate::address::LEASE).await;
+        task.round().await;
+        assert!(!layer.is_present(front().address));
+        assert!(task.holding().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_ingress_gives_the_address_up_and_reports_why() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let unready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        let flag = Arc::clone(&unready);
+        settings.unready = Arc::new(move || {
+            flag.load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| "listener on :443 not bound".to_string())
+        });
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        task.round().await;
+        assert!(layer.is_present(front().address));
+        unready.store(true, std::sync::atomic::Ordering::SeqCst);
+        task.round().await;
+        assert!(!layer.is_present(front().address));
+        let state = leader.state.lock().unwrap();
+        let record = &state.records[&"front".parse::<AddressName>().unwrap()];
+        assert_eq!(record.holder, None);
+        assert!(matches!(
+            record.last_move.as_ref().unwrap().reason,
+            Some(ReleaseReason::Unhealthy { .. })
+        ));
+        assert_eq!(
+            leader
+                .reports
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .unready
+                .as_deref(),
+            Some("listener on :443 not bound")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaving_node_hands_back_a_grant_it_gets_without_taking_it() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        // It's already leaving when the grant reaches it.
+        task.leave_all(ReleaseReason::Stopping).await;
+        task.round().await;
+        assert!(layer.calls().is_empty(), "{:?}", layer.calls());
+        let state = leader.state.lock().unwrap();
+        let record = &state.records[&"front".parse::<AddressName>().unwrap()];
+        assert_eq!(record.holder, None);
+        assert_eq!(
+            record.last_move.as_ref().unwrap().reason,
+            Some(ReleaseReason::Stopping)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handover_drains_removes_and_releases_before_returning() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        let count = Arc::clone(&in_flight);
+        settings.in_flight = Arc::new(move || count.load(std::sync::atomic::Ordering::SeqCst));
+        settings.drain = Duration::from_millis(300);
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        task.round().await;
+        let started = Instant::now();
+        task.leave_all(ReleaseReason::Stopping).await;
+        // It waited for the request in flight, up to the drain.
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(!layer.is_present(front().address));
+        let holder = leader.state.lock().unwrap().records[&"front".parse::<AddressName>().unwrap()]
+            .holder
+            .clone();
+        assert_eq!(holder, None);
+        // Leaving, it reports unready and takes nothing new.
+        task.round().await;
+        assert!(
+            leader
+                .reports
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .unready
+                .is_some()
+        );
+        // An upgrade that failed before its exec: the node may hold again.
+        task.resume();
+        task.round().await;
+        assert!(
+            leader
+                .reports
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .unready
+                .is_none()
+        );
+    }
+}

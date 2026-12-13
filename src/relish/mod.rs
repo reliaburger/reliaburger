@@ -46,6 +46,7 @@ pub mod k8s_export;
 pub mod k8s_import;
 // Compose import shares the Kubernetes importer's report, and `relish
 // import` only exists with the `kubernetes` feature.
+pub mod addresses_cmd;
 #[cfg(feature = "kubernetes")]
 pub mod compose_import;
 pub mod lease_cmd;

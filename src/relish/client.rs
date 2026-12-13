@@ -4388,6 +4388,40 @@ impl BunClient {
     }
 
     /// Delete a policy (admin only).
+    /// The cluster's failover addresses (`GET /v1/addresses`, #2109).
+    pub async fn addresses(&self) -> Result<crate::address::status::AddressListing, RelishError> {
+        self.get_typed_json("/v1/addresses").await
+    }
+
+    /// Ask an address's holder to hand it over (`POST /v1/addresses/move`).
+    pub async fn address_move(&self, name: &str, to: Option<&str>) -> Result<(), RelishError> {
+        let name = name
+            .parse::<crate::address::AddressName>()
+            .map_err(|error| RelishError::ApiError {
+                status: 0,
+                body: error.to_string(),
+            })?;
+        let body = serde_json::to_string(&crate::address::types::MoveCommand {
+            name,
+            to: to.map(str::to_string),
+        })
+        .map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        self.post_json("/v1/addresses/move", body).await.map(|_| ())
+    }
+
+    /// Remove an address (`POST /v1/addresses/{name}/delete`).
+    pub async fn address_remove(&self, name: &str) -> Result<(), RelishError> {
+        self.post_json(
+            &format!("/v1/addresses/{}/delete", path_segment(name)?),
+            String::new(),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn delete_policy(&self, name: &str) -> Result<(), RelishError> {
         self.post_json(
             &format!("/v1/policies/{}/delete", path_segment(name)?),

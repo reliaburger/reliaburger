@@ -394,6 +394,10 @@ pub struct IngressSection {
     /// A PEM file of extra roots to trust for the TLS connection to the
     /// ACME directory, such as Pebble's. Public CAs need none.
     pub acme_ca_root: Option<PathBuf>,
+    /// The interface a failover address goes on (#2109). Unset, the node
+    /// uses the interface with an address of its own on the failover
+    /// address's segment; set it only when that can't be found.
+    pub address_interface: Option<String>,
 }
 
 impl Default for IngressSection {
@@ -412,6 +416,7 @@ impl Default for IngressSection {
             acme_directory: None,
             acme_contact: None,
             acme_ca_root: None,
+            address_interface: None,
         }
     }
 }
@@ -2143,6 +2148,17 @@ mod tests {
         let wc = nc.ingress.to_wrapper_config();
         assert_eq!(wc.max_open_connections, 2048);
         assert_eq!(wc.max_tls_handshakes_per_source, 4);
+    }
+
+    /// #2109: `address_interface` is optional and names the interface a
+    /// failover address goes on.
+    #[test]
+    fn ingress_address_interface_is_optional() {
+        let none = NodeConfig::parse("[ingress]\nenabled = true").unwrap();
+        assert_eq!(none.ingress.address_interface, None);
+        let named =
+            NodeConfig::parse("[ingress]\nenabled = true\naddress_interface = \"enp1s0\"").unwrap();
+        assert_eq!(named.ingress.address_interface.as_deref(), Some("enp1s0"));
     }
 
     /// #1667: the ACME keys default to Let's Encrypt and need a contact.

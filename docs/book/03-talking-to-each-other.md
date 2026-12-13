@@ -1302,6 +1302,110 @@ Three details from the wiring are worth keeping:
 
 The config side is a new `[ingress]` section in node.toml, disabled by default — binding listeners on 80/443 is not something a node should do just because the code can. `relish` and the dashboard don't change at all: `/v1/routes` was already serving the routing table; now the table finally has traffic flowing through it.
 
+### One address, one owner
+
+Take three thin clients on a home router, `192.168.1.11` to `.13`, each running the Wrapper on ports 80 and 443. The router forwards ports 80 and 443 from the internet to one LAN address. One. So it names one node, and when you switch that node off the site is down, although two healthy nodes are serving the same routes a metre away.
+
+Kubernetes has the same hole on bare metal and fills it with an add-on, [MetalLB](https://metallb.universe.tf/concepts/layer2/) or [kube-vip](https://kube-vip.io/docs/). The classic answer outside Kubernetes is keepalived, which runs [VRRP](https://datatracker.ietf.org/doc/html/rfc5798): the nodes multicast advertisements, and when the master goes quiet for about three seconds a backup takes the address. It works. It's also a second daemon on an appliance whose only service is Bun, and it elects its own master knowing nothing about our council. Cut the network in two and both halves have a master, which VRRP accepts by design.
+
+We already have something that decides things for the cluster: the council. So a failover address is a record in council state, one per address, with the node that holds it and a *generation* that goes up on every grant and every release:
+
+```rust
+pub struct FailoverAddress {
+    pub network: AddressNetwork,      // 192.168.1.50/24
+    pub purpose: AddressPurpose,      // only Ingress, for now
+    pub holder: Option<NodeId>,
+    pub generation: u64,
+    // ...the last move, any conflict, a move or removal in progress
+}
+```
+
+A grant and a release are Raft entries that name the generation they were decided at, and the state machine refuses one whose generation has moved on. That's the trick `PolicyFenced` uses: a decision made against an old picture of the world bounces instead of quietly overwriting a newer one.
+
+#### Renewals aren't Raft writes
+
+The holder has to keep proving it's alive, and the obvious way is to renew through Raft every second. Don't. A write per address per second is a council write every second forever, on a cluster whose council is three Wyses. Instead the holder sends the leader a renewal every second, and the leader writes down, in memory, when it last answered. Only a *change* of holder goes through Raft. The view lease (`src/onion/lease.rs`) already works this way, and so does the failover address: `AddressContacts` is the leader's notebook, and a new leader starts with an empty one.
+
+#### Three fences
+
+Here's the part that matters. Two nodes answering ARP for one address at the same time is the split brain we're trying to avoid, so we fence it three ways:
+
+1. **The holder fences itself.** Its lease runs for five seconds from the moment it *sent* the last renewal the leader answered. Not from when the answer arrived: an answer can sit in a queue, and a lease that starts late ends late. When the lease runs out, Bun takes the address off the interface before it does anything else.
+2. **The kernel fences a dead Bun.** Bun adds the address with a valid lifetime equal to what's left of the lease (`ip address replace 192.168.1.50/32 dev enp1s0 valid_lft 4 preferred_lft 0`) and refreshes it on every renewal. If Bun crashes or hangs, nothing refreshes it, and the kernel removes the address by itself. `preferred_lft 0` is a small bonus: the address is *deprecated*, so it still receives but the kernel never picks it as the source of a connection Bun opens.
+3. **The leader waits it out.** The leader takes an address from a silent holder only after seven seconds without answering it, measured from when it last answered (which is after the holder sent). A new leader doesn't know when its predecessor last answered, so it treats every holder as answered the moment it took over and waits the full seven seconds before moving anything.
+
+Five against seven: the two-second margin covers clocks that tick at slightly different rates, a loop that notices a tick late, and a kernel whose lifetime check runs a little behind. Neither side ever compares wall clocks.
+
+One more hole. A leader cut off in a minority still *believes* it leads for a while, and if it kept answering renewals it would keep a holder on its side of the cut alive while the majority's new leader hands the address to someone else. So a leader answers a renewal only after a leadership proof, one round of heartbeats that a quorum answers, which starts *after* the renewal arrived. `SharedProof` (chapter 2) makes that one round per second however many nodes renew, not one per renewal.
+
+How do we know the fences hold? A property test. `src/address/model_tests.rs` simulates three to five nodes with delayed and lost messages, partitions, leaders that crash or step down, Buns that crash, clocks up to 1% apart and a kernel up to a second late, and runs the real holder state machine, the real assigner and the real record against it. The invariant is one line: at no instant do two nodes have the address on their interface. We checked the test can fail, too. Shorten the leader's wait, drop the new-leader wait, or let a leader answer without a proof, and proptest finds the overlap within a fraction of a second.
+
+#### A state machine that won't compile without a way out
+
+On the node, each address is a small state machine:
+
+```rust
+pub enum HolderState {
+    Idle,
+    Probing { generation: u64, lease_until: Instant },
+    Holding { generation: u64, lease_until: Instant },
+    Releasing { generation: u64, reason: ReleaseReason },
+}
+```
+
+and the transition function matches on the pair of state and event:
+
+```rust
+let (next, actions) = match (state, event) {
+    (S::Holding { generation, lease_until }, On::Tick) => {
+        if now < lease_until {
+            (S::Holding { generation, lease_until }, vec![])
+        } else {
+            (S::Idle, vec![Do::Remove])
+        }
+    }
+    // ...one arm for every pair
+};
+```
+
+If you come from C or Go, this is a `switch` with a promise. Rust's `match` is *exhaustive*: leave out a pair and the program doesn't compile. Add a state and every place that matches on it lights up red until you've said what happens there. A holder that forgot what to do with a lease that ran out while releasing isn't a bug we find in a soak; it's a compile error. The function is pure, too: it takes an event and the time, and returns a list of actions (`Probe`, `Add`, `Announce`, `Remove`, `CommitRelease`) for the caller to carry out, so every transition has a unit test with no network in sight.
+
+`std::mem::replace(&mut self.state, S::Idle)` at the top of that function deserves a word. The match wants to *own* the old state, so it can move its fields into the new one, but `self.state` is behind a `&mut self` and you can't move out of a borrow. `mem::replace` swaps a placeholder in and hands you the old value by value. It's the standard way to take ownership of a field you're about to overwrite anyway.
+
+#### Our first raw frames
+
+Taking an address means telling the LAN about it. For IPv4 that's a *gratuitous ARP*: an ARP request whose sender and target are both the address, broadcast, so every switch and router that has the address in its cache updates it to our MAC ([RFC 5227 §2.3](https://datatracker.ietf.org/doc/html/rfc5227#section-2.3)). For IPv6 it's an unsolicited neighbour advertisement with the override flag ([RFC 4861 §7.2.6](https://datatracker.ietf.org/doc/html/rfc4861#section-7.2.6)). Before either, the node *probes*: an ARP request from `0.0.0.0` asking who has the address, or a neighbour solicitation from `::`. An answer from another MAC means the address is taken, usually by the router's DHCP pool, and the node gives the grant back instead of fighting.
+
+An ARP frame is 42 bytes with a fixed layout, and Rust lets us build it exactly that way:
+
+```rust
+fn arp_request(mac: Mac, sender: Ipv4Addr, target: Ipv4Addr) -> [u8; 42] {
+    let mut frame = [0u8; 42];
+    frame[0..6].copy_from_slice(&[0xff; 6]);             // broadcast
+    frame[6..12].copy_from_slice(&mac);
+    frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes()); // EtherType: ARP
+    let arp = &mut frame[14..];
+    arp[6..8].copy_from_slice(&1u16.to_be_bytes());      // a request
+    arp[8..14].copy_from_slice(&mac);
+    arp[14..18].copy_from_slice(&sender.octets());
+    arp[24..28].copy_from_slice(&target.octets());
+    // ...hardware and protocol types and lengths
+    frame
+}
+```
+
+`[u8; 42]` is an array whose length is part of its type, so it lives on the stack and a function returning one can't return 41 bytes by mistake. `to_be_bytes()` turns a number into its big-endian bytes, network order, without the `htons` you'd reach for in C. The tests compare whole frames, byte for byte, against hex strings laid out like the RFC's diagrams, with the ICMPv6 checksums worked out separately.
+
+Sending them needs an `AF_PACKET` socket, which hands whole Ethernet frames to one interface. The standard library has no such thing, so we call `libc::socket`, `bind` and `sendto` directly, and each call is `unsafe`: the compiler can't check that the `sockaddr_ll` we pass is the size we claim or that the buffer is as long as we say. Each `unsafe` block carries a `// SAFETY:` comment that says why it holds, and the raw descriptor goes straight into an `OwnedFd`, so it's closed when the socket is dropped like any other Rust value. All of that sits behind a small trait, `AddressLayer`, with the real Linux implementation and a recording fake that the tests drive, the first trait this feature earns.
+
+#### Giving it up gracefully
+
+Waiting out a lease is for nodes that die. A node that *knows* it's going (a graceful stop, an upgrade, an OS rollout reboot, an ingress that stopped serving) hands over instead: it waits up to five seconds for requests in flight, takes the address off its interface, and commits a release. The release proves the old holder let go, so the leader grants the address to the next node on its next pass, without waiting out a lease. A planned move costs the client a couple of seconds: up to a second for the leader's next pass, up to a second for the new holder's next renewal to bring it the grant, and its probe. (The plan had the leader tell the new holder directly, which would take most of that away; it's a follow-up.) In the in-process cluster test a handover took about 2 s, a crashed holder about 9 s, and a holder that was also the leader about 12 s. Bun's signal handler asks for the handover before it cancels anything else, while the Wrapper and the council are still running to carry it, and since an OS rollout reboots through systemd, which sends that signal, a reboot hands over the same way. A Bun upgrade doesn't stop: it `exec`s the new binary, which closes every connection the Wrapper holds. So the upgrade route hands over first, and if the upgrade then fails before the `exec`, it tells the holder loop it may hold addresses again.
+
+The address is the front door and nothing else, too. The perimeter's nftables rules drop anything sent to a failover address except the ingress ports, so the address you publish in DNS doesn't also answer on the management API. And the Wrapper now listens on `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` set so IPv4 clients keep plain IPv4 addresses in `X-Forwarded-For`, because a failover address may be IPv6.
+
+What did we not build? BGP and anycast, which no home router speaks. Cloud floating IPs, which move only through a provider's API (most VPS networks ignore gratuitous ARP). And keeping established connections across a failover: a connection to the node that died dies with it, and the client reconnects to the new holder.
+
 ## The Perimeter: nftables Firewall
 
 ### What we're protecting

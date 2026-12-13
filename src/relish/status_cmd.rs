@@ -446,6 +446,7 @@ mod tests {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 
@@ -853,6 +854,47 @@ mod tests {
         let data = status_data(summary, WtfCheck::Skipped);
         let gitops = data.lines.iter().find(|l| l.section == "gitops").unwrap();
         assert_eq!(gitops.text, "synced at a1b2c3d, 3 m ago");
+    }
+
+    /// #2109: the front door shows who holds each failover address, and an
+    /// address nobody holds is a problem, because nothing then answers the
+    /// router's port forward.
+    #[test]
+    fn the_front_door_names_each_holder_and_an_unheld_address_is_a_problem() {
+        let data = status_data(healthy(), WtfCheck::Skipped);
+        assert!(!data.lines.iter().any(|l| l.section == "front door"));
+        let mut summary = healthy();
+        summary.front_door = Section::complete(FrontDoorSection {
+            addresses: vec![FrontDoorAddress {
+                name: "front".to_string(),
+                address: "192.168.1.50".to_string(),
+                holder: Some("wyse-1".to_string()),
+            }],
+        });
+        let data = status_data(summary.clone(), WtfCheck::Skipped);
+        let line = data
+            .lines
+            .iter()
+            .find(|l| l.section == "front door")
+            .unwrap();
+        assert_eq!(line.text, "192.168.1.50 on wyse-1");
+        assert_eq!(line.mark, Mark::Quiet);
+        summary.front_door = Section::complete(FrontDoorSection {
+            addresses: vec![FrontDoorAddress {
+                name: "front".to_string(),
+                address: "192.168.1.50".to_string(),
+                holder: None,
+            }],
+        });
+        let data = status_data(summary, WtfCheck::Skipped);
+        let line = data
+            .lines
+            .iter()
+            .find(|l| l.section == "front door")
+            .unwrap();
+        assert_eq!(line.text, "192.168.1.50 on no node");
+        assert_eq!(line.mark, Mark::Problem);
+        assert_eq!(line.next.as_deref(), Some("relish addresses"));
     }
 
     #[test]

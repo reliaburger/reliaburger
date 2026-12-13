@@ -532,6 +532,77 @@ Each request also carries an `X-Request-ID`: the client's own, or a new random
 one, for matching your app's logs to the client's. WebSocket upgrades get the
 same headers.
 
+## An address that moves
+
+Every node with `[ingress] enabled = true` serves the same routes, but your
+router's port forward names one LAN address, so it names one node. Switch that
+node off and the site is down, though two healthy nodes are still serving it.
+A failover address fixes that without a load balancer: one LAN address that
+the cluster keeps on exactly one ingress node at a time, and moves to another
+when that node stops or dies.
+
+Declare it like any other part of the cluster's configuration:
+
+```toml
+[address.front]
+network = "192.168.1.50/24"   # the address, and its segment's prefix
+serves = "ingress"            # the only purpose today
+```
+
+```sh
+relish apply -f front.toml
+relish addresses              # who holds each address, and why if nobody does
+```
+
+Then point the router's port forward for 80 and 443 at `192.168.1.50`, and
+your DNS name at the router's public address. IPv6 works the same way
+(`network = "2001:db8::50/64"`), and a cluster can declare up to eight
+addresses; the council spreads them over nodes where it can, so two addresses
+in DNS spread the load.
+
+Pick an address outside your router's DHCP pool. If another device already
+uses it, the node about to take it hears that device answer its probe, gives
+the address back, and `relish wtf` names the device's MAC. The cluster doesn't
+fight a device for an address; it tries again every 30 seconds.
+
+Which nodes can hold it: a Linux node running Bun as root, with `[ingress]`
+enabled and an address of its own on the segment (`192.168.1.11/24`, say).
+When the interface can't be found that way, name it:
+
+```toml
+[ingress]
+enabled = true
+address_interface = "enp1s0"   # optional; default: the interface on the address's segment
+```
+
+What happens when things go wrong:
+
+| Event | What happens | Traffic moves after |
+|---|---|---|
+| The holder is switched off | The leader waits out its lease, then grants the address to another node, which announces it | about 8 to 10 s |
+| The holder was also the leader | A new leader is elected, waits the full lease from its election, then grants it | about 10 s |
+| Bun stops, upgrades or reboots | The holder drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
+| The holder's ingress stops serving | As a stop | 2 to 3 s |
+| Another device takes the address | `relish wtf` goes critical and names its MAC | it doesn't move |
+
+An address doesn't move back when a node returns: every move breaks
+connections, and moving back would break them for nothing. To move one by
+hand, say before maintenance:
+
+```sh
+relish addresses move front --to wyse-2
+relish addresses remove front   # its holder gives it up first
+```
+
+The address answers on the ingress ports and nothing else: the perimeter
+drops everything else sent to it, the API and DNS included, from anyone.
+
+Two limits. A client or router that ignores gratuitous ARP keeps sending to
+the old node until its ARP cache entry expires, which can be minutes; modern
+Linux, macOS and Windows, and most home routers, update at once. And most VPS
+networks ignore gratuitous ARP altogether, so on a VPS the address won't
+arrive: use a provider's floating IP, or several DNS records, instead.
+
 ## Fault injection lives nearby
 
 Once traffic flows through Reliaburger you can bend it on purpose: add latency,

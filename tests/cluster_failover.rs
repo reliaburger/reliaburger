@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -3668,4 +3669,219 @@ async fn a_node_whose_address_was_handed_out_keeps_its_block() {
     let _holder = std::net::UdpSocket::bind(seed).unwrap();
 
     fixture.start_node(801, vec![], false, None).await;
+}
+
+/// One node's failover address loops, with a recording fake for the kernel
+/// and the wire, as Bun runs them with the real layer (#2109).
+struct AddressNode {
+    layer: Arc<reliaburger::address::layer::RecordingLayer>,
+    handover: reliaburger::bun::addresses::HandoverHandle,
+    holder: tokio::task::JoinHandle<()>,
+}
+
+fn front_address() -> reliaburger::address::AddressNetwork {
+    "192.168.77.50/24".parse().unwrap()
+}
+
+/// Start the leader loop and the holder loop on `node`, on a fake segment
+/// where the node's own address is `192.168.77.<index>`.
+fn start_address_loops(node: &WiredNode, index: u8) -> AddressNode {
+    use reliaburger::address::layer::{InterfaceAddress, RecordingLayer};
+    use reliaburger::bun::addresses::{
+        HolderSettings, HolderTask, HttpLeaderLink, run_address_leader, spawn_address_holder,
+    };
+    tokio::spawn(run_address_leader(
+        Arc::clone(&node.council),
+        NodeId(node.name.clone()),
+        node.shutdown.clone(),
+    ));
+    let layer = Arc::new(RecordingLayer::new(vec![InterfaceAddress {
+        interface: "fake0".into(),
+        address: format!("192.168.77.{index}").parse().unwrap(),
+        prefix: 24,
+    }]));
+    let link = HttpLeaderLink::new(
+        reliaburger::cluster::ClusterHttp::plaintext()
+            .with_bearer(Some(RETIREMENT_SERVICE_TOKEN.to_string())),
+        node.metrics_rx.clone(),
+        node.directory_rx.clone(),
+        // The API port is two above the Raft port in a wired node's block.
+        2,
+    );
+    // The holder gets a token of its own, so a test can crash it (abort,
+    // no handover) or stop it (handover) apart from the node.
+    let (handover, holder) = spawn_address_holder(
+        HolderTask::new(
+            HolderSettings::new(NodeId(node.name.clone())),
+            link,
+            Arc::clone(&layer),
+        ),
+        CancellationToken::new(),
+    );
+    AddressNode {
+        layer,
+        handover,
+        holder,
+    }
+}
+
+/// The nodes whose fake interface has the address now.
+fn holding(addresses: &[AddressNode]) -> Vec<usize> {
+    (0..addresses.len())
+        .filter(|index| addresses[*index].layer.is_present(front_address().address))
+        .collect()
+}
+
+/// Wait until exactly one node other than `not` has the address, checking
+/// every 100 ms that no two ever have it at once. Returns the node and how
+/// long it took.
+async fn wait_for_new_holder(
+    addresses: &[AddressNode],
+    not: &[usize],
+    within: Duration,
+) -> (usize, Duration) {
+    let started = tokio::time::Instant::now();
+    loop {
+        let now = holding(addresses);
+        assert!(
+            now.len() <= 1,
+            "two nodes hold the address at once: {now:?}"
+        );
+        if let [one] = now.as_slice()
+            && !not.contains(one)
+        {
+            return (*one, started.elapsed());
+        }
+        assert!(
+            started.elapsed() < within,
+            "no new holder within {within:?}; holding: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn address_generation(nodes: &[WiredNode], among: &[usize]) -> u64 {
+    let leader = wait_for_leader(nodes, among, Duration::from_secs(30)).await;
+    nodes[leader]
+        .council
+        .read_desired(|desired| {
+            desired
+                .addresses
+                .records
+                .values()
+                .next()
+                .map(|record| record.generation)
+                .unwrap_or_default()
+        })
+        .await
+}
+
+/// #2109: five nodes share one failover address. Exactly one node holds it
+/// at every sample, and it moves within the budget when its holder crashes
+/// (the lease runs out), when its holder hands it over (at once), and when
+/// the holder that was also the leader crashes (an election, then the
+/// lease). Generations only go up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    const N: usize = 5;
+    let mut nodes = Vec::with_capacity(N);
+    nodes.push(fixture.start_node(110, vec![], false, None).await);
+    for index in 111..(110 + N) {
+        let seed = fixture.gossip(110);
+        nodes.push(fixture.start_node(index, vec![seed], false, None).await);
+    }
+    let mut alive: Vec<usize> = (0..N).collect();
+    wait_until("five settled voters", Duration::from_secs(90), async || {
+        settled_voters(&pick(&nodes, &alive)).is_some_and(|voters| voters.len() == N)
+    })
+    .await;
+    let addresses: Vec<AddressNode> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| start_address_loops(node, 11 + index as u8))
+        .collect();
+    write_through_leader(
+        &nodes,
+        &alive,
+        RaftRequest::Address(Box::new(reliaburger::address::AddressChange::Declare {
+            name: "front".parse().unwrap(),
+            spec: reliaburger::address::AddressSpec {
+                network: front_address(),
+                serves: reliaburger::address::AddressPurpose::Ingress,
+            },
+        })),
+    )
+    .await;
+    let (first, took) = wait_for_new_holder(&addresses, &[], Duration::from_secs(30)).await;
+    eprintln!("{} took the address in {took:?}", nodes[first].name);
+    let leader = wait_for_leader(&nodes, &alive, Duration::from_secs(30)).await;
+    assert_ne!(first, leader, "the leader prefers another node");
+    let mut generation = address_generation(&nodes, &alive).await;
+
+    // 1. The holder crashes: no handover, its address stays until the
+    //    lifetime runs out, and the leader waits out the lease.
+    addresses[first].holder.abort();
+    kill(&nodes[first]).await;
+    alive.retain(|index| *index != first);
+    let (second, took) = wait_for_new_holder(&addresses, &[first], Duration::from_secs(15)).await;
+    eprintln!("after a crash, {} took it in {took:?}", nodes[second].name);
+    let next = address_generation(&nodes, &alive).await;
+    assert!(next > generation, "generation {next} after {generation}");
+    generation = next;
+
+    // 2. The holder hands it over: drain, remove, release, and the next node
+    //    takes it at once, without waiting out a lease.
+    addresses[second]
+        .handover
+        .hand_over(
+            reliaburger::address::ReleaseReason::Stopping,
+            Duration::from_secs(10),
+        )
+        .await;
+    let (third, took) =
+        wait_for_new_holder(&addresses, &[first, second], Duration::from_secs(5)).await;
+    eprintln!(
+        "after a handover, {} took it in {took:?}",
+        nodes[third].name
+    );
+    let next = address_generation(&nodes, &alive).await;
+    assert!(next > generation, "generation {next} after {generation}");
+    generation = next;
+
+    // 3. The address moves to the leader by hand, then the leader crashes:
+    //    a new leader waits the whole lease from its election, then grants.
+    let leader = wait_for_leader(&nodes, &alive, Duration::from_secs(30)).await;
+    write_through_leader(
+        &nodes,
+        &alive,
+        RaftRequest::Address(Box::new(reliaburger::address::AddressChange::RequestMove {
+            name: "front".parse().unwrap(),
+            to: Some(NodeId(nodes[leader].name.clone())),
+        })),
+    )
+    .await;
+    let (moved, _) =
+        wait_for_new_holder(&addresses, &[first, second, third], Duration::from_secs(15)).await;
+    assert_eq!(moved, leader, "a move by hand goes to the node it names");
+    addresses[leader].holder.abort();
+    kill(&nodes[leader]).await;
+    alive.retain(|index| *index != leader);
+    let (last, took) = wait_for_new_holder(
+        &addresses,
+        &[first, second, leader],
+        Duration::from_secs(25),
+    )
+    .await;
+    eprintln!(
+        "after the leader-holder crashed, {} took it in {took:?}",
+        nodes[last].name
+    );
+    let next = address_generation(&nodes, &alive).await;
+    assert!(next > generation, "generation {next} after {generation}");
 }

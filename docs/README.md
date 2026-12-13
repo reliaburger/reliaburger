@@ -91,7 +91,10 @@ who may connect at all.
 by the cluster's own ingress CA or files you provide. WebSockets and streaming
 pass through in both directions, with a per-route idle timeout and body limit
 for model endpoints that think for minutes and take large prompts, and
-connections drain before an instance stops. Each app can
+connections drain before an instance stops. From 0.4.0 a failover address
+(`[address.NAME]`) keeps one LAN address on exactly one ingress node and moves
+it when that node stops or dies, so a home router's port forward needs no load
+balancer ([manual](manual/03_networking.md#an-address-that-moves)). Each app can
 pick its stop signal, its grace and a pre-stop command, and run sidecars
 that share its network and start before it and stop after it. A Bun restart
 or self-upgrade adopts running sidecars with their app instead of restarting
