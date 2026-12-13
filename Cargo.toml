@@ -108,7 +108,7 @@ object_store = { version = "0.14", features = ["fs", "aws", "gcp"] }
 url = "2"
 # multithread was on by default up to 0.33; keep the process scan parallel
 sysinfo = { version = "0.39", features = ["multithread"] }
-prometheus-parse = "0.2"
+prometheus-parse = "0.3"
 # The manual, the examples and the dashboard's assets; the compression
 # feature shrinks them in release builds.
 rust-embed = { version = "8", features = ["compression", "debug-embed"] }

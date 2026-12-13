@@ -81,12 +81,17 @@
 # proc-macro-error3): RUSTSEC-2026-0620 and RUSTSEC-2026-0173 were removed.
 # basic-toml stays: i18n-config 0.4.8 still requires it. See the update at the
 # end of docs/qualification/2026-12-07-dependency-exceptions-review.md.
+# On 13 December 2026 object_store 0.14.3 dropped humantime, so
+# RUSTSEC-2026-0542 was removed (#2036). The same refresh took rmcp 3.13 and
+# prometheus-parse 0.3 (both on jiff now), so chrono's remaining users are
+# Arrow, Parquet, DataFusion, object_store, oci-client and openraft 0.9;
+# tests/suite/dependency_audit.rs fails if any other crate locks it. See
+# docs/qualification/2026-12-13-dependency-exceptions.md.
 # Next review: 2027-02-10 (AUDIT_REVIEW_DUE in the Makefile).
 [advisories]
 ignore = [
     "RUSTSEC-2026-0374",
-    # humantime, chrono and chrono-tz: unmaintained, through dependencies only.
-    "RUSTSEC-2026-0542",
+    # chrono and chrono-tz: unmaintained, through dependencies only.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
 ]

@@ -3203,6 +3203,14 @@ in the lockfile. [#2036](https://github.com/reliaburger/reliaburger/issues/2036)
 them as upstream moves. Unmaintained means nobody will fix the next bug, not that a bug is
 known, and that's what a dated exception is for.
 
+The first one went in December, without any code of ours changing. `object_store` 0.14.3
+dropped `humantime`, so a `cargo update` took it out of the lockfile, and the test's second
+job turned red until the exception went too. The same refresh took `rmcp` 3.13 and
+`prometheus-parse` 0.3, which moved to `jiff`. That doesn't retire chrono, since Arrow,
+DataFusion, `object_store`, the OCI client and `openraft` 0.9 still need it, but it shrinks
+the list, and a new test fails if any crate outside that list starts locking chrono again
+([the 13 December review](../qualification/2026-12-13-dependency-exceptions.md)).
+
 Sometimes the next major version isn't there to take. bincode's list said 1→3, and bincode
 3.0.0 turned out to be a crate whose only code is a `compile_error!`, published when its
 maintainers stopped. No version clears its unmaintained advisory, so "bump it" became
