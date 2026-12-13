@@ -602,6 +602,25 @@ impl FailoverAddresses {
         Ok(record)
     }
 
+    /// Every declared address that isn't being removed, as the
+    /// `[address.NAME]` tables that declare them: what an export and a
+    /// GitOps diff compare.
+    pub fn specs(&self) -> BTreeMap<String, AddressSpec> {
+        self.records
+            .iter()
+            .filter(|(_, record)| !record.removing)
+            .map(|(name, record)| {
+                (
+                    name.to_string(),
+                    AddressSpec {
+                        network: record.network,
+                        serves: record.purpose,
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// The addresses `node` holds, as a renewal answer lists them.
     pub fn held_by(&self, node: &NodeId) -> Vec<HeldAddress> {
         self.records

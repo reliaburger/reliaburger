@@ -38,7 +38,8 @@ pub const EXPORT_FORMAT: u32 = 1;
 /// The file naming the format version and what was left out.
 pub const MANIFEST_FILE: &str = "manifest.toml";
 
-/// Namespaces, permissions and policies: what the import applies first.
+/// Namespaces, permissions, policies and failover addresses: what the
+/// import applies first.
 pub const CLUSTER_FILE: &str = "cluster.toml";
 
 /// The directory holding one directory per namespace.
@@ -206,6 +207,7 @@ pub fn layout(export: &ClusterExport) -> Result<Vec<ExportFile>, ExportError> {
         namespace: export.namespaces.clone(),
         permission: export.permissions.clone(),
         policy: export.policies.clone(),
+        address: export.addresses.clone(),
         ..Config::default()
     };
     if cluster != Config::default() {
@@ -290,7 +292,8 @@ pub fn write_export(directory: &Path, files: &[ExportFile]) -> Result<(), Export
 pub struct LoadedExport {
     /// Its manifest.
     pub manifest: ExportManifest,
-    /// `cluster.toml`: namespaces, permissions and policies.
+    /// `cluster.toml`: namespaces, permissions, policies and failover
+    /// addresses.
     pub cluster: Config,
     /// Each namespace's apps and jobs, by namespace name.
     pub namespaces: BTreeMap<String, NamespaceFiles>,
@@ -530,6 +533,7 @@ pub struct Counts {
     pub namespaces: usize,
     pub permissions: usize,
     pub policies: usize,
+    pub addresses: usize,
     pub apps: usize,
     pub jobs: usize,
 }
@@ -539,6 +543,7 @@ impl Counts {
         self.namespaces += config.namespace.len();
         self.permissions += config.permission.len();
         self.policies += config.policy.len();
+        self.addresses += config.address.len();
         self.apps += config.app.len();
         self.jobs += config.job.len();
     }
@@ -551,12 +556,13 @@ impl fmt::Display for Counts {
         };
         write!(
             f,
-            "{}, {}, {}, {} and {}",
+            "{}, {}, {}, {}, {} and {}",
             plural(self.apps, "app", "apps"),
             plural(self.jobs, "scheduled job", "scheduled jobs"),
             plural(self.namespaces, "namespace", "namespaces"),
             plural(self.permissions, "permission", "permissions"),
             plural(self.policies, "policy", "policies"),
+            plural(self.addresses, "address", "addresses"),
         )
     }
 }
@@ -628,6 +634,7 @@ pub fn export_report(
         namespaces: export.namespaces.len(),
         permissions: export.permissions.len(),
         policies: export.policies.len(),
+        addresses: export.addresses.len(),
         ..Counts::default()
     };
     let mut sealed_secrets = 0;
@@ -884,6 +891,7 @@ mod tests {
              [permission.deployers]\nactions = ['deploy']\nnamespaces = ['prod']\n\
              [policy.no-latest]\ndeny = \"app.image.endsWith(':latest')\"\nmessage = 'pin it'\n\
              [app.web]\nimage = 'web:v1'\nnamespace = 'prod'\n\
+             [address.front]\nnetwork = '192.168.1.50/24'\nserves = 'ingress'\n\
              [job.nightly]\nimage = 'report:v1'\nschedule = '0 3 * * *'\nnamespace = 'prod'\n",
         )
         .unwrap();
@@ -891,6 +899,7 @@ mod tests {
             namespaces: config.namespace,
             permissions: config.permission,
             policies: config.policy,
+            addresses: config.address,
             ..ClusterExport::default()
         };
         export.apps.insert("prod".into(), config.app);
@@ -986,7 +995,8 @@ mod tests {
         let report = export_report(Path::new("out"), &export, &files).to_string();
         assert!(
             report.starts_with(
-                "exported 2 apps, 1 scheduled job, 1 namespace, 1 permission and 1 policy \
+                "exported 2 apps, 1 scheduled job, 1 namespace, 1 permission, 1 policy and \
+                 1 address \
                  to out (export format 1)\n"
             ),
             "{report}"
@@ -1018,6 +1028,7 @@ mod tests {
         write_export(directory.path(), &layout(&export).unwrap()).unwrap();
         let loaded = read_export(directory.path()).unwrap();
         assert_eq!(loaded.cluster.namespace, export.namespaces);
+        assert_eq!(loaded.cluster.address, export.addresses);
         assert_eq!(loaded.namespaces["prod"].apps.app, export.apps["prod"]);
         assert_eq!(loaded.namespaces["prod"].jobs.job, export.jobs["prod"]);
         assert_eq!(

@@ -251,6 +251,9 @@ pub struct GitOpsOwnership {
     pub permissions: BTreeSet<String>,
     /// Policies GitOps wrote, by name (#1117).
     pub policies: BTreeSet<String>,
+    /// Failover addresses GitOps declared, by name (#2109).
+    #[serde(default)]
+    pub addresses: BTreeSet<String>,
 }
 
 impl GitOpsOwnership {
@@ -273,6 +276,11 @@ impl GitOpsOwnership {
             .keys()
             .filter(|name| self.policies.contains(*name))
             .map(|name| format!("policy '{name}'"));
+        let addresses = config
+            .address
+            .keys()
+            .filter(|name| self.addresses.contains(*name))
+            .map(|name| format!("address '{name}'"));
         let apps = config.app.iter().filter_map(|(name, spec)| {
             let namespace = spec.namespace.as_deref().unwrap_or("default");
             self.apps
@@ -282,6 +290,7 @@ impl GitOpsOwnership {
         namespaces
             .chain(permissions)
             .chain(policies)
+            .chain(addresses)
             .chain(apps)
             .collect()
     }
