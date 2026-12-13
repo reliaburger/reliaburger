@@ -1074,6 +1074,10 @@ ownership until captured requests release; an incomplete cleanup can be retried.
 Automatic application restarts refresh DNS and ingress with the replacement's
 confirmed address. Applications with health checks stay out of healthy routing
 until a successful probe; failed backend publication retains cleanup ownership.
+From 0.4.0 a failing health check withdraws an instance from routing at once
+but restarts it only after `restart_after` (60 s) of continuous failure, a
+slow starter gets its `startup_timeout` (300 s) before it's given up, and a
+`tcp` check covers services that don't speak HTTP (#634).
 
 Cluster-signed ingress leaves renew on the first handshake after half their
 validity period. Idle hosts renew when clients return; expired cached leaves

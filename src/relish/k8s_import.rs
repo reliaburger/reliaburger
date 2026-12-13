@@ -1000,7 +1000,7 @@ fn import_pod_template(
         if let Some(http_get) = &probe.http_get {
             let probe_port = resolve_port(&http_get.port, ports);
             app.health = Some(HealthSpec {
-                path: http_get.path.clone().unwrap_or_else(|| "/".to_string()),
+                path: Some(http_get.path.clone().unwrap_or_else(|| "/".to_string())),
                 port: probe_port.filter(|port| Some(*port) != app.port),
                 protocol: match http_get.scheme.as_deref() {
                     Some("HTTPS") => crate::config::app::HealthProtocol::Https,
@@ -1011,6 +1011,10 @@ fn import_pod_template(
                 threshold_unhealthy: probe.failure_threshold.map(|t| t as u32),
                 threshold_healthy: probe.success_threshold.map(|t| t as u32),
                 initial_delay: probe.initial_delay_seconds.map(|s| s as u64),
+                command: None,
+                startup_timeout: None,
+                restart_after: None,
+                restart: None,
             });
         } else {
             let kind = if let Some(exec) = &probe.exec {
@@ -4185,7 +4189,7 @@ spec:
 "#;
         let result = import_from_yaml(yaml).unwrap();
         let health = result.config.app["web"].health.as_ref().unwrap();
-        assert_eq!(health.path, "/healthz");
+        assert_eq!(health.path.as_deref(), Some("/healthz"));
         assert_eq!(health.interval, Some(10));
         assert_eq!(health.threshold_unhealthy, Some(3));
     }
@@ -4340,7 +4344,10 @@ spec:
         ));
         let cpu = agent.cpu.expect("daemonset cpu must import");
         assert_eq!(cpu.limit, 500);
-        assert_eq!(agent.health.as_ref().unwrap().path, "/ready");
+        assert_eq!(
+            agent.health.as_ref().unwrap().path.as_deref(),
+            Some("/ready")
+        );
 
         let db = &result.config.app["db"];
         assert_eq!(db.replicas, Replicas::Fixed(3));
@@ -5129,7 +5136,7 @@ spec:
 "#;
         let result = import_from_yaml(yaml).unwrap();
         let health = result.config.app["web"].health.as_ref().unwrap();
-        assert_eq!(health.path, "/ready");
+        assert_eq!(health.path.as_deref(), Some("/ready"));
         assert_eq!(health.port, Some(9090));
     }
 
@@ -5180,7 +5187,10 @@ spec:
                 .iter()
                 .any(|arg| arg == "--cache-server=tcp://redis:6379")
         );
-        assert_eq!(frontend.health.as_ref().unwrap().path, "/readyz");
+        assert_eq!(
+            frontend.health.as_ref().unwrap().path.as_deref(),
+            Some("/readyz")
+        );
         assert_eq!(
             frontend
                 .ingress
@@ -5198,7 +5208,10 @@ spec:
 
         let backend = &result.config.app["backend"];
         assert_eq!(backend.port, Some(9898));
-        assert_eq!(backend.health.as_ref().unwrap().path, "/readyz");
+        assert_eq!(
+            backend.health.as_ref().unwrap().path.as_deref(),
+            Some("/readyz")
+        );
 
         // No command: the official image's entrypoint must run.
         let redis = &result.config.app["redis"];

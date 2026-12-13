@@ -190,7 +190,7 @@ pub const RULES: &[DecisionRule] = &[
             ),
             (
                 "consecutive_failures",
-                "the failed probes in a row when the startup grace ran out",
+                "the failed probes in a row when the startup window ran out",
             ),
             ("probe", "the protocol, port and path probed"),
             ("interval_seconds", "the time between probes"),
@@ -200,7 +200,8 @@ pub const RULES: &[DecisionRule] = &[
         id: "restart.health_failed",
         kind: DecisionKind::Restart,
         meaning: "the instance failed its health check `threshold` times in a row, so the node \
-                  withdrew it from service and restarted it",
+                  withdrew it from service, and it went on failing for `restart_after`, so the \
+                  node restarted it",
         evidence: &[
             ("instance", "the instance restarted"),
             ("attempt", "which restart this is, counting from 1"),
@@ -220,8 +221,19 @@ pub const RULES: &[DecisionRule] = &[
                 "threshold",
                 "failed probes in a row that make it unhealthy (`threshold_unhealthy`)",
             ),
-            ("probe", "what was probed: protocol, port and path"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
             ("interval_seconds", "seconds between probes"),
+            (
+                "not_ready_seconds",
+                "seconds it had been failing while withdrawn from service",
+            ),
+            (
+                "restart_after_seconds",
+                "seconds of failure while withdrawn that restart it (`restart_after`)",
+            ),
         ],
     },
     DecisionRule {
@@ -238,13 +250,17 @@ pub const RULES: &[DecisionRule] = &[
     DecisionRule {
         id: "restart.never_healthy",
         kind: DecisionKind::Restart,
-        meaning: "the instance never passed its health check during its startup grace, so \
-                  the node stopped it and marked it failed instead of restarting it",
+        meaning: "the instance never passed its health check within its `startup_timeout`, \
+                  so the node stopped it and marked it failed instead of restarting it",
         evidence: &[
             ("instance", "the instance given up"),
             ("consecutive_failures", "the failed probes in a row"),
             ("probe", "the protocol, port and path probed"),
             ("interval_seconds", "the time between probes"),
+            (
+                "startup_timeout_seconds",
+                "seconds it had to pass its first check (`startup_timeout`)",
+            ),
         ],
     },
     DecisionRule {

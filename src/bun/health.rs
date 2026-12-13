@@ -2,10 +2,19 @@
 ///
 /// Separates the scheduling question ("when to probe") from the probing
 /// question ("how to probe"). This module handles scheduling via a
-/// priority-queue and evaluates probe results as pure functions.
-/// The actual HTTP probing is deferred to integration tests.
+/// priority-queue and evaluates probe results as pure functions. The
+/// probing itself is in `probe.rs`.
+///
+/// One check decides three things (#634). A new instance is *starting*
+/// (`HealthWait`) until `threshold_healthy` passes make it *ready*
+/// (`Running`), or until `startup_timeout` runs out and it's given up;
+/// failures meanwhile change nothing. A ready instance that fails
+/// `threshold_unhealthy` probes in a row is *not ready* (`Unhealthy`):
+/// withdrawn from traffic, not restarted. `threshold_healthy` passes make it
+/// ready again; staying not ready, failing, for `restart_after` restarts it.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::config::app::{HealthProtocol, HealthSpec};
@@ -17,9 +26,16 @@ pub const DEFAULT_HEALTH_INTERVAL_SECS: u64 = 10;
 /// Seconds a probe may take when `health.timeout` is unset, unless the
 /// interval is shorter: see [`timeout_secs`].
 pub const DEFAULT_HEALTH_TIMEOUT_SECS: u64 = 5;
+/// Seconds a new instance has to pass its first check when
+/// `health.startup_timeout` is unset: see [`startup_timeout_secs`].
+pub const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 300;
+/// Seconds an instance may stay not ready before it's restarted when
+/// `health.restart_after` is unset: see [`restart_after_secs`].
+pub const DEFAULT_RESTART_AFTER_SECS: u64 = 60;
 
-/// The longest `health.interval` or `health.initial_delay` validation
-/// accepts, in seconds: one day.
+/// The longest `health.interval`, `health.initial_delay`,
+/// `health.startup_timeout` or `health.restart_after` validation accepts,
+/// in seconds: one day.
 pub const MAX_HEALTH_DELAY_SECS: u64 = 86_400;
 
 /// When a probe `delay` after `now` falls due.
@@ -41,78 +57,199 @@ pub fn timeout_secs(timeout: Option<u64>, interval_secs: u64) -> u64 {
     timeout.unwrap_or(DEFAULT_HEALTH_TIMEOUT_SECS.min(interval_secs))
 }
 
+/// The startup window, in seconds: the `startup_timeout` the user wrote,
+/// or else [`DEFAULT_STARTUP_TIMEOUT_SECS`], stretched to cover
+/// `initial_delay` plus one probe so an app that only sets a long
+/// `initial_delay` isn't refused over a window it never wrote.
+pub fn startup_timeout_secs(
+    startup_timeout: Option<u64>,
+    initial_delay_secs: u64,
+    timeout_secs: u64,
+) -> u64 {
+    startup_timeout.unwrap_or(
+        DEFAULT_STARTUP_TIMEOUT_SECS.max(initial_delay_secs.saturating_add(timeout_secs)),
+    )
+}
+
+/// How long an instance may stay not ready before it's restarted, in
+/// seconds: the `restart_after` the user wrote, or else
+/// [`DEFAULT_RESTART_AFTER_SECS`], stretched to one interval so an app that
+/// only sets a long `interval` isn't refused over a value it never wrote.
+pub fn restart_after_secs(restart_after: Option<u64>, interval_secs: u64) -> u64 {
+    restart_after.unwrap_or(DEFAULT_RESTART_AFTER_SECS.max(interval_secs))
+}
+
+/// What a health check probes, with the data that kind of probe needs.
+///
+/// An enum with data in each variant rather than one struct with optional
+/// fields: a `Tcp` probe can't carry a path by accident, and `match` makes
+/// every caller handle every kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeKind {
+    /// `GET path` on the instance's `port`, over TLS when `tls` is set; a
+    /// 2xx answer passes.
+    Http {
+        /// The path and query to request.
+        path: String,
+        /// Whether to speak HTTPS (the certificate isn't checked).
+        tls: bool,
+        /// The port to probe.
+        port: u16,
+    },
+    /// A TCP connect to the instance's `port`; an accepted connection
+    /// passes.
+    Tcp {
+        /// The port to probe.
+        port: u16,
+    },
+    /// A command run inside the instance; exit status 0 passes.
+    Exec {
+        /// The program and its arguments.
+        command: Vec<String>,
+    },
+}
+
+impl ProbeKind {
+    /// The `protocol` value this kind is written as.
+    pub fn protocol(&self) -> HealthProtocol {
+        match self {
+            ProbeKind::Http { tls: false, .. } => HealthProtocol::Http,
+            ProbeKind::Http { tls: true, .. } => HealthProtocol::Https,
+            ProbeKind::Tcp { .. } => HealthProtocol::Tcp,
+            ProbeKind::Exec { .. } => HealthProtocol::Exec,
+        }
+    }
+
+    /// The port this kind probes, if it probes one.
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            ProbeKind::Http { port, .. } | ProbeKind::Tcp { port } => Some(*port),
+            ProbeKind::Exec { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for ProbeKind {
+    /// The probe as evidence shows it: `http port 8080 path /healthz`,
+    /// `tcp port 6379`, `exec pg_isready -q`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProbeKind::Http { path, port, .. } => {
+                write!(f, "{} port {port} path {path}", self.protocol())
+            }
+            ProbeKind::Tcp { port } => write!(f, "tcp port {port}"),
+            ProbeKind::Exec { command } => write!(f, "exec {}", command.join(" ")),
+        }
+    }
+}
+
 /// Resolved health check configuration with defaults applied.
 ///
 /// Created from a [`HealthSpec`] (which uses `Option` for every field
 /// because TOML parsing allows omission) by filling in defaults.
 #[derive(Debug, Clone)]
 pub struct HealthCheckConfig {
-    /// HTTP path to probe.
-    pub path: String,
-    /// Port to probe.
-    pub port: u16,
-    /// Protocol (HTTP or HTTPS).
-    pub protocol: HealthProtocol,
+    /// What to probe, and how.
+    pub kind: ProbeKind,
     /// Time between probes.
     pub interval: Duration,
     /// Maximum time to wait for a probe response.
     pub timeout: Duration,
-    /// Consecutive failures before marking unhealthy.
+    /// Consecutive failures before a ready instance is not ready.
     pub threshold_unhealthy: u32,
-    /// Consecutive successes before marking healthy.
+    /// Consecutive successes before an instance is ready.
     pub threshold_healthy: u32,
     /// Delay before the first probe after startup.
     pub initial_delay: Duration,
+    /// How long a new instance has to become ready before it's given up.
+    pub startup_timeout: Duration,
+    /// How long an instance may stay not ready before it's restarted;
+    /// `None` when `restart = false`, which never restarts on health.
+    pub restart_after: Option<Duration>,
 }
 
 impl HealthCheckConfig {
     /// Resolve a [`HealthSpec`] into a concrete config, applying defaults.
     ///
     /// `app_port` is the app's declared port, used as the fallback when
-    /// the health spec doesn't specify its own port.
-    pub fn from_spec(spec: &HealthSpec, app_port: u16) -> Self {
-        Self::with_port(spec, spec.port.unwrap_or(app_port))
+    /// the health spec doesn't specify its own port. `None` when the spec
+    /// is one validation refuses: an HTTP check with no path, an exec check
+    /// with no command.
+    pub fn from_spec(spec: &HealthSpec, app_port: u16) -> Option<Self> {
+        Self::resolve(spec, Some(spec.port.unwrap_or(app_port)))
     }
 
     /// The health check `app` declares, if any: probing `health.port`, or
     /// the app's port when it names none. `None` when the app has no health
-    /// check, or one with no port at all (validation refuses that).
+    /// check, or one validation refuses (an HTTP or TCP check with no port
+    /// at all, an HTTP check with no path, an exec check with no command).
     pub fn for_app(app: &crate::config::app::AppSpec) -> Option<Self> {
         let health = app.health.as_ref()?;
-        let port = health.port.or(app.port)?;
-        Some(Self::with_port(health, port))
+        Self::resolve(health, health.port.or(app.port))
     }
 
-    fn with_port(spec: &HealthSpec, port: u16) -> Self {
+    fn resolve(spec: &HealthSpec, port: Option<u16>) -> Option<Self> {
+        let kind = match spec.protocol {
+            HealthProtocol::Http | HealthProtocol::Https => ProbeKind::Http {
+                path: spec.path.clone()?,
+                tls: spec.protocol == HealthProtocol::Https,
+                port: port?,
+            },
+            HealthProtocol::Tcp => ProbeKind::Tcp { port: port? },
+            HealthProtocol::Exec => ProbeKind::Exec {
+                command: spec.command.clone().filter(|command| !command.is_empty())?,
+            },
+        };
         let interval = spec.interval.unwrap_or(DEFAULT_HEALTH_INTERVAL_SECS);
-        Self {
-            path: spec.path.clone(),
-            port,
-            protocol: spec.protocol,
+        let timeout = timeout_secs(spec.timeout, interval);
+        let initial_delay = spec.initial_delay.unwrap_or(0);
+        let restart_after = (spec.restart != Some(false))
+            .then(|| Duration::from_secs(restart_after_secs(spec.restart_after, interval)));
+        Some(Self {
+            kind,
             interval: Duration::from_secs(interval),
-            timeout: Duration::from_secs(timeout_secs(spec.timeout, interval)),
+            timeout: Duration::from_secs(timeout),
             threshold_unhealthy: spec.threshold_unhealthy.unwrap_or(3),
             threshold_healthy: spec.threshold_healthy.unwrap_or(1),
-            initial_delay: Duration::from_secs(spec.initial_delay.unwrap_or(0)),
-        }
+            initial_delay: Duration::from_secs(initial_delay),
+            startup_timeout: Duration::from_secs(startup_timeout_secs(
+                spec.startup_timeout,
+                initial_delay,
+                timeout,
+            )),
+            restart_after,
+        })
     }
 }
 
-/// Tracks consecutive healthy/unhealthy probe results for one instance.
+/// Tracks one instance's run of probe results, and when its current
+/// health phase began.
+///
+/// The two clocks are `Instant`s set by the caller's `now`, never read from
+/// the system clock here, so the tests stay deterministic.
 #[derive(Debug, Clone)]
 pub struct HealthCounters {
     /// Consecutive successful probes.
     pub consecutive_healthy: u32,
     /// Consecutive failed probes.
     pub consecutive_unhealthy: u32,
+    /// When the instance entered its startup phase (`HealthWait`): the
+    /// start of its `startup_timeout`. `None` outside that phase.
+    pub starting_since: Option<Instant>,
+    /// When the instance's current run of failures while not ready
+    /// (`Unhealthy`) began: the start of its `restart_after`. A pass while
+    /// not ready clears it. `None` outside that phase.
+    pub not_ready_since: Option<Instant>,
 }
 
 impl HealthCounters {
-    /// Create counters at zero.
+    /// Create counters at zero, with no phase clock running.
     pub fn new() -> Self {
         Self {
             consecutive_healthy: 0,
             consecutive_unhealthy: 0,
+            starting_since: None,
+            not_ready_since: None,
         }
     }
 
@@ -128,10 +265,39 @@ impl HealthCounters {
         self.consecutive_healthy = 0;
     }
 
-    /// Reset both counters to zero.
+    /// Reset both counters to zero and stop both clocks.
     pub fn reset(&mut self) {
-        self.consecutive_healthy = 0;
-        self.consecutive_unhealthy = 0;
+        *self = Self::new();
+    }
+
+    /// Start the startup clock: the instance has just entered `HealthWait`
+    /// at `now`. Its counters start again too.
+    pub fn start_startup(&mut self, now: Instant) {
+        *self = Self::new();
+        self.starting_since = Some(now);
+    }
+
+    /// Move the phase clocks on after a probe that `passed`, which left the
+    /// instance in `state` at `now`.
+    pub fn advance_clocks(&mut self, state: ContainerState, passed: bool, now: Instant) {
+        match state {
+            ContainerState::HealthWait => {
+                self.not_ready_since = None;
+                self.starting_since.get_or_insert(now);
+            }
+            ContainerState::Unhealthy => {
+                self.starting_since = None;
+                if passed {
+                    self.not_ready_since = None;
+                } else {
+                    self.not_ready_since.get_or_insert(now);
+                }
+            }
+            _ => {
+                self.starting_since = None;
+                self.not_ready_since = None;
+            }
+        }
     }
 }
 
@@ -144,9 +310,9 @@ impl Default for HealthCounters {
 /// The result of a single health probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthStatus {
-    /// The probe returned a successful HTTP status.
+    /// The probe passed: a 2xx answer, an accepted connection.
     Healthy,
-    /// The probe returned an error HTTP status.
+    /// The probe got an answer that fails: an error HTTP status.
     Unhealthy,
     /// The probe timed out.
     Timeout,
@@ -161,50 +327,49 @@ impl HealthStatus {
     }
 }
 
-/// Consecutive failed startup probes after which a HealthWait instance is given
-/// up: stopped, then marked Failed, not restarted. At the default 10 s interval
-/// this is about ten minutes (one minute at a 1 s interval): long enough for
-/// slow starts, short enough to not wait forever.
-pub(crate) const STARTUP_FAILURE_LIMIT: u32 = 60;
-
 /// Evaluate a probe result and determine whether a state transition is needed.
 ///
-/// Pure function: takes the probe result, current counters (already updated),
-/// the instance's current state, and the health config. Returns `Some(new_state)`
-/// if a transition should happen, `None` otherwise.
+/// Pure function: takes the probe result, the instance's counters (already
+/// updated with this result), its current state, its config and the time.
+/// Returns `Some(new_state)` if a transition should happen, `None`
+/// otherwise. Whether a not-ready instance is restarted is a separate
+/// question, [`restart_due`], asked once its withdrawal is published.
 pub fn evaluate_result(
     status: HealthStatus,
     counters: &HealthCounters,
     current_state: ContainerState,
     config: &HealthCheckConfig,
+    now: Instant,
 ) -> Option<ContainerState> {
     match (current_state, status.is_healthy()) {
-        // Waiting for initial health: enough consecutive successes → Running
+        // Starting: enough consecutive passes → ready.
         (ContainerState::HealthWait, true)
             if counters.consecutive_healthy >= config.threshold_healthy =>
         {
             Some(ContainerState::Running)
         }
-        // Startup never succeeded: after a generous grace of consecutive failed
-        // probes, give up so the instance doesn't sit in HealthWait forever.
+        // Starting, and the startup window has run out without the
+        // instance becoming ready: give it up so it doesn't sit in
+        // HealthWait for ever. Failures inside the window change nothing.
         // Its process may still be running (a probe aimed at the wrong path
         // answers no matter how long it waits), so it goes to Stopping: the
         // agent kills it, then marks it Failed without restarting it. A
-        // process that exits during the grace never gets here; the agent's
-        // state sweep sees the exit and restarts it. The grace is deliberately
-        // large so a legitimately slow-starting app isn't killed prematurely.
-        (ContainerState::HealthWait, false)
-            if counters.consecutive_unhealthy >= STARTUP_FAILURE_LIMIT =>
+        // process that exits during the window never gets here; the agent's
+        // state sweep sees the exit and restarts it.
+        (ContainerState::HealthWait, _)
+            if counters.starting_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= config.startup_timeout
+            }) =>
         {
             Some(ContainerState::Stopping)
         }
-        // Running: enough consecutive failures → Unhealthy
+        // Ready: enough consecutive failures → not ready.
         (ContainerState::Running, false)
             if counters.consecutive_unhealthy >= config.threshold_unhealthy =>
         {
             Some(ContainerState::Unhealthy)
         }
-        // Unhealthy: enough consecutive successes → recover to Running
+        // Not ready: enough consecutive passes → ready again, no restart.
         (ContainerState::Unhealthy, true)
             if counters.consecutive_healthy >= config.threshold_healthy =>
         {
@@ -213,6 +378,24 @@ pub fn evaluate_result(
         // All other combinations: no state change
         _ => None,
     }
+}
+
+/// Whether a not-ready instance has been failing long enough to restart:
+/// it's `Unhealthy`, its check restarts (`restart` isn't `false`), and
+/// its current run of failures began at least `restart_after` before `now`.
+pub fn restart_due(
+    state: ContainerState,
+    counters: &HealthCounters,
+    config: &HealthCheckConfig,
+    now: Instant,
+) -> bool {
+    let Some(restart_after) = config.restart_after else {
+        return false;
+    };
+    state == ContainerState::Unhealthy
+        && counters
+            .not_ready_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= restart_after)
 }
 
 // ---------------------------------------------------------------------------
@@ -333,33 +516,50 @@ impl Default for HealthChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     // -- HealthCheckConfig resolution -----------------------------------------
 
     fn make_spec(path: &str) -> HealthSpec {
         HealthSpec {
-            path: path.to_string(),
+            path: Some(path.to_string()),
             port: None,
             protocol: HealthProtocol::Http,
+            command: None,
             interval: None,
             timeout: None,
             threshold_unhealthy: None,
             threshold_healthy: None,
             initial_delay: None,
+            startup_timeout: None,
+            restart_after: None,
+            restart: None,
         }
+    }
+
+    fn resolve(spec: &HealthSpec, app_port: u16) -> HealthCheckConfig {
+        HealthCheckConfig::from_spec(spec, app_port).unwrap()
     }
 
     #[test]
     fn config_from_spec_applies_defaults() {
         let spec = make_spec("/healthz");
-        let config = HealthCheckConfig::from_spec(&spec, 8080);
-        assert_eq!(config.path, "/healthz");
-        assert_eq!(config.port, 8080);
+        let config = resolve(&spec, 8080);
+        assert_eq!(
+            config.kind,
+            ProbeKind::Http {
+                path: "/healthz".to_string(),
+                tls: false,
+                port: 8080
+            }
+        );
         assert_eq!(config.interval, Duration::from_secs(10));
         assert_eq!(config.timeout, Duration::from_secs(5));
         assert_eq!(config.threshold_unhealthy, 3);
         assert_eq!(config.threshold_healthy, 1);
         assert_eq!(config.initial_delay, Duration::ZERO);
+        assert_eq!(config.startup_timeout, Duration::from_secs(300));
+        assert_eq!(config.restart_after, Some(Duration::from_secs(60)));
     }
 
     #[test]
@@ -371,7 +571,7 @@ mod tests {
                 interval: Some(interval),
                 ..make_spec("/healthz")
             };
-            let config = HealthCheckConfig::from_spec(&spec, 8080);
+            let config = resolve(&spec, 8080);
             assert_eq!(config.interval, Duration::from_secs(interval));
             assert_eq!(
                 config.timeout,
@@ -388,44 +588,156 @@ mod tests {
             timeout: Some(2),
             ..make_spec("/healthz")
         };
-        let config = HealthCheckConfig::from_spec(&spec, 8080);
-        assert_eq!(config.timeout, Duration::from_secs(2));
+        assert_eq!(resolve(&spec, 8080).timeout, Duration::from_secs(2));
         let spec = HealthSpec {
             interval: Some(30),
             timeout: Some(20),
             ..make_spec("/healthz")
         };
-        let config = HealthCheckConfig::from_spec(&spec, 8080);
-        assert_eq!(config.timeout, Duration::from_secs(20));
+        assert_eq!(resolve(&spec, 8080).timeout, Duration::from_secs(20));
     }
 
     #[test]
     fn config_from_spec_uses_custom_values() {
         let spec = HealthSpec {
-            path: "/ready".to_string(),
+            path: Some("/ready".to_string()),
             port: Some(9090),
             protocol: HealthProtocol::Https,
+            command: None,
             interval: Some(30),
             timeout: Some(10),
             threshold_unhealthy: Some(5),
             threshold_healthy: Some(2),
             initial_delay: Some(15),
+            startup_timeout: Some(900),
+            restart_after: Some(120),
+            restart: None,
         };
-        let config = HealthCheckConfig::from_spec(&spec, 8080);
-        assert_eq!(config.port, 9090);
-        assert_eq!(config.protocol, HealthProtocol::Https);
+        let config = resolve(&spec, 8080);
+        assert_eq!(
+            config.kind,
+            ProbeKind::Http {
+                path: "/ready".to_string(),
+                tls: true,
+                port: 9090
+            }
+        );
+        assert_eq!(config.kind.protocol(), HealthProtocol::Https);
         assert_eq!(config.interval, Duration::from_secs(30));
         assert_eq!(config.timeout, Duration::from_secs(10));
         assert_eq!(config.threshold_unhealthy, 5);
         assert_eq!(config.threshold_healthy, 2);
         assert_eq!(config.initial_delay, Duration::from_secs(15));
+        assert_eq!(config.startup_timeout, Duration::from_secs(900));
+        assert_eq!(config.restart_after, Some(Duration::from_secs(120)));
     }
 
     #[test]
     fn config_from_spec_falls_back_to_app_port() {
-        let spec = make_spec("/health");
-        let config = HealthCheckConfig::from_spec(&spec, 3000);
-        assert_eq!(config.port, 3000);
+        let config = resolve(&make_spec("/health"), 3000);
+        assert_eq!(config.kind.port(), Some(3000));
+    }
+
+    #[test]
+    fn a_tcp_check_resolves_to_a_tcp_probe_on_the_port() {
+        let spec = HealthSpec {
+            path: None,
+            protocol: HealthProtocol::Tcp,
+            ..make_spec("/")
+        };
+        let config = resolve(&spec, 6379);
+        assert_eq!(config.kind, ProbeKind::Tcp { port: 6379 });
+        assert_eq!(config.kind.to_string(), "tcp port 6379");
+    }
+
+    #[test]
+    fn an_exec_check_resolves_to_its_command() {
+        let spec = HealthSpec {
+            path: None,
+            protocol: HealthProtocol::Exec,
+            command: Some(vec!["pg_isready".into(), "-q".into()]),
+            ..make_spec("/")
+        };
+        let config = resolve(&spec, 5432);
+        assert_eq!(
+            config.kind,
+            ProbeKind::Exec {
+                command: vec!["pg_isready".into(), "-q".into()]
+            }
+        );
+        assert_eq!(config.kind.port(), None);
+        assert_eq!(config.kind.to_string(), "exec pg_isready -q");
+    }
+
+    #[test]
+    fn a_spec_validation_refuses_resolves_to_nothing() {
+        let no_path = HealthSpec {
+            path: None,
+            ..make_spec("/")
+        };
+        assert!(HealthCheckConfig::from_spec(&no_path, 80).is_none());
+        let no_command = HealthSpec {
+            path: None,
+            protocol: HealthProtocol::Exec,
+            ..make_spec("/")
+        };
+        assert!(HealthCheckConfig::from_spec(&no_command, 80).is_none());
+        let empty_command = HealthSpec {
+            command: Some(Vec::new()),
+            ..no_command
+        };
+        assert!(HealthCheckConfig::from_spec(&empty_command, 80).is_none());
+    }
+
+    #[test]
+    fn restart_false_never_restarts_on_health() {
+        let spec = HealthSpec {
+            restart: Some(false),
+            ..make_spec("/healthz")
+        };
+        assert_eq!(resolve(&spec, 80).restart_after, None);
+    }
+
+    #[test]
+    fn the_default_restart_after_stretches_to_one_interval() {
+        let spec = HealthSpec {
+            interval: Some(90),
+            ..make_spec("/healthz")
+        };
+        assert_eq!(
+            resolve(&spec, 80).restart_after,
+            Some(Duration::from_secs(90))
+        );
+    }
+
+    #[test]
+    fn the_default_startup_timeout_stretches_to_cover_the_initial_delay() {
+        let spec = HealthSpec {
+            initial_delay: Some(400),
+            ..make_spec("/healthz")
+        };
+        assert_eq!(resolve(&spec, 80).startup_timeout, Duration::from_secs(405));
+    }
+
+    #[test]
+    fn an_existing_health_block_resolves_to_the_same_probe_as_before() {
+        // A 0.3.x `[health]` block: path, port, protocol and timings.
+        let spec: HealthSpec = toml::from_str(
+            "path = \"/healthz\"\nport = 8081\nprotocol = \"https\"\ninterval = 15\n\
+             timeout = 3\nthreshold_unhealthy = 5\nthreshold_healthy = 2\ninitial_delay = 10\n",
+        )
+        .unwrap();
+        let config = resolve(&spec, 8080);
+        assert_eq!(
+            config.kind.to_string(),
+            "https port 8081 path /healthz",
+            "the probe evidence reads as it did"
+        );
+        assert_eq!(config.interval, Duration::from_secs(15));
+        assert_eq!(config.timeout, Duration::from_secs(3));
+        assert_eq!(config.threshold_unhealthy, 5);
+        assert_eq!(config.threshold_healthy, 2);
+        assert_eq!(config.initial_delay, Duration::from_secs(10));
     }
 
     // -- HealthCounters -------------------------------------------------------
@@ -435,6 +747,8 @@ mod tests {
         let counters = HealthCounters::new();
         assert_eq!(counters.consecutive_healthy, 0);
         assert_eq!(counters.consecutive_unhealthy, 0);
+        assert_eq!(counters.starting_since, None);
+        assert_eq!(counters.not_ready_since, None);
     }
 
     #[test]
@@ -458,12 +772,46 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_both_counters() {
+    fn reset_clears_both_counters_and_both_clocks() {
         let mut counters = HealthCounters::new();
         counters.record_healthy();
         counters.record_healthy();
+        counters.starting_since = Some(Instant::now());
+        counters.not_ready_since = Some(Instant::now());
         counters.reset();
         assert_eq!(counters.consecutive_healthy, 0);
+        assert_eq!(counters.consecutive_unhealthy, 0);
+        assert_eq!(counters.starting_since, None);
+        assert_eq!(counters.not_ready_since, None);
+    }
+
+    #[test]
+    fn the_not_ready_clock_starts_on_a_failure_and_a_pass_clears_it() {
+        let t0 = Instant::now();
+        let mut counters = HealthCounters::new();
+        counters.advance_clocks(ContainerState::Unhealthy, false, t0);
+        assert_eq!(counters.not_ready_since, Some(t0));
+        // A later failure keeps the run's start.
+        counters.advance_clocks(ContainerState::Unhealthy, false, t0 + secs(10));
+        assert_eq!(counters.not_ready_since, Some(t0));
+        // A pass that isn't yet enough to be ready still breaks the run.
+        counters.advance_clocks(ContainerState::Unhealthy, true, t0 + secs(20));
+        assert_eq!(counters.not_ready_since, None);
+        counters.advance_clocks(ContainerState::Unhealthy, false, t0 + secs(30));
+        assert_eq!(counters.not_ready_since, Some(t0 + secs(30)));
+        // Ready again: both clocks stop.
+        counters.advance_clocks(ContainerState::Running, true, t0 + secs(40));
+        assert_eq!(counters.not_ready_since, None);
+        assert_eq!(counters.starting_since, None);
+    }
+
+    #[test]
+    fn start_startup_starts_the_clock_and_clears_the_counters() {
+        let t0 = Instant::now();
+        let mut counters = HealthCounters::new();
+        counters.record_unhealthy();
+        counters.start_startup(t0);
+        assert_eq!(counters.starting_since, Some(t0));
         assert_eq!(counters.consecutive_unhealthy, 0);
     }
 
@@ -481,190 +829,420 @@ mod tests {
         assert!(!HealthStatus::ConnectionRefused.is_healthy());
     }
 
-    // -- evaluate_result ------------------------------------------------------
+    // -- evaluate_result and restart_due --------------------------------------
 
     fn default_config() -> HealthCheckConfig {
-        HealthCheckConfig::from_spec(&make_spec("/healthz"), 8080)
+        resolve(&make_spec("/healthz"), 8080)
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn counters(healthy: u32, unhealthy: u32) -> HealthCounters {
+        HealthCounters {
+            consecutive_healthy: healthy,
+            consecutive_unhealthy: unhealthy,
+            ..HealthCounters::new()
+        }
+    }
+
+    /// One row of the transition table: the phase, the probe, the counters
+    /// after it, how long the phase's clock has run, and what must follow.
+    struct Row {
+        state: ContainerState,
+        status: HealthStatus,
+        healthy: u32,
+        unhealthy: u32,
+        elapsed: u64,
+        expect: Option<ContainerState>,
+        why: &'static str,
     }
 
     #[test]
-    fn health_wait_transitions_to_running_when_threshold_met() {
+    fn evaluate_result_follows_the_lifecycle_table() {
+        use ContainerState as C;
+        use HealthStatus as H;
+        let rows = [
+            Row {
+                state: C::HealthWait,
+                status: H::Healthy,
+                healthy: 1,
+                unhealthy: 0,
+                elapsed: 0,
+                expect: Some(C::Running),
+                why: "first pass ends startup",
+            },
+            Row {
+                state: C::HealthWait,
+                status: H::Healthy,
+                healthy: 1,
+                unhealthy: 0,
+                elapsed: 400,
+                expect: Some(C::Running),
+                why: "a pass that makes it ready wins over the window",
+            },
+            Row {
+                state: C::HealthWait,
+                status: H::ConnectionRefused,
+                healthy: 0,
+                unhealthy: 3,
+                elapsed: 10,
+                expect: None,
+                why: "failures in startup don't withdraw",
+            },
+            Row {
+                state: C::HealthWait,
+                status: H::Timeout,
+                healthy: 0,
+                unhealthy: 500,
+                elapsed: 299,
+                expect: None,
+                why: "any number of failures inside the window",
+            },
+            Row {
+                state: C::HealthWait,
+                status: H::Timeout,
+                healthy: 0,
+                unhealthy: 5,
+                elapsed: 300,
+                expect: Some(C::Stopping),
+                why: "the window ran out",
+            },
+            Row {
+                state: C::HealthWait,
+                status: H::Unhealthy,
+                healthy: 0,
+                unhealthy: 1,
+                elapsed: 3_000,
+                expect: Some(C::Stopping),
+                why: "however few probes ran",
+            },
+            Row {
+                state: C::Running,
+                status: H::Unhealthy,
+                healthy: 0,
+                unhealthy: 2,
+                elapsed: 0,
+                expect: None,
+                why: "below threshold_unhealthy",
+            },
+            Row {
+                state: C::Running,
+                status: H::Unhealthy,
+                healthy: 0,
+                unhealthy: 3,
+                elapsed: 0,
+                expect: Some(C::Unhealthy),
+                why: "threshold_unhealthy withdraws",
+            },
+            Row {
+                state: C::Running,
+                status: H::Timeout,
+                healthy: 0,
+                unhealthy: 3,
+                elapsed: 0,
+                expect: Some(C::Unhealthy),
+                why: "a timeout is a failure",
+            },
+            Row {
+                state: C::Running,
+                status: H::ConnectionRefused,
+                healthy: 0,
+                unhealthy: 3,
+                elapsed: 0,
+                expect: Some(C::Unhealthy),
+                why: "a refusal is a failure",
+            },
+            Row {
+                state: C::Running,
+                status: H::Healthy,
+                healthy: 9,
+                unhealthy: 0,
+                elapsed: 0,
+                expect: None,
+                why: "ready stays ready",
+            },
+            Row {
+                state: C::Unhealthy,
+                status: H::Healthy,
+                healthy: 1,
+                unhealthy: 0,
+                elapsed: 0,
+                expect: Some(C::Running),
+                why: "a pass puts it back",
+            },
+            Row {
+                state: C::Unhealthy,
+                status: H::Unhealthy,
+                healthy: 0,
+                unhealthy: 40,
+                elapsed: 3_000,
+                expect: None,
+                why: "not ready never transitions on failure: restart is restart_due's",
+            },
+            Row {
+                state: C::Pending,
+                status: H::Healthy,
+                healthy: 10,
+                unhealthy: 0,
+                elapsed: 0,
+                expect: None,
+                why: "pending ignores probes",
+            },
+            Row {
+                state: C::Stopping,
+                status: H::Unhealthy,
+                healthy: 0,
+                unhealthy: 10,
+                elapsed: 3_000,
+                expect: None,
+                why: "stopping ignores probes",
+            },
+        ];
         let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 1,
-            consecutive_unhealthy: 0,
-        };
-        let result = evaluate_result(
-            HealthStatus::Healthy,
-            &counters,
-            ContainerState::HealthWait,
-            &config,
-        );
-        assert_eq!(result, Some(ContainerState::Running));
-    }
-
-    #[test]
-    fn health_wait_is_stopped_after_startup_grace() {
-        let config = default_config();
-        // Just under the limit: still waiting.
-        let below = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: STARTUP_FAILURE_LIMIT - 1,
-        };
-        assert_eq!(
-            evaluate_result(
-                HealthStatus::Unhealthy,
-                &below,
-                ContainerState::HealthWait,
-                &config
-            ),
-            None
-        );
-        // At the limit: give up so it doesn't wait forever. Its process
-        // may still run, so it is stopped before it is marked Failed.
-        let at = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: STARTUP_FAILURE_LIMIT,
-        };
-        assert_eq!(
-            evaluate_result(
-                HealthStatus::Unhealthy,
-                &at,
-                ContainerState::HealthWait,
-                &config
-            ),
-            Some(ContainerState::Stopping)
-        );
+        let t0 = Instant::now();
+        for row in rows {
+            let mut counters = counters(row.healthy, row.unhealthy);
+            counters.starting_since = (row.state == C::HealthWait).then_some(t0);
+            counters.not_ready_since = (row.state == C::Unhealthy).then_some(t0);
+            let got = evaluate_result(
+                row.status,
+                &counters,
+                row.state,
+                &config,
+                t0 + secs(row.elapsed),
+            );
+            assert_eq!(
+                got, row.expect,
+                "{}: {:?} {:?}",
+                row.why, row.state, row.status
+            );
+        }
     }
 
     #[test]
     fn health_wait_no_transition_below_threshold() {
         let mut config = default_config();
         config.threshold_healthy = 3;
-        let counters = HealthCounters {
-            consecutive_healthy: 2,
-            consecutive_unhealthy: 0,
-        };
+        let mut counters = counters(2, 0);
+        let t0 = Instant::now();
+        counters.starting_since = Some(t0);
         let result = evaluate_result(
             HealthStatus::Healthy,
             &counters,
             ContainerState::HealthWait,
             &config,
+            t0,
         );
         assert_eq!(result, None);
     }
 
     #[test]
-    fn running_transitions_to_unhealthy_when_threshold_met() {
-        let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: 3,
-        };
-        let result = evaluate_result(
-            HealthStatus::Unhealthy,
-            &counters,
-            ContainerState::Running,
-            &config,
-        );
-        assert_eq!(result, Some(ContainerState::Unhealthy));
-    }
-
-    #[test]
-    fn running_no_transition_below_unhealthy_threshold() {
-        let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: 2,
-        };
-        let result = evaluate_result(
-            HealthStatus::Unhealthy,
-            &counters,
-            ContainerState::Running,
-            &config,
-        );
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn unhealthy_recovers_to_running() {
-        let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 1,
-            consecutive_unhealthy: 0,
-        };
+    fn unhealthy_below_threshold_healthy_stays_not_ready() {
+        let mut config = default_config();
+        config.threshold_healthy = 2;
         let result = evaluate_result(
             HealthStatus::Healthy,
-            &counters,
+            &counters(1, 0),
             ContainerState::Unhealthy,
             &config,
-        );
-        assert_eq!(result, Some(ContainerState::Running));
-    }
-
-    #[test]
-    fn timeout_counts_as_unhealthy() {
-        let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: 3,
-        };
-        let result = evaluate_result(
-            HealthStatus::Timeout,
-            &counters,
-            ContainerState::Running,
-            &config,
-        );
-        assert_eq!(result, Some(ContainerState::Unhealthy));
-    }
-
-    #[test]
-    fn connection_refused_counts_as_unhealthy() {
-        let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: 3,
-        };
-        let result = evaluate_result(
-            HealthStatus::ConnectionRefused,
-            &counters,
-            ContainerState::Running,
-            &config,
-        );
-        assert_eq!(result, Some(ContainerState::Unhealthy));
-    }
-
-    #[test]
-    fn irrelevant_state_returns_none() {
-        let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 10,
-            consecutive_unhealthy: 0,
-        };
-        // Pending state: health checks don't drive transitions
-        let result = evaluate_result(
-            HealthStatus::Healthy,
-            &counters,
-            ContainerState::Pending,
-            &config,
+            Instant::now(),
         );
         assert_eq!(result, None);
     }
 
     #[test]
-    fn stopping_state_ignores_health_results() {
+    fn the_startup_window_is_a_time_whatever_the_interval() {
+        // Today's grace counted 60 probes, so it depended on the interval
+        // and on how long each probe took. A window of 300 s ends at 300 s.
+        let t0 = Instant::now();
+        for interval in [1, 2, 10, 30] {
+            let config = resolve(
+                &HealthSpec {
+                    interval: Some(interval),
+                    ..make_spec("/healthz")
+                },
+                80,
+            );
+            let mut counters = counters(0, 1);
+            counters.starting_since = Some(t0);
+            let at = |elapsed| {
+                evaluate_result(
+                    HealthStatus::Timeout,
+                    &counters,
+                    ContainerState::HealthWait,
+                    &config,
+                    t0 + secs(elapsed),
+                )
+            };
+            assert_eq!(at(299), None, "interval {interval}");
+            assert_eq!(
+                at(300),
+                Some(ContainerState::Stopping),
+                "interval {interval}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_waits_for_restart_after_of_continuous_failure() {
         let config = default_config();
-        let counters = HealthCounters {
-            consecutive_healthy: 0,
-            consecutive_unhealthy: 10,
+        let t0 = Instant::now();
+        let mut counters = counters(0, 3);
+        counters.not_ready_since = Some(t0);
+        let due = |elapsed| {
+            restart_due(
+                ContainerState::Unhealthy,
+                &counters,
+                &config,
+                t0 + secs(elapsed),
+            )
         };
-        let result = evaluate_result(
-            HealthStatus::Unhealthy,
-            &counters,
+        assert!(!due(0));
+        assert!(!due(59));
+        assert!(due(60));
+        assert!(due(600));
+    }
+
+    #[test]
+    fn restart_is_never_due_outside_not_ready() {
+        let config = default_config();
+        let t0 = Instant::now();
+        let mut counters = counters(0, 3);
+        counters.not_ready_since = Some(t0);
+        for state in [
+            ContainerState::HealthWait,
+            ContainerState::Running,
             ContainerState::Stopping,
+            ContainerState::Stopped,
+        ] {
+            assert!(
+                !restart_due(state, &counters, &config, t0 + secs(600)),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_is_never_due_with_no_failure_run() {
+        // A pass while not ready cleared the clock.
+        let config = default_config();
+        assert!(!restart_due(
+            ContainerState::Unhealthy,
+            &counters(1, 0),
             &config,
-        );
-        assert_eq!(result, None);
+            Instant::now()
+        ));
+    }
+
+    #[test]
+    fn restart_false_is_never_due() {
+        let mut config = default_config();
+        config.restart_after = None;
+        let t0 = Instant::now();
+        let mut counters = counters(0, 3);
+        counters.not_ready_since = Some(t0);
+        assert!(!restart_due(
+            ContainerState::Unhealthy,
+            &counters,
+            &config,
+            t0 + secs(86_400)
+        ));
+    }
+
+    /// One step of a simulated instance: what the probe said and how long
+    /// it took to come back after the last one.
+    fn simulate(
+        config: &HealthCheckConfig,
+        steps: &[(bool, u64)],
+    ) -> Vec<(Instant, ContainerState, bool, bool)> {
+        // (time, state after, routable, restarted)
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut state = ContainerState::HealthWait;
+        let mut counters = HealthCounters::new();
+        counters.start_startup(t0);
+        let mut trace = Vec::new();
+        for (passed, gap) in steps {
+            now += secs(*gap);
+            let status = if *passed {
+                HealthStatus::Healthy
+            } else {
+                HealthStatus::Timeout
+            };
+            if *passed {
+                counters.record_healthy();
+            } else {
+                counters.record_unhealthy();
+            }
+            if let Some(next) = evaluate_result(status, &counters, state, config, now) {
+                state = next;
+            }
+            counters.advance_clocks(state, *passed, now);
+            let restarted = restart_due(state, &counters, config, now);
+            trace.push((now, state, state == ContainerState::Running, restarted));
+            if restarted || state == ContainerState::Stopping {
+                break;
+            }
+        }
+        trace
+    }
+
+    proptest! {
+        /// Over any run of probe results and gaps between them: an instance
+        /// is routable only after a pass; it's never restarted before
+        /// `restart_after` of continuous not-ready failure; and its startup
+        /// ends within `startup_timeout` plus one probe.
+        #[test]
+        fn the_lifecycle_holds_over_any_probe_sequence(
+            steps in proptest::collection::vec((any::<bool>(), 1u64..40), 1..200),
+            threshold_healthy in 1u32..4,
+            threshold_unhealthy in 1u32..5,
+        ) {
+            let mut config = default_config();
+            config.threshold_healthy = threshold_healthy;
+            config.threshold_unhealthy = threshold_unhealthy;
+            let trace = simulate(&config, &steps);
+            let t0 = trace[0].0 - secs(steps[0].1);
+            let mut passed_once = false;
+            let mut failing_since: Option<Instant> = None;
+            let mut left_startup = false;
+            for (index, (now, state, routable, restarted)) in trace.iter().enumerate() {
+                let (passed, gap) = steps[index];
+                passed_once |= passed;
+                if *routable {
+                    prop_assert!(passed_once, "routable before any pass");
+                }
+                if *state == ContainerState::Unhealthy {
+                    if passed {
+                        failing_since = None;
+                    } else {
+                        failing_since.get_or_insert(*now);
+                    }
+                } else {
+                    failing_since = None;
+                }
+                if *restarted {
+                    let since = failing_since.expect("restart with no failure run");
+                    prop_assert!(now.saturating_duration_since(since) >= secs(60));
+                }
+                if *state == ContainerState::HealthWait {
+                    // Still starting: the window hasn't run out before this
+                    // probe, give or take the probe that reported it.
+                    prop_assert!(now.saturating_duration_since(t0) < config.startup_timeout + secs(gap));
+                    prop_assert!(!left_startup, "back to starting");
+                } else {
+                    left_startup = true;
+                }
+                if *state == ContainerState::Stopping {
+                    prop_assert!(now.saturating_duration_since(t0) >= config.startup_timeout);
+                    prop_assert!(
+                        now.saturating_duration_since(t0) < config.startup_timeout + secs(gap)
+                    );
+                }
+            }
+        }
     }
 
     // -- HealthChecker scheduling ---------------------------------------------

@@ -74,7 +74,6 @@ use crate::reporting::worker::CollectSnapshotRequest;
 
 use super::BunError;
 use super::loop_meter::LoopBranch;
-use super::probe::probe_health;
 use super::supervisor::{WorkloadInstance, WorkloadSupervisor};
 
 // The loop's work, one concern per file. Each child module adds methods

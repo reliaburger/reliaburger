@@ -3763,12 +3763,26 @@ async fn automatic_restart_waits_for_health_before_publishing_a_healthy_backend(
     let mut health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     health.threshold_healthy = 1;
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
     let created_at = instance.created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    // Withdrawn at once, restarted only after `restart_after` (#634).
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Unhealthy
+    );
+    age_not_ready(&mut agent, &id);
     agent
         .complete_health_probe(
             id.clone(),
@@ -3806,7 +3820,8 @@ async fn a_probe_that_lands_after_a_kill_keeps_the_restarted_instance_probed() {
     let health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     let now = Instant::now();
     agent.supervisor.register_health(id.clone(), health, now);
     // The check is taken off the queue for a probe, as run_health_checks does.
@@ -3904,7 +3919,8 @@ async fn health_transitions_publish_the_confirmed_userspace_view() {
     let mut health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
@@ -3931,6 +3947,184 @@ async fn health_transitions_publish_the_confirmed_userspace_view() {
     assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
 }
 
+/// #634: a ready instance that fails its check is withdrawn from the
+/// service map at once, but keeps running: it's restarted only once it has
+/// been failing for its `restart_after`, and the decision says so.
+#[tokio::test]
+async fn a_not_ready_instance_is_withdrawn_at_once_and_restarted_after_restart_after() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    let view = agent.service_map_watch();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..5 {
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(super::super::health::HealthStatus::Timeout),
+            )
+            .await;
+    }
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Unhealthy);
+    assert_eq!(instance.restart_count, 0, "restarted before restart_after");
+    assert!(
+        !view.borrow().resolve(&service).unwrap().backends[0].healthy,
+        "a not-ready instance kept its traffic"
+    );
+
+    age_not_ready(&mut agent, &id);
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Timeout),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.restart_count, 1);
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.health_failed")
+        })
+        .unwrap_or_else(|| panic!("no restart.health_failed in {recorded:?}"));
+    assert_eq!(decision.details["restart_after_seconds"], "60");
+    let not_ready: u64 = decision.details["not_ready_seconds"].parse().unwrap();
+    assert!(not_ready >= 60, "{:?}", decision.details);
+    assert_eq!(decision.details["probe"], "http port 8080 path /healthz");
+}
+
+/// #634: a dependency outage makes the check fail for a while, then pass
+/// again. The instance leaves traffic and comes back without a restart.
+#[tokio::test]
+async fn a_dependency_outage_withdraws_and_restores_without_a_restart() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let view = agent.service_map_watch();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..10 {
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(super::super::health::HealthStatus::Unhealthy),
+            )
+            .await;
+    }
+    assert!(!view.borrow().resolve(&service).unwrap().backends[0].healthy);
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Healthy),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Running);
+    assert_eq!(instance.restart_count, 0);
+    assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
+}
+
+/// #634: with `restart = false`, a failing check only ever withdraws.
+#[tokio::test]
+async fn restart_false_withdraws_but_never_restarts() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    health.restart_after = None;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    let since = instance.health_counters.not_ready_since.unwrap();
+    instance.health_counters.not_ready_since = Some(
+        since
+            .checked_sub(std::time::Duration::from_secs(86_400))
+            .unwrap(),
+    );
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Unhealthy);
+    assert_eq!(instance.restart_count, 0);
+}
+
+/// #634: a not-ready instance stays up for its `restart_after`, so a crash
+/// meanwhile is caught by the state sweep and restarted like any exit.
+#[tokio::test]
+async fn a_not_ready_instance_that_exits_is_restarted_by_the_sweep() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Unhealthy
+    );
+    grill.set_state(&id, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
+}
+
 #[tokio::test]
 async fn a_later_probe_retries_publication_before_starting_restart() {
     let (mut agent, _commands, _shutdown) = test_agent();
@@ -3941,7 +4135,8 @@ async fn a_later_probe_retries_publication_before_starting_restart() {
     let mut health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
@@ -3962,6 +4157,8 @@ async fn a_later_probe_retries_publication_before_starting_restart() {
     assert_eq!(instance.restart_count, 0);
     assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
     agent.service_map = original;
+    // The instance has been failing for its `restart_after` by now (#634).
+    age_not_ready(&mut agent, &id);
     agent
         .complete_health_probe(
             id.clone(),
@@ -4692,6 +4889,36 @@ fn config_with_health() -> Config {
             path = "/healthz"
         "#;
     Config::parse(toml_str).unwrap()
+}
+
+/// Move `id`'s startup clock back by its whole `startup_timeout`, so the
+/// next failed probe finds the window run out (#634). Probes in these tests
+/// complete on the real clock, which no test can wait five minutes for.
+fn age_startup_window(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
+    let instance = agent.supervisor.get_instance_mut(id).unwrap();
+    let window = instance.health_config.as_ref().unwrap().startup_timeout;
+    let since = instance
+        .health_counters
+        .starting_since
+        .unwrap_or_else(Instant::now);
+    instance.health_counters.starting_since = Some(since.checked_sub(window).unwrap());
+}
+
+/// Move `id`'s not-ready clock back by its whole `restart_after`, so the
+/// next failed probe finds it due a restart (#634).
+fn age_not_ready(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
+    let instance = agent.supervisor.get_instance_mut(id).unwrap();
+    let after = instance
+        .health_config
+        .as_ref()
+        .unwrap()
+        .restart_after
+        .unwrap();
+    let since = instance
+        .health_counters
+        .not_ready_since
+        .unwrap_or_else(Instant::now);
+    instance.health_counters.not_ready_since = Some(since.checked_sub(after).unwrap());
 }
 
 fn require_signatures_policy() -> crate::config::node::TrustPolicySection {
@@ -9712,7 +9939,7 @@ async fn blue_green_publishes_green_before_stopping_blue() {
 /// standing in for the app's health endpoint. Returns the bound port.
 /// MockGrill reports no container IP, so the deploy gate probes
 /// `127.0.0.1:{spec.port}` — binding the responder there and pointing
-/// `port` at it exercises the real `probe_health` path end to end.
+/// `port` at it exercises the real `probe` path end to end.
 async fn spawn_health_responder(status: u16) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

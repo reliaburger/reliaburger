@@ -319,7 +319,10 @@ mod tests {
         let web = &config.app["web"];
         assert_eq!(web.replicas, Replicas::Fixed(3));
         assert!(web.health.is_some());
-        assert_eq!(web.health.as_ref().unwrap().path, "/healthz");
+        assert_eq!(
+            web.health.as_ref().unwrap().path.as_deref(),
+            Some("/healthz")
+        );
         assert!(web.env.get("DATABASE_URL").unwrap().is_encrypted());
         assert!(!web.env.get("NODE_ENV").unwrap().is_encrypted());
 

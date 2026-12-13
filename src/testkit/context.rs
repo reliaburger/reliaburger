@@ -655,7 +655,8 @@ impl TestContext {
              interval = 1\n\
              timeout = 1\n\
              threshold_unhealthy = 3\n\
-             threshold_healthy = 1\n",
+             threshold_healthy = 1\n\
+             restart_after = 3\n",
             ns = self.namespace,
         )
     }
