@@ -14,6 +14,7 @@ pub(crate) mod first_launch;
 #[path = "../tests/support/test_cgroups.rs"]
 pub(crate) mod test_cgroups;
 
+pub mod address;
 pub mod appliance;
 pub mod brioche;
 pub mod bun;

@@ -505,6 +505,16 @@ docs = ["docs/roadmap.md#releases-after-010"]
 evidence = "#1667 is in milestone 0.4.0."
 needs_maintainer = "The roadmap's 0.3.0 entry and the whitepaper still promise ACME under F08 (#369), but #1667 sits in 0.4.0. Which is it?"
 
+[[group.feature]]
+name = "Failover ingress address"
+status = "planned"
+milestone = "0.4.0"
+summary = "One LAN address that the council keeps on exactly one ingress node and moves when that node stops or dies, so a router's port forward needs no load balancer."
+restrictions = "Layer 2 only: no BGP, and most VPS networks ignore gratuitous ARP. Linux, rootful Bun."
+issues = [2109]
+docs = ["docs/manual/03_networking.md#an-address-that-moves", "docs/design/ingress-wrapper.md"]
+evidence = "#2109 is in milestone 0.4.0; on the release-0-4-0 train with unit, property and in-process tests, before any gate."
+
 # --- Security and identity ---------------------------------------------------
 
 [[group]]

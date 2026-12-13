@@ -2735,6 +2735,8 @@ The fix covered the lease routes and nothing else, and the same test found the g
 
 `CouncilNode` answers two questions that sound like one. `current_leader()` asks "who leads?" and returns openraft's view: the node this one last heard from as leader, or itself. `is_leader()` asks "can I prove I lead, right now?" and runs `ensure_linearizable`, which needs a quorum to answer. Most of the time the answers agree. Sometimes they don't, and the gap is a node that Raft still names as leader but that can't hear a majority. openraft restores a node that led before a restart as leader, so every leader is in that gap for the council's startup recovery probe. A leader cut off from its followers is in it too, until someone else wins an election.
 
+That gap is exactly where a lease goes wrong. A lease the leader hands out (a view lease, or since 0.4.0 a failover address) is only as good as the leader's right to hand it out. A leader cut off in a minority is still in the gap: Raft names it, and nothing stops it renewing leases for the nodes on its side of the cut while the majority elects someone else. So a renewal is answered only after `is_leader()`, a proof that starts *after* the renewal arrived. Chapter 3's failover addresses lean on this ([One address, one owner](03-talking-to-each-other.md#one-address-one-owner)).
+
 Every leader-only API route used to follow the same pattern:
 
 ```rust

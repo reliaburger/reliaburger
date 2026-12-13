@@ -1375,6 +1375,12 @@ One more problem. Each node's perimeter firewall lets cluster ports through only
 
 So `relish machines claim` first asks each node to open a *join window*: `POST /v1/perimeter/admit` with an address and up to 60 minutes. The agent keeps the windows in a map from address to closing time, and the firewall loop, which already rebuilt the ruleset whenever gossip membership changed, now also rebuilds it when the set of open windows changes, adding them to the bootstrap peers. When the window closes, the next tick drops it again. By then the machine has joined, and gossip lets it in for good. The window only lets packets in: enrolment still needs the token, and the cluster ports still need certificates. A stick seed gets no window, because it can sit in a drawer for a week.
 
+### An address networkd didn't configure
+
+0.4.0's failover address ([chapter 3](03-talking-to-each-other.md#one-address-one-owner)) puts a second address on the node's wired interface, one systemd-networkd never configured. That's a problem in waiting. networkd owns the link through `80-wired.network`, and when it reconfigures a link (a DHCP renewal that changes something, a `networkctl reconfigure`) it may remove addresses it doesn't know, and the holder would lose the cluster's front door behind Bun's back.
+
+Bun doesn't trust the address to stay. While it holds one, it looks at the interface every second, and an address that has gone missing goes straight back on, with what's left of its lease as its lifetime. A removal between two checks still costs up to a second of refused connections. Whether the image should also tell networkd to leave foreign addresses alone, with a `KeepConfiguration=` drop-in ([systemd.network(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html)), is a question for the spike on real hardware, so `80-wired.network` doesn't change yet.
+
 ### When a claim goes half right
 
 Review of the 0.3.0 train found two ways a claim could leave a cluster directory nobody could use.

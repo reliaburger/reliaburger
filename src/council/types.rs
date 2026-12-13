@@ -526,6 +526,11 @@ pub enum RaftRequest {
     /// record. Only the leader proposes these; see
     /// [`crate::wrapper::acme::state`].
     Acme(Box<crate::wrapper::acme::AcmeChange>),
+    /// Change the cluster's failover addresses (#2109): declare or remove
+    /// one, grant it to a node, or record its release. Grants and releases
+    /// name the generation they were decided at and are refused when the
+    /// record has moved on; see [`crate::address::types`].
+    Address(Box<crate::address::AddressChange>),
     /// Remove an app from a test lease's namespace. A plain `AppDelete` is
     /// refused there, so only the lease's cleanup removes its apps.
     TestLeaseAppDelete { lease_id: String, app_id: AppId },
@@ -1060,6 +1065,11 @@ pub struct DesiredState {
     /// for `tls = "acme"` ingress routes (#1667). Keys are sealed. No serde
     /// default: a snapshot that lost it would drop every certificate.
     pub acme: Shared<crate::wrapper::acme::AcmeState>,
+    /// Failover addresses (#2109): each declared address, the node that
+    /// holds it, and its generation. No serde default: a snapshot that lost
+    /// it would forget who holds the cluster's front door, and a new grant
+    /// could then put the address on a second node.
+    pub addresses: crate::address::FailoverAddresses,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created
@@ -1911,6 +1921,14 @@ mod tests {
             let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
             assert!(error.to_string().contains(field), "{error}");
         }
+    }
+
+    #[test]
+    fn snapshot_must_not_forget_who_holds_each_address() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("addresses");
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(error.to_string().contains("addresses"), "{error}");
     }
 
     #[test]

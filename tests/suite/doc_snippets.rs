@@ -413,6 +413,7 @@ const WORKLOAD_TABLES: &[&str] = &[
     "job",
     "namespace",
     "permission",
+    "address",
     "policy",
     "build",
     "template",

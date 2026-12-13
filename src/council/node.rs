@@ -101,6 +101,9 @@ pub struct CouncilNode {
     node_fault_membership: tokio::sync::Mutex<()>,
     /// When this node, as leader, last served each endpoint consumer.
     consumer_contacts: tokio::sync::Mutex<crate::onion::lease::ConsumerContacts>,
+    /// When this node, as leader, last answered each node's failover
+    /// address renewal (#2109).
+    address_contacts: tokio::sync::Mutex<crate::address::contacts::AddressContacts>,
     /// Master secret for unwrapping CA private keys (in-memory only).
     wrapping_ikm: Option<[u8; 32]>,
     /// The recovery fence (#424) and the Raft metrics as the rest of the node
@@ -243,6 +246,9 @@ impl CouncilNode {
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
                 std::time::Instant::now(),
             )),
+            address_contacts: tokio::sync::Mutex::new(
+                crate::address::contacts::AddressContacts::new(),
+            ),
             wrapping_ikm,
             fence: None,
             #[cfg(test)]
@@ -596,6 +602,14 @@ impl CouncilNode {
     /// so a discharge can never race a poll that renews the same lease.
     pub fn consumer_contacts(&self) -> &tokio::sync::Mutex<crate::onion::lease::ConsumerContacts> {
         &self.consumer_contacts
+    }
+
+    /// The leader's volatile record of failover address renewals (#2109).
+    /// The renewal handler and the assigner both take this lock.
+    pub fn address_contacts(
+        &self,
+    ) -> &tokio::sync::Mutex<crate::address::contacts::AddressContacts> {
+        &self.address_contacts
     }
 
     /// The Raft term this node currently knows.
