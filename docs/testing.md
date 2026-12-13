@@ -302,6 +302,50 @@ machine. Clean up what you add: a lane that makes network namespaces, a
 bridge or `/usr/local/bin/bun` removes them on exit, as
 `qualify-process-runtime.sh --nodes 3` does.
 
+### `make test-linux` in an arm64 Lima VM
+
+On a Mac, the Linux gates run in an arm64 Lima VM, such as the Studio's
+`reliaburger-test` (Ubuntu 24.04). Two things differ from CI's x86-64
+runners ([#2928](https://github.com/reliaburger/reliaburger/issues/2928)).
+
+**Run it as root.** The cgroup, runc and network tests need root, so CI runs
+the target as root in a delegated scope. Do the same:
+
+```sh
+scripts/ci/as-root systemd-run --scope --quiet -p Delegate=yes make test-linux
+```
+
+`scripts/ci/as-root` hands the whole environment to `sudo`, `PATH` and
+`CARGO_TARGET_DIR` included. A plain `sudo` resets `PATH`, so root finds no
+`cargo`, and 26.04's sudo-rs ignores `-E`. As a plain user, six cgroup tests
+used to fail with EACCES after the whole build; now `make test-linux` refuses
+to start and says how to run it. `LINUX_AS_USER=1` runs it as you anyway, for
+a subset that doesn't need root. Root's run leaves root's files in the target
+directory, and `sudo chown -R "$USER" "$CARGO_TARGET_DIR"` gives them back.
+
+**It links with rust-lld.** The lib test binary's code is now larger than the
+128 MiB an arm64 direct branch reaches, and GNU ld fails to link it:
+`relocation truncated to fit: R_AARCH64_CALL26`. rustup's `rust-lld` inserts
+the range-extension thunks GNU ld doesn't here. So on arm64 Linux, when the
+toolchain has `rust-lld` (rustup's do), `make test-linux` and `make
+test-rootless-runc` set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` to
+link with it. x86-64 hosts, CI's among them, keep their default linker. A
+`RUSTFLAGS` in the environment replaces those flags, since cargo reads it
+first, so add them yourself if you set one:
+
+```sh
+RUSTFLAGS="-Clink-arg=-B$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld -Clink-arg=-fuse-ld=lld"
+```
+
+Other targets, `make test` among them, don't set it, and cargo rebuilds
+whatever was built with other flags, so a VM that runs both pays for two
+builds. [`test_make_linux_host.py`](../scripts/ci/test_make_linux_host.py)
+checks both rules against the real `Makefile`, with a fake `uname`, `id` and
+`cargo`.
+
+An 8 GiB VM can run out of memory linking the lib tests beside other rustc
+processes. `CARGO_BUILD_JOBS=1` keeps it to one at a time.
+
 ### Who runs an ignored test
 
 Every `#[ignore = "..."]` reason names its owner, and `make check-ignored`
