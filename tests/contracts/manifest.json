@@ -9415,6 +9415,46 @@
       ]
     },
     {
+      "id": "issue-634-readiness-withdraws-without-a-restart",
+      "issue": 634,
+      "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with each new spec written straight to the council and a tcp check against a listener the test opens and closes"
+      ],
+      "cases": [
+        {
+          "id": "issue-634-a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/bun/agent/health_checks.rs"
+          ]
+        },
+        {
+          "id": "issue-634-a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/bun/agent/deploy_worker.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A not-ready instance is restarted only after restart_after; the cases keep it shorter than that."
+      ],
+      "boundaries": [
+        "Routing is judged by each node's service view, which Onion and the ingress install; no request is sent through the ingress here."
+      ]
+    },
+    {
       "id": "issue-2748-rolling-retires-the-last-old-instance-once-routed",
       "issue": 2748,
       "promise": "A rolling update retires the last old instance on its node only once the committed catalogue names every healthy replacement it started, on this node and healthy, or the 30 s patience runs out, so the leader's fence never leaves the catalogue with no healthy backend.",
