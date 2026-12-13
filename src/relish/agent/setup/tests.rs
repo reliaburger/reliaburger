@@ -21,7 +21,14 @@ impl TestHome {
         let root = fs::canonicalize(dir.path()).unwrap();
         TestHome {
             _dir: dir,
-            home: Home { root, macos: true },
+            home: Home {
+                root,
+                macos: true,
+                relish: Launcher {
+                    command: "/usr/local/bin/relish".to_string(),
+                    env: BTreeMap::new(),
+                },
+            },
         }
     }
 
@@ -363,7 +370,7 @@ fn someone_elses_entry_is_left_alone_unless_forced() {
     let written: Value = serde_json::from_str(&home.read(".cursor/mcp.json")).unwrap();
     assert_eq!(
         written["mcpServers"]["reliaburger"],
-        json!({"command": "relish", "args": ["mcp"]})
+        json!({"command": "/usr/local/bin/relish", "args": ["mcp"]})
     );
 }
 
@@ -438,7 +445,27 @@ fn a_named_agent_is_set_up_even_when_it_wasnt_found() {
     );
     assert_eq!(
         home.read(".codex/config.toml"),
-        "[mcp_servers.reliaburger]\nargs = [\"mcp\"]\ncommand = \"relish\"\n"
+        "[mcp_servers.reliaburger]\nargs = [\"mcp\"]\ncommand = \"/usr/local/bin/relish\"\n"
+    );
+}
+
+/// Setup used to write a bare `relish`, which an agent's `PATH` may not
+/// find. A rerun replaces that entry with this `relish`'s path, without
+/// `--force`: it's setup's own (#2557, gap 9).
+#[test]
+fn an_entry_with_a_bare_relish_is_replaced_by_this_relishs_path() {
+    let home = TestHome::new();
+    let old = "{\n  \"mcpServers\": {\n    \"reliaburger\": {\n      \"type\": \"stdio\",\n      \"command\": \"relish\",\n      \"args\": [\"mcp\"],\n      \"env\": {}\n    }\n  }\n}\n";
+    home.write(".claude.json", old);
+    let answer = run_in(&home, "claude-code --yes", None);
+    assert_eq!(
+        statuses(&answer)[0],
+        ("claude-code".into(), "mcp_server".into(), "replace".into())
+    );
+    let written: Value = serde_json::from_str(&home.read(".claude.json")).unwrap();
+    assert_eq!(
+        written["mcpServers"]["reliaburger"]["command"],
+        "/usr/local/bin/relish"
     );
 }
 
@@ -866,7 +893,13 @@ fn propose_wires_relish_mcp_propose_in_one_namespace() {
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["data"]["server"]["command"],
-        json!(["relish", "mcp", "--propose", "--namespace", "shop"])
+        json!([
+            "/usr/local/bin/relish",
+            "mcp",
+            "--propose",
+            "--namespace",
+            "shop"
+        ])
     );
     let claude: Value = serde_json::from_str(&home.read(".claude.json")).unwrap();
     assert_eq!(

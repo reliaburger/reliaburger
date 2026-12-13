@@ -7,6 +7,7 @@
 //! flag, no tool allow-list. Whether a tool call needs a yes stays the
 //! agent's own default.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -18,10 +19,76 @@ use super::edit::Format;
 /// The name every agent knows the server by.
 pub const MCP_SERVER_NAME: &str = "reliaburger";
 
-/// The command every agent runs to start the server: `relish mcp`, the
-/// stdio server #1094 adds. It's a bare `relish`, found on `PATH`, so an
-/// upgrade that moves the binary doesn't break it.
+/// The server's command line as a person writes it by hand: `relish mcp`,
+/// the stdio server #1094 adds. Setup writes the running binary's
+/// absolute path in place of the bare `relish` ([`Launcher`]).
 pub const MCP_COMMAND_LINE: &[&str] = &["relish", "mcp"];
+
+/// The variable that moves `relish`'s state, and so which cluster it talks
+/// to. Setup carries it into each entry when it's set.
+const HOME_VARIABLE: &str = "RELIABURGER_HOME";
+
+/// How an agent starts this `relish`: its absolute path, and the
+/// environment it needs to reach the same cluster (#2557, gap 9).
+///
+/// A bare `relish` relied on the agent's `PATH`, which often isn't the
+/// shell's: an editor started from the Dock doesn't read `~/.zshrc`, and the
+/// installer's `~/.local/bin` is often not on `PATH` at all. A
+/// `RELIABURGER_HOME` set in the shell would be missing too, so the server
+/// would look for another cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launcher {
+    /// The program the agent runs.
+    pub command: String,
+    /// Variables the entry sets: `RELIABURGER_HOME`, or nothing.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Launcher {
+    /// The running `relish`, and `RELIABURGER_HOME` when it's set. Falls
+    /// back to a bare `relish` when the executable's path can't be found.
+    pub fn current() -> Launcher {
+        let command = std::env::current_exe()
+            .ok()
+            .and_then(|path| std::path::absolute(path).ok())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| command_and_args().0.to_string());
+        let env = std::env::var_os(HOME_VARIABLE)
+            .filter(|value| !value.is_empty())
+            .and_then(|value| std::path::absolute(PathBuf::from(value)).ok())
+            .map(|home| {
+                BTreeMap::from([(
+                    HOME_VARIABLE.to_string(),
+                    home.to_string_lossy().into_owned(),
+                )])
+            })
+            .unwrap_or_default();
+        Launcher { command, env }
+    }
+
+    /// The launcher an entry setup wrote names, from any `relish` binary
+    /// with at most `RELIABURGER_HOME` set; `None` for anything else.
+    fn of_entry(value: &Value) -> Option<Launcher> {
+        let command = value
+            .get("command")
+            .or_else(|| value.get("cmd"))?
+            .as_str()?;
+        if Path::new(command).file_name()? != "relish" {
+            return None;
+        }
+        let env = match value.get("env").or_else(|| value.get("envs")) {
+            None => BTreeMap::new(),
+            Some(env) => serde_json::from_value::<BTreeMap<String, String>>(env.clone()).ok()?,
+        };
+        if env.keys().any(|key| key != HOME_VARIABLE) {
+            return None;
+        }
+        Some(Launcher {
+            command: command.to_string(),
+            env,
+        })
+    }
+}
 
 /// One line for the agents whose entries carry a description.
 pub const MCP_DESCRIPTION: &str = "Reliaburger: read-only cluster status, diagnosis and logs";
@@ -63,8 +130,8 @@ impl Mode {
     }
 
     /// The whole command line, as setup reports it.
-    pub fn command_line(&self) -> Vec<String> {
-        let mut line = vec![command_and_args().0.to_string()];
+    pub fn command_line(&self, relish: &Launcher) -> Vec<String> {
+        let mut line = vec![relish.command.clone()];
         line.extend(self.args());
         line
     }
@@ -115,7 +182,8 @@ pub enum Client {
     Gemini,
 }
 
-/// Where a home directory's agent configs live.
+/// Where a home directory's agent configs live, and the `relish` their
+/// entries start.
 #[derive(Debug, Clone)]
 pub struct Home {
     /// The home directory.
@@ -123,6 +191,8 @@ pub struct Home {
     /// Whether this is macOS, where VS Code keeps its settings under
     /// `Library/Application Support` rather than `.config`.
     pub macos: bool,
+    /// How the entries start `relish`.
+    pub relish: Launcher,
 }
 
 impl Home {
@@ -131,6 +201,7 @@ impl Home {
         Some(Home {
             root: dirs::home_dir()?,
             macos: cfg!(target_os = "macos"),
+            relish: Launcher::current(),
         })
     }
 
@@ -222,17 +293,19 @@ impl Client {
     }
 
     /// The read-only entry this agent gets under [`MCP_SERVER_NAME`].
-    pub fn entry(self) -> Value {
-        self.entry_for(&Mode::Read)
+    pub fn entry(self, relish: &Launcher) -> Value {
+        self.entry_for(&Mode::Read, relish)
     }
 
-    /// The entry this agent gets under [`MCP_SERVER_NAME`] for `mode`.
-    pub fn entry_for(self, mode: &Mode) -> Value {
-        let command = command_and_args().0;
+    /// The entry this agent gets under [`MCP_SERVER_NAME`] for `mode`,
+    /// starting `relish`.
+    pub fn entry_for(self, mode: &Mode, relish: &Launcher) -> Value {
+        let command = &relish.command;
         let args = mode.args();
-        match self {
+        let env = &relish.env;
+        let mut entry = match self {
             Client::ClaudeCode => {
-                json!({"type": "stdio", "command": command, "args": args, "env": {}})
+                json!({"type": "stdio", "command": command, "args": args, "env": env})
             }
             Client::VsCode => json!({"type": "stdio", "command": command, "args": args}),
             Client::Codex | Client::Cursor | Client::Gemini => {
@@ -247,20 +320,34 @@ impl Client {
                 "description": mode.description(),
                 "cmd": command,
                 "args": args,
-                "envs": {},
+                "envs": env,
                 "timeout": 300,
             }),
+        };
+        // The others take `env` too, but only get one when there's
+        // something in it, so an entry looks as it did before.
+        if matches!(
+            self,
+            Client::VsCode | Client::Codex | Client::Cursor | Client::Gemini
+        ) && !env.is_empty()
+        {
+            entry["env"] = json!(env);
         }
+        entry
     }
 
     /// Whether `value` is an entry setup writes for this agent, in either
-    /// mode, so switching between `relish mcp` and `relish mcp --propose`
+    /// mode and from any `relish`, so switching between `relish mcp` and
+    /// `relish mcp --propose`, or to a `relish` installed elsewhere,
     /// replaces setup's own entry without `--force`.
     pub fn is_own(self, value: &Value) -> bool {
+        let Some(relish) = Launcher::of_entry(value) else {
+            return false;
+        };
         value
             .get("args")
             .and_then(Mode::of_args)
-            .is_some_and(|mode| self.entry_for(&mode) == *value)
+            .is_some_and(|mode| self.entry_for(&mode, &relish) == *value)
     }
 
     /// Where this agent's personal skills go, for the agents that read
@@ -282,14 +369,6 @@ fn command_and_args() -> (&'static str, &'static [&'static str]) {
         Some((command, args)) => (command, args),
         None => ("relish", &[]),
     }
-}
-
-/// The server's command line, as setup reports it.
-pub fn mcp_command_line() -> Vec<String> {
-    MCP_COMMAND_LINE
-        .iter()
-        .map(|word| word.to_string())
-        .collect()
 }
 
 /// `path` with `home` shown as `~`, for prose.
@@ -322,6 +401,14 @@ mod tests {
         "yolo",
     ];
 
+    /// The `relish` the tests' entries start.
+    fn relish() -> Launcher {
+        Launcher {
+            command: "/home/someone/.local/bin/relish".to_string(),
+            env: BTreeMap::new(),
+        }
+    }
+
     fn keys(value: &Value, found: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
@@ -338,7 +425,7 @@ mod tests {
     #[test]
     fn no_entry_approves_anything() {
         for client in Client::ALL {
-            let entry = client.entry();
+            let entry = client.entry(&relish());
             let mut found = Vec::new();
             keys(&entry, &mut found);
             for key in &found {
@@ -356,17 +443,57 @@ mod tests {
         }
     }
 
+    /// Every entry starts this `relish` by its absolute path, not whatever
+    /// `relish` the agent's `PATH` finds, if any (#2557, gap 9).
     #[test]
-    fn every_entry_starts_relish_mcp() {
+    fn every_entry_starts_this_relish_mcp_by_its_path() {
         for client in Client::ALL {
-            let entry = client.entry();
+            let entry = client.entry(&relish());
             let command = entry
                 .get("command")
                 .or_else(|| entry.get("cmd"))
                 .and_then(Value::as_str);
-            assert_eq!(command, Some("relish"), "{client:?}");
+            assert_eq!(
+                command,
+                Some("/home/someone/.local/bin/relish"),
+                "{client:?}"
+            );
             assert_eq!(entry["args"], json!(["mcp"]), "{client:?}");
         }
+    }
+
+    /// A `RELIABURGER_HOME` set where setup ran goes into every entry, so
+    /// the server finds the same cluster (#2557, gap 9).
+    #[test]
+    fn every_entry_carries_reliaburger_home_when_it_is_set() {
+        let mut moved = relish();
+        moved
+            .env
+            .insert(HOME_VARIABLE.to_string(), "/srv/rb".to_string());
+        for client in Client::ALL {
+            let entry = client.entry(&moved);
+            let env = entry.get("env").or_else(|| entry.get("envs"));
+            assert_eq!(
+                env,
+                Some(&json!({"RELIABURGER_HOME": "/srv/rb"})),
+                "{client:?}: {entry}"
+            );
+            assert!(client.is_own(&entry), "{client:?}");
+        }
+        for client in [
+            Client::Codex,
+            Client::Cursor,
+            Client::Gemini,
+            Client::VsCode,
+        ] {
+            assert!(client.entry(&relish()).get("env").is_none(), "{client:?}");
+        }
+    }
+
+    #[test]
+    fn the_running_relish_is_an_absolute_path() {
+        let current = Launcher::current();
+        assert!(Path::new(&current.command).is_absolute(), "{current:?}");
     }
 
     #[test]
@@ -375,11 +502,17 @@ mod tests {
             namespace: "shop".to_string(),
         };
         assert_eq!(
-            mode.command_line(),
-            ["relish", "mcp", "--propose", "--namespace", "shop"]
+            mode.command_line(&relish()),
+            [
+                "/home/someone/.local/bin/relish",
+                "mcp",
+                "--propose",
+                "--namespace",
+                "shop"
+            ]
         );
         for client in Client::ALL {
-            let entry = client.entry_for(&mode);
+            let entry = client.entry_for(&mode, &relish());
             assert_eq!(
                 entry["args"],
                 json!(["mcp", "--propose", "--namespace", "shop"]),
@@ -401,16 +534,30 @@ mod tests {
         let propose = Mode::Propose {
             namespace: "shop".to_string(),
         };
+        // What setup wrote before it used absolute paths.
+        let bare = Launcher {
+            command: "relish".to_string(),
+            env: BTreeMap::new(),
+        };
         for client in Client::ALL {
-            assert!(client.is_own(&client.entry()), "{client:?}");
-            assert!(client.is_own(&client.entry_for(&propose)), "{client:?}");
-            let mut edited = client.entry_for(&propose);
+            assert!(client.is_own(&client.entry(&relish())), "{client:?}");
+            assert!(client.is_own(&client.entry(&bare)), "{client:?}");
+            assert!(
+                client.is_own(&client.entry_for(&propose, &relish())),
+                "{client:?}"
+            );
+            let mut edited = client.entry_for(&propose, &relish());
             edited["args"] = json!(["mcp", "--propose"]);
             assert!(!client.is_own(&edited), "{client:?}: {edited}");
-            let mut extra = client.entry();
+            let mut extra = client.entry(&relish());
             extra["env"] = json!({"RELIABURGER_TOKEN": "rbrg_someone"});
             assert!(!client.is_own(&extra), "{client:?}: {extra}");
             assert!(!client.is_own(&json!({"command": "other-mcp"})));
+            let other = Launcher {
+                command: "/usr/bin/other-mcp".to_string(),
+                env: BTreeMap::new(),
+            };
+            assert!(!client.is_own(&client.entry(&other)), "{client:?}");
         }
     }
 
@@ -419,6 +566,7 @@ mod tests {
         let home = Home {
             root: PathBuf::from("/home/someone"),
             macos: false,
+            relish: relish(),
         };
         for client in Client::ALL {
             assert!(client.config(&home).path.starts_with(&home.root));
@@ -429,6 +577,7 @@ mod tests {
         let mac = Home {
             root: PathBuf::from("/Users/someone"),
             macos: true,
+            relish: relish(),
         };
         assert_eq!(
             tilde(&Client::VsCode.config(&mac).path, &mac),
