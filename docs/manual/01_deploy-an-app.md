@@ -621,7 +621,9 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   runs one, and otherwise on the lowest-named node that does, so you don't
   need to know where the app runs. Either way it says where, on stderr, before
   the command starts: `exec: default__web-1 on node-2`. Your stdout gets only
-  the command's output.
+  the command's output. If you meant the node you're connected to, check that
+  line: when that node has no running instance, it names another node. To be
+  sure, name the instance with `--instance`.
 
 `relish`'s own flags go before the app name. After it, `--` starts the
 command, and everything from there on is the command's. You can leave `--`
