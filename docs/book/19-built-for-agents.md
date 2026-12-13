@@ -6342,8 +6342,7 @@ nothing beside it, finds nothing the second time, and refuses to delete
 past a busy mount.
 
 Only when every machine is clean does it forget the cluster here: the state
-directory but its lock, the identity that opens the root backup, and the
-saved context, the same steps as `relish local destroy`. If a machine
+directory, the identity that opens the root backup, and the saved context. If a machine
 failed, it keeps them and says so, so the same command can run again. That
 condition is a *let chain*, new in Rust 2024: `if` with a boolean and a
 pattern match joined by `&&`, where the body runs only when both hold:

@@ -209,6 +209,29 @@ impl Operation {
         })
     }
 
+    /// Delete the operation's directory, its lock file last, while still
+    /// holding the lock: nothing of it stays behind. Fails if a checkpoint
+    /// write still holds a clone of the lock.
+    pub fn remove(self) -> Result<(), RelishError> {
+        let lock = std::sync::Arc::try_unwrap(self._lock)
+            .map_err(|_| failed("a checkpoint is still being written; run it again"))?;
+        let path = self.directory.join("operation.lock");
+        for entry in std::fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            if entry.path() == path {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        lock.remove(&path)?;
+        std::fs::remove_dir(&self.directory)?;
+        Ok(())
+    }
+
     /// Durably replace the checkpoint after validating resource ownership.
     pub fn save(&self) -> Result<(), RelishError> {
         save_state(&self.directory, &self.state)
@@ -383,13 +406,27 @@ fn lock_directory(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let lock =
-        FileLock::try_lock(options.open(directory.join("operation.lock"))?).map_err(|error| {
-            failed(&format!(
-                "another operation is using cluster {name}: {error}"
-            ))
-        })?;
+    let path = directory.join("operation.lock");
+    let lock = lock_opened(&path, options.open(&path)?, name)?;
     Ok((directory, lock))
+}
+
+/// Lock `file`, opened from `path`, refusing a file that `path` no longer
+/// names: a removal deletes the lock file while it holds it
+/// ([`Operation::remove`]), and a lock on the deleted file would sit beside
+/// a newcomer's lock on its replacement.
+fn lock_opened(path: &Path, file: std::fs::File, name: &str) -> Result<FileLock, RelishError> {
+    let lock = FileLock::try_lock(file).map_err(|error| {
+        failed(&format!(
+            "another operation is using cluster {name}: {error}"
+        ))
+    })?;
+    if !lock.still_names(path)? {
+        return Err(failed(&format!(
+            "cluster {name} was removed while this command opened it; run it again"
+        )));
+    }
+    Ok(lock)
 }
 
 fn read_state(path: &Path) -> Result<ClusterState, RelishError> {
@@ -741,5 +778,36 @@ mod tests {
             spawner.join().unwrap();
         }
         assert_eq!(refused, 0, "reopens refused by a lock nobody holds");
+    }
+
+    /// Removing a cluster deletes its directory, lock file included (#2557,
+    /// gap 13), and a setup run straight after starts a fresh one.
+    #[test]
+    fn a_removed_operation_leaves_no_directory_and_can_start_again() {
+        let root = tempfile::tempdir().unwrap();
+        let operation = Operation::open(root.path(), &spec()).unwrap();
+        let directory = operation.directory.clone();
+        operation.remove().unwrap();
+        assert!(!directory.exists(), "{}", directory.display());
+        let again = Operation::open(root.path(), &spec()).unwrap();
+        assert!(again.directory.join("operation.lock").exists());
+    }
+
+    /// A lock taken on a file someone deleted meanwhile is no lock at all:
+    /// the next opener would lock a new file beside it. Locking checks.
+    #[test]
+    fn a_lock_on_a_deleted_lock_file_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Operation::open(root.path(), &spec()).unwrap());
+        let directory = root.path().join("clusters/local");
+        let path = directory.join("operation.lock");
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let error = lock_opened(&path, opened, "local").err().unwrap();
+        assert!(error.to_string().contains("run it again"), "{error}");
     }
 }

@@ -187,8 +187,8 @@ impl fmt::Display for MachineRemoval {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalResult {
-    /// The state directory's contents, the root backup's identity and the
-    /// cluster's saved context are gone.
+    /// The state directory, the root backup's identity and the cluster's
+    /// saved context are gone.
     Deleted,
     /// Kept, because nothing was confirmed or a machine failed: run the
     /// command again.
@@ -505,16 +505,23 @@ async fn load_operation(
 }
 
 /// Forget the cluster here: its saved context, if it's the active one, the
-/// identity that opens its root backup, and its state directory but the lock.
+/// identity that opens its root backup, and its whole state directory, the
+/// lock file last (#2557, gap 13).
 async fn forget(root: &Path, operation: Operation) -> Result<()> {
     let context = root.join("context.json");
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let identity = security::existing(&operation)
+        if let Some(identity) = security::existing(&operation)
             .ok()
             .and_then(|bootstrap| bootstrap.root_backup)
-            .map(|files| files.identity);
+            .map(|files| files.identity)
+            && let Err(error) = std::fs::remove_file(&identity)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         LocalContext::remove_owned(&context, &operation.state.id)?;
-        super::lifecycle::forget_cluster_files(&operation.directory, identity.as_deref())
+        operation.remove()?;
+        Ok(())
     })
     .await?
 }

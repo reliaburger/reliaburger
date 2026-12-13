@@ -345,7 +345,9 @@ async fn with_yes_every_machine_and_the_state_here_go() {
     );
     assert!(data.complete());
     assert_eq!(data.local.result, LocalResult::Deleted);
-    assert!(!home.path().join("clusters/servers/state.json").exists());
+    // The answer says the directory went, so it does, lock and all (#2557,
+    // gap 13).
+    assert!(!home.path().join("clusters/servers").exists());
     assert!(!machines.root("b").join("etc/reliaburger").exists());
 
     // Again: the machines are clean and the state is gone, and that's fine.
