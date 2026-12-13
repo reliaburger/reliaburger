@@ -2668,7 +2668,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Clamp to ≥1s: a zero period makes `tokio::time::interval` panic (OBS4).
     let collection_interval = config.metrics.collection_interval_secs.max(1);
     let collection_shutdown = shutdown.clone();
-    let metrics_flush_rows = config.resources.profile.metrics_flush_rows();
     let collection_cmd_tx = cmd_tx.clone();
     let collection_node = node_name.clone();
     let collection_loop_meter = Arc::clone(&loop_meter);
@@ -2689,7 +2688,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(collection_interval));
         let mut flush_schedule = reliaburger::mayo::flush_schedule::FlushSchedule::new(
             reliaburger::mayo::flush_schedule::METRICS_FLUSH_INTERVAL,
-            metrics_flush_rows,
+            reliaburger::mayo::flush_schedule::METRICS_FLUSH_ROWS,
             std::time::Instant::now(),
         );
         loop {

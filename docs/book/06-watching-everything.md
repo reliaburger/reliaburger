@@ -102,7 +102,7 @@ Which units come back is the crate's choice, and it has changed its mind before:
 
 The bump did change one number on purpose. On macOS, sysinfo 0.38 counts used memory the way Activity Monitor does (app memory plus wired plus compressed), where 0.33 added up active, wired, compressed and speculative pages. So `node_memory_used_bytes` on a Mac now matches what you see in Activity Monitor. Linux still computes it as `MemTotal` minus `MemAvailable`. sysinfo 0.34 also turned its `multithread` feature off by default; we turn it back on, so the process scan still runs on a thread pool as it did before the bump.
 
-Collection runs every 10 seconds. Each sample is a `(timestamp, metric_name, labels_json, value)` tuple, buffered in memory and turned into an Arrow RecordBatch when it's flushed to a Parquet file: every ten minutes, or sooner once the buffer holds 50,000 rows ([Writing less](#writing-less) says why it isn't every minute any more).
+Collection runs every 10 seconds. Each sample is a `(timestamp, metric_name, labels_json, value)` tuple, buffered in memory and turned into an Arrow RecordBatch when it's flushed to a Parquet file: every ten minutes, or sooner once the buffer holds 10,000 rows ([Writing less](#writing-less) says why it isn't every minute any more).
 
 ## Prometheus scraping
 
@@ -814,7 +814,7 @@ How do a couple of 6 KB files a minute become half a gigabyte a day? The flush i
 
 So we changed two things.
 
-**Flush less often.** Both buffers now flush every ten minutes, or earlier once they hold 50,000 rows, and still once more on a clean shutdown. The decision is a small type of its own, `FlushSchedule` in `src/mayo/flush_schedule.rs`, so it can be tested without a running Bun:
+**Flush less often.** Both buffers now flush every ten minutes, or earlier once they hold 10,000 rows, and still once more on a clean shutdown. The decision is a small type of its own, `FlushSchedule` in `src/mayo/flush_schedule.rs`, so it can be tested without a running Bun:
 
 ```rust
 pub fn due(&self, now: Instant, buffered_rows: usize) -> bool {
@@ -833,6 +833,10 @@ What does a longer interval cost? Not freshness. Every query reads the unflushed
 **Sync the parent once.** The parent-directory `fsync` is there for one moment: when the flush has just created the metrics directory, so the directory's own entry is durable before we claim a file inside it is. Doing it on every flush bought nothing. The store now keeps a `directory_confirmed` flag, shared by every pending flush it hands out. The first flush of a store still confirms the parent, because a previous Bun may have created the directory and crashed before syncing it. After that, the parent is synced only when `prepare_local_mayo_directory` had to create a directory again, say because someone deleted it. A steady-state metrics flush is now two `fsync`s, like the rollup one. `the_parent_directory_is_synced_only_when_the_metrics_directory_is_new` counts the parent syncs across five flushes and a deleted directory.
 
 Together with the cron fix, the estimate for an idle node is about 0.1 GB a day, down from 1.5 to 1.9.
+
+**But not too much at once.** The first version let each buffer grow to 50,000 rows before the size trigger fired. That looked cheap: about 10 MB of memory a buffer at the most, and an idle node never got near it. Then the 0.3.5 day run showed Bun using about 50% more memory than 0.2.8 did ([#2663](https://github.com/reliaburger/reliaburger/issues/2663)). We ran the same 50-minute load on every release from 0.2.8 to 0.3.5, on the same guest, and summed Bun's resident memory over the three nodes. It was flat, within noise, up to 0.3.4 (595 to 639 MiB) and stepped up to 686 MiB in 0.3.5, the release with the ten-minute flush. Node 1's memory saw-toothed on about a ten-minute period: each buffer now held up to ten minutes of a busy node's rows instead of one.
+
+Both thresholds are now 10,000 rows (`METRICS_FLUSH_ROWS` and `ROLLUP_FLUSH_ROWS`), the value the lite profile already used. That's about 2 MB a buffer. An idle node buffers about 6,000 metric rows in ten minutes, so it still flushes on the timer and writes as little as the eMMC fix intended. A busy node flushes sooner and writes more files, but each still holds thousands of rows, and a busy node isn't the small appliance the fix was for. The lite profile's own threshold went away, since it now matches the standard one. `both_buffers_flush_by_ten_thousand_rows` pins the two constants: a test that checks a number looks thin, but this number has a measured cost on each side, and the test's doc comment says what that is, so a later change has to argue with it.
 
 ## Hardening the log path
 

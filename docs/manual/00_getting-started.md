@@ -124,9 +124,8 @@ It's the same binary and the same cluster. Setup writes
 - samples its own metrics and scrapes its apps every 60 seconds instead of
   every 10 (`[metrics] collection_interval_secs` and
   `app_scrape_interval_secs`, which you can change);
-- flushes its metrics buffer to disk at 10,000 rows instead of 50,000, and
-  keeps at most 100,000 unflushed rows instead of 1,000,000, so a disk that
-  refuses writes can't grow Bun by 200 MB;
+- keeps at most 100,000 unflushed metric rows instead of 1,000,000, so a
+  disk that refuses writes can't grow Bun by 200 MB;
 - holds at most 256 connections open on its API (from 0.4.0), so a flood
   of clients can't take the node's memory. A client that connects while
   256 are open is disconnected at once, and gets in once another closes.

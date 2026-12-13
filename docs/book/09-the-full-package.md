@@ -2339,11 +2339,13 @@ constant and an `if` in a validation function; here the type system holds the
 list of profiles, and every `match` on one has to handle both.
 
 Bun reads the profile for the one thing that had no key: its metrics buffer.
-A standard node flushes at 50,000 rows and keeps at most 1,000,000 unflushed
-before shedding the oldest. That second number is about 200 MB, and you only
-reach it when flushes keep failing, say on a full disk. That's a bad day on
-any node, and on a 1 GiB node it's an OOM kill. A lite node flushes at 10,000
-and keeps 100,000.
+A standard node keeps at most 1,000,000 unflushed rows before shedding the
+oldest. That's about 200 MB, and you only reach it when flushes keep failing,
+say on a full disk. That's a bad day on any node, and on a 1 GiB node it's an
+OOM kill. A lite node keeps 100,000. (At first a lite node also flushed at
+10,000 rows rather than 50,000. From 0.4.0 every node flushes at 10,000, for
+the memory reasons in "Writing less" in chapter 6, so that difference is
+gone.)
 
 The profile also travels to `relish status`. Each node's share of the cluster
 summary (chapter 19) now says which profile it runs, with
