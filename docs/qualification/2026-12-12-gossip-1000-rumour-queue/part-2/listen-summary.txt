@@ -1,0 +1,7 @@
+before-1: port 28166 samples 265 queue mean 73.1 max 128 full(=max) 80 (30%) established mean 112 max 193 time_wait mean 6311 max 14874 => ~210 closed connections/s (TIME_WAIT/30s)
+before-2: port 29221 samples 134 queue mean 0.0 max 0 full(=max) 0 (0%) established mean 1 max 29 time_wait mean 10293 max 14699 => ~343 closed connections/s (TIME_WAIT/30s)
+before-3: port 27656 samples 130 queue mean 1.7 max 126 full(=max) 0 (0%) established mean 7 max 185 time_wait mean 10101 max 14476 => ~337 closed connections/s (TIME_WAIT/30s)
+after-1: port 27120 samples 210 queue mean 0.0 max 0 full(=max) 0 (0%) established mean 742 max 1003 time_wait mean 387 max 1359 => ~13 closed connections/s (TIME_WAIT/30s)
+after-2: port 29503 samples 164 queue mean 0.0 max 0 full(=max) 0 (0%) established mean 755 max 1003 time_wait mean 384 max 1581 => ~13 closed connections/s (TIME_WAIT/30s)
+after-3: port 27110 samples 362 queue mean 0.0 max 6 full(=max) 0 (0%) established mean 857 max 1003 time_wait mean 465 max 1223 => ~15 closed connections/s (TIME_WAIT/30s)
+after-4: port 29078 samples 283 queue mean 0.0 max 2 full(=max) 0 (0%) established mean 799 max 1003 time_wait mean 427 max 1218 => ~14 closed connections/s (TIME_WAIT/30s)

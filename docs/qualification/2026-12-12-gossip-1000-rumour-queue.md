@@ -242,6 +242,139 @@ kind from the spinners'.
   detection, but they make every datagram full in steady state. This record
   doesn't change or measure that further.
 
+## Part 2: the leader's report listener (13 December 2026)
+
+Part 2 of [#2605](https://github.com/reliaburger/reliaburger/issues/2605):
+at 1,000 hollow nodes the leader's report listener filled its listen queue,
+128 of 128 in `netstat -Lan`, because every report opened a TCP connection
+of its own, three per node per five-second tick, about 600 a second. The
+maintainer chose a long-lived connection per worker over the reporting tree
+(#364). This part measures the listener before and after that change.
+
+**Conclusion.** Before, the leader's reporting port carried up to about
+14,900 sockets in `TIME_WAIT` at once, a new connection for every report,
+and on a busy host the listen queue filled: in one run it sat at 128 of 128
+in 30% of the samples, 24,512 reports failed (319 with `Connection reset by
+peer`, 12,200 with a connect that timed out because macOS drops a SYN that
+finds the queue full) and the run wedged and was killed after 29 minutes.
+After, the port held one established connection per node, 1,003 at most,
+`TIME_WAIT` peaked at about 1,600 during the join and then settled near 400
+(connections retiring at their 50- to 60-second age limit), the deepest
+listen queue sampled was 6, and in three of the four runs, two of them
+with the load near 40, no report failed. The fourth, at a load of up to
+110, failed 4,550 reports and found a bug in the sender's backoff, fixed
+before run after-4 (below).
+
+### Method
+
+- **Code:** "before" is this branch at `71e7eac90` (part 1's commit); "after"
+  is this change. After-1 to after-3 ran the first version of the change;
+  after-4 the final one, which backs off only from a leader it can't reach
+  or that stalls (see [The backoff bug](#the-backoff-bug)).
+- **Binary:** `cargo test --profile hollow --test hollow_nodes --no-run`,
+  Rust 1.98.0, `CARGO_INCREMENTAL=0`, copied aside so the two codes could
+  alternate. Each run used `qualify-hollow-nodes.sh --sizes 1000 --ports
+  36000-48000`'s settings, run directly by
+  [`run-1000.sh`](2026-12-12-gossip-1000-rumour-queue/part-2/run-1000.sh).
+- **Listener:** [`listen-watch.sh`](2026-12-12-gossip-1000-rumour-queue/part-2/listen-watch.sh)
+  found the council process's TCP listeners with `lsof` and, about every
+  two seconds (each pass of `netstat` over a fleet's sockets takes that
+  long), logged the one-minute load and, for each member's reporting port,
+  its listen queue (`netstat -Lan`, `queued/incomplete/limit`) and its
+  sockets in `ESTABLISHED` (the leader's side) and `TIME_WAIT` (either
+  side). The busiest port is the leader's.
+- **Connections a second:** `netstat -s` reads zero on this macOS for
+  every TCP counter, so the accept rate isn't measured directly. A
+  connection one side closes sits in `TIME_WAIT` for 30 s
+  (`net.inet.tcp.msl` is 15 s), so `TIME_WAIT` sockets on the port divided
+  by 30 estimates connections closed a second: 14,900 at most before is
+  about 500 a second, against the nominal 600; 1,600 at most after is about
+  50 a second during the join, and 400 in steady state about 13 a second,
+  near the 1,000 nodes / 50 s age limit's 20.
+- **Failed reports:** every report a worker couldn't deliver leaves a
+  `report worker: admission at ... failed` line in the fleet's log, which
+  `qualify-hollow-nodes.sh` counts; "resets" are those ending `Connection
+  reset by peer`. Lines saying "reporting is quiesced" are the harness
+  stopping nodes, and aren't counted.
+- **Load:** the MacBook was shared with another agent session whose Linux
+  VM and builds ran at 4 to 10 cores' worth through the night; runs marked
+  "6 spinners" also ran six `while :; do :; done` loops, killed by a
+  `trap` when the run ended.
+
+### Results
+
+| Run | Code | Host | Listen queue mean / max, time full | Leader's established, max | `TIME_WAIT` mean / max | Failed reports (resets) | Outcome |
+|---|---|---|---|---|---|---|---|
+| before-1 | before | other session's VM and build, load up to 63.6 | 73.1 / 128, 30% of samples | 193 | 6,311 / 14,874 | 24,512 (319) | wedged in the deploy; killed after 29 min |
+| before-2 | before | quiet, load up to 27.1 | 0 / 0 | 29 | 10,293 / 14,699 | 0 | complete |
+| before-3 | before | 6 spinners, load up to 21.4 | 1.7 / 126 | 185 | 10,101 / 14,476 | 0 | complete |
+| after-1 | first version | other session, load up to 43.1 | 0 / 0 | 1,003 | 387 / 1,359 | 0 | complete |
+| after-2 | first version | quiet, load up to 17.2 | 0 / 0 | 1,003 | 384 / 1,581 | 0 | complete |
+| after-3 | first version | 6 spinners and the other session's VM, load up to 110 | 0 / 6 | 1,003 | 465 / 1,223 | 4,550 (17) | gossip never converged; harness stopped |
+| after-4 | final | 6 spinners and the other session, load up to 37.9 | 0 / 2 | 1,003 | 427 / 1,218 | 0 | complete |
+
+Means count every sample, including the minute before the fleet starts,
+so compare maxima across runs.
+
+Before-1's failures: 11,561 reports not acknowledged (the leader closed the
+connection, its ten-second deadline spent waiting for the aggregator's
+queue), 10,476 connects that timed out and 1,724 that failed with
+`Operation timed out` (SYNs dropped at the full queue), 432 broken pipes,
+and 319 resets. Before-2 and before-3 filled nothing much: the problem needs
+a busy host, as the 0.3.5 record's release run (1 of 128 at most) had
+already shown. Part 1's six runs of this "before" code reported no failed
+admissions either.
+
+The harness's own figures (`hollow_summary.py`):
+
+| Run | Join | Council sees all | All replicas | Council CPU, steady | Apply p50 / p99 | Fleet lag max / total, deploy | Dead detected | Rescheduled |
+|---|---|---|---|---|---|---|---|---|
+| before-2 | 31.8 s | 0.4 s | 13.2 s | 64% | 19 / 67 ms | 14 / 360 ms | 6.2 s | 12.8 s |
+| before-3 | 31.1 s | 2.3 s | 11.3 s | 87% | 22 / 97 ms | 17 / 601 ms | 8.8 s | 13.4 s |
+| after-1 | 51.9 s | 7.7 s | 15.3 s | 70% | 38 / 71 ms | 41 / 679 ms | 6.0 s | 13.7 s |
+| after-2 | 33.3 s | 0.5 s | 12.8 s | 74% | 20 / 36 ms | 3 / 355 ms | 12.5 s | 15.4 s |
+| after-4 | 35.0 s | 4.0 s | 16.4 s | 62% | 49 / 104 ms | 194 / 2,965 ms | 92.3 s | 106.0 s |
+
+These follow the host's load more than the code: after-1 started while the
+other session's load was at 11 and rising, and after-4 ran at up to 38. In
+after-4 the harness took 81.4 s just to stop the 100 nodes (each stop waits
+for the hollow runtime's list of running replicas, behind an agent loop the
+load had slowed to seconds a turn), and "dead detected" counts from the
+first stop, so its 92.3 s is mostly that: the council listed the last node
+down 10.9 s after the last stop. After-2's 12.5 s, against 6.2 s to 8.8 s
+before and part 1's 6.6 s to 7.7 s, is its slowest node of the hundred; its
+median and 90th percentile (3.6 s and 5.1 s) match before-2's (3.6 s and
+5.2 s). Failure detection is gossip's, which this change doesn't touch.
+
+### The backoff bug
+
+After-3 ran the first version under the heaviest load of the night (load up
+to 110: the six spinners plus the other session's VM at four cores). Gossip
+never converged there, so the harness stopped, and 4,550 reports failed:
+1,177 not acknowledged, because the overloaded leader closed connections
+whose frames it couldn't queue within ten seconds, as before-1's did, and
+3,338 refused by the sender itself with "reconnecting ... next try in N ms".
+The first version backed off after any failed attempt on a fresh
+connection, so one unacknowledged report made the worker drop the rest of
+that tick's messages without trying. A leader that answers and then closes
+is reachable, though, and backing off from it only loses reports. The final
+version backs off only when the connect or the TLS handshake fails or a
+frame's deadline passes; `a_leader_that_closes_without_acknowledging_is_dialled_again_at_once`
+failed against the first version and passes now. After-4, at up to 38,
+failed none.
+
+### What part 2 doesn't prove
+
+- **The accept rate**, which is estimated from `TIME_WAIT`, not counted.
+- **Linux.** Its listen queue cap is 4,096, not 128, so the overflow is
+  much harder to reach there, before or after; the connection count is the
+  same.
+- **mTLS.** The hollow fleet runs plaintext, so this doesn't measure the
+  handshakes saved (one a minute per node instead of three every five
+  seconds) or the per-frame CRL check.
+- **Repeat runs.** Three before and four after, on a host whose load came
+  and went with another session's work.
+
 ## Raw files
 
 [`2026-12-12-gossip-1000-rumour-queue/`](2026-12-12-gossip-1000-rumour-queue/):
@@ -250,3 +383,11 @@ after; run 6 ran the binary directly, so it has no `summary.md` row of its
 own), `summary.md` (the summary script's tables), and `simulation.md` (the
 simulation's output, before and after). The fleet logs (about 0.5 MB each)
 stayed out of the repository.
+
+Part 2's files are in
+[`2026-12-12-gossip-1000-rumour-queue/part-2/`](2026-12-12-gossip-1000-rumour-queue/part-2/):
+for each run, `listen.log` (the watcher's samples), `runs.log` (start, end,
+and the failed-report count), `failed-admissions.txt` (the failures by
+reason) and, for each run that finished or stopped, `hollow-1000.json`;
+`listen-summary.txt` and the three scripts that made them. The fleet and
+council logs stayed out of the repository.

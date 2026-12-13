@@ -421,12 +421,20 @@ pub struct Compatibility {
 /// adoption reads after a restart (#2802); a node of an older state version
 /// never sees it, because this bump refuses that node's data directory.
 ///
+/// The 0.4.1 train (65/80): a worker keeps one connection open to the
+/// leader's report listener and sends every report over it, each frame
+/// acknowledged before the next (#2605). A frame is unchanged, but a
+/// listener from before serves one frame a connection, so a newer worker
+/// would see each reused connection closed under it; and a newer listener
+/// checks the CRL per frame, which an older one, trusting its handshake,
+/// doesn't.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 64,
+    protocol: 65,
     state: 80,
 };
 

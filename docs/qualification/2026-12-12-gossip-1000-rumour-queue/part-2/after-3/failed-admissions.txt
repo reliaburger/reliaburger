@@ -1,0 +1,6 @@
+3338 reconnecting to ADDR after a failed attempt; next try in N ms
+1177 report admission at ADDR was not acknowledged: unexpected end of file
+  33 reporting is quiesced
+  18 TCP write to ADDR: Broken pipe (os error 32)
+  13 report admission at ADDR was not acknowledged: Connection reset by peer (os error 54)
+   4 TCP write to ADDR: Connection reset by peer (os error 54)
