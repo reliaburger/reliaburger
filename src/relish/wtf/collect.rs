@@ -278,9 +278,10 @@ pub async fn collect_with_latency(
         Evidence::available(collected_at, Default::default())
     };
     // The leader works out which runs wait on withheld nodes when asked;
-    // a follower forwards the read to it (#2763).
+    // a follower forwards the read to it (#2763), so ask the entry node:
+    // the node relay doesn't carry this cluster-wide read.
     let job_waits = collect_job_waits(
-        bounded("job runs", control_client.job_summaries(false)).await,
+        bounded("job runs", client.job_summaries(false)).await,
         collected_at,
     );
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
@@ -1720,6 +1721,102 @@ mod tests {
             collect_job_waits(Err("timed out".into()), 9),
             Evidence::Unavailable { .. }
         ));
+    }
+
+    /// The run list is read from the entry node, which forwards it to the
+    /// leader, never through the node relay, which doesn't carry it: a 3-VM
+    /// qualification whose entry node wasn't the leader lost the evidence.
+    #[tokio::test]
+    async fn job_waits_are_read_from_the_entry_node_not_the_leader_relay() {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let member = |node_id: &str, is_leader: bool| NodeStatus {
+            unreachable_since_unix_ms: None,
+            node_id: node_id.into(),
+            address: address.to_string(),
+            api_address: Some(address),
+            state: "alive".into(),
+            incarnation: 0,
+            is_council: true,
+            is_leader,
+            labels: BTreeMap::new(),
+        };
+        // The entry node is a follower; another node leads.
+        let members = vec![member("entry", false), member("leader", true)];
+        let entry_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let relayed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reason = "every node that could run it is withheld from new work: entry (not ready)";
+        let app = Router::new()
+            .route(
+                "/v1/health",
+                get(|| async { Json(serde_json::json!({"status":"ok"})) }),
+            )
+            .route(
+                "/v1/cluster/nodes",
+                get(move || {
+                    let members = members.clone();
+                    async move { Json(members) }
+                }),
+            )
+            .route(
+                "/v1/batch/summaries",
+                get({
+                    let entry_reads = entry_reads.clone();
+                    move || async move {
+                        entry_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Json(serde_json::json!({"batches": [
+                            {"kind": "array", "batch_id": 7, "name": "render",
+                             "namespace": "default", "withheld_reason": reason,
+                             "withheld_nodes": [{"node": "entry", "cause": "not_ready"}]},
+                        ]}))
+                    }
+                }),
+            )
+            // Every other path, the relay among them, is refused and noted.
+            .fallback({
+                let relayed = relayed.clone();
+                move |uri: axum::http::Uri| async move {
+                    relayed.lock().unwrap().push(uri.path().to_string());
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        "the node relay does not forward this path",
+                    )
+                }
+            });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let inputs = collect(&BunClient::new(&format!("http://{address}")), None)
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+        let relayed_summaries: Vec<String> = relayed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/v1/batch/summaries"))
+            .cloned()
+            .collect();
+        assert!(
+            relayed_summaries.is_empty(),
+            "the run list went through the relay: {relayed_summaries:?}"
+        );
+        assert_eq!(
+            entry_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the run list is read from the entry node once"
+        );
+        let waits = inputs
+            .cluster
+            .job_waits
+            .value()
+            .unwrap_or_else(|| panic!("job runs unknown: {:?}", inputs.cluster.job_waits));
+        assert_eq!(
+            waits.iter().map(|wait| wait.batch_id).collect::<Vec<_>>(),
+            vec![7]
+        );
     }
 
     #[test]

@@ -2242,7 +2242,11 @@ leader, so a follower's list had them empty. It forwards to the leader now,
 like the single-run read. `relish batch-status` prints `waiting for a node:
 every node that could run it is withheld from new work: node-1 (not ready)`,
 `relish jobs` adds `| waiting: …` to the run's line, and `relish wtf` raises a
-`jobs-waiting-on-nodes` warning for each such run. Like the rollouts check,
+`jobs-waiting-on-nodes` warning for each such run. `wtf` asks the node it
+talks to for the list and lets that node forward it. It first went through
+the node relay to the leader, but the relay carries only per-node reads, so
+whenever the entry node wasn't the leader the check came back unknown and
+`wtf` exited 3. Like the rollouts check,
 it has no OK row when nothing waits: most clusters run no jobs, and a row
 saying so would be noise.
 
