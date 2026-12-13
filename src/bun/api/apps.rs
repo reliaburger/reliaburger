@@ -422,10 +422,19 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
     {
         return refusal;
     }
-    let config = match (change.build)(&council.desired_state().await, &app_id, request) {
+    // One stored-spec change at a time on the leader, from this read to
+    // its Raft write, and the write fenced on the revision read here: a
+    // concurrent scale or env change waits its turn and lands on top of
+    // this one, and an apply that lands in between makes this one a
+    // conflict instead of being undone (#2872).
+    let turn = Arc::clone(&state.stored_spec_changes).lock_owned().await;
+    let desired = council.desired_state().await;
+    let revision = crate::proposal::revision::current_revision(&desired, &app_id);
+    let config = match (change.build)(&desired, &app_id, request) {
         Ok(config) => config,
         Err((status, message)) => return change_refused(status, message),
     };
+    drop(desired);
     // The checks `apply_handler` makes before it calls `cluster_apply`,
     // which doesn't make them itself: a `[redacted]` placeholder sent back
     // as a value would overwrite the secret it stands for, and a host app's
@@ -458,6 +467,11 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
         None,
         binder,
         auth,
+        Some(super::apply::RevisionFence {
+            app_id,
+            revision,
+            _turn: turn,
+        }),
     )
     .await;
     crate::sesame::auth::end_with_credential(

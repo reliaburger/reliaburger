@@ -371,6 +371,18 @@ fn refuse_replacing(
     }
 }
 
+/// The app a spec write changes, through the policy and lease fences
+/// around it: what a `RevisionFenced` entry may carry (#2872).
+fn fenced_spec_write(write: &RaftRequest) -> Option<&crate::meat::types::AppId> {
+    match write {
+        RaftRequest::AppSpec { app_id, .. } => Some(app_id),
+        RaftRequest::PolicyFenced { change, .. } | RaftRequest::LeaseFenced { change, .. } => {
+            fenced_spec_write(change)
+        }
+        _ => None,
+    }
+}
+
 fn proposal_response(outcome: crate::proposal::ProposalOutcome) -> Option<CouncilResponse> {
     Some(CouncilResponse::Proposal(Box::new(outcome)))
 }
@@ -1935,6 +1947,26 @@ impl StateMachineInner {
                     return Some(CouncilResponse::LeaseGenerationMoved {
                         current: self.state.agent_leases.generation,
                     });
+                }
+                return self.apply_request_at(change, position);
+            }
+            RaftRequest::RevisionFenced {
+                app_id,
+                revision,
+                change,
+            } => {
+                if fenced_spec_write(change) != Some(app_id) {
+                    return Some(CouncilResponse::Refused {
+                        reason: format!(
+                            "a revision fence on app {} carries only a spec write to it",
+                            app_id.name
+                        ),
+                    });
+                }
+                // Hashing what's stored keeps this deterministic: every
+                // replica holds the same spec at this log index (#2872).
+                if *revision != crate::proposal::revision::current_revision(&self.state, app_id) {
+                    return Some(CouncilResponse::RevisionMoved);
                 }
                 return self.apply_request_at(change, position);
             }
@@ -14062,6 +14094,61 @@ mod tests {
             }),
             Some(CouncilResponse::Refused { .. })
         ));
+    }
+
+    /// A stored-spec change fenced on the app's revision applies while the
+    /// app is still at the revision it was built from, and changes nothing
+    /// once another write moved it (#2872): writing the spec built from
+    /// the old one back would undo that write.
+    #[test]
+    fn a_revision_fenced_write_applies_only_at_the_revision_it_was_built_from() {
+        use crate::proposal::revision::current_revision;
+        let mut inner = StateMachineInner::default();
+        let web = AppId::new("web", "shop");
+        let spec_write = |image: &str| RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: web_spec(image),
+        };
+        let fenced = |revision: String, change: RaftRequest| RaftRequest::RevisionFenced {
+            app_id: web.clone(),
+            revision,
+            change: Box::new(change),
+        };
+        inner.apply_request(&spec_write("web:1"));
+        let read = current_revision(&inner.state, &web);
+        // An apply lands between the read and the fenced write.
+        inner.apply_request(&spec_write("web:2"));
+        assert!(matches!(
+            inner.apply_request(&fenced(read, spec_write("web:1"))),
+            Some(CouncilResponse::RevisionMoved)
+        ));
+        assert_eq!(inner.state.apps[&web].image.as_deref(), Some("web:2"));
+        // Built from the current revision, through the lease fence, it lands.
+        let read = current_revision(&inner.state, &web);
+        let through_lease = RaftRequest::LeaseFenced {
+            lease_generation: 0,
+            change: Box::new(spec_write("web:3")),
+        };
+        assert!(inner.apply_request(&fenced(read, through_lease)).is_none());
+        assert_eq!(inner.state.apps[&web].image.as_deref(), Some("web:3"));
+        // It carries only a spec write to its own app.
+        let read = current_revision(&inner.state, &web);
+        for change in [
+            RaftRequest::AppDelete {
+                app_id: web.clone(),
+            },
+            RaftRequest::AppSpec {
+                app_id: AppId::new("api", "shop"),
+                spec: web_spec("api:1"),
+            },
+        ] {
+            assert!(matches!(
+                inner.apply_request(&fenced(read.clone(), change)),
+                Some(CouncilResponse::Refused { .. })
+            ));
+        }
+        assert!(inner.state.apps.contains_key(&web));
+        assert!(!inner.state.apps.contains_key(&AppId::new("api", "shop")));
     }
 
     /// A fixed state serialises to the same snapshot bytes, whatever the

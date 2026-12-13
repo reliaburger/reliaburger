@@ -548,6 +548,7 @@ pub(super) async fn apply_handler(
             capacity_admission.map(|extension| extension.0),
             binder.map(|extension| extension.0),
             auth.map(|extension| extension.0),
+            None,
         )
         .await;
         return crate::sesame::auth::end_with_credential(
@@ -821,10 +822,21 @@ pub(super) async fn cluster_apply(
     capacity_admission: Option<crate::cluster::capacity::CapacityAdmission>,
     binder: Option<ImageBinder>,
     auth: Option<crate::sesame::auth::AuthContext>,
+    revision_fence: Option<RevisionFence>,
 ) -> Response {
     // Follower? Forward to the leader rather than half-failing. The leader
     // binds images: a follower's binder (or lack of one) plays no part.
     if !crate::bun::leadership::leads(&council).await {
+        // A stored-spec change was built from this node's state, and a
+        // forwarded apply would write it without its fence. Its caller
+        // runs it again, and a follower forwards it whole (#2872).
+        if revision_fence.is_some() {
+            return unavailable_response(
+                "leadership moved while the change was being made; nothing was written, run \
+                 it again"
+                    .into(),
+            );
+        }
         let leader_url = match leader_api_url(&state, &council, &caller_headers).await {
             Ok(url) => url,
             Err(refusal) => return refusal.into_response(),
@@ -1055,6 +1067,9 @@ pub(super) async fn cluster_apply(
     let lease_state = state.clone();
     let lease_auth = auth.clone();
     tokio::spawn(async move {
+        // Moved in, so a stored-spec change holds its turn until the write
+        // is done (#2872).
+        let revision_fence = revision_fence;
         let mut config = config;
         let filled = admission.filled.iter().map(ToString::to_string);
         let policy_warnings = admission
@@ -1143,7 +1158,27 @@ pub(super) async fn cluster_apply(
                 }
                 _ => request.clone(),
             };
+            let write = match &revision_fence {
+                Some(fence) if app_id.as_ref() == Some(&fence.app_id) => fence.wrap(write),
+                _ => write,
+            };
             match council.write_within(APPLY_WRITE_TIMEOUT, write).await {
+                // Another write changed the app between the leader's read
+                // and this write. Writing the spec built from that read
+                // would undo it, so nothing is written (#2872).
+                Ok(crate::council::CouncilResponse::RevisionMoved) => {
+                    let _ = event_tx
+                        .send(ApplyEvent::Error {
+                            status: Some(StatusCode::CONFLICT.as_u16()),
+                            message: format!(
+                                "{describe} changed while this change was being made: another \
+                                 write committed first, and nothing was written; run it again \
+                                 to make the change on the app as it is now"
+                            ),
+                        })
+                        .await;
+                    return;
+                }
                 // A lease was taken, released or broken since the leader
                 // checked: check again, and stop if one is now in the way.
                 Ok(crate::council::CouncilResponse::LeaseGenerationMoved { .. }) => {
@@ -1294,6 +1329,26 @@ pub(super) async fn cluster_apply(
     Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
+}
+
+/// A stored-spec change's claim on its app (#2872): the revision the
+/// leader built the change from, and its turn on the leader's
+/// stored-spec lock, which is held until the write is done.
+pub(super) struct RevisionFence {
+    pub(super) app_id: crate::meat::AppId,
+    pub(super) revision: String,
+    pub(super) _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RevisionFence {
+    /// `write`, applied only while the app is still at the revision read.
+    fn wrap(&self, write: crate::council::RaftRequest) -> crate::council::RaftRequest {
+        crate::council::RaftRequest::RevisionFenced {
+            app_id: self.app_id.clone(),
+            revision: self.revision.clone(),
+            change: Box::new(write),
+        }
+    }
 }
 
 /// What `relish apply` says after committing an app whose current spec is

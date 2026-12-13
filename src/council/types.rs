@@ -602,6 +602,21 @@ pub enum RaftRequest {
         lease_generation: u64,
         change: Box<RaftRequest>,
     },
+    /// A stored-spec change (`relish scale`, `relish set env`) the leader
+    /// built from `app_id`'s spec at `revision`, the hash
+    /// [`crate::proposal::revision::current_revision`] gives (#2872). The
+    /// state machine applies `change` only while the app's revision is
+    /// still `revision`, and otherwise answers `RevisionMoved`: someone
+    /// else's write landed between the leader's read and this one, and
+    /// writing the whole spec back would undo it.
+    ///
+    /// `change` is a write to `app_id`: an `AppSpec`, possibly inside a
+    /// `PolicyFenced` and a `LeaseFenced`.
+    RevisionFenced {
+        app_id: AppId,
+        revision: String,
+        change: Box<RaftRequest>,
+    },
     /// Take a lease on an app or a namespace for the caller (#1686), or
     /// renew it when the caller already holds it. `observed_at_unix_ms` is
     /// the leader's clock when it built the entry, so every replica judges
@@ -773,6 +788,9 @@ pub enum CouncilResponse {
     /// generation; the leases are now at `current`. Nothing applied; the
     /// leader checks the leases again and retries (#1686).
     LeaseGenerationMoved { current: u64 },
+    /// A `RevisionFenced` write was built from a spec that has changed
+    /// since. Nothing applied (#2872).
+    RevisionMoved,
     /// What a lease entry did, or why it changed nothing (#1686).
     AgentLease(Box<crate::proposal::lease::LeaseOutcome>),
     /// What a proposal entry did, or why it changed nothing (#1682).
@@ -1869,6 +1887,13 @@ mod tests {
             },
             RaftRequest::AppRelease {
                 app_id: AppId::new("db", "pg"),
+            },
+            RaftRequest::RevisionFenced {
+                app_id: AppId::new("web", "default"),
+                revision: "ab".repeat(32),
+                change: Box::new(RaftRequest::AppDelete {
+                    app_id: AppId::new("web", "default"),
+                }),
             },
         ];
         for req in &requests {
