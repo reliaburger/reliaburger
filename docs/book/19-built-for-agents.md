@@ -6485,7 +6485,13 @@ envelope still finds the cause and answers `host_key_unknown` or
 names the flag only for the first. Pre-flight checks every machine before it
 gives up, so several can fail at once; `HostKeyProblem` derives `Ord`, which
 orders an enum's variants as they're declared, so `Option::max` keeps the
-worst of them, `Changed` over `Unknown` over `None`.
+worst of them, `Changed` over `Unknown` over `None`. Review of #2938
+narrowed that. `host_key_unknown`'s hint says "run it again with the flag",
+which doesn't fix low memory on another machine, so pre-flight answers
+`host_key_unknown` only when unknown keys are every problem it found, and
+`setup_stopped` otherwise. A changed key still outranks the rest: whatever
+else is wrong, a person has to look at that machine. The message lists
+every problem either way.
 
 The removal reports host keys as setup does. Its check is its first
 contact with each machine, so it reads the keys around it too, and each

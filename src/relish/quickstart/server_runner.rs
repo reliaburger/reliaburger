@@ -124,12 +124,14 @@ fn server_files(
 /// changed it.
 type MachineCheck<T> = (SshTarget, Result<(Facts, T)>, bool);
 
-/// What every machine reported, or everything wrong with them. A refused
-/// host key stays findable with [`host_key_problem`], so the answer gets its
-/// own error code; a changed key outranks an unknown one.
+/// What every machine reported, or everything wrong with them. A changed
+/// host key stays findable with [`host_key_problem`] whatever else is
+/// wrong, so the answer gets its own error code; an unknown one does only
+/// when unknown keys are every problem, since its hint, "run it again with
+/// the flag", fixes nothing else (#2938).
 fn judge<T>(reports: &[MachineCheck<T>], profile: crate::config::node::NodeProfile) -> Result<()> {
     let mut problems = Vec::new();
-    let mut host_keys = None;
+    let mut host_keys = Vec::new();
     for (target, checked, resuming) in reports {
         match checked {
             Ok((facts, _)) => problems.extend(
@@ -139,7 +141,7 @@ fn judge<T>(reports: &[MachineCheck<T>], profile: crate::config::node::NodeProfi
                     .map(|problem| format!("{target} {problem}")),
             ),
             Err(error) => {
-                host_keys = host_keys.max(host_key_problem(error));
+                host_keys.push(host_key_problem(error));
                 problems.push(format!("{error:#}"));
             }
         }
@@ -151,7 +153,18 @@ fn judge<T>(reports: &[MachineCheck<T>], profile: crate::config::node::NodeProfi
         "nothing was changed on any machine. Fix these and run the same command again:\n  {}",
         problems.join("\n  ")
     );
-    Err(match host_keys {
+    let only_unknown_keys = host_keys.len() == problems.len()
+        && host_keys
+            .iter()
+            .all(|problem| *problem == Some(HostKeyProblem::Unknown));
+    let problem = if host_keys.contains(&Some(HostKeyProblem::Changed)) {
+        Some(HostKeyProblem::Changed)
+    } else if only_unknown_keys {
+        Some(HostKeyProblem::Unknown)
+    } else {
+        None
+    };
+    Err(match problem {
         Some(problem) => HostKeyRefused { problem, message }.into(),
         None => anyhow::anyhow!(message),
     })
@@ -1061,6 +1074,61 @@ mod tests {
         assert!(error.contains("u@a runs"), "{error}");
         assert!(error.contains("u@a doesn't run systemd"), "{error}");
         assert!(error.contains("u@b: no route to host"), "{error}");
+    }
+
+    /// `host_key_unknown`'s hint says "run it again with the flag", which
+    /// can't fix low memory on another machine. Only when host keys are the
+    /// whole problem is that the answer; a changed key, which needs a
+    /// person whatever else is wrong, still outranks everything. Every
+    /// problem is listed either way (#2938).
+    #[test]
+    fn an_unknown_host_key_is_the_answer_only_when_it_is_the_only_problem() {
+        let target = |text: &str| -> SshTarget { text.parse().unwrap() };
+        let refused = |host: &str, problem| -> Result<(Facts, ())> {
+            Err(HostKeyRefused {
+                problem,
+                message: format!("u@{host}: Host key verification failed."),
+            }
+            .into())
+        };
+        let healthy = "os=ubuntu\nkernel=6.8.0-45-generic\narch=aarch64\ncpus=4\n\
+                       memory_kib=8000000\ndisk_kib=40000000\ncgroup2=yes\nsystemd=yes\n\
+                       sudo=yes\naddresses=10.0.0.1\n";
+        let judged = |b: Result<(Facts, ())>, c: Result<(Facts, ())>| {
+            judge(
+                &[
+                    (target("u@a"), Ok((Facts::parse(healthy), ())), false),
+                    (target("u@b"), b, false),
+                    (target("u@c"), c, false),
+                ],
+                crate::config::node::NodeProfile::Standard,
+            )
+            .unwrap_err()
+        };
+        let low_memory = || Ok((Facts::parse(&healthy.replace("8000000", "100000")), ()));
+
+        let error = judged(refused("b", HostKeyProblem::Unknown), low_memory());
+        let message = format!("{error:#}");
+        assert_eq!(host_key_problem(&error), None, "{message}");
+        assert!(
+            message.contains("u@b: Host key verification failed"),
+            "{message}"
+        );
+        assert!(message.contains("u@c has"), "{message}");
+
+        let error = judged(
+            refused("b", HostKeyProblem::Unknown),
+            refused("c", HostKeyProblem::Unknown),
+        );
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Unknown));
+
+        let error = judged(refused("b", HostKeyProblem::Changed), low_memory());
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Changed));
+        let error = judged(
+            refused("b", HostKeyProblem::Changed),
+            refused("c", HostKeyProblem::Unknown),
+        );
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Changed));
     }
 
     #[test]
