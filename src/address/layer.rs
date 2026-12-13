@@ -29,6 +29,11 @@ pub struct InterfaceAddress {
     pub address: IpAddr,
     /// Its prefix length.
     pub prefix: u8,
+    /// Whether it has the shape Bun gives a failover address: a host
+    /// prefix, a valid lifetime that runs out, and a preferred lifetime of
+    /// zero. Only such an address is Bun's to sweep; a node's own `/32`
+    /// (a WireGuard or Tailscale address, say) lives for ever.
+    pub managed: bool,
 }
 
 impl InterfaceAddress {
@@ -108,6 +113,38 @@ pub trait AddressLayer: Send + Sync + 'static {
     fn remove(&self, network: &AddressNetwork, interface: &str) -> Result<(), LayerError>;
 }
 
+/// Put `network` on `interface` until `lease_until`, working the lifetime
+/// out now, just before the kernel is told: a stall between deciding and
+/// adding (a stopped process, a frozen cgroup, a paused VM) must not set a
+/// lifetime that outlives the lease. If the lease has ended by the time the
+/// call returns, the address comes straight off again. Returns whether the
+/// address is on.
+///
+/// The lease and the kernel's lifetime are measured on clocks that both
+/// stop while the machine is suspended, so a suspend stretches both alike;
+/// the leader's clock doesn't stop, and a node that wakes from a long
+/// suspend has already lost the address on the leader's side. Its next
+/// renewal says so.
+pub fn add_until<L: AddressLayer + ?Sized>(
+    layer: &L,
+    network: &AddressNetwork,
+    interface: &str,
+    lease_until: Instant,
+) -> Result<bool, LayerError> {
+    let lifetime = lease_until.saturating_duration_since(Instant::now());
+    // Under a whole second left: leave the kernel's earlier, shorter
+    // lifetime alone rather than round it up.
+    if lifetime.as_secs() == 0 {
+        return Ok(false);
+    }
+    layer.add(network, interface, lifetime)?;
+    if Instant::now() >= lease_until {
+        layer.remove(network, interface)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// The interface to put `network` on: the one `named` by `[ingress]
 /// address_interface`, else the one with an address of its own on the
 /// segment.
@@ -139,7 +176,12 @@ struct IpLink {
 struct IpAddressInfo {
     local: Option<IpAddr>,
     prefixlen: Option<u8>,
+    valid_life_time: Option<u64>,
+    preferred_life_time: Option<u64>,
 }
+
+/// What `ip -j` prints for a lifetime of "forever".
+const FOREVER: u64 = u32::MAX as u64;
 
 /// Parse `ip -j address show`.
 pub fn parse_ip_addresses(json: &[u8]) -> Result<Vec<InterfaceAddress>, serde_json::Error> {
@@ -149,10 +191,15 @@ pub fn parse_ip_addresses(json: &[u8]) -> Result<Vec<InterfaceAddress>, serde_js
         .flat_map(|link| {
             let interface = link.ifname;
             link.addr_info.into_iter().filter_map(move |info| {
+                let address = info.local?;
+                let prefix = info.prefixlen?;
+                let host = prefix == if address.is_ipv4() { 32 } else { 128 };
+                let expires = info.valid_life_time.is_some_and(|valid| valid < FOREVER);
                 Some(InterfaceAddress {
                     interface: interface.clone(),
-                    address: info.local?,
-                    prefix: info.prefixlen?,
+                    address,
+                    prefix,
+                    managed: host && expires && info.preferred_life_time == Some(0),
                 })
             })
         })
@@ -179,6 +226,8 @@ struct Recorded {
     present: BTreeMap<IpAddr, Instant>,
     conflicts: BTreeMap<IpAddr, String>,
     calls: Vec<LayerCall>,
+    fail_removes: bool,
+    probe_delay: Duration,
 }
 
 /// A fake [`AddressLayer`] for tests: it records every call, keeps the
@@ -208,6 +257,16 @@ impl RecordingLayer {
             Err(poisoned) => poisoned.into_inner(),
         };
         f(&mut recorded)
+    }
+
+    /// Make every probe take this long, as a hung packet socket would.
+    pub fn set_probe_delay(&self, delay: Duration) {
+        self.with(|recorded| recorded.probe_delay = delay);
+    }
+
+    /// Make every `remove` fail, as `ip` can.
+    pub fn fail_removes(&self, fail: bool) {
+        self.with(|recorded| recorded.fail_removes = fail);
     }
 
     /// Make probes for `address` hear `mac`.
@@ -242,6 +301,7 @@ impl AddressLayer for RecordingLayer {
                         interface: "fake0".into(),
                         address: *address,
                         prefix: if address.is_ipv4() { 32 } else { 128 },
+                        managed: true,
                     });
                 }
             }
@@ -254,6 +314,8 @@ impl AddressLayer for RecordingLayer {
         network: &AddressNetwork,
         _interface: &str,
     ) -> Result<ProbeOutcome, LayerError> {
+        let delay = self.with(|recorded| recorded.probe_delay);
+        std::thread::sleep(delay);
         Ok(self.with(|recorded| {
             recorded.calls.push(LayerCall::Probe(network.address));
             match recorded.conflicts.get(&network.address) {
@@ -288,9 +350,15 @@ impl AddressLayer for RecordingLayer {
     fn remove(&self, network: &AddressNetwork, _interface: &str) -> Result<(), LayerError> {
         self.with(|recorded| {
             recorded.calls.push(LayerCall::Remove(network.address));
+            if recorded.fail_removes {
+                return Err(LayerError::Command {
+                    command: "ip address del".into(),
+                    detail: "the fake was told to fail".into(),
+                });
+            }
             recorded.present.remove(&network.address);
-        });
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -757,6 +825,7 @@ mod tests {
             interface: interface.into(),
             address: address.parse().unwrap(),
             prefix,
+            managed: false,
         }
     }
 
@@ -806,15 +875,85 @@ mod tests {
             {"ifindex":3,"ifname":"down0"}
         ]"#;
         let parsed = parse_ip_addresses(json).unwrap();
+        let mut failover = own("enp1s0", "192.168.1.50", 32);
+        failover.managed = true;
         assert_eq!(
             parsed,
             vec![
                 own("enp1s0", "192.168.1.11", 24),
-                own("enp1s0", "192.168.1.50", 32),
+                failover,
                 own("enp1s0", "fe80::1", 64),
             ]
         );
         assert!(parsed[1].is_host());
+    }
+
+    /// A node's own `/32`, a WireGuard or Tailscale address that lives for
+    /// ever, isn't Bun's to sweep, even if it matches a declared address.
+    #[test]
+    fn only_an_address_shaped_like_bun_adds_them_is_managed() {
+        let json = br#"[{"ifname":"wg0","addr_info":[
+            {"family":"inet","local":"100.64.0.5","prefixlen":32,"valid_life_time":4294967295,"preferred_life_time":4294967295},
+            {"family":"inet","local":"100.64.0.6","prefixlen":32,"valid_life_time":30,"preferred_life_time":30},
+            {"family":"inet","local":"100.64.0.7","prefixlen":24,"valid_life_time":4,"preferred_life_time":0},
+            {"family":"inet6","local":"2001:db8::50","prefixlen":128,"valid_life_time":4,"preferred_life_time":0}
+        ]}]"#;
+        let managed: Vec<bool> = parse_ip_addresses(json)
+            .unwrap()
+            .iter()
+            .map(|own| own.managed)
+            .collect();
+        assert_eq!(managed, [false, false, false, true]);
+    }
+
+    /// A layer whose `add` takes as long as a stalled `ip` would.
+    struct SlowLayer {
+        inner: RecordingLayer,
+        stall: Duration,
+    }
+
+    impl AddressLayer for SlowLayer {
+        fn interfaces(&self) -> Result<Vec<InterfaceAddress>, LayerError> {
+            self.inner.interfaces()
+        }
+        fn probe(&self, n: &AddressNetwork, i: &str) -> Result<ProbeOutcome, LayerError> {
+            self.inner.probe(n, i)
+        }
+        fn add(&self, n: &AddressNetwork, i: &str, lifetime: Duration) -> Result<(), LayerError> {
+            std::thread::sleep(self.stall);
+            self.inner.add(n, i, lifetime)
+        }
+        fn announce(&self, n: &AddressNetwork, i: &str) -> Result<(), LayerError> {
+            self.inner.announce(n, i)
+        }
+        fn remove(&self, n: &AddressNetwork, i: &str) -> Result<(), LayerError> {
+            self.inner.remove(n, i)
+        }
+    }
+
+    /// The lifetime is worked out when the kernel is told, so a stall
+    /// between deciding and adding can't stretch it past the lease; and an
+    /// address added after the lease ended comes straight off again.
+    #[test]
+    fn an_add_that_stalls_past_the_lease_leaves_nothing_on() {
+        let network: AddressNetwork = "192.168.1.50/24".parse().unwrap();
+        let layer = SlowLayer {
+            inner: RecordingLayer::new(vec![]),
+            stall: Duration::from_millis(1_500),
+        };
+        // A whole second left when decided, none by the time `ip` returns.
+        let lease_until = Instant::now() + Duration::from_millis(1_200);
+        assert!(!add_until(&layer, &network, "fake0", lease_until).unwrap());
+        assert!(!layer.inner.is_present(network.address));
+        // A lease that has already ended never reaches the kernel.
+        let calls = layer.inner.calls().len();
+        assert!(!add_until(&layer, &network, "fake0", Instant::now()).unwrap());
+        assert_eq!(layer.inner.calls().len(), calls);
+        // An ordinary add gets what's left of the lease, in whole seconds.
+        let quick = RecordingLayer::new(vec![]);
+        let lease_until = Instant::now() + Duration::from_millis(4_500);
+        assert!(add_until(&quick, &network, "fake0", lease_until).unwrap());
+        assert_eq!(quick.calls(), [LayerCall::Add(network.address, 4)]);
     }
 
     #[test]

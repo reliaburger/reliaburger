@@ -16,7 +16,7 @@
 //! Every state has a way out to `Idle`, and every way out of `Holding`
 //! removes the address first.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::LEASE;
 use super::types::ReleaseReason;
@@ -40,12 +40,17 @@ pub enum HolderState {
         /// When the lease runs out on this node's clock.
         lease_until: Instant,
     },
-    /// Off the interface; telling the council it was given up.
+    /// Giving the address up: taking it off the interface, then telling the
+    /// council. The council hears of it only once the address is off, so the
+    /// next holder's probe never finds this node still answering.
     Releasing {
         /// The generation given up.
         generation: u64,
         /// Why.
         reason: ReleaseReason,
+        /// While the removal isn't confirmed, when the kernel drops the
+        /// address by itself (the lease's end); `None` once it's off.
+        removing_until: Option<Instant>,
     },
 }
 
@@ -74,6 +79,8 @@ pub enum HolderEvent {
     Leave(ReleaseReason),
     /// The council committed the release.
     ReleaseCommitted,
+    /// The address came off the interface.
+    Removed,
 }
 
 /// An address the leader says this node holds.
@@ -90,23 +97,26 @@ pub struct Granted {
 pub enum HolderAction {
     /// Check that no other device answers for the address.
     Probe,
-    /// Put the address on the interface, to expire by itself after
-    /// `lifetime`.
+    /// Put the address on the interface, to expire by itself when the
+    /// lease ends. The lifetime is worked out from `lease_until` just before
+    /// the kernel is told, not when the action was decided, so a stall in
+    /// between can't stretch it past the lease.
     Add {
-        /// What's left of the lease.
-        lifetime: Duration,
+        /// When the lease runs out on this node's clock.
+        lease_until: Instant,
     },
     /// Announce the address: gratuitous ARP or unsolicited neighbour
     /// advertisements.
     Announce,
-    /// Move the address's expiry to `lifetime` from now.
+    /// Move the address's expiry to the lease's new end.
     Refresh {
-        /// What's left of the lease.
-        lifetime: Duration,
+        /// When the lease runs out on this node's clock.
+        lease_until: Instant,
     },
     /// Serve requests in flight, then stop taking new keep-alive requests.
     Drain,
-    /// Take the address off the interface.
+    /// Take the address off the interface. Success comes back as
+    /// [`HolderEvent::Removed`].
     Remove,
     /// Tell the council the address was given up.
     CommitRelease {
@@ -163,7 +173,9 @@ impl Holder {
                     sent_at,
                 },
             ) => start(granted, sent_at + LEASE, now),
-            (S::Idle, On::Leave(_) | On::Tick | On::ReleaseCommitted) => (S::Idle, vec![]),
+            (S::Idle, On::Leave(_) | On::Tick | On::ReleaseCommitted | On::Removed) => {
+                (S::Idle, vec![])
+            }
             (S::Idle, On::ProbeClear | On::ProbeConflict { .. }) => (S::Idle, vec![]),
 
             // Probing: a clear probe puts it on, a conflict gives it back.
@@ -180,19 +192,14 @@ impl Holder {
                             generation,
                             lease_until,
                         },
-                        vec![
-                            Do::Add {
-                                lifetime: lease_until - now,
-                            },
-                            Do::Announce,
-                        ],
+                        vec![Do::Add { lease_until }, Do::Announce],
                     )
                 } else {
                     (S::Idle, vec![])
                 }
             }
             (S::Probing { generation, .. }, On::ProbeConflict { mac }) => {
-                releasing(generation, ReleaseReason::Conflict { mac }, vec![])
+                commit(generation, ReleaseReason::Conflict { mac })
             }
             (
                 S::Probing {
@@ -204,7 +211,7 @@ impl Holder {
                 match held {
                     Some(granted) if granted.generation == generation => {
                         if granted.release_requested {
-                            releasing(generation, ReleaseReason::Moved, vec![])
+                            commit(generation, ReleaseReason::Moved)
                         } else {
                             let lease_until = lease_until.max(sent_at + LEASE);
                             (
@@ -247,10 +254,8 @@ impl Holder {
                     (S::Idle, vec![])
                 }
             }
-            (S::Probing { generation, .. }, On::Leave(reason)) => {
-                releasing(generation, reason, vec![])
-            }
-            (state @ S::Probing { .. }, On::ReleaseCommitted) => (state, vec![]),
+            (S::Probing { generation, .. }, On::Leave(reason)) => commit(generation, reason),
+            (state @ S::Probing { .. }, On::ReleaseCommitted | On::Removed) => (state, vec![]),
 
             // Holding: renewals extend the lease; anything else removes it
             // before it does anything more.
@@ -264,11 +269,7 @@ impl Holder {
                 match held {
                     Some(granted) if granted.generation == generation => {
                         if granted.release_requested {
-                            releasing(
-                                generation,
-                                ReleaseReason::Moved,
-                                vec![Do::Drain, Do::Remove],
-                            )
+                            giving_up(generation, ReleaseReason::Moved, lease_until)
                         } else {
                             let lease_until = lease_until.max(sent_at + LEASE);
                             if now < lease_until {
@@ -277,9 +278,7 @@ impl Holder {
                                         generation,
                                         lease_until,
                                     },
-                                    vec![Do::Refresh {
-                                        lifetime: lease_until - now,
-                                    }],
+                                    vec![Do::Refresh { lease_until }],
                                 )
                             } else {
                                 (S::Idle, vec![Do::Remove])
@@ -325,36 +324,87 @@ impl Holder {
                     (S::Idle, vec![Do::Remove])
                 }
             }
-            (S::Holding { generation, .. }, On::Leave(reason)) => {
-                releasing(generation, reason, vec![Do::Drain, Do::Remove])
-            }
+            (
+                S::Holding {
+                    generation,
+                    lease_until,
+                },
+                On::Leave(reason),
+            ) => giving_up(generation, reason, lease_until),
             (
                 state @ S::Holding { .. },
-                On::ProbeClear | On::ProbeConflict { .. } | On::ReleaseCommitted,
+                On::ProbeClear | On::ProbeConflict { .. } | On::ReleaseCommitted | On::Removed,
             ) => (state, vec![]),
 
-            // Releasing: retry until committed, or until the council shows
-            // the address has moved on without us.
+            // Releasing: first the address comes off, confirmed or by the
+            // kernel's own clock; then the release is retried until it
+            // commits, or until the council shows it moved on without us.
             (S::Releasing { .. }, On::ReleaseCommitted) => (S::Idle, vec![]),
-            (S::Releasing { generation, reason }, On::Tick) => (
+            (
                 S::Releasing {
                     generation,
-                    reason: reason.clone(),
+                    reason,
+                    removing_until: Some(_),
                 },
-                vec![Do::CommitRelease { generation, reason }],
-            ),
-            (S::Releasing { generation, reason }, On::Answered { held, .. }) => match held {
-                Some(granted) if granted.generation == generation => {
-                    (S::Releasing { generation, reason }, vec![])
+                On::Removed,
+            ) => commit(generation, reason),
+            (
+                S::Releasing {
+                    generation,
+                    reason,
+                    removing_until: Some(until),
+                },
+                On::Tick,
+            ) => {
+                if now >= until {
+                    // The kernel has dropped it by now, removed or not.
+                    commit(generation, reason)
+                } else {
+                    (
+                        S::Releasing {
+                            generation,
+                            reason,
+                            removing_until: Some(until),
+                        },
+                        vec![Do::Remove],
+                    )
                 }
-                Some(granted) if granted.generation < generation => {
-                    (S::Releasing { generation, reason }, vec![])
-                }
-                _ => (S::Idle, vec![]),
+            }
+            (
+                S::Releasing {
+                    generation,
+                    reason,
+                    removing_until: None,
+                },
+                On::Tick,
+            ) => commit(generation, reason),
+            (
+                S::Releasing {
+                    generation,
+                    reason,
+                    removing_until,
+                },
+                On::Answered { held, .. },
+            ) => match held {
+                Some(granted) if granted.generation <= generation => (
+                    S::Releasing {
+                        generation,
+                        reason,
+                        removing_until,
+                    },
+                    vec![],
+                ),
+                // The council moved on without us. Nothing to commit, but
+                // the address may still be on: try once more; the sweep and
+                // the kernel's lifetime see to the rest.
+                _ => match removing_until {
+                    Some(_) => (S::Idle, vec![Do::Remove]),
+                    None => (S::Idle, vec![]),
+                },
             },
             (
                 state @ S::Releasing { .. },
-                On::Leave(_) | On::ProbeClear | On::ProbeConflict { .. },
+                On::Leave(_) | On::ProbeClear | On::ProbeConflict { .. } | On::Removed,
             ) => (state, vec![]),
         };
         self.state = next;
@@ -365,7 +415,7 @@ impl Holder {
 /// Start on a grant: probe it, or hand it straight back if asked to.
 fn start(granted: Granted, lease_until: Instant, now: Instant) -> (HolderState, Vec<HolderAction>) {
     if granted.release_requested {
-        return releasing(granted.generation, ReleaseReason::Moved, vec![]);
+        return commit(granted.generation, ReleaseReason::Moved);
     }
     if now >= lease_until {
         return (HolderState::Idle, vec![]);
@@ -379,21 +429,40 @@ fn start(granted: Granted, lease_until: Instant, now: Instant) -> (HolderState, 
     )
 }
 
-/// Give the address up: `before` (drain, remove), then the commit.
-fn releasing(
+/// Give up an address that is on the interface: drain and remove it. The
+/// commit waits for [`HolderEvent::Removed`], or for the lease's end, when
+/// the kernel drops it by itself.
+fn giving_up(
     generation: u64,
     reason: ReleaseReason,
-    mut before: Vec<HolderAction>,
+    lease_until: Instant,
 ) -> (HolderState, Vec<HolderAction>) {
-    before.push(HolderAction::CommitRelease {
-        generation,
-        reason: reason.clone(),
-    });
-    (HolderState::Releasing { generation, reason }, before)
+    (
+        HolderState::Releasing {
+            generation,
+            reason,
+            removing_until: Some(lease_until),
+        },
+        vec![HolderAction::Drain, HolderAction::Remove],
+    )
+}
+
+/// The address is off: tell the council.
+fn commit(generation: u64, reason: ReleaseReason) -> (HolderState, Vec<HolderAction>) {
+    (
+        HolderState::Releasing {
+            generation,
+            reason: reason.clone(),
+            removing_until: None,
+        },
+        vec![HolderAction::CommitRelease { generation, reason }],
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn granted(generation: u64) -> Option<Granted> {
@@ -418,7 +487,9 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                HolderAction::Add { lifetime: LEASE },
+                HolderAction::Add {
+                    lease_until: t + LEASE
+                },
                 HolderAction::Announce
             ]
         );
@@ -438,7 +509,7 @@ mod tests {
             holder.on(HolderEvent::ProbeClear, later),
             vec![
                 HolderAction::Add {
-                    lifetime: Duration::from_secs(4)
+                    lease_until: t + LEASE
                 },
                 HolderAction::Announce
             ]
@@ -486,7 +557,7 @@ mod tests {
         assert_eq!(
             holder.on(answered(granted(3), sent), answered_at),
             vec![HolderAction::Refresh {
-                lifetime: LEASE - Duration::from_millis(100)
+                lease_until: sent + LEASE
             }]
         );
         assert!(holder.should_be_present(t + Duration::from_secs(7)));
@@ -550,21 +621,22 @@ mod tests {
     }
 
     #[test]
-    fn leaving_drains_removes_then_commits() {
+    fn leaving_drains_removes_then_commits_once_the_address_is_off() {
         let t = Instant::now();
         let mut holder = holding(t);
         assert_eq!(
             holder.on(HolderEvent::Leave(ReleaseReason::Stopping), t),
-            vec![
-                HolderAction::Drain,
-                HolderAction::Remove,
-                HolderAction::CommitRelease {
-                    generation: 3,
-                    reason: ReleaseReason::Stopping
-                }
-            ]
+            vec![HolderAction::Drain, HolderAction::Remove]
         );
         assert!(!holder.should_be_present(t));
+        // The council hears only once the address is off.
+        assert_eq!(
+            holder.on(HolderEvent::Removed, t),
+            vec![HolderAction::CommitRelease {
+                generation: 3,
+                reason: ReleaseReason::Stopping
+            }]
+        );
         // Retried on every tick until committed.
         assert_eq!(
             holder.on(HolderEvent::Tick, t),
@@ -591,16 +663,37 @@ mod tests {
             ),
             t,
         );
+        assert_eq!(actions, vec![HolderAction::Drain, HolderAction::Remove]);
         assert_eq!(
-            actions,
-            vec![
-                HolderAction::Drain,
-                HolderAction::Remove,
-                HolderAction::CommitRelease {
-                    generation: 3,
-                    reason: ReleaseReason::Moved
-                }
-            ]
+            holder.on(HolderEvent::Removed, t),
+            vec![HolderAction::CommitRelease {
+                generation: 3,
+                reason: ReleaseReason::Moved
+            }]
+        );
+    }
+
+    /// A removal that fails isn't a release: committing it would let the
+    /// next holder's probe find this node still answering. The holder
+    /// retries, and commits once the kernel has dropped the address by
+    /// itself, at the lease's end.
+    #[test]
+    fn a_failed_removal_holds_the_commit_back_until_the_lease_ends() {
+        let t = Instant::now();
+        let mut holder = holding(t);
+        holder.on(HolderEvent::Leave(ReleaseReason::Stopping), t);
+        // No `Removed`: the removal failed.
+        let early = t + Duration::from_secs(1);
+        assert_eq!(
+            holder.on(HolderEvent::Tick, early),
+            vec![HolderAction::Remove]
+        );
+        assert_eq!(
+            holder.on(HolderEvent::Tick, t + LEASE),
+            vec![HolderAction::CommitRelease {
+                generation: 3,
+                reason: ReleaseReason::Stopping
+            }]
         );
     }
 

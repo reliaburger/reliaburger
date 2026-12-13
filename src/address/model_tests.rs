@@ -311,13 +311,21 @@ impl Simulation {
                     let more = self.nodes[node].holder.on(HolderEvent::ProbeClear, now);
                     actions.extend(more);
                 }
-                HolderAction::Add { lifetime } | HolderAction::Refresh { lifetime } => {
-                    // Whole seconds, rounded down, as `ip` takes them.
-                    let seconds = lifetime.as_secs();
-                    self.nodes[node].kernel_expiry_ms =
-                        (seconds > 0).then(|| self.nodes[node].local_ms(now_ms) + seconds * 1_000);
+                HolderAction::Add { lease_until } | HolderAction::Refresh { lease_until } => {
+                    // Worked out when the kernel is told, in whole seconds
+                    // rounded down, as `add_until` does; under a second
+                    // leaves the earlier lifetime alone.
+                    let seconds = lease_until.saturating_duration_since(now).as_secs();
+                    if seconds > 0 {
+                        self.nodes[node].kernel_expiry_ms =
+                            Some(self.nodes[node].local_ms(now_ms) + seconds * 1_000);
+                    }
                 }
-                HolderAction::Remove => self.nodes[node].kernel_expiry_ms = None,
+                HolderAction::Remove => {
+                    self.nodes[node].kernel_expiry_ms = None;
+                    let more = self.nodes[node].holder.on(HolderEvent::Removed, now);
+                    actions.extend(more);
+                }
                 HolderAction::Announce | HolderAction::Drain => {}
                 HolderAction::CommitRelease { generation, reason } => {
                     let Some(leader) = self.leader else { continue };

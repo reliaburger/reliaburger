@@ -24,7 +24,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::address::holder::{Granted, Holder, HolderAction, HolderEvent};
-use crate::address::layer::{AddressLayer, InterfaceAddress, ProbeOutcome, pick_interface};
+use crate::address::layer::{
+    AddressLayer, InterfaceAddress, LayerError, ProbeOutcome, add_until, pick_interface,
+};
 use crate::address::types::{ReleaseOutcome, ReleaseRequest};
 use crate::address::{
     AddressName, AddressNetwork, HANDOVER_DRAIN, HolderReport, RENEW_EVERY, ReleaseReason,
@@ -35,6 +37,10 @@ use crate::meat::NodeId;
 
 /// How long one renewal or release request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long one call on the address layer may take. A probe listens for a
+/// second; `ip` answers in milliseconds.
+pub const LAYER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many announcements follow the first, one a round, so a switch or
 /// router that missed the first still learns the new MAC.
@@ -195,6 +201,8 @@ pub struct HolderSettings {
     pub in_flight: Arc<dyn Fn() -> usize + Send + Sync>,
     /// How long the handover drain waits at most.
     pub drain: Duration,
+    /// How long one call on the address layer (`ip`, a probe) may take.
+    pub layer_timeout: Duration,
     /// Where the declared addresses go, for the perimeter firewall.
     pub declared: Option<Arc<watch::Sender<std::collections::BTreeSet<std::net::IpAddr>>>>,
 }
@@ -210,6 +218,7 @@ impl HolderSettings {
             unready: Arc::new(|| None),
             in_flight: Arc::new(|| 0),
             drain: HANDOVER_DRAIN,
+            layer_timeout: LAYER_TIMEOUT,
             declared: None,
         }
     }
@@ -258,14 +267,12 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
     }
 
     async fn interfaces(&self) -> Vec<InterfaceAddress> {
-        let layer = Arc::clone(&self.layer);
-        match tokio::task::spawn_blocking(move || layer.interfaces()).await {
-            Ok(Ok(interfaces)) => interfaces,
-            Ok(Err(error)) => {
+        match self.blocking(|layer| layer.interfaces()).await {
+            Ok(interfaces) => interfaces,
+            Err(error) => {
                 crate::diag!("addresses: could not list interfaces: {error}");
                 Vec::new()
             }
-            Err(_) => Vec::new(),
         }
     }
 
@@ -279,7 +286,10 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
             cannot_hold: self.settings.cannot_hold.clone(),
             interfaces: interfaces
                 .iter()
-                .filter(|own| !own.is_host())
+                // Every address of the node's own, a `/32` among them, so
+                // the leader can refuse to grant a node its own address;
+                // not the failover addresses Bun added.
+                .filter(|own| !own.managed)
                 .map(InterfaceAddress::as_report)
                 .collect(),
             interface_named: self.settings.address_interface.is_some(),
@@ -470,7 +480,6 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
             );
         }
         let interface = slot.interface.clone();
-        let layer = Arc::clone(&self.layer);
         let unhealthy =
             |detail: String| Some(HolderEvent::Leave(ReleaseReason::Unhealthy { detail }));
         match action {
@@ -478,26 +487,28 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 let Some(interface) = interface else {
                     return unhealthy(format!("no interface on {network}"));
                 };
-                let outcome =
-                    tokio::task::spawn_blocking(move || layer.probe(&network, &interface)).await;
-                match outcome {
-                    Ok(Ok(ProbeOutcome::Clear)) => Some(HolderEvent::ProbeClear),
-                    Ok(Ok(ProbeOutcome::Conflict(mac))) => {
+                match self
+                    .blocking(move |layer| layer.probe(&network, &interface))
+                    .await
+                {
+                    Ok(ProbeOutcome::Clear) => Some(HolderEvent::ProbeClear),
+                    Ok(ProbeOutcome::Conflict(mac)) => {
                         crate::diag!("addresses: {mac} already answers for {network}");
                         Some(HolderEvent::ProbeConflict { mac })
                     }
-                    Ok(Err(error)) => unhealthy(format!("probe failed: {error}")),
                     Err(error) => unhealthy(format!("probe failed: {error}")),
                 }
             }
-            HolderAction::Add { lifetime } | HolderAction::Refresh { lifetime } => {
+            HolderAction::Add { lease_until } | HolderAction::Refresh { lease_until } => {
                 let adding = matches!(action, HolderAction::Add { .. });
                 let interface = interface?;
-                let result =
-                    tokio::task::spawn_blocking(move || layer.add(&network, &interface, lifetime))
-                        .await;
-                match result {
-                    Ok(Ok(())) => {
+                // The lifetime is worked out inside the blocking call, just
+                // before `ip` runs, not here (`add_until`).
+                match self
+                    .blocking(move |layer| add_until(layer, &network, &interface, lease_until))
+                    .await
+                {
+                    Ok(true) => {
                         if adding {
                             crate::diag!("addresses: holding {name} ({network})");
                             if let Some(slot) = self.slots.get_mut(name) {
@@ -506,14 +517,17 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                         }
                         None
                     }
-                    Ok(Err(error)) => unhealthy(format!("could not add the address: {error}")),
+                    // The lease ended while the kernel was being told: the
+                    // next tick sees it and lets the address go.
+                    Ok(false) => None,
                     Err(error) => unhealthy(format!("could not add the address: {error}")),
                 }
             }
             HolderAction::Announce => {
                 let interface = interface?;
-                if let Ok(Err(error)) =
-                    tokio::task::spawn_blocking(move || layer.announce(&network, &interface)).await
+                if let Err(error) = self
+                    .blocking(move |layer| layer.announce(&network, &interface))
+                    .await
                 {
                     crate::diag!("addresses: could not announce {network}: {error}");
                 }
@@ -527,14 +541,25 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 None
             }
             HolderAction::Remove => {
-                let interface = interface?;
-                if let Ok(Err(error)) =
-                    tokio::task::spawn_blocking(move || layer.remove(&network, &interface)).await
+                // Never put on, so nothing to take off.
+                let Some(interface) = interface else {
+                    return Some(HolderEvent::Removed);
+                };
+                match self
+                    .blocking(move |layer| layer.remove(&network, &interface))
+                    .await
                 {
-                    crate::diag!("addresses: could not remove {network}: {error}");
+                    Ok(()) => {
+                        crate::diag!("addresses: no longer holding {name} ({network})");
+                        Some(HolderEvent::Removed)
+                    }
+                    // Not removed: the release waits, and the removal is
+                    // tried again on the next tick.
+                    Err(error) => {
+                        crate::diag!("addresses: could not remove {network}: {error}");
+                        None
+                    }
                 }
-                crate::diag!("addresses: no longer holding {name} ({network})");
-                None
             }
             HolderAction::CommitRelease { generation, reason } => {
                 let outcome = self
@@ -563,8 +588,31 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
             })
             .collect();
         for (network, interface) in due {
-            let layer = Arc::clone(&self.layer);
-            let _ = tokio::task::spawn_blocking(move || layer.announce(&network, &interface)).await;
+            let _ = self
+                .blocking(move |layer| layer.announce(&network, &interface))
+                .await;
+        }
+    }
+
+    /// Run `call` on the layer off the async threads, giving up after the
+    /// layer timeout: a hung `ip` or packet socket must not stall the loop
+    /// that keeps the leases. A call that times out keeps running on its
+    /// blocking thread; its result is dropped.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&A) -> Result<T, LayerError> + Send + 'static,
+    ) -> Result<T, LayerError> {
+        let layer = Arc::clone(&self.layer);
+        let task = tokio::task::spawn_blocking(move || call(&layer));
+        match tokio::time::timeout(self.settings.layer_timeout, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(LayerError::Unsupported(format!(
+                "the blocking call failed: {error}"
+            ))),
+            Err(_) => Err(LayerError::Unsupported(format!(
+                "no answer within {:?}",
+                self.settings.layer_timeout
+            ))),
         }
     }
 
@@ -577,20 +625,22 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
         let interfaces = self.interfaces().await;
         let now = Instant::now();
         for network in self.declared.clone() {
+            // Only an address Bun added: a node's own `/32` that happens to
+            // match (a WireGuard address, say) is never touched.
             let found = interfaces
                 .iter()
-                .find(|own| own.is_host() && own.address == network.address)
+                .find(|own| own.managed && own.address == network.address)
                 .map(|own| own.interface.clone());
             let slot = self
                 .slots
                 .values()
                 .find(|slot| slot.network.address == network.address);
             let should = slot.is_some_and(|slot| slot.holder.should_be_present(now));
-            let layer = Arc::clone(&self.layer);
             match (found, should) {
                 (Some(interface), false) => {
                     crate::diag!("addresses: removing {network}, which this node doesn't hold");
-                    let _ = tokio::task::spawn_blocking(move || layer.remove(&network, &interface))
+                    let _ = self
+                        .blocking(move |layer| layer.remove(&network, &interface))
                         .await;
                 }
                 (None, true) => {
@@ -605,11 +655,9 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                     crate::diag!(
                         "addresses: {network} went missing from {interface}; adding it back"
                     );
-                    let lifetime = lease_until.saturating_duration_since(now);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        layer.add(&network, &interface, lifetime)
-                    })
-                    .await;
+                    let _ = self
+                        .blocking(move |layer| add_until(layer, &network, &interface, lease_until))
+                        .await;
                 }
                 _ => {}
             }
@@ -618,7 +666,8 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
 }
 
 /// What a [`HandoverHandle`] asks of the holder loop.
-enum Control {
+#[derive(Debug)]
+pub(crate) enum Control {
     /// Give every address up, and take no new one until resumed.
     Leave(ReleaseReason, oneshot::Sender<()>),
     /// The node isn't going after all (an upgrade that failed before its
@@ -646,6 +695,19 @@ impl HandoverHandle {
     /// not to be needed.
     pub async fn resume(&self) {
         let _ = self.tx.send(Control::Resume).await;
+    }
+
+    /// [`Self::resume`] without waiting, for the agent loop. A full channel
+    /// means requests are already queued that the holder loop reads first.
+    pub fn resume_now(&self) {
+        let _ = self.tx.try_send(Control::Resume);
+    }
+
+    /// A handle and the receiving end a test reads its requests from.
+    #[cfg(test)]
+    pub(crate) fn pair() -> (Self, mpsc::Receiver<Control>) {
+        let (tx, rx) = mpsc::channel(4);
+        (Self { tx }, rx)
     }
 }
 
@@ -741,6 +803,7 @@ mod tests {
             interface: "eth0".into(),
             address: "192.168.1.11".parse().unwrap(),
             prefix: 24,
+            managed: false,
         }]
     }
 
@@ -929,6 +992,94 @@ mod tests {
             record.last_move.as_ref().unwrap().reason,
             Some(ReleaseReason::Stopping)
         );
+    }
+
+    fn holder_of(leader: &FakeLeader) -> Option<NodeId> {
+        leader.state.lock().unwrap().records[&"front".parse::<AddressName>().unwrap()]
+            .holder
+            .clone()
+    }
+
+    /// A removal that fails isn't a release: the council would grant the
+    /// address on while this node still answers for it. The release waits
+    /// until the removal works or the kernel's lifetime has run out.
+    #[tokio::test]
+    async fn a_failed_removal_holds_the_release_until_the_lifetime_runs_out() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        assert!(layer.is_present(front().address));
+        layer.fail_removes(true);
+        task.leave_all(ReleaseReason::Stopping).await;
+        assert_eq!(holder_of(&leader), Some(NodeId("n1".into())));
+        task.round().await;
+        assert_eq!(holder_of(&leader), Some(NodeId("n1".into())));
+        // Past the lease, the kernel has dropped it: now it's a release.
+        tokio::time::sleep(crate::address::LEASE).await;
+        assert!(!layer.is_present(front().address));
+        task.round().await;
+        assert_eq!(holder_of(&leader), None);
+    }
+
+    /// A node's own `/32` that matches a declared address (a WireGuard
+    /// address, say) is never swept: only an address Bun added is.
+    #[tokio::test]
+    async fn the_sweep_leaves_an_address_of_the_nodes_own_alone() {
+        let leader = granted_to("n2");
+        let mut interfaces = lan();
+        interfaces.push(InterfaceAddress {
+            interface: "wg0".into(),
+            address: front().address,
+            prefix: 32,
+            managed: false,
+        });
+        let layer = Arc::new(RecordingLayer::new(interfaces));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        task.round().await;
+        assert!(
+            !layer.calls().contains(&LayerCall::Remove(front().address)),
+            "{:?}",
+            layer.calls()
+        );
+        // And the node reports it, so the leader never grants it the
+        // address it already has.
+        let report = leader.reports.lock().unwrap().last().unwrap().clone();
+        assert!(
+            report
+                .ineligible_for(&front())
+                .is_some_and(|reason| reason.contains("own addresses")),
+            "{report:?}"
+        );
+    }
+
+    /// A probe that hangs doesn't hang the loop that keeps the leases: it
+    /// gives up after the layer timeout and hands the grant back.
+    #[tokio::test]
+    async fn a_hung_probe_times_out_and_gives_the_grant_back() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        layer.set_probe_delay(Duration::from_secs(3));
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        settings.layer_timeout = Duration::from_millis(200);
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        let started = Instant::now();
+        task.round().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(holder_of(&leader), None);
     }
 
     #[tokio::test]

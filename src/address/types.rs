@@ -617,6 +617,23 @@ impl FailoverAddresses {
     }
 }
 
+/// The first `[address.NAME]` whose IP is a cluster node's own address,
+/// as `relish apply` refuses it: granted, it would put the front door on
+/// that node's own address, wherever the address went.
+pub fn node_address_clash<'a>(
+    specs: impl IntoIterator<Item = (&'a String, &'a AddressSpec)>,
+    nodes: &[(NodeId, IpAddr)],
+) -> Option<String> {
+    specs.into_iter().find_map(|(name, spec)| {
+        nodes
+            .iter()
+            .find(|(_, address)| *address == spec.network.address)
+            .map(|(node, address)| {
+                format!("address.{name}: {address} is node {node}'s own address; pick a free one")
+            })
+    })
+}
+
 /// What a node tells the leader with every renewal: whether it could hold
 /// an address, and which segments it is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,6 +669,20 @@ impl HolderReport {
         }
         if self.upgrading {
             return Some("upgrading".into());
+        }
+        // An address the node already has as its own (a WireGuard or
+        // Tailscale `/32`, or its LAN address): granting it would put the
+        // cluster's front door on whatever owns it, and sweeping it would
+        // take it from that.
+        if self
+            .interfaces
+            .iter()
+            .any(|own| own.address == network.address)
+        {
+            return Some(format!(
+                "{} is one of this node's own addresses",
+                network.address
+            ));
         }
         if self.interface_named || self.on_segment(network) {
             return None;
@@ -1081,6 +1112,27 @@ mod tests {
                 .ineligible_for(&network("10.0.0.50/24"))
                 .is_some()
         );
+        // A node that has the address as its own, a `/32` on wg0 say, may
+        // not hold it, whatever its segment.
+        let wireguard = HolderReport {
+            interfaces: vec![
+                AddressNetworkOnInterface {
+                    address: "192.168.1.11".parse().unwrap(),
+                    prefix: 24,
+                },
+                AddressNetworkOnInterface {
+                    address: "192.168.1.50".parse().unwrap(),
+                    prefix: 32,
+                },
+            ],
+            ..HolderReport::default()
+        };
+        assert_eq!(
+            wireguard
+                .ineligible_for(&network("192.168.1.50/24"))
+                .as_deref(),
+            Some("192.168.1.50 is one of this node's own addresses")
+        );
         let rootless = HolderReport {
             cannot_hold: Some("rootless".into()),
             ..report.clone()
@@ -1090,6 +1142,23 @@ mod tests {
                 .ineligible_for(&network("192.168.1.50/24"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn an_address_that_is_a_nodes_own_is_refused() {
+        let specs = std::collections::BTreeMap::from([
+            ("front".to_string(), spec("192.168.1.50/24")),
+            ("back".to_string(), spec("192.168.1.12/24")),
+        ]);
+        let nodes = [
+            (node("wyse-1"), "192.168.1.11".parse().unwrap()),
+            (node("wyse-2"), "192.168.1.12".parse().unwrap()),
+        ];
+        assert_eq!(
+            node_address_clash(&specs, &nodes).as_deref(),
+            Some("address.back: 192.168.1.12 is node wyse-2's own address; pick a free one")
+        );
+        assert_eq!(node_address_clash(&specs, &nodes[..1]), None);
     }
 
     #[test]

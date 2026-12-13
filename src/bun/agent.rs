@@ -967,6 +967,9 @@ pub struct BunAgent<G: Grill> {
     /// on the ingress ports only.
     failover_addresses:
         Option<tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>>,
+    /// The failover address holder loop's handle (#2109): an upgrade whose
+    /// exec fails lets the node hold addresses again.
+    address_handover: Option<crate::bun::addresses::HandoverHandle>,
     /// Addresses let through the perimeter for a while to enrol (G2).
     join_windows: crate::firewall::rules::JoinWindows,
     /// Deploy history (shared with API for query access).
@@ -1316,6 +1319,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             },
             last_firewall_inputs: None,
             failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1496,6 +1500,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             },
             last_firewall_inputs: None,
             failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1774,6 +1779,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
     /// Follow the cluster's failover addresses (#2109): the perimeter lets
     /// each answer on `ingress_ports` and nothing else.
+    /// Give the agent the holder loop's handle, so an upgrade whose exec
+    /// fails can tell the loop the node isn't going after all (#2109).
+    pub fn set_address_handover(&mut self, handover: crate::bun::addresses::HandoverHandle) {
+        self.address_handover = Some(handover);
+    }
+
     pub fn follow_failover_addresses(
         &mut self,
         addresses: tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>,

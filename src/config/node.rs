@@ -421,6 +421,19 @@ impl Default for IngressSection {
     }
 }
 
+/// Whether `name` can be a Linux interface name, as `address_interface`
+/// must: it goes into a `/sys/class/net/` path and onto `ip`'s command line.
+fn is_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 impl IngressSection {
     /// Validate the operator-supplied TLS material as one atomic setting.
     ///
@@ -432,6 +445,17 @@ impl IngressSection {
                 field: "tls_cert/tls_key".to_string(),
                 context: "ingress".to_string(),
                 reason: "must either both be set or both be omitted".to_string(),
+            });
+        }
+        if let Some(interface) = &self.address_interface
+            && !is_interface_name(interface)
+        {
+            return Err(super::error::ConfigError::Validation {
+                field: "address_interface".to_string(),
+                context: "ingress".to_string(),
+                reason: format!(
+                    "{interface:?} isn't an interface name: 1 to 15 letters, digits, '.', '_' or '-'"
+                ),
             });
         }
         if self.acme_contact.is_none()
@@ -2146,6 +2170,20 @@ mod tests {
         let named =
             NodeConfig::parse("[ingress]\nenabled = true\naddress_interface = \"enp1s0\"").unwrap();
         assert_eq!(named.ingress.address_interface.as_deref(), Some("enp1s0"));
+        named.ingress.validate().unwrap();
+        for bad in [
+            "",
+            "..",
+            "eth0/../x",
+            "eth 0",
+            "a-name-longer-than-15",
+            "-o",
+        ] {
+            let mut config = named.clone();
+            config.ingress.address_interface = Some(bad.to_string());
+            // A leading '-' would read as a flag to `ip`.
+            assert!(config.ingress.validate().is_err(), "{bad}");
+        }
     }
 
     /// #1667: the ACME keys default to Let's Encrypt and need a contact.

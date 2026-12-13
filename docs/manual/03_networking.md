@@ -585,6 +585,12 @@ What happens when things go wrong:
 | The holder's ingress stops serving | As a stop | 2 to 3 s |
 | Another device takes the address | `relish wtf` goes critical and names its MAC | it doesn't move |
 
+A graceful handover takes 2 to 3 seconds: the leader grants the address on
+at its next pass, the next holder hears of it at its next renewal and probes
+before it takes it. A crashed holder takes about 9 seconds to replace, the
+lease and its margin, and one that was also the leader about 12, with an
+election first.
+
 An address doesn't move back when a node returns: every move breaks
 connections, and moving back would break them for nothing. To move one by
 hand, say before maintenance:
@@ -595,7 +601,18 @@ relish addresses remove front   # its holder gives it up first
 ```
 
 The address answers on the ingress ports and nothing else: the perimeter
-drops everything else sent to it, the API and DNS included, from anyone.
+drops everything else sent to it, the API and DNS included, from anyone. A
+node learns of a newly declared address at its next renewal, and its
+firewall follows on the agent's next pass, so for a second or two after
+`relish apply` the address isn't yet covered; nothing holds it that soon,
+since the holder probes first. A container's published host port reached
+through the address meets the forward chain's rule instead, which keeps it
+from anyone outside the cluster, as on the node's own address.
+
+A node that is suspended (a laptop lid, a paused VM) keeps its lease and the
+kernel's lifetime for the address paused with it, because both clocks stop
+while it sleeps. The leader's doesn't: by the time it wakes, the address has
+moved, and its first renewal tells it so and it lets go.
 
 Two limits. A client or router that ignores gratuitous ARP keeps sending to
 the old node until its ARP cache entry expires, which can be minutes; modern

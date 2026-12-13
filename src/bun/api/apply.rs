@@ -432,6 +432,23 @@ pub(super) async fn apply_handler(
         )
             .into_response();
     }
+    if !config.address.is_empty()
+        && let Some(membership) = &state.membership
+    {
+        let nodes: Vec<(crate::meat::NodeId, std::net::IpAddr)> = membership
+            .read()
+            .await
+            .iter()
+            .map(|member| (member.node_id.clone(), member.address.ip()))
+            .collect();
+        if let Some(clash) = crate::address::types::node_address_clash(&config.address, &nodes) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": clash })),
+            )
+                .into_response();
+        }
+    }
 
     // The record of this apply names the manifest's workloads and, when
     // there is just one, its namespace (#685), and every policy it writes

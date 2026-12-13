@@ -3699,6 +3699,7 @@ fn start_address_loops(node: &WiredNode, index: u8) -> AddressNode {
         interface: "fake0".into(),
         address: format!("192.168.77.{index}").parse().unwrap(),
         prefix: 24,
+        managed: false,
     }]));
     let link = HttpLeaderLink::new(
         reliaburger::cluster::ClusterHttp::plaintext()

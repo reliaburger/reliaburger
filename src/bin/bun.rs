@@ -2657,6 +2657,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     shutdown.clone(),
                 )
             };
+            agent.set_address_handover(handover.clone());
             address_handover = Some(handover);
         }
         service_endpoints.ingress_http = Some(format!("http://{}", bound.http_addr));

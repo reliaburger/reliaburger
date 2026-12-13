@@ -134,7 +134,11 @@ fn choose(
             reasons.insert(node.clone(), "no recent renewal".to_string());
             continue;
         }
-        match contact.report.ineligible_for(&record.network) {
+        let reason = contact
+            .report
+            .ineligible_for(&record.network)
+            .or_else(|| contacts.backing_off(node, now));
+        match reason {
             Some(reason) => {
                 reasons.insert(node.clone(), reason);
             }
@@ -228,6 +232,10 @@ mod tests {
 
     fn holder(addresses: &FailoverAddresses) -> Option<NodeId> {
         addresses.records[&name()].holder.clone()
+    }
+
+    fn contacts_with(start: Instant, nodes: &[&str]) -> AddressContacts {
+        contacts(start, nodes)
     }
 
     /// A leader `n1` whose term began at `start`, with `nodes` renewing at
@@ -500,6 +508,29 @@ mod tests {
             panic!("expected no eligible node");
         };
         assert_eq!(reasons[&node("n2")], "no interface on 192.168.1.50/24");
+    }
+
+    /// A node that keeps failing to take the address (a probe or `ip`
+    /// that fails) waits, so a healthy node gets it; with nobody else, the
+    /// reason says so.
+    #[test]
+    fn a_node_that_failed_to_take_the_address_waits_for_a_healthy_one() {
+        let start = Instant::now();
+        let mut contacts = contacts(start, &["n1", "n2", "n3"]);
+        contacts.record_failure(&node("n2"), "probe failed: timed out".into(), start);
+        let mut addresses = declared();
+        step(&mut addresses, &contacts, &node("n1"), start, 0);
+        assert_eq!(holder(&addresses), Some(node("n3")));
+
+        let mut alone = contacts_with(start, &["n2"]);
+        alone.record_failure(&node("n2"), "probe failed: timed out".into(), start);
+        let record = &declared().records[&name()];
+        let Some(Unheld::NoEligibleNode(reasons)) =
+            why_unheld(record, &alone, &node("n1"), start, 0)
+        else {
+            panic!("expected no eligible node");
+        };
+        assert!(reasons[&node("n2")].contains("probe failed"), "{reasons:?}");
     }
 
     #[test]

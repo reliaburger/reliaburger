@@ -11,7 +11,7 @@
 //! remembers when the term began.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::meat::NodeId;
 
@@ -26,12 +26,31 @@ pub struct Contact {
     pub report: HolderReport,
 }
 
+/// The shortest wait after a node failed to take an address; it doubles
+/// with each failure in a row, up to [`MAX_FAILURE_BACKOFF`].
+pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
+
+/// The longest a node waits after failing to take an address.
+pub const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(300);
+
+/// A node's failures to take an address, in a row.
+#[derive(Debug, Clone)]
+struct Failures {
+    count: u32,
+    last: Instant,
+    detail: String,
+}
+
 /// The leader's record of renewals in its current term.
 #[derive(Debug, Default)]
 pub struct AddressContacts {
     term: Option<u64>,
     leader_since: Option<Instant>,
     nodes: BTreeMap<NodeId, Contact>,
+    /// Nodes that gave an address back because they couldn't take it
+    /// (a probe or `ip` that failed). Each waits before it's offered one
+    /// again, longer each time, so a healthy node gets the address.
+    failures: BTreeMap<NodeId, Failures>,
 }
 
 impl AddressContacts {
@@ -47,6 +66,7 @@ impl AddressContacts {
             self.term = Some(term);
             self.leader_since = Some(now);
             self.nodes.clear();
+            self.failures.clear();
         }
     }
 
@@ -74,6 +94,40 @@ impl AddressContacts {
         if let Some(contact) = self.nodes.get_mut(node) {
             contact.report.unready = Some(reason);
         }
+    }
+
+    /// `node` gave an address back because it couldn't take it. A failure
+    /// long after the last one starts the count again.
+    pub fn record_failure(&mut self, node: &NodeId, detail: String, now: Instant) {
+        let failures = self.failures.entry(node.clone()).or_insert(Failures {
+            count: 0,
+            last: now,
+            detail: String::new(),
+        });
+        if now.saturating_duration_since(failures.last) > MAX_FAILURE_BACKOFF * 2 {
+            failures.count = 0;
+        }
+        failures.count = failures.count.saturating_add(1);
+        failures.last = now;
+        failures.detail = detail;
+    }
+
+    /// Why `node` isn't offered an address yet, if it failed to take one
+    /// recently.
+    pub fn backing_off(&self, node: &NodeId, now: Instant) -> Option<String> {
+        let failures = self.failures.get(node)?;
+        let wait = FAILURE_BACKOFF
+            .saturating_mul(1u32 << failures.count.saturating_sub(1).min(16))
+            .min(MAX_FAILURE_BACKOFF);
+        let until = failures.last + wait;
+        (now < until).then(|| {
+            format!(
+                "failed to take it {} time(s) in a row ({}); offered again in {} s",
+                failures.count,
+                failures.detail,
+                until.saturating_duration_since(now).as_secs().max(1)
+            )
+        })
     }
 
     /// The latest moment the leader may count as having answered `node`:
@@ -126,6 +180,30 @@ mod tests {
         // Its next renewal says what it is now.
         contacts.record(node, HolderReport::default(), start);
         assert_eq!(contacts.nodes().next().unwrap().1.report.unready, None);
+    }
+
+    #[test]
+    fn a_node_that_keeps_failing_waits_longer_each_time() {
+        let start = Instant::now();
+        let mut contacts = AddressContacts::new();
+        contacts.observe_term(1, start);
+        let node = NodeId("n1".into());
+        assert_eq!(contacts.backing_off(&node, start), None);
+        contacts.record_failure(&node, "probe failed".into(), start);
+        assert!(contacts.backing_off(&node, start).is_some());
+        assert_eq!(contacts.backing_off(&node, start + FAILURE_BACKOFF), None);
+        // A second failure in a row: twice as long.
+        let again = start + FAILURE_BACKOFF;
+        contacts.record_failure(&node, "probe failed".into(), again);
+        let reason = contacts
+            .backing_off(&node, again + FAILURE_BACKOFF)
+            .unwrap();
+        assert!(reason.contains("2 time(s) in a row"), "{reason}");
+        assert!(reason.contains("probe failed"), "{reason}");
+        assert_eq!(
+            contacts.backing_off(&node, again + FAILURE_BACKOFF * 2),
+            None
+        );
     }
 
     #[test]

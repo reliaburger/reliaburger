@@ -152,11 +152,13 @@ pub(super) async fn address_release_handler(
         request.reason,
         ReleaseReason::Moved | ReleaseReason::Removed | ReleaseReason::Expired
     ) {
-        council
-            .address_contacts()
-            .lock()
-            .await
-            .mark_unready(&node, request.reason.to_string());
+        let mut contacts = council.address_contacts().lock().await;
+        contacts.mark_unready(&node, request.reason.to_string());
+        // A node that couldn't take the address (a probe or `ip` that
+        // failed) waits before it's offered one again, longer each time.
+        if let ReleaseReason::Unhealthy { detail } = &request.reason {
+            contacts.record_failure(&node, detail.clone(), std::time::Instant::now());
+        }
     }
     let change = AddressChange::Release {
         name: request.name,
