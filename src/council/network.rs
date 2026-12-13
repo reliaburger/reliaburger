@@ -964,7 +964,12 @@ async fn handle_raft_frame<S: AsyncWrite + Unpin>(
             // slow), close this one unanswered rather than queue another
             // copy of the batch inside Raft (#2888). The leader sends it
             // again.
-            let Some(slot) = appends.try_enter() else {
+            let slot = if req.entries.is_empty() {
+                appends.try_enter_heartbeat()
+            } else {
+                appends.try_enter()
+            };
+            let Some(slot) = slot else {
                 return false;
             };
             match append_in_slot(raft, req, slot).await {
@@ -3906,9 +3911,24 @@ mod tests {
             Held,
         }
 
+        /// Leader 1's heartbeat: an append with no entries.
+        fn heartbeat_frame() -> Vec<u8> {
+            let request = AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(100, 1),
+                prev_log_id: Some(LogId::new(CommittedLeaderId::new(0, 0), 0)),
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            serde_json::to_vec(&envelope_of(RaftRpc::AppendEntries(request))).unwrap()
+        }
+
         async fn send_append(address: SocketAddr, patience: Duration) -> Fate {
+            send_frame(address, append_frame(), patience).await
+        }
+
+        async fn send_frame(address: SocketAddr, frame: Vec<u8>, patience: Duration) -> Fate {
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            write_frame(&mut stream, &append_frame()).await.unwrap();
+            write_frame(&mut stream, &frame).await.unwrap();
             let mut length = [0u8; 4];
             match tokio::time::timeout(patience, stream.read_exact(&mut length)).await {
                 Ok(Ok(_)) => Fate::Answered,
@@ -3954,6 +3974,149 @@ mod tests {
                 send_append(address, Duration::from_secs(10)).await,
                 Fate::Answered
             );
+            shutdown.cancel();
+        }
+
+        /// A heartbeat isn't turned away just because batches fill the
+        /// gate: it carries no entries, so queueing it costs next to
+        /// nothing, and it's what tells a follower stuck on a write that
+        /// the leader is still there once the write lands. On the VM, a
+        /// follower that turned heartbeats away along with batches started
+        /// an election and bumped the term (#2888).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_full_of_batches_still_takes_a_heartbeat() {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (_node, address) = stuck_follower(&shutdown).await;
+            let first = tokio::spawn(send_append(address, Duration::from_secs(30)));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Fill the gate with batches, and one more that's turned away.
+            let mut batches = Vec::new();
+            for _ in 0..crate::council::append_gate::APPENDS_IN_RAFT {
+                batches.push(tokio::spawn(send_append(address, Duration::from_secs(1))));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let heartbeat = send_frame(address, heartbeat_frame(), Duration::from_secs(1)).await;
+            assert_eq!(
+                heartbeat,
+                Fate::Held,
+                "a heartbeat must wait for Raft, not be turned away"
+            );
+            let fates: Vec<Fate> = futures_util::future::join_all(batches)
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                fates.contains(&Fate::Refused),
+                "the batches past the gate's limit must still be turned away: {fates:?}"
+            );
+            assert_eq!(first.await.unwrap(), Fate::Answered);
+            shutdown.cancel();
+        }
+
+        /// A council member serving Raft in plaintext on a loopback port.
+        async fn serving_member(
+            id: u64,
+            store: MemLogStore,
+            shutdown: &tokio_util::sync::CancellationToken,
+        ) -> (CouncilNode, CouncilNodeInfo) {
+            let node = CouncilNode::new(
+                id,
+                CouncilConfig::default(),
+                TcpRaftNetworkFactory::new(id),
+                store,
+                CouncilStateMachine::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = CouncilNodeInfo {
+                addr: listener.local_addr().unwrap(),
+                name: format!("n{id}"),
+            };
+            let raft = node.raft().clone();
+            let serving = shutdown.clone();
+            tokio::spawn(async move {
+                serve_raft_rpc(listener, raft, serving, None, RecoveryFence::serving(0)).await;
+            });
+            (node, info)
+        }
+
+        /// The leader's term and who each node thinks leads, copied out of
+        /// the metrics in one statement each.
+        fn terms_and_leaders(nodes: &[&CouncilNode]) -> Vec<(u64, Option<u64>)> {
+            nodes
+                .iter()
+                .map(|node| {
+                    let metrics = node.metrics();
+                    let view = metrics.borrow();
+                    (view.current_term, view.current_leader)
+                })
+                .collect()
+        }
+
+        /// The gate turns away the leader's heartbeats too, since they're
+        /// appends with no entries. A follower that hears nothing for an
+        /// election timeout starts an election, and without pre-vote its
+        /// higher term unseats a healthy leader. This pins that a follower
+        /// whose appends are being turned away, while its log writes take
+        /// longer than the election timeout, never bumps the term (#2888).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_turning_appends_away_starts_no_election() {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (leader, leader_info) = serving_member(1, MemLogStore::new(), &shutdown).await;
+            let slow = MemLogStore::new();
+            let (follower, follower_info) = serving_member(2, slow.clone(), &shutdown).await;
+            leader
+                .initialize([(1, leader_info)].into_iter().collect())
+                .await
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while terms_and_leaders(&[&leader])[0].1 != Some(1) {
+                assert!(Instant::now() < deadline, "node 1 never led");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            leader.add_learner(2, follower_info).await.unwrap();
+            leader
+                .change_membership([1, 2].into_iter().collect())
+                .await
+                .unwrap();
+            let settled = terms_and_leaders(&[&leader, &follower]);
+            let term = settled[0].0;
+            assert_eq!(settled, vec![(term, Some(1)), (term, Some(1))]);
+
+            // Each entry now takes 1.5 s to write, longer than the 1-2 s
+            // election timeout, and the leader keeps writing, so the
+            // follower's Raft stays busy and the gate turns appends away.
+            slow.slow_entry_writes(Duration::from_millis(1500));
+            let writer = {
+                let leader = leader.raft().clone();
+                tokio::spawn(async move {
+                    for index in 0..40 {
+                        let request = RaftRequest::ConfigSet {
+                            key: format!("k{index}"),
+                            value: "v".into(),
+                        };
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            leader.client_write(request),
+                        )
+                        .await;
+                    }
+                })
+            };
+            let watched = Instant::now();
+            while watched.elapsed() < Duration::from_secs(10) {
+                assert_eq!(
+                    terms_and_leaders(&[&leader, &follower]),
+                    vec![(term, Some(1)), (term, Some(1))],
+                    "the term or the leader moved {:?} into the stall",
+                    watched.elapsed()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            writer.abort();
             shutdown.cancel();
         }
     }

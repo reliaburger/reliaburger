@@ -21,6 +21,12 @@
 //! at most `LOG_READ_BUDGET_BYTES` (4 MiB) each is a bound a 2 GiB node can
 //! afford; hundreds weren't.
 //!
+//! Heartbeats (appends with no entries) have [`HEARTBEATS_IN_RAFT`] slots
+//! of their own, so batches can't crowd them out. One costs a few hundred
+//! bytes, and it's what tells a follower whose write has just landed that
+//! the leader is still there. On the VM, a follower that turned heartbeats
+//! away along with batches started an election and bumped the term.
+//!
 //! The server closes any other append at once, unanswered. The leader reads
 //! that as an unreachable peer, backs off briefly and sends again, which is
 //! what it does for a peer that's down: nothing is lost, because the
@@ -40,12 +46,17 @@ use super::types::TypeConfig;
 /// written and up to three waiting behind it.
 pub const APPENDS_IN_RAFT: usize = 4;
 
+/// How many heartbeats one follower lets into Raft at once, beside the
+/// batches.
+pub const HEARTBEATS_IN_RAFT: usize = 2;
+
 /// The follower's limit on AppendEntries inside Raft. Cheap to clone; every
 /// clone shares the same limit, so one gate serves all of a listener's
 /// connections.
 #[derive(Debug, Clone)]
 pub struct AppendGate {
     slots: Arc<Semaphore>,
+    heartbeats: Arc<Semaphore>,
     /// Appends turned away since the last one let in, for the log line
     /// that reports them.
     refused: Arc<AtomicU64>,
@@ -68,15 +79,27 @@ impl AppendGate {
     pub fn new(limit: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(limit)),
+            heartbeats: Arc::new(Semaphore::new(HEARTBEATS_IN_RAFT)),
             refused: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// A slot for one more append, or `None` when Raft already holds the
-    /// limit. The first append let in after some were refused reports how
-    /// many on stderr: one line per stall, not one per retry.
+    /// A slot for one more append carrying entries, or `None` when Raft
+    /// already holds the limit. The first append let in after some were
+    /// refused reports how many on stderr: one line per stall, not one per
+    /// retry.
     pub fn try_enter(&self) -> Option<AppendSlot> {
-        match self.slots.clone().try_acquire_owned() {
+        self.enter(&self.slots)
+    }
+
+    /// A slot for one more heartbeat (an append with no entries), from the
+    /// heartbeats' own [`HEARTBEATS_IN_RAFT`].
+    pub fn try_enter_heartbeat(&self) -> Option<AppendSlot> {
+        self.enter(&self.heartbeats)
+    }
+
+    fn enter(&self, slots: &Arc<Semaphore>) -> Option<AppendSlot> {
+        match slots.clone().try_acquire_owned() {
             Ok(permit) => {
                 let refused = self.refused.swap(0, Ordering::Relaxed);
                 if refused > 0 {
@@ -147,6 +170,18 @@ mod tests {
         let _second = other.try_enter();
         assert!(gate.try_enter().is_none());
         assert!(other.try_enter().is_none());
+    }
+
+    #[test]
+    fn heartbeats_have_slots_of_their_own() {
+        let gate = AppendGate::new(1);
+        let _batch = gate.try_enter();
+        assert!(gate.try_enter().is_none());
+        let heartbeats: Vec<_> = (0..HEARTBEATS_IN_RAFT)
+            .map(|_| gate.try_enter_heartbeat())
+            .collect();
+        assert!(heartbeats.iter().all(Option::is_some));
+        assert!(gate.try_enter_heartbeat().is_none());
     }
 
     #[test]
