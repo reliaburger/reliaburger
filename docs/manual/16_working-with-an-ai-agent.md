@@ -1183,8 +1183,9 @@ Setup keeps to a few rules, and each one has a test:
   alone: the status is `unreadable` and the `note` holds the
   entry to paste in by hand.
 - **Your entry stays yours.** A `reliaburger` entry that isn't exactly the
-  one setup writes is reported as a `conflict` and left alone. `--force`
-  replaces it, or with `--remove`, takes it out.
+  one setup writes is reported as a `conflict` and left alone, and so is one
+  that starts a `relish` at another path, unless that path leads to this
+  same `relish`. `--force` replaces it, or with `--remove`, takes it out.
 - **Running it twice changes nothing.** The second time every status is
   `unchanged`.
 - **No entry approves anything.** There's no `trust` flag, no auto-approve

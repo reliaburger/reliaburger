@@ -1007,8 +1007,9 @@ comments too. A YAML or JSON file with comments (VS Code allows them in
 alone: the status is <code>unreadable</code> and the <code>note</code> holds the
 entry to paste in by hand.</li>
 <li><strong>Your entry stays yours.</strong> A <code>reliaburger</code> entry that isn't exactly the
-one setup writes is reported as a <code>conflict</code> and left alone. <code>--force</code>
-replaces it, or with <code>--remove</code>, takes it out.</li>
+one setup writes is reported as a <code>conflict</code> and left alone, and so is one
+that starts a <code>relish</code> at another path, unless that path leads to this
+same <code>relish</code>. <code>--force</code> replaces it, or with <code>--remove</code>, takes it out.</li>
 <li><strong>Running it twice changes nothing.</strong> The second time every status is
 <code>unchanged</code>.</li>
 <li><strong>No entry approves anything.</strong> There's no <code>trust</code> flag, no auto-approve

@@ -48,9 +48,7 @@ impl Launcher {
     /// The running `relish`, and `RELIABURGER_HOME` when it's set. Falls
     /// back to a bare `relish` when the executable's path can't be found.
     pub fn current() -> Launcher {
-        let command = std::env::current_exe()
-            .ok()
-            .and_then(|path| std::path::absolute(path).ok())
+        let command = crate::relish::install::launch_path()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| command_and_args().0.to_string());
         let env = std::env::var_os(HOME_VARIABLE)
@@ -337,13 +335,24 @@ impl Client {
     }
 
     /// Whether `value` is an entry setup writes for this agent, in either
-    /// mode and from any `relish`, so switching between `relish mcp` and
-    /// `relish mcp --propose`, or to a `relish` installed elsewhere,
-    /// replaces setup's own entry without `--force`.
-    pub fn is_own(self, value: &Value) -> bool {
+    /// mode, so switching between `relish mcp` and `relish mcp --propose`
+    /// replaces setup's own entry without `--force`. Its `relish` is a bare
+    /// `relish`, as setup used to write, or `current`'s, by that path or
+    /// another naming the same file; a `relish` elsewhere is someone's
+    /// (#2938).
+    pub fn is_own(self, value: &Value, current: &Launcher) -> bool {
         let Some(relish) = Launcher::of_entry(value) else {
             return false;
         };
+        let ours = relish.command == command_and_args().0
+            || relish.command == current.command
+            || crate::relish::install::same_file(
+                Path::new(&relish.command),
+                Path::new(&current.command),
+            );
+        if !ours {
+            return false;
+        }
         value
             .get("args")
             .and_then(Mode::of_args)
@@ -478,7 +487,7 @@ mod tests {
                 Some(&json!({"RELIABURGER_HOME": "/srv/rb"})),
                 "{client:?}: {entry}"
             );
-            assert!(client.is_own(&entry), "{client:?}");
+            assert!(client.is_own(&entry, &moved), "{client:?}");
         }
         for client in [
             Client::Codex,
@@ -540,24 +549,39 @@ mod tests {
             env: BTreeMap::new(),
         };
         for client in Client::ALL {
-            assert!(client.is_own(&client.entry(&relish())), "{client:?}");
-            assert!(client.is_own(&client.entry(&bare)), "{client:?}");
             assert!(
-                client.is_own(&client.entry_for(&propose, &relish())),
+                client.is_own(&client.entry(&relish()), &relish()),
+                "{client:?}"
+            );
+            assert!(client.is_own(&client.entry(&bare), &relish()), "{client:?}");
+            assert!(
+                client.is_own(&client.entry_for(&propose, &relish()), &relish()),
                 "{client:?}"
             );
             let mut edited = client.entry_for(&propose, &relish());
             edited["args"] = json!(["mcp", "--propose"]);
-            assert!(!client.is_own(&edited), "{client:?}: {edited}");
+            assert!(!client.is_own(&edited, &relish()), "{client:?}: {edited}");
             let mut extra = client.entry(&relish());
             extra["env"] = json!({"RELIABURGER_TOKEN": "rbrg_someone"});
-            assert!(!client.is_own(&extra), "{client:?}: {extra}");
-            assert!(!client.is_own(&json!({"command": "other-mcp"})));
+            assert!(!client.is_own(&extra, &relish()), "{client:?}: {extra}");
+            assert!(!client.is_own(&json!({"command": "other-mcp"}), &relish()));
             let other = Launcher {
                 command: "/usr/bin/other-mcp".to_string(),
                 env: BTreeMap::new(),
             };
-            assert!(!client.is_own(&client.entry(&other)), "{client:?}");
+            assert!(
+                !client.is_own(&client.entry(&other), &relish()),
+                "{client:?}"
+            );
+            // A `relish` somewhere else is someone's (#2938).
+            let elsewhere = Launcher {
+                command: "/opt/x/relish".to_string(),
+                env: BTreeMap::new(),
+            };
+            assert!(
+                !client.is_own(&client.entry(&elsewhere), &relish()),
+                "{client:?}"
+            );
         }
     }
 

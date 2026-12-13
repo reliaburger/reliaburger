@@ -6562,7 +6562,16 @@ manifest as one run. `relish agent setup` wrote a bare `relish` into every
 agent's config, which an editor started from the Dock can't find on its
 `PATH`; it now writes the running binary's absolute path, plus
 `RELIABURGER_HOME` when that's set, and still recognises its old entries as
-its own, so a rerun replaces them without `--force`.
+its own, so a rerun replaces them without `--force`. Review of #2938 found
+two edges. On Linux, `std::env::current_exe()` reads `/proc/self/exe`, which
+the kernel has already resolved through every symlink, so a Homebrew or
+cargo `relish` would pin a versioned file that the next upgrade deletes.
+Setup now writes the `relish` that `PATH` finds when that's the same file,
+which `std::fs::canonicalize` on both paths decides, and the running
+binary's path otherwise. And setup claimed any entry whose command was named
+`relish`, at any path, so a hand-written `/opt/x/relish mcp` was replaced
+without `--force`. It now claims a bare `relish`, its old entries, and an
+entry that starts this same file; any other `relish` is someone's.
 
 The last fix is about a lock. The removal said it deleted the cluster's
 state directory, and left the directory with an empty `operation.lock` in
@@ -11442,8 +11451,8 @@ asked for `--propose`. Calling that a `conflict` would make everyone who
 upgrades type `--force`. So `Client::is_own` reads the entry's `args`, turns
 them back into a `Mode` if they're one of ours, rebuilds the entry for that
 mode and compares the whole thing. If it matches, it's setup's own, from
-another run, and gets replaced without `--force`. A hand-added `env` key or
-an absolute path to `relish` still makes it yours.
+another run, and gets replaced without `--force`. A hand-added `env` key, or
+a path to some other `relish`, still makes it yours.
 
 The token warnings came across too, but they had to change shape. `relish
 mcp` prints them on stderr, where an MCP client usually swallows them. Setup

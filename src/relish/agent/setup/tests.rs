@@ -469,6 +469,36 @@ fn an_entry_with_a_bare_relish_is_replaced_by_this_relishs_path() {
     );
 }
 
+/// A hand-written entry for a `relish` somewhere else is someone's, even
+/// shaped exactly as setup writes it: setup leaves it unless `--force`. One
+/// that starts this same `relish` through another path, such as a link on
+/// `PATH`, is setup's own (#2938).
+#[test]
+fn only_an_entry_that_starts_this_relish_is_setups_own() {
+    let mut home = TestHome::new();
+    let entry = |command: &str| {
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"reliaburger\": {{\n      \"type\": \"stdio\",\n      \
+             \"command\": \"{command}\",\n      \"args\": [\"mcp\"],\n      \"env\": {{}}\n    }}\n  }}\n}}\n"
+        )
+    };
+    let theirs = entry("/opt/x/relish");
+    home.write(".claude.json", &theirs);
+    let answer = run_in(&home, "claude-code --yes", None);
+    assert_eq!(statuses(&answer)[0].2, "conflict");
+    assert_eq!(home.read(".claude.json"), theirs);
+
+    let installed = home.path("store/bin/relish");
+    home.write("store/bin/relish", "#!/bin/sh\n");
+    std::fs::create_dir_all(home.path("local/bin")).unwrap();
+    std::os::unix::fs::symlink(&installed, home.path("local/bin/relish")).unwrap();
+    home.home.relish.command = installed.to_string_lossy().into_owned();
+    let linked = home.path("local/bin/relish");
+    home.write(".claude.json", &entry(&linked.to_string_lossy()));
+    let answer = run_in(&home, "claude-code --yes", None);
+    assert_eq!(statuses(&answer)[0].2, "replace");
+}
+
 #[test]
 fn finding_no_agent_says_how_to_name_one() {
     let home = TestHome::new();

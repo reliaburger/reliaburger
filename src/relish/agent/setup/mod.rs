@@ -467,7 +467,7 @@ fn plan_server(client: Client, home: &Home, mode: &Mode, action: Action, force: 
         Some(value) if value == ours => Existing::Same,
         // Setup's own entry for the other mode (or another namespace):
         // switching to or from --propose replaces it without --force.
-        Some(value) if client.is_own(&value) => Existing::Own,
+        Some(value) if client.is_own(&value, &home.relish) => Existing::Own,
         Some(_) => Existing::Different,
     };
     let status = match (action, existing, force) {

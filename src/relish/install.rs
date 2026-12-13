@@ -31,6 +31,38 @@ fn invocation_for(executable: &Path, path: Option<&OsStr>) -> String {
     }
 }
 
+/// The absolute path an agent's config should start the running `relish`
+/// by, or `None` when the executable can't be found: the first `relish` on
+/// `PATH` when that's this same file, the executable's own path otherwise.
+///
+/// On Linux `current_exe` reads `/proc/self/exe`, which has every symlink
+/// resolved, so a Homebrew or cargo `relish` would pin a versioned file
+/// that the next upgrade deletes (#2938).
+pub fn launch_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    Some(launch_path_for(
+        &executable,
+        std::env::var_os("PATH").as_deref(),
+    ))
+}
+
+fn launch_path_for(executable: &Path, path: Option<&OsStr>) -> PathBuf {
+    let running = std::fs::canonicalize(executable).ok();
+    let found = path.and_then(|path| first_on_path(path, "relish"));
+    match found {
+        Some(found) if running.is_some() && std::fs::canonicalize(&found).ok() == running => found,
+        _ => std::path::absolute(executable).unwrap_or_else(|_| executable.to_path_buf()),
+    }
+}
+
+/// Whether two paths name the same file once every symlink is resolved.
+pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 /// The first executable file called `name` in a `PATH`-style list, the way a
 /// shell's command lookup finds it.
 fn first_on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
@@ -82,6 +114,30 @@ mod tests {
 
     fn joined(directories: &[&Path]) -> std::ffi::OsString {
         std::env::join_paths(directories).unwrap()
+    }
+
+    /// On Linux `current_exe` resolves symlinks, so a Homebrew or cargo
+    /// `relish` names a versioned file the next upgrade deletes. An agent's
+    /// config names the `relish` on `PATH` instead when that's this same
+    /// file, and the running one otherwise (#2938).
+    #[test]
+    fn an_agent_starts_the_relish_on_path_when_it_is_this_one() {
+        let root = tempfile::tempdir().unwrap();
+        let versioned = root.path().join("Cellar/relish/0.4.0/bin/relish");
+        let linked = root.path().join("bin");
+        executable(&versioned);
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&versioned, linked.join("relish")).unwrap();
+        let path = joined(&[Path::new("/nonexistent"), &linked]);
+        assert_eq!(
+            launch_path_for(&versioned, Some(&path)),
+            linked.join("relish")
+        );
+        assert_eq!(launch_path_for(&versioned, None), versioned);
+        let other = root.path().join("other");
+        executable(&other.join("relish"));
+        let path = joined(&[&other, &linked]);
+        assert_eq!(launch_path_for(&versioned, Some(&path)), versioned);
     }
 
     #[test]
