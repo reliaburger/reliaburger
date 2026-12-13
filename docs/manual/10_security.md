@@ -705,7 +705,8 @@ The cluster checks a policy when you apply it, and refuses one that:
 - has a name that isn't a lowercase DNS label;
 - has an empty `deny` or `match`, or one over 1024 bytes, or a `message` over
   512 bytes;
-- isn't valid CEL;
+- isn't valid CEL, which includes a chain of more than 96 operators such as
+  `1 + 1 + 1 + …`;
 - nests brackets and `? :` conditionals more than 32 deep;
 - nests `all`, `exists`, `exists_one`, `map` or `filter` more than two deep
   (`app.args.all(a, app.args.exists_one(b, a == b))` is as deep as it goes),

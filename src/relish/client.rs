@@ -2406,7 +2406,7 @@ impl BunClient {
                 .map_err(|_| RelishError::WebSocket("bad token".to_string()))?;
             request.headers_mut().insert("Authorization", value);
         }
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring().install_default();
         let connector = self
             .websocket_tls
             .clone()
@@ -5919,17 +5919,16 @@ mod tests {
                 }
             }),
         );
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            chain.into_iter().map(CertificateDer::from).collect(),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-        )
-        .unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls_provider::ring()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    chain.into_iter().map(CertificateDer::from).collect(),
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+                )
+                .unwrap();
         let addr = spawn_tls_router(Arc::new(config), router, shutdown).await;
         (addr, captured)
     }

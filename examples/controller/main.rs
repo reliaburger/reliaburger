@@ -285,7 +285,10 @@ impl Api {
     /// A client for `settings.endpoint`, presenting `settings.token`.
     pub fn new(settings: Settings) -> Result<Self, String> {
         // reqwest is built without a default TLS crypto provider, so pick
-        // one. A second call finds it installed, which is fine.
+        // one. A second call finds it installed, which is fine. rustls
+        // deprecated ring's provider for lacking post-quantum key exchange;
+        // the controller uses ring because Reliaburger does.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
         if let Some(pem) = &settings.ca_cert {

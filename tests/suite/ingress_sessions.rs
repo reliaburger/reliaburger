@@ -35,7 +35,7 @@ async fn ingress_reconnections_use_full_handshakes_for_current_certificate_valid
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            reliaburger::tls_provider::ring(),
         ))
         .with_protocol_versions(&[version])
         .unwrap()

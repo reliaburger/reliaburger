@@ -610,7 +610,10 @@ Here's what the check found, in `cel` 0.15:
   would disagree about the depth. Each of those inputs is invalid CEL anyway.
   No policy we've seen nests more than three. Operator chains, `1+1+1+…`, parse
   as deep as they're long without a bracket, but 1,024 bytes hold about 500
-  of them, which needs under 1 MiB. `Cargo.toml` builds `cel` and
+  of them, which needs under 1 MiB. Since `cel` 0.15.1 the parser refuses
+  more than 96 nested operators itself, as cel-go does, so a chain that long
+  is now invalid CEL. `&&` chains and prefix operators such as `!` aren't
+  counted. `Cargo.toml` builds `cel` and
   `antlr4rust` optimised in debug builds too, so tests and debug nodes use
   the stack a release does.
 - **The calls.** `Env::stdlib()` plus the strings extension, `env.compile` to
