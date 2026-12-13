@@ -443,16 +443,22 @@ mod linux {
         Ok(output.stdout)
     }
 
+    /// The interface's MAC, as the kernel reports it in this thread's
+    /// network namespace. Not `/sys/class/net`: sysfs shows the namespace
+    /// it was mounted in, so a Bun in a namespace of its own would announce
+    /// the address at another interface's MAC (the bridge test found it).
     fn mac_of(interface: &str) -> Result<Mac, LayerError> {
-        let path = format!("/sys/class/net/{interface}/address");
-        let text = std::fs::read_to_string(&path).map_err(|source| LayerError::Socket {
-            operation: "read the interface's MAC",
-            source,
-        })?;
-        frame::parse_mac(&text).ok_or_else(|| LayerError::Command {
-            command: path,
-            detail: format!("not a MAC: {}", text.trim()),
-        })
+        let json = run_ip(&["-j", "link", "show", "dev", interface])?;
+        let invalid = |detail: String| LayerError::Command {
+            command: format!("ip -j link show dev {interface}"),
+            detail,
+        };
+        let links: serde_json::Value =
+            serde_json::from_slice(&json).map_err(|error| invalid(error.to_string()))?;
+        let text = links[0]["address"]
+            .as_str()
+            .ok_or_else(|| invalid("no address".into()))?;
+        frame::parse_mac(text).ok_or_else(|| invalid(format!("not a MAC: {text}")))
     }
 
     /// A raw `AF_PACKET` socket bound to one interface and one EtherType.
