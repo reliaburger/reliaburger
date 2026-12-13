@@ -3,6 +3,7 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 import job_soak as jobs
@@ -47,14 +48,18 @@ class Counters(unittest.TestCase):
 
 
 class FakeAPI:
-    def __init__(self): self.posts=[]; self.runs={}; self.lost=False
+    def __init__(self): self.posts=[]; self.runs={}; self.lost=False; self.admitting=threading.Lock()
     def request(self, method, path, body=None):
         if method=="POST" and path=="/v1/jobs/runs":
-            self.posts.append(copy.deepcopy(body))
-            key=(body["name"],body["request_id"])
-            identity=self.runs.setdefault(key,len(self.runs)+1)
-            if self.lost:
-                self.lost=False; raise jobs.Unavailable("reply lost after commit")
+            # Campaign.step admits its runs from six threads. Unlocked, two of
+            # them could read the same len(self.runs) and get one identity,
+            # and the run a test faulted was then another (#2744).
+            with self.admitting:
+                self.posts.append(copy.deepcopy(body))
+                key=(body["name"],body["request_id"])
+                identity=self.runs.setdefault(key,len(self.runs)+1)
+                if self.lost:
+                    self.lost=False; raise jobs.Unavailable("reply lost after commit")
             return {"batch_id":identity}
         raise AssertionError((method,path))
 
