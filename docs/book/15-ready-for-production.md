@@ -2847,6 +2847,18 @@ runtime runs. The three membership cases deploy nothing at all. The
 placement case does need a label on some node, or it reports "unknown", so
 node 1 carries one.
 
+The first run against a published release was v0.3.6, on both
+architectures: the one-node lane passed its exec-app steps, and the three
+nodes passed all 25 cases that apply, with none of the required ones
+skipped. That was the evidence the row was waiting for, so the process
+runtime is Ready, with its restrictions said plainly: no isolation, by
+design; foreground processes only; no images. The record also says what the
+gate doesn't cover. Sixteen cases need a container runtime (volumes, config
+files, `allow_from`, ingress routes, workload certificates), so the profile
+skips them on this runtime, and the row says those features are tested only
+on containers. Ready is a statement about what the gate ran, not about
+everything the runtime might do.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
