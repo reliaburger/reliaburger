@@ -50,7 +50,7 @@ impl Node {
         wait_for_relish_output(
             &mut bun,
             &["--endpoint", &endpoint, "apps", "--instances"],
-            "running",
+            "ready",
         );
         Node {
             root,

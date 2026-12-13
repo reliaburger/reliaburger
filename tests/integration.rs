@@ -296,7 +296,9 @@ async fn tui_fetches_renders_and_navigates_real_api_data() {
         namespace: "default".into(),
         tab: DetailTab::Instances,
     });
-    assert!(render_to_string(&app, 120, 40).contains("running"));
+    // The instance view names the health phase (#634): a running worker
+    // with no check is ready.
+    assert!(render_to_string(&app, 120, 40).contains("ready"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
