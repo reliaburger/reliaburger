@@ -1545,6 +1545,13 @@ module if the image leaves it out, at a higher priority than any swap file. In t
 down with reserved huge pages to 14.7 GB, the build was killed at 14.3 GB without it, just
 as in CI, and passed with it in 4 minutes 39 seconds, with 1.7 GB in zram at the peak.
 
+Zram later earned a second job. The coverage run keeps one profile file per test process, so
+its disk use grows with both the code and the tests, and on the 0.4.0 train (12 December 2026)
+it left 8.6 GiB of `/` free on a runner whose swap file sat there, under the 10 GiB floor the
+job asserts. Five of the gigabytes it used were that swap file. So the coverage job now asks
+`give-swap` for zram by name (`give-swap 8388608 zram`) on every runner without a separate
+`/mnt`, and spends memory it was going to page anyway instead of disk it might run out of.
+
 Coverage finds unvisited code. It does not tell us whether an assertion is useful, whether a
 webhook test accidentally exercised startup, or whether a five-second performance limit is
 portable. The audit found all three in a suite with lots of coverage. Read the uncovered

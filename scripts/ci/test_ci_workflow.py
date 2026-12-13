@@ -1360,11 +1360,13 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         # A swap file on / once spent 5 GB of a disk that ran out (run
         # 44293229949), so the step kept to /mnt. On 24.04 /mnt is on /,
         # which left 3 GiB of swap, and the job lost its runner four times
-        # on 3 Dec 2026 with / still 34 GB free (#2622). Now /mnt when it
-        # is separate, else /; give-swap uses zram on device-mapper.
+        # on 3 Dec 2026 with / still 34 GB free (#2622). Back on /, the
+        # 0.4.0 train's tests left 8.6 GiB of it, under the headroom floor
+        # (12 Dec 2026). Now /mnt when it is separate, else zram.
         self.assertIn("if mountpoint -q /mnt; then", self.steps[swap])
         self.assertIn("scripts/ci/give-swap 8388608 /mnt", self.steps[swap])
-        self.assertIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
+        self.assertIn("scripts/ci/give-swap 8388608 zram\n", self.steps[swap])
+        self.assertNotIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
 
     def test_headroom_is_watched_from_before_the_run_and_reported_and_kept_after_it(self):
         watch = self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')
