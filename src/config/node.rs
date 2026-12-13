@@ -1091,14 +1091,6 @@ impl NodeProfile {
         }
     }
 
-    /// Buffered metric rows that bring a flush forward.
-    pub fn metrics_flush_rows(self) -> usize {
-        match self {
-            NodeProfile::Standard => crate::mayo::flush_schedule::METRICS_FLUSH_ROWS,
-            NodeProfile::Lite => LITE_METRICS_FLUSH_ROWS,
-        }
-    }
-
     /// The most unflushed metric rows kept before the oldest are shed.
     pub fn metrics_max_pending_rows(self) -> usize {
         match self {
@@ -1114,17 +1106,12 @@ impl std::fmt::Display for NodeProfile {
     }
 }
 
-/// A lite node flushes its metrics buffer at 10,000 rows (about 2 MB)
-/// rather than 50,000.
-pub const LITE_METRICS_FLUSH_ROWS: usize = 10_000;
-
 /// A lite node keeps at most 100,000 unflushed metric rows (about 20 MB)
 /// rather than 1,000,000, so a disk that refuses writes can't grow Bun by
 /// 200 MB.
 pub const LITE_METRICS_MAX_PENDING_ROWS: usize = 100_000;
 
-const LITE_METRICS_BUFFER_CHANGE: &str =
-    "metrics buffer flushed at 10,000 rows and capped at 100,000";
+const LITE_METRICS_BUFFER_CHANGE: &str = "metrics buffer capped at 100,000 rows";
 
 /// A lite node's API holds at most 256 connections open at once (#2561).
 /// An idle connection costs Bun about 32 KB and a busy one more, so an
