@@ -1092,6 +1092,41 @@ async fn a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once() {
     );
 }
 
+/// #2699: the soak also saw a brand-new app refused with `RolloutFailed …
+/// node capacity cannot admit`. Its first deploy was a fresh placement,
+/// which claims room (#1967), but that start failed and left the replica
+/// owned here. The retry then rolled over the leftover, and the rolling
+/// path refused it as full. A retried first deploy is a replacement like
+/// any other, so it waits for job work to yield too.
+#[tokio::test]
+async fn a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    let budget = agent.execution_budget();
+    budget.set_capacity(crate::meat::Resources::new(1000, 1 << 30, 0));
+    grill.set_fail_start(true);
+    let first = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { .. })),
+        "{first:?}"
+    );
+    grill.set_fail_start(false);
+    // Job work takes all the room the failed first start left.
+    let attempt = budget
+        .acquire(budget.available(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let ended = tokio::spawn(end_attempt_once_web_claims(budget.clone(), attempt));
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+
+    expect_complete(&events);
+    assert!(waited_for_job_work(&events), "{events:?}");
+    assert!(ended.await.unwrap().is_some(), "no claim was made");
+    assert_eq!(web_instances(&agent).len(), 1);
+    assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
 /// An agent whose 1000m budget another app's lease holds whole, so a fresh
 /// deploy of `web` is refused outright. Returns the lease.
 async fn agent_with_a_full_budget() -> (
