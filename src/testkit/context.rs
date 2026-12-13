@@ -1511,10 +1511,15 @@ pub(crate) fn container_http_script(port: u16, startup_delay_secs: u32) -> Strin
     // SIGTERM instead of sitting out the stop grace.
     exit_on_sigterm(&format!(
         "{delay}/bin/busybox mkdir -p {HTTP_ROOT}; \
-         printf 'reliaburger-test' > {HTTP_ROOT}/hostname; \
+         printf '{HTTP_PAGE}' > {HTTP_ROOT}/hostname; \
          /bin/busybox httpd -f -p {port} -h {HTTP_ROOT}"
     ))
 }
+
+/// The page [`container_http_script`] serves at `/hostname`. It has no
+/// trailing newline, so whatever a client prints after it lands on the same
+/// line (#2910).
+pub(crate) const HTTP_PAGE: &str = "reliaburger-test";
 
 /// The directory [`container_http_script`] creates and serves.
 const HTTP_ROOT: &str = "/tmp/reliaburger-test-http";

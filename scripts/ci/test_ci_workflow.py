@@ -584,6 +584,19 @@ class TrainAndQueueTests(unittest.TestCase):
                 self.assertIn("git branch -r --list 'origin/release-*'", text)
                 self.assertIn("sort -V | tail -n 1", text)
 
+    def test_the_mutants_nightly_gets_swap_before_it_builds(self):
+        # It builds the lib tests for the baseline and again for every
+        # mutant: about 15.6 GB in one rustc (#2622). Without the top-up
+        # its runner was lost on six nights out of seven, 4 to 10 December
+        # 2026, and a lost runner leaves no summary and no cache. The step
+        # comes before the job switches to the train, so it runs the copy
+        # of give-swap that came with this workflow.
+        text = (WORKFLOWS / "mutants.yml").read_text()
+        swap = text.index("scripts/ci/give-swap 8388608 /")
+        self.assertLess(swap, text.index('git checkout --quiet --detach "$ref"'))
+        self.assertLess(swap, text.index("cargo mutants --list"))
+        self.assertIn("swapon --show", text[swap:text.index("- name: Choose what to mutate")])
+
     def test_a_merge_group_is_judged_against_the_commit_it_sits_on(self):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
                       self.jobs["changes"])
@@ -1347,11 +1360,13 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         # A swap file on / once spent 5 GB of a disk that ran out (run
         # 44293229949), so the step kept to /mnt. On 24.04 /mnt is on /,
         # which left 3 GiB of swap, and the job lost its runner four times
-        # on 3 Dec 2026 with / still 34 GB free (#2622). Now /mnt when it
-        # is separate, else /; give-swap uses zram on device-mapper.
+        # on 3 Dec 2026 with / still 34 GB free (#2622). Back on /, the
+        # 0.4.0 train's tests left 8.6 GiB of it, under the headroom floor
+        # (12 Dec 2026). Now /mnt when it is separate, else zram.
         self.assertIn("if mountpoint -q /mnt; then", self.steps[swap])
         self.assertIn("scripts/ci/give-swap 8388608 /mnt", self.steps[swap])
-        self.assertIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
+        self.assertIn("scripts/ci/give-swap 8388608 zram\n", self.steps[swap])
+        self.assertNotIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
 
     def test_headroom_is_watched_from_before_the_run_and_reported_and_kept_after_it(self):
         watch = self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')

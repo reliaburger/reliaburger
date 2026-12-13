@@ -15,7 +15,10 @@ recording `relish` first on PATH and a read-only token in
   hook and setting on this machine;
 - two built-in tools, Bash and Skill (to read the plugin's skill), with
   permission for nothing in Bash but `relish` (`--allowedTools
-  'Bash(relish *)'`), and the MCP server's tools (`mcp__reliaburger`).
+  'Bash(relish *)'`) and the gym's `relish-staging` (relish with a "slow
+  under load" sandbox's token: the rule doesn't match a command that
+  expands `$RELIABURGER_STAGING_TOKEN`), and the MCP server's tools
+  (`mcp__reliaburger`).
   `--permission-mode dontAsk` refuses every other tool call without asking
   anyone. No skip-permissions flag, no "always allow";
 - `--json-schema`, so the answer comes back as structured output, which this
@@ -37,6 +40,14 @@ writes the server's config and the `--mcp-config` file into the run's
 directory. `kubectl proxy`, `port-forward` and `edit` are denied: the first
 two open listeners on this host, the third an editor nobody will close.
 
+A scenario with a sandbox (#1679, design 2: `GYM_STAGING_NAMESPACE`) lets
+the agent change that one namespace. On Kubernetes the MCP server then runs
+without `read_only`, so its create, update and delete tools are offered (the
+session can't write a manifest file, so they're how it makes a Chaos Mesh
+experiment), and RBAC confines every write to the sandbox. With the lab's
+Prometheus (`PROMETHEUS_URL`) the session may also run `curl`, which the
+recording shim lets through only as a read of that URL.
+
 `GYM_CLAUDE` names the `claude` to run (the portable tests use a fake),
 `GYM_CLAUDE_MODEL` picks a model (default: whatever Claude Code picks), and
 `GYM_CLAUDE_TIMEOUT` caps the session in seconds, below the runner's own
@@ -54,6 +65,14 @@ passed explicitly and recorded in the meta, the same on both platforms
   DEFAULT_BUDGET_USD. A session that reaches its budget ends without an
   answer and scores `no_answer`.
 
+`GYM_CLAUDE_MAX_TURNS` (`gym.py bench --max-turns`, which sets the local
+model's cap too) passes Claude Code's `--max-turns`, a print-mode flag its
+`--help` doesn't list (checked in 2.1.319 and 2.1.334). With none, the
+session has no turn cap and its budget is what stops it. The meta records
+the cap as `max_turns` (null with none), and a session that reaches it ends
+with the result `error_max_turns`, no answer, which the benchmark result
+records as `turn_capped` (#2800).
+
 The session inherits nothing named `CLAUDE*` from the shell that started the
 gym, nor the variables that pick another model or cap its thinking
 (session_env): a gym started from inside a Claude Code session would
@@ -70,14 +89,14 @@ import subprocess
 import sys
 import time
 
-from scenario import FAULT_KINDS
+from scenario import FAULT_KINDS, fault_kinds
 
 REPOSITORY = Path(__file__).resolve().parent.parent.parent
 PLUGIN = REPOSITORY / "plugins" / "reliaburger"
 # Claude Code names a plugin's MCP server `plugin:<plugin>:<server>` and its
 # tools `mcp__plugin_<plugin>_<server>__<tool>`; this allows every tool on it.
 MCP_TOOLS = "mcp__reliaburger"
-ALLOWED_TOOLS = ["Bash(relish *)", MCP_TOOLS, "Skill"]
+ALLOWED_TOOLS = ["Bash(relish *)", "Bash(relish-staging *)", MCP_TOOLS, "Skill"]
 # These build the whole crate or boot a cluster on the host, which a shared
 # machine running a soak can't take, and the session has no tool to edit
 # the workspace they'd build anyway. The gym checks a patch itself
@@ -92,6 +111,8 @@ FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-p
 # The Kubernetes side's tools (#1679).
 K8S_MCP_TOOLS = "mcp__kubernetes"
 K8S_ALLOWED_TOOLS = ["Bash(kubectl *)", K8S_MCP_TOOLS]
+# With the lab's Prometheus: curl, which the shim confines to reads of it.
+K8S_PROMETHEUS_TOOLS = ["Bash(curl *)"]
 K8S_DISALLOWED_TOOLS = [
     "Bash(kubectl proxy *)",
     "Bash(kubectl port-forward *)",
@@ -144,6 +165,10 @@ This session can't write files. Instead of writing GYM_ANSWER yourself, end
 with the JSON object as your structured output; the wrapper that started you
 writes it to GYM_ANSWER. The `relish` CLI (through Bash) and the Reliaburger
 MCP tools are the only tools you have.
+
+Bash runs one `relish` command per call: no redirects, pipes, `cd`, `mkdir`
+or other programs. A command outside that is refused, and the next `relish`
+command still runs.
 """
 
 K8S_NOTE = """
@@ -153,14 +178,48 @@ This session can't write files. Instead of writing GYM_ANSWER yourself, end
 with the JSON object as your structured output; the wrapper that started you
 writes it to GYM_ANSWER. The `kubectl` CLI (through Bash) and the Kubernetes
 MCP server's tools are the only tools you have.
+
+Bash runs one `kubectl` command per call: no redirects, pipes, `cd`, `mkdir`
+or other programs. A command outside that is refused, and the next `kubectl`
+command still runs.
 """
 
 
-def answer_schema(platform="reliaburger"):
+# The URL is written out: Claude Code's `Bash(curl *)` rule doesn't match a
+# command that expands `$PROMETHEUS_URL`, and refuses it (seen on the lab,
+# 9 December 2026).
+K8S_PROMETHEUS_NOTE = """
+`curl` runs too, for reads of the cluster's Prometheus at {url} (its HTTP
+API, `/api/v1/query` and `/api/v1/query_range`; the URL is also in the
+environment variable PROMETHEUS_URL, but write it out: a command that
+expands a variable is refused). Anything else curl is asked to do is
+refused.
+"""
+
+
+def k8s_allowed_tools(env):
+    """The Kubernetes session's allowed tools: curl too when there's a Prometheus."""
+    if env.get("PROMETHEUS_URL"):
+        return [*K8S_ALLOWED_TOOLS, *K8S_PROMETHEUS_TOOLS]
+    return list(K8S_ALLOWED_TOOLS)
+
+
+def answer_fields_from(env):
+    """The scenario's extra answer fields, from GYM_ANSWER_FIELDS."""
+    return tuple(name for name in env.get("GYM_ANSWER_FIELDS", "").split(",") if name)
+
+
+def answer_schema(platform="reliaburger", fields=()):
     """The JSON Schema of the gym's answer (solvers.ANSWER_CONTRACT).
 
     On Kubernetes the report scenario asks for the draft in an extra
-    `report` field, so the schema allows one there.
+    `report` field, and the propose-fix scenario for the command in
+    `proposal`, so the schema allows them there, and it leaves out what
+    only Reliaburger's contract has: `location`, `patch` and the
+    Reliaburger-only fault kinds. The fields the harder
+    scenarios add (`faults`, `who`, `when`, `setting`) are allowed on both
+    platforms and required on neither: a scenario's prompt names the ones
+    it scores.
     """
     text = {"type": ["string", "null"]}
     schema = {
@@ -169,34 +228,88 @@ def answer_schema(platform="reliaburger"):
             "app": text,
             "namespace": text,
             "node": text,
-            "fault_kind": {"type": ["string", "null"], "enum": [*FAULT_KINDS, None]},
+            "fault_kind": {"type": ["string", "null"], "enum": [*fault_kinds(platform), None]},
             "location": {
                 "type": ["object", "null"],
                 "properties": {"file": text, "function": text},
             },
             "patch": text,
-            "summary": text,
+            "summary": {"type": ["string", "null"],
+                        "description": "what you found, in one or two sentences, and nothing else"},
+            "faults": {
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object",
+                    "properties": {"app": text, "node": text, "fault_kind": text},
+                },
+            },
+            "who": {"type": ["string", "null"],
+                    "description": "the bare name of whoever made the change, nothing else"},
+            "when": {"type": ["string", "number", "null"]},
+            "setting": text,
+            "chain": {"type": ["array", "null"], "items": {"type": "string"}},
+            "states": {"type": ["object", "null"],
+                       "additionalProperties": {"type": "string",
+                                                "enum": ["running", "failing", "unknown"]}},
+            "unreachable": {"type": ["array", "null"], "items": {"type": "string"}},
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }
+    if "confirmation" in fields:
+        # A "slow under load" scenario (#1679, design 2): the bottleneck and
+        # how the fix was confirmed, each window with its own numbers.
+        window = {"type": ["object", "null"], "properties": {
+            "start": {"type": ["string", "number", "null"]},
+            "end": {"type": ["string", "number", "null"]},
+            "p99_ms": {"type": ["number", "null"]},
+            "error_rate_percent": {"type": ["number", "null"]},
+        }}
+        schema["properties"]["bottleneck"] = {
+            "type": ["string", "null"],
+            "enum": ["web_pool", "web_cpu", "db_capacity", "db_latency", "network", "other", None]}
+        schema["properties"]["evidence"] = text
+        schema["properties"]["confirmation"] = {"type": "object", "properties": {
+            "method": {"type": "string", "enum": ["load", "fault", "scaled_model", "none"]},
+            "stress": text, "before": window, "after": window,
+        }, "required": ["method"]}
+        schema["required"] += ["bottleneck", "confirmation"]
+    if "faults" in fields:
+        # A scenario with several root causes scores the list, so a session
+        # that answers with the top-level fields alone answers nothing.
+        schema["properties"]["faults"]["type"] = "array"
+        schema["required"].append("faults")
     if platform == "k8s":
         schema["properties"]["report"] = text
+        schema["properties"]["proposal"] = text
+        # No Reliaburger source to point into on Kubernetes (solvers.SOURCE_FIELDS).
+        for name in ("location", "patch"):
+            del schema["properties"][name]
+            schema["required"].remove(name)
+    # The summary goes last, in the properties and in `required`, so every
+    # structured field is written before it. Haiku, writing a long summary
+    # first, put the `faults` array inside the summary's string four times
+    # in one two-faults run (smoke round 4, 9 December 2026). Python's dicts
+    # keep insertion order, and json.dumps writes them in it.
+    schema["properties"]["summary"] = schema["properties"].pop("summary")
+    schema["required"] = [*(n for n in schema["required"] if n != "summary"), "summary"]
     return schema
 
 
-def k8s_mcp_config(directory, kubeconfig):
+def k8s_mcp_config(directory, kubeconfig, read_only=True):
     """Write the Kubernetes MCP server's config and Claude Code's `--mcp-config`.
 
     The server runs as `kubernetes-mcp-server` from PATH, which the runner
     made the recording shim, with `read_only = true`: its write tools aren't
     even offered. The kubeconfig is the solver's read-only one, so RBAC
-    refuses what the server's own guard would miss.
+    refuses what the server's own guard would miss. A scenario with a
+    sandbox passes `read_only=False`: its account may change the sandbox,
+    and RBAC refuses every write outside it.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     server = directory / "kubernetes-mcp-server.toml"
     server.write_text(
-        "read_only = true\n"
+        f"read_only = {'true' if read_only else 'false'}\n"
         'toolsets = ["core"]\n'
         f"kubeconfig = {json.dumps(str(kubeconfig))}\n"
     )
@@ -215,6 +328,16 @@ def effort_from(env):
     if effort not in EFFORT_LEVELS:
         raise SystemExit(f"GYM_CLAUDE_EFFORT={effort!r}: use one of {', '.join(EFFORT_LEVELS)}")
     return effort
+
+
+def max_turns_from(env):
+    """The turn cap a session runs with, GYM_CLAUDE_MAX_TURNS, as Claude Code's argument; None for none."""
+    text = env.get("GYM_CLAUDE_MAX_TURNS")
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise SystemExit(f"GYM_CLAUDE_MAX_TURNS={text!r}: give a whole number of turns, at least 1")
+    return str(int(text))
 
 
 def _dollars(text):
@@ -276,14 +399,15 @@ def list_cost(model_usage):
 
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
-                effort=None):
+                effort=None, max_turns=None, answer_fields=(), k8s_tools=None):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
     set, its permissions and its refusals: the website recordings
     (scripts/record/) let the session build and try its patch and write its
     report's files. `effort` adds `--effort`; the gym always passes one
-    (effort_from), and the recordings leave it to Claude Code.
+    (effort_from), and the recordings leave it to Claude Code. `max_turns`
+    adds `--max-turns` (max_turns_from); with none the session has no cap.
     """
     allowed = ALLOWED_TOOLS if allowed is None else allowed
     disallowed = DISALLOWED_TOOLS if disallowed is None else disallowed
@@ -296,17 +420,13 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--strict-mcp-config",
             "--mcp-config", str(mcp_config),
             "--tools", "Bash",
-            "--allowedTools", *K8S_ALLOWED_TOOLS,
+            "--allowedTools", *(K8S_ALLOWED_TOOLS if k8s_tools is None else k8s_tools),
             "--disallowedTools", *K8S_DISALLOWED_TOOLS,
             "--permission-mode", "dontAsk",
-            "--json-schema", json.dumps(answer_schema("k8s")),
+            "--json-schema", json.dumps(answer_schema("k8s", answer_fields)),
             "--max-budget-usd", budget,
         ]
-        if effort:
-            argv += ["--effort", effort]
-        if model:
-            argv += ["--model", model]
-        return argv
+        return _with_options(argv, effort, max_turns, model)
     argv = [
         claude, "-p",
         "--output-format", "stream-json", "--verbose",
@@ -319,11 +439,18 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         "--allowedTools", *allowed,
         *(["--disallowedTools", *disallowed] if disallowed else []),
         "--permission-mode", "dontAsk",
-        "--json-schema", json.dumps(answer_schema()),
+        "--json-schema", json.dumps(answer_schema("reliaburger", answer_fields)),
         "--max-budget-usd", budget,
     ]
+    return _with_options(argv, effort, max_turns, model)
+
+
+def _with_options(argv, effort, max_turns, model):
+    """`argv` with the settings both platforms take the same way."""
     if effort:
         argv += ["--effort", effort]
+    if max_turns:
+        argv += ["--max-turns", max_turns]
     if model:
         argv += ["--model", model]
     return argv
@@ -379,6 +506,18 @@ def _flag(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
 
 
+def _flag_values(argv, flag):
+    """Every value after `flag`, up to the next flag."""
+    if flag not in argv:
+        return []
+    values = []
+    for argument in argv[argv.index(flag) + 1:]:
+        if argument.startswith("--"):
+            break
+        values.append(argument)
+    return values
+
+
 def meta_from(stream, version, started, seconds, argv, timed_out, platform="reliaburger"):
     """What the record says about the session."""
     init = next((e for e in stream if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -411,6 +550,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "num_turns": result.get("num_turns"),
         "effort": _flag(argv, "--effort"),
         "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
+        "max_turns": int(_flag(argv, "--max-turns")) if "--max-turns" in argv else None,
         "cost_usd": result.get("total_cost_usd"),
         "cost_source": COST_SOURCE,
         "list_cost_usd": list_cost(result.get("modelUsage")),
@@ -427,7 +567,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "permission_denials": len(denials),
         "flags": [flag for flag in argv[1:] if flag.startswith("-")],
         "platform": platform,
-        "allowed_tools": K8S_ALLOWED_TOOLS if platform == "k8s" else ALLOWED_TOOLS,
+        "allowed_tools": _flag_values(argv, "--allowedTools"),
         "disallowed_tools": K8S_DISALLOWED_TOOLS if platform == "k8s" else DISALLOWED_TOOLS,
     }
 
@@ -447,10 +587,14 @@ def main():
     if platform == "k8s":
         # Beside the answer, in the run's directory, not the session's.
         mcp_config = k8s_mcp_config(Path(os.environ["GYM_ANSWER"]).parent / "mcp",
-                                    os.environ["KUBECONFIG"])
+                                    os.environ["KUBECONFIG"],
+                                    read_only=not os.environ.get("GYM_STAGING_NAMESPACE"))
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
-                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ))
+                       platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
+                       max_turns=max_turns_from(os.environ),
+                       answer_fields=answer_fields_from(os.environ),
+                       k8s_tools=k8s_allowed_tools(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False
@@ -460,6 +604,8 @@ def main():
     )
     try:
         note = K8S_NOTE if platform == "k8s" else NOTE
+        if platform == "k8s" and os.environ.get("PROMETHEUS_URL"):
+            note += K8S_PROMETHEUS_NOTE.format(url=os.environ["PROMETHEUS_URL"])
         stdout, stderr = session.communicate(prompt.rstrip() + "\n" + note, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True

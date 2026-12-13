@@ -597,7 +597,7 @@ pub struct SecuritySection {
 pub enum SpecRedaction {
     /// Hide encrypted values, values under a name that names a secret
     /// (`DB_PASSWORD`, `API_TOKEN`) and values that look like a credential;
-    /// show plain config such as `POOL_SIZE = "5"`.
+    /// show plain config such as `WORKERS = "4"`.
     #[default]
     Secrets,
     /// Hide every env value except a `PROVIDER[...]` reference.

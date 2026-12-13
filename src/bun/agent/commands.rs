@@ -1358,11 +1358,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.begin_upgrade_apply(directive, response, answer_delivered);
             }
             AgentCommand::UpgradeStatus { response } => {
-                let result = match &self.upgrade {
-                    Some(manager) => Ok(manager.status()),
-                    None => Err(BunError::UpgradesUnavailable),
+                let Some(manager) = self.upgrade.clone() else {
+                    let _ = response.send(Err(BunError::UpgradesUnavailable));
+                    return;
                 };
-                let _ = response.send(result);
+                // The status reads the marker and the history from the data
+                // directory: answer from a task, off the loop (#2915).
+                tokio::spawn(async move {
+                    let result = manager.status().await.map_err(BunError::Upgrade);
+                    let _ = response.send(result);
+                });
             }
             AgentCommand::UpgradeRollback {
                 version,

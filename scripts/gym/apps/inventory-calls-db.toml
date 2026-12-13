@@ -1,0 +1,14 @@
+# inventory: healthy, and from about a minute after it starts (after
+# causal-chain's change to db-proxy) its stock lookups fail because
+# db-proxy refuses its connections. Scripted, the same on both platforms.
+
+[app.inventory]
+script = """
+( sleep 60
+  while true; do
+    echo "inventory: GET /stock failed: db-proxy refused the connection; answering 503"
+    sleep 3
+  done ) &
+exec @TESTAPP@ --mode healthy --port @SECOND_PORT@
+"""
+port = @SECOND_PORT@

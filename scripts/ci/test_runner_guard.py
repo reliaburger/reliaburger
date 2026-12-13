@@ -604,6 +604,22 @@ class GiveSwapTests(unittest.TestCase):
                                     "swapon --priority 100 /dev/zram0\n")
             self.assertIn("swap: added 8388608 kB of zram on /dev/zram0", result.stdout)
 
+    def test_asked_for_zram_it_swaps_to_compressed_memory_on_any_disk(self):
+        # 12 Dec 2026: the 0.4.0 train's coverage run left 8.6 GiB of / free
+        # on a /dev/root runner, under the 10 GiB floor, and 5 GiB of that
+        # disk was the swap file. zram spends memory, not disk.
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, "/dev/root", 3145728)
+            self.zram_tools(host)
+            result, calls = self.give(host, "8388608", "zram")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls, "modprobe zram\n"
+                                    "zramctl --find --size 5242880K --algorithm zstd\n"
+                                    "mkswap /dev/zram0\n"
+                                    "swapon --priority 100 /dev/zram0\n")
+            self.assertFalse((host.root / "findmnt-calls").exists())
+            self.assertIn("swap: added 5242880 kB of zram on /dev/zram0", result.stdout)
+
     def test_it_installs_the_zram_module_when_the_kernel_lacks_it(self):
         # Ubuntu ships zram.ko in linux-modules-extra, which a runner image
         # may leave out.

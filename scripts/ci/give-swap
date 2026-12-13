@@ -21,11 +21,16 @@
 # installed when the kernel lacks it. With no zram either, the OOM killer
 # acts, and leaves a log.
 #
-# Usage: give-swap TOTAL_KB DIRECTORY
+# DIRECTORY may be the word zram, for zram on any disk. A job whose disk is
+# its tighter budget uses that: the 0.4.0 train's coverage run left 8.6 GiB
+# of / free on a /dev/root runner, under its 10 GiB floor, and 5 GiB of the
+# disk it used was the swap file (12 Dec 2026).
+#
+# Usage: give-swap TOTAL_KB DIRECTORY|zram
 # PROC_ROOT stands in for /proc in the tests.
 set -euo pipefail
 if [ $# -ne 2 ]; then
-    echo "usage: give-swap TOTAL_KB DIRECTORY" >&2
+    echo "usage: give-swap TOTAL_KB DIRECTORY|zram" >&2
     exit 2
 fi
 total=$1
@@ -38,25 +43,34 @@ if [ "$have" -ge "$total" ]; then
     echo "swap: $have kB already, at least $total kB: keeping the image's"
     exit 0
 fi
-source=$(findmnt --noheadings --output SOURCE --target "$directory")
-case "$source" in
-/dev/mapper/* | /dev/dm-*)
-    echo "no swap file: $directory is on $source, a device-mapper device; paging through a snapshot froze a runner (#1943)"
+
+add_zram() {
     if ! sudo modprobe zram 2> /dev/null; then
         sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" > /dev/null 2>&1 || true
         if ! sudo modprobe zram 2> /dev/null; then
             echo "no zram either: this kernel has no zram module"
-            exit 0
+            return 0
         fi
     fi
     # Priority 100 puts it ahead of any swap file the image has.
     if ! device=$(sudo zramctl --find --size "$((total - have))K" --algorithm zstd); then
         echo "no zram device: zramctl found none free"
-        exit 0
+        return 0
     fi
     sudo mkswap "$device" > /dev/null
     sudo swapon --priority 100 "$device"
     echo "swap: added $((total - have)) kB of zram on $device"
+}
+
+if [ "$directory" = zram ]; then
+    add_zram
+    exit 0
+fi
+source=$(findmnt --noheadings --output SOURCE --target "$directory")
+case "$source" in
+/dev/mapper/* | /dev/dm-*)
+    echo "no swap file: $directory is on $source, a device-mapper device; paging through a snapshot froze a runner (#1943)"
+    add_zram
     exit 0
     ;;
 esac

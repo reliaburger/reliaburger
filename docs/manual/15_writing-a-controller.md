@@ -234,7 +234,7 @@ every token, admins included:
   secret, such as `DB_PASS`, `APP_KEY` or `BASIC_AUTH` (`secret_name`), or
   when it holds a vendor token, a JWT, a private key, a URL's password or
   a long random string (`credential`); `security` lists the rule in full.
-  Plain config such as `POOL_SIZE = "5"` is shown. With `[security]
+  Plain config such as `WORKERS = "4"` is shown. With `[security]
   spec_redaction = "all"` on any node the answer passes through, every env
   value reads `"[redacted]"` (`strict`), and `mode` says which setting the
   answer applied. A `PROVIDER[...]` reference always stays, as it names

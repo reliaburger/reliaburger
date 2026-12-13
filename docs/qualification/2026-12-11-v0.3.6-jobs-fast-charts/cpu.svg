@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 272" width="720" height="272" role="img" aria-labelledby="t">
+<title id="t">Bun CPU per node</title>
+<style>svg{--surface:#fcfcfb;--ink:#0b0b0b;--ink-2:#52514e;--muted:#8a8984;--grid:#e6e5e0;--series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-other:#8a8984}
+@media (prefers-color-scheme: dark){svg{--surface:#1a1a19;--ink:#f0efec;--ink-2:#c3c2b7;--muted:#8f8e86;--grid:#33332f;--series-1:#3987e5;--series-2:#d95926;--series-3:#199e70;--series-other:#8f8e86}}
+text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:11px;fill:var(--ink-2,#52514e)}
+.title{font-size:13px;font-weight:600;fill:var(--ink,#0b0b0b)}
+.surface{fill:var(--surface,#fcfcfb)}
+.grid{stroke:var(--grid,#e6e5e0);stroke-width:1}
+.axis{stroke:var(--muted,#8a8984);stroke-width:1}
+.line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.s1{stroke:var(--series-1,#2a78d6)}.f1{fill:var(--series-1,#2a78d6)}.s2{stroke:var(--series-2,#eb6834)}.f2{fill:var(--series-2,#eb6834)}.s3{stroke:var(--series-3,#1baf7a)}.f3{fill:var(--series-3,#1baf7a)}.s0{stroke:var(--series-other,#8a8984)}.f0{fill:var(--series-other,#8a8984)}
+.target{stroke:var(--ink-2,#52514e);stroke-width:1;stroke-dasharray:4 3}
+.mark{stroke:var(--ink-2,#52514e);fill:none;stroke-width:1.5}
+.mark.failure{stroke:var(--ink,#0b0b0b);stroke-width:2}
+.mark.special,.mark.upgrade{fill:var(--surface,#fcfcfb)}</style>
+<rect class="surface" x="0" y="0" width="720" height="272" rx="6"/>
+<text class="title" x="56" y="20">Bun CPU per node</text>
+<rect class="f3" x="558" y="12" width="10" height="10" rx="2"/><text x="572" y="21">node 3</text>
+<rect class="f2" x="492" y="12" width="10" height="10" rx="2"/><text x="506" y="21">node 2</text>
+<rect class="f1" x="426" y="12" width="10" height="10" rx="2"/><text x="440" y="21">node 1</text>
+<line class="grid" x1="56" y1="210.0" x2="624" y2="210.0"/><text x="50" y="214.0" text-anchor="end">0</text>
+<line class="grid" x1="56" y1="176.8" x2="624" y2="176.8"/><text x="50" y="180.8" text-anchor="end">20</text>
+<line class="grid" x1="56" y1="143.6" x2="624" y2="143.6"/><text x="50" y="147.6" text-anchor="end">40</text>
+<line class="grid" x1="56" y1="110.4" x2="624" y2="110.4"/><text x="50" y="114.4" text-anchor="end">60</text>
+<line class="grid" x1="56" y1="77.2" x2="624" y2="77.2"/><text x="50" y="81.2" text-anchor="end">80</text>
+<line class="grid" x1="56" y1="44.0" x2="624" y2="44.0"/><text x="50" y="48.0" text-anchor="end">100</text>
+<text x="56" y="36">% of one core</text>
+<line class="axis" x1="56.0" y1="210" x2="56.0" y2="214"/><text x="56.0" y="226" text-anchor="middle">0 min</text>
+<line class="axis" x1="121.2" y1="210" x2="121.2" y2="214"/><text x="121.2" y="226" text-anchor="middle">10 min</text>
+<line class="axis" x1="186.4" y1="210" x2="186.4" y2="214"/><text x="186.4" y="226" text-anchor="middle">20 min</text>
+<line class="axis" x1="251.6" y1="210" x2="251.6" y2="214"/><text x="251.6" y="226" text-anchor="middle">30 min</text>
+<line class="axis" x1="316.8" y1="210" x2="316.8" y2="214"/><text x="316.8" y="226" text-anchor="middle">40 min</text>
+<line class="axis" x1="382.1" y1="210" x2="382.1" y2="214"/><text x="382.1" y="226" text-anchor="middle">50 min</text>
+<line class="axis" x1="447.3" y1="210" x2="447.3" y2="214"/><text x="447.3" y="226" text-anchor="middle">60 min</text>
+<line class="axis" x1="512.5" y1="210" x2="512.5" y2="214"/><text x="512.5" y="226" text-anchor="middle">70 min</text>
+<line class="axis" x1="577.7" y1="210" x2="577.7" y2="214"/><text x="577.7" y="226" text-anchor="middle">80 min</text>
+<polyline class="line s1" points="56.0,197.9 56.0,183.6 56.1,187.9 57.6,191.7 58.9,174.9 70.5,158.1 78.3,159.4 80.1,157.7 81.8,154.1 83.5,159.3 85.1,158.2 89.3,136.3 93.7,176.7 95.3,154.1 97.0,157.4 98.6,155.9 99.6,152.3 101.2,151.8 102.8,156.1 110.7,159.1 112.4,156.4 116.4,154.0 118.2,154.4 122.2,157.5 125.5,159.1 127.2,158.5 128.0,151.2 129.8,156.7 130.3,144.3 143.6,150.2 145.4,150.7 165.1,154.3 197.8,154.3 220.1,154.6 222.0,154.4 223.9,151.7 230.7,152.2 233.2,155.3 234.9,154.0 236.6,153.0 266.5,166.3 270.2,162.4 272.0,159.8 273.6,148.4 275.4,162.7 283.0,158.2 284.7,153.2 287.7,155.0 289.6,161.6 291.3,160.7 293.0,156.4 297.0,168.4 298.6,153.0 299.5,162.3 301.7,155.7 303.9,157.5 308.6,155.5 310.2,156.2 311.0,147.4 321.8,158.5 323.5,162.2 325.1,158.0 326.8,161.0 328.5,160.0 355.7,164.6 357.3,153.9 362.2,163.6 364.1,163.2 365.9,157.0 374.7,160.4 376.7,163.5 378.4,157.5 380.0,157.9 384.1,135.8 389.2,180.8 391.5,154.1 393.5,167.7 395.1,151.0 403.1,158.0 404.9,158.0 412.6,158.1 414.5,156.4 416.7,152.0 418.8,151.9 420.5,155.5 422.3,150.7 424.0,152.6 431.3,155.6 433.3,156.8 434.1,154.8 435.9,155.9 436.5,122.3 452.9,180.6 454.6,152.1 456.3,152.3 458.0,154.6 460.1,153.8 483.6,153.1 486.4,154.2 488.0,152.7 502.1,158.1 529.9,161.5 534.0,182.7 535.9,160.6 537.6,165.0 539.4,160.3 547.4,158.5 549.1,156.8 557.0,160.1 558.8,156.8 562.7,160.5 565.3,158.9 567.7,158.5 569.3,159.4 571.1,159.5 576.2,157.1 577.6,154.1 579.3,157.4 584.1,154.2 586.0,161.6 586.6,125.1 598.1,155.2 599.9,158.0 602.2,159.7 603.8,158.0 622.9,161.3"><title>node 1</title></polyline>
+<polyline class="line s2" points="56.0,201.3 56.0,192.8 56.1,199.5 57.6,196.8 58.9,176.4 67.0,159.5 68.8,162.9 70.5,159.9 80.1,162.3 81.8,159.1 83.5,163.1 85.1,160.1 95.3,164.8 97.0,162.1 98.6,162.3 99.6,162.4 101.2,162.1 102.8,161.0 110.7,163.7 112.4,161.0 116.4,160.3 118.2,160.4 122.2,159.6 125.5,164.1 127.2,163.7 128.0,148.3 129.8,167.3 130.3,137.6 143.6,157.3 145.4,161.5 165.1,158.0 197.8,159.3 220.1,160.9 222.0,156.1 223.9,164.5 230.7,156.9 234.9,159.9 236.6,160.1 270.2,166.7 272.0,160.8 273.6,152.1 275.4,167.2 283.0,160.4 284.7,153.4 287.7,156.2 289.6,163.3 291.3,161.9 293.0,159.7 297.0,162.1 298.6,150.8 299.5,164.3 301.7,184.2 303.9,157.9 308.6,158.9 310.2,159.4 311.0,142.2 321.8,162.5 323.5,162.9 325.1,158.2 326.8,161.0 328.5,161.5 351.3,160.6 355.7,164.6 357.3,151.7 364.1,166.2 365.9,156.6 374.7,161.2 376.7,166.1 378.4,160.1 380.0,158.4 391.5,159.9 393.5,173.6 395.1,157.9 403.1,162.5 404.9,160.8 412.6,163.5 414.5,163.0 416.7,153.6 418.8,167.3 420.5,160.0 422.3,155.0 424.0,166.1 431.3,161.5 433.3,164.1 434.1,160.2 435.9,161.0 436.5,120.4 454.6,161.4 456.3,161.5 458.0,166.2 460.1,160.2 483.6,162.0 486.4,165.4 488.0,155.1 498.2,159.9 500.4,180.8 502.1,157.0 529.9,169.6 534.0,164.7 535.9,162.0 537.6,163.9 539.4,160.1 547.4,160.6 549.1,158.3 557.0,160.7 558.8,159.1 562.7,182.5 565.3,191.3 567.7,164.8 569.3,164.5 571.1,162.0 576.2,163.1 577.6,154.3 579.3,163.7 584.1,158.8 586.0,164.4 586.6,113.2 598.1,153.3 599.9,159.3 602.2,159.1 603.8,159.1 622.9,160.0"><title>node 2</title></polyline>
+<polyline class="line s3" points="56.0,200.3 56.0,191.5 58.9,171.5 67.0,159.4 68.8,162.3 70.5,161.5 78.3,158.5 80.1,162.0 81.8,157.0 83.5,162.7 85.1,159.0 89.3,139.8 93.7,179.3 95.3,159.0 97.0,159.4 98.6,156.1 99.6,161.3 101.2,157.4 102.8,156.7 110.7,160.8 112.4,158.4 116.4,157.7 118.2,158.5 122.2,156.6 125.5,165.1 127.2,159.1 128.0,148.3 129.8,165.6 130.3,119.0 143.6,155.0 145.4,158.5 165.1,155.2 197.8,157.5 222.0,158.0 223.9,166.7 230.7,157.7 233.2,165.9 234.9,159.9 236.6,159.9 266.5,162.9 270.2,183.4 272.0,165.4 273.6,151.5 275.4,168.1 283.0,160.1 284.7,154.4 287.7,155.1 289.6,162.3 291.3,160.5 293.0,162.1 297.0,162.1 298.6,152.5 299.5,152.5 301.7,164.1 303.9,157.8 308.6,158.2 310.2,157.4 311.0,138.9 321.8,162.7 323.5,162.6 325.1,155.1 326.8,158.7 328.5,158.8 351.3,156.9 355.7,165.1 357.3,146.8 362.2,160.1 364.1,162.2 365.9,151.2 376.7,171.3 378.4,157.1 380.0,156.0 384.1,132.5 389.2,179.2 391.5,155.8 393.5,168.3 395.1,151.3 403.1,156.9 404.9,158.3 412.6,156.7 414.5,163.7 416.7,164.9 418.8,193.7 420.5,159.6 422.3,153.4 424.0,160.9 431.3,185.6 433.3,160.5 434.1,165.0 435.9,161.0 436.5,104.9 454.6,160.6 456.3,161.0 458.0,164.6 460.1,159.3 486.4,165.9 488.0,154.8 498.2,160.1 500.4,180.5 502.1,159.5 534.0,166.2 535.9,160.3 537.6,160.2 539.4,157.9 547.4,159.2 549.1,156.5 557.0,159.6 558.8,160.1 562.7,155.5 565.3,168.6 567.7,158.6 569.3,161.4 571.1,160.1 576.2,160.4 577.6,150.2 579.3,159.5 584.1,156.2 586.0,160.7 586.6,79.1 598.1,158.7 599.9,162.2 602.2,162.3 603.8,160.2 622.9,163.9"><title>node 3</title></polyline>
+<text x="630" y="164.0">node 2</text>
+<text x="630" y="177.0">node 1</text>
+<text x="630" y="190.0">node 3</text>
+<line class="mark fault" x1="56.1" y1="236.0" x2="56.1" y2="244.0"><title>fault: bun-kill-follower at 0 min</title></line>
+<line class="mark fault" x1="67.0" y1="236.0" x2="67.0" y2="244.0"><title>fault: bun-kill-leader at 1 min</title></line>
+<line class="mark fault" x1="78.2" y1="236.0" x2="78.2" y2="244.0"><title>fault: deploy-kill at 3 min</title></line>
+<line class="mark fault" x1="88.7" y1="236.0" x2="88.7" y2="244.0"><title>fault: power-off at 5 min</title></line>
+<line class="mark fault" x1="99.6" y1="236.0" x2="99.6" y2="244.0"><title>fault: chaos-kill at 6 min</title></line>
+<line class="mark fault" x1="103.6" y1="236.0" x2="103.6" y2="244.0"><title>fault: chaos-delay at 7 min</title></line>
+<line class="mark fault" x1="113.3" y1="236.0" x2="113.3" y2="244.0"><title>fault: smoker-disk-io at 8 min</title></line>
+<line class="mark fault" x1="118.8" y1="236.0" x2="118.8" y2="244.0"><title>fault: node-delay at 9 min</title></line>
+<line class="mark fault" x1="128.0" y1="236.0" x2="128.0" y2="244.0"><title>fault: job-kill at 11 min</title></line>
+<line class="mark fault" x1="220.1" y1="236.0" x2="220.1" y2="244.0"><title>fault: bun-kill-follower at 25 min</title></line>
+<line class="mark fault" x1="233.2" y1="236.0" x2="233.2" y2="244.0"><title>fault: bun-kill-leader at 27 min</title></line>
+<path class="mark upgrade" d="M242.0,235.0 L247.0,244.0 L237.0,244.0 Z"><title>upgrade: upgrade walk at 28 min</title></path>
+<line class="mark fault" x1="276.0" y1="236.0" x2="276.0" y2="244.0"><title>fault: chaos-partition at 33 min</title></line>
+<line class="mark fault" x1="287.7" y1="236.0" x2="287.7" y2="244.0"><title>fault: chaos-scenario at 35 min</title></line>
+<line class="mark fault" x1="293.6" y1="236.0" x2="293.6" y2="244.0"><title>fault: smoker-node-pressure at 36 min</title></line>
+<line class="mark fault" x1="299.5" y1="236.0" x2="299.5" y2="244.0"><title>fault: node-disk-full at 37 min</title></line>
+<line class="mark fault" x1="304.8" y1="236.0" x2="304.8" y2="244.0"><title>fault: job-pause at 38 min</title></line>
+<path class="mark special" d="M316.6,235.0 L321.6,240.0 L316.6,245.0 L311.6,240.0 Z"><title>special: graceful-stop at 39 min</title></path>
+<line class="mark fault" x1="351.3" y1="236.0" x2="351.3" y2="244.0"><title>fault: bun-kill-follower at 45 min</title></line>
+<line class="mark fault" x1="362.2" y1="236.0" x2="362.2" y2="244.0"><title>fault: bun-kill-leader at 46 min</title></line>
+<line class="mark fault" x1="374.7" y1="236.0" x2="374.7" y2="244.0"><title>fault: deploy-kill at 48 min</title></line>
+<line class="mark fault" x1="384.1" y1="236.0" x2="384.1" y2="244.0"><title>fault: power-off at 50 min</title></line>
+<line class="mark fault" x1="396.0" y1="236.0" x2="396.0" y2="244.0"><title>fault: chaos-pause at 52 min</title></line>
+<line class="mark fault" x1="405.5" y1="236.0" x2="405.5" y2="244.0"><title>fault: chaos-drop at 53 min</title></line>
+<line class="mark fault" x1="415.1" y1="236.0" x2="415.1" y2="244.0"><title>fault: smoker-node-drain at 55 min</title></line>
+<line class="mark fault" x1="425.5" y1="236.0" x2="425.5" y2="244.0"><title>fault: node-slow-fsync at 56 min</title></line>
+<line class="mark fault" x1="434.1" y1="236.0" x2="434.1" y2="244.0"><title>fault: job-kill at 57 min</title></line>
+<path class="mark special" d="M439.2,235.0 L444.2,240.0 L439.2,245.0 L434.2,240.0 Z"><title>special: quorum-loss at 58 min</title></path>
+<line class="mark fault" x1="483.6" y1="236.0" x2="483.6" y2="244.0"><title>fault: bun-kill-follower at 65 min</title></line>
+<line class="mark fault" x1="498.2" y1="236.0" x2="498.2" y2="244.0"><title>fault: bun-kill-leader at 67 min</title></line>
+<path class="mark upgrade" d="M505.2,235.0 L510.2,244.0 L500.2,244.0 Z"><title>upgrade: upgrade walk at 68 min</title></path>
+<line class="mark fault" x1="540.3" y1="236.0" x2="540.3" y2="244.0"><title>fault: chaos-dns at 74 min</title></line>
+<line class="mark fault" x1="550.0" y1="236.0" x2="550.0" y2="244.0"><title>fault: chaos-cpu at 75 min</title></line>
+<line class="mark fault" x1="559.9" y1="236.0" x2="559.9" y2="244.0"><title>fault: smoker-node-kill at 77 min</title></line>
+<line class="mark fault" x1="571.8" y1="236.0" x2="571.8" y2="244.0"><title>fault: node-delay at 79 min</title></line>
+<line class="mark fault" x1="580.3" y1="236.0" x2="580.3" y2="244.0"><title>fault: job-pause at 80 min</title></line>
+<path class="mark special" d="M590.1,235.0 L595.1,240.0 L590.1,245.0 L585.1,240.0 Z"><title>special: all-off at 81 min</title></path>
+<line class="mark fault" x1="61.0" y1="255.0" x2="61.0" y2="263.0"/><text x="70.0" y="263">fault</text>
+<path class="mark upgrade" d="M117.5,254.0 L122.5,263.0 L112.5,263.0 Z"/><text x="126.5" y="263">upgrade walk</text>
+<path class="mark special" d="M219.5,254.0 L224.5,259.0 L219.5,264.0 L214.5,259.0 Z"/><text x="228.5" y="263">special</text>
+<path class="mark failure" d="M285.0,255.0 L293.0,263.0 M293.0,255.0 L285.0,263.0"/><text x="298.0" y="263">failure</text>
+</svg>

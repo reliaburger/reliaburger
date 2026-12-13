@@ -401,16 +401,17 @@ jobs:
         # own 3 GiB swap file this job lost its runner four times on 3 Dec
         # 2026 at the instrumented build's peak; the passing run on the same
         # commit got down to 1.1 GB of available memory with 1.5 GB paged
-        # out (#2622). / had 34 GB free at that run's lowest point, so 5 GiB
-        # more swap there still leaves the coverage run plenty (a 5 GB swap
-        # file filled / once, when the disk was smaller). give-swap uses
-        # zram on a device-mapper root. Swap is a cushion, not a budget: a
-        # host paging hard stalls the runner (docs/flakes.md).
+        # out (#2622). Without a separate /mnt it is zram, not a file on /:
+        # / had 34 GB free at its lowest then, but the 0.4.0 train's tests
+        # left 8.6 GiB, under the headroom floor below, with 5 GiB of swap
+        # file on it (12 Dec 2026). Runners on device-mapper have passed on
+        # zram since #2622. Swap is a cushion, not a budget: a host paging
+        # hard stalls the runner (docs/flakes.md).
         run: |
           if mountpoint -q /mnt; then
             scripts/ci/give-swap 8388608 /mnt
           else
-            scripts/ci/give-swap 8388608 /
+            scripts/ci/give-swap 8388608 zram
           fi
           free -h
           swapon --show
