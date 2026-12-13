@@ -1164,6 +1164,7 @@ fn collect_tokens(
                 .map(|token| TokenObservation {
                     name: token.name,
                     role: token.role,
+                    kind: token.kind,
                     created_at: token.created_at,
                     expires_at: token.expires_at,
                 })

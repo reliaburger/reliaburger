@@ -21,6 +21,9 @@ pub struct TokenSummary {
     pub name: String,
     /// Role the token grants.
     pub role: String,
+    /// A person's token or an agent's.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// The apps and namespaces the token is confined to.
     #[serde(default)]
     pub scope: TokenScopeSummary,

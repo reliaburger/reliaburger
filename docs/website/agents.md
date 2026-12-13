@@ -161,8 +161,10 @@ A failure carries `error` instead of `data`:
 `code` is one of a fixed list: `usage`, `no_endpoint`, `unreachable`, `dns`,
 `tls_untrusted`, `timeout`, `unauthenticated`, `forbidden`, `not_found`,
 `conflict`, `api`, `source_mismatch`, `build_failed`, `unsupported_platform`,
-`internal`, `lease_held`, `stale`, `guardrail` and `command_not_found`
-(`relish exec`'s command isn't there; exit `127`). `status` is the HTTP status when the API answered with one,
+`internal`, `lease_held`, `stale`, `guardrail`, `command_not_found`
+(`relish exec`'s command isn't there; exit `127`), `setup_stopped`
+(`relish setup --ssh` stopped; rerun it to resume), and `host_key_unknown`
+and `host_key_changed` (it refused a machine's SSH host key). `status` is the HTTP status when the API answered with one,
 and `endpoint` the address `relish` dialled when the connection failed.
 `code` and `message` are always there; `endpoint`, `status` and `hint` only
 when they apply, and `error.lease`, the lease in the way, only with
@@ -178,7 +180,7 @@ trusts (pass the cluster CA with `--ca-cert`), and `unreachable` for the rest.
 | `0` | The command answered. Read `data`. |
 | `2` | Usage: a wrong command, flag or value (`usage`). |
 | `3` | Couldn't reach or authenticate to the cluster (`no_endpoint`, `unreachable`, `dns`, `tls_untrusted`, `timeout`, `unauthenticated`). |
-| `4` | The cluster refused: the token's role (`forbidden`), a policy (`guardrail`), or someone's lease (`lease_held`). |
+| `4` | The cluster refused: the token's role (`forbidden`), a policy (`guardrail`), or someone's lease (`lease_held`); or setup refused a host key (`host_key_unknown`, `host_key_changed`). |
 | `5` | Anything else. |
 
 A command that finds three critical problems still exits `0`: it answered,
@@ -1175,8 +1177,9 @@ Setup keeps to a few rules, and each one has a test:
   alone: the status is `unreadable` and the `note` holds the
   entry to paste in by hand.
 - **Your entry stays yours.** A `reliaburger` entry that isn't exactly the
-  one setup writes is reported as a `conflict` and left alone. `--force`
-  replaces it, or with `--remove`, takes it out.
+  one setup writes is reported as a `conflict` and left alone, and so is one
+  that starts a `relish` at another path, unless that path leads to this
+  same `relish`. `--force` replaces it, or with `--remove`, takes it out.
 - **Running it twice changes nothing.** The second time every status is
   `unchanged`.
 - **No entry approves anything.** There's no `trust` flag, no auto-approve
@@ -1412,13 +1415,13 @@ Offer four places and wait for the answer:
   become Reliaburger appliances. Their disks are erased, and your human does
   the hands-on part (step 3).
 
-One machine is enough to try it. Three form a council that survives losing one.
+One machine is enough to try it; three survive losing one.
 
 ### 2. A cloud: check first, and ask before anything costs money
 
 Use the provider's own CLI, logged in by your human: `gcloud`, `oci`,
-`hcloud`, `doctl` or `aws`. Look up today's sizes, prices and free allowances
-on its own pages before you suggest anything: they change.
+`hcloud`, `doctl` or `aws`. Check today's sizes, prices and free allowances
+on its own pages first: they change.
 Then say what you'd create and what it costs per month, and create nothing
 paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:
@@ -1461,15 +1464,13 @@ packages:
   - btrfs-progs
   - nftables
   - curl
+  - buildah
 ```
 
 It carries nothing secret: the provider and anything on the machine may
-read it. Setup makes each node's join
-token itself, over SSH, good for one use in five minutes. Wait for cloud-init
-to finish before setup, or the two fight over `apt`:
-`ssh reliaburger@<address> cloud-init status --wait`. Wait for `status:
-done`; it exits `2` when cloud-init finished with only warnings, often
-from the provider's own config.
+read it. Setup makes each node's join token itself, over SSH, good for one
+use in five minutes, and waits for cloud-init. Each machine's console
+output shows its SSH host key fingerprints, for step 4.
 
 ### 3. Spare machines: check, then hand them over
 
@@ -1513,15 +1514,18 @@ relish setup --quickstart -o json
 relish setup --ssh reliaburger@203.0.113.10,reliaburger@203.0.113.11,reliaburger@203.0.113.12 -o json
 ```
 
-Neither asks anything. SSH runs with `BatchMode`, so a key that wants a
-passphrase fails at once instead of waiting. Progress goes to stderr and, when
-the cluster is up, one JSON document to stdout: `nodes`, the `api` endpoint,
+Neither asks anything. SSH runs with `BatchMode`: a key that wants a
+passphrase fails at once, and a new machine's host key stops setup with
+`host_key_unknown`. Ask your human before you add `--accept-new-host-keys`,
+which trusts new keys, never changed ones (`host_key_changed`: tell them),
+then show them each node's `host_key` beside the console's. Progress goes
+to stderr and, when the cluster is up, one JSON document to stdout: `nodes`, the `api` endpoint,
 the `app` address, the `context` file holding the admin credential (never the
 credential itself), `back_up` for a cluster over SSH, `root_backup` (the
 root CA key), `next`, `teardown` and `warnings`. Quote it; don't
-paraphrase. A warning means the `next` commands will fail until it's dealt
-with, and it says how, usually a firewall rule. If setup stops, rerun
-it: it resumes.
+paraphrase. Over SSH it's the envelope: those fields are in `data`, with
+`next` and `warnings` beside it. Each warning says what to fix, such as a
+firewall rule or Buildah for builds. If setup stops, rerun it: it resumes.
 
 ### 5. Show them around
 
@@ -1529,9 +1533,11 @@ Run `relish status`, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as
 `08_five-minute-tour.md` from `llms.txt`. The tour changes only its own demo
 app. Its fault commands take `--acknowledge`, so say
-what they'll break first. Its addresses are a laptop cluster's; on machines
-over SSH, use the `app` address from the report, and skip the faults, which
-those nodes refuse.
+what they'll break first. Its addresses are a laptop cluster's. Over SSH,
+use `curl -H 'Host: burger.localhost' <app>` and skip the faults (refused
+there), "Lose a node" and "Clean up"; the dashboard is your human's. You
+hold setup's admin context, so your human runs `relish proposal approve`
+and `relish undo`: never approve your own proposal.
 
 ### 6. Leave a summary and the way out
 
@@ -1540,7 +1546,8 @@ the app, where the admin credential lives, what to back up and move offline,
 what it costs per month, and how to remove it: the report's `teardown` (quote
 its `run`, and ask before you run it), plus the provider's delete command for
 every machine you made. Then suggest a
-read-only token for your next session (see "A read-only token"), and
+read-only token for the rest of this session and the next (see "A
+read-only token"), and
 `relish agent setup` to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add `--yes`:
 

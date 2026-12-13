@@ -6342,8 +6342,7 @@ nothing beside it, finds nothing the second time, and refuses to delete
 past a busy mount.
 
 Only when every machine is clean does it forget the cluster here: the state
-directory but its lock, the identity that opens the root backup, and the
-saved context, the same steps as `relish local destroy`. If a machine
+directory, the identity that opens the root backup, and the saved context. If a machine
 failed, it keeps them and says so, so the same command can run again. That
 condition is a *let chain*, new in Rust 2024: `if` with a boolean and a
 pattern match joined by `&&`, where the body runs only when both hold:
@@ -6385,10 +6384,218 @@ and installs the packages a node needs. Then the agent runs `relish setup
 over SSH, good for one use in five minutes. The only key anywhere in the user
 data is a public one.
 
-One trap the playbook warns about: cloud-init's own `apt` run can still be
-going when the machine first answers SSH, and setup's `apt-get` would then
-fail on the package lock. So the agent waits with `cloud-init status --wait`
-first.
+One trap: cloud-init's own `apt` run can still be going when the machine
+first answers SSH, and setup's `apt-get` would then fail on the package lock.
+The playbook used to have the agent wait with `ssh ... cloud-init status
+--wait` first. That `ssh` was the agent's first contact with a new machine,
+so it stopped at the host key (below), and setup's package step now waits
+for cloud-init itself before it runs `apt-get`, whatever cloud-init's
+verdict: exit 2 means "done, with warnings", often from the provider's own
+config, and that's no reason to stop.
+
+### What an agent following it found
+
+The playbook was Beta, and the 0.3.6 gate ran it the way it's meant to run:
+an agent, three throwaway Lima VMs from the playbook's own cloud-init, and
+nothing but the guide (#2557, recorded in
+`docs/qualification/2026-12-13-v0.3.6-agent-setup-ssh-session.md`). The
+cluster came up, but the record lists thirteen gaps. One needs the
+post-release docs pass (the tour's version strings); the rest are fixed in
+code or in the playbook.
+
+**Meeting a machine for the first time.** On fresh machines, the first `ssh`
+stopped at `Host key verification failed.`, and so did setup. Setup runs
+`ssh` with `BatchMode`, so it never asks, and an unknown host key is a
+question. Its hint said "connect to it once by hand", which an agent can't do
+without its human or switching the check off, and the removal called the
+same failure `unreachable`. This one was the maintainer's decision, as it's
+about trust, and the answer is a flag: `--accept-new-host-keys` passes
+OpenSSH's `StrictHostKeyChecking=accept-new`. That's the policy `ssh` offers
+for exactly this case: a key it has never seen is recorded in the person's
+own `known_hosts`, and a key that differs from a recorded one is still
+refused. The flag is never `StrictHostKeyChecking=no` and never a throwaway
+`known_hosts`; a test records the arguments setup passes and holds it to
+that. We considered keeping setup's keys in a `known_hosts` of its own, and
+didn't: plain `ssh` to the machines afterwards wouldn't know them, and
+anyone's `~/.ssh/config` would stop applying.
+
+Trust on first use is only as good as the check that follows, so setup's
+report lists each machine's fingerprints and whether this run accepted them,
+for the human to compare with the machine's console. Setup doesn't parse
+`known_hosts` itself, which can be hashed, can hold patterns, and can live
+anywhere `~/.ssh/config` says. It asks OpenSSH twice: `ssh -G` prints the
+configuration it would use for the machine, including `userknownhostsfile`
+and the name the key is filed under (`[host]:port` off port 22, or a
+`HostKeyAlias`), and `ssh-keygen -l -F NAME -f FILE` prints the fingerprint
+of each key filed under that name. Setup reads them before and after the
+pre-flight contact; any fingerprint after that wasn't there before was newly
+accepted.
+
+The first version passed `accept-new` for every machine, and review found
+the hole in that (#2938). `known_hosts` files keys by type, and the textbook
+reading of `accept-new` is that a machine offering a key of a type nothing
+is recorded for is "new", not "changed". Then someone in the middle of a
+machine you know, offering only ECDSA where you recorded Ed25519, would be
+accepted, and the report wouldn't even flag it, because the machine had
+keys before. We tried it against a throwaway `sshd` with only an ECDSA key:
+OpenSSH 9.6 on Ubuntu and 10.2 on macOS both call that key changed and
+refuse it, `accept-new` or not. But that's `ssh`'s choice, and setup drives
+whatever `ssh` the person has. So the flag now applies only where it's
+meant to: setup reads a machine's recorded keys first, and passes
+`accept-new` only to the first contact with a machine that has none. Every
+other call, including the later steps of the same run, gets `ssh`'s strict
+checks. And an `ssh` that does say "No ECDSA host key is known" for a
+machine with recorded keys is answered as a changed key, never as an
+unknown one whose hint offers the flag.
+
+```rust
+let before = self.known_host_keys(target).await?;
+let accept_new = self.accept_new_host_keys && before.is_empty();
+```
+
+The fake `ssh` that setup's tests drive plays the laxer reading on purpose,
+so the test for this case fails on the old code: with the flag, the old
+setup recorded the ECDSA key and carried on.
+
+A refused key is its own error, not text to search for:
+
+```rust
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct HostKeyRefused {
+    pub problem: HostKeyProblem,
+    pub message: String,
+}
+
+pub fn host_key_problem(error: &anyhow::Error) -> Option<HostKeyProblem> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HostKeyRefused>())
+        .map(|refused| refused.problem)
+}
+```
+
+An `anyhow::Error` wraps any error type, and each `.context(...)` adds a
+layer on top. `chain()` walks the layers from the outside in, and
+`downcast_ref::<HostKeyRefused>()` asks each one whether it's really a
+`HostKeyRefused`, much like `errors.As` in Go. So however many layers of
+"setup stopped" and "nothing was changed" go on top, the code that builds the
+envelope still finds the cause and answers `host_key_unknown` or
+`host_key_changed`, both exit 4 like any other refusal, with a hint that
+names the flag only for the first. Pre-flight checks every machine before it
+gives up, so several can fail at once; `HostKeyProblem` derives `Ord`, which
+orders an enum's variants as they're declared, so `Option::max` keeps the
+worst of them, `Changed` over `Unknown` over `None`. Review of #2938
+narrowed that. `host_key_unknown`'s hint says "run it again with the flag",
+which doesn't fix low memory on another machine, so pre-flight answers
+`host_key_unknown` only when unknown keys are every problem it found, and
+`setup_stopped` otherwise. A changed key still outranks the rest: whatever
+else is wrong, a person has to look at that machine. The message lists
+every problem either way.
+
+The removal reports host keys as setup does. Its check is its first
+contact with each machine, so it reads the keys around it too, and each
+machine in its answer carries the same `host_key`. For people, the
+fingerprints print after the check and before the question, so a newly
+accepted key is in front of them when they answer yes.
+
+The playbook now has the agent ask its human before it adds the flag, and
+show them the report's fingerprints beside the console's; cloud-init prints
+them there. Plain `ssh` works once setup has recorded the keys, which is why
+the cloud-init wait moved into setup.
+
+**The report became an envelope.** The guide tells an agent to "read `ok`,
+then `data` or `error.code`", and `setup --ssh -o json` printed a bare
+report with no `ok`, and on failure nothing at all on stdout. Its own
+`--remove` was already an envelope, so the two halves of one command
+disagreed. The report now has two parts:
+
+```rust
+pub struct SetupReport {
+    #[serde(flatten)]
+    pub data: SetupData,
+    pub next: Vec<NextStep>,
+    pub warnings: Vec<String>,
+}
+```
+
+`#[serde(flatten)]` writes `data`'s fields into the report's own object,
+so the laptop's JSON keeps its shape. Over SSH, `into_envelope` moves
+`data` into an envelope whose command is `setup ssh`, and `next` and
+`warnings` into the envelope's own fields. `NextStep` is now the envelope's
+type, so every step says `read_only`. A failure is an envelope too, with a
+new code, `setup_stopped`: setup checkpoints every step, so "run it again"
+is the useful answer, and none of the old codes said that. Arguments that
+can't work (two `--advertise` lists of the wrong length, say) are `usage`
+and exit 2, before anything touches a machine.
+
+**Setup says what's missing for the tour.** The tour's first `relish build`
+answered 503: no node had Buildah. Setup doesn't install it, because it's
+large and only builds use it. But the pre-flight script, which already reads
+each machine's facts over SSH, now also runs `buildah --version` with the
+`PATH` systemd gives Bun, which is exactly how Bun decides it can build. When
+no machine passes, the report's `warnings` says so and names the package.
+The playbook's cloud-init installs it, and `tests/suite/cloud_init.rs` now
+wants setup's packages followed by `server::BUILD_PACKAGES`.
+
+Setup also waits for Pickle. Right after setup, `relish wtf` warned that
+Pickle was degraded on every node: the demo's image had five layers with
+one copy each, and two minutes later Pickle had made the rest. An agent
+reports that to its human as a fault. Setup's verify stage now asks every
+node, through `GET /v1/capabilities/cluster`, until each registry is ready,
+reachable and has no layer short of copies, for up to three minutes. Running
+out of time isn't a failed setup, just a warning that says why `wtf` may
+complain for a while.
+
+**Smaller things, each with its test.** The admin token was `laptop-admin`
+on servers; `security::prepare` now names it `<cluster>-admin` when the
+cluster has SSH machines. A refused fault said only "cluster policy does not
+allow this operation"; `SafetyError::OperationNotAllowed` now carries the
+operation, and its message says that fault injection is off and names
+`[testing] allowed_operations`. Agent tokens live an hour or a day, so `wtf`
+called the tour's token "expiring soon" from the moment it was made; the
+token list now carries each token's `kind`, and `wtf` leaves an agent
+token's near expiry alone. `relish status` counted only named jobs' runs, so
+a finished `relish batch submit` was missing from its jobs line while
+`relish jobs` listed it; it now counts runs as `relish jobs` lists them, a
+manifest as one run. `relish agent setup` wrote a bare `relish` into every
+agent's config, which an editor started from the Dock can't find on its
+`PATH`; it now writes the running binary's absolute path, plus
+`RELIABURGER_HOME` when that's set, and still recognises its old entries as
+its own, so a rerun replaces them without `--force`. Review of #2938 found
+two edges. On Linux, `std::env::current_exe()` reads `/proc/self/exe`, which
+the kernel has already resolved through every symlink, so a Homebrew or
+cargo `relish` would pin a versioned file that the next upgrade deletes.
+Setup now writes the `relish` that `PATH` finds when that's the same file,
+which `std::fs::canonicalize` on both paths decides, and the running
+binary's path otherwise. And setup claimed any entry whose command was named
+`relish`, at any path, so a hand-written `/opt/x/relish mcp` was replaced
+without `--force`. It now claims a bare `relish`, its old entries, and an
+entry that starts this same file; any other `relish` is someone's.
+
+The last fix is about a lock. The removal said it deleted the cluster's
+state directory, and left the directory with an empty `operation.lock` in
+it. The lock had been kept on purpose: delete a lock file someone else has
+open, and they can lock the deleted file while a newcomer locks a new one
+under the same name. `FileLock` already had the cure, `still_names`, which
+compares the inode it holds with the one the path names now. Every opener
+of `operation.lock` now checks it after locking and refuses a file that was
+deleted under it, so `Operation::remove` can delete the directory, lock
+last, while it still holds the lock. Taking the lock out of the operation
+uses `Arc::try_unwrap`, which hands back the value inside an `Arc` only when
+no other clone exists. A checkpoint write still running holds a clone, and
+then removal says so instead of deleting under it.
+
+Review found one gap left (#2938). Removing the lock file releases the lock,
+and only then can the directory go, because `rmdir` needs it empty. In
+between, a `setup --ssh` of the same name can create a fresh
+`operation.lock` there, and the removal failed "directory not empty" after
+removing everything. Everything of the removed cluster is gone by then, so
+`Operation::remove` now treats `ErrorKind::DirectoryNotEmpty` from that last
+`rmdir` as done, and leaves the newcomer's file alone. We considered
+renaming the directory aside first, which closes the window, and didn't: it
+adds a name nobody chose, and a crash between the rename and the delete
+leaves a stray copy of the state beside the clusters.
 
 ### The install tabs
 
@@ -6439,7 +6646,8 @@ the order can't outlive the evidence for it (#2551).
 - `src/bin/relish.rs`'s refusal test now has the guided `setup` refusing JSON
   and `setup --quickstart` and `setup --ssh` taking it.
 - `tests/suite/cloud_init.rs` holds the snippet to the code it serves, since
-  nothing in CI boots it: the packages are exactly `server::PACKAGES`, the
+  nothing in CI boots it: the packages are exactly `server::PACKAGES` and
+  then `server::BUILD_PACKAGES`, the
   user it makes is the one the playbook's `setup --ssh` line logs in as, with
   passwordless `sudo` and no password login, it mentions no token or key
   file, and the install and setup lines beside it use flags the installer and
@@ -6460,8 +6668,9 @@ block, with only a throwaway key changed. Lima writes its own user-data, so
 the block can't be a VM's first boot. It goes in as a second cloud-init
 instance: a NoCloud seed with a new instance-id, and a real reboot. From
 then on the harness logs in only as the `reliaburger` user the block made.
-It runs `setup --ssh -o json`, checks that stdout is one document with every
-field the playbook quotes, runs each `next` command, and fetches the `app`.
+It runs `setup --ssh -o json`, checks that stdout is one `setup ssh`
+envelope with every field the playbook quotes and `read_only` on each
+`next` step, runs each `next` command, and fetches the `app`.
 Then it does what the report's `teardown` says: it runs `teardown.run`,
 checks every machine is clean before a reboot and again after one, and runs
 it a second time, which must find every machine already clean and no state
@@ -11242,8 +11451,8 @@ asked for `--propose`. Calling that a `conflict` would make everyone who
 upgrades type `--force`. So `Client::is_own` reads the entry's `args`, turns
 them back into a `Mode` if they're one of ours, rebuilds the entry for that
 mode and compares the whole thing. If it matches, it's setup's own, from
-another run, and gets replaced without `--force`. A hand-added `env` key or
-an absolute path to `relish` still makes it yours.
+another run, and gets replaced without `--force`. A hand-added `env` key, or
+a path to some other `relish`, still makes it yours.
 
 The token warnings came across too, but they had to change shape. `relish
 mcp` prints them on stderr, where an MCP client usually swallows them. Setup

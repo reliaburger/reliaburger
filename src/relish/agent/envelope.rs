@@ -148,6 +148,11 @@ pub enum CommandName {
     #[serde(rename = "setup remove")]
     #[value(name = "setup-remove")]
     SetupRemove,
+    /// `relish setup --ssh MACHINES -o json`: outside `relish agent`, in
+    /// the same envelope, failures too (#2557).
+    #[serde(rename = "setup ssh")]
+    #[value(name = "setup-ssh")]
+    SetupSsh,
     /// `relish local status -o json`, when there's no such cluster: the
     /// failure is an envelope, so an agent can match `not_found` (#2577).
     #[serde(rename = "local status")]
@@ -211,6 +216,7 @@ impl CommandName {
             CommandName::Apply => "apply",
             CommandName::Exec => "exec",
             CommandName::SetupRemove => "setup remove",
+            CommandName::SetupSsh => "setup ssh",
             CommandName::LocalStatus => "local status",
             CommandName::LocalStart => "local start",
             CommandName::LocalStop => "local stop",
@@ -259,6 +265,7 @@ impl CommandName {
         CommandName::Apply,
         CommandName::Exec,
         CommandName::SetupRemove,
+        CommandName::SetupSsh,
     ];
 }
 
@@ -360,6 +367,18 @@ pub enum ErrorCode {
     /// `relish exec`'s command isn't in the instance, so nothing of it ran
     /// (a shell's exit 127).
     CommandNotFound,
+    /// `relish setup --ssh` stopped before the cluster was up; `message`
+    /// says on which machine and why. Running the same command again
+    /// resumes from its checkpoints.
+    SetupStopped,
+    /// `relish setup --ssh` (or its `--remove`) met a machine whose SSH host
+    /// key this computer has never recorded. A human compares the
+    /// fingerprint, then the command runs again with
+    /// `--accept-new-host-keys`.
+    HostKeyUnknown,
+    /// A machine's SSH host key isn't the one this computer recorded for
+    /// it. No flag accepts that: a human checks the machine.
+    HostKeyChanged,
 }
 
 /// The process exit status of a `relish agent` command.
@@ -405,9 +424,11 @@ impl ErrorCode {
             | ErrorCode::TlsUntrusted
             | ErrorCode::Timeout
             | ErrorCode::Unauthenticated => ExitStatus::Unreachable,
-            ErrorCode::Forbidden | ErrorCode::LeaseHeld | ErrorCode::Guardrail => {
-                ExitStatus::Refused
-            }
+            ErrorCode::Forbidden
+            | ErrorCode::LeaseHeld
+            | ErrorCode::Guardrail
+            | ErrorCode::HostKeyUnknown
+            | ErrorCode::HostKeyChanged => ExitStatus::Refused,
             ErrorCode::NotFound
             | ErrorCode::Conflict
             | ErrorCode::Stale
@@ -416,7 +437,8 @@ impl ErrorCode {
             | ErrorCode::BuildFailed
             | ErrorCode::UnsupportedPlatform
             | ErrorCode::Internal
-            | ErrorCode::CommandNotFound => ExitStatus::Failed,
+            | ErrorCode::CommandNotFound
+            | ErrorCode::SetupStopped => ExitStatus::Failed,
         }
     }
 }

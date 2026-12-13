@@ -187,7 +187,8 @@ service reaches every tenant, so those need `fault` with `apps = ["*"]` and no
 unset, `unknown`. On `production` and `unknown` clusters every injection also
 needs `allow_protected_mutation = true`, a second switch you flip on purpose.
 A server install writes no `[testing]` section, so every fault is refused until
-an operator opts in. A laptop cluster from
+an operator opts in. The refusal says so: `fault injection is off on this
+cluster`, naming the operation `allowed_operations` lacks. A laptop cluster from
 `relish setup --quickstart` is the exception: it's a throwaway development
 cluster, so each node's config says
 

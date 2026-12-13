@@ -198,8 +198,10 @@ that is the answer, like <code>findings</code>, is there even when empty.</p>
 <p><code>code</code> is one of a fixed list: <code>usage</code>, <code>no_endpoint</code>, <code>unreachable</code>, <code>dns</code>,
 <code>tls_untrusted</code>, <code>timeout</code>, <code>unauthenticated</code>, <code>forbidden</code>, <code>not_found</code>,
 <code>conflict</code>, <code>api</code>, <code>source_mismatch</code>, <code>build_failed</code>, <code>unsupported_platform</code>,
-<code>internal</code>, <code>lease_held</code>, <code>stale</code>, <code>guardrail</code> and <code>command_not_found</code>
-(<code>relish exec</code>'s command isn't there; exit <code>127</code>). <code>status</code> is the HTTP status when the API answered with one,
+<code>internal</code>, <code>lease_held</code>, <code>stale</code>, <code>guardrail</code>, <code>command_not_found</code>
+(<code>relish exec</code>'s command isn't there; exit <code>127</code>), <code>setup_stopped</code>
+(<code>relish setup --ssh</code> stopped; rerun it to resume), and <code>host_key_unknown</code>
+and <code>host_key_changed</code> (it refused a machine's SSH host key). <code>status</code> is the HTTP status when the API answered with one,
 and <code>endpoint</code> the address <code>relish</code> dialled when the connection failed.
 <code>code</code> and <code>message</code> are always there; <code>endpoint</code>, <code>status</code> and <code>hint</code> only
 when they apply, and <code>error.lease</code>, the lease in the way, only with
@@ -214,7 +216,7 @@ trusts (pass the cluster CA with <code>--ca-cert</code>), and <code>unreachable<
 <tr><td><code>0</code></td><td>The command answered. Read <code>data</code>.</td></tr>
 <tr><td><code>2</code></td><td>Usage: a wrong command, flag or value (<code>usage</code>).</td></tr>
 <tr><td><code>3</code></td><td>Couldn't reach or authenticate to the cluster (<code>no_endpoint</code>, <code>unreachable</code>, <code>dns</code>, <code>tls_untrusted</code>, <code>timeout</code>, <code>unauthenticated</code>).</td></tr>
-<tr><td><code>4</code></td><td>The cluster refused: the token's role (<code>forbidden</code>), a policy (<code>guardrail</code>), or someone's lease (<code>lease_held</code>).</td></tr>
+<tr><td><code>4</code></td><td>The cluster refused: the token's role (<code>forbidden</code>), a policy (<code>guardrail</code>), or someone's lease (<code>lease_held</code>); or setup refused a host key (<code>host_key_unknown</code>, <code>host_key_changed</code>).</td></tr>
 <tr><td><code>5</code></td><td>Anything else.</td></tr>
 </tbody></table>
 <p>A command that finds three critical problems still exits <code>0</code>: it answered,
@@ -1005,8 +1007,9 @@ comments too. A YAML or JSON file with comments (VS Code allows them in
 alone: the status is <code>unreadable</code> and the <code>note</code> holds the
 entry to paste in by hand.</li>
 <li><strong>Your entry stays yours.</strong> A <code>reliaburger</code> entry that isn't exactly the
-one setup writes is reported as a <code>conflict</code> and left alone. <code>--force</code>
-replaces it, or with <code>--remove</code>, takes it out.</li>
+one setup writes is reported as a <code>conflict</code> and left alone, and so is one
+that starts a <code>relish</code> at another path, unless that path leads to this
+same <code>relish</code>. <code>--force</code> replaces it, or with <code>--remove</code>, takes it out.</li>
 <li><strong>Running it twice changes nothing.</strong> The second time every status is
 <code>unchanged</code>.</li>
 <li><strong>No entry approves anything.</strong> There's no <code>trust</code> flag, no auto-approve
@@ -1207,11 +1210,11 @@ own CLI.</li>
 become Reliaburger appliances. Their disks are erased, and your human does
 the hands-on part (step 3).</li>
 </ul>
-<p>One machine is enough to try it. Three form a council that survives losing one.</p>
+<p>One machine is enough to try it; three survive losing one.</p>
 <h3>2. A cloud: check first, and ask before anything costs money</h3>
 <p>Use the provider's own CLI, logged in by your human: <code>gcloud</code>, <code>oci</code>,
-<code>hcloud</code>, <code>doctl</code> or <code>aws</code>. Look up today's sizes, prices and free allowances
-on its own pages before you suggest anything: they change.
+<code>hcloud</code>, <code>doctl</code> or <code>aws</code>. Check today's sizes, prices and free allowances
+on its own pages first: they change.
 Then say what you'd create and what it costs per month, and create nothing
 paid without an explicit yes. Be honest when a free machine is too small. As
 of November 2026:</p>
@@ -1252,13 +1255,12 @@ packages:
   - btrfs-progs
   - nftables
   - curl
+  - buildah
 </code></pre>
 <p>It carries nothing secret: the provider and anything on the machine may
-read it. Setup makes each node's join
-token itself, over SSH, good for one use in five minutes. Wait for cloud-init
-to finish before setup, or the two fight over <code>apt</code>:
-<code>ssh reliaburger@&lt;address&gt; cloud-init status --wait</code>. Wait for <code>status: done</code>; it exits <code>2</code> when cloud-init finished with only warnings, often
-from the provider's own config.</p>
+read it. Setup makes each node's join token itself, over SSH, good for one
+use in five minutes, and waits for cloud-init. Each machine's console
+output shows its SSH host key fingerprints, for step 4.</p>
 <h3>3. Spare machines: check, then hand them over</h3>
 <p>Reliaburger brings its own OS here: an Ubuntu 26.04 appliance with a
 read-only, A/B-updated <code>/usr</code> and <code>bun</code> as its only service. Read
@@ -1290,30 +1292,36 @@ replicas during a reboot (#661, #656).</p>
 relish setup --quickstart -o json
 relish setup --ssh reliaburger@203.0.113.10,reliaburger@203.0.113.11,reliaburger@203.0.113.12 -o json
 </code></pre>
-<p>Neither asks anything. SSH runs with <code>BatchMode</code>, so a key that wants a
-passphrase fails at once instead of waiting. Progress goes to stderr and, when
-the cluster is up, one JSON document to stdout: <code>nodes</code>, the <code>api</code> endpoint,
+<p>Neither asks anything. SSH runs with <code>BatchMode</code>: a key that wants a
+passphrase fails at once, and a new machine's host key stops setup with
+<code>host_key_unknown</code>. Ask your human before you add <code>--accept-new-host-keys</code>,
+which trusts new keys, never changed ones (<code>host_key_changed</code>: tell them),
+then show them each node's <code>host_key</code> beside the console's. Progress goes
+to stderr and, when the cluster is up, one JSON document to stdout: <code>nodes</code>, the <code>api</code> endpoint,
 the <code>app</code> address, the <code>context</code> file holding the admin credential (never the
 credential itself), <code>back_up</code> for a cluster over SSH, <code>root_backup</code> (the
 root CA key), <code>next</code>, <code>teardown</code> and <code>warnings</code>. Quote it; don't
-paraphrase. A warning means the <code>next</code> commands will fail until it's dealt
-with, and it says how, usually a firewall rule. If setup stops, rerun
-it: it resumes.</p>
+paraphrase. Over SSH it's the envelope: those fields are in <code>data</code>, with
+<code>next</code> and <code>warnings</code> beside it. Each warning says what to fix, such as a
+firewall rule or Buildah for builds. If setup stops, rerun it: it resumes.</p>
 <h3>5. Show them around</h3>
 <p>Run <code>relish status</code>, then take your human through the five-minute tour, one
 command at a time, saying what each shows before you run the next. Read it as
 <code>08_five-minute-tour.md</code> from <code>llms.txt</code>. The tour changes only its own demo
 app. Its fault commands take <code>--acknowledge</code>, so say
-what they'll break first. Its addresses are a laptop cluster's; on machines
-over SSH, use the <code>app</code> address from the report, and skip the faults, which
-those nodes refuse.</p>
+what they'll break first. Its addresses are a laptop cluster's. Over SSH,
+use <code>curl -H 'Host: burger.localhost' &lt;app&gt;</code> and skip the faults (refused
+there), "Lose a node" and "Clean up"; the dashboard is your human's. You
+hold setup's admin context, so your human runs <code>relish proposal approve</code>
+and <code>relish undo</code>: never approve your own proposal.</p>
 <h3>6. Leave a summary and the way out</h3>
 <p>Finish with a short summary: where the cluster runs, its nodes, the API and
 the app, where the admin credential lives, what to back up and move offline,
 what it costs per month, and how to remove it: the report's <code>teardown</code> (quote
 its <code>run</code>, and ask before you run it), plus the provider's delete command for
 every machine you made. Then suggest a
-read-only token for your next session (see "A read-only token"), and
+read-only token for the rest of this session and the next (see "A
+read-only token"), and
 <code>relish agent setup</code> to wire Reliaburger into your human's agent clients
 (see "Wiring up your agent"); it only shows the change until they add <code>--yes</code>:</p>
 <pre><code class="language-sh">relish agent setup

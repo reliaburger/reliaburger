@@ -234,6 +234,14 @@ struct SetupOptions {
         conflicts_with_all = ["quickstart", "advertise", "api_port", "ingress_port", "development_binaries", "release_mirror"]
     )]
     remove: bool,
+    /// Trust a --ssh machine's SSH host key the first time this computer
+    /// meets it, and record it in your known_hosts (OpenSSH's
+    /// StrictHostKeyChecking=accept-new). Only a machine with no recorded
+    /// key: a key that changed since it was recorded is still refused, and so
+    /// is a known machine's key of another type. The report lists each
+    /// fingerprint: compare them with the machines' consoles.
+    #[arg(long, requires = "ssh", conflicts_with = "quickstart")]
+    accept_new_host_keys: bool,
 
     /// Accept the default answer to every question (non-interactive).
     #[arg(long)]
@@ -4330,6 +4338,7 @@ async fn main() -> ExitCode {
                 timings,
                 profile,
                 remove,
+                accept_new_host_keys,
                 yes,
                 ref dir,
                 ref release_url,
@@ -4350,37 +4359,29 @@ async fn main() -> ExitCode {
                         name: name.unwrap_or_else(|| "servers".into()),
                         targets,
                         confirmed: yes,
+                        accept_new_host_keys,
                         output: cli.output,
                     })
                     .await,
                 );
             }
             if let Some(machines) = ssh {
-                let run = async {
-                    let targets = reliaburger::relish::quickstart::ssh::parse_targets(&machines)?;
-                    let advertise = advertise
-                        .iter()
-                        .flat_map(|list| list.split(','))
-                        .map(str::parse)
-                        .collect::<Result<Vec<std::net::Ipv4Addr>, _>>()?;
-                    reliaburger::relish::quickstart::server_runner::run(
-                        reliaburger::relish::quickstart::server_runner::Options {
-                            name: name.unwrap_or_else(|| "servers".into()),
-                            targets,
-                            advertise,
-                            api_port: api_port.unwrap_or(19117),
-                            ingress_port: ingress_port.unwrap_or(18080),
-                            development_binaries,
-                            release_mirror,
-                            profile: profile.into(),
-                            output: cli.output,
-                        },
-                    )
-                    .await
-                };
-                run.await.map_err(|error: anyhow::Error| {
-                    reliaburger::relish::RelishError::InitFailed(format!("{error:#}"))
-                })
+                use reliaburger::relish::quickstart::server_runner;
+                return finish_outcome(
+                    server_runner::run_command(server_runner::Request {
+                        machines,
+                        advertise: advertise.into_iter().collect(),
+                        name: name.unwrap_or_else(|| "servers".into()),
+                        api_port: api_port.unwrap_or(19117),
+                        ingress_port: ingress_port.unwrap_or(18080),
+                        development_binaries,
+                        release_mirror,
+                        profile: profile.into(),
+                        accept_new_host_keys,
+                        output: cli.output,
+                    })
+                    .await,
+                );
             } else if quickstart {
                 reliaburger::relish::quickstart::runner::run(
                     reliaburger::relish::quickstart::runner::Options {
@@ -6831,6 +6832,27 @@ mod tests {
             Command::Setup(ref options) if options.remove && options.yes
         ));
         assert!(parse(&["relish", "setup", "--remove"]).is_err());
+        // #2557, gap 1: trusting a new host key goes with --ssh, building
+        // or removing, and nothing else.
+        for args in [
+            &["relish", "setup", "--ssh", "u@a", "--accept-new-host-keys"][..],
+            &[
+                "relish",
+                "setup",
+                "--ssh",
+                "u@a",
+                "--remove",
+                "--accept-new-host-keys",
+            ],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Setup(ref options) if options.accept_new_host_keys
+            ));
+        }
+        assert!(parse(&["relish", "setup", "--quickstart", "--accept-new-host-keys"]).is_err());
+        assert!(parse(&["relish", "setup", "--accept-new-host-keys"]).is_err());
         assert!(parse(&["relish", "setup", "--quickstart", "--remove"]).is_err());
         for flag in [
             ["--advertise", "10.0.0.1"],

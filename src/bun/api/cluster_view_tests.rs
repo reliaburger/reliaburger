@@ -1371,7 +1371,7 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
         crate::sesame::token::create_token("admin", ApiRole::Admin, TokenScope::default(), None)
             .unwrap();
     let expiry = SystemTime::now() + Duration::from_secs(10 * 86_400);
-    let reader = crate::sesame::token::create_token(
+    let mut reader = crate::sesame::token::create_token(
         "reader",
         ApiRole::ReadOnly,
         TokenScope {
@@ -1381,6 +1381,9 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
         Some(expiry),
     )
     .unwrap();
+    // An agent's token, so the list must say so: `relish wtf` leaves an
+    // agent token's near expiry alone by its kind (#2557, gap 8).
+    reader.token.kind = crate::sesame::types::TokenKind::Agent;
     let tokens = vec![admin.token.clone(), reader.token.clone()];
     let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
     setup.council = Some(council_with_tokens("token-last-used", &tokens).await);
@@ -1393,6 +1396,11 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
     let view: crate::bun::cluster_view::ClusterTokens = serde_json::from_slice(&body).unwrap();
     let listed = token_named(&view, "reader");
     assert_eq!(listed.role, "read-only");
+    assert_eq!(listed.kind, crate::sesame::types::TokenKind::Agent);
+    assert_eq!(
+        token_named(&view, "admin").kind,
+        crate::sesame::types::TokenKind::Human
+    );
     assert_eq!(listed.scope.apps, Some(vec!["web".to_string()]));
     assert_eq!(listed.scope.namespaces, Some(vec!["team".to_string()]));
     assert_eq!(
@@ -1441,6 +1449,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 name: "ci".into(),
                 principal: ci_principal,
                 role: "deployer".into(),
+                kind: Default::default(),
                 scope: TokenScope::default(),
                 created_at: 0,
                 expires_at: None,
@@ -1450,6 +1459,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 name: "stranger".into(),
                 principal: "token:stranger".into(),
                 role: "admin".into(),
+                kind: Default::default(),
                 scope: TokenScope::default(),
                 created_at: 0,
                 expires_at: None,

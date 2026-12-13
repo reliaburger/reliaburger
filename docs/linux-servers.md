@@ -877,8 +877,9 @@ Reliaburger includes a built-in chaos engineering subsystem (Smoker) for injecti
 Faults can take down real traffic, so Bun enforces a server-side safety policy
 (the `[testing]` section in `node.toml`). The node configs above leave it out
 on purpose: with no `[testing]` section, the safety class is `unknown`, which
-is protected, and every fault is refused (`403: cluster policy does not allow
-this operation`).
+is protected, and every fault is refused (`403: fault injection is off on
+this cluster: inject_workload_faults isn't in [testing] allowed_operations
+...`).
 
 Only opt in on a test cluster you're happy to break. Add this to
 `/etc/reliaburger/node.toml` on every node, then restart the nodes one at a

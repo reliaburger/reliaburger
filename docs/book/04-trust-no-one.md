@@ -127,6 +127,15 @@ builds on the spot and still owns, and the quickstart lends one to a constant
 baked into the binary (its type is `&'static str`, a borrow that lasts the
 whole program). Neither copies anything into the function.
 
+`relish setup --ssh` then repeated the mistake: it shares the quickstart's
+`security::prepare`, so a cluster on servers had a `laptop-admin` too, and
+an agent-guided session found it in the timeline (#2557). `prepare` now
+asks a small function for the name: `laptop-admin` when the cluster has no
+SSH machines, and `format!("{}-admin", spec.name)`, such as
+`servers-admin`, when it has. That one returns an owned `String`, because
+one of its answers is built on the spot, and `prepare` lends it to
+`prepare_in` with `&`.
+
 The first mTLS dev cluster formed a healthy council and then failed every
 linearizable read on the leader. Pulls failed, and `relish wtf` said the leader
 wasn't the leader. The cause was a timing budget. Our Raft transport opens a

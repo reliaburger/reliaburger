@@ -2247,8 +2247,10 @@ fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
 ///
 /// Admin tokens are exempt from the default lifetime (F05 decision 6), so
 /// age is the only nudge they get. The tokens `relish mcp` makes are left
-/// out: they live a day and it renews them itself.
+/// out: they live a day and it renews them itself. So is an agent token's
+/// near expiry: it lives an hour or a day by design.
 fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::sesame::types::TokenKind;
     let Some(tokens) = inputs.cluster.tokens.value() else {
         return;
     };
@@ -2278,7 +2280,8 @@ fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
                 cause: None,
                 strands: Vec::new(),
             }),
-            Some(at) if at <= horizon => Some(WtfFinding {
+            // Agent tokens are short-lived on purpose (#2557).
+            Some(at) if at <= horizon && token.kind != TokenKind::Agent => Some(WtfFinding {
                 id: "token-expiring".to_string(),
                 title: format!("API token {} expires soon", token.name),
                 details: vec![format!(
@@ -3901,6 +3904,7 @@ pub(super) mod tests {
         TokenObservation {
             name: name.to_string(),
             role: role.to_string(),
+            kind: crate::sesame::types::TokenKind::Human,
             created_at,
             expires_at,
         }
@@ -3965,6 +3969,21 @@ pub(super) mod tests {
         ]);
         let report = diagnose(&inputs);
         assert_eq!(warning_ids(&report), [("token-expiring", "token.agent")]);
+    }
+
+    /// An agent token lives an hour or a day by design, so it's "expiring
+    /// soon" from the moment it's made: not a warning (#2557, gap 8).
+    #[test]
+    fn agent_tokens_are_not_expiry_warnings() {
+        let mut inputs = healthy_inputs();
+        let mut agent = token("burger-agent", "deployer", NOW - 60, Some(NOW + 3_540));
+        agent.kind = crate::sesame::types::TokenKind::Agent;
+        inputs.cluster.tokens = available(vec![
+            agent,
+            token("person", "read-only", NOW - 60, Some(NOW + 3_540)),
+        ]);
+        let report = diagnose(&inputs);
+        assert_eq!(warning_ids(&report), [("token-expiring", "token.person")]);
     }
 
     #[test]
