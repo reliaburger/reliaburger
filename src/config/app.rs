@@ -353,8 +353,9 @@ pub struct HealthSpec {
     /// then neither withdraw nor restart it; if it hasn't passed by then
     /// it's given up and marked failed. Default: 300.
     pub startup_timeout: Option<u64>,
-    /// Seconds an instance may stay not ready, failing every probe, before
-    /// it's restarted. Default: 60, or the interval when that's longer.
+    /// Seconds an instance may stay not ready before it's restarted; only
+    /// a return to ready (`threshold_healthy` passes) resets the clock.
+    /// Default: 60, or the interval when that's longer.
     pub restart_after: Option<u64>,
     /// Whether a failing check ever restarts the instance. `false`
     /// withdraws it from traffic and leaves it running. Default: true.

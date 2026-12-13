@@ -168,11 +168,13 @@ Each instance goes through three phases:
   ready.
 - **Not ready.** It's withdrawn from traffic at once, everywhere, but its
   process keeps running and its open connections are left alone.
-  `threshold_healthy` passes put it back, with no restart. Only if it keeps
-  failing for `restart_after` seconds is it restarted, with the usual
-  backoff, and the node records `restart.health_failed` with the probe, how
-  long it had been failing and the `restart_after` it hit. A pass in between
-  starts that clock again.
+  `threshold_healthy` passes put it back, with no restart. Only if it stays not ready
+  for `restart_after` seconds is it restarted, with the usual backoff, and
+  the node records `restart.health_failed` with the probe, how long it had
+  been not ready and the `restart_after` it hit. Only a return to ready
+  (`threshold_healthy` passes in a row) starts that clock again, so a hung
+  app whose probe passes now and then is still restarted (the maintainer's
+  decision of 13 December 2026).
 
 Withdrawing is cheap and undoes itself; restarting throws away the
 instance's caches and moves its load to the others. So an app that's

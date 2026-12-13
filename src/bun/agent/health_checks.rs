@@ -246,8 +246,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         .as_ref()
                         .and_then(|config| config.restart_after)
                     {
-                        Some(after) =>
-                            format!("restarted if it keeps failing for {}s", after.as_secs()),
+                        Some(after) => format!(
+                            "restarted unless it's ready again within {}s",
+                            after.as_secs()
+                        ),
                         None => "it won't be restarted (restart = false)".to_string(),
                     }
                 ),
@@ -276,7 +278,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         // A later probe can complete publication that the transition probe
         // failed. Withdrawal comes first; the restart waits until the
-        // instance has been failing for `restart_after` (#634).
+        // instance has been not ready for `restart_after` (#634).
         self.restart_published_unhealthy(&instance_id, now).await;
 
         self.supervisor
@@ -285,7 +287,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Restart a not-ready instance whose withdrawal is published, once it
-    /// has been failing for its `restart_after` (#634).
+    /// has been not ready for its `restart_after` (#634).
     async fn restart_published_unhealthy(&mut self, instance_id: &InstanceId, now: Instant) {
         if !self.supervisor.health_restart_due(instance_id, now) {
             return;

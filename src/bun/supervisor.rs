@@ -1105,9 +1105,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         if let Some(new_state) = transition {
             instance.state = instance.state.transition_to(new_state)?;
         }
-        instance
-            .health_counters
-            .advance_clocks(instance.state, status.is_healthy(), now);
+        instance.health_counters.advance_clocks(instance.state, now);
 
         if let Some(new_state) = transition {
             // Only a startup that never passed a probe goes to Stopping.
@@ -1153,9 +1151,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                     return Ok(None);
                 }
                 instance.state = instance.state.transition_to(ContainerState::Stopping)?;
-                instance
-                    .health_counters
-                    .advance_clocks(instance.state, false, now);
+                instance.health_counters.advance_clocks(instance.state, now);
                 instance.retry_pending = true;
                 instance.restart_cause = Some(crate::bun::restart::RestartCause::NeverHealthy);
                 Ok(Some(ContainerState::Stopping))
@@ -2137,10 +2133,11 @@ mod tests {
         assert!(sup.health_restart_due(&ids[0], due));
     }
 
-    /// A single pass while not ready breaks the run of failures, so the
-    /// restart clock starts again from the next failure.
+    /// A pass that doesn't make a not-ready instance ready leaves its
+    /// restart clock alone, so a hung app that answers now and then is still
+    /// restarted (maintainer, 13 Dec 2026).
     #[tokio::test]
-    async fn a_pass_while_not_ready_resets_the_restart_clock() {
+    async fn a_pass_short_of_ready_keeps_the_restart_clock() {
         let mut sup = test_supervisor();
         let now = Instant::now();
         let mut spec = app_spec_with_health(8080);
@@ -2160,8 +2157,8 @@ mod tests {
         let after = now + Duration::from_secs(40);
         sup.process_health_result(&ids[0], HealthStatus::Unhealthy, after)
             .unwrap();
-        assert!(!sup.health_restart_due(&ids[0], now + Duration::from_secs(90)));
-        assert!(sup.health_restart_due(&ids[0], now + Duration::from_secs(100)));
+        assert!(!sup.health_restart_due(&ids[0], now + Duration::from_secs(59)));
+        assert!(sup.health_restart_due(&ids[0], now + Duration::from_secs(60)));
     }
 
     /// A not-ready instance that passes again goes back to ready with no

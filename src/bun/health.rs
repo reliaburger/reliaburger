@@ -236,9 +236,10 @@ pub struct HealthCounters {
     /// When the instance entered its startup phase (`HealthWait`): the
     /// start of its `startup_timeout`. `None` outside that phase.
     pub starting_since: Option<Instant>,
-    /// When the instance's current run of failures while not ready
-    /// (`Unhealthy`) began: the start of its `restart_after`. A pass while
-    /// not ready clears it. `None` outside that phase.
+    /// When the instance was withdrawn (`Unhealthy`): the start of its
+    /// `restart_after`. Only a return to ready clears it, not a pass short
+    /// of `threshold_healthy` (maintainer, 13 Dec 2026). `None` outside that
+    /// phase.
     pub not_ready_since: Option<Instant>,
     /// Why the last probe couldn't run, if it couldn't (a local error,
     /// never counted against the app); a probe that runs clears it. It's
@@ -282,21 +283,22 @@ impl HealthCounters {
         self.starting_since = Some(now);
     }
 
-    /// Move the phase clocks on after a probe that `passed`, which left the
-    /// instance in `state` at `now`.
-    pub fn advance_clocks(&mut self, state: ContainerState, passed: bool, now: Instant) {
+    /// Move the phase clocks on after a probe that left the instance in
+    /// `state` at `now`. Whether the probe passed doesn't matter: each
+    /// clock runs for as long as its phase lasts.
+    pub fn advance_clocks(&mut self, state: ContainerState, now: Instant) {
         match state {
             ContainerState::HealthWait => {
                 self.not_ready_since = None;
                 self.starting_since.get_or_insert(now);
             }
             ContainerState::Unhealthy => {
+                // Only a return to ready (the arm below) stops this clock. A
+                // pass short of `threshold_healthy` doesn't, so a hung app
+                // that answers now and then is still restarted (maintainer,
+                // 13 Dec 2026).
                 self.starting_since = None;
-                if passed {
-                    self.not_ready_since = None;
-                } else {
-                    self.not_ready_since.get_or_insert(now);
-                }
+                self.not_ready_since.get_or_insert(now);
             }
             _ => {
                 self.starting_since = None;
@@ -392,9 +394,10 @@ pub fn startup_expired(
         .is_some_and(|since| now.saturating_duration_since(since) >= config.startup_timeout)
 }
 
-/// Whether a not-ready instance has been failing long enough to restart:
-/// it's `Unhealthy`, its check restarts (`restart` isn't `false`), and
-/// its current run of failures began at least `restart_after` before `now`.
+/// Whether a not-ready instance has been not ready long enough to restart:
+/// it's `Unhealthy`, its check restarts (`restart` isn't `false`), and it
+/// was withdrawn at least `restart_after` before `now` without becoming
+/// ready since.
 pub fn restart_due(
     state: ContainerState,
     counters: &HealthCounters,
@@ -798,21 +801,23 @@ mod tests {
     }
 
     #[test]
-    fn the_not_ready_clock_starts_on_a_failure_and_a_pass_clears_it() {
+    fn the_not_ready_clock_runs_until_the_instance_is_ready_again() {
         let t0 = Instant::now();
         let mut counters = HealthCounters::new();
-        counters.advance_clocks(ContainerState::Unhealthy, false, t0);
+        counters.advance_clocks(ContainerState::Unhealthy, t0);
         assert_eq!(counters.not_ready_since, Some(t0));
         // A later failure keeps the run's start.
-        counters.advance_clocks(ContainerState::Unhealthy, false, t0 + secs(10));
+        counters.advance_clocks(ContainerState::Unhealthy, t0 + secs(10));
         assert_eq!(counters.not_ready_since, Some(t0));
-        // A pass that isn't yet enough to be ready still breaks the run.
-        counters.advance_clocks(ContainerState::Unhealthy, true, t0 + secs(20));
-        assert_eq!(counters.not_ready_since, None);
-        counters.advance_clocks(ContainerState::Unhealthy, false, t0 + secs(30));
-        assert_eq!(counters.not_ready_since, Some(t0 + secs(30)));
+        // A pass that isn't enough to make it ready leaves the clock alone
+        // (maintainer, 13 Dec 2026): a hung app that answers now and then
+        // is still restarted.
+        counters.advance_clocks(ContainerState::Unhealthy, t0 + secs(20));
+        assert_eq!(counters.not_ready_since, Some(t0));
+        counters.advance_clocks(ContainerState::Unhealthy, t0 + secs(30));
+        assert_eq!(counters.not_ready_since, Some(t0));
         // Ready again: both clocks stop.
-        counters.advance_clocks(ContainerState::Running, true, t0 + secs(40));
+        counters.advance_clocks(ContainerState::Running, t0 + secs(40));
         assert_eq!(counters.not_ready_since, None);
         assert_eq!(counters.starting_since, None);
     }
@@ -1138,7 +1143,7 @@ mod tests {
 
     #[test]
     fn restart_is_never_due_with_no_failure_run() {
-        // A pass while not ready cleared the clock.
+        // The instance hasn't been not ready at all: no clock.
         let config = default_config();
         assert!(!restart_due(
             ContainerState::Unhealthy,
@@ -1161,6 +1166,46 @@ mod tests {
             &config,
             t0 + secs(86_400)
         ));
+    }
+
+    #[test]
+    fn a_hung_app_that_passes_now_and_then_is_still_restarted() {
+        // fail, fail, pass, fail, fail, ... every 10 s, with
+        // `threshold_healthy = 2`: a single pass never makes it ready, so
+        // it's restarted `restart_after` after it was withdrawn.
+        let mut config = default_config();
+        config.threshold_healthy = 2;
+        config.threshold_unhealthy = 1;
+        // Two passes to become ready first.
+        let mut steps = vec![(true, 1), (true, 1)];
+        for index in 0..20 {
+            steps.push((index % 3 == 2, 10));
+        }
+        let trace = simulate(&config, &steps);
+        let withdrawn = trace
+            .iter()
+            .find(|(_, state, _, _)| *state == ContainerState::Unhealthy)
+            .unwrap()
+            .0;
+        let (restarted_at, _, _, _) = trace.iter().find(|step| step.3).expect("never restarted");
+        assert_eq!(restarted_at.saturating_duration_since(withdrawn), secs(60));
+    }
+
+    #[test]
+    fn a_return_to_ready_resets_the_restart_clock() {
+        // With `threshold_healthy = 1` the pass makes it ready, so the next
+        // withdrawal starts a fresh minute: that's intended.
+        let mut config = default_config();
+        config.threshold_unhealthy = 1;
+        let mut steps = vec![(true, 1)];
+        for index in 0..20 {
+            steps.push((index % 3 == 2, 10));
+        }
+        let trace = simulate(&config, &steps);
+        assert!(
+            trace.iter().all(|step| !step.3),
+            "restarted although it kept returning to ready"
+        );
     }
 
     /// One step of a simulated instance: what the probe said and how long
@@ -1191,7 +1236,7 @@ mod tests {
             if let Some(next) = evaluate_result(status, &counters, state, config, now) {
                 state = next;
             }
-            counters.advance_clocks(state, *passed, now);
+            counters.advance_clocks(state, now);
             let restarted = restart_due(state, &counters, config, now);
             trace.push((now, state, state == ContainerState::Running, restarted));
             if restarted || state == ContainerState::Stopping {
@@ -1203,8 +1248,9 @@ mod tests {
 
     proptest! {
         /// Over any run of probe results and gaps between them: an instance
-        /// is routable only after a pass; it's never restarted before
-        /// `restart_after` of continuous not-ready failure; and its startup
+        /// is routable only after a pass; it's restarted exactly when it has
+        /// been not ready for `restart_after`, since the clock resets only on
+        /// a return to ready; and its startup
         /// ends within `startup_timeout` plus one probe.
         #[test]
         fn the_lifecycle_holds_over_any_probe_sequence(
@@ -1226,12 +1272,17 @@ mod tests {
                 if *routable {
                     prop_assert!(passed_once, "routable before any pass");
                 }
+                // The clock starts when the instance is withdrawn and only a
+                // return to ready stops it: no pass in between resets it.
                 if *state == ContainerState::Unhealthy {
-                    if passed {
-                        failing_since = None;
-                    } else {
-                        failing_since.get_or_insert(*now);
-                    }
+                    failing_since.get_or_insert(*now);
+                    let not_ready = now.saturating_duration_since(failing_since.unwrap());
+                    prop_assert_eq!(
+                        *restarted,
+                        not_ready >= secs(60),
+                        "restart due {} after withdrawal",
+                        not_ready.as_secs()
+                    );
                 } else {
                     failing_since = None;
                 }

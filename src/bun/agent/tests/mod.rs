@@ -4187,7 +4187,7 @@ async fn a_starting_instance_whose_probe_cannot_run_is_given_up_at_its_startup_t
 #[tokio::test]
 async fn the_not_ready_event_says_whether_a_restart_follows() {
     for (restart, expected) in [
-        (true, "restarted if it keeps failing for 60s"),
+        (true, "restarted unless it's ready again within 60s"),
         (false, "it won't be restarted (restart = false)"),
     ] {
         let (mut agent, _commands, _shutdown) = test_agent();

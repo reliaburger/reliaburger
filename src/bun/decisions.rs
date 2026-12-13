@@ -207,7 +207,7 @@ pub const RULES: &[DecisionRule] = &[
         id: "restart.health_failed",
         kind: DecisionKind::Restart,
         meaning: "the instance failed its health check `threshold` times in a row, so the node \
-                  withdrew it from service, and it went on failing for `restart_after`, so the \
+                  withdrew it from service, and it stayed not ready for `restart_after`, so the \
                   node restarted it",
         evidence: &[
             ("instance", "the instance restarted"),
@@ -239,11 +239,11 @@ pub const RULES: &[DecisionRule] = &[
             ("interval_seconds", "seconds between probes"),
             (
                 "not_ready_seconds",
-                "seconds it had been failing while withdrawn from service",
+                "seconds since it was withdrawn from service, without a return to ready",
             ),
             (
                 "restart_after_seconds",
-                "seconds of failure while withdrawn that restart it (`restart_after`)",
+                "seconds not ready that restart it (`restart_after`)",
             ),
         ],
     },
