@@ -81,7 +81,7 @@ is refused even with the flag (`host_key_changed`), and so is a key of
 another type from a machine you already know. If you reinstalled that machine, check its new
 key and forget the old one with `ssh-keygen -R HOST`; if you didn't,
 something may be intercepting the connection. `--remove` takes the same
-flag. On a new cloud machine, setup waits for cloud-init to finish before it
+flag, and lists the fingerprints the same way before it asks. On a new cloud machine, setup waits for cloud-init to finish before it
 installs packages, so the two don't fight over `apt`.
 
 To remove such a cluster, name the same machines with `--remove`:

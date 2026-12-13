@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::{
     security,
-    ssh::{RunAs, Ssh, SshTarget, host_key_hint, host_key_problem},
+    ssh::{HostKey, RunAs, Ssh, SshTarget, host_key_hint, host_key_problem},
     state::Operation,
 };
 use crate::relish::agent::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep};
@@ -167,6 +167,10 @@ pub struct MachineRemoval {
     pub found: Vec<String>,
     /// Why it failed, for `failed`.
     pub error: Option<String>,
+    /// The machine's SSH host key as this computer has it recorded, and
+    /// whether this run accepted it (`--accept-new-host-keys`): compare a
+    /// newly accepted one with the machine's console (#2938).
+    pub host_key: HostKey,
 }
 
 impl fmt::Display for MachineRemoval {
@@ -241,8 +245,17 @@ impl fmt::Display for RemoveData {
         for machine in &self.machines {
             writeln!(f, "{machine}")?;
         }
+        write_host_keys(f, &self.machines)?;
         write_local(f, &self.local)
     }
+}
+
+/// Each machine's host key, a line each, as setup's report lists them.
+fn write_host_keys(f: &mut impl fmt::Write, machines: &[MachineRemoval]) -> fmt::Result {
+    for machine in machines {
+        writeln!(f, "{}", machine.host_key.line(&machine.ssh))?;
+    }
+    Ok(())
 }
 
 fn write_local(f: &mut impl fmt::Write, local: &LocalState) -> fmt::Result {
@@ -402,7 +415,7 @@ async fn remove(
     let state_directory = root.join("clusters").join(&options.name);
     let mut plan = Vec::with_capacity(options.targets.len());
     for target in &options.targets {
-        let (output, _host_key) = ssh
+        let (output, host_key) = ssh
             .first_contact(target, MACHINE_SCRIPT, &["check", ssh.root()], RunAs::Root)
             .await
             .and_then(|(output, host_key)| Ok((parse_found(&output)?, host_key)))
@@ -431,6 +444,7 @@ async fn remove(
             result,
             found: output,
             error: None,
+            host_key,
         });
     }
     let local = |result| LocalState {
@@ -441,10 +455,17 @@ async fn remove(
             result
         },
     };
-    if narrate && !options.confirmed {
-        for machine in &plan {
-            println!("{machine}");
+    if narrate {
+        if !options.confirmed {
+            for machine in &plan {
+                println!("{machine}");
+            }
         }
+        // Before the question, so the person compares a newly accepted key
+        // with the console before saying yes.
+        let mut keys = String::new();
+        let _ = write_host_keys(&mut keys, &plan);
+        print!("{keys}");
     }
     let confirmed = options.confirmed
         || (narrate && confirm().map_err(|error| Refusal::new(ErrorCode::Internal, error))?);

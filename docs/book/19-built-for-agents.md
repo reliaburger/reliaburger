@@ -6487,6 +6487,12 @@ gives up, so several can fail at once; `HostKeyProblem` derives `Ord`, which
 orders an enum's variants as they're declared, so `Option::max` keeps the
 worst of them, `Changed` over `Unknown` over `None`.
 
+The removal reports host keys as setup does. Its check is its first
+contact with each machine, so it reads the keys around it too, and each
+machine in its answer carries the same `host_key`. For people, the
+fingerprints print after the check and before the question, so a newly
+accepted key is in front of them when they answer yes.
+
 The playbook now has the agent ask its human before it adds the flag, and
 show them the report's fingerprints beside the console's; cloud-init prints
 them there. Plain `ssh` works once setup has recorded the keys, which is why

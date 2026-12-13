@@ -305,17 +305,7 @@ impl fmt::Display for SetupReport {
             let (Some(ssh), Some(key)) = (&node.ssh, &node.host_key) else {
                 continue;
             };
-            let accepted = if key.newly_accepted {
-                ", accepted now: compare it with the machine's console"
-            } else {
-                ""
-            };
-            let fingerprints = if key.fingerprints.is_empty() {
-                "not recorded".to_string()
-            } else {
-                key.fingerprints.join(", ")
-            };
-            writeln!(f, "  host key of {ssh}: {fingerprints}{accepted}")?;
+            writeln!(f, "  {}", key.line(ssh))?;
         }
         if let Some(directory) = &data.back_up {
             writeln!(

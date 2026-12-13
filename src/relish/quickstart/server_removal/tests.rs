@@ -481,6 +481,33 @@ async fn an_unknown_host_key_has_its_own_code_and_names_the_flag() {
     .unwrap();
     assert!(data.complete());
     assert!(!machines.root("b").join("etc/reliaburger").exists());
+    // It says which key it accepted, as setup does (#2938).
+    let keys: Vec<_> = data
+        .machines
+        .iter()
+        .map(|machine| machine.host_key.clone())
+        .collect();
+    assert_eq!(keys, [host_key(0, false), host_key(1, true)]);
+    let text = data.to_string();
+    assert!(
+        text.contains(&format!(
+            "host key of u@b: {}, accepted now: compare it with the machine's console\n",
+            HOST_KEYS[1].1
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("host key of u@a: {}\n", HOST_KEYS[0].1)),
+        "{text}"
+    );
+}
+
+/// Machine `index`'s key in [`HOST_KEYS`], as a report shows it.
+fn host_key(index: usize, newly_accepted: bool) -> HostKey {
+    HostKey {
+        fingerprints: vec![HOST_KEYS[index].1.to_string()],
+        newly_accepted,
+    }
 }
 
 /// A changed host key is refused with the flag too, with its own code, and
@@ -610,6 +637,7 @@ fn an_unconfirmed_answer_offers_the_command_that_needs_a_yes() {
             result: MachineResult::WouldRemove,
             found: vec!["unit".to_string()],
             error: None,
+            host_key: host_key(0, true),
         }],
         local: LocalState {
             state_directory: PathBuf::from("/home/me/.reliaburger/clusters/servers"),
@@ -620,6 +648,9 @@ fn an_unconfirmed_answer_offers_the_command_that_needs_a_yes() {
     assert_eq!(envelope["command"], "setup remove");
     assert_eq!(envelope["ok"], true);
     assert_eq!(envelope["data"]["machines"][0]["result"], "would_remove");
+    let key = &envelope["data"]["machines"][0]["host_key"];
+    assert_eq!(key["fingerprints"], serde_json::json!([HOST_KEYS[0].1]));
+    assert_eq!(key["newly_accepted"], true);
     let next = &envelope["next"][0];
     assert_eq!(
         next["run"],
@@ -636,6 +667,7 @@ fn people_read_one_line_a_machine() {
             result,
             found: vec!["unit".to_string(), "data".to_string()],
             error: error.map(str::to_owned),
+            host_key: host_key(0, false),
         }
         .to_string()
     };

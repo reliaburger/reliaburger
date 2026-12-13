@@ -197,6 +197,22 @@ pub struct HostKey {
 }
 
 impl HostKey {
+    /// One line for people: `host key of <ssh>: <fingerprints>`, and a
+    /// reminder to compare a newly accepted one with the console.
+    pub fn line(&self, ssh: &str) -> String {
+        let accepted = if self.newly_accepted {
+            ", accepted now: compare it with the machine's console"
+        } else {
+            ""
+        };
+        let fingerprints = if self.fingerprints.is_empty() {
+            "not recorded".to_string()
+        } else {
+            self.fingerprints.join(", ")
+        };
+        format!("host key of {ssh}: {fingerprints}{accepted}")
+    }
+
     /// The key a machine has after a contact, given the fingerprints
     /// recorded `before` it and `after` it.
     pub fn from_contact(before: &[String], after: Vec<String>) -> Self {
