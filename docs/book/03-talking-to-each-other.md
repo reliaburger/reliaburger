@@ -1406,6 +1406,25 @@ Sending them needs an `AF_PACKET` socket, which hands whole Ethernet frames to o
 
 Waiting out a lease is for nodes that die. A node that *knows* it's going (a graceful stop, an upgrade, an OS rollout reboot, an ingress that stopped serving) hands over instead: it waits up to five seconds for requests in flight, takes the address off its interface, and commits a release. The release proves the old holder let go, so the leader grants the address to the next node on its next pass, without waiting out a lease. A planned move costs the client a couple of seconds: up to a second for the leader's next pass, up to a second for the new holder's next renewal to bring it the grant, and its probe. (The plan had the leader tell the new holder directly, which would take most of that away. The maintainer accepted the 2 to 3 s for 0.4.0 instead: a handover is planned, and an extra round trip isn't worth a second channel from the leader to every node.) In the in-process cluster test a handover took about 2 s, a crashed holder about 9 s, and a holder that was also the leader about 12 s. Bun's signal handler asks for the handover before it cancels anything else, while the Wrapper and the council are still running to carry it, and since an OS rollout reboots through systemd, which sends that signal, a reboot hands over the same way. A Bun upgrade doesn't stop: it `exec`s the new binary, which closes every connection the Wrapper holds. So the upgrade route hands over first, and if the upgrade then fails before the `exec`, it tells the holder loop it may hold addresses again.
 
+Waiting for requests in flight isn't the whole drain. A browser or an HTTP client keeps its connection open between requests (keep-alive), and a client holding one to the old holder sends its next request down it. Once the address has moved, that request reaches the new holder's MAC on a connection the new holder never saw, and gets a reset. Most clients retry a `GET`; a `POST` they can't. So while a handover drains, the Wrapper ends its kept-alive connections and makes clients open new ones. HTTP/1 has a header for that, `Connection: close`: an idle connection closes at once, a busy one finishes its answer with the header and closes after it. HTTP/2 has no `Connection` header. It has a `GOAWAY` frame, which tells the client to finish what it started and open a new connection for anything else. Hyper does both from one call, `graceful_shutdown()`, on the connection future each accepted socket already runs.
+
+The switch is a `tokio::sync::watch` channel of one `bool`, wrapped in a type of its own, `ConnectionDrain`. The handover turns it on (`send_replace(true)`), and every connection task waits for the change beside its other reasons to finish:
+
+```rust
+let drain_starts = async move {
+    match drain {
+        Some(mut drain) if !draining_from_the_start => {
+            if drain.wait_for(|draining| *draining).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        _ => std::future::pending().await,
+    }
+};
+```
+
+`wait_for` resolves once the value passes the test, and `std::future::pending()` is a future that never resolves, so a connection with no drain, or one whose sender has gone, simply never takes that branch of its `select!`. A connection opened *during* the drain is the odd one out: telling it to shut down before its first request arrives would refuse a client that only wanted an answer. So a connection born draining is served, and finishes after its first answer: a small `axum::middleware::from_fn` layer adds `Connection: close` to an HTTP/1 answer written while draining, and cancels a token the connection is also waiting on. The closure it's given owns a clone of the `watch::Receiver` and of the token, because axum may run it for many requests at once and each run needs its own copy (`move` plus `clone()` is the usual Rust answer to "share this with every call"). A `101 Switching Protocols` is left alone, so a WebSocket handshake during a drain still upgrades. When the drain ends and the address is off, the switch goes off again: the node keeps serving on its own address, where keep-alive is still the right thing.
+
 The address is the front door and nothing else, too. The perimeter's nftables rules drop anything sent to a failover address except the ingress ports, so the address you publish in DNS doesn't also answer on the management API. And the Wrapper now listens on `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` set so IPv4 clients keep plain IPv4 addresses in `X-Forwarded-For`, because a failover address may be IPv6.
 
 What did we not build? BGP and anycast, which no home router speaks. Cloud floating IPs, which move only through a provider's API (most VPS networks ignore gratuitous ARP). And keeping established connections across a failover: a connection to the node that died dies with it, and the client reconnects to the new holder.

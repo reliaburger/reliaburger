@@ -201,6 +201,9 @@ pub struct HolderSettings {
     pub in_flight: Arc<dyn Fn() -> usize + Send + Sync>,
     /// How long the handover drain waits at most.
     pub drain: Duration,
+    /// The ingress's switch for ending kept-alive connections, turned on
+    /// while a handover drains.
+    pub connection_drain: Option<crate::sesame::connection::ConnectionDrain>,
     /// How long one call on the address layer (`ip`, a probe) may take.
     pub layer_timeout: Duration,
     /// Where the declared addresses go, for the perimeter firewall.
@@ -218,6 +221,7 @@ impl HolderSettings {
             unready: Arc::new(|| None),
             in_flight: Arc::new(|| 0),
             drain: HANDOVER_DRAIN,
+            connection_drain: None,
             layer_timeout: LAYER_TIMEOUT,
             declared: None,
         }
@@ -534,9 +538,21 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 None
             }
             HolderAction::Drain => {
+                // Clients holding a kept-alive connection reconnect, and
+                // so reach the next holder, instead of sending their next
+                // request to an address this node is about to let go.
+                if let Some(drain) = &self.settings.connection_drain {
+                    drain.start();
+                }
                 let deadline = Instant::now() + self.settings.drain;
                 while (self.settings.in_flight)() > 0 && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                // The address comes off next, so nothing new reaches this
+                // node through it: connections to the node's own address
+                // may be kept alive again.
+                if let Some(drain) = &self.settings.connection_drain {
+                    drain.stop();
                 }
                 None
             }
@@ -1080,6 +1096,41 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(holder_of(&leader), None);
+    }
+
+    /// #2109: while a handover drains, the ingress ends kept-alive
+    /// connections, so clients reconnect to the next holder; once the
+    /// address is gone, the node keeps connections alive again.
+    #[tokio::test]
+    async fn a_handover_ends_kept_alive_connections_while_it_drains() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let drain = crate::sesame::connection::ConnectionDrain::new();
+        let watching = drain.subscribe();
+        let draining_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        let seen = Arc::clone(&draining_seen);
+        settings.in_flight = Arc::new(move || {
+            let draining = *watching.borrow();
+            if draining {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            1
+        });
+        settings.drain = Duration::from_millis(200);
+        settings.connection_drain = Some(drain.clone());
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        task.round().await;
+        assert!(!*drain.subscribe().borrow(), "draining before any handover");
+        task.leave_all(ReleaseReason::Stopping).await;
+        assert!(
+            draining_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the drain never ended kept-alive connections"
+        );
+        assert!(
+            !*drain.subscribe().borrow(),
+            "still draining after the handover"
+        );
     }
 
     #[tokio::test]

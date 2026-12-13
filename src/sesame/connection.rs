@@ -158,6 +158,45 @@ impl ConnectionClosed {
     }
 }
 
+/// A listener's switch for ending kept-alive connections (#2109).
+///
+/// While it's on, every connection the listener holds is asked to finish:
+/// an idle HTTP/1 connection closes, a busy one closes after its answer,
+/// and an HTTP/2 connection gets `GOAWAY`. New connections are still served,
+/// one answer each, with `Connection: close`. A failover address's handover
+/// turns it on, so clients reconnect (to the address's next holder) instead
+/// of reusing a connection to a node that is about to let the address go.
+#[derive(Debug, Clone)]
+pub struct ConnectionDrain(std::sync::Arc<tokio::sync::watch::Sender<bool>>);
+
+impl ConnectionDrain {
+    /// A switch that starts off.
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::Sender::new(false)))
+    }
+
+    /// Start ending kept-alive connections.
+    pub fn start(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Keep connections alive again.
+    pub fn stop(&self) {
+        self.0.send_replace(false);
+    }
+
+    /// What a connection watches to know when to finish.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+}
+
+impl Default for ConnectionDrain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Deadlines every HTTP listener in Bun applies to the connections it accepts.
 ///
 /// Hyper and axum switch none of these on by default: an idle keep-alive
@@ -389,10 +428,32 @@ pub async fn serve_http_connection<I>(
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_http_connection_with_drain(io, router, timeouts, lifetime, None, shutdown).await;
+}
+
+/// [`serve_http_connection`], also finishing the connection when `drain`
+/// turns on ([`ConnectionDrain`]).
+pub async fn serve_http_connection_with_drain<I>(
+    io: I,
+    router: axum::Router,
+    timeouts: ConnectionTimeouts,
+    lifetime: Option<Duration>,
+    drain: Option<tokio::sync::watch::Receiver<bool>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let closed = tokio_util::sync::CancellationToken::new();
     // Cancelled however this function returns, after the connection is done.
     let _closed_on_return = closed.clone().drop_guard();
     let router = router.layer(axum::Extension(ConnectionClosed(closed)));
+    // Set by an answer written while draining: the connection finishes
+    // after it.
+    let answered_while_draining = tokio_util::sync::CancellationToken::new();
+    let router = match &drain {
+        Some(drain) => close_answers_while_draining(router, drain, &answered_while_draining),
+        None => router,
+    };
     let io = StallGuardedIo::new(io, timeouts.request_head, timeouts.write_stall);
     let hyper_service = hyper_util::service::TowerToHyperService::new(router);
     let builder = http_builder(&timeouts);
@@ -410,13 +471,72 @@ pub async fn serve_http_connection<I>(
             None => std::future::pending().await,
         }
     };
-    tokio::select! {
+    // A connection open when draining starts finishes; one opened while
+    // draining finishes after its first answer, below.
+    let draining_from_the_start = drain.as_ref().is_some_and(|drain| *drain.borrow());
+    let drain_starts = async move {
+        match drain {
+            Some(mut drain) if !draining_from_the_start => {
+                if drain.wait_for(|draining| *draining).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            _ => std::future::pending().await,
+        }
+    };
+    let draining = tokio::select! {
         _ = &mut connection => return,
-        _ = shutdown.cancelled() => {},
-        _ = drain_at => {},
-    }
+        _ = shutdown.cancelled() => false,
+        _ = drain_at => false,
+        _ = drain_starts => true,
+        _ = answered_while_draining.cancelled() => true,
+    };
+    // HTTP/1: an idle connection closes now, a busy one after its answer,
+    // with `Connection: close`. HTTP/2: `GOAWAY`, then the streams finish.
     connection.as_mut().graceful_shutdown();
+    if draining {
+        // The listener keeps running: let the requests in flight finish,
+        // unless Bun itself stops meanwhile.
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = shutdown.cancelled() => {},
+        }
+    }
     let _ = tokio::time::timeout(TLS_CONNECTION_DRAIN_GRACE, connection).await;
+}
+
+/// Wrap `router` so that an HTTP/1 answer written while `drain` is on says
+/// `Connection: close`, and `answered` fires so the connection finishes
+/// after it. A protocol switch (a WebSocket) is left alone: its `101` must
+/// keep `Connection: upgrade`.
+fn close_answers_while_draining(
+    router: axum::Router,
+    drain: &tokio::sync::watch::Receiver<bool>,
+    answered: &tokio_util::sync::CancellationToken,
+) -> axum::Router {
+    let drain = drain.clone();
+    let answered = answered.clone();
+    router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let drain = drain.clone();
+            let answered = answered.clone();
+            async move {
+                let version = request.version();
+                let mut response = next.run(request).await;
+                let draining = *drain.borrow();
+                if draining && response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
+                    if version < axum::http::Version::HTTP_2 {
+                        response.headers_mut().insert(
+                            axum::http::header::CONNECTION,
+                            axum::http::HeaderValue::from_static("close"),
+                        );
+                    }
+                    answered.cancel();
+                }
+                response
+            }
+        },
+    ))
 }
 
 /// How long an accept loop should pause after `error` before accepting
@@ -464,7 +584,7 @@ pub async fn serve_router_plain(
     timeouts: ConnectionTimeouts,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    serve_plain(listener, router, timeouts, None, shutdown).await;
+    serve_plain(listener, router, timeouts, None, None, shutdown).await;
 }
 
 /// [`serve_router_plain`], holding at most as many connections open as
@@ -477,7 +597,36 @@ pub async fn serve_router_plain_capped(
     connections: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    serve_plain(listener, router, timeouts, Some(connections), shutdown).await;
+    serve_plain(
+        listener,
+        router,
+        timeouts,
+        Some(connections),
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// [`serve_router_plain_capped`], finishing connections while `drain` is
+/// on ([`ConnectionDrain`]). The ingress uses it.
+pub async fn serve_router_plain_draining(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    timeouts: ConnectionTimeouts,
+    connections: std::sync::Arc<tokio::sync::Semaphore>,
+    drain: &ConnectionDrain,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    serve_plain(
+        listener,
+        router,
+        timeouts,
+        Some(connections),
+        Some(drain),
+        shutdown,
+    )
+    .await;
 }
 
 async fn serve_plain(
@@ -485,6 +634,7 @@ async fn serve_plain(
     router: axum::Router,
     timeouts: ConnectionTimeouts,
     connections: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    drain: Option<&ConnectionDrain>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     loop {
@@ -513,10 +663,12 @@ async fn serve_plain(
                     .clone()
                     .layer(axum::Extension(axum::extract::ConnectInfo(remote)));
                 let shutdown = shutdown.clone();
+                let drain = drain.map(ConnectionDrain::subscribe);
                 tokio::spawn(async move {
                     // Held until the connection closes.
                     let _permit = permit;
-                    serve_http_connection(tcp, router, timeouts, None, shutdown).await;
+                    serve_http_connection_with_drain(tcp, router, timeouts, None, drain, shutdown)
+                        .await;
                 });
             }
         }
@@ -1077,6 +1229,136 @@ mod tests {
 
         shutdown.cancel();
         serving.await.unwrap();
+    }
+
+    /// A connection served with `drain`, over an in-memory pipe.
+    fn drained_connection(drain: &ConnectionDrain) -> tokio::io::DuplexStream {
+        let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(serve_http_connection_with_drain(
+            server,
+            router,
+            ConnectionTimeouts::PRODUCTION,
+            None,
+            Some(drain.subscribe()),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        client
+    }
+
+    /// Read one HTTP/1 answer's head and its two-byte body.
+    async fn read_answer(client: &mut tokio::io::DuplexStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut answer = Vec::new();
+        let mut byte = [0u8; 1];
+        while !answer.ends_with(b"\r\n\r\nok") {
+            let read = client.read(&mut byte).await.unwrap();
+            assert_eq!(
+                read,
+                1,
+                "closed mid-answer: {:?}",
+                String::from_utf8_lossy(&answer)
+            );
+            answer.push(byte[0]);
+        }
+        String::from_utf8(answer).unwrap().to_lowercase()
+    }
+
+    async fn ends_within(client: &mut tokio::io::DuplexStream, wait: Duration) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let mut rest = Vec::new();
+        matches!(
+            tokio::time::timeout(wait, client.read_to_end(&mut rest)).await,
+            Ok(Ok(0))
+        )
+    }
+
+    /// #2109: when a failover address is handed over, a client holding a
+    /// kept-alive connection to the old holder must reconnect, or its next
+    /// request goes to a node that no longer has the address. Draining
+    /// closes an idle kept-alive connection at once.
+    #[tokio::test]
+    async fn an_idle_kept_alive_connection_closes_when_draining_starts() {
+        use tokio::io::AsyncWriteExt as _;
+        let drain = ConnectionDrain::new();
+        let mut client = drained_connection(&drain);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: bun\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_answer(&mut client).await;
+        assert!(!answer.contains("connection: close"), "{answer}");
+        assert!(
+            !ends_within(&mut client, Duration::from_millis(200)).await,
+            "closed before draining started"
+        );
+        drain.start();
+        assert!(
+            ends_within(&mut client, Duration::from_secs(5)).await,
+            "the kept-alive connection stayed open while draining"
+        );
+    }
+
+    /// #2109: a connection opened while draining is still served, so a
+    /// client that arrives during the handover gets its answer, but the
+    /// answer says `Connection: close` and the connection ends with it.
+    #[tokio::test]
+    async fn an_answer_while_draining_says_connection_close() {
+        use tokio::io::AsyncWriteExt as _;
+        let drain = ConnectionDrain::new();
+        drain.start();
+        let mut client = drained_connection(&drain);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: bun\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_answer(&mut client).await;
+        assert!(answer.contains("connection: close"), "{answer}");
+        assert!(ends_within(&mut client, Duration::from_secs(5)).await);
+
+        // Once draining stops, connections are kept alive again.
+        drain.stop();
+        let mut client = drained_connection(&drain);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: bun\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_answer(&mut client).await;
+        assert!(!answer.contains("connection: close"), "{answer}");
+    }
+
+    /// #2109: HTTP/2 has no `Connection` header. Draining sends GOAWAY, so
+    /// the client opens a new connection for its next request, and the old
+    /// one closes once its streams are done.
+    #[tokio::test]
+    async fn an_http2_connection_gets_goaway_when_draining_starts() {
+        let drain = ConnectionDrain::new();
+        let client = drained_connection(&drain);
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(client),
+        )
+        .await
+        .unwrap();
+        let mut connection = tokio::spawn(connection);
+        let request = axum::http::Request::get("http://bun/")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let answer = sender.send_request(request).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut connection)
+                .await
+                .is_err(),
+            "closed before draining started"
+        );
+        drain.start();
+        tokio::time::timeout(Duration::from_secs(5), connection)
+            .await
+            .expect("the HTTP/2 connection stayed open while draining")
+            .unwrap()
+            .unwrap();
+        assert!(sender.is_closed() || !sender.is_ready());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

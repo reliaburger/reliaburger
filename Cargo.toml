@@ -168,6 +168,8 @@ zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio"] }
+# An HTTP/2 client, for the connection drain's GOAWAY test (#2109).
+hyper = { version = "1", features = ["client", "http1", "http2"] }
 http-body-util = "0.1"
 syn = { version = "2", features = ["full", "visit"] }
 # Line numbers for syn's spans, so the agent-loop rule can point at a line.

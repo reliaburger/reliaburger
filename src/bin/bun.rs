@@ -2627,6 +2627,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     .then(|| "this node's view of the cluster has lapsed".to_string())
             });
             settings.in_flight = bound.in_flight();
+            settings.connection_drain = Some(bound.connection_drain());
             settings.declared = Some(Arc::new(declared_tx));
             #[cfg(target_os = "linux")]
             let (handover, _) = {

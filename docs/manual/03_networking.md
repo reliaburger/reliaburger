@@ -581,9 +581,15 @@ What happens when things go wrong:
 |---|---|---|
 | The holder is switched off | The leader waits out its lease, then grants the address to another node, which announces it | about 8 to 10 s |
 | The holder was also the leader | A new leader is elected, waits the full lease from its election, then grants it | about 10 s |
-| Bun stops, upgrades or reboots | The holder drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
+| Bun stops, upgrades or reboots | The holder closes kept-alive connections, drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
 | The holder's ingress stops serving | As a stop | 2 to 3 s |
 | Another device takes the address | `relish wtf` goes critical and names its MAC | it doesn't move |
+
+During a graceful handover the holder ends the connections clients keep
+open between requests: an HTTP/1 answer carries `Connection: close`, and an
+HTTP/2 connection gets `GOAWAY`. Clients then open a new connection for their
+next request, which reaches the next holder, instead of sending it down one
+the old holder is about to let go. Requests already in flight finish.
 
 A graceful handover takes 2 to 3 seconds: the leader grants the address on
 at its next pass, the next holder hears of it at its next renewal and probes
