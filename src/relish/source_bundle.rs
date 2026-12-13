@@ -249,7 +249,11 @@ mod tests {
     /// set. 7 MiB is still about 7% of a 100 MB `relish`. 7.5 MiB since
     /// 0.3.6: the train with #2812, #2820 and #2828 measured 7,349,528
     /// bytes, 9 KB over 7 MiB, from the agent work's code, tests and book.
-    const SIZE_CEILING: usize = 7 * 1024 * 1024 + 512 * 1024;
+    /// 8 MiB since 0.4.0: the front door's failover address (#2109), its
+    /// second round on top of the train, measured 7,882,834 bytes, 18 KB
+    /// over 7.5 MiB, from its code, tests, book chapters and the soak's
+    /// features.
+    const SIZE_CEILING: usize = 8 * 1024 * 1024;
 
     fn write(root: &Path, path: &str, contents: &str) {
         let full = root.join(path);
