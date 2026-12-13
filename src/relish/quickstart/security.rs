@@ -92,14 +92,26 @@ pub fn existing(operation: &Operation) -> Result<Bootstrap, RelishError> {
 /// `relish token list` shows it.
 pub const QUICKSTART_ADMINISTRATOR: &str = "laptop-admin";
 
+/// The administrator token's name for the cluster `spec` describes: the
+/// laptop's for a laptop cluster, and `<cluster>-admin` for one built over
+/// SSH, which is no laptop (#2557).
+fn administrator_name(spec: &super::state::ClusterSpec) -> String {
+    if spec.ssh.is_empty() {
+        QUICKSTART_ADMINISTRATOR.to_string()
+    } else {
+        format!("{}-admin", spec.name)
+    }
+}
+
 /// Generate credentials once, or validate and reuse the complete existing bundle.
-/// Call this on the blocking pool before creating any VM.
+/// Call this on the blocking pool before creating any VM or touching any
+/// machine.
 pub fn prepare(operation: &Operation) -> Result<Bootstrap, RelishError> {
     prepare_in(
         &operation.directory.join("security"),
         &operation.state.spec.name,
         first_node(operation)?,
-        QUICKSTART_ADMINISTRATOR,
+        &administrator_name(&operation.state.spec),
         &operation_keys(operation)?,
     )
 }
@@ -473,6 +485,30 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let bootstrap = prepare(&operation(root.path())).unwrap();
         assert_eq!(token_names(&bootstrap), vec!["laptop-admin"]);
+    }
+
+    /// A cluster built over SSH isn't a laptop's: its administrator is
+    /// named after the cluster, as `relish token list` and the audit log
+    /// show it (#2557, gap 11).
+    #[test]
+    fn a_cluster_over_ssh_names_its_administrator_after_the_cluster() {
+        let root = tempfile::tempdir().unwrap();
+        let operation = Operation::open(
+            root.path(),
+            &ClusterSpec {
+                name: "servers".to_string(),
+                nodes: 1,
+                version: "v0.1.0".parse().unwrap(),
+                api_port: 19117,
+                ingress_port: 18080,
+                registry_port: 15050,
+                ssh: vec!["u@a".parse().unwrap()],
+                profile: crate::config::node::NodeProfile::Standard,
+            },
+        )
+        .unwrap();
+        let bootstrap = prepare(&operation).unwrap();
+        assert_eq!(token_names(&bootstrap), vec!["servers-admin"]);
     }
 
     #[test]
