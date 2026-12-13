@@ -192,7 +192,14 @@ pub const RULES: &[DecisionRule] = &[
                 "consecutive_failures",
                 "the failed probes in a row when the startup window ran out",
             ),
-            ("probe", "the protocol, port and path probed"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
             ("interval_seconds", "the time between probes"),
         ],
     },
@@ -225,6 +232,10 @@ pub const RULES: &[DecisionRule] = &[
                 "probe",
                 "what was probed: the kind, then the port and path or the command",
             ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
             ("interval_seconds", "seconds between probes"),
             (
                 "not_ready_seconds",
@@ -255,7 +266,14 @@ pub const RULES: &[DecisionRule] = &[
         evidence: &[
             ("instance", "the instance given up"),
             ("consecutive_failures", "the failed probes in a row"),
-            ("probe", "the protocol, port and path probed"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
             ("interval_seconds", "the time between probes"),
             (
                 "startup_timeout_seconds",

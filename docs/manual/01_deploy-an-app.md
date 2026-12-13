@@ -225,7 +225,9 @@ up when its `startup_timeout` runs out, however many probes that took. The
 node stops its process and marks it `failed` instead of restarting it, and
 records why under `restart.never_healthy`. Restarting wouldn't help: the
 same probe fails the same way. Fix the check, or give a slow starter a
-longer `startup_timeout`, and apply again.
+longer `startup_timeout`, and apply again. A probe the node couldn't run at all
+(a local error, never counted against the app) doesn't hold the window open
+either: the decision then names the error under `probe_error`.
 
 On a cluster there's one exception. An instance that still has no workload
 identity when its startup window runs out, because the leader couldn't sign

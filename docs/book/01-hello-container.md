@@ -1617,11 +1617,7 @@ pub fn evaluate_result(
         {
             Some(ContainerState::Running)
         }
-        (ContainerState::HealthWait, _)
-            if counters
-                .starting_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= config.startup_timeout) =>
-        {
+        (ContainerState::HealthWait, _) if startup_expired(counters, config, now) => {
             Some(ContainerState::Stopping)
         }
         (ContainerState::Running, false)
@@ -1643,7 +1639,17 @@ It takes all its inputs as parameters, does a `match`, and returns `Option<Conta
 
 The `match` uses Rust's pattern matching with guards (the `if` clauses). The tuple pattern `(current_state, status.is_healthy())` lets us branch on both values simultaneously. The `_` arm catches everything else: states where health check results don't drive transitions (`Pending`, `Preparing`, `Stopping`, etc.). In the second arm, `_` sits *inside* the tuple: a starting instance whose window has run out is given up whether this probe passed or not, unless the first arm already made it ready. Arms are tried top to bottom, so their order is part of the logic.
 
-`now` is a parameter, like everywhere else in this module, so a test can ask "what happens 299 seconds in?" without waiting 299 seconds. `saturating_duration_since` is the forgiving cousin of `now - since`: if `since` is somehow later than `now`, it returns zero instead of panicking. `Option::is_some_and` runs its closure on the value inside a `Some`, and is `false` for a `None`.
+`now` is a parameter, like everywhere else in this module, so a test can ask "what happens 299 seconds in?" without waiting 299 seconds. `startup_expired` is a one-line helper:
+
+```rust
+pub fn startup_expired(counters: &HealthCounters, config: &HealthCheckConfig, now: Instant) -> bool {
+    counters
+        .starting_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= config.startup_timeout)
+}
+```
+
+`saturating_duration_since` is the forgiving cousin of `now - since`: if `since` is somehow later than `now`, it returns zero instead of panicking. `Option::is_some_and` runs its closure on the value inside a `Some`, and is `false` for a `None`.
 
 Making this a free function rather than a method on `HealthChecker` or `WorkloadInstance` is a deliberate choice. It has no hidden state, no side effects, and it's trivially testable. You can write a dozen test cases for it without setting up a supervisor, a mock runtime, or an instance. In fact we wrote them as a table: `evaluate_result_follows_the_lifecycle_table` in `src/bun/health.rs` lists every (state, probe, counters, elapsed time) combination that matters, the state it must lead to, and a few words on why, and loops over them. When a row fails, the message names the row.
 
@@ -1696,6 +1702,8 @@ pub struct HealthCounters {
 ```
 
 `starting_since` is set by `start_startup(now)` at each place an instance enters `HealthWait`: a fresh launch, a restart, an adoption after Bun restarts, and a workload identity landing late (#2756), which gives the app a fresh window to open its port. In case some future path forgets, `process_health_result` starts the clock itself on the first probe it sees with `Option::get_or_insert(now)`, which fills a `None` and leaves a `Some` alone. `the_startup_window_is_a_time_whatever_the_interval` checks that the window ends at 300 seconds at intervals of 1, 2, 10 and 30.
+
+Review of the change found a way round the window. A probe the node can't run at all (a bad request, or an exec check that slipped past admission) is a `ProbeError`, which is never the app's fault, so it isn't counted as a failure. But the result was thrown away before anything looked at the clock, so an instance whose probe could never run sat starting for ever. Now `process_probe_error` records the error and moves the clocks without counting it: a starting instance is still given up when its window runs out, with the error in the decision's `probe_error` evidence, and a not-ready one stays due its restart. A ready instance isn't withdrawn over the node's own problem. `startup_expired` is shared by both paths, so they can't disagree about when the window ends. `a_starting_instance_whose_probe_cannot_run_is_given_up_at_its_startup_timeout` is the test.
 
 Why not a timer that fires at the deadline? Because the decision is made where the probe results arrive, and a probe arrives at least every `interval + timeout`. The window can end up to one probe late, which a proptest pins (below), and in exchange there's no second clock to keep in step with the first.
 

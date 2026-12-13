@@ -240,6 +240,10 @@ pub struct HealthCounters {
     /// (`Unhealthy`) began: the start of its `restart_after`. A pass while
     /// not ready clears it. `None` outside that phase.
     pub not_ready_since: Option<Instant>,
+    /// Why the last probe couldn't run, if it couldn't (a local error,
+    /// never counted against the app); a probe that runs clears it. It's
+    /// evidence for the decision that gives the instance up or restarts it.
+    pub last_probe_error: Option<String>,
 }
 
 impl HealthCounters {
@@ -250,6 +254,7 @@ impl HealthCounters {
             consecutive_unhealthy: 0,
             starting_since: None,
             not_ready_since: None,
+            last_probe_error: None,
         }
     }
 
@@ -356,11 +361,7 @@ pub fn evaluate_result(
         // agent kills it, then marks it Failed without restarting it. A
         // process that exits during the window never gets here; the agent's
         // state sweep sees the exit and restarts it.
-        (ContainerState::HealthWait, _)
-            if counters.starting_since.is_some_and(|since| {
-                now.saturating_duration_since(since) >= config.startup_timeout
-            }) =>
-        {
+        (ContainerState::HealthWait, _) if startup_expired(counters, config, now) => {
             Some(ContainerState::Stopping)
         }
         // Ready: enough consecutive failures → not ready.
@@ -378,6 +379,17 @@ pub fn evaluate_result(
         // All other combinations: no state change
         _ => None,
     }
+}
+
+/// Whether a starting instance's `startup_timeout` has run out at `now`.
+pub fn startup_expired(
+    counters: &HealthCounters,
+    config: &HealthCheckConfig,
+    now: Instant,
+) -> bool {
+    counters
+        .starting_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= config.startup_timeout)
 }
 
 /// Whether a not-ready instance has been failing long enough to restart:

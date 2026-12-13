@@ -209,19 +209,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .schedule_next(instance_id, now);
             return;
         }
-        let status = match status {
-            Ok(status) => status,
+        // A probe that couldn't run isn't the app's failure, but it still
+        // moves the startup and restart clocks, so a spec no probe can run
+        // doesn't leave the instance starting for ever.
+        let transition = match status {
+            Ok(status) => self
+                .supervisor
+                .process_health_result(&instance_id, status, now),
             Err(error) => {
                 crate::diag!("bun: {}: {error}", instance_id.0);
                 self.supervisor
-                    .health_checker_mut()
-                    .schedule_next(instance_id, now);
-                return;
+                    .process_probe_error(&instance_id, &error.to_string(), now)
             }
         };
-        let transition = self
-            .supervisor
-            .process_health_result(&instance_id, status, now);
 
         if let Ok(Some(ContainerState::Stopping)) = transition {
             if self.awaits_workload_identity(&instance_id) {
@@ -239,9 +239,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 Some(instance.app_name.clone()),
                 Some(instance.namespace.clone()),
                 format!(
-                    "instance {} is not ready: withdrawn from service, restarted only if it \
-                     keeps failing",
-                    instance_id.0
+                    "instance {} is not ready: withdrawn from service; {}",
+                    instance_id.0,
+                    match instance
+                        .health_config
+                        .as_ref()
+                        .and_then(|config| config.restart_after)
+                    {
+                        Some(after) =>
+                            format!("restarted if it keeps failing for {}s", after.as_secs()),
+                        None => "it won't be restarted (restart = false)".to_string(),
+                    }
                 ),
             )
             .await;
@@ -560,6 +568,9 @@ pub(super) fn health_evidence(
         evidence.push(("threshold", config.threshold_unhealthy.to_string()));
         evidence.push(("probe", config.kind.to_string()));
         evidence.push(("interval_seconds", config.interval.as_secs().to_string()));
+    }
+    if let Some(error) = &instance.health_counters.last_probe_error {
+        evidence.push(("probe_error", error.clone()));
     }
     evidence
 }

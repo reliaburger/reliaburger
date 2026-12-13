@@ -4125,6 +4125,109 @@ async fn a_not_ready_instance_that_exits_is_restarted_by_the_sweep() {
     assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
 }
 
+/// Review of #2944: a probe the node can't run (here an exec check, which
+/// admission refuses, in a spec that slipped past it) used to be dropped
+/// before the startup window was checked, so the instance sat starting for
+/// ever. Now the window still ends, and the decision says why.
+#[tokio::test]
+async fn a_starting_instance_whose_probe_cannot_run_is_given_up_at_its_startup_timeout() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into()],
+    };
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    instance.state = ContainerState::HealthWait;
+    instance.health_counters.start_startup(Instant::now());
+    let created_at = instance.created_at;
+    let error = || Err(crate::bun::probe::ProbeError::Unsupported("exec"));
+
+    agent
+        .complete_health_probe(id.clone(), created_at, error())
+        .await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait
+    );
+    age_startup_window(&mut agent, &id);
+    agent
+        .complete_health_probe(id.clone(), created_at, error())
+        .await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Stopping,
+        "a probe that can't run held the startup window open"
+    );
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.never_healthy")
+        })
+        .unwrap_or_else(|| panic!("no restart.never_healthy in {recorded:?}"));
+    assert!(
+        decision.details["probe_error"].contains("exec"),
+        "{:?}",
+        decision.details
+    );
+}
+
+/// Review of #2944: the not-ready event says what the spec will do.
+#[tokio::test]
+async fn the_not_ready_event_says_whether_a_restart_follows() {
+    for (restart, expected) in [
+        (true, "restarted if it keeps failing for 60s"),
+        (false, "it won't be restarted (restart = false)"),
+    ] {
+        let (mut agent, _commands, _shutdown) = test_agent();
+        let events = Arc::new(tokio::sync::RwLock::new(
+            crate::bun::events::EventStore::new(),
+        ));
+        agent.set_event_store(Arc::clone(&events));
+        expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+        let id = InstanceId("default__web-0".into());
+        let mut health = super::super::health::HealthCheckConfig::from_spec(
+            config_with_health().app["web"].health.as_ref().unwrap(),
+            8080,
+        )
+        .unwrap();
+        health.threshold_unhealthy = 1;
+        if !restart {
+            health.restart_after = None;
+        }
+        let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+        instance.health_config = Some(health);
+        let created_at = instance.created_at;
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(super::super::health::HealthStatus::Unhealthy),
+            )
+            .await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert!(
+            recorded
+                .iter()
+                .any(|event| event.message.contains("is not ready")
+                    && event.message.contains(expected)),
+            "restart {restart}: {recorded:?}"
+        );
+        agent.retire_workload("web", "default").await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_later_probe_retries_publication_before_starting_restart() {
     let (mut agent, _commands, _shutdown) = test_agent();
