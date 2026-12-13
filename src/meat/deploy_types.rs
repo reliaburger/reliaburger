@@ -167,6 +167,28 @@ impl DeployConfig {
         cfg
     }
 
+    /// How long a deploy waits for one replacement of `spec` to become
+    /// ready before it rolls back (#634, decision 5): `[deploy]
+    /// health_timeout` when the app (or its defaults) sets one, or else the
+    /// startup window its health check gives a new instance, so a database
+    /// with a ten-minute `startup_timeout` isn't rolled back at one minute.
+    /// An app with nothing to probe waits only for its process, for the
+    /// default one minute.
+    pub fn health_wait(spec: &crate::config::app::AppSpec) -> Duration {
+        let written = spec
+            .deploy
+            .as_ref()
+            .and_then(|deploy| deploy.health_timeout.as_deref())
+            .and_then(parse_duration);
+        if let Some(written) = written {
+            return written;
+        }
+        crate::bun::health::HealthCheckConfig::for_app(spec)
+            .map_or(Self::default().health_timeout, |check| {
+                check.startup_timeout
+            })
+    }
+
     /// Reject a surge/unavailable pair that can't make progress (M7).
     ///
     /// With `max_surge = 0` a rollout may not exceed the replica target, and
@@ -1042,6 +1064,50 @@ mod tests {
         let cfg = DeployConfig::for_app(&image);
         assert_eq!(cfg.max_surge, 1);
         assert_eq!(cfg.max_unavailable, 0);
+    }
+
+    fn app(toml: &str) -> crate::config::app::AppSpec {
+        toml::from_str(toml).unwrap()
+    }
+
+    /// #634, decision 5: a deploy waits for a replacement to become ready
+    /// for as long as the app gives a new instance to start, unless
+    /// `[deploy] health_timeout` says otherwise.
+    #[test]
+    fn a_deploy_waits_for_readiness_up_to_the_apps_startup_timeout() {
+        let database = app(
+            "image = \"postgres:17\"\nport = 5432\n[health]\nprotocol = \"tcp\"\n\
+             startup_timeout = 600",
+        );
+        assert_eq!(
+            DeployConfig::health_wait(&database),
+            Duration::from_secs(600)
+        );
+        let defaulted = app("image = \"web:1\"\nport = 8080\n[health]\npath = \"/healthz\"");
+        assert_eq!(
+            DeployConfig::health_wait(&defaulted),
+            Duration::from_secs(crate::bun::health::DEFAULT_STARTUP_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn health_timeout_overrides_the_startup_timeout_for_a_deploy() {
+        let database = app(
+            "image = \"postgres:17\"\nport = 5432\n[health]\nprotocol = \"tcp\"\n\
+             startup_timeout = 600\n[deploy]\nhealth_timeout = \"90s\"",
+        );
+        assert_eq!(
+            DeployConfig::health_wait(&database),
+            Duration::from_secs(90)
+        );
+    }
+
+    /// An app with nothing to probe waits only for its process, so it keeps
+    /// the old one-minute bound.
+    #[test]
+    fn an_app_with_nothing_to_probe_keeps_the_one_minute_wait() {
+        let worker = app("image = \"worker:1\"");
+        assert_eq!(DeployConfig::health_wait(&worker), Duration::from_secs(60));
     }
 
     #[test]

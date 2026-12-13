@@ -11298,21 +11298,18 @@ fn tail_lines_empty_string() {
 fn rolling_health_wait_honours_the_configured_timeout_not_a_5s_cap() {
     // M7: a configured 60s health_timeout must be used in full, not
     // clamped to 5s (which would fail a slow-starting container).
-    let config = crate::meat::deploy_types::DeployConfig {
-        health_timeout: std::time::Duration::from_secs(60),
-        ..Default::default()
+    let spec = |timeout: &str| -> AppSpec {
+        toml::from_str(&format!(
+            "image = \"web:1\"\n[deploy]\nhealth_timeout = \"{timeout}\""
+        ))
+        .unwrap()
     };
     assert_eq!(
-        super::deploy_worker::effective_health_wait(&config),
+        super::deploy_worker::effective_health_wait(&spec("60s")),
         std::time::Duration::from_secs(60)
     );
-
-    let short = crate::meat::deploy_types::DeployConfig {
-        health_timeout: std::time::Duration::from_secs(2),
-        ..Default::default()
-    };
     assert_eq!(
-        super::deploy_worker::effective_health_wait(&short),
+        super::deploy_worker::effective_health_wait(&spec("2s")),
         std::time::Duration::from_secs(2),
         "a short timeout is still honoured exactly"
     );

@@ -525,7 +525,11 @@ Every 30 seconds the leader averages each replica's use over
 sends the leader one summary per minute, after the minute is over. So the
 leader counts the window back from the newest complete minute, plus the
 minute before that one in case the newest hasn't arrived yet. Expect the first
-scale 1–3 minutes after load changes, depending on the window.
+scale 1–3 minutes after load changes, depending on the window. Replicas still
+in their startup window are left out of the average: a JVM or a model warming
+up burns CPU before it serves anything, and counting it would make a scale-up
+look like more load and scale again. A replica that's not ready (withdrawn
+after failing its check) still counts: that's load the app has.
 
 If the leader has no usage for an app for longer than its window plus two
 minutes, it can't scale it. It says so once, with a warning event, and again
@@ -1179,7 +1183,7 @@ image = "nginx:alpine"
 strategy = "rolling"      # or "blue-green"
 max_surge = 1             # default 1
 max_unavailable = 0       # default 0
-health_timeout = "60s"    # default 60s
+health_timeout = "60s"    # default: the app's startup_timeout (300s), or 60s with no check
 drain_timeout = "30s"     # default 30s
 auto_rollback = true      # default true
 ```
@@ -1225,8 +1229,13 @@ falls back to the cluster-wide history. A rollback changes the version and
 keeps the scale: an app running three replicas still runs three, and a deploy
 that only changed `replicas` isn't a version to roll back to.
 
-A new instance that doesn't turn healthy within `health_timeout` fails the
-deploy. With `auto_rollback` (the default) the node puts the previous version
+A new instance that doesn't become ready within `health_timeout` fails the
+deploy. Leave `health_timeout` out and the deploy waits as long as the app's
+`[health] startup_timeout` gives a new instance (300 seconds by default), so a
+database with `startup_timeout = 600` isn't rolled back at one minute; an app
+with no health check waits 60 seconds for its process. Set `health_timeout`
+to fail a deploy sooner than that. A blue-green deploy waits the same way for
+every green instance before it switches. With `auto_rollback` (the default) the node puts the previous version
 back without ever running fewer replicas than it started with: if old
 instances had already retired, it restarts them on the previous spec first and
 only then stops the new ones. If even the previous spec won't start, it keeps
