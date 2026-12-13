@@ -2978,22 +2978,29 @@ mod tests {
             .await
             .unwrap();
         let leader = &nodes[(leader_id - 1) as usize];
-        leader.hold_elections_until(std::time::Instant::now() + Duration::from_millis(300));
-        assert!(leader.elections_held());
-        // A later hold extends the deadline; an earlier one doesn't cut it.
+
+        // A short hold ends on its own. The bound only catches a hold that
+        // never ends; it isn't the deadline under test (#2801).
         leader.hold_elections_until(std::time::Instant::now() + Duration::from_millis(100));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            leader.elections_held(),
-            "an earlier deadline cut the hold short"
-        );
-        tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(leader.elections_held());
+        tokio::time::timeout(Duration::from_secs(30), async {
             while leader.elections_held() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("the hold outlived its deadline");
+
+        // A later hold extends the deadline; an earlier one doesn't cut it.
+        // The 30 s hold leaves a stalled host no way to reach its deadline
+        // before the check, and the 1 ms one has long passed by then.
+        leader.hold_elections_until(std::time::Instant::now() + Duration::from_secs(30));
+        leader.hold_elections_until(std::time::Instant::now() + Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            leader.elections_held(),
+            "an earlier deadline cut the hold short"
+        );
         for node in &nodes {
             node.shutdown().await.unwrap();
         }

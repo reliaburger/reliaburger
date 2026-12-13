@@ -1647,7 +1647,8 @@ async fn leased_apply_with_jobs_uses_the_common_job_lifecycle() {
         "the leased job is a common deployment"
     );
     // The run finishes through the executor before the lease is released.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    // The same path as the settlement checks, so the same bound (#2801).
+    tokio::time::timeout(SETTLEMENT_DEADLINE, async {
         loop {
             let arrays = council.desired_state().await.task_arrays;
             if arrays.jobs().runs().any(|(id, run)| {
@@ -1673,7 +1674,7 @@ async fn leased_apply_with_jobs_uses_the_common_job_lifecycle() {
     // A cancelled deployment owns its job until the leader settles it, so a
     // release can answer "pending" first; asking again finishes it, as the
     // lease reaper would.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(SETTLEMENT_DEADLINE, async {
         loop {
             let released = delete_authenticated(app.clone(), &path, &plaintext).await;
             match released {

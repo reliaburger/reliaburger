@@ -2436,6 +2436,17 @@ mod tests {
             true
         }));
         let handle = old.cleanup.as_ref().unwrap().id();
+        // The blocking pool starts the cleanup when it gets a thread, which a
+        // busy host can delay past both short retires below. Wait for it, so
+        // the count afterwards proves the retires didn't start another
+        // (#2615, #2801).
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while started.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the blocking cleanup never started");
         for _ in 0..2 {
             assert!(!pool.retire(&mut old, Duration::from_millis(20)).await);
             assert_eq!(old.cleanup.as_ref().unwrap().id(), handle);
@@ -2454,7 +2465,7 @@ mod tests {
                 root.path(),
             ));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while pool.slots.lock().await[1].busy {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2471,7 +2482,7 @@ mod tests {
             budget.capacity().saturating_sub(&reservation())
         );
         resume.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while pool.slots.lock().await[0].busy {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
