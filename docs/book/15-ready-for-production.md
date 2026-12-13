@@ -3056,7 +3056,7 @@ So every production client now starts from one function, `http_client::builder()
 
 ```rust
 pub fn builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     reqwest::Client::builder()
         .http1_only()
         .tls_certs_only(bundled_roots().iter().cloned())
@@ -3079,6 +3079,16 @@ bundled, from `webpki-root-certs`. `http1_only` puts the handshake back to HTTP/
 Installing ring as the process's default provider matters because reqwest asks rustls for
 that default before it reaches for aws-lc. The `let _ =` throws away the error you get
 when a provider is already installed, which is the common case after the first call.
+
+`tls_provider::ring()` is a one-line wrapper around `rustls::crypto::ring::default_provider()`.
+rustls 0.23.48 marked that function deprecated: ring has no post-quantum key exchange, and
+aws-lc does. Calling a deprecated function is only a warning in Rust, but we build with
+`-D warnings`, so every one of the forty-odd places that asked for a provider stopped
+compiling. We could have switched to aws-lc, but that brings a C and CMake build into
+every target we ship, and it deserves its own decision. So `src/tls_provider.rs` is now
+the only caller in the crate, with `#[allow(deprecated)]` on that one function. An attribute in `#[...]`
+annotates the item that follows it; `allow` silences one named lint there and nowhere else.
+When we move to post-quantum key exchange, that's the one line to change.
 
 `static` with `LazyLock` is Rust's answer to "compute this once, the first time someone
 needs it". In C you'd reach for a global and `pthread_once`; in Python, a module-level

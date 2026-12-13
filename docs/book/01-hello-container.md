@@ -3354,12 +3354,12 @@ pub(crate) fn registry_client_config(protocol: ClientProtocol) -> ClientConfig {
 }
 
 pub(crate) fn registry_client(protocol: ClientProtocol) -> Result<Client, OciDistributionError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     Client::try_from(registry_client_config(protocol))
 }
 ```
 
-`tls_certs_only` trusts the Mozilla root list compiled into the binary (the `webpki-root-certs` crate) and nothing else. Left alone, reqwest 0.13 would read the operating system's trust store instead, and on a host with no CA bundle it would refuse to build a client at all. Installing *ring* as the process's crypto provider stops reqwest falling back to aws-lc. The `let _ =` throws away the error `install_default` returns when a provider is already installed, which is the normal case after the first call.
+`tls_certs_only` trusts the Mozilla root list compiled into the binary (the `webpki-root-certs` crate) and nothing else. Left alone, reqwest 0.13 would read the operating system's trust store instead, and on a host with no CA bundle it would refuse to build a client at all. Installing *ring* as the process's crypto provider stops reqwest falling back to aws-lc. `tls_provider::ring()` hands back that provider; chapter 15 explains why it's a function of ours and not rustls' own. The `let _ =` throws away the error `install_default` returns when a provider is already installed, which is the normal case after the first call.
 
 The last line matters more than it looks. `Client::new` would be the obvious call, but when the config fails to build it logs a warning and quietly hands back a client with reqwest's own defaults. That's a different trust policy wearing the same type. `Client::try_from` returns the error instead. `try_from` comes from the standard `TryFrom` trait, Rust's general shape for a conversion that can fail: here, from a `ClientConfig` into a `Client`.
 

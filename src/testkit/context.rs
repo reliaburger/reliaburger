@@ -2690,7 +2690,7 @@ mod tests {
         let certificate =
             rcgen::generate_simple_self_signed(vec!["workload.example".into()]).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -5657,7 +5657,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            reliaburger::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

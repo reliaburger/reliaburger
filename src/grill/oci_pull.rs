@@ -40,7 +40,7 @@ pub(crate) fn registry_client_config(protocol: ClientProtocol) -> ClientConfig {
 pub(crate) fn registry_client(protocol: ClientProtocol) -> Result<Client, OciDistributionError> {
     // reqwest asks rustls for the process provider before its aws-lc
     // fallback. Installing ring fails harmlessly once one is in place.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     Client::try_from(registry_client_config(protocol))
 }
 
@@ -966,7 +966,7 @@ mod tests {
         )
         .unwrap();
         let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1070,10 +1070,7 @@ mod tests {
                 .map(|suite| suite.suite())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            suites(installed),
-            suites(&rustls::crypto::ring::default_provider())
-        );
+        assert_eq!(suites(installed), suites(&crate::tls_provider::ring()));
     }
 
     #[tokio::test]
