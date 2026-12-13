@@ -1347,6 +1347,8 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }
@@ -2594,6 +2596,8 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }

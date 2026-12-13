@@ -90,6 +90,33 @@ pub struct InstanceStatus {
     /// from a node that doesn't report them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<SidecarStatus>,
+    /// Where the instance is in its health lifecycle (#634): `starting`,
+    /// `ready` or `not-ready`, how long against the phase's bound, the
+    /// check and why its last probe failed. `None` for an instance with no
+    /// health check, one in a state without a phase (`stopped`, say), and
+    /// in an answer from a node that doesn't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<crate::bun::health::InstanceHealth>,
+}
+
+impl InstanceStatus {
+    /// The instance's state as `relish apps` and the dashboard name it
+    /// (#634, decision 11): `starting`, `ready` or `not-ready` for the three
+    /// health phases, the runtime's word for everything else. `state` keeps
+    /// the runtime's word (`health-wait`, `running`, `unhealthy`). An
+    /// instance with no health check is ready once it runs.
+    pub fn state_word(&self) -> String {
+        if let Some(health) = &self.health {
+            return health.phase.word().to_string();
+        }
+        match self.state.as_str() {
+            "health-wait" => "starting",
+            "running" => "ready",
+            "unhealthy" => "not-ready",
+            other => other,
+        }
+        .to_string()
+    }
 }
 
 /// One sidecar beside an instance, as `relish apps` lists it.
@@ -734,6 +761,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// What the loop knows about every instance, for a status snapshot.
     pub(super) fn status_entries(&self) -> Vec<status_snapshot::StatusEntry> {
         use status_snapshot::{EvidenceSource, StatusEntry};
+        let now = Instant::now();
         let entries: Vec<_> = self
             .supervisor
             .list_instances()
@@ -775,6 +803,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             &instance.id,
                             super::sidecars::SidecarPhase::of(instance.state),
                         ),
+                        health: instance.health_config.as_ref().and_then(|config| {
+                            crate::bun::health::instance_health(
+                                instance.state,
+                                &instance.health_counters,
+                                config,
+                                now,
+                            )
+                        }),
                     },
                     evidence,
                 }

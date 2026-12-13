@@ -18,9 +18,9 @@ pub use model::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation, CauseRelation,
     CertificateObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
-    FaultObservation, GitOpsObservation, ImageCollectionObservation, IsolationObservation,
-    JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
-    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
+    FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
+    IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
+    LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
     RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
     TokenObservation, WtfCause, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };

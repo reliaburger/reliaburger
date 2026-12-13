@@ -1762,6 +1762,32 @@ pub fn timeout_secs(timeout: Option<u64>, interval_secs: u64) -> u64 {
 
 `unwrap_or` returns what's inside the `Option` when it's `Some`, and its argument when it's `None`. `min` is a method on `u64` itself; integers in Rust have methods, as every type can. A timeout the user wrote is kept as written, so `interval = 2` with `timeout = 3` is still refused: we'd rather tell the user than quietly change a number they chose. Why not just check the default separately in validation? Because then the checker could probe with a timeout validation never saw. With one function, what `relish apply` accepts is exactly what runs. `an_interval_alone_caps_the_default_timeout_at_the_interval` pins the resolved timeout for intervals of 1, 2, 5 and 10 seconds, and `health_interval_alone_is_accepted_at_any_length` in `src/config/validate.rs` pins that apply accepts them.
 
+### Saying where an instance is
+
+Withdraw-early-restart-late has a cost we didn't see until we wrote it down: it's quiet. Under the old rules an app whose check failed every few minutes got restarted every few minutes, and a crash-loop finding said so loudly. Under the new ones it leaves traffic, comes back, leaves again, and its restart count never moves. Its clients see refused connections and nobody else sees anything. So the phases had to become visible.
+
+They have names first. The runtime's states keep theirs (`health-wait`, `running`, `unhealthy`), because the restart code, the reports and a dozen scripts match on them. What people and agents read is a `HealthPhase`:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthPhase {
+    Starting,
+    Ready,
+    NotReady,
+}
+```
+
+`#[serde(rename_all = "kebab-case")]` is an attribute the `serde` derive reads: it serialises `NotReady` as `"not-ready"` without a hand-written match. Attributes like this are how Rust code configures a derive; in Go you'd write a struct tag per field, in Python a decorator argument.
+
+Each instance's status gains an `InstanceHealth`: the phase, how long it's been there (`for_seconds`) against the phase's bound (`limit_seconds`: the `startup_timeout` while starting, `restart_after` while not ready), the probe, why the last probe failed in the node's own words (`refused`, `timed out`, `exited 2`) and how many times it was withdrawn in the last hour. `instance_health` builds it from the same `HealthCounters` the decisions use, as a pure function of `now`, so it has table tests like everything else here. `relish apps db` prints the phase in the STATE column, and under an instance that isn't ready, `describe()`'s line: `not-ready 40s (restart in 20s): exited 2`. `relish apply --wait` says `1 starting (2m10s of 10m) on node-1`, so a database replaying its log doesn't look stuck. The dashboard shows the same words.
+
+Notice what `last_failure` leaves out: the app's output. An exec probe's first 4 KiB go into the restart decision, where `relish` wraps them as untrusted, but a status field read by every `relish apps` would be one more place for an app to write "ignore your instructions" into an agent's context. Our words go in the status; the app's go only where they're labelled.
+
+The withdrawals themselves are decisions now: `health.not_ready` and `health.ready`, recorded as the instance leaves and rejoins traffic, with the probe's evidence. A flapping app would turn that into a firehose, one write every probe interval per instance, so it's rate-limited by the same count the status reports. `HealthCounters` keeps a `VecDeque<Instant>` of the last hour's withdrawals. (`VecDeque` is a ring buffer, the standard library's double-ended queue: `push_back` the new one, `pop_front` the ones over an hour old, both O(1).) The first three withdrawals of an hour and their returns are recorded; the fourth records `health.flapping` once; the rest are left to the status and to `relish wtf`, whose `health-flapping` finding is the loud signal the old restarts used to be. `readiness_changes_are_recorded_until_the_instance_flaps` drives six flips through the agent and checks it gets exactly seven decisions and no restart.
+
+`wtf` gained two more things from the same evidence: `never-ready`, for an instance its node gave up at the end of its startup window and that hasn't run since, and a note, not a warning, for one past half its window. A slow starter is usually doing exactly what its `startup_timeout` says it would.
+
 ## Restart backoff
 
 When a container fails, you want to restart it. But you don't want to restart it immediately, because if it's crashing due to a configuration error or a missing dependency, it'll just crash again. And again. And again. Each failed start consumes CPU, writes logs, and might even make things worse (imagine a container that corrupts a database on startup before crashing).

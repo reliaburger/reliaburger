@@ -146,6 +146,7 @@ fn cluster_instance_status() {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
         },
     }];
     insta::assert_json_snapshot!(rows);

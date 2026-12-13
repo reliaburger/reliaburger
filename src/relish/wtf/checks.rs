@@ -38,7 +38,7 @@ impl CheckKind {
 /// Checks whose OK row is a note worth reading rather than a bare pass, so
 /// the default table shows it. `runc` gives a row only for a runc the exec
 /// helper has to work around (#2897).
-pub const NOTE_CHECKS: &[&str] = &["runc"];
+pub const NOTE_CHECKS: &[&str] = &["runc", "health"];
 
 /// Every check, in the order `wtf` runs them.
 pub const CHECKS: &[CheckKind] = &[
@@ -327,6 +327,19 @@ pub const CHECKS: &[CheckKind] = &[
                 warning naming the nodes and why. With none there's no row.",
         docs: "14_batch-jobs.md#runs-waiting-for-a-node",
         manual: "batch-jobs",
+    },
+    CheckKind {
+        id: "health",
+        findings: &["never-ready", "health-flapping"],
+        sources: &[],
+        tests: "Reads each instance's health phase from its node and the node's \
+                `restart.never_healthy` decisions. An instance given up as never ready \
+                within its `startup_timeout`, and still failed, is a warning; so is one \
+                withdrawn four times in an hour without a restart. One past half its \
+                startup window gives an OK row that says so. With none of those there's no \
+                row.",
+        docs: "07_diagnostics.md#relish-wtf-whats-broken-and-why",
+        manual: "diagnostics",
     },
     CheckKind {
         id: "rollouts",

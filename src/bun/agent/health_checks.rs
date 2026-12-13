@@ -137,6 +137,16 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
     }
 }
 
+/// The state `instance_id` is in, if the supervisor knows it.
+fn instance_state<G: Grill>(
+    supervisor: &crate::bun::supervisor::WorkloadSupervisor<G>,
+    instance_id: &InstanceId,
+) -> Option<ContainerState> {
+    supervisor
+        .get_instance(instance_id)
+        .map(|instance| instance.state)
+}
+
 /// The address to probe an instance's health check at.
 ///
 /// A container with its own IP (runc/apple per-container netns) is probed at
@@ -260,6 +270,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // A probe that couldn't run isn't the app's failure, but it still
         // moves the startup and restart clocks, so a spec no probe can run
         // doesn't leave the instance starting for ever.
+        let before = instance_state(&self.supervisor, &instance_id);
         let transition = match status {
             Ok(status) => self
                 .supervisor
@@ -278,31 +289,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.record_never_healthy(&instance_id).await;
             }
         }
-        if let Ok(Some(ContainerState::Unhealthy)) = transition
-            && let Some(instance) = self.supervisor.get_instance(&instance_id)
-        {
-            self.record_event(
-                crate::bun::events::EventKind::Health,
-                crate::bun::events::EventSeverity::Warning,
-                Some(instance.app_name.clone()),
-                Some(instance.namespace.clone()),
-                format!(
-                    "instance {} is not ready: withdrawn from service; {}",
-                    instance_id.0,
-                    match instance
-                        .health_config
-                        .as_ref()
-                        .and_then(|config| config.restart_after)
-                    {
-                        Some(after) => format!(
-                            "restarted unless it's ready again within {}s",
-                            after.as_secs()
-                        ),
-                        None => "it won't be restarted (restart = false)".to_string(),
-                    }
-                ),
+        if let Ok(Some(next @ (ContainerState::Unhealthy | ContainerState::Running))) = transition
+            && matches!(
+                before,
+                Some(ContainerState::Running | ContainerState::Unhealthy)
             )
-            .await;
+        {
+            self.record_readiness_change(&instance_id, next, now).await;
         }
         // Retry publication even when health state already changed on an earlier
         // probe. A refused or deferred withdrawal must not advance the restart
@@ -332,6 +325,83 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.supervisor
             .health_checker_mut()
             .schedule_next(instance_id, now);
+    }
+
+    /// Record a ready instance's withdrawal (`health.not_ready`) or a
+    /// not-ready one's return (`health.ready`) (#634).
+    ///
+    /// Rate-limited per instance, so a flapping app doesn't flood the event
+    /// log: only the first [`FLAPPING_WITHDRAWALS_PER_HOUR`] withdrawals in
+    /// an hour, and the returns after them, are recorded. The withdrawal
+    /// that reaches the limit records `health.flapping` instead, and the
+    /// rest are left to `relish wtf` and the instance's status.
+    ///
+    /// [`FLAPPING_WITHDRAWALS_PER_HOUR`]: crate::bun::health::FLAPPING_WITHDRAWALS_PER_HOUR
+    async fn record_readiness_change(
+        &self,
+        instance_id: &InstanceId,
+        now_state: ContainerState,
+        now: Instant,
+    ) {
+        use crate::bun::health::FLAPPING_WITHDRAWALS_PER_HOUR;
+        let Some(instance) = self.supervisor.get_instance(instance_id) else {
+            return;
+        };
+        let withdrawals = instance.health_counters.withdrawals_in_the_last_hour(now);
+        let (rule, severity, message) = match now_state {
+            ContainerState::Unhealthy if withdrawals < FLAPPING_WITHDRAWALS_PER_HOUR => (
+                "health.not_ready",
+                crate::bun::events::EventSeverity::Warning,
+                format!(
+                    "instance {} is not ready: withdrawn from service; {}",
+                    instance_id.0,
+                    match instance
+                        .health_config
+                        .as_ref()
+                        .and_then(|config| config.restart_after)
+                    {
+                        Some(after) => format!(
+                            "restarted unless it's ready again within {}s",
+                            after.as_secs()
+                        ),
+                        None => "it won't be restarted (restart = false)".to_string(),
+                    }
+                ),
+            ),
+            ContainerState::Unhealthy if withdrawals == FLAPPING_WITHDRAWALS_PER_HOUR => (
+                "health.flapping",
+                crate::bun::events::EventSeverity::Warning,
+                format!(
+                    "instance {} was withdrawn {withdrawals} times in the last hour without a \
+                     restart; further withdrawals aren't recorded as events this hour",
+                    instance_id.0
+                ),
+            ),
+            ContainerState::Running if withdrawals < FLAPPING_WITHDRAWALS_PER_HOUR => (
+                "health.ready",
+                crate::bun::events::EventSeverity::Info,
+                format!(
+                    "instance {} is ready again: back in service, not restarted",
+                    instance_id.0
+                ),
+            ),
+            _ => return,
+        };
+        let mut decision =
+            crate::bun::decisions::Decision::new(rule).with("instance", &instance_id.0);
+        for (key, value) in health_evidence(instance) {
+            decision = decision.with(key, value);
+        }
+        decision = decision.with("withdrawals_last_hour", withdrawals.to_string());
+        self.record_decision(
+            crate::bun::events::EventKind::Health,
+            severity,
+            Some(instance.app_name.clone()),
+            Some(instance.namespace.clone()),
+            message,
+            decision,
+        )
+        .await;
     }
 
     /// Restart a not-ready instance whose withdrawal is published, once it

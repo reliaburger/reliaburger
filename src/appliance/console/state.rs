@@ -377,6 +377,7 @@ mod tests {
                 data_on_node: false,
                 reason: None,
                 sidecars: Vec::new(),
+                health: None,
             },
             cpu_percent: None,
             memory_bytes: None,

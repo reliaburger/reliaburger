@@ -108,6 +108,7 @@ mod tests {
                     data_on_node: false,
                     sidecars: Vec::new(),
                     reason: None,
+                    health: None,
                 },
                 InstanceStatus {
                     exit_code: None,
@@ -125,6 +126,7 @@ mod tests {
                     data_on_node: false,
                     sidecars: Vec::new(),
                     reason: None,
+                    health: None,
                 },
             ],
             warning: None,

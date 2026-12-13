@@ -135,7 +135,7 @@ pub fn lines(app: &TuiApp, height: usize) -> Vec<Line<'static>> {
                         "{:<12} {:<24} {:<13} {:>8}  {:>9}  {:<8} {}",
                         instance.node,
                         instance.instance.id,
-                        instance.instance.state,
+                        instance.instance.state_word(),
                         instance.instance.restart_count,
                         instance
                             .instance

@@ -253,6 +253,13 @@ pub struct HealthCounters {
     /// its output), as evidence. The app wrote it. `None` for the network
     /// kinds.
     pub last_probe_output: Option<String>,
+    /// When the instance was withdrawn (became not ready) in the last hour,
+    /// oldest first: how a flapping instance shows itself (#634). A restart
+    /// starts it afresh.
+    pub withdrawals: std::collections::VecDeque<Instant>,
+    /// Why the last failed probe failed, in the node's words: see
+    /// [`failure_words`].
+    pub last_failure: Option<String>,
 }
 
 impl HealthCounters {
@@ -265,6 +272,8 @@ impl HealthCounters {
             not_ready_since: None,
             last_probe_error: None,
             last_probe_output: None,
+            withdrawals: std::collections::VecDeque::new(),
+            last_failure: None,
         }
     }
 
@@ -315,6 +324,207 @@ impl HealthCounters {
             }
         }
     }
+}
+
+impl HealthCounters {
+    /// Note a withdrawal at `now`, forgetting those over an hour old.
+    pub fn record_withdrawal(&mut self, now: Instant) {
+        self.withdrawals.push_back(now);
+        self.forget_old_withdrawals(now);
+    }
+
+    /// How many times the instance was withdrawn in the hour before `now`.
+    pub fn withdrawals_in_the_last_hour(&self, now: Instant) -> u32 {
+        let count = self
+            .withdrawals
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < WITHDRAWAL_MEMORY)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    fn forget_old_withdrawals(&mut self, now: Instant) {
+        while self
+            .withdrawals
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= WITHDRAWAL_MEMORY)
+        {
+            self.withdrawals.pop_front();
+        }
+    }
+}
+
+/// Withdrawals in an hour, without a restart, that make an instance
+/// flapping: `relish wtf` warns, and the node stops recording each one as
+/// an event (#634).
+pub const FLAPPING_WITHDRAWALS_PER_HOUR: u32 = 4;
+
+/// How long a withdrawal counts towards an instance flapping.
+const WITHDRAWAL_MEMORY: Duration = Duration::from_secs(3600);
+
+/// Where an instance is in its health lifecycle, as `relish`, `wtf` and the
+/// dashboard name it (#634, decision 11). The runtime's states keep their
+/// names (`health-wait`, `running`, `unhealthy`); these are what they mean
+/// for traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthPhase {
+    /// In its startup window: no traffic yet, failures don't count.
+    Starting,
+    /// Passing its check, and routed to.
+    Ready,
+    /// Failing its check: withdrawn from traffic, still running.
+    NotReady,
+}
+
+impl HealthPhase {
+    /// The phase of an instance in `state`, if that state has one.
+    pub fn of(state: ContainerState) -> Option<Self> {
+        match state {
+            ContainerState::HealthWait => Some(Self::Starting),
+            ContainerState::Running => Some(Self::Ready),
+            ContainerState::Unhealthy => Some(Self::NotReady),
+            _ => None,
+        }
+    }
+
+    /// The name people read: `starting`, `ready` or `not-ready`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::NotReady => "not-ready",
+        }
+    }
+}
+
+impl fmt::Display for HealthPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.word())
+    }
+}
+
+/// One instance's health as its node reports it: the phase, how long it's
+/// been there against the phase's bound, the check and why its last probe
+/// failed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstanceHealth {
+    /// Starting, ready or not ready.
+    pub phase: HealthPhase,
+    /// Seconds in this phase, while starting or not ready; `None` when
+    /// ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_seconds: Option<u64>,
+    /// The phase's bound in seconds: `startup_timeout` while starting,
+    /// `restart_after` while not ready. `None` when ready, and when not
+    /// ready with `restart = false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_seconds: Option<u64>,
+    /// The check, as `tcp port 6379` or `exec pg_isready -q`.
+    pub probe: String,
+    /// Why the last probe failed, in the node's words (`refused`,
+    /// `timed out`, `exited 2`), while it's failing. Never the app's own
+    /// output, which only the decisions carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
+    /// Times it was withdrawn in the last hour without a restart.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withdrawals_last_hour: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl InstanceHealth {
+    /// `starting 2m10s/5m`, `ready` or `not-ready 40s (restart in 20s):
+    /// exited 2`: the phase, how long against its bound, and why.
+    pub fn describe(&self) -> String {
+        let mut text = self.phase.word().to_string();
+        if let Some(seconds) = self.for_seconds {
+            text.push(' ');
+            text.push_str(&compact_duration(seconds));
+            match (self.phase, self.limit_seconds) {
+                (HealthPhase::Starting, Some(limit)) => {
+                    text.push('/');
+                    text.push_str(&compact_duration(limit));
+                }
+                (HealthPhase::NotReady, Some(limit)) => text.push_str(&format!(
+                    " (restart in {})",
+                    compact_duration(limit.saturating_sub(seconds))
+                )),
+                (HealthPhase::NotReady, None) => text.push_str(" (never restarted)"),
+                _ => {}
+            }
+        }
+        if let Some(why) = &self.last_failure {
+            text.push_str(": ");
+            text.push_str(why);
+        }
+        text
+    }
+}
+
+/// `40s`, `2m10s`, `5m`, `1h2m`: seconds the way `relish` shows a phase.
+pub fn compact_duration(seconds: u64) -> String {
+    let (hours, minutes, secs) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    match (hours, minutes, secs) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m{s}s"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h{m}m"),
+    }
+}
+
+/// How a failing probe failed, in the node's words. For an exec probe it's
+/// the start of its evidence (`exited 2`, `couldn't start`), never the
+/// command's output.
+pub fn failure_words(status: HealthStatus, exec_evidence: Option<&str>) -> Option<String> {
+    match status {
+        HealthStatus::Healthy => None,
+        HealthStatus::Timeout => Some("timed out".to_string()),
+        HealthStatus::ConnectionRefused => Some("refused".to_string()),
+        HealthStatus::Unhealthy => Some(
+            exec_evidence
+                .and_then(|evidence| evidence.split(':').next())
+                .unwrap_or("answered with an error")
+                .to_string(),
+        ),
+    }
+}
+
+/// The health view of an instance in `state` at `now`, for its status.
+/// `None` when the state has no health phase.
+pub fn instance_health(
+    state: ContainerState,
+    counters: &HealthCounters,
+    config: &HealthCheckConfig,
+    now: Instant,
+) -> Option<InstanceHealth> {
+    let phase = HealthPhase::of(state)?;
+    let since = |at: Option<Instant>| at.map(|at| now.saturating_duration_since(at).as_secs());
+    let (for_seconds, limit_seconds) = match phase {
+        HealthPhase::Starting => (
+            since(counters.starting_since).or(Some(0)),
+            Some(config.startup_timeout.as_secs()),
+        ),
+        HealthPhase::Ready => (None, None),
+        HealthPhase::NotReady => (
+            since(counters.not_ready_since).or(Some(0)),
+            config.restart_after.map(|after| after.as_secs()),
+        ),
+    };
+    Some(InstanceHealth {
+        phase,
+        for_seconds,
+        limit_seconds,
+        probe: config.kind.to_string(),
+        last_failure: (counters.consecutive_unhealthy > 0)
+            .then(|| counters.last_failure.clone())
+            .flatten(),
+        withdrawals_last_hour: counters.withdrawals_in_the_last_hour(now),
+    })
 }
 
 impl Default for HealthCounters {
@@ -539,6 +749,119 @@ impl Default for HealthChecker {
 
 #[cfg(test)]
 mod tests {
+
+    mod lifecycle_view {
+        use super::super::*;
+
+        fn config() -> HealthCheckConfig {
+            HealthCheckConfig {
+                kind: ProbeKind::Exec {
+                    command: vec!["pg_isready".into(), "-q".into()],
+                },
+                interval: Duration::from_secs(10),
+                timeout: Duration::from_secs(5),
+                threshold_unhealthy: 3,
+                threshold_healthy: 1,
+                initial_delay: Duration::ZERO,
+                startup_timeout: Duration::from_secs(600),
+                restart_after: Some(Duration::from_secs(60)),
+            }
+        }
+
+        #[test]
+        fn a_starting_instance_says_how_long_of_its_window() {
+            let now = Instant::now();
+            let mut counters = HealthCounters::new();
+            counters.start_startup(now);
+            let health = instance_health(
+                ContainerState::HealthWait,
+                &counters,
+                &config(),
+                now + Duration::from_secs(130),
+            )
+            .unwrap();
+            assert_eq!(health.phase, HealthPhase::Starting);
+            assert_eq!(health.describe(), "starting 2m10s/10m");
+        }
+
+        #[test]
+        fn a_not_ready_instance_says_when_it_restarts_and_why() {
+            let now = Instant::now();
+            let mut counters = HealthCounters::new();
+            counters.record_unhealthy();
+            counters.last_failure = failure_words(HealthStatus::Unhealthy, Some("exited 2: no"));
+            counters.advance_clocks(ContainerState::Unhealthy, now);
+            let health = instance_health(
+                ContainerState::Unhealthy,
+                &counters,
+                &config(),
+                now + Duration::from_secs(40),
+            )
+            .unwrap();
+            assert_eq!(
+                health.describe(),
+                "not-ready 40s (restart in 20s): exited 2"
+            );
+            let mut never = config();
+            never.restart_after = None;
+            let health =
+                instance_health(ContainerState::Unhealthy, &counters, &never, now).unwrap();
+            assert_eq!(
+                health.describe(),
+                "not-ready 0s (never restarted): exited 2"
+            );
+        }
+
+        #[test]
+        fn a_ready_instance_is_just_ready_and_states_without_a_phase_have_none() {
+            let counters = HealthCounters::new();
+            let health = instance_health(
+                ContainerState::Running,
+                &counters,
+                &config(),
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(health.describe(), "ready");
+            assert!(
+                instance_health(
+                    ContainerState::Stopped,
+                    &counters,
+                    &config(),
+                    Instant::now()
+                )
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn withdrawals_older_than_an_hour_stop_counting() {
+            let start = Instant::now();
+            let mut counters = HealthCounters::new();
+            for minute in [0, 10, 50] {
+                counters.record_withdrawal(start + Duration::from_secs(minute * 60));
+            }
+            assert_eq!(
+                counters.withdrawals_in_the_last_hour(start + Duration::from_secs(55 * 60)),
+                3
+            );
+            assert_eq!(
+                counters.withdrawals_in_the_last_hour(start + Duration::from_secs(65 * 60)),
+                2
+            );
+        }
+
+        #[test]
+        fn the_phase_words_are_the_agent_contracts() {
+            assert_eq!(
+                serde_json::to_value(HealthPhase::NotReady).unwrap(),
+                "not-ready"
+            );
+            assert_eq!(compact_duration(3720), "1h2m");
+            assert_eq!(compact_duration(300), "5m");
+        }
+    }
+
     use super::*;
     use proptest::prelude::*;
 

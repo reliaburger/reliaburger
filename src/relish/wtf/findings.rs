@@ -488,6 +488,23 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "never-ready",
+        severities: WARNING,
+        meaning: "a node gave an instance up because it never passed its health check within its startup_timeout; it won't be restarted until the app is applied again",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "health-flapping",
+        severities: WARNING,
+        meaning: "an instance keeps flipping between ready and not ready without a restart, so its traffic comes and goes",
+        thresholds: &[Threshold {
+            constant: "FLAPPING_WITHDRAWALS_PER_HOUR",
+            value: crate::bun::health::FLAPPING_WITHDRAWALS_PER_HOUR as u64,
+            unit: Unit::Count,
+            meaning: "withdrawals in an hour that make it flapping",
+        }],
+    },
+    FindingKind {
         id: "launch-failed",
         severities: CRITICAL,
         meaning: "the runtime refused to launch an app's instances (a missing binary, say); waiting won't start them",

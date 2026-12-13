@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
-    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, LatencyObservation,
-    LogObservation, ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk,
-    WtfReport, WtfSummary, WtfUnknown,
+    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, HealthObservation,
+    LatencyObservation, LogObservation, ReplicaObservation, RestartObservation, WtfFinding,
+    WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -72,6 +72,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_crashloops(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
@@ -1251,6 +1252,114 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
 /// leader holds the other nodes on the previous spec and won't try the
 /// failed one again, so nothing changes until the operator applies a
 /// different spec: a warning that says so, and how.
+/// The `health` check (#634): instances a node gave up on as never ready,
+/// instances flapping between ready and not ready without a restart (the
+/// case withdraw-early-restart-late keeps quiet), and, as a note, instances
+/// past half their startup window. With none of those there's no row.
+fn check_health(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::bun::health::{FLAPPING_WITHDRAWALS_PER_HOUR, HealthPhase};
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let resource = app_resource(&app.app, &app.namespace);
+        if !app.never_ready.is_empty() {
+            report.warnings.push(WtfFinding {
+                id: "never-ready".to_string(),
+                title: format!(
+                    "app {}/{} has {} instance(s) given up as never ready",
+                    app.app,
+                    app.namespace,
+                    app.never_ready.len()
+                ),
+                details: app
+                    .never_ready
+                    .iter()
+                    .map(|given_up| {
+                        format!(
+                            "{} on {}: {}",
+                            given_up.instance, given_up.node, given_up.reason
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "the same check fails the same way after every restart, so the node \
+                     stopped trying: run `relish why restart {}` for the probe and its \
+                     error, fix the check's path, port or command (or give a slow starter \
+                     a longer startup_timeout) and apply again",
+                    app.never_ready[0].instance
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: resource.clone(),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        let flapping: Vec<&HealthObservation> = app
+            .health
+            .iter()
+            .filter(|seen| seen.health.withdrawals_last_hour >= FLAPPING_WITHDRAWALS_PER_HOUR)
+            .collect();
+        if let Some(first) = flapping.first() {
+            report.warnings.push(WtfFinding {
+                id: "health-flapping".to_string(),
+                title: format!(
+                    "app {}/{} has {} instance(s) flipping between ready and not ready",
+                    app.app,
+                    app.namespace,
+                    flapping.len()
+                ),
+                details: flapping
+                    .iter()
+                    .map(|seen| {
+                        format!(
+                            "{} on {}: withdrawn {} times in the last hour without a restart; \
+                             now {} ({})",
+                            seen.instance,
+                            seen.node,
+                            seen.health.withdrawals_last_hour,
+                            seen.health.describe(),
+                            seen.health.probe
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "each flip withdraws and restores {}'s traffic, so its clients see refused \
+                     connections; check what its probe depends on (a slow dependency, CPU \
+                     throttling), give the check a longer timeout, or raise threshold_healthy \
+                     so one lucky pass doesn't put it back",
+                    first.instance
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: resource.clone(),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        for seen in app.health.iter().filter(|seen| {
+            seen.health.phase == HealthPhase::Starting
+                && match (seen.health.for_seconds, seen.health.limit_seconds) {
+                    (Some(elapsed), Some(limit)) => elapsed.saturating_mul(2) > limit,
+                    _ => false,
+                }
+        }) {
+            report.ok.push(WtfOk {
+                id: "health".to_string(),
+                description: format!(
+                    "{} on {} is still starting, past half its window: {} ({})",
+                    seen.instance,
+                    seen.node,
+                    seen.health.describe(),
+                    seen.health.probe
+                ),
+            });
+        }
+    }
+}
+
 fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -3033,10 +3142,10 @@ pub(super) mod tests {
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
-        ExportHoldObservation, FaultObservation, GitOpsObservation, ImageCollectionObservation,
-        IsolationObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
-        NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
-        RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
+        ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
+        NodeGitOpsDifference, NodeIsolation, NodeObservation, RegistryObservation,
+        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -3148,6 +3257,8 @@ pub(super) mod tests {
                     unschedulable: None,
                     rollout_failed: None,
                     refused_sidecars: Vec::new(),
+                    health: Vec::new(),
+                    never_ready: Vec::new(),
                     launch_failures: Vec::new(),
                     cpu_autoscale: None,
                 }]),
@@ -3280,6 +3391,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
         }
@@ -5517,6 +5630,128 @@ pub(super) mod tests {
         assert!(report.unknown.iter().any(|item| item.source == "restarts"));
     }
 
+    /// One `db` app whose replica observation carries `health` and
+    /// `never_ready`.
+    fn db_with_health(
+        health: Vec<HealthObservation>,
+        never_ready: Vec<LaunchFailureObservation>,
+    ) -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+            health,
+            never_ready,
+            cpu_autoscale: None,
+        }]);
+        inputs
+    }
+
+    fn observed(
+        phase: crate::bun::health::HealthPhase,
+        for_seconds: Option<u64>,
+        limit_seconds: Option<u64>,
+        withdrawals_last_hour: u32,
+    ) -> HealthObservation {
+        HealthObservation {
+            node: "node-1".to_string(),
+            instance: "default__db-0".to_string(),
+            health: crate::bun::health::InstanceHealth {
+                phase,
+                for_seconds,
+                limit_seconds,
+                probe: "exec pg_isready -q".to_string(),
+                last_failure: Some("exited 2".to_string()),
+                withdrawals_last_hour,
+            },
+        }
+    }
+
+    /// #634: an instance flipping between ready and not ready without a
+    /// restart is a warning; the new model keeps it running, so it would
+    /// otherwise go unnoticed.
+    #[test]
+    fn an_instance_flapping_between_ready_and_not_ready_is_a_warning() {
+        use crate::bun::health::HealthPhase;
+        let report = diagnose(&db_with_health(
+            vec![observed(HealthPhase::NotReady, Some(5), Some(60), 4)],
+            Vec::new(),
+        ));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "health-flapping")
+            .expect("a flapping instance is a warning");
+        assert!(
+            finding.details[0].contains("withdrawn 4 times"),
+            "{finding:?}"
+        );
+
+        let calm = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Ready, None, None, 3)],
+            Vec::new(),
+        ));
+        assert!(
+            calm.warnings
+                .iter()
+                .all(|finding| finding.id != "health-flapping")
+        );
+    }
+
+    #[test]
+    fn an_instance_given_up_as_never_ready_is_a_warning() {
+        let report = diagnose(&db_with_health(
+            Vec::new(),
+            vec![LaunchFailureObservation {
+                node: "node-1".to_string(),
+                instance: "default__db-0".to_string(),
+                reason: "instance default__db-0 never passed its health check".to_string(),
+            }],
+        ));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "never-ready")
+            .expect("a given-up instance is a warning");
+        assert!(
+            finding
+                .suggestion
+                .contains("relish why restart default__db-0")
+        );
+    }
+
+    /// A slow starter past half its window is a note, not a warning: it may
+    /// be a database replaying its log, doing what it said it would.
+    #[test]
+    fn a_slow_starter_past_half_its_window_is_a_note() {
+        use crate::bun::health::HealthPhase;
+        let report = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Starting, Some(400), Some(600), 0)],
+            Vec::new(),
+        ));
+        let note = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "health")
+            .expect("a note for the slow starter");
+        assert!(note.description.contains("starting 6m40s/10m"), "{note:?}");
+        let early = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Starting, Some(100), Some(600), 0)],
+            Vec::new(),
+        ));
+        assert!(early.ok.iter().all(|ok| ok.id != "health"));
+    }
+
     /// #881: an instance whose binary the node can't run will never start
     /// by waiting. That's critical, and it names the binary and the node.
     #[test]
@@ -5539,6 +5774,8 @@ pub(super) mod tests {
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
             launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             cpu_autoscale: None,
         }]);
 
@@ -5585,6 +5822,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: vec![LaunchFailureObservation {
                 node: "node-1".to_string(),
                 instance: "default__ghost-0".to_string(),
@@ -5640,6 +5879,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5673,6 +5914,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5704,6 +5947,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5756,6 +6001,8 @@ pub(super) mod tests {
             }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5856,6 +6103,8 @@ pub(super) mod tests {
             }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5919,6 +6168,8 @@ pub(super) mod tests {
             unschedulable,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -6061,6 +6312,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -6124,6 +6377,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -6174,6 +6429,8 @@ pub(super) mod tests {
                 at_unix_ms: 1,
             }),
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -6211,6 +6468,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -6257,6 +6516,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -6280,6 +6541,8 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);

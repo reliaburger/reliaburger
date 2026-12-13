@@ -58,13 +58,13 @@ pub fn render_app_detail(data: &AppDetailData) -> String {
         "<div class=\"detail-meta\">\
          <span>Namespace: <strong>{}</strong></span>\
          <span>Status: <strong>{}</strong></span>\
-         <span>Instances: <strong>{}/{}</strong></span>\
+         <span>Ready: <strong>{}/{}</strong></span>\
          </div>\n",
         escape_html(&data.namespace),
         escape_html(&data.state),
         data.instances
             .iter()
-            .filter(|i| i.state == "running")
+            .filter(|i| i.state_word() == "ready")
             .count(),
         data.desired_instances,
     ));
@@ -312,6 +312,7 @@ mod tests {
                     data_on_node: false,
                     sidecars: Vec::new(),
                     reason: None,
+                    health: None,
                 },
                 InstanceStatus {
                     exit_code: None,
@@ -329,6 +330,7 @@ mod tests {
                     data_on_node: false,
                     sidecars: Vec::new(),
                     reason: None,
+                    health: None,
                 },
             ],
             env: vec![

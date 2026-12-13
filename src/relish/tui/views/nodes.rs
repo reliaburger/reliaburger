@@ -178,7 +178,7 @@ fn workloads(app: &TuiApp, name: &str, lines: &mut Vec<Line<'static>>) {
             instance.app_name.clone(),
             instance.namespace.clone(),
             instance.id.clone(),
-            instance.state.clone(),
+            instance.state_word(),
             instance.restart_count.to_string(),
             instance.image.clone().unwrap_or_else(|| "-".into()),
         ]);

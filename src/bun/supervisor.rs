@@ -1088,6 +1088,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 })?;
 
         instance.health_counters.last_probe_error = None;
+        instance.health_counters.last_failure = crate::bun::health::failure_words(
+            status,
+            instance.health_counters.last_probe_output.as_deref(),
+        );
         // Update counters
         if status.is_healthy() {
             instance.health_counters.record_healthy();
@@ -1115,6 +1119,9 @@ impl<G: Grill> WorkloadSupervisor<G> {
         );
         if let Some(new_state) = transition {
             instance.state = instance.state.transition_to(new_state)?;
+            if new_state == ContainerState::Unhealthy {
+                instance.health_counters.record_withdrawal(now);
+            }
         }
         instance.health_counters.advance_clocks(instance.state, now);
 

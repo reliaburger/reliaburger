@@ -278,7 +278,16 @@ answers alias IPs too (<code>observability</code>).</p>
 the audit records and events about them carry them too. <code>relish agent timeline</code>, <code>relish agent explain</code>, <code>relish events</code> and <code>relish audit</code> take
 them out of an entry's <code>details</code> (or a decision's <code>evidence</code>) and put them in
 <code>author_text</code>, an <code>untrusted</code> object with origin <code>lease_purpose</code> or
-<code>proposal_reason</code>; it's left out when the record has neither.</p>
+<code>proposal_reason</code>; it's left out when the record has neither. An exec health
+check's <code>probe_output</code> (what the app's own check command printed) goes the
+same way, with origin <code>probe_body</code>.</p>
+<p>Instance states are part of the contract too. Each instance's <code>state</code> is the
+runtime's word (<code>health-wait</code>, <code>running</code>, <code>unhealthy</code>, ...), and an instance
+with a health check also has <code>health</code>, whose <code>phase</code> is <code>starting</code>, <code>ready</code>
+or <code>not-ready</code>: the words <code>relish apps</code> shows. A <code>not-ready</code> instance is
+withdrawn from traffic but still running; it's restarted only after
+<code>limit_seconds</code> of it (<code>restart_after</code>), if at all. Before 1.0 these names can
+change; this section says what they are.</p>
 <p>The rest of <code>relish</code> keeps the same rule under <code>-o json</code> and <code>-o yaml</code>:
 <code>relish logs</code> puts each line's <code>text</code>, <code>relish events</code> each <code>message</code>, and
 <code>relish exec</code> and <code>relish batch logs</code> the <code>output</code> in an <code>untrusted</code> object,

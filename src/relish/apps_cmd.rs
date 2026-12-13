@@ -494,11 +494,26 @@ pub fn render_instances(
                 s.id,
                 s.app_name,
                 s.namespace,
-                s.state,
+                s.state_word(),
                 super::commands::pid_cell(s),
                 s.restart_count,
                 age_cell(s.age_seconds)
             );
+            // How long it's been starting or not ready, and why (#634).
+            if let Some(health) = s.health.as_ref().filter(|health| {
+                health.phase != crate::bun::health::HealthPhase::Ready
+                    || health.withdrawals_last_hour > 0
+            }) {
+                let mut note = format!("{:<24} {:<20} {}", "", "", health.describe());
+                if health.withdrawals_last_hour > 0 {
+                    let _ = write!(
+                        note,
+                        " [withdrawn {}x in the last hour]",
+                        health.withdrawals_last_hour
+                    );
+                }
+                let _ = writeln!(output, "{} ({})", note.trim_end(), health.probe);
+            }
             // Each sidecar under its instance, with its own state and
             // restarts (#1315). One the node refused to start again says
             // so, with why, in the last column (#2335).
@@ -717,6 +732,7 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
             },
         }
     }
@@ -988,6 +1004,41 @@ mod tests {
             ..args
         };
         assert_eq!(filter_instances(&instances.rows, &unhealthy).len(), 1);
+    }
+
+    /// #634: the instance view names the three health phases, and says
+    /// how long a starting or not-ready instance has been there, and why.
+    #[test]
+    fn instances_show_starting_ready_and_not_ready() {
+        use crate::bun::health::{HealthPhase, InstanceHealth};
+        let health = |phase, for_seconds, limit_seconds, last_failure: Option<&str>, flips| {
+            Some(InstanceHealth {
+                phase,
+                for_seconds,
+                limit_seconds,
+                probe: "exec pg_isready -q".to_string(),
+                last_failure: last_failure.map(str::to_string),
+                withdrawals_last_hour: flips,
+            })
+        };
+        let mut starting = instance("node-1", "db", 0, "health-wait");
+        starting.instance.health = health(HealthPhase::Starting, Some(130), Some(600), None, 0);
+        let mut ready = instance("node-1", "db", 1, "running");
+        ready.instance.health = health(HealthPhase::Ready, None, None, None, 0);
+        let mut not_ready = instance("node-2", "db", 2, "unhealthy");
+        not_ready.instance.health = health(
+            HealthPhase::NotReady,
+            Some(40),
+            Some(60),
+            Some("exited 2"),
+            5,
+        );
+        let plain = instance("node-2", "web", 0, "running");
+        insta::assert_snapshot!(render_instances(
+            &[starting, ready, not_ready, plain],
+            &[],
+            &Instances::default()
+        ));
     }
 
     #[test]

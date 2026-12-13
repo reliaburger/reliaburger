@@ -96,6 +96,7 @@ fn instance(id: &str, app: &str, state: &str) -> InstanceStatus {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
     }
 }
 

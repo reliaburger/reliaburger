@@ -1007,6 +1007,7 @@ mod tests {
             data_on_node: false,
             reason: None,
             sidecars: Vec::new(),
+            health: None,
         }
     }
 

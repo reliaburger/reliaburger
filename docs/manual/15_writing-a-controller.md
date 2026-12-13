@@ -286,7 +286,8 @@ on every node:
 | `node` | The node it runs on |
 | `id` | The instance |
 | `app_name`, `namespace` | Its app |
-| `state` | `pending`, `preparing`, `initialising`, `starting`, `health-wait`, `running`, `unhealthy`, `stopping`, `stopped` or `failed`. `running` means it passes its health check |
+| `state` | `pending`, `preparing`, `initialising`, `starting`, `health-wait`, `running`, `unhealthy`, `stopping`, `stopped` or `failed`, the runtime's word. `running` means it passes its health check |
+| `health` | For an instance with a health check in one of the three health phases: `phase` (`starting`, `ready` or `not-ready`, the names `relish apps` shows for `health-wait`, `running` and `unhealthy`), `for_seconds` and `limit_seconds` (how long it's been starting or not ready, against its `startup_timeout` or `restart_after`), `probe`, `last_failure` (`refused`, `timed out`, `exited 2`) and `withdrawals_last_hour` |
 | `restart_count` | How often it restarted |
 | `host_port`, `pid` | Its published port and process, or `null` |
 | `exit_code`, `reason` | Present for a stopped or failed instance, when known |

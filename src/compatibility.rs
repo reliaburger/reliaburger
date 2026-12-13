@@ -441,7 +441,11 @@ pub struct Compatibility {
 /// `path` (a `tcp` check has none), `protocol` values `tcp` and `exec`, and
 /// optional `command`, `startup_timeout`, `restart_after` and `restart`.
 /// An older node can't read a spec without a path or with the new
-/// protocols; this bump already keeps it out of the cluster.
+/// protocols; this bump already keeps it out of the cluster. Each
+/// instance's status (`/v1/status`, the cluster status relay) also gains
+/// an optional `health` object, and decisions gain the `health.*` rules
+/// and a `probe_output` evidence key: both additive JSON an older reader
+/// ignores, recorded here with the rest of #634.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

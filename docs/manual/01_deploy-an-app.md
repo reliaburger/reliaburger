@@ -263,6 +263,28 @@ longer `startup_timeout`, and apply again. A probe the node couldn't run at all
 (a local error, never counted against the app) doesn't hold the window open
 either: the decision then names the error under `probe_error`.
 
+`relish apps NAME` names the three phases, with how long and why under any
+instance that isn't ready:
+
+```text
+$ relish apps db
+NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
+node-1                   default__db-0        db              default      starting   4121       0        2m
+                                              starting 2m10s/10m (exec pg_isready -q)
+node-2                   default__db-1        db              default      not-ready  3990       0        3h
+                                              not-ready 40s (restart in 20s): exited 2 (exec pg_isready -q)
+```
+
+`-o json` carries the same under each instance's `health`; `state` keeps the
+runtime's word (`health-wait`, `running`, `unhealthy`). `relish apply --wait`
+says how far into its window a slow starter is (`1 starting (2m10s of 10m) on
+node-1`), so a database replaying its log doesn't look stuck. The node records
+`health.not_ready` and `health.ready` decisions as an instance leaves and
+rejoins traffic. An instance that does that four times in an hour without a
+restart is flapping: the node stops recording each flip, and `relish wtf`
+raises `health-flapping`. It also raises `never-ready` for an instance given up
+at its `startup_timeout`, and notes one that's past half its window.
+
 On a cluster there's one exception. An instance that still has no workload
 identity when its startup window runs out, because the leader couldn't sign
 its certificate yet, is restarted under its restart policy instead, and

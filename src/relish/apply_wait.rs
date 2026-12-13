@@ -534,10 +534,28 @@ const ON_THE_WAY: &[(&str, &str)] = &[
     ("preparing", "preparing"),
     ("initialising", "running init containers"),
     ("starting", "starting"),
-    ("health-wait", "waiting for the health check"),
-    ("unhealthy", "failing the health check"),
+    ("health-wait", "starting"),
+    ("unhealthy", "not ready"),
     ("failed", "failed"),
 ];
+
+/// `2m10s of 10m`: how far the furthest-along starting instance in `own`
+/// is into its startup window, from the health its node reports.
+fn startup_progress(own: &[&ClusterInstanceStatus]) -> Option<String> {
+    use crate::bun::health::{HealthPhase, compact_duration};
+    own.iter()
+        .filter_map(|row| row.instance.health.as_ref())
+        .filter(|health| health.phase == HealthPhase::Starting)
+        .filter_map(|health| Some((health.for_seconds?, health.limit_seconds?)))
+        .max()
+        .map(|(elapsed, limit)| {
+            format!(
+                "{} of {}",
+                compact_duration(elapsed),
+                compact_duration(limit)
+            )
+        })
+}
 
 #[allow(clippy::too_many_arguments)]
 fn phase(
@@ -581,6 +599,12 @@ fn phase(
         let (state, words) = ON_THE_WAY[*order];
         let words = match (state, &target.image) {
             ("preparing", Some(image)) => format!("pulling {image}"),
+            // How far into its startup window the furthest one is, so a
+            // slow database doesn't look stuck (#634).
+            ("health-wait", _) => match startup_progress(own) {
+                Some(progress) => format!("{words} ({progress})"),
+                None => words.to_string(),
+            },
             _ => words.to_string(),
         };
         let on: Vec<&str> = on.iter().copied().collect();
@@ -1281,6 +1305,7 @@ mod tests {
                 image: None,
                 data_on_node: false,
                 sidecars: Vec::new(),
+                health: None,
             },
         }
     }
@@ -1324,7 +1349,31 @@ mod tests {
         assert_eq!(
             seen[0].phase,
             "1/3 running; 1 pulling nginx:1.27 on node-2; \
-             1 waiting for the health check on node-3"
+             1 starting on node-3"
+        );
+    }
+
+    /// #634: a slow starter says how far into its startup window it is,
+    /// so a database replaying its log doesn't look stuck.
+    #[test]
+    fn a_starting_replica_says_how_far_into_its_startup_window_it_is() {
+        let mut starting = instance("node-3", "web", "web-0", "health-wait");
+        starting.instance.health = Some(crate::bun::health::InstanceHealth {
+            phase: crate::bun::health::HealthPhase::Starting,
+            for_seconds: Some(130),
+            limit_seconds: Some(600),
+            probe: "tcp port 5432".to_string(),
+            last_failure: Some("refused".to_string()),
+            withdrawals_last_hour: 0,
+        });
+        let seen = assessed(
+            &[target("web")],
+            &[evidence("web", 1, Some(false))],
+            &instances(vec![starting]),
+        );
+        assert_eq!(
+            seen[0].phase,
+            "0/1 running; 1 starting (2m10s of 10m) on node-3"
         );
     }
 

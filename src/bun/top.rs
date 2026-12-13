@@ -244,6 +244,7 @@ pub fn add_job_rows(
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
             },
             cpu_percent: sample.cpu_percent,
             memory_bytes: sample.memory_bytes,
@@ -278,6 +279,7 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
         }
     }
 

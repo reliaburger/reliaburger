@@ -248,10 +248,30 @@ pub struct ReplicaObservation {
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_sidecars: Vec<LaunchFailureObservation>,
+    /// Instances whose health is worth a look (#634): starting, not
+    /// ready, or withdrawn at least once in the last hour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<HealthObservation>,
+    /// Instances a node gave up on because they never passed their health
+    /// check within their `startup_timeout`, and that haven't run since,
+    /// with the node's `restart.never_healthy` message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_ready: Vec<LaunchFailureObservation>,
     /// The app's CPU autoscaler: the replicas it wants and its maximum
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+}
+
+/// One instance's health as its node reports it (#634).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthObservation {
+    /// Node that reported the instance.
+    pub node: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// Its phase, timings and check.
+    pub health: crate::bun::health::InstanceHealth,
 }
 
 /// One instance the runtime refused to launch, such as for a missing binary.

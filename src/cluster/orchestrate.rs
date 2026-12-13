@@ -4535,6 +4535,7 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
         };
         let agent = tokio::spawn(async move {
             while let Some(command) = received.recv().await {
@@ -4944,6 +4945,7 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
         };
         // The ordinals of every deploy the node was asked for.
         let deploys = Arc::new(std::sync::Mutex::new(Vec::<Vec<u32>>::new()));
@@ -5185,6 +5187,7 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
             })
             .collect();
         let deploys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -5784,6 +5787,7 @@ mod tests {
                             data_on_node: false,
                             sidecars: Vec::new(),
                             reason: None,
+                            health: None,
                         }]);
                     }
                     AgentCommand::SyncClusterConsumer { response, .. } => {
@@ -6409,6 +6413,7 @@ image = "busybox:latest"
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
         };
         let mut asked = Vec::new();
         let mut deploys = 0;
@@ -6735,6 +6740,7 @@ image = "busybox:latest"
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
             },
             crate::bun::agent::InstanceStatus {
                 id: "stopped-0".into(),
@@ -6752,6 +6758,7 @@ image = "busybox:latest"
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
             },
         ];
         retain_live_assignments(&mut applied, &statuses);
@@ -6814,6 +6821,7 @@ image = "web:v1"
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
         };
         let statuses = vec![running("web-0"), running("web-1"), running("web-g2-0")];
 

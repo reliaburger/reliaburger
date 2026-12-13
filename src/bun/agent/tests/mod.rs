@@ -4324,6 +4324,72 @@ async fn the_not_ready_event_says_whether_a_restart_follows() {
     }
 }
 
+/// #634: withdrawals and returns are decisions (`health.not_ready`,
+/// `health.ready`), and a flapping instance can't flood the event log: the
+/// fourth withdrawal in an hour records `health.flapping`, and the rest
+/// record nothing.
+#[tokio::test]
+async fn readiness_changes_are_recorded_until_the_instance_flaps() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..6 {
+        for status in [
+            super::super::health::HealthStatus::Unhealthy,
+            super::super::health::HealthStatus::Healthy,
+        ] {
+            agent
+                .complete_health_probe(id.clone(), created_at, Ok(status))
+                .await;
+        }
+    }
+    let recorded = events.read().await.recent(100, None, None);
+    let rules: Vec<&str> = recorded
+        .iter()
+        .filter_map(|event| event.details.get("rule").map(String::as_str))
+        .filter(|rule| rule.starts_with("health."))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "health.not_ready",
+            "health.ready",
+            "health.not_ready",
+            "health.ready",
+            "health.not_ready",
+            "health.ready",
+            "health.flapping",
+        ],
+        "{recorded:?}"
+    );
+    let status = agent
+        .status_entries()
+        .into_iter()
+        .find(|entry| entry.status.id == id.0)
+        .unwrap()
+        .status;
+    let health = status
+        .health
+        .expect("an instance with a check reports its health");
+    assert_eq!(health.phase, super::super::health::HealthPhase::Ready);
+    assert_eq!(health.withdrawals_last_hour, 6);
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 0);
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
 #[tokio::test]
 async fn a_later_probe_retries_publication_before_starting_restart() {
     let (mut agent, _commands, _shutdown) = test_agent();
@@ -16869,6 +16935,7 @@ fn runtime_unknown_is_serialised_only_when_set() {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
     };
     let plain = serde_json::to_value(&status).unwrap();
     assert!(plain.get("runtime_unknown").is_none(), "{plain}");

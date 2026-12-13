@@ -19,10 +19,11 @@ use super::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
     CertificateObservation, ClusterEvidence, CouncilObservation, CpuThrottleObservation,
     DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
-    GitOpsObservation, ImageCollectionObservation, IsolationObservation, JobWaitObservation,
-    LatencyObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
-    NodeGitOpsUnreadable, NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
-    RestartObservation, ServiceObservation, TokenObservation, WtfInputs,
+    GitOpsObservation, HealthObservation, ImageCollectionObservation, IsolationObservation,
+    JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
+    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
+    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+    TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -732,10 +733,58 @@ fn collect_replicas(
             let mut running = BTreeMap::new();
             let mut launch_failures = Vec::new();
             let mut refused_sidecars = Vec::new();
+            let mut health = Vec::new();
+            let mut never_ready = Vec::new();
             for node in collected {
                 let Ok(instances) = &node.instances else {
                     continue;
                 };
+                let own = || {
+                    instances.iter().filter(|instance| {
+                        instance.app_name == desired.app && instance.namespace == desired.namespace
+                    })
+                };
+                health.extend(own().filter_map(|instance| {
+                    let observed = instance.health.clone()?;
+                    let worth_a_look = observed.phase != crate::bun::health::HealthPhase::Ready
+                        || observed.withdrawals_last_hour > 0;
+                    worth_a_look.then(|| HealthObservation {
+                        node: node.node_id.clone(),
+                        instance: instance.id.clone(),
+                        health: observed,
+                    })
+                }));
+                // A `restart.never_healthy` decision for an instance that's
+                // still failed: given up, and nothing has started it since.
+                if let Ok(events) = &node.events {
+                    for event in events {
+                        // The rule's id is spelt out only where it's
+                        // decided (`relish agent explain` finds it there).
+                        if !event
+                            .details
+                            .get("rule")
+                            .is_some_and(|rule| rule.ends_with(".never_healthy"))
+                        {
+                            continue;
+                        }
+                        let Some(id) = event.details.get("instance") else {
+                            continue;
+                        };
+                        let still_failed =
+                            own().any(|instance| &instance.id == id && instance.state == "failed");
+                        if still_failed
+                            && !never_ready
+                                .iter()
+                                .any(|seen: &LaunchFailureObservation| &seen.instance == id)
+                        {
+                            never_ready.push(LaunchFailureObservation {
+                                node: node.node_id.clone(),
+                                instance: id.clone(),
+                                reason: event.message.clone(),
+                            });
+                        }
+                    }
+                }
                 refused_sidecars.extend(
                     instances
                         .iter()
@@ -795,6 +844,8 @@ fn collect_replicas(
                 rollout_failed: desired.rollout_failed.clone(),
                 launch_failures,
                 refused_sidecars,
+                health,
+                never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
             }
         })
@@ -2073,6 +2124,7 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
             }]),
             version: Err("unused".into()),
             council: Err("unused".into()),

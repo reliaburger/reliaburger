@@ -426,7 +426,7 @@ instances() {
 running() {
     instances \
         | awk -v app="$1" -v skip="${2:-}" \
-            '$3 == app && $5 == "running" && (skip == "" || $1 !~ skip "$") { n++ } END { print n + 0 }'
+            '$3 == app && $5 == "ready" && (skip == "" || $1 !~ skip "$") { n++ } END { print n + 0 }'
 }
 
 # Every burger app running: three counters, the diner and each layer.
