@@ -4212,7 +4212,7 @@ async fn brioche_says_why_a_quota_blocked_app_isnt_placed_on_every_node() {
     for html in &pages {
         assert!(html.contains("Not placed, blocked:"), "{html}");
         assert!(html.contains("would exceed CPU quota"), "{html}");
-        assert!(html.contains("Instances: <strong>0/2</strong>"), "{html}");
+        assert!(html.contains("Ready: <strong>0/2</strong>"), "{html}");
     }
     for node in nodes {
         let placed = node
