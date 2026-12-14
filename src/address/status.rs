@@ -172,6 +172,11 @@ fn observations(
                 .collect()
         })
         .unwrap_or_default();
+    let cluster_macs: std::collections::BTreeSet<String> = contacts
+        .nodes()
+        .flat_map(|(_, contact)| contact.report.macs.iter().map(|mac| mac.to_lowercase()))
+        .collect();
+    let window_ms = u64::try_from(super::OBSERVE_EVERY.as_millis()).unwrap_or(u64::MAX);
     let mut intruders = Vec::new();
     let mut reachability = Vec::new();
     for (node, contact) in contacts.nodes() {
@@ -186,16 +191,22 @@ fn observations(
         else {
             continue;
         };
+        // Within a window of the move, a node of the cluster answering (the
+        // old holder, still in someone's view) is the move settling, not an
+        // intruder; the window also covers an observer's clock running
+        // behind the leader's.
+        let settling = seen.at_unix_ms < held_since_unix_ms.saturating_add(window_ms);
         if seen.probed && !holder_macs.is_empty() {
             for mac in &seen.answered_by {
                 let mac = mac.to_lowercase();
-                if !holder_macs.contains(&mac) {
-                    intruders.push(AddressConflict {
-                        seen_by: node.clone(),
-                        mac,
-                        at_unix_ms: seen.at_unix_ms,
-                    });
+                if holder_macs.contains(&mac) || (settling && cluster_macs.contains(&mac)) {
+                    continue;
                 }
+                intruders.push(AddressConflict {
+                    seen_by: node.clone(),
+                    mac,
+                    at_unix_ms: seen.at_unix_ms,
+                });
             }
         }
         if seen.checked_http {
@@ -333,6 +344,92 @@ mod tests {
                 .map(|each| (each.node.0.as_str(), each.unreachable.as_deref()))
                 .collect::<Vec<_>>(),
             [("wyse-2", None), ("wyse-3", Some("timed out"))]
+        );
+    }
+
+    /// #2109 review: for one observation window after a move, the old
+    /// holder can still be in a client's or a switch's view, and an
+    /// observer's clock may run behind the leader's. A cluster node's MAC
+    /// answering then isn't an intruder; after the window it is, and a
+    /// device outside the cluster always is.
+    #[test]
+    fn a_cluster_nodes_answer_just_after_a_move_is_not_an_intruder() {
+        use crate::address::types::AddressObservation;
+        let mut addresses = FailoverAddresses::default();
+        let front: AddressName = "front".parse().unwrap();
+        addresses
+            .apply(&AddressChange::Declare {
+                name: front.clone(),
+                spec: AddressSpec {
+                    network: "192.168.1.50/24".parse().unwrap(),
+                    serves: AddressPurpose::Ingress,
+                },
+            })
+            .unwrap();
+        addresses
+            .apply(&AddressChange::Grant {
+                name: front.clone(),
+                node: NodeId("wyse-1".into()),
+                generation: 0,
+                at_unix_ms: 100_000,
+            })
+            .unwrap();
+        let now = Instant::now();
+        let window = u64::try_from(crate::address::OBSERVE_EVERY.as_millis()).unwrap();
+        let listed_with = |at_unix_ms: u64| {
+            let mut contacts = AddressContacts::new();
+            contacts.observe_term(1, now);
+            contacts.record(
+                NodeId("wyse-1".into()),
+                HolderReport {
+                    macs: vec!["52:54:00:00:00:01".into()],
+                    ..HolderReport::default()
+                },
+                now,
+            );
+            // wyse-3 held the address before.
+            contacts.record(
+                NodeId("wyse-3".into()),
+                HolderReport {
+                    macs: vec!["52:54:00:00:00:03".into()],
+                    ..HolderReport::default()
+                },
+                now,
+            );
+            contacts.record(
+                NodeId("wyse-2".into()),
+                HolderReport {
+                    observed: vec![AddressObservation {
+                        address: "192.168.1.50".parse().unwrap(),
+                        answered_by: vec![
+                            "52:54:00:00:00:01".into(),
+                            "52:54:00:00:00:03".into(),
+                            "aa:bb:cc:dd:ee:ff".into(),
+                        ],
+                        probed: true,
+                        checked_http: false,
+                        unreachable: None,
+                        at_unix_ms,
+                    }],
+                    ..HolderReport::default()
+                },
+                now,
+            );
+            listing(
+                &addresses,
+                Some((&contacts, &NodeId("wyse-9".into()), now)),
+                at_unix_ms,
+            )
+            .addresses[0]
+                .intruders
+                .iter()
+                .map(|intruder| intruder.mac.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed_with(100_000 + 2_000), ["aa:bb:cc:dd:ee:ff"]);
+        assert_eq!(
+            listed_with(100_000 + window + 1),
+            ["52:54:00:00:00:03", "aa:bb:cc:dd:ee:ff"]
         );
     }
 

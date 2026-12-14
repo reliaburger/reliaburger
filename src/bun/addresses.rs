@@ -251,6 +251,9 @@ async fn observe<A: AddressLayer>(
         });
     let mut observed = Vec::new();
     for (network, interface) in targets {
+        // Stamped before the probe and the HTTP check, which take seconds:
+        // the leader compares it with when the holder took the address.
+        let at_unix_ms = now_unix_ms();
         let (probed, answered_by) = match interface {
             Some(interface) => {
                 match run_blocking(Arc::clone(&layer), timeout, move |layer| {
@@ -277,7 +280,7 @@ async fn observe<A: AddressLayer>(
             probed,
             checked_http: http_port.is_some(),
             unreachable,
-            at_unix_ms: now_unix_ms(),
+            at_unix_ms,
         });
     }
     Observed { macs, observed }
@@ -1451,6 +1454,36 @@ mod tests {
         let report = last_report(&leader);
         assert!(report.observed.is_empty(), "{:?}", report.observed);
         assert_eq!(report.macs, ["52:54:00:00:00:01"]);
+    }
+
+    /// #2109 review: an observation is stamped before its probe and HTTP
+    /// check, not after them, so a check that took seconds isn't dated
+    /// after a move it ran before.
+    #[tokio::test]
+    async fn an_observation_is_stamped_before_its_probe() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        layer.set_probe_delay(Duration::from_millis(600));
+        let mut settings = HolderSettings::new(NodeId("n2".into()));
+        settings.observe_every = Duration::from_millis(50);
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        let before = now_unix_ms();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            task.round().await;
+            let report = last_report(&leader);
+            if !report.observed.is_empty() {
+                break report;
+            }
+            assert!(Instant::now() < deadline, "no observation reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let stamped = report.observed[0].at_unix_ms;
+        assert!(
+            stamped < before + 400,
+            "stamped {} ms after the round began, after its 600 ms probe",
+            stamped - before
+        );
     }
 
     /// #2109: the reachability check counts any HTTP answer, a 404 for an

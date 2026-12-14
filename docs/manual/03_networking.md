@@ -569,11 +569,12 @@ A device can also take the address after a node holds it. So every 30
 seconds each other ingress node on the segment probes the address, the same
 probe the holder ran, and the leader compares the hardware addresses that
 answered with the holder's own: any other is an `address-intruder` in
-`relish wtf`, naming the device and the node that heard it. Each of those
+`relish wtf` (for 30 seconds after a move, another cluster node's answer is
+the move settling, not an intruder), naming the device and the node that heard it. Each of those
 nodes also sends the address a plain HTTP request on the ingress port, and
-expects any answer, a 404 included. When none of them gets one, `relish wtf`
-reports `address-unreachable` as critical, and as a warning when only some
-don't: the holder renews with the leader but the address isn't arriving, on a
+expects any answer, a 404 included. When none of them gets one, and at
+least two checked, `relish wtf` reports `address-unreachable` as critical;
+when only some don't, or the one node that checks doesn't, it's a warning: the holder renews with the leader but the address isn't arriving, on a
 network that ignores gratuitous ARP, say, or a node whose cluster traffic
 takes another network than its clients.
 

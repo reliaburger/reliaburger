@@ -168,9 +168,11 @@ address another device answered for when a node probed it is an
 fight it, so pick another address or move the device. A held address is
 watched too: every 30 seconds the other ingress nodes probe it, and a device
 answering that isn't the holder is an `address-intruder` critical, naming the
-device and the node that heard it. Those nodes also send the address a plain HTTP request; when none gets an
-answer from the holder it's an `address-unreachable` critical, and a warning
-when only some don't, with each node's error. With every address held and
+device and the node that heard it; for 30 seconds after a move another cluster node's answer doesn't count.
+Those nodes also send the address a plain HTTP request; when none gets an
+answer from the holder, and at least two checked, it's an
+`address-unreachable` critical, and a warning when only some don't or only
+one node checks, with each node's error. With every address held and
 reached, the `addresses` OK row says so. See
 [An address that moves](03_networking.md#an-address-that-moves).
 

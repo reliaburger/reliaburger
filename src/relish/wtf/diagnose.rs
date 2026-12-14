@@ -2818,7 +2818,18 @@ fn check_held_address(
         .collect();
     if !failed.is_empty() {
         found = true;
-        let everyone = failed.len() == address.reachability.len();
+        // Every observer failing is critical only when there are at least
+        // two: one node's failure may be that node's own network.
+        let observers = address.reachability.len();
+        let everyone = failed.len() == observers && observers >= 2;
+        let mut failed = failed;
+        if observers == 1 {
+            failed.push(
+                "only one other node checks this address, so its failure alone doesn't \
+                 prove nobody reaches it"
+                    .to_string(),
+            );
+        }
         let finding = WtfFinding {
             id: "address-unreachable".to_string(),
             title: format!(
@@ -5261,6 +5272,29 @@ pub(super) mod tests {
             .find(|finding| finding.id == "address-unreachable")
             .expect("an address one node can't reach isn't a warning");
         assert!(warning.details.join(" ").contains("wyse-2"));
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        // With one other node checking, its failure alone isn't proof
+        // that nobody reaches the address: a warning, and it says so.
+        let mut lone = held.clone();
+        lone.reachability.truncate(1);
+        lone.reachability[0].unreachable = Some("connection refused".into());
+        let report = findings(lone);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("one node failing to reach the address isn't a warning");
+        assert!(
+            warning.details.join(" ").contains("only one"),
+            "{:?}",
+            warning.details
+        );
         assert!(
             !report
                 .critical

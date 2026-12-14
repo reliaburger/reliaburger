@@ -131,6 +131,23 @@ pub trait AddressLayer: Send + Sync + 'static {
     }
 }
 
+/// The most hardware addresses one observation keeps. A LAN has a handful
+/// of devices that could answer for one address; more is someone forging
+/// replies, and a renewal mustn't grow with them.
+pub const MAX_ANSWERS: usize = 16;
+
+/// Keep `mac` among the answers heard, once, while fewer than
+/// [`MAX_ANSWERS`] are kept. Returns whether it's among them.
+pub fn note_answer(heard: &mut std::collections::BTreeSet<String>, mac: String) -> bool {
+    if heard.contains(&mac) {
+        return true;
+    }
+    if heard.len() >= MAX_ANSWERS {
+        return false;
+    }
+    heard.insert(mac)
+}
+
 /// The Ethernet hardware addresses in `ip -j link show`'s output,
 /// lowercase, without duplicates (a bond's members share one).
 pub fn parse_link_macs(json: &[u8]) -> Result<Vec<String>, serde_json::Error> {
@@ -406,6 +423,8 @@ impl AddressLayer for RecordingLayer {
         network: &AddressNetwork,
         _interface: &str,
     ) -> Result<Vec<String>, LayerError> {
+        let delay = self.with(|recorded| recorded.probe_delay);
+        std::thread::sleep(delay);
         Ok(self.with(|recorded| {
             recorded.calls.push(LayerCall::Probe(network.address));
             recorded
@@ -724,21 +743,17 @@ mod linux {
             socket.send(&probe)?;
             let deadline = Instant::now() + PROBE_WAIT;
             let mut buffer = [0u8; 1514];
-            let mut heard: Vec<String> = Vec::new();
+            let mut heard = std::collections::BTreeSet::new();
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    heard.sort();
-                    return Ok(heard);
+                    return Ok(heard.into_iter().collect());
                 }
                 let Some(read) = socket.receive(&mut buffer, left)? else {
                     continue;
                 };
                 if let Some(theirs) = frame::conflict_in(&buffer[..read], probed, mac) {
-                    let theirs = frame::format_mac(&theirs);
-                    if !heard.contains(&theirs) {
-                        heard.push(theirs);
-                    }
+                    super::note_answer(&mut heard, frame::format_mac(&theirs));
                 }
             }
         }
@@ -1069,6 +1084,22 @@ mod tests {
             parse_link_macs(json).unwrap(),
             ["52:54:00:ab:cd:01", "52:54:00:ab:cd:02"]
         );
+    }
+
+    /// #2109 review: forged ARP or neighbour replies can't make a renewal
+    /// carry more than [`MAX_ANSWERS`] hardware addresses, and each is kept
+    /// once.
+    #[test]
+    fn the_answers_an_observation_keeps_are_capped_and_unique() {
+        let mut heard = std::collections::BTreeSet::new();
+        assert!(note_answer(&mut heard, "aa:bb:cc:dd:ee:01".into()));
+        assert!(note_answer(&mut heard, "aa:bb:cc:dd:ee:01".into()));
+        assert_eq!(heard.len(), 1);
+        for i in 0..100 {
+            note_answer(&mut heard, format!("aa:bb:cc:dd:ef:{i:02x}"));
+        }
+        assert_eq!(heard.len(), MAX_ANSWERS);
+        assert!(!note_answer(&mut heard, "aa:bb:cc:dd:ff:ff".into()));
     }
 
     /// A layer whose `add` takes as long as a stalled `ip` would.
