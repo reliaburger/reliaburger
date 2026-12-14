@@ -2,7 +2,7 @@
 //!
 //! `relish cluster export` asks `POST /v1/cluster/export` for everything a
 //! person declared: apps, scheduled jobs, namespaces with their quotas,
-//! permissions and policies, each as the spec `relish apply` takes. It's a
+//! permissions, policies and failover addresses, each as the spec `relish apply` takes. It's a
 //! logical export, not a copy of Raft state, so a fresh cluster on a newer
 //! release can apply it whatever its own formats are.
 //!
@@ -42,6 +42,9 @@ pub struct ClusterExport {
     pub permissions: BTreeMap<String, PermissionSpec>,
     /// Declared policies.
     pub policies: BTreeMap<String, PolicySpec>,
+    /// Declared failover addresses, without who holds them (#2109).
+    #[serde(default)]
+    pub addresses: BTreeMap<String, crate::address::AddressSpec>,
     /// Apps by namespace, then name, each as it was declared.
     pub apps: BTreeMap<String, BTreeMap<String, AppSpec>>,
     /// Scheduled jobs by namespace, then name, each as it was declared.
@@ -187,6 +190,7 @@ pub fn export_from<'a>(
         namespaces: desired.namespaces.clone(),
         permissions: desired.permissions.clone(),
         policies: desired.policies.clone(),
+        addresses: desired.addresses.specs(),
         ..ClusterExport::default()
     };
     for (id, stored) in desired.apps.iter() {
@@ -456,6 +460,52 @@ mod tests {
         assert_eq!(
             export.apps["default"]["api"].namespace.as_deref(),
             Some("default")
+        );
+    }
+
+    /// #2109: failover addresses are cluster facts `relish apply` takes,
+    /// so they go in; who holds one doesn't, and one being removed is
+    /// already gone as far as the operator is concerned.
+    #[test]
+    fn failover_addresses_go_in_without_their_holders() {
+        use crate::address::{AddressChange, AddressSpec};
+        let mut desired = DesiredState::default();
+        for (name, network) in [("front", "192.168.1.50/24"), ("old", "192.168.1.60/24")] {
+            desired
+                .addresses
+                .apply(&AddressChange::Declare {
+                    name: name.parse().unwrap(),
+                    spec: AddressSpec {
+                        network: network.parse().unwrap(),
+                        serves: crate::address::AddressPurpose::Ingress,
+                    },
+                })
+                .unwrap();
+        }
+        desired
+            .addresses
+            .apply(&AddressChange::Grant {
+                name: "old".parse().unwrap(),
+                node: crate::meat::NodeId("n1".into()),
+                generation: 0,
+                at_unix_ms: 0,
+            })
+            .unwrap();
+        desired
+            .addresses
+            .apply(&AddressChange::Remove {
+                name: "old".parse().unwrap(),
+            })
+            .unwrap();
+        let export = export(&desired, &[]);
+        assert_eq!(
+            export.addresses.keys().collect::<Vec<_>>(),
+            ["front"],
+            "an address being removed was exported"
+        );
+        assert_eq!(
+            export.addresses["front"].network.to_string(),
+            "192.168.1.50/24"
         );
     }
 

@@ -310,12 +310,12 @@ admin token. Export from a cluster, not a standalone node: a standalone node
 keeps no cluster configuration, so keep and re-apply the files you gave it.
 
 The export holds apps, scheduled jobs, namespaces with their quotas,
-permissions and policies, in one directory per namespace:
+permissions, policies and failover addresses, in one directory per namespace:
 
 ```text
 prod-export/
   manifest.toml               export format, the secrets' key, what was left out
-  cluster.toml                namespaces, permissions, policies
+  cluster.toml                namespaces, permissions, policies, addresses
   namespaces/prod/apps.toml
   namespaces/prod/jobs.toml
 ```
@@ -622,7 +622,10 @@ can and records a partial result naming each refused one in the sync status.
 The applied commit doesn't move until everything applies, so the next poll
 retries the rest.
 
-GitOps reconciles apps, namespaces and permissions. Any `[job.*]` declaration,
+GitOps reconciles apps, namespaces, permissions, policies and failover
+addresses (`[address.NAME]`). An address removed from the repository is given
+up by its holder first, as `relish addresses remove` does; who holds an
+address is the cluster's business, not the repository's. Any `[job.*]` declaration,
 including a cron registration or a `run_before = ["app.web"]` migration, refuses
 the whole commit before desired-state writes. The failed sync names the jobs;
 the applied SHA stays at the previous successful commit. Use `relish apply`

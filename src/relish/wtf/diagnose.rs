@@ -2725,6 +2725,10 @@ fn check_addresses(inputs: &WtfInputs, report: &mut WtfReport) {
             });
             continue;
         }
+        if let Some(holder) = &address.holder {
+            found |= check_held_address(address, holder, report);
+            continue;
+        }
         if address.holder.is_none() {
             found = true;
             report.critical.push(WtfFinding {
@@ -2756,6 +2760,103 @@ fn check_addresses(inputs: &WtfInputs, report: &mut WtfReport) {
             description: "every failover address has a holder".to_string(),
         });
     }
+}
+
+/// What the other nodes saw of a held address (#2109): a device other than
+/// the holder answering their probes, and plain HTTP requests that got no
+/// answer. Returns whether it found anything.
+fn check_held_address(
+    address: &crate::address::status::AddressStatus,
+    holder: &crate::meat::NodeId,
+    report: &mut WtfReport,
+) -> bool {
+    let mut found = false;
+    let mut macs: Vec<&str> = address
+        .intruders
+        .iter()
+        .map(|intruder| intruder.mac.as_str())
+        .collect();
+    macs.sort();
+    macs.dedup();
+    if !macs.is_empty() {
+        found = true;
+        let seen_by: Vec<String> = address
+            .intruders
+            .iter()
+            .map(|intruder| format!("{} heard {}", intruder.seen_by, intruder.mac))
+            .collect();
+        report.critical.push(WtfFinding {
+            id: "address-intruder".to_string(),
+            title: format!(
+                "another device answers for {} ({}), which {holder} holds",
+                address.network.address, address.name
+            ),
+            details: vec![format!(
+                "probes by the other nodes: {}; clients may reach that device instead of \
+                 {holder}, and the cluster doesn't fight it",
+                seen_by.join(", ")
+            )],
+            suggestion: format!(
+                "find the device with MAC {} (often the router's DHCP pool hands the address \
+                 out): give it another address, or reserve this one outside the pool",
+                macs.join(", ")
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("address.{}", address.name),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    let failed: Vec<String> = address
+        .reachability
+        .iter()
+        .filter_map(|each| {
+            each.unreachable
+                .as_ref()
+                .map(|why| format!("{}: {why}", each.node))
+        })
+        .collect();
+    if !failed.is_empty() {
+        found = true;
+        // Every observer failing is critical only when there are at least
+        // two: one node's failure may be that node's own network.
+        let observers = address.reachability.len();
+        let everyone = failed.len() == observers && observers >= 2;
+        let mut failed = failed;
+        if observers == 1 {
+            failed.push(
+                "only one other node checks this address, so its failure alone doesn't \
+                 prove nobody reaches it"
+                    .to_string(),
+            );
+        }
+        let finding = WtfFinding {
+            id: "address-unreachable".to_string(),
+            title: format!(
+                "{} of {} nodes got no HTTP answer from {} ({}) on {holder}",
+                failed.len(),
+                address.reachability.len(),
+                address.network.address,
+                address.name
+            ),
+            details: failed,
+            suggestion: format!(
+                "check that {holder}'s Wrapper is listening and that the address arrives at \
+                 it: `relish addresses` shows the holder, and a network that ignores \
+                 gratuitous ARP (most VPS networks) never delivers a moved address"
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("address.{}", address.name),
+            cause: None,
+            strands: Vec::new(),
+        };
+        if everyone {
+            report.critical.push(finding);
+        } else {
+            report.warnings.push(finding);
+        }
+    }
+    found
 }
 
 /// Council backups (#2016): configured but unable to run is critical, since
@@ -5057,6 +5158,8 @@ pub(super) mod tests {
             unheld: holder
                 .is_none()
                 .then(|| "no eligible node (wyse-2: Bun runs rootless)".to_string()),
+            intruders: Vec::new(),
+            reachability: Vec::new(),
         };
         let mut inputs = healthy_inputs();
         inputs.cluster.addresses = available(AddressListing {
@@ -5096,6 +5199,121 @@ pub(super) mod tests {
             .find(|finding| finding.id == "address-conflict")
             .unwrap();
         assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
+    }
+
+    /// #2109: the other nodes' periodic probes and HTTP checks. Another
+    /// device answering for a held address is critical and named; a held
+    /// address no other node reaches is critical, and one some reach is a
+    /// warning.
+    #[test]
+    fn a_held_address_that_another_device_answers_or_nobody_reaches_is_reported() {
+        use crate::address::status::{AddressListing, AddressReachability, AddressStatus};
+        let node = |name: &str| crate::meat::NodeId(name.into());
+        let held = AddressStatus {
+            name: "front".parse().unwrap(),
+            network: "192.168.1.50/24".parse().unwrap(),
+            purpose: crate::address::AddressPurpose::Ingress,
+            holder: Some(node("wyse-1")),
+            generation: 3,
+            held_since_unix_ms: None,
+            last_move: None,
+            conflict: None,
+            removing: false,
+            move_requested: None,
+            eligible: Vec::new(),
+            unheld: None,
+            intruders: Vec::new(),
+            reachability: vec![
+                AddressReachability {
+                    node: node("wyse-2"),
+                    unreachable: None,
+                    at_unix_ms: 0,
+                },
+                AddressReachability {
+                    node: node("wyse-3"),
+                    unreachable: None,
+                    at_unix_ms: 0,
+                },
+            ],
+        };
+        let findings = |address: AddressStatus| {
+            let mut inputs = healthy_inputs();
+            inputs.cluster.addresses = available(AddressListing {
+                from_leader: true,
+                addresses: vec![address],
+            });
+            diagnose(&inputs)
+        };
+        let report = findings(held.clone());
+        assert!(report.ok.iter().any(|ok| ok.id == "addresses"));
+
+        let mut intruded = held.clone();
+        intruded.intruders = vec![crate::address::types::AddressConflict {
+            seen_by: node("wyse-2"),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            at_unix_ms: 0,
+        }];
+        let report = findings(intruded);
+        let conflict = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "address-intruder")
+            .expect("another device answering a held address isn't critical");
+        assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(conflict.details.join(" ").contains("wyse-1"));
+
+        let mut half = held.clone();
+        half.reachability[0].unreachable = Some("connection timed out".into());
+        let report = findings(half);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("an address one node can't reach isn't a warning");
+        assert!(warning.details.join(" ").contains("wyse-2"));
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        // With one other node checking, its failure alone isn't proof
+        // that nobody reaches the address: a warning, and it says so.
+        let mut lone = held.clone();
+        lone.reachability.truncate(1);
+        lone.reachability[0].unreachable = Some("connection refused".into());
+        let report = findings(lone);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("one node failing to reach the address isn't a warning");
+        assert!(
+            warning.details.join(" ").contains("only one"),
+            "{:?}",
+            warning.details
+        );
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        let mut none = held;
+        for each in &mut none.reachability {
+            each.unreachable = Some("connection refused".into());
+        }
+        let report = findings(none);
+        assert!(
+            report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "address-unreachable"),
+            "an address no other node reaches isn't critical"
+        );
         assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
     }
 

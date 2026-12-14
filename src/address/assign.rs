@@ -60,6 +60,18 @@ pub fn assign(
         let mut generation = record.generation;
         if let Some(holder) = &record.holder {
             if !silent_for(contacts, holder, now, TAKE_AFTER) {
+                if let Some(change) = move_from_stalled(
+                    name,
+                    record,
+                    holder,
+                    contacts,
+                    leader,
+                    &holding,
+                    now,
+                    now_unix_ms,
+                ) {
+                    changes.push(change);
+                }
                 continue;
             }
             changes.push(AddressChange::Release {
@@ -90,6 +102,40 @@ pub fn assign(
         });
     }
     changes
+}
+
+/// A move away from `holder` when its agent loop stalls and another node can
+/// take the address; `None` otherwise. The holder's Wrapper still serves,
+/// so with nowhere better to go the address stays (#2109 review). A move
+/// already asked for isn't asked again.
+#[allow(clippy::too_many_arguments)]
+fn move_from_stalled(
+    name: &super::AddressName,
+    record: &FailoverAddress,
+    holder: &NodeId,
+    contacts: &AddressContacts,
+    leader: &NodeId,
+    holding: &BTreeMap<NodeId, usize>,
+    now: Instant,
+    now_unix_ms: u64,
+) -> Option<AddressChange> {
+    if record.removing || record.move_requested.is_some() {
+        return None;
+    }
+    let stalled = contacts
+        .nodes()
+        .find(|(node, _)| *node == holder)
+        .is_some_and(|(_, contact)| contact.report.stalled.is_some());
+    if !stalled {
+        return None;
+    }
+    // The holder reports a stall, so it's backing off and `choose` passes
+    // it over.
+    let to = choose(record, contacts, leader, holding, now, now_unix_ms).ok()?;
+    Some(AddressChange::RequestMove {
+        name: name.clone(),
+        to: Some(to),
+    })
 }
 
 /// Why `record`, unheld, can't be granted right now; or `None` if it can.
@@ -273,6 +319,74 @@ mod tests {
                 at_unix_ms: 0,
             }]
         );
+    }
+
+    fn stalled() -> HolderReport {
+        HolderReport {
+            stalled: Some("the agent loop has been stuck in command for 12 s".into()),
+            ..on_lan()
+        }
+    }
+
+    /// #2109 review: a holder whose agent loop stalls still serves. The
+    /// leader moves the address only when another node can take it, so a
+    /// one-node cluster, or one where every node stalls at once, keeps it.
+    #[test]
+    fn a_stalled_holder_loses_the_address_only_to_another_node() {
+        let start = Instant::now();
+        let mut contacts = contacts(start, &["n1", "n2"]);
+        let mut addresses = declared();
+        step(&mut addresses, &contacts, &node("n1"), start, 0);
+        assert_eq!(holder(&addresses), Some(node("n2")));
+
+        // n2 stalls, and n1, the only other node, is unready.
+        let later = start + Duration::from_secs(1);
+        contacts.record(node("n2"), stalled(), later);
+        contacts.record(
+            node("n1"),
+            HolderReport {
+                unready: Some("listener not bound".into()),
+                ..on_lan()
+            },
+            later,
+        );
+        assert_eq!(assign(&addresses, &contacts, &node("n1"), later, 0), vec![]);
+
+        // Once n1 can take it, the leader asks n2 to hand it over to n1.
+        contacts.record(node("n1"), on_lan(), later);
+        assert_eq!(
+            assign(&addresses, &contacts, &node("n1"), later, 0),
+            vec![AddressChange::RequestMove {
+                name: name(),
+                to: Some(node("n1")),
+            }]
+        );
+    }
+
+    /// #2109 review: a node that stalled isn't offered an address again for
+    /// a while, so two nodes that keep stalling don't toss it back and forth.
+    #[test]
+    fn a_node_that_stalled_is_not_offered_an_address_for_a_while() {
+        let start = Instant::now();
+        let mut contacts = contacts(start, &["n1"]);
+        contacts.record(node("n2"), stalled(), start);
+        let later = start + Duration::from_secs(5);
+        contacts.record(node("n1"), on_lan(), later);
+        contacts.record(node("n2"), on_lan(), later);
+        let mut addresses = declared();
+        step(&mut addresses, &contacts, &node("n1"), later, 0);
+        assert_eq!(
+            holder(&addresses),
+            Some(node("n1")),
+            "n2 got it straight after a stall"
+        );
+
+        let mut fresh = declared();
+        let much_later = start + super::super::contacts::STALL_COOLDOWN + Duration::from_secs(1);
+        contacts.record(node("n1"), on_lan(), much_later);
+        contacts.record(node("n2"), on_lan(), much_later);
+        step(&mut fresh, &contacts, &node("n1"), much_later, 0);
+        assert_eq!(holder(&fresh), Some(node("n2")));
     }
 
     #[test]

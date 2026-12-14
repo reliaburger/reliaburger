@@ -602,6 +602,25 @@ impl FailoverAddresses {
         Ok(record)
     }
 
+    /// Every declared address that isn't being removed, as the
+    /// `[address.NAME]` tables that declare them: what an export and a
+    /// GitOps diff compare.
+    pub fn specs(&self) -> BTreeMap<String, AddressSpec> {
+        self.records
+            .iter()
+            .filter(|(_, record)| !record.removing)
+            .map(|(name, record)| {
+                (
+                    name.to_string(),
+                    AddressSpec {
+                        network: record.network,
+                        serves: record.purpose,
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// The addresses `node` holds, as a renewal answer lists them.
     pub fn held_by(&self, node: &NodeId) -> Vec<HeldAddress> {
         self.records
@@ -656,6 +675,49 @@ pub struct HolderReport {
     /// The node is upgrading or rebooting.
     #[serde(default)]
     pub upgrading: bool,
+    /// Why the node's agent loop counts as stalled, if it does. Its
+    /// Wrapper still serves, so it keeps what it holds; the leader moves
+    /// an address away only when another node can take it, and offers the
+    /// node nothing new for [`super::contacts::STALL_COOLDOWN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<String>,
+    /// The hardware addresses of the node's interfaces, so the leader can
+    /// tell this node's answers for an address it holds from another
+    /// device's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macs: Vec<String>,
+    /// What the node last saw of the declared addresses it doesn't hold:
+    /// who answered a probe for each, and whether its ingress answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<AddressObservation>,
+}
+
+/// What a node that doesn't hold an address saw of it, every
+/// [`super::OBSERVE_EVERY`]: the plan's conflict probe and reachability
+/// check, run from the other nodes (#2109).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressObservation {
+    /// The address.
+    pub address: IpAddr,
+    /// Every hardware address that answered an ARP probe or neighbour
+    /// solicitation for it, lowercase. Empty when the node has no interface
+    /// on its segment, or nothing answered.
+    #[serde(default)]
+    pub answered_by: Vec<String>,
+    /// Whether the probe ran: a node with no interface on the segment
+    /// can't probe, and says nothing about who answers.
+    #[serde(default)]
+    pub probed: bool,
+    /// Whether the node sent a plain HTTP request to the address's ingress
+    /// port.
+    #[serde(default)]
+    pub checked_http: bool,
+    /// Why that request got no HTTP answer, or `None` when it got one (any
+    /// status) or wasn't sent.
+    #[serde(default)]
+    pub unreachable: Option<String>,
+    /// When it looked, on the node's wall clock.
+    pub at_unix_ms: u64,
 }
 
 impl HolderReport {

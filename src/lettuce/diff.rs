@@ -39,6 +39,9 @@ pub struct CurrentState<'a> {
     pub permissions: &'a BTreeMap<String, PermissionSpec>,
     /// Policies currently in Raft, keyed by name.
     pub policies: &'a BTreeMap<String, PolicySpec>,
+    /// Failover addresses currently in Raft and not being removed, keyed
+    /// by name.
+    pub addresses: &'a BTreeMap<String, crate::address::AddressSpec>,
     /// The resources GitOps wrote: the only ones it may remove.
     pub owned: &'a GitOpsOwnership,
 }
@@ -76,10 +79,14 @@ pub enum ChangePayload {
     Namespace(Box<NamespaceSpec>),
     Permission(Box<PermissionSpec>),
     Policy(Box<PolicySpec>),
+    Address(Box<crate::address::AddressSpec>),
     /// Jobs (run to completion) and builds (dispatched imperatively) are
     /// not reconciled desired state, so their diff carries no spec.
     Generic,
 }
+
+/// No failover addresses, for callers that have none to compare.
+pub static NO_ADDRESSES: BTreeMap<String, crate::address::AddressSpec> = BTreeMap::new();
 
 /// The changes for one resource kind, kept apart so `compute_diff` can
 /// order them: writes go namespaces, permissions, policies, apps; removals
@@ -171,6 +178,19 @@ pub fn compute_diff(
         &mut summary,
     );
 
+    let git_addresses: BTreeMap<&String, &crate::address::AddressSpec> =
+        git_config.address.iter().collect();
+    let current_addresses: BTreeMap<&String, &crate::address::AddressSpec> =
+        current.addresses.iter().collect();
+    let addresses = diff_named(
+        "address",
+        &git_addresses,
+        &current_addresses,
+        &current.owned.addresses,
+        |spec| ChangePayload::Address(Box::new(spec.clone())),
+        &mut summary,
+    );
+
     // Jobs are absent from desired-state diffs: no reconciled job map exists
     // in Raft. `execute_sync` explicitly refuses any tree containing jobs
     // before reaching this function, so dependent apps cannot be published
@@ -182,6 +202,8 @@ pub fn compute_diff(
         .chain(permissions.writes)
         .chain(policies.writes)
         .chain(policies.removals)
+        .chain(addresses.writes)
+        .chain(addresses.removals)
         .chain(apps.writes)
         .chain(apps.removals)
         .chain(permissions.removals)
@@ -431,6 +453,7 @@ mod tests {
             namespaces: EMPTY_NS.get_or_init(BTreeMap::new),
             permissions: EMPTY_PERM.get_or_init(BTreeMap::new),
             policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &NO_ADDRESSES,
             owned: Box::leak(Box::new(owned)),
         }
     }
@@ -492,6 +515,7 @@ mod tests {
             namespaces: &namespaces,
             permissions: &permissions,
             policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &NO_ADDRESSES,
             owned: &owned,
         };
         let (changes, summary) = compute_diff(&git, &current, &[]);
@@ -539,6 +563,7 @@ mod tests {
             namespaces: &namespaces,
             permissions: EMPTY_PERM.get_or_init(BTreeMap::new),
             policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &NO_ADDRESSES,
             owned: &owned,
         };
         let (changes, summary) = compute_diff(&git, &current, &[]);
@@ -589,6 +614,7 @@ mod tests {
             namespaces: EMPTY_NS.get_or_init(BTreeMap::new),
             permissions: EMPTY_PERM.get_or_init(BTreeMap::new),
             policies: &policies,
+            addresses: &NO_ADDRESSES,
             owned: &owned,
         };
         let (changes, _) = compute_diff(&declared, &current, &[]);
@@ -643,6 +669,7 @@ mod tests {
             namespaces: &namespaces,
             permissions: &permissions,
             policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &NO_ADDRESSES,
             owned: &owned,
         };
         let (changes, _) = compute_diff(&git, &current, &[]);
@@ -674,6 +701,7 @@ mod tests {
             namespaces: EMPTY_NS.get_or_init(BTreeMap::new),
             permissions: EMPTY_PERM.get_or_init(BTreeMap::new),
             policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &NO_ADDRESSES,
             owned: &owned,
         };
         let (changes, summary) = compute_diff(&git, &current, &[]);
@@ -696,6 +724,69 @@ mod tests {
         );
     }
 
+    /// #2109: failover addresses in git are reconciled like the other
+    /// cluster-wide kinds: added, updated when the network changes,
+    /// adopted when they match but GitOps didn't declare them, and removed
+    /// only when GitOps declared them and git dropped them.
+    #[test]
+    fn failover_addresses_are_added_updated_adopted_and_removed_like_policies() {
+        let git = parse_config(
+            r#"
+            [address.front]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+
+            [address.moved]
+            network = "192.168.1.61/24"
+            serves = "ingress"
+
+            [address.matching]
+            network = "192.168.1.70/24"
+            serves = "ingress"
+        "#,
+        );
+        let spec = |network: &str| crate::address::AddressSpec {
+            network: network.parse().unwrap(),
+            serves: crate::address::AddressPurpose::Ingress,
+        };
+        let addresses: BTreeMap<String, crate::address::AddressSpec> = [
+            ("moved".to_string(), spec("192.168.1.60/24")),
+            ("matching".to_string(), spec("192.168.1.70/24")),
+            ("dropped".to_string(), spec("192.168.1.80/24")),
+            ("manual".to_string(), spec("192.168.1.90/24")),
+        ]
+        .into();
+        let owned = GitOpsOwnership {
+            addresses: ["moved", "dropped"].map(String::from).into(),
+            ..Default::default()
+        };
+        let apps = HashMap::new();
+        let current = CurrentState {
+            apps: &apps,
+            declared_apps: EMPTY_DECLARED.get_or_init(HashMap::new),
+            namespaces: EMPTY_NS.get_or_init(BTreeMap::new),
+            permissions: EMPTY_PERM.get_or_init(BTreeMap::new),
+            policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &addresses,
+            owned: &owned,
+        };
+        let (changes, _) = compute_diff(&git, &current, &[]);
+        assert_eq!(
+            ids(&changes),
+            [
+                ("add", "address.front"),
+                ("adopt", "address.matching"),
+                ("update", "address.moved"),
+                ("remove", "address.dropped"),
+            ]
+        );
+        assert!(matches!(
+            &changes[0],
+            ResourceChange::Add { spec: ChangePayload::Address(spec), .. }
+                if spec.network.to_string() == "192.168.1.50/24"
+        ));
+    }
+
     /// #1125: an app a controller owns is out of the diff entirely. Git
     /// declaring it doesn't update or adopt it, and git dropping it doesn't
     /// prune it, even if GitOps wrote it before the controller claimed it.
@@ -715,6 +806,7 @@ mod tests {
             namespaces: EMPTY_NS.get_or_init(BTreeMap::new),
             permissions: EMPTY_PERM.get_or_init(BTreeMap::new),
             policies: EMPTY_POLICIES.get_or_init(BTreeMap::new),
+            addresses: &NO_ADDRESSES,
             owned: &owned,
             declared_apps: EMPTY_DECLARED.get_or_init(HashMap::new),
         };

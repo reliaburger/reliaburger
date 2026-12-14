@@ -399,6 +399,18 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "address-intruder",
+        severities: CRITICAL,
+        meaning: "another device answers for a failover address a node holds, so clients may reach that device instead",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "address-unreachable",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "other nodes' plain HTTP requests to a held failover address got no answer from its holder",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "acme-no-account",
         severities: CRITICAL,
         meaning: "the cluster's leader can't create or open its ACME account, so no tls = \"acme\" host gets a certificate",

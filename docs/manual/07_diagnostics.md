@@ -165,8 +165,15 @@ leader's reason: no eligible node, and each node's own reason (a rootless
 Bun, no interface on the address's segment, an ingress that isn't ready). An
 address another device answered for when a node probed it is an
 `address-conflict` critical naming that device's MAC; the cluster doesn't
-fight it, so pick another address or move the device. With every address
-held, the `addresses` OK row says so. See
+fight it, so pick another address or move the device. A held address is
+watched too: every 30 seconds the other ingress nodes probe it, and a device
+answering that isn't the holder is an `address-intruder` critical, naming the
+device and the node that heard it; for 30 seconds after a move another cluster node's answer doesn't count.
+Those nodes also send the address a plain HTTP request; when none gets an
+answer from the holder, and at least two checked, it's an
+`address-unreachable` critical, and a warning when only some don't or only
+one node checks, with each node's error. With every address held and
+reached, the `addresses` OK row says so. See
 [An address that moves](03_networking.md#an-address-that-moves).
 
 For `tls = "acme"` routes, `wtf` reads the cluster's ACME state. An account
@@ -430,6 +437,8 @@ means, the numbers that decide it and the line of code that does (see
 | `gitops-config-unreadable` | warning | A node can't unseal the GitOps credentials |
 | `address-unheld` | critical | No node holds a failover address |
 | `address-conflict` | critical | Another device answers for a failover address |
+| `address-intruder` | critical | Another device answers for a failover address a node holds |
+| `address-unreachable` | warning, critical | Other nodes get no HTTP answer from a held failover address |
 | `acme-no-account` | critical | The leader can't create or open the cluster's ACME account |
 | `acme-no-certificate` | critical | A `tls = "acme"` host has no certificate and its last order failed |
 | `acme-renewal-overdue` | warning | An ACME certificate passed its renewal point a third of its remaining life ago |
