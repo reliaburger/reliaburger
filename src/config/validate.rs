@@ -824,10 +824,10 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
     Ok(())
 }
 
-/// Refuse a `[deploy] health_timeout` shorter than the first passes the
-/// app's health check could give a replacement (`initial_delay` plus
-/// `threshold_healthy` intervals): every deploy would roll back before its
-/// check could pass (review of #2958).
+/// Refuse a `[deploy] health_timeout` shorter than the deploy's gate needs
+/// to see `threshold_healthy` passes (its first probe at `initial_delay`,
+/// the rest at its cadence): every deploy would roll back before its check
+/// could pass (review of #2958).
 fn validate_deploy_against_health(
     name: &str,
     app: &super::app::AppSpec,
@@ -843,16 +843,22 @@ fn validate_deploy_against_health(
     let Some(check) = crate::bun::health::HealthCheckConfig::for_app(app) else {
         return Ok(());
     };
+    // The gate's cadence (`wait_instance_healthy`): its own interval for an
+    // exec check, at most half a second for the others.
+    let cadence = match check.kind {
+        crate::bun::health::ProbeKind::Exec { .. } => check.interval,
+        _ => check.interval.min(std::time::Duration::from_millis(500)),
+    };
     let needed = check
         .initial_delay
-        .saturating_add(check.interval.saturating_mul(check.threshold_healthy));
+        .saturating_add(cadence.saturating_mul(check.threshold_healthy.saturating_sub(1)));
     if written < needed {
         return Err(ConfigError::Validation {
             field: "deploy.health_timeout".to_string(),
             context: format!("app {name:?}"),
             reason: format!(
                 "health_timeout ({}s) is shorter than its health check can first pass: \
-                 initial_delay plus threshold_healthy intervals is {}s",
+                 initial_delay and threshold_healthy probes take {}s",
                 written.as_secs(),
                 needed.as_secs()
             ),
@@ -3774,21 +3780,27 @@ exec = "/usr/bin/python3""#,
         .unwrap();
     }
 
-    /// Review of #2958: a `health_timeout` shorter than the first passes a
-    /// check can give rolls every deploy back.
+    /// Review of #2958: a `health_timeout` shorter than the deploy's gate
+    /// needs to see `threshold_healthy` passes rolls every deploy back. The
+    /// gate's first probe is at `initial_delay`, and the next ones come every
+    /// interval for exec, every half second otherwise.
     #[test]
     fn a_health_timeout_shorter_than_the_check_can_pass_is_refused() {
-        let error = validate_app_toml(
-            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninterval = 10\n\
-             threshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\nhealth_timeout = \"30s\"",
-        )
-        .unwrap_err()
-        .to_string();
+        let exec = |timeout: &str| {
+            validate_app_toml(&format!(
+                "image = \"db:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+                 interval = 10\nthreshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\n\
+                 health_timeout = \"{timeout}\""
+            ))
+        };
+        let error = exec("20s").unwrap_err().to_string();
         assert!(error.contains("health_timeout"), "{error}");
-        assert!(error.contains("35s"), "{error}");
+        assert!(error.contains("25s"), "{error}");
+        exec("25s").unwrap();
+        // An HTTP gate probes every half second: 5 s holds one pass.
         validate_app_toml(
-            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninterval = 10\n\
-             threshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\nhealth_timeout = \"35s\"",
+            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n\
+             [app.web.deploy]\nhealth_timeout = \"5s\"",
         )
         .unwrap();
     }

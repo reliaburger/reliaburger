@@ -1262,8 +1262,9 @@ as the check needs to pass once (`initial_delay`, `threshold_healthy`
 intervals and a `timeout`) if that's longer. An app that writes
 `[health] startup_timeout` gets that instead, so a database with
 `startup_timeout = 600` isn't rolled back at one minute. `relish apply` refuses
-a `health_timeout` shorter than `initial_delay` plus `threshold_healthy`
-intervals: every deploy would roll back before its check could pass. A
+a `health_timeout` too short for the check to pass `threshold_healthy` times
+from `initial_delay` (the deploy probes every half second, or every interval
+for exec): every deploy would roll back before its check could pass. A
 blue-green deploy waits the same way for every green instance before it
 switches. `relish apply --wait` without `--timeout` waits at least as long as
 the slowest app's rollout may take (each replica's wait and drain, one at a

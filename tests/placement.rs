@@ -778,7 +778,7 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
                             .iter()
                             .filter(|i| i.contains(&format!("/default__{app}-")))
                             .collect();
-                        if mine.len() != replicas || mine.iter().any(|i| !i.ends_with(":running")) {
+                        if mine.len() != replicas || mine.iter().any(|i| !i.ends_with(":ready")) {
                             why = Some(format!("{instances:?}"));
                         }
                     }
