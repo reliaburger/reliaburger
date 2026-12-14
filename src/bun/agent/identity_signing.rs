@@ -263,7 +263,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if instance.identity.is_none()
                 && instance.state == crate::grill::state::ContainerState::HealthWait
             {
-                instance.health_counters.reset();
+                // A fresh startup window to open its port (#2756, #634).
+                instance
+                    .health_counters
+                    .start_startup(std::time::Instant::now());
             }
             instance.identity = Some(identity);
             instance.identity_mount = Some(directory);

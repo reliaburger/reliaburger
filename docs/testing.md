@@ -302,29 +302,12 @@ machine. Clean up what you add: a lane that makes network namespaces, a
 bridge or `/usr/local/bin/bun` removes them on exit, as
 `qualify-process-runtime.sh --nodes 3` does.
 
-`make test-failover-bridge` (#2109) is the exception: it builds a bridge and
-veth pairs, so it never runs in `reliaburger-test`. Build its binary there
-(`cargo test --no-run --test failover_address`, the target directory on the
-VM's own disk), then run it as root in a throwaway VM of its own, a small
-Ubuntu 24.04 (2 CPUs, 4 GiB) under a name nobody else uses, and delete that
-VM afterwards:
-
-```sh
-limactl create --name rb-failover-bridge --cpus 2 --memory 4 --tty=false template://ubuntu-24.04
-limactl start rb-failover-bridge
-limactl shell rb-failover-bridge -- sudo env RELIABURGER_BRIDGE_TESTS=1 \
-  ./failover_address --ignored --nocapture --test-threads 1
-limactl delete --force rb-failover-bridge
-```
-
-The appliance workflow's failover trio (`image/tests/failover-trio.sh`) is
-the same test on the real image: three QEMU appliances on a bridge, a
-graceful `relish addresses move` within 10 s, the holder's QEMU killed and
-the next node answering within the exit test's 15 s, and the address staying
-put when the machine boots again. The runner probes the address five times a
-second; `image/tests/failover_gaps.py` measures the gaps, and its unit tests
-run in `make test-ci-scripts`. It needs a bridge and KVM, so it runs on the
-workflow's runner, not on the Studio or in Lima.
+Run `make test-linux` and `make test-rootless-runc` in the VM with a
+`CARGO_TARGET_DIR` on the VM's own disk, under `/var/tmp/` or `/tmp/` as
+`relish dev` does, never one under the virtiofs-mounted `/Users` path. On
+virtiofs every `open()` of the test binary drops its page cache, locked pages
+included, so when nextest starts the next test process from that binary,
+`resident_code`'s check that every page of the code stays locked fails.
 
 ### `make test-linux` in an arm64 Lima VM
 
@@ -369,6 +352,30 @@ checks both rules against the real `Makefile`, with a fake `uname`, `id` and
 
 An 8 GiB VM can run out of memory linking the lib tests beside other rustc
 processes. `CARGO_BUILD_JOBS=1` keeps it to one at a time.
+
+`make test-failover-bridge` (#2109) is the exception: it builds a bridge and
+veth pairs, so it never runs in `reliaburger-test`. Build its binary there
+(`cargo test --no-run --test failover_address`, the target directory on the
+VM's own disk), then run it as root in a throwaway VM of its own, a small
+Ubuntu 24.04 (2 CPUs, 4 GiB) under a name nobody else uses, and delete that
+VM afterwards:
+
+```sh
+limactl create --name rb-failover-bridge --cpus 2 --memory 4 --tty=false template://ubuntu-24.04
+limactl start rb-failover-bridge
+limactl shell rb-failover-bridge -- sudo env RELIABURGER_BRIDGE_TESTS=1 \
+  ./failover_address --ignored --nocapture --test-threads 1
+limactl delete --force rb-failover-bridge
+```
+
+The appliance workflow's failover trio (`image/tests/failover-trio.sh`) is
+the same test on the real image: three QEMU appliances on a bridge, a
+graceful `relish addresses move` within 10 s, the holder's QEMU killed and
+the next node answering within the exit test's 15 s, and the address staying
+put when the machine boots again. The runner probes the address five times a
+second; `image/tests/failover_gaps.py` measures the gaps, and its unit tests
+run in `make test-ci-scripts`. It needs a bridge and KVM, so it runs on the
+workflow's runner, not on the Studio or in Lima.
 
 ### Who runs an ignored test
 

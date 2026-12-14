@@ -181,7 +181,8 @@ rotation_jwt() {
     public=$(rotation_public)
     private=$(rotation_private)
     node=$(api_node)
-    if ! rotation_identity_read "$node" soak-mtls-a > "$private/before.txt" 2> /dev/null \
+    # Any node's instance holds a token from before the rotation.
+    if ! rotation_identity_anywhere "$node" soak-mtls-a > "$private/before.txt" 2> /dev/null \
         || ! rotation_checker old-token "$private/before.txt" "$private/old-token.header" > "$private/old-token.exp"; then
         rm -f "$private/old-token.header"
     fi
@@ -203,11 +204,23 @@ rotation_jwt() {
     rotation_jwt_observe
 }
 
-# One workload's identity files: cert.pem, then ca.pem, then its tokens.
+# What an identity read prints: cert.pem, then ca.pem, then the tokens.
+# shellcheck disable=SC2016  # the container's shell expands these
+rotation_identity_script='cd /run/reliaburger/identity && cat cert.pem ca.pem && printf "token %s\n" "$(cat token)" && printf "api-token %s\n" "$(cat api-token)"'
+
+# NODE's soak-mtls-a identity files, read through NODE's own API.
+# soak-mtls-a runs on every node; `relish exec` would fall back to another
+# node's instance when NODE's isn't running, and the note would name the
+# wrong node (#2682).
 rotation_identity_read() {
-    local node=$1 app=$2
-    # shellcheck disable=SC2016  # the container's shell expands these
-    rel_on "$node" exec --namespace soak-mtls "$app" -- sh -c 'cd /run/reliaburger/identity && cat cert.pem ca.pem && printf "token %s\n" "$(cat token)" && printf "api-token %s\n" "$(cat api-token)"'
+    node_exec "$1" soak-mtls-a soak-mtls "$rotation_identity_script"
+}
+
+# APP's identity files from whichever instance relish picks: NODE's when it
+# runs one, otherwise another node's. For reads that needn't be NODE's own,
+# such as soak-mtls-b, which runs on one node.
+rotation_identity_anywhere() {
+    rel_on "$1" exec --namespace soak-mtls "$2" -- sh -c "$rotation_identity_script"
 }
 
 # The JWT rotation's view from every node: its JWKS, and whether it still
@@ -265,13 +278,13 @@ rotation_identities() {
         [ -n "$first" ] || first=$node
         file=$(rotation_private)/identity-$node.txt
         api_get "$node" /v1/identity/jwks > "$(rotation_private)/jwks-$node.json" 2>/dev/null || status=1
-        rotation_identity_read "$node" soak-mtls-a > "$file" 2>/dev/null || { status=1; continue; }
+        rotation_identity_read "$node" > "$file" 2>/dev/null || { status=1; continue; }
         now=$(date +%s)
         rotation_note "$(rotation_checker identity "${vm[node]}" soak-mtls-a "$file" "$(rotation_private)/jwks-$node.json" "$now")"
     done
     [ -n "$first" ] || return "$status"
     file=$(rotation_private)/identity-b.txt
-    rotation_identity_read "$first" soak-mtls-b > "$file" 2>/dev/null || return 1
+    rotation_identity_anywhere "$first" soak-mtls-b > "$file" 2>/dev/null || return 1
     now=$(date +%s)
     rotation_note "$(rotation_checker identity "${vm[first]}" soak-mtls-b "$file" "$(rotation_private)/jwks-$first.json" "$now")"
     return "$status"

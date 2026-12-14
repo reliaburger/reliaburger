@@ -2991,7 +2991,8 @@ async fn web_journalling_discovery() -> (
     let mut health = crate::bun::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     health.threshold_healthy = 1;
     agent
@@ -3286,6 +3287,9 @@ async fn a_health_probe_publication_leaves_its_own_slow_journal_write_in_flight(
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached);
     assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 0);
 
+    // By the time the write lands it has been failing for its
+    // `restart_after` (#634), so the landing restarts it.
+    super::age_not_ready(&mut agent, &id);
     let landed = landing_turn(&mut agent).await;
     assert_eq!(landed.branch, LoopBranch::DeployOp, "{landed}");
     assert_eq!(landed.detail, Some("health_probe_result/landed"));

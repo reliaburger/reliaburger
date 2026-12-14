@@ -3610,7 +3610,14 @@ harmless, but a `busybox true` takes well under one, so every command now cost
 about 11 ms. Host jobs fell from the roughly 4,000 a second we'd measured
 before to 1,233 a second, the same in every round. The check now runs before
 polling. A gated test times 200 quiet commands on one warm executor: 2.35
-seconds with the bug, 0.17 seconds without, against a two-second limit.
+seconds with the bug, 0.17 seconds without. It used to hold the whole run to
+two seconds, which a busy host could break with no bug at all, since every
+command it slows counts against the total ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)).
+Now it times each command and counts those under 10 ms. The bug was a `poll`
+timeout, and a `poll` with nothing to read never returns before its timeout,
+so with the bug not one command can beat 10 ms. Without it most take about a
+millisecond, and a loaded host slows some of them, never all. The test asks
+for 20 of the 200.
 
 The third bug showed up once on a CI runner (#715). The gated test runs
 `yes & sleep 0.2; exit 0` and expects the truncation line after 16 MiB. One
@@ -6498,6 +6505,20 @@ the worker by hand, answering its ops themselves:
 the paused clock and answers yielding, yielding, full, and
 `a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim` checks
 the claim goes and leaves no cooldown behind.
+
+The issue had one loose end. The same soak refused a brand-new app,
+`soak-secret-thief-ns`, with "RolloutFailed ... node capacity cannot admit
+cpu=0m mem=4Mi". A first deploy is a fresh placement, and fresh placement
+claims, so had a path slipped past `claim_for_app`? Tracing it said no. The
+soak applied that app once, and it's meant to fail: it asks for a secret from
+another namespace, so its start can't decrypt it. The failed start left the
+replica owned by the node, and the placement reconciler's retry found it
+there. A deploy that finds owned replicas rolls over them, so the retry went
+down the rolling path, the one that refused in full. Every way a replica gets
+room (fresh, added beside running ones, rolled or swapped blue-green) now
+reaches `claim_for_app`. `a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield`
+pins down that route: a first start fails, job work takes all the room, and
+the retry has to wait for it and finish rather than roll back.
 
 The lesson is about comments that state rules. "Always a full one" was a
 fact about the caller, written as if it were a fact about the world. When the

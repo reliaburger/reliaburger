@@ -26,7 +26,7 @@ expression: render(answer)
           "threshold": "3"
         },
         "kind": "restart",
-        "meaning": "the instance failed its health check `threshold` times in a row, so the node withdrew it from service and restarted it",
+        "meaning": "the instance failed its health check `threshold` times in a row, so the node withdrew it from service, and it stayed not ready for `restart_after`, so the node restarted it",
         "message": {
           "untrusted": {
             "lines": [

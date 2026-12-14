@@ -183,12 +183,8 @@ pub(crate) fn redact_spec(
         redact_text(script, &format!("{prefix}.script"), redactions);
     }
     // A probe or route path can carry a query string, `?token=…`.
-    if let Some(health) = &mut spec.health {
-        redact_text(
-            &mut health.path,
-            &format!("{prefix}.health.path"),
-            redactions,
-        );
+    if let Some(path) = spec.health.as_mut().and_then(|health| health.path.as_mut()) {
+        redact_text(path, &format!("{prefix}.health.path"), redactions);
     }
     if let Some(path) = spec
         .ingress
@@ -881,6 +877,7 @@ mod tests {
                 .health
                 .unwrap()
                 .path
+                .unwrap()
                 .starts_with("/healthz?token=")
         );
         assert!(view.redacted.contains(&"spec.health.path".to_string()));

@@ -249,10 +249,12 @@ mod tests {
     /// set. 7 MiB is still about 7% of a 100 MB `relish`. 7.5 MiB since
     /// 0.3.6: the train with #2812, #2820 and #2828 measured 7,349,528
     /// bytes, 9 KB over 7 MiB, from the agent work's code, tests and book.
-    /// 8 MiB since 0.4.0: the front door's failover address (#2109), its
-    /// second round on top of the train, measured 7,882,834 bytes, 18 KB
-    /// over 7.5 MiB, from its code, tests and the manual.
-    const SIZE_CEILING: usize = 8 * 1024 * 1024;
+    /// 10 MiB since 0.4.0 (maintainer, 13 Dec 2026): the train with the
+    /// failover address (#2109) and the health lifecycle (#634) measured
+    /// 7,890,079 bytes, 25 KB over 7.5 MiB, with more of both still to
+    /// come. Nothing in it was spare, so the ceiling moved with room to
+    /// spare rather than in small steps.
+    const SIZE_CEILING: usize = 10 * 1024 * 1024;
 
     fn write(root: &Path, path: &str, contents: &str) {
         let full = root.join(path);
@@ -419,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bundle_stays_under_seven_megabytes_at_release_level() {
+    fn the_bundle_stays_under_ten_megabytes_at_release_level() {
         // Only a release build embeds at level 19; measure what one would
         // embed, whatever this build did.
         let size = embedded_at_release_level().unwrap_or_else(|| {

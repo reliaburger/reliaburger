@@ -15,7 +15,8 @@ use crate::grill::{Grill, InstanceId};
 
 use super::BunError;
 use super::health::{
-    HealthCheckConfig, HealthChecker, HealthCounters, HealthStatus, evaluate_result,
+    HealthCheckConfig, HealthChecker, HealthCounters, HealthStatus, evaluate_result, restart_due,
+    startup_expired,
 };
 use super::restart::RestartPolicy;
 
@@ -1066,6 +1067,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         &mut self,
         instance_id: &InstanceId,
         status: HealthStatus,
+        now: Instant,
     ) -> Result<Option<ContainerState>, BunError> {
         let instance =
             self.instances
@@ -1074,6 +1076,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                     instance_id: instance_id.clone(),
                 })?;
 
+        instance.health_counters.last_probe_error = None;
         // Update counters
         if status.is_healthy() {
             instance.health_counters.record_healthy();
@@ -1087,10 +1090,24 @@ impl<G: Grill> WorkloadSupervisor<G> {
             None => return Ok(None),
         };
 
-        let transition = evaluate_result(status, &instance.health_counters, instance.state, config);
-
+        // An instance that reached HealthWait by a path that didn't start
+        // its startup clock starts it now, so the window still ends.
+        if instance.state == ContainerState::HealthWait {
+            instance.health_counters.starting_since.get_or_insert(now);
+        }
+        let transition = evaluate_result(
+            status,
+            &instance.health_counters,
+            instance.state,
+            config,
+            now,
+        );
         if let Some(new_state) = transition {
             instance.state = instance.state.transition_to(new_state)?;
+        }
+        instance.health_counters.advance_clocks(instance.state, now);
+
+        if let Some(new_state) = transition {
             // Only a startup that never passed a probe goes to Stopping.
             // The agent's cleanup kills it, and `maybe_restart` then marks
             // it Failed instead of restarting it, unless the agent finds it
@@ -1103,6 +1120,67 @@ impl<G: Grill> WorkloadSupervisor<G> {
             Ok(Some(new_state))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Record a probe of `instance_id` that couldn't run at `now`: a local
+    /// error, which never counts as the app failing. The phase clocks still
+    /// move, so a starting instance is given up when its `startup_timeout`
+    /// runs out (returning `Stopping`, as a failed probe would) and a
+    /// not-ready one stays due its restart. A ready instance is left ready.
+    pub fn process_probe_error(
+        &mut self,
+        instance_id: &InstanceId,
+        error: &str,
+        now: Instant,
+    ) -> Result<Option<ContainerState>, BunError> {
+        let instance =
+            self.instances
+                .get_mut(instance_id)
+                .ok_or_else(|| BunError::InstanceNotFound {
+                    instance_id: instance_id.clone(),
+                })?;
+        instance.health_counters.last_probe_error = Some(error.to_string());
+        let Some(config) = &instance.health_config else {
+            return Ok(None);
+        };
+        match instance.state {
+            ContainerState::HealthWait => {
+                instance.health_counters.starting_since.get_or_insert(now);
+                if !startup_expired(&instance.health_counters, config, now) {
+                    return Ok(None);
+                }
+                instance.state = instance.state.transition_to(ContainerState::Stopping)?;
+                instance.health_counters.advance_clocks(instance.state, now);
+                instance.retry_pending = true;
+                instance.restart_cause = Some(crate::bun::restart::RestartCause::NeverHealthy);
+                Ok(Some(ContainerState::Stopping))
+            }
+            ContainerState::Unhealthy => {
+                instance.health_counters.not_ready_since.get_or_insert(now);
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether `instance_id` is not ready and has been failing its check
+    /// for its `restart_after`, so a failing check should now restart it
+    /// (#634). `false` for an instance with no check, or `restart = false`.
+    pub fn health_restart_due(&self, instance_id: &InstanceId, now: Instant) -> bool {
+        self.instances.get(instance_id).is_some_and(|instance| {
+            instance.health_config.as_ref().is_some_and(|config| {
+                restart_due(instance.state, &instance.health_counters, config, now)
+            })
+        })
+    }
+
+    /// Mark `instance_id` as starting at `now`: it has just entered
+    /// `HealthWait`, so its startup window begins and its probe counters
+    /// start again.
+    pub fn start_health_wait(&mut self, instance_id: &InstanceId, now: Instant) {
+        if let Some(instance) = self.instances.get_mut(instance_id) {
+            instance.health_counters.start_startup(now);
         }
     }
 
@@ -1548,14 +1626,18 @@ mod tests {
     fn app_spec_with_health(port: u16) -> AppSpec {
         let mut spec = basic_app_spec(Some(port));
         spec.health = Some(HealthSpec {
-            path: "/healthz".to_string(),
+            path: Some("/healthz".to_string()),
             port: None,
             protocol: HealthProtocol::Http,
+            command: None,
             interval: None,
             timeout: None,
             threshold_unhealthy: Some(3),
             threshold_healthy: Some(1),
             initial_delay: None,
+            startup_timeout: None,
+            restart_after: None,
+            restart: None,
         });
         spec
     }
@@ -1825,14 +1907,18 @@ mod tests {
         let now = Instant::now();
         let mut spec = basic_app_spec(None);
         spec.health = Some(HealthSpec {
-            path: "/healthz".to_string(),
+            path: Some("/healthz".to_string()),
             port: None,
             protocol: HealthProtocol::Http,
+            command: None,
             interval: None,
             timeout: None,
             threshold_unhealthy: None,
             threshold_healthy: None,
             initial_delay: None,
+            startup_timeout: None,
+            restart_after: None,
+            restart: None,
         });
 
         let err = sup
@@ -1905,7 +1991,7 @@ mod tests {
         instance.state = ContainerState::HealthWait;
 
         let result = sup
-            .process_health_result(&ids[0], HealthStatus::Healthy)
+            .process_health_result(&ids[0], HealthStatus::Healthy, now)
             .unwrap();
         assert_eq!(result, Some(ContainerState::Running));
     }
@@ -1923,12 +2009,12 @@ mod tests {
         instance.state = ContainerState::Running;
 
         // Need 3 consecutive failures (threshold_unhealthy = 3)
-        sup.process_health_result(&ids[0], HealthStatus::Unhealthy)
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
             .unwrap();
-        sup.process_health_result(&ids[0], HealthStatus::Unhealthy)
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
             .unwrap();
         let result = sup
-            .process_health_result(&ids[0], HealthStatus::Unhealthy)
+            .process_health_result(&ids[0], HealthStatus::Unhealthy, now)
             .unwrap();
         assert_eq!(result, Some(ContainerState::Unhealthy));
     }
@@ -1946,7 +2032,7 @@ mod tests {
         instance.state = ContainerState::Unhealthy;
 
         let result = sup
-            .process_health_result(&ids[0], HealthStatus::Healthy)
+            .process_health_result(&ids[0], HealthStatus::Healthy, now)
             .unwrap();
         assert_eq!(result, Some(ContainerState::Running));
     }
@@ -1965,7 +2051,7 @@ mod tests {
 
         // Only 1 failure, threshold is 3
         let result = sup
-            .process_health_result(&ids[0], HealthStatus::Unhealthy)
+            .process_health_result(&ids[0], HealthStatus::Unhealthy, now)
             .unwrap();
         assert_eq!(result, None);
     }
@@ -1982,12 +2068,23 @@ mod tests {
         let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
         sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::HealthWait;
 
-        let mut last = None;
-        while last.is_none() {
-            last = sup
-                .process_health_result(&ids[0], HealthStatus::ConnectionRefused)
+        sup.start_health_wait(&ids[0], now);
+
+        // Failures inside the startup window change nothing.
+        let inside = now + Duration::from_secs(299);
+        for _ in 0..100 {
+            let result = sup
+                .process_health_result(&ids[0], HealthStatus::ConnectionRefused, inside)
                 .unwrap();
+            assert_eq!(result, None);
         }
+        let last = sup
+            .process_health_result(
+                &ids[0],
+                HealthStatus::ConnectionRefused,
+                now + Duration::from_secs(300),
+            )
+            .unwrap();
         assert_eq!(last, Some(ContainerState::Stopping));
         let instance = sup.get_instance(&ids[0]).unwrap();
         assert!(instance.retry_pending, "the stop must be owed cleanup");
@@ -2006,11 +2103,197 @@ mod tests {
         assert_eq!(instance.restart_count, 0);
     }
 
+    /// A ready instance that fails its check is withdrawn (not ready) at
+    /// once, but its restart waits for `restart_after` of failure (#634).
+    #[tokio::test]
+    async fn a_not_ready_instance_is_restarted_only_after_restart_after() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = app_spec_with_health(8080);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Running;
+
+        for _ in 0..2 {
+            sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
+                .unwrap();
+        }
+        let withdrawn = sup
+            .process_health_result(&ids[0], HealthStatus::Unhealthy, now)
+            .unwrap();
+        assert_eq!(withdrawn, Some(ContainerState::Unhealthy));
+        assert!(!sup.health_restart_due(&ids[0], now));
+
+        let later = now + Duration::from_secs(59);
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, later)
+            .unwrap();
+        assert!(!sup.health_restart_due(&ids[0], later));
+        let due = now + Duration::from_secs(60);
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, due)
+            .unwrap();
+        assert!(sup.health_restart_due(&ids[0], due));
+    }
+
+    /// A pass that doesn't make a not-ready instance ready leaves its
+    /// restart clock alone, so a hung app that answers now and then is still
+    /// restarted (maintainer, 13 Dec 2026).
+    #[tokio::test]
+    async fn a_pass_short_of_ready_keeps_the_restart_clock() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let mut spec = app_spec_with_health(8080);
+        spec.health.as_mut().unwrap().threshold_healthy = Some(2);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Unhealthy;
+
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
+            .unwrap();
+        let pass = now + Duration::from_secs(30);
+        assert_eq!(
+            sup.process_health_result(&ids[0], HealthStatus::Healthy, pass)
+                .unwrap(),
+            None,
+            "one pass is below threshold_healthy"
+        );
+        let after = now + Duration::from_secs(40);
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, after)
+            .unwrap();
+        assert!(!sup.health_restart_due(&ids[0], now + Duration::from_secs(59)));
+        assert!(sup.health_restart_due(&ids[0], now + Duration::from_secs(60)));
+    }
+
+    /// A not-ready instance that passes again goes back to ready with no
+    /// restart, and its restart clock stops.
+    #[tokio::test]
+    async fn a_not_ready_instance_recovers_without_a_restart() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = app_spec_with_health(8080);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Unhealthy;
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
+            .unwrap();
+        let back = now + Duration::from_secs(50);
+        assert_eq!(
+            sup.process_health_result(&ids[0], HealthStatus::Healthy, back)
+                .unwrap(),
+            Some(ContainerState::Running)
+        );
+        assert!(!sup.health_restart_due(&ids[0], now + Duration::from_secs(600)));
+        assert_eq!(sup.get_instance(&ids[0]).unwrap().restart_count, 0);
+    }
+
+    #[tokio::test]
+    async fn restart_false_never_makes_a_restart_due() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let mut spec = app_spec_with_health(8080);
+        spec.health.as_mut().unwrap().restart = Some(false);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Unhealthy;
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
+            .unwrap();
+        assert!(!sup.health_restart_due(&ids[0], now + Duration::from_secs(86_400)));
+    }
+
+    /// A probe that can't run (a local error, never the app's fault)
+    /// doesn't count as a failure, but it can't hold the startup window
+    /// open either: a spec no probe can run must not leave the instance
+    /// starting for ever (review of #2944).
+    #[tokio::test]
+    async fn a_probe_that_cannot_run_still_ends_the_startup_window() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = app_spec_with_health(8080);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::HealthWait;
+        sup.start_health_wait(&ids[0], now);
+
+        let inside = sup
+            .process_probe_error(
+                &ids[0],
+                "exec health checks aren't supported",
+                now + Duration::from_secs(299),
+            )
+            .unwrap();
+        assert_eq!(inside, None);
+        let instance = sup.get_instance(&ids[0]).unwrap();
+        assert_eq!(
+            instance.health_counters.consecutive_unhealthy, 0,
+            "a local error isn't a failure"
+        );
+        assert_eq!(
+            instance.health_counters.last_probe_error.as_deref(),
+            Some("exec health checks aren't supported")
+        );
+
+        let out = sup
+            .process_probe_error(&ids[0], "still unsupported", now + Duration::from_secs(300))
+            .unwrap();
+        assert_eq!(out, Some(ContainerState::Stopping));
+        let instance = sup.get_instance(&ids[0]).unwrap();
+        assert_eq!(
+            instance.restart_cause,
+            Some(crate::bun::restart::RestartCause::NeverHealthy)
+        );
+        assert!(instance.retry_pending);
+    }
+
+    /// While not ready, a probe that can't run keeps the restart clock
+    /// running rather than holding it open or resetting it.
+    #[tokio::test]
+    async fn a_probe_that_cannot_run_keeps_the_restart_clock_running() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = app_spec_with_health(8080);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Unhealthy;
+        sup.process_health_result(&ids[0], HealthStatus::Unhealthy, now)
+            .unwrap();
+        let later = now + Duration::from_secs(60);
+        assert_eq!(
+            sup.process_probe_error(&ids[0], "owner gone", later)
+                .unwrap(),
+            None
+        );
+        assert!(sup.health_restart_due(&ids[0], later));
+    }
+
+    /// A ready instance isn't withdrawn over a probe the node couldn't run,
+    /// and a probe that runs again clears the error.
+    #[tokio::test]
+    async fn a_probe_that_cannot_run_leaves_a_ready_instance_ready() {
+        let mut sup = test_supervisor();
+        let now = Instant::now();
+        let spec = app_spec_with_health(8080);
+        let ids = sup.deploy_app("web", "default", &spec, now).await.unwrap();
+        sup.get_instance_mut(&ids[0]).unwrap().state = ContainerState::Running;
+        for _ in 0..10 {
+            assert_eq!(sup.process_probe_error(&ids[0], "x", now).unwrap(), None);
+        }
+        assert_eq!(
+            sup.get_instance(&ids[0]).unwrap().state,
+            ContainerState::Running
+        );
+        sup.process_health_result(&ids[0], HealthStatus::Healthy, now)
+            .unwrap();
+        assert_eq!(
+            sup.get_instance(&ids[0])
+                .unwrap()
+                .health_counters
+                .last_probe_error,
+            None
+        );
+    }
+
     #[tokio::test]
     async fn health_result_unknown_instance_errors() {
         let mut sup = test_supervisor();
         let err = sup
-            .process_health_result(&InstanceId("nope-0".to_string()), HealthStatus::Healthy)
+            .process_health_result(
+                &InstanceId("nope-0".to_string()),
+                HealthStatus::Healthy,
+                Instant::now(),
+            )
             .unwrap_err();
         assert!(matches!(err, BunError::InstanceNotFound { .. }));
     }

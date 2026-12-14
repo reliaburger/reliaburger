@@ -98,7 +98,7 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
     // so a tight `health_timeout` degrades to a single-shot check rather than
     // failing without ever asking the app.
     loop {
-        last_status = crate::bun::probe::probe_health(&config, &host)
+        last_status = crate::bun::probe::probe(&config, &host)
             .await
             .map_err(|error| format!("{}: {error}", id.0))?;
         if last_status == crate::bun::health::HealthStatus::Healthy {
@@ -111,8 +111,8 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "{} failed its health check ({last_status:?} at {}:{}{}), rolling back",
-                id.0, host, config.port, config.path
+                "{} failed its health check ({last_status:?}, {} at {host}), rolling back",
+                id.0, config.kind
             ));
         }
         tokio::time::sleep(
@@ -165,7 +165,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             tokio::spawn(async move {
                 let status = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    status = probe_health(&config, &host) => status,
+                    status = crate::bun::probe::probe(&config, &host) => status,
                 };
                 let result = DeployOp::HealthProbeResult {
                     instance_id,
@@ -209,17 +209,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .schedule_next(instance_id, now);
             return;
         }
-        let status = match status {
-            Ok(status) => status,
+        // A probe that couldn't run isn't the app's failure, but it still
+        // moves the startup and restart clocks, so a spec no probe can run
+        // doesn't leave the instance starting for ever.
+        let transition = match status {
+            Ok(status) => self
+                .supervisor
+                .process_health_result(&instance_id, status, now),
             Err(error) => {
                 crate::diag!("bun: {}: {error}", instance_id.0);
                 self.supervisor
-                    .health_checker_mut()
-                    .schedule_next(instance_id, now);
-                return;
+                    .process_probe_error(&instance_id, &error.to_string(), now)
             }
         };
-        let transition = self.supervisor.process_health_result(&instance_id, status);
 
         if let Ok(Some(ContainerState::Stopping)) = transition {
             if self.awaits_workload_identity(&instance_id) {
@@ -236,7 +238,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 crate::bun::events::EventSeverity::Warning,
                 Some(instance.app_name.clone()),
                 Some(instance.namespace.clone()),
-                format!("instance {} became unhealthy", instance_id.0),
+                format!(
+                    "instance {} is not ready: withdrawn from service; {}",
+                    instance_id.0,
+                    match instance
+                        .health_config
+                        .as_ref()
+                        .and_then(|config| config.restart_after)
+                    {
+                        Some(after) => format!(
+                            "restarted unless it's ready again within {}s",
+                            after.as_secs()
+                        ),
+                        None => "it won't be restarted (restart = false)".to_string(),
+                    }
+                ),
             )
             .await;
         }
@@ -260,7 +276,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
         }
 
-        // A later probe can complete publication that the transition probe failed.
+        // A later probe can complete publication that the transition probe
+        // failed. Withdrawal comes first; the restart waits until the
+        // instance has been not ready for `restart_after` (#634).
         self.restart_published_unhealthy(&instance_id, now).await;
 
         self.supervisor
@@ -268,15 +286,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .schedule_next(instance_id, now);
     }
 
-    /// Restart an unhealthy instance whose withdrawal is published.
+    /// Restart a not-ready instance whose withdrawal is published, once it
+    /// has been not ready for its `restart_after` (#634).
     async fn restart_published_unhealthy(&mut self, instance_id: &InstanceId, now: Instant) {
+        if !self.supervisor.health_restart_due(instance_id, now) {
+            return;
+        }
         // The probe evidence is read before the restart, which resets the
         // counters.
         let Some(probe) = self
             .supervisor
             .get_instance(instance_id)
-            .filter(|instance| instance.state == ContainerState::Unhealthy)
-            .map(health_evidence)
+            .map(|instance| restart_evidence(instance, now))
         else {
             return;
         };
@@ -357,6 +378,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         {
             decision = decision.with(key, value);
         }
+        if let Some(config) = &instance.health_config {
+            decision = decision.with(
+                "startup_timeout_seconds",
+                config.startup_timeout.as_secs().to_string(),
+            );
+        }
         let failures = instance.health_counters.consecutive_unhealthy;
         self.record_decision(
             crate::bun::events::EventKind::Health,
@@ -364,8 +391,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             Some(instance.app_name.clone()),
             Some(instance.namespace.clone()),
             format!(
-                "instance {} never passed its health check ({failures} probes failed in a \
-                 row); stopping it and marking it failed",
+                "instance {} never passed its health check within its startup_timeout \
+                 ({failures} probes failed in a row); stopping it and marking it failed",
                 instance_id.0
             ),
             decision,
@@ -541,14 +568,35 @@ pub(super) fn health_evidence(
     )];
     if let Some(config) = &instance.health_config {
         evidence.push(("threshold", config.threshold_unhealthy.to_string()));
-        evidence.push((
-            "probe",
-            format!(
-                "{} port {} path {}",
-                config.protocol, config.port, config.path
-            ),
-        ));
+        evidence.push(("probe", config.kind.to_string()));
         evidence.push(("interval_seconds", config.interval.as_secs().to_string()));
+    }
+    if let Some(error) = &instance.health_counters.last_probe_error {
+        evidence.push(("probe_error", error.clone()));
+    }
+    evidence
+}
+
+/// The evidence a `restart.health_failed` decision carries: the probe's,
+/// plus how long the instance had been failing while not ready and the
+/// `restart_after` that restarted it (#634).
+fn restart_evidence(
+    instance: &crate::bun::supervisor::WorkloadInstance,
+    now: Instant,
+) -> Vec<(&'static str, String)> {
+    let mut evidence = health_evidence(instance);
+    if let Some(since) = instance.health_counters.not_ready_since {
+        evidence.push((
+            "not_ready_seconds",
+            now.saturating_duration_since(since).as_secs().to_string(),
+        ));
+    }
+    if let Some(after) = instance
+        .health_config
+        .as_ref()
+        .and_then(|config| config.restart_after)
+    {
+        evidence.push(("restart_after_seconds", after.as_secs().to_string()));
     }
     evidence
 }

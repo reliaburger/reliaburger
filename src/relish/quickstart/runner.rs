@@ -1436,7 +1436,7 @@ esac
         assert_eq!(app.command[0], "/bin/sh");
         assert!(app.env.contains_key("PATH"));
         assert_eq!(app.ingress.as_ref().unwrap().host, "localhost");
-        assert_eq!(app.health.as_ref().unwrap().path, "/");
+        assert_eq!(app.health.as_ref().unwrap().path.as_deref(), Some("/"));
     }
 
     /// The cluster refuses what validation refuses, so a demo that only

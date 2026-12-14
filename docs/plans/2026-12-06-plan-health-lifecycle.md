@@ -411,11 +411,13 @@ Tests come first in every work group, as usual.
   failures during startup never withdraw or restart; `startup_timeout` gives
   up on time, whatever the interval and the probe's duration; a not-ready
   instance returns to ready without a restart; `restart_after` restarts
-  only after continuous failure, and a single pass in between resets it;
+  only after that long not ready, and its clock resets only on a return to
+  ready (`threshold_healthy` passes in a row), not on a single pass (the
+  maintainer's decision of 13 December 2026, so a hung app whose probe passes now and then is still restarted, as it was before #2944);
   `restart = false` never restarts.
 - A proptest over random sequences of probe results and timestamps: an
   instance is routable only after a pass; no restart happens before
-  `restart_after` of continuous not-ready; the startup phase ends within
+  `restart_after` of not-ready since the last return to ready; the startup phase ends within
   `startup_timeout` plus one probe.
 - Config: each kind parses; each wrong combination (`path` with `tcp`, no
   `command` with `exec`, `exec` below 5 s, `startup_timeout` shorter than
@@ -678,6 +680,15 @@ The maintainer decided on 9 December 2026, about 07:15 GMT: "All recommended."
 9. The autoscaler and starting instances: **(a)**, in group 5.
 10. Every replica not ready: **(a)** for 0.4.0, with a `wtf` finding.
 11. State names: **(a)**.
+
+## Decided after review
+
+On 13 December 2026, reviewing #2944, the maintainer decided that the
+`restart_after` clock resets only when the instance returns to ready
+(`threshold_healthy` passes in a row), not on any single pass. A hung app
+whose probe passes now and then is then still restarted after
+`restart_after`, as it was before #2944. With `threshold_healthy = 1` a
+single pass is a return to ready, so it does reset the clock.
 
 ## Sources
 

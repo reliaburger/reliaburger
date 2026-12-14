@@ -6002,7 +6002,11 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
         let mut attempts = 0;
-        let outcome = tokio::time::timeout(Duration::from_secs(12), async {
+        // A hang guard: four reconcile passes take a few seconds on a quiet
+        // host, and the test fails only if the acknowledgement never comes.
+        // Under nextest's 60 s kill, so a hang fails with its own message
+        // (#2801).
+        let outcome = tokio::time::timeout(Duration::from_secs(50), async {
             loop {
                 tokio::select! {
                     _ = ack_rx.recv() => break,

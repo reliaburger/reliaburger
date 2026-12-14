@@ -1348,8 +1348,9 @@ async fn losing_a_singleton_worker_requires_exact_operator_replay_before_another
 /// Ports one wired node binds: gossip, Raft, reporting and the API.
 const HUNG_ARRAYS: usize = 16;
 // 16 arrays of 4,000 tasks at 20 ms each on 3 × 16 slots take at least
-// 27 s however fast the host is: three times the ~9 s from submitting them
-// to the end of the hung window, and 13 s less than 6,000 tasks took (#760).
+// 27 s however fast the host is: about twice the ~14 s from submitting them
+// to the end of the longest hung window (#2801), and 13 s less than 6,000
+// tasks took (#760).
 const HUNG_TASKS: u32 = 4_000;
 const HUNG_SYNC_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -1596,10 +1597,18 @@ async fn hung_worker_api_does_not_stall_other_nodes_arrays() {
 
     // While the victim's API hangs, the leader still hears from the healthy
     // node every tick: what it has run, summed over every array, keeps
-    // moving several times a second, not once per sync timeout.
+    // moving several times a second, not once per sync timeout. Waiting on
+    // the hung node's 3 s sync timeout every tick would allow at most five
+    // readings in 9 s (the first, then one per timeout); the healthy node
+    // ticks 45 times in that window. The test stops sampling once it has
+    // eight, so a quiet host takes a second or two, and a busy one, whose
+    // own syncs are slow (each flushes its moved control fence, and its
+    // grants and ledger), has the whole 9 s (#2801).
+    const WANTED: usize = 8;
+    let window = Duration::from_secs(9);
     let mut seen = BTreeSet::new();
     let started = tokio::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(4) {
+    while seen.len() < WANTED && started.elapsed() < window {
         let mut total = 0;
         for batch_id in &batches {
             total += status(&http, &nodes[leader], *batch_id)
@@ -1610,21 +1619,18 @@ async fn hung_worker_api_does_not_stall_other_nodes_arrays() {
         seen.insert(total);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let took = started.elapsed();
     let listed = nodes[leader].membership_table.read().await.len();
     // Release before asserting: a reader still blocked on the FIFO would
     // keep the test's runtime from shutting down after a failure.
     release_sync(control).await;
     eprintln!(
-        "hung_worker: the healthy node's view changed {} times in 4 s",
+        "hung_worker: the healthy node's view changed {} times in {took:?}",
         seen.len()
     );
-    // Waiting on the hung node's 3 s sync timeout every tick would allow at
-    // most two fresh readings in 4 s. The healthy node's own syncs can be
-    // slow on a busy host (each flushes its moved control fence, and its
-    // grants and ledger), so don't demand all twenty ticks.
     assert!(
-        seen.len() >= 5,
-        "the healthy node was heard {} times in 4 s",
+        seen.len() >= WANTED,
+        "the healthy node was heard {} times in {took:?}",
         seen.len()
     );
     assert_eq!(listed, 3, "gossip still lists the hung node");

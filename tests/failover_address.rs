@@ -176,18 +176,14 @@ fn start_node(segment: &Segment, name: &'static str, link: Link, stop: Arc<Atomi
     in_namespace(segment.namespace(name), move || {
         // The server answers every connection with the node's name. One
         // dual-stack socket on `[::]` takes IPv4 and IPv6 alike.
-        for bind in ["[::]:8080"] {
-            let listener = TcpListener::bind(bind).unwrap();
-            std::thread::spawn(move || {
-                // A crashed node's server keeps answering while its address
-                // lingers, until the kernel's lifetime runs out.
-                for stream in listener.incoming() {
-                    if let Ok(mut stream) = stream {
-                        let _ = stream.write_all(name.as_bytes());
-                    }
-                }
-            });
-        }
+        let listener = TcpListener::bind("[::]:8080").unwrap();
+        std::thread::spawn(move || {
+            // A crashed node's server keeps answering while its address
+            // lingers, until the kernel's lifetime runs out.
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.write_all(name.as_bytes());
+            }
+        });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
