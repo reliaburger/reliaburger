@@ -48,7 +48,16 @@ sudo ip addr add 10.42.0.1/24 dev rbbr0
 sudo ip link set rbbr0 up
 pids=()
 prober=
+result=fail
+steps=()
+finished=false
+failed_at=
+# A command that fails under `set -e` (a refused `relish apply` or `move`)
+# ends the script: the EXIT trap still writes the diagnostics and the step
+# summary, naming the command (report, below).
+trap 'failed_at=$BASH_COMMAND' ERR
 cleanup() {
+    report || true
     [ -n "$prober" ] && kill "$prober" 2>/dev/null || true
     for pid in "${pids[@]:-}"; do kill "$pid" 2>/dev/null || true; done
     sudo pkill -f "dnsmasq.*rbbr0" || true
@@ -56,6 +65,34 @@ cleanup() {
     sudo ip link del rbbr0 2>/dev/null || true
 }
 trap cleanup EXIT
+
+report() {
+    if [ "$finished" != true ]; then
+        result=fail
+        steps+=("stopped early: ${failed_at:-an unexpected exit}")
+    fi
+    if [ "$result" != pass ]; then
+        for command in nodes addresses council events; do
+            echo "--- relish $command ---"
+            "$relish" "$command" 2>&1 || true
+        done
+        for i in 0 1 2; do
+            echo "--- node $((i + 1)) bun journal ---"
+            timeout 30 ssh -i "$work/ssh-key" -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "root@${ips[$i]}" \
+                journalctl -b -o short-monotonic --no-pager -u reliaburger.service 2>&1 \
+                | grep -e addresses -e wrapper | tail -n 80 || true
+        done
+        tail -n 40 "$work/probe.log" 2>/dev/null || true
+    fi
+    {
+        echo "### Failover trio: $result"
+        for step in "${steps[@]}"; do echo "- $step"; done
+        echo '```'
+        "$relish" addresses 2>&1 || true
+        echo '```'
+    } >> "$summary"
+}
 sudo dnsmasq --interface=rbbr0 --bind-interfaces --port=0 \
     --dhcp-range=10.42.0.100,10.42.0.200,12h --dhcp-option=3,10.42.0.1 \
     --dhcp-host="${macs[0]},${ips[0]}" --dhcp-host="${macs[1]},${ips[1]}" \
@@ -120,7 +157,6 @@ now_ms() { date +%s%3N; }
 for i in 0 1 2; do boot "$i"; done
 
 result=pass
-steps=()
 start=$(date +%s)
 while [ "$(alive)" != 3 ]; do
     if [ $(( $(date +%s) - start )) -gt 900 ]; then
@@ -202,25 +238,5 @@ if [ "$result" = pass ]; then
     fi
 fi
 
-if [ "$result" != pass ]; then
-    for command in nodes addresses council events; do
-        echo "--- relish $command ---"
-        "$relish" "$command" 2>&1 || true
-    done
-    for i in 0 1 2; do
-        echo "--- node $((i + 1)) bun journal ---"
-        timeout 30 ssh -i "$work/ssh-key" -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "root@${ips[$i]}" \
-            journalctl -b -o short-monotonic --no-pager -u reliaburger.service 2>&1 \
-            | grep -e addresses -e wrapper | tail -n 80 || true
-    done
-    tail -n 40 "$work/probe.log" 2>/dev/null || true
-fi
-{
-    echo "### Failover trio: $result"
-    for step in "${steps[@]}"; do echo "- $step"; done
-    echo '```'
-    "$relish" addresses 2>&1 || true
-    echo '```'
-} >> "$summary"
+finished=true
 [ "$result" = pass ]
