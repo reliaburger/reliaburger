@@ -43,6 +43,9 @@ pub struct ProxyState {
     /// counted in KiB. A request that would take the total past it is
     /// answered 503 before its body is read (#2381).
     pub request_body_budget: Arc<Semaphore>,
+    /// Slots for reading and dropping request bodies the proxy won't
+    /// forward, [`MAX_UNREAD_BODY_DRAINS`] of them (#2961).
+    pub unread_body_drains: Arc<Semaphore>,
     /// Shared drain tracker. When Bun retires an old backend it starts a
     /// drain here; the proxy bumps that instance's in-flight count around
     /// each forwarded request so Bun waits for it to reach zero before
@@ -346,6 +349,7 @@ pub async fn bind_proxy_with_acme(
         request_body_budget: Arc::new(Semaphore::new(
             budget_units(config.request_body_budget_bytes).min(Semaphore::MAX_PERMITS),
         )),
+        unread_body_drains: Arc::new(Semaphore::new(MAX_UNREAD_BODY_DRAINS)),
         drains,
         view_lease,
         empty_pool_log: Default::default(),
@@ -1000,6 +1004,9 @@ struct StreamingBody {
     /// How long the client may send nothing.
     idle: std::time::Duration,
     progress: Arc<BodyProgress>,
+    /// [`ProxyState::unread_body_drains`], for the rest of a body the
+    /// upstream request didn't take.
+    unread_drains: Arc<Semaphore>,
     /// The prefix's share of the body budget, returned when the body ends.
     _budget: OwnedSemaphorePermit,
 }
@@ -1010,7 +1017,7 @@ impl Drop for StreamingBody {
     /// the rest, so the client hears the answer instead of a reset (#2961).
     fn drop(&mut self) {
         if let Some(rest) = self.rest.take() {
-            discard_unread_body(rest, self.idle);
+            discard_unread_body(rest, self.idle, &self.unread_drains);
         }
     }
 }
@@ -1052,7 +1059,7 @@ impl StreamingBody {
             if let Some(rest) = body.rest.take()
                 && refusal == StatusCode::PAYLOAD_TOO_LARGE
             {
-                discard_unread_body(rest, body.idle);
+                discard_unread_body(rest, body.idle, &body.unread_drains);
             }
             let error = std::io::Error::other(format!("request body refused: {refusal}"));
             Some((Err(error), body))
@@ -1083,6 +1090,7 @@ async fn read_request_body(
     max_bytes: u64,
     idle: std::time::Duration,
     budget: &Arc<Semaphore>,
+    unread_drains: &Arc<Semaphore>,
 ) -> Result<RequestBody, BodyRefusal> {
     let mut stream = body.into_data_stream();
     match buffer_request_body(&mut stream, declared_length, max_bytes, idle, budget).await {
@@ -1097,6 +1105,7 @@ async fn read_request_body(
             limit: max_bytes,
             idle,
             progress: Arc::default(),
+            unread_drains: Arc::clone(unread_drains),
             _budget: permit,
         })),
         Err(status) => {
@@ -1196,12 +1205,23 @@ async fn buffer_request_body(
 const UNREAD_BODY_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The most of a request body it won't forward that the proxy reads and
-/// drops.
-const UNREAD_BODY_LINGER_BYTES: u64 = 64 * 1024 * 1024;
+/// drops. Enough for an honest client that overshot a limit by a few MiB;
+/// a longer body is reset, as it was before #2961.
+const UNREAD_BODY_LINGER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many unread bodies a node reads and drops at once. A drain outlives
+/// its request, so neither the request permits nor the body budget count
+/// it, and a client opening many connections that each declare a huge
+/// body could otherwise leave a drain, and an open socket, behind on every
+/// one. Past the cap the body is dropped and the client reset, as before
+/// #2961; 64 covers honest overshoots on a busy node.
+const MAX_UNREAD_BODY_DRAINS: usize = 64;
 
 /// Read and drop what is left of a request body the proxy won't forward,
 /// in the background, for at most [`UNREAD_BODY_LINGER`] and
 /// [`UNREAD_BODY_LINGER_BYTES`], and no longer than `idle` between chunks.
+/// Each drain holds one of `slots` until it ends; with none free, the body
+/// is dropped at once. True if a drain started.
 ///
 /// Closing a connection with request bytes still unread makes the kernel
 /// reset it, and a client still writing its body then sees the reset
@@ -1210,14 +1230,23 @@ const UNREAD_BODY_LINGER_BYTES: u64 = 64 * 1024 * 1024;
 /// until the client has finished sending, as nginx's lingering close does.
 /// The task ends with the connection, or at the bounds, so it needs no
 /// shutdown signal of its own.
-fn discard_unread_body(mut rest: axum::body::BodyDataStream, idle: std::time::Duration) {
+fn discard_unread_body(
+    mut rest: axum::body::BodyDataStream,
+    idle: std::time::Duration,
+    slots: &Arc<Semaphore>,
+) -> bool {
     // A body dropped while the runtime shuts down has no client left to
     // read an answer, and `tokio::spawn` would panic without a runtime.
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
+        return false;
+    };
+    let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+        return false;
     };
     runtime.spawn(async move {
         use futures_util::StreamExt;
+        // Held until the drain ends, however it ends.
+        let _slot = slot;
         let drain = async {
             let mut discarded: u64 = 0;
             while discarded < UNREAD_BODY_LINGER_BYTES {
@@ -1231,6 +1260,7 @@ fn discard_unread_body(mut rest: axum::body::BodyDataStream, idle: std::time::Du
         };
         let _ = tokio::time::timeout(UNREAD_BODY_LINGER, drain).await;
     });
+    true
 }
 
 /// The upstream sent nothing for the route's idle timeout.
@@ -1429,6 +1459,7 @@ async fn do_proxy(
         body_limit,
         listener.request_body_idle,
         &state.request_body_budget,
+        &state.unread_body_drains,
     )
     .await
     {
@@ -1443,7 +1474,11 @@ async fn do_proxy(
             if let Some(unread) = unread
                 && !expects_continue
             {
-                discard_unread_body(unread, listener.request_body_idle);
+                discard_unread_body(
+                    unread,
+                    listener.request_body_idle,
+                    &state.unread_body_drains,
+                );
             }
             return status.into_response();
         }
@@ -3371,6 +3406,37 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         condition()
+    }
+
+    /// A body that stays open until its sender is dropped.
+    fn open_body() -> (
+        tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+        axum::body::BodyDataStream,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        (sender, Body::from_stream(stream).into_data_stream())
+    }
+
+    /// #2961: drains of unread bodies outlive their requests, so they count
+    /// against a node-wide cap of their own. Past it, the body is dropped
+    /// (and the client reset) instead, and every drain gives its slot back
+    /// when it ends.
+    #[tokio::test]
+    async fn unread_body_drains_stop_at_the_cap_and_give_their_slots_back() {
+        let drains = Arc::new(Semaphore::new(2));
+        let idle = std::time::Duration::from_secs(30);
+        let mut senders = Vec::new();
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            let (sender, body) = open_body();
+            senders.push(sender);
+            started.push(discard_unread_body(body, idle, &drains));
+        }
+        assert_eq!(started, [true, true, false]);
+        assert_eq!(drains.available_permits(), 0);
+        drop(senders);
+        assert!(eventually(|| drains.available_permits() == 2).await);
     }
 
     /// #2381: a body that stops arriving is answered 408 once it has been
