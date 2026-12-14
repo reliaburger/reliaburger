@@ -4279,6 +4279,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-address-layer-netns_tests-netns_failover_address_observes_who_answers_and_lists_the_nodes_macs",
+          "binary": "reliaburger",
+          "test": "address::layer::netns_tests::netns_failover_address_observes_who_answers_and_lists_the_nodes_macs",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/address/layer.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-netns-tests-container_network_accepts_its_forwarded_traffic_in_iptables",
           "binary": "reliaburger",
           "test": "grill::netns::tests::container_network_accepts_its_forwarded_traffic_in_iptables",

@@ -3176,6 +3176,10 @@ impl StateMachineInner {
                         reason: refusal.to_string(),
                     });
                 }
+                // A removal forgets ownership, as a manual delete does.
+                if let crate::address::AddressChange::Remove { name } = change.as_ref() {
+                    self.state.gitops_owned.addresses.remove(name.as_str());
+                }
             }
             RaftRequest::TestLeaseAppDelete { lease_id, app_id } => {
                 if !self
@@ -3261,11 +3265,25 @@ impl StateMachineInner {
             RaftRequest::PolicyDelete { name } => {
                 (!owned.policies.contains(name)).then(|| format!("policy {name}"))
             }
+            RaftRequest::Address(address) => match address.as_ref() {
+                crate::address::AddressChange::Declare { .. } => None,
+                crate::address::AddressChange::Remove { name } => {
+                    (!owned.addresses.contains(name.as_str())).then(|| format!("address {name}"))
+                }
+                // Grants, releases and moves are the leader's and the
+                // holder's, never a repository's.
+                _ => {
+                    return Some(CouncilResponse::Refused {
+                        reason: "a GitOps write declares or removes an address, nothing else"
+                            .into(),
+                    });
+                }
+            },
             _ => {
                 return Some(CouncilResponse::Refused {
-                    reason:
-                        "a GitOps write carries only app, namespace, permission and policy changes"
-                            .into(),
+                    reason: "a GitOps write carries only app, namespace, permission, policy \
+                             and address changes"
+                        .into(),
                 });
             }
         };
@@ -3293,6 +3311,11 @@ impl StateMachineInner {
             }
             RaftRequest::PolicySpec { name, .. } => {
                 owned.policies.insert(name.clone());
+            }
+            RaftRequest::Address(address) => {
+                if let crate::address::AddressChange::Declare { name, .. } = address.as_ref() {
+                    owned.addresses.insert(name.to_string());
+                }
             }
             _ => {}
         }
@@ -13177,6 +13200,72 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(&responses[0], CouncilResponse::Refused { .. }));
+    }
+
+    /// #2109: GitOps owns the addresses it declares, removes only those,
+    /// and can't carry a grant or a release, which only the leader makes.
+    /// A manual removal forgets ownership.
+    #[tokio::test]
+    async fn gitops_owns_the_addresses_it_declares_and_removes_only_those() {
+        use crate::address::{AddressChange, AddressPurpose, AddressSpec};
+        let declare = |name: &str, network: &str| {
+            RaftRequest::Address(Box::new(AddressChange::Declare {
+                name: name.parse().unwrap(),
+                spec: AddressSpec {
+                    network: network.parse().unwrap(),
+                    serves: AddressPurpose::Ingress,
+                },
+            }))
+        };
+        let remove = |name: &str| {
+            RaftRequest::Address(Box::new(AddressChange::Remove {
+                name: name.parse().unwrap(),
+            }))
+        };
+        let mut sm = CouncilStateMachine::new();
+        let responses = sm
+            .apply_fixture(vec![
+                normal_entry(1, 1, gitops_write(1, declare("front", "192.168.1.50/24"))),
+                normal_entry(1, 2, declare("manual", "192.168.1.60/24")),
+                normal_entry(1, 3, gitops_write(1, remove("manual"))),
+                normal_entry(
+                    1,
+                    4,
+                    gitops_write(
+                        1,
+                        RaftRequest::Address(Box::new(AddressChange::Grant {
+                            name: "front".parse().unwrap(),
+                            node: crate::meat::NodeId("n1".into()),
+                            generation: 0,
+                            at_unix_ms: 0,
+                        })),
+                    ),
+                ),
+            ])
+            .await
+            .unwrap();
+        assert!(
+            matches!(&responses[2], CouncilResponse::Refused { reason } if reason.contains("address manual")),
+            "{responses:?}"
+        );
+        assert!(
+            matches!(&responses[3], CouncilResponse::Refused { .. }),
+            "{responses:?}"
+        );
+        let state = sm.desired_state().await;
+        assert!(state.gitops_owned.addresses.contains("front"));
+        assert!(!state.gitops_owned.addresses.contains("manual"));
+        assert!(state.addresses.records.len() == 2);
+        assert_eq!(
+            state.addresses.records[&"front".parse().unwrap()].holder,
+            None
+        );
+
+        sm.apply_fixture(vec![normal_entry(1, 5, remove("front"))])
+            .await
+            .unwrap();
+        let state = sm.desired_state().await;
+        assert!(state.gitops_owned.addresses.is_empty());
     }
 
     /// A manual delete of a GitOps resource (`relish delete --force`)

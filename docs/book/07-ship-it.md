@@ -1235,6 +1235,27 @@ The diff then only removes what's in the set. A resource that's in git *and* alr
 
 What about the person at the keyboard? `relish apply` of a GitOps-owned resource goes ahead and prints `warning: app 'web' in namespace 'default' is managed by GitOps; manual changes are reverted on the next sync`. `relish delete` and `relish rollback` of one are refused with a `409` unless you pass `--force`, because the next sync would undo them anyway. Refusing the pointless change is kinder than letting it quietly bounce back thirty seconds later.
 
+### Addresses in the repository
+
+0.4.0's failover addresses ([chapter 3](03-talking-to-each-other.md)) are declared like policies, in an `[address.NAME]` table, so a repository can hold them too. They ride the same machinery: `diff_named` compares git's tables with the declared addresses in desired state (`FailoverAddresses::specs`, which leaves out one already being removed), and the ownership set gains an `addresses` field. One thing is different. An address record carries more than its table: who holds it, at which generation, when it last moved. Those belong to the leader and the holder, never to a repository, so `apply_gitops_write` lets an `AddressChange` through only when it's a `Declare` or a `Remove`:
+
+```rust
+RaftRequest::Address(address) => match address.as_ref() {
+    crate::address::AddressChange::Declare { .. } => None,
+    crate::address::AddressChange::Remove { name } => (!owned
+        .addresses
+        .contains(name.as_str()))
+    .then(|| format!("address {name}")),
+    // Grants, releases and moves are the leader's and the
+    // holder's, never a repository's.
+    _ => {
+        return Some(CouncilResponse::Refused { /* ... */ });
+    }
+},
+```
+
+`address.as_ref()` turns the `Box<AddressChange>` into a plain `&AddressChange` so the inner `match` can look at the variant without moving it out of the box. Declaring an address that already exists with the same network changes nothing but the ownership, so an adopt is as harmless here as it is for an app. A `Remove` of a held address doesn't take it away at once: the holder drains and gives it up first, and the record goes when the release commits. A manual `relish addresses remove` forgets the ownership in the same handler, as a manual delete does.
+
 ### An empty tree is a mistake until it says otherwise
 
 Ownership stopped GitOps deleting what it never wrote. It didn't stop it deleting everything it *did* write. The sync already failed closed on the neighbouring mistakes, each because it had once caused exactly this wipe: a missing `path` (a failed `git ls-tree`), a file that doesn't parse, a blob that can't be read. One shape was left (#2467). Rename the files to `.yaml`, move them to a sibling directory, or merge badly, and `apps/` holds only a `README.md`. `ls-tree` succeeds, lists no `.toml`, the empty map parses as an empty config, validation passes, and the diff removes every owned app. The runner then records the commit as applied.

@@ -2286,7 +2286,8 @@ know, naming both, and that's all the compatibility code there is.
 ### What goes in, and what's said to be left out
 
 The export holds apps, scheduled jobs, namespaces with their quotas,
-permissions and policies. Apps are grouped by namespace, one directory each,
+permissions, policies and, from 0.4.0, failover addresses (`[address.NAME]`,
+without who holds them, which is the new cluster's to decide). Apps are grouped by namespace, one directory each,
 because two namespaces may both have a `web`, and one TOML file can only hold
 one `[app.web]`. Jobs get a file of their own because `relish apply` refuses
 a manifest with both policies and jobs. Each app is written as it was

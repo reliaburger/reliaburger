@@ -27,10 +27,10 @@ use crate::address::holder::{Granted, Holder, HolderAction, HolderEvent};
 use crate::address::layer::{
     AddressLayer, InterfaceAddress, LayerError, ProbeOutcome, add_until, pick_interface,
 };
-use crate::address::types::{ReleaseOutcome, ReleaseRequest};
+use crate::address::types::{AddressObservation, ReleaseOutcome, ReleaseRequest};
 use crate::address::{
-    AddressName, AddressNetwork, HANDOVER_DRAIN, HolderReport, RENEW_EVERY, ReleaseReason,
-    RenewAnswer, RenewRequest,
+    AddressName, AddressNetwork, HANDOVER_DRAIN, HolderReport, OBSERVE_EVERY, RENEW_EVERY,
+    ReleaseReason, RenewAnswer, RenewRequest,
 };
 use crate::council::{CouncilNode, CouncilResponse, RaftRequest};
 use crate::meat::NodeId;
@@ -186,6 +186,139 @@ impl LeaderLink for HttpLeaderLink {
     }
 }
 
+/// An agent loop turn that has run this long counts as a stall, which the
+/// node reports to the leader (#2109). Ten times the loop's
+/// one-second turn budget: slow turns of a second or two happen on a busy
+/// node and shouldn't move an address, a loop wedged for ten seconds has
+/// stopped following the cluster.
+pub const STALLED_LOOP_UNREADY: Duration = Duration::from_secs(10);
+
+/// A stall check for [`HolderSettings::stalled`]: the reason, while
+/// the agent loop's turn in progress has run longer than `after`.
+pub fn stalled_loop_check(
+    heartbeat: Arc<crate::bun::loop_watchdog::LoopHeartbeat>,
+    after: Duration,
+) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+    Arc::new(move || {
+        let turn = heartbeat.current()?;
+        let ran = Duration::from_millis(heartbeat.now_ms().saturating_sub(turn.started_ms));
+        if ran <= after {
+            return None;
+        }
+        let what = match turn.detail {
+            Some(detail) => format!("{} ({detail})", turn.branch.label()),
+            None => turn.branch.label().to_string(),
+        };
+        Some(format!(
+            "the agent loop has been stuck in {what} for {} s",
+            ran.as_secs()
+        ))
+    })
+}
+
+/// Run `call` on `layer` off the async threads, giving up after `timeout`.
+async fn run_blocking<A: AddressLayer, T: Send + 'static>(
+    layer: Arc<A>,
+    timeout: Duration,
+    call: impl FnOnce(&A) -> Result<T, LayerError> + Send + 'static,
+) -> Result<T, LayerError> {
+    let task = tokio::task::spawn_blocking(move || call(&layer));
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(LayerError::Unsupported(format!(
+            "the blocking call failed: {error}"
+        ))),
+        Err(_) => Err(LayerError::Unsupported(format!(
+            "no answer within {timeout:?}"
+        ))),
+    }
+}
+
+/// One observation: this node's MACs, and for each target who answered a
+/// probe (when the node has an interface on its segment) and whether its
+/// ingress answered a plain HTTP request.
+async fn observe<A: AddressLayer>(
+    layer: Arc<A>,
+    targets: Vec<(AddressNetwork, Option<String>)>,
+    http_port: Option<u16>,
+    timeout: Duration,
+) -> Observed {
+    let macs = run_blocking(Arc::clone(&layer), timeout, |layer| layer.macs())
+        .await
+        .unwrap_or_else(|error| {
+            crate::diag!("addresses: could not list this node's MACs: {error}");
+            Vec::new()
+        });
+    let mut observed = Vec::new();
+    for (network, interface) in targets {
+        // Stamped before the probe and the HTTP check, which take seconds:
+        // the leader compares it with when the holder took the address.
+        let at_unix_ms = now_unix_ms();
+        let (probed, answered_by) = match interface {
+            Some(interface) => {
+                match run_blocking(Arc::clone(&layer), timeout, move |layer| {
+                    layer.observe(&network, &interface)
+                })
+                .await
+                {
+                    Ok(macs) => (true, macs.iter().map(|mac| mac.to_lowercase()).collect()),
+                    Err(error) => {
+                        crate::diag!("addresses: could not probe {network}: {error}");
+                        (false, Vec::new())
+                    }
+                }
+            }
+            None => (false, Vec::new()),
+        };
+        let unreachable = match http_port {
+            Some(port) => ingress_unreachable(network.address, port, REACH_TIMEOUT).await,
+            None => None,
+        };
+        observed.push(AddressObservation {
+            address: network.address,
+            answered_by,
+            probed,
+            checked_http: http_port.is_some(),
+            unreachable,
+            at_unix_ms,
+        });
+    }
+    Observed { macs, observed }
+}
+
+/// Why a plain HTTP request to `address:port` got no HTTP answer within
+/// `timeout`, or `None` when it got one: any status counts, a 404 for an
+/// unknown host among them, since only the holder's Wrapper answers there.
+pub async fn ingress_unreachable(
+    address: std::net::IpAddr,
+    port: u16,
+    timeout: Duration,
+) -> Option<String> {
+    let client = match crate::http_client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return Some(format!("no HTTP client: {error}")),
+    };
+    let url = format!("http://{}/", std::net::SocketAddr::new(address, port));
+    match client.get(url).send().await {
+        Ok(_) => None,
+        Err(error) => {
+            let mut detail = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                detail.push_str(": ");
+                detail.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            Some(detail)
+        }
+    }
+}
+
 /// What the holder loop needs to know about its node.
 #[derive(Clone)]
 pub struct HolderSettings {
@@ -197,12 +330,24 @@ pub struct HolderSettings {
     pub cannot_hold: Option<String>,
     /// Why the ingress isn't ready now, or `None` when it is.
     pub unready: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Why the agent loop counts as stalled now, or `None`. Reported to the
+    /// leader, never a reason to give an address up unasked.
+    pub stalled: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     /// How many ingress requests are in flight, for the handover drain.
     pub in_flight: Arc<dyn Fn() -> usize + Send + Sync>,
     /// How long the handover drain waits at most.
     pub drain: Duration,
+    /// The ingress's switch for ending kept-alive connections, turned on
+    /// while a handover drains.
+    pub connection_drain: Option<crate::sesame::connection::ConnectionDrain>,
     /// How long one call on the address layer (`ip`, a probe) may take.
     pub layer_timeout: Duration,
+    /// How often the node probes the declared addresses it doesn't hold
+    /// and checks their ingress answers.
+    pub observe_every: Duration,
+    /// The ingress's plain HTTP port, for the reachability check; `None`
+    /// skips it.
+    pub ingress_http_port: Option<u16>,
     /// Where the declared addresses go, for the perimeter firewall.
     pub declared: Option<Arc<watch::Sender<std::collections::BTreeSet<std::net::IpAddr>>>>,
 }
@@ -216,12 +361,27 @@ impl HolderSettings {
             address_interface: None,
             cannot_hold: None,
             unready: Arc::new(|| None),
+            stalled: Arc::new(|| None),
             in_flight: Arc::new(|| 0),
             drain: HANDOVER_DRAIN,
+            connection_drain: None,
             layer_timeout: LAYER_TIMEOUT,
+            observe_every: OBSERVE_EVERY,
+            ingress_http_port: None,
             declared: None,
         }
     }
+}
+
+/// How long the reachability check's HTTP request may take.
+const REACH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What the last observation found: this node's hardware addresses, and
+/// what it saw of each declared address it doesn't hold.
+#[derive(Debug, Clone, Default)]
+struct Observed {
+    macs: Vec<String>,
+    observed: Vec<AddressObservation>,
 }
 
 /// One address on this node.
@@ -241,6 +401,13 @@ pub struct HolderTask<L: LeaderLink, A: AddressLayer> {
     declared: Vec<AddressNetwork>,
     /// Set once Bun is going away: report unready, take nothing new.
     leaving: Option<ReleaseReason>,
+    /// The last observation, written by its own task so a slow probe or
+    /// HTTP request never holds up a renewal.
+    observed: Arc<watch::Sender<Observed>>,
+    /// When the next observation is due.
+    next_observation: Instant,
+    /// The observation in progress, if one is.
+    observing: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
@@ -253,6 +420,9 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
             slots: BTreeMap::new(),
             declared: Vec::new(),
             leaving: None,
+            observed: Arc::new(watch::Sender::new(Observed::default())),
+            next_observation: Instant::now(),
+            observing: None,
         }
     }
 
@@ -281,7 +451,20 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
             Some(reason) => Some(format!("leaving: {reason}")),
             None => (self.settings.unready)(),
         };
+        let Observed { macs, observed } = self.observed.borrow().clone();
+        // An address this node has taken since is no longer one to observe.
+        let observed = observed
+            .into_iter()
+            .filter(|seen| {
+                !self
+                    .slots
+                    .values()
+                    .any(|slot| slot.network.address == seen.address)
+            })
+            .collect();
         HolderReport {
+            macs,
+            observed,
             unready,
             cannot_hold: self.settings.cannot_hold.clone(),
             interfaces: interfaces
@@ -294,6 +477,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 .collect(),
             interface_named: self.settings.address_interface.is_some(),
             upgrading: matches!(self.leaving, Some(ReleaseReason::Upgrading)),
+            stalled: (self.settings.stalled)(),
         }
     }
 
@@ -352,6 +536,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
         }
         self.announce_again().await;
         self.sweep().await;
+        self.observe_when_due(&interfaces);
         self.slots
             .retain(|_, slot| slot.holder.state() != &crate::address::holder::HolderState::Idle);
     }
@@ -534,9 +719,21 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 None
             }
             HolderAction::Drain => {
+                // Clients holding a kept-alive connection reconnect, and
+                // so reach the next holder, instead of sending their next
+                // request to an address this node is about to let go.
+                if let Some(drain) = &self.settings.connection_drain {
+                    drain.start(network.address);
+                }
                 let deadline = Instant::now() + self.settings.drain;
                 while (self.settings.in_flight)() > 0 && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                // The address comes off next, so nothing new reaches this
+                // node through it: connections to the node's own address
+                // may be kept alive again.
+                if let Some(drain) = &self.settings.connection_drain {
+                    drain.stop(network.address);
                 }
                 None
             }
@@ -594,6 +791,50 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
         }
     }
 
+    /// Start an observation if one is due and none is running: probe each
+    /// declared address this node doesn't hold, and send its ingress a
+    /// plain HTTP request (#2109). It runs as a task of its own; the next
+    /// renewal reports what it found.
+    fn observe_when_due(&mut self, interfaces: &[InterfaceAddress]) {
+        let now = Instant::now();
+        if self.declared.is_empty()
+            || now < self.next_observation
+            || self
+                .observing
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        self.next_observation = now + self.settings.observe_every;
+        let targets: Vec<(AddressNetwork, Option<String>)> = self
+            .declared
+            .iter()
+            .filter(|network| {
+                !self
+                    .slots
+                    .values()
+                    .any(|slot| slot.network.address == network.address)
+            })
+            .map(|network| {
+                let interface = pick_interface(
+                    interfaces,
+                    network,
+                    self.settings.address_interface.as_deref(),
+                );
+                (*network, interface)
+            })
+            .collect();
+        let layer = Arc::clone(&self.layer);
+        let timeout = self.settings.layer_timeout;
+        let http_port = self.settings.ingress_http_port;
+        let observed = Arc::clone(&self.observed);
+        self.observing = Some(tokio::spawn(async move {
+            let found = observe(layer, targets, http_port, timeout).await;
+            observed.send_replace(found);
+        }));
+    }
+
     /// Run `call` on the layer off the async threads, giving up after the
     /// layer timeout: a hung `ip` or packet socket must not stall the loop
     /// that keeps the leases. A call that times out keeps running on its
@@ -602,18 +843,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
         &self,
         call: impl FnOnce(&A) -> Result<T, LayerError> + Send + 'static,
     ) -> Result<T, LayerError> {
-        let layer = Arc::clone(&self.layer);
-        let task = tokio::task::spawn_blocking(move || call(&layer));
-        match tokio::time::timeout(self.settings.layer_timeout, task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(LayerError::Unsupported(format!(
-                "the blocking call failed: {error}"
-            ))),
-            Err(_) => Err(LayerError::Unsupported(format!(
-                "no answer within {:?}",
-                self.settings.layer_timeout
-            ))),
-        }
+        run_blocking(Arc::clone(&self.layer), self.settings.layer_timeout, call).await
     }
 
     /// Remove any declared address on an interface that this node doesn't
@@ -1080,6 +1310,213 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(holder_of(&leader), None);
+    }
+
+    /// #2109: while a handover drains, the ingress ends kept-alive
+    /// connections, so clients reconnect to the next holder; once the
+    /// address is gone, the node keeps connections alive again.
+    #[tokio::test]
+    async fn a_handover_ends_kept_alive_connections_while_it_drains() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let drain = crate::sesame::connection::ConnectionDrain::new();
+        // A client holding an idle keep-alive to the address, and nothing
+        // in flight: the review found the drain then turned on and off with
+        // no await between, and the connection never saw it.
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::spawn(crate::sesame::connection::serve_http_connection_with_drain(
+            server,
+            axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+            crate::sesame::connection::ConnectionTimeouts::PRODUCTION,
+            None,
+            Some(drain.watch(front().address)),
+            CancellationToken::new(),
+        ));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: front\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = [0u8; 512];
+        assert!(client.read(&mut answer).await.unwrap() > 0);
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        settings.drain = Duration::from_millis(200);
+        settings.connection_drain = Some(drain.clone());
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        task.round().await;
+        assert_eq!(drain.drains_started(front().address), 0);
+        task.leave_all(ReleaseReason::Stopping).await;
+        assert_eq!(drain.drains_started(front().address), 1);
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("the idle keep-alive outlived the handover");
+        assert!(closed.is_ok());
+    }
+
+    /// #2109: an agent loop wedged in one turn has stopped following the
+    /// cluster, which the node reports as a stall. A turn within the limit,
+    /// or no turn at all, isn't one.
+    #[test]
+    fn a_turn_stuck_past_the_limit_counts_as_a_stall() {
+        let heartbeat = Arc::new(crate::bun::loop_watchdog::LoopHeartbeat::new());
+        let check = stalled_loop_check(Arc::clone(&heartbeat), Duration::from_millis(50));
+        assert_eq!(check(), None, "unready with no turn in progress");
+        heartbeat.begin(crate::bun::loop_meter::LoopBranch::Command, Some("deploy"));
+        assert_eq!(check(), None, "unready as soon as a turn began");
+        std::thread::sleep(Duration::from_millis(80));
+        let detail = check().expect("a stalled turn left the ingress ready");
+        assert!(detail.contains("agent loop"), "{detail}");
+        assert!(detail.contains("deploy"), "{detail}");
+        heartbeat.finish();
+        assert_eq!(check(), None, "still unready after the turn finished");
+    }
+
+    /// #2109 review: a stalled agent loop doesn't make the holder give its
+    /// address up by itself, since its Wrapper still serves and it may be
+    /// the only node that can hold it. It tells the leader, which moves the
+    /// address if another node can take it.
+    #[tokio::test]
+    async fn a_holder_whose_agent_loop_stalls_reports_it_and_keeps_the_address() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        settings.stalled = Arc::new(|| Some("the agent loop has been stuck for 12 s".into()));
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        task.round().await;
+        task.round().await;
+        let report = last_report(&leader);
+        assert!(report.stalled.is_some(), "the stall wasn't reported");
+        assert!(report.unready.is_none(), "a stall made the ingress unready");
+        assert!(
+            layer.is_present(front().address),
+            "the holder gave the address up"
+        );
+        assert_eq!(holder_of(&leader), Some(NodeId("n1".into())));
+    }
+
+    /// The last report the fake leader heard.
+    fn last_report(leader: &FakeLeader) -> HolderReport {
+        leader.reports.lock().unwrap().last().cloned().unwrap()
+    }
+
+    /// #2109: a node that doesn't hold an address probes it every so often
+    /// and reports every hardware address that answered, with its own, so
+    /// the leader can tell the holder's answers from another device's. It
+    /// never takes the address for it. The holder doesn't observe its own.
+    #[tokio::test]
+    async fn a_node_reports_who_answers_for_an_address_it_does_not_hold() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        layer.set_answers(front().address, &["52:54:00:00:00:01", "AA:BB:CC:DD:EE:FF"]);
+        layer.set_macs(&["52:54:00:00:00:02"]);
+        let mut settings = HolderSettings::new(NodeId("n2".into()));
+        settings.observe_every = Duration::from_millis(50);
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            task.round().await;
+            let report = last_report(&leader);
+            if !report.observed.is_empty() {
+                break report;
+            }
+            assert!(Instant::now() < deadline, "no observation reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(report.macs, ["52:54:00:00:00:02"]);
+        let seen = &report.observed[0];
+        assert_eq!(seen.address, front().address);
+        assert!(seen.probed);
+        assert_eq!(
+            seen.answered_by,
+            ["52:54:00:00:00:01", "aa:bb:cc:dd:ee:ff"],
+            "MACs aren't lowercased"
+        );
+        assert!(
+            !layer
+                .calls()
+                .iter()
+                .any(|call| matches!(call, LayerCall::Add(..))),
+            "a non-holder added the address"
+        );
+
+        // The holder probes only when it takes the address.
+        let holder_layer = Arc::new(RecordingLayer::new(lan()));
+        holder_layer.set_macs(&["52:54:00:00:00:01"]);
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        settings.observe_every = Duration::from_millis(50);
+        let mut holder = HolderTask::new(settings, Arc::clone(&leader), holder_layer);
+        for _ in 0..5 {
+            holder.round().await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        holder.round().await;
+        let report = last_report(&leader);
+        assert!(report.observed.is_empty(), "{:?}", report.observed);
+        assert_eq!(report.macs, ["52:54:00:00:00:01"]);
+    }
+
+    /// #2109 review: an observation is stamped before its probe and HTTP
+    /// check, not after them, so a check that took seconds isn't dated
+    /// after a move it ran before.
+    #[tokio::test]
+    async fn an_observation_is_stamped_before_its_probe() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        layer.set_probe_delay(Duration::from_millis(600));
+        let mut settings = HolderSettings::new(NodeId("n2".into()));
+        settings.observe_every = Duration::from_millis(50);
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        let before = now_unix_ms();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            task.round().await;
+            let report = last_report(&leader);
+            if !report.observed.is_empty() {
+                break report;
+            }
+            assert!(Instant::now() < deadline, "no observation reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let stamped = report.observed[0].at_unix_ms;
+        assert!(
+            stamped < before + 400,
+            "stamped {} ms after the round began, after its 600 ms probe",
+            stamped - before
+        );
+    }
+
+    /// #2109: the reachability check counts any HTTP answer, a 404 for an
+    /// unknown host among them, and names why there was none.
+    #[tokio::test]
+    async fn the_reachability_check_counts_any_http_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            ingress_unreachable(local, port, Duration::from_secs(5)).await,
+            None
+        );
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(
+            ingress_unreachable(local, closed, Duration::from_secs(5))
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

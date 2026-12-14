@@ -229,6 +229,9 @@ pub(super) async fn address_move_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    if let Some(refused) = refuse_agent(auth.as_deref(), "move") {
+        return refused;
+    }
     if let Err(resp) = authorize_cluster_admin(&state, auth.as_deref()).await {
         return resp;
     }
@@ -260,6 +263,9 @@ pub(super) async fn address_delete_handler(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(refused) = refuse_agent(auth.as_deref(), "remove") {
+        return refused;
+    }
     if let Err(resp) = authorize_cluster_admin(&state, auth.as_deref()).await {
         return resp;
     }
@@ -281,6 +287,23 @@ pub(super) async fn address_delete_handler(
         AddressChange::Remove { name },
     )
     .await
+}
+
+/// An agent token's move or removal, refused with the command its human
+/// runs instead (maintainer, 13 December 2026). An address is the cluster's
+/// front door, a platform change: agent proposals cover apps in one
+/// namespace, and a person does the rest.
+fn refuse_agent(auth: Option<&crate::sesame::auth::AuthContext>, verb: &str) -> Option<Response> {
+    let auth = auth?;
+    (auth.kind == crate::sesame::types::TokenKind::Agent).then(|| {
+        refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "an agent token can't {verb} a failover address: it's the cluster's front door, \
+                 so a person does it. Draft `relish addresses {verb} NAME` for your human to run"
+            ),
+        )
+    })
 }
 
 async fn write_admin_change(

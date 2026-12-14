@@ -30,6 +30,10 @@ pub struct Contact {
 /// with each failure in a row, up to [`MAX_FAILURE_BACKOFF`].
 pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 
+/// How long after its last reported stall a node isn't offered an
+/// address, so nodes that keep stalling don't toss one back and forth.
+pub const STALL_COOLDOWN: Duration = Duration::from_secs(300);
+
 /// The longest a node waits after failing to take an address.
 pub const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(300);
 
@@ -51,6 +55,8 @@ pub struct AddressContacts {
     /// (a probe or `ip` that failed). Each waits before it's offered one
     /// again, longer each time, so a healthy node gets the address.
     failures: BTreeMap<NodeId, Failures>,
+    /// When each node last reported its agent loop stalled.
+    stalls: BTreeMap<NodeId, Instant>,
 }
 
 impl AddressContacts {
@@ -77,6 +83,9 @@ impl AddressContacts {
 
     /// Record a renewal answered at `now`.
     pub fn record(&mut self, node: NodeId, report: HolderReport, now: Instant) {
+        if report.stalled.is_some() {
+            self.stalls.insert(node.clone(), now);
+        }
         self.nodes.insert(
             node,
             Contact {
@@ -115,6 +124,15 @@ impl AddressContacts {
     /// Why `node` isn't offered an address yet, if it failed to take one
     /// recently.
     pub fn backing_off(&self, node: &NodeId, now: Instant) -> Option<String> {
+        if let Some(stalled) = self.stalls.get(node) {
+            let until = *stalled + STALL_COOLDOWN;
+            if now < until {
+                return Some(format!(
+                    "its agent loop stalled; offered an address again in {} s",
+                    until.saturating_duration_since(now).as_secs().max(1)
+                ));
+            }
+        }
         let failures = self.failures.get(node)?;
         let wait = FAILURE_BACKOFF
             .saturating_mul(1u32 << failures.count.saturating_sub(1).min(16))

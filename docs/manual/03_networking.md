@@ -565,6 +565,19 @@ uses it, the node about to take it hears that device answer its probe, gives
 the address back, and `relish wtf` names the device's MAC. The cluster doesn't
 fight a device for an address; it tries again every 30 seconds.
 
+A device can also take the address after a node holds it. So every 30
+seconds each other ingress node on the segment probes the address, the same
+probe the holder ran, and the leader compares the hardware addresses that
+answered with the holder's own: any other is an `address-intruder` in
+`relish wtf` (for 30 seconds after a move, another cluster node's answer is
+the move settling, not an intruder), naming the device and the node that heard it. Each of those
+nodes also sends the address a plain HTTP request on the ingress port, and
+expects any answer, a 404 included. When none of them gets one, and at
+least two checked, `relish wtf` reports `address-unreachable` as critical;
+when only some don't, or the one node that checks doesn't, it's a warning: the holder renews with the leader but the address isn't arriving, on a
+network that ignores gratuitous ARP, say, or a node whose cluster traffic
+takes another network than its clients.
+
 Which nodes can hold it: a Linux node running Bun as root, with `[ingress]`
 enabled and an address of its own on the segment (`192.168.1.11/24`, say).
 When the interface can't be found that way, name it:
@@ -581,9 +594,17 @@ What happens when things go wrong:
 |---|---|---|
 | The holder is switched off | The leader waits out its lease, then grants the address to another node, which announces it | about 8 to 10 s |
 | The holder was also the leader | A new leader is elected, waits the full lease from its election, then grants it | about 10 s |
-| Bun stops, upgrades or reboots | The holder drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
-| The holder's ingress stops serving | As a stop | 2 to 3 s |
-| Another device takes the address | `relish wtf` goes critical and names its MAC | it doesn't move |
+| Bun stops, upgrades or reboots | The holder closes kept-alive connections, drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
+| The holder's ingress stops serving: its view of the cluster lapses | As a stop | 2 to 3 s |
+| The holder's agent loop is stuck in one turn for 10 s | Its Wrapper still serves, so the leader moves the address only when another node can take it, and offers the stuck node no address for 5 minutes | 2 to 3 s, or it stays |
+| Another device takes the address | The other nodes' probes hear it; `relish wtf` goes critical and names its MAC | it doesn't move |
+
+During a graceful handover the holder ends the connections clients keep
+open to that address between requests (connections to its other addresses,
+and to the node's own, stay): an HTTP/1 answer carries `Connection: close`, and an
+HTTP/2 connection gets `GOAWAY`. Clients then open a new connection for their
+next request, which reaches the next holder, instead of sending it down one
+the old holder is about to let go. Requests already in flight finish.
 
 A graceful handover takes 2 to 3 seconds: the leader grants the address on
 at its next pass, the next holder hears of it at its next renewal and probes
@@ -599,6 +620,10 @@ hand, say before maintenance:
 relish addresses move front --to wyse-2
 relish addresses remove front   # its holder gives it up first
 ```
+
+Moving or removing an address is for a person: an agent's token is refused,
+whatever its role, and gets the command to hand to you instead. Agent
+proposals cover changes to apps; the front door isn't one.
 
 The address answers on the ingress ports and nothing else: the perimeter
 drops everything else sent to it, the API and DNS included, from anyone. A

@@ -1655,6 +1655,8 @@ mod late_publication_tests;
 mod permission_tests;
 
 #[cfg(test)]
+mod address_tests;
+#[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
 mod env_tests;

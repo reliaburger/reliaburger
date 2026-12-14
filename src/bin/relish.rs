@@ -1756,9 +1756,9 @@ enum ClusterAction {
         #[arg(required = true, value_parser = parse_machine)]
         machines: Vec<(String, std::net::IpAddr)>,
     },
-    /// Write the cluster's apps, scheduled jobs, namespaces, permissions
-    /// and policies as `relish apply` TOML, to carry them to a fresh
-    /// cluster. Changes nothing on the cluster, and says what it left out.
+    /// Write the cluster's apps, scheduled jobs, namespaces, permissions,
+    /// policies and failover addresses as `relish apply` TOML, to carry
+    /// them to a fresh cluster. Changes nothing on the cluster, and says what it left out.
     ///
     /// It needs an Admin token for the whole cluster, and a cluster: a
     /// standalone node has nothing to export. To carry secrets, make a key

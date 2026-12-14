@@ -77,3 +77,7 @@ pub const HANDOVER_DRAIN: Duration = Duration::from_secs(5);
 
 /// The most addresses a cluster may declare.
 pub const MAX_ADDRESSES: usize = 8;
+
+/// How often a node probes the declared addresses it doesn't hold, and
+/// checks that their ingress answers (#2109).
+pub const OBSERVE_EVERY: Duration = Duration::from_secs(30);

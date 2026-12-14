@@ -239,6 +239,9 @@ pub struct BoundProxy {
     state: Arc<ProxyState>,
     /// `max_connections`: the permits `state.connection_limit` started with.
     request_capacity: usize,
+    /// Ends kept-alive connections during a failover address's handover
+    /// (#2109).
+    drain: crate::sesame::connection::ConnectionDrain,
     shutdown: CancellationToken,
 }
 
@@ -404,6 +407,7 @@ pub async fn bind_proxy_with_acme(
         )),
         connection_timeouts: ConnectionTimeouts::PRODUCTION,
         request_capacity: state.connection_limit.available_permits(),
+        drain: crate::sesame::connection::ConnectionDrain::new(),
         state,
         shutdown,
     })
@@ -472,6 +476,12 @@ impl BoundProxy {
         Arc::new(move || capacity.saturating_sub(limit.available_permits()))
     }
 
+    /// The switch that ends this proxy's kept-alive connections, so clients
+    /// reconnect while a failover address is handed over (#2109).
+    pub fn connection_drain(&self) -> crate::sesame::connection::ConnectionDrain {
+        self.drain.clone()
+    }
+
     /// Serve both listeners until the shutdown token fires.
     pub async fn serve(self) -> Result<(), WrapperError> {
         // The two listeners share one handler but tag requests with the
@@ -500,12 +510,14 @@ impl BoundProxy {
 
         let plain_connections = Arc::clone(&self.open_connections);
         let http_router_v6 = http_router.clone();
+        let drain = self.drain.clone();
         let http = async {
-            crate::sesame::connection::serve_router_plain_capped(
+            crate::sesame::connection::serve_router_plain_draining(
                 self.http_listener,
                 http_router,
                 self.connection_timeouts,
                 plain_connections,
+                &drain,
                 self.shutdown.clone(),
             )
             .await;
@@ -514,11 +526,12 @@ impl BoundProxy {
         let plain_connections_v6 = Arc::clone(&self.open_connections);
         let http_v6 = async {
             if let Some(listener) = self.http_listener_v6 {
-                crate::sesame::connection::serve_router_plain_capped(
+                crate::sesame::connection::serve_router_plain_draining(
                     listener,
                     http_router_v6,
                     self.connection_timeouts,
                     plain_connections_v6,
+                    &drain,
                     self.shutdown.clone(),
                 )
                 .await;
@@ -539,10 +552,14 @@ impl BoundProxy {
                 ..self.connection_timeouts
             };
             let shutdown = self.shutdown.clone();
+            let drain = self.drain.clone();
             async move {
                 match listener {
                     Some(listener) => {
-                        serve_tls(listener, acceptor, router, admission, timeouts, shutdown).await
+                        serve_tls(
+                            listener, acceptor, router, admission, timeouts, &drain, shutdown,
+                        )
+                        .await
                     }
                     None => Ok(()),
                 }
@@ -562,6 +579,7 @@ impl BoundProxy {
                 tls_handshake: self.handshake_timeout,
                 ..self.connection_timeouts
             },
+            &self.drain,
             self.shutdown.clone(),
         );
 
@@ -666,6 +684,7 @@ async fn serve_tls(
     router: axum::Router,
     admission: TlsAdmission,
     timeouts: ConnectionTimeouts,
+    drain: &crate::sesame::connection::ConnectionDrain,
     shutdown: CancellationToken,
 ) -> Result<(), WrapperError> {
     loop {
@@ -701,6 +720,7 @@ async fn serve_tls(
                     .layer(axum::Extension(axum::extract::ConnectInfo(remote)));
                 let acceptor = acceptor.clone();
                 let connection_shutdown = shutdown.clone();
+                let drain = tcp.local_addr().ok().map(|local| drain.watch(local.ip()));
                 tokio::spawn(async move {
                     let _connection_permit = connection_permit;
                     // Hold the handshake slots only until the handshake
@@ -717,14 +737,16 @@ async fn serve_tls(
                         _ => return,
                     };
                     use crate::sesame::connection::{
-                        LifetimeLimitedIo, MAX_TLS_CONNECTION_LIFETIME, serve_http_connection,
+                        LifetimeLimitedIo, MAX_TLS_CONNECTION_LIFETIME,
+                        serve_http_connection_with_drain,
                     };
                     let tls_stream = LifetimeLimitedIo::new(tls_stream, MAX_TLS_CONNECTION_LIFETIME);
-                    serve_http_connection(
+                    serve_http_connection_with_drain(
                         tls_stream,
                         router,
                         timeouts,
                         Some(MAX_TLS_CONNECTION_LIFETIME),
+                        drain,
                         connection_shutdown,
                     )
                     .await;
@@ -1930,6 +1952,61 @@ mod tests {
         tokio::net::TcpStream::connect(("::1", https_port))
             .await
             .unwrap();
+        shutdown.cancel();
+    }
+
+    /// #2109: the handover's drain reaches the ingress listeners: a client's
+    /// kept-alive connection closes, so its next request opens a new one,
+    /// which reaches the address's next holder.
+    #[tokio::test]
+    async fn draining_closes_the_ingress_kept_alive_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::new(RwLock::new(RoutingTable::new())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let drain = bound.connection_drain();
+        let http_port = bound.http_addr.port();
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: nobody.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = vec![0u8; 4096];
+        let read = client.read(&mut answer).await.unwrap();
+        assert!(read > 0);
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client.read(&mut byte)
+            )
+            .await
+            .is_err(),
+            "closed before draining started"
+        );
+        drain.start("127.0.0.1".parse().unwrap());
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("still open while draining");
+        assert!(closed.is_ok());
         shutdown.cancel();
     }
 

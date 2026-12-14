@@ -214,6 +214,8 @@ mod tests {
                     move_requested: None,
                     eligible: vec![NodeId("wyse-2".into()), NodeId("wyse-3".into())],
                     unheld: None,
+                    intruders: Vec::new(),
+                    reachability: Vec::new(),
                 },
                 AddressStatus {
                     name: "front6".parse().unwrap(),
@@ -242,6 +244,8 @@ mod tests {
                         "another device (aa:bb:cc:dd:ee:ff) answers for it; trying again shortly"
                             .into(),
                     ),
+                    intruders: Vec::new(),
+                    reachability: Vec::new(),
                 },
             ],
         }
