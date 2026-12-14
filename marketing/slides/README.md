@@ -1,0 +1,115 @@
+# Slides
+
+A small generator for Reliaburger talks. A deck is one text file; the result is
+one web page that looks like reliaburger.com: paper, ink, one rust accent, the
+`r/` mark, mono labels.
+
+- **A click anywhere moves forward.** Arrow keys, space and Page Up/Down work
+  too; `back` (bottom left), ← or a swipe right goes back.
+- **A click on a command copies it**, and the slide stays where it is.
+- **Things react when you point at them**: cards lift, table rows light up,
+  Gravy the capybara wobbles on twos, like the stop-motion film.
+- `N` shows the speaker notes, `F` goes full screen, the address keeps the
+  slide number (`#7`), and printing gives one slide a page.
+- Held upright on a phone, a slide restacks and scrolls.
+
+## Build
+
+```sh
+python3 marketing/slides/build.py        # every deck, and the timeline
+sh marketing/slides/tools/pdf.sh         # a PDF beside each deck (needs Chrome)
+```
+
+Python's standard library only. `decks/<name>/deck.md` becomes
+`docs/website/assets/media/<name>/index.html`, the pictures in `gravy/` and
+`assets/` are copied to `docs/website/assets/media/_shared/`, and
+`docs/website/media/index.html` (reliaburger.com/media) is rewritten from the
+decks' headers plus `timeline.md`. The generated files are committed: the site
+has no build step. Decks sit under `assets/` because they aren't site pages (no
+masthead, no Markdown copy); the timeline is one, so run `make agent-docs`
+after it changes.
+
+## A deck
+
+Slides are separated by a line holding only `---`. The text before the first
+`---` is the deck's header:
+
+```
+title: Zero to hero with Claude: a Reliaburger workshop
+description: One sentence for search engines and agents.
+footer: reliaburger.com · Zero to hero with Claude
+date: 2026-12-14
+kind: workshop            (workshop, keynote or talk)
+event: LLMday Montevideo
+speaker: Mark Pawlikowski
+youtube: https://youtu.be/...
+```
+
+`date`, `kind`, `event`, `speaker` and `youtube` feed the timeline.
+
+A slide starts with its options, one per line, then its content:
+
+| Option | What it does |
+|---|---|
+| `@layout title` | `title`, `plain` (the default), `statement`, `calories`, `step`, `outro` |
+| `@section Hands on` | The label top right |
+| `@kicker 01 / What it is` | The small rust line above the heading |
+| `@step 3/11` | Instead of a kicker: "Step 3 of 11" with progress pips |
+| `@dark` | Ink background |
+| `@gravy peek: Say "this computer".` | Gravy in that pose, with a speech bubble (the text is optional) |
+| `@gravy-class small` | `small`, `wide` (for the lying-down poses) or `left` |
+| `@notes ...` | Speaker notes; several `@notes` lines are joined |
+
+Content is a small Markdown:
+
+- `# `, `## `, `### ` headings; paragraphs; `- ` lists; `**bold**`, `*italic*`,
+  `` `code` `` and `[links](https://...)`.
+- A ` ```sh ` block is a terminal: every line is its own copy button, a line
+  starting with `#` is a comment, and a line ending in `\` joins the next. Text
+  after `sh` is the panel's title.
+- A ` ```paste Title ` block is one big button that copies the whole text, for
+  a prompt to paste into Claude.
+- A ` ```code Title ` block is a listing (TOML, C, anything that isn't a
+  command): kept as written, small, one button copies all of it.
+- A `|` table. Start a row's first cell with `=` for the total row.
+- `![alt](assets/picture.webp)` for a picture in `assets/`.
+- Containers, closed by a line holding only `:::`:
+  - `:::cards` – a card starts at each `### ` (a `^ LABEL` line above it is its
+    small label)
+  - `:::cols` – columns, separated by a line holding `+++`
+  - `:::tags` – one outlined tag per line
+  - `:::note` – a paragraph with the accent rule
+  - `:::label Title | sub` – the nutrition-label frame around a table
+  - `:::zero` – a side panel; if it opens with a short paragraph (`0 g`), that
+    is drawn big
+  - `:::qrs` – QR tiles: each starts at its `![](...)` line
+
+Layouts: `title` puts the picture on the right; `statement` is one big line;
+`step` is a demo step (heading, commands, then what they do in plain words and
+a "Look for:" list); `calories` is the two-column comparison; `outro` is the
+QR page.
+
+House rules for a deck: few words, one idea a slide, every command explained
+in plain words next to it, numbers only with a source in the notes.
+
+## Gravy
+
+Sixteen poses in `gravy/`, cut from two sheets (`gravy/sheets/`) generated
+from the explainer's character sheet
+(`marketing/explainer/characters/gravy 1.png`): `asleep`, `back`, `bath`,
+`box`, `burger`, `crates`, `curious`, `lantern`, `lettuce`, `look-up`, `nudge`,
+`peek`, `side-eye`, `sniff`, `walk`, `yawn`.
+
+Gravy stays in character (see the explainer's bible): very still, perfectly
+content, no costume, no tricks. In a deck it comments on the boring commands;
+it never explains them.
+
+To add poses: generate a new sheet of eight from the same character sheet on a
+plain backdrop, remove the background, then
+`python3 tools/cut_gravy.py <sheet.png> name1,...,name8 gravy` (it needs
+Pillow) and look at every pose before using it.
+
+## QR codes
+
+`swift tools/qr.swift <url> assets/qr-<name>.png` makes one with macOS's own
+generator and reads it back, so a code that doesn't scan never ships.

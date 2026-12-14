@@ -91,6 +91,7 @@ Every page on reliaburger.com, as Markdown.
 - [A worker with a queue · Reliaburger examples](https://reliaburger.com/examples/worker-with-a-queue.md)
 - [Feature status · Reliaburger](https://reliaburger.com/features.md)
 - [Reliaburger feedback](https://reliaburger.com/feedback/index.md)
+- [Media: talks, workshops and slides · Reliaburger](https://reliaburger.com/media/index.md)
 
 ## Optional
 
