@@ -58,6 +58,14 @@ pub struct PerimeterConfig {
     /// API and cluster ports keep their own operator and member rules.
     #[serde(default)]
     pub service_ports: Vec<u16>,
+    /// The ingress ports, the only ports a failover address answers on.
+    #[serde(default)]
+    pub ingress_ports: Vec<u16>,
+    /// The cluster's failover addresses (#2109). Whatever node holds one,
+    /// the address answers on the ingress ports and nothing else: the
+    /// address put in DNS is the front door, not the API or DNS.
+    #[serde(default)]
+    pub failover_addresses: Vec<IpAddr>,
 }
 
 impl Default for PerimeterConfig {
@@ -70,6 +78,8 @@ impl Default for PerimeterConfig {
             management_port: 9117,
             bootstrap_peers: Vec::new(),
             service_ports: Vec::new(),
+            ingress_ports: Vec::new(),
+            failover_addresses: Vec::new(),
         }
     }
 }
@@ -105,6 +115,8 @@ pub struct PerimeterInputs {
     pub nodes: ClusterNodes,
     /// Addresses in an open join window, let in as bootstrap peers are.
     pub admitted: BTreeSet<IpAddr>,
+    /// The cluster's declared failover addresses (#2109).
+    pub failover: BTreeSet<IpAddr>,
 }
 
 impl PerimeterInputs {
@@ -114,6 +126,7 @@ impl PerimeterInputs {
         config
             .bootstrap_peers
             .extend(self.admitted.iter().map(IpAddr::to_string));
+        config.failover_addresses = self.failover.iter().copied().collect();
         config
     }
 }
@@ -269,6 +282,39 @@ fn render_family_table(
     // Permit their replies without preserving access for revoked inbound peers.
     rules.push_str("    ct direction reply ct state established,related accept\n");
     rules.push('\n');
+
+    // A failover address is the front door and nothing else (#2109): it
+    // answers on the ingress ports, whoever asks, cluster members too.
+    // ICMP still passes, so neighbour discovery and ping work.
+    let failover: Vec<String> = config
+        .failover_addresses
+        .iter()
+        .filter(|address| address.is_ipv4() == (family == "ip"))
+        .map(IpAddr::to_string)
+        .collect();
+    if !failover.is_empty() {
+        let addresses = failover.join(", ");
+        rules.push_str("    # Failover addresses answer on the ingress ports only\n");
+        if config.ingress_ports.is_empty() {
+            rules.push_str(&format!(
+                "    {saddr_keyword} daddr {{ {addresses} }} meta l4proto {{ tcp, udp }} drop\n"
+            ));
+        } else {
+            let ports = config
+                .ingress_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            rules.push_str(&format!(
+                "    {saddr_keyword} daddr {{ {addresses} }} tcp dport != {{ {ports} }} drop\n"
+            ));
+            rules.push_str(&format!(
+                "    {saddr_keyword} daddr {{ {addresses} }} meta l4proto udp drop\n"
+            ));
+        }
+        rules.push('\n');
+    }
 
     // Allow cluster node IPs to reach everything (inter-node traffic)
     if !node_ips.is_empty() {
@@ -697,6 +743,7 @@ mod tests {
         let inputs = PerimeterInputs {
             nodes: ClusterNodes::new(),
             admitted: BTreeSet::from([address]),
+            failover: BTreeSet::new(),
         };
         let config = inputs.config(&PerimeterConfig::default());
         assert_eq!(config.bootstrap_peers, ["192.168.1.60"]);
@@ -768,6 +815,35 @@ mod tests {
 
     fn generate(config: &PerimeterConfig, nodes: &ClusterNodes) -> String {
         generate_ruleset(config, nodes).unwrap()
+    }
+
+    /// #2109: a failover address answers on the ingress ports only, before
+    /// any accept could let a member reach the API through it.
+    #[test]
+    fn a_failover_address_answers_on_the_ingress_ports_only() {
+        let inputs = PerimeterInputs {
+            nodes: cluster_with_nodes(&["192.168.1.11", "2001:db8::11"]),
+            admitted: BTreeSet::new(),
+            failover: ["192.168.1.50", "2001:db8::50"]
+                .iter()
+                .map(|address| address.parse().unwrap())
+                .collect(),
+        };
+        let config = PerimeterConfig {
+            ingress_ports: vec![80, 443],
+            ..default_config()
+        };
+        let rules = generate(&inputs.config(&config), &inputs.nodes);
+        let v4 = "ip daddr { 192.168.1.50 } tcp dport != { 80, 443 } drop";
+        let v6 = "ip6 daddr { 2001:db8::50 } tcp dport != { 80, 443 } drop";
+        assert!(rules.contains(v4), "{rules}");
+        assert!(rules.contains(v6), "{rules}");
+        assert!(rules.contains("ip daddr { 192.168.1.50 } meta l4proto udp drop"));
+        // Before the members' accept, so a member can't reach 9117 through it.
+        assert!(rules.find(v4).unwrap() < rules.find("ip saddr { 192.168.1.11 } accept").unwrap());
+        // No address, no rule.
+        let plain = generate(&config, &cluster_with_nodes(&["192.168.1.11"]));
+        assert!(!plain.contains("daddr"), "{plain}");
     }
 
     #[test]

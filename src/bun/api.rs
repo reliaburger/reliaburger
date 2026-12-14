@@ -44,6 +44,7 @@ use super::agent::{AgentCommand, ApplyEvent, InstanceStatus};
 // One module per route group. `router_with_upgrade` wires their handlers;
 // the helpers at the bottom of this file are the ones several groups share.
 mod acme;
+mod addresses;
 pub(crate) mod apply;
 mod apps;
 pub(crate) mod audit;
@@ -79,6 +80,10 @@ mod ui_proposals;
 mod upgrade;
 
 use acme::{acme_settings_handler, acme_status_handler};
+use addresses::{
+    address_delete_handler, address_move_handler, address_release_handler, address_renew_handler,
+    addresses_handler,
+};
 pub(crate) use apply::{
     LEADER_FORWARDED_HEADER, NoLeaderRoute, bind_images, leader_api_url, leader_to_forward_to,
     mark_leader_forwarded,
@@ -974,6 +979,11 @@ pub fn router_with_upgrade(
         )
         .route("/v1/deploys/history/{app}", get(deploys_history_handler))
         .route("/v1/rollback/{app}/{namespace}", post(rollback_handler))
+        .route("/v1/addresses", get(addresses_handler))
+        .route("/v1/addresses/renew", post(address_renew_handler))
+        .route("/v1/addresses/release", post(address_release_handler))
+        .route("/v1/addresses/move", post(address_move_handler))
+        .route("/v1/addresses/{name}/delete", post(address_delete_handler))
         .route("/v1/acme", get(acme_status_handler))
         .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))

@@ -1948,6 +1948,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     > = None;
 
     let mut capacity_admission = None;
+    let mut address_link: Option<reliaburger::bun::addresses::HttpLeaderLink> = None;
+    let mut address_handover: Option<reliaburger::bun::addresses::HandoverHandle> = None;
     // L1 orchestration: the leader schedules desired apps into
     // placements, every node keeps a fresh peer-API table, and every
     // node reconciles its instances against its assignments.
@@ -2082,6 +2084,21 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     api_port as i32 - config.cluster.raft_port as i32,
                 ),
             );
+            // Failover addresses (#2109): every node runs the leader's
+            // loop, and an ingress node renews with whoever leads.
+            if let Some(council) = &api_council {
+                tokio::spawn(reliaburger::bun::addresses::run_address_leader(
+                    Arc::clone(council),
+                    reliaburger::meat::NodeId(node_name.clone()),
+                    shutdown.clone(),
+                ));
+            }
+            address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
+                cluster_http.clone().with_bearer(service_token.clone()),
+                metrics_rx.clone(),
+                directory_rx.clone(),
+                api_port as i32 - config.cluster.raft_port as i32,
+            ));
             reliaburger::cluster::orchestrate::spawn_placement_reconciler(
                 node_name.clone(),
                 metrics_rx,
@@ -2592,6 +2609,57 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!("failed to bind ingress listeners: {e}"))?;
+        // An ingress node in a cluster may hold a failover address (#2109).
+        if let Some(link) = address_link.take() {
+            let (declared_tx, declared_rx) =
+                tokio::sync::watch::channel(std::collections::BTreeSet::new());
+            agent.follow_failover_addresses(
+                declared_rx,
+                vec![bound.http_addr.port(), bound.https_addr.port()],
+            );
+            let view_lease = agent.view_lease_handle();
+            let mut settings = reliaburger::bun::addresses::HolderSettings::new(
+                reliaburger::meat::NodeId(node_name.clone()),
+            );
+            settings.address_interface = config.ingress.address_interface.clone();
+            settings.unready = Arc::new(move || {
+                (view_lease.is_enforced() && !view_lease.is_valid())
+                    .then(|| "this node's view of the cluster has lapsed".to_string())
+            });
+            settings.in_flight = bound.in_flight();
+            settings.declared = Some(Arc::new(declared_tx));
+            #[cfg(target_os = "linux")]
+            let (handover, _) = {
+                if reliaburger::grill::rootless::is_rootless() {
+                    settings.cannot_hold = Some(
+                        "Bun runs rootless: holding an address needs CAP_NET_ADMIN and CAP_NET_RAW"
+                            .to_string(),
+                    );
+                }
+                reliaburger::bun::addresses::spawn_address_holder(
+                    reliaburger::bun::addresses::HolderTask::new(
+                        settings,
+                        link,
+                        Arc::new(reliaburger::address::layer::LinuxLayer::new()),
+                    ),
+                    shutdown.clone(),
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (handover, _) = {
+                settings.cannot_hold = Some("failover addresses need Linux".to_string());
+                reliaburger::bun::addresses::spawn_address_holder(
+                    reliaburger::bun::addresses::HolderTask::new(
+                        settings,
+                        link,
+                        Arc::new(reliaburger::address::layer::UnsupportedLayer),
+                    ),
+                    shutdown.clone(),
+                )
+            };
+            agent.set_address_handover(handover.clone());
+            address_handover = Some(handover);
+        }
         service_endpoints.ingress_http = Some(format!("http://{}", bound.http_addr));
         service_endpoints.ingress_https = Some(format!("https://{}", bound.https_addr));
         reliaburger::diag_stdout!(
@@ -3610,6 +3678,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         )),
         None => app,
     };
+    // An upgrade hands this node's failover addresses over before its exec
+    // (#2109).
+    let app = match &address_handover {
+        Some(handover) => app.layer(axum::Extension(handover.clone())),
+        None => app,
+    };
     let app = match capacity_admission {
         Some(admission) => app.layer(axum::Extension(admission)),
         None => app,
@@ -4407,6 +4481,17 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         }
         reliaburger::diag_stdout!("\nbun: received shutdown signal");
+        // Hand any failover address over while Wrapper and the council
+        // still run, so the next node takes it in a couple of seconds
+        // instead of after the lease (#2109).
+        if let Some(handover) = &address_handover {
+            handover
+                .hand_over(
+                    reliaburger::address::ReleaseReason::Stopping,
+                    reliaburger::bun::addresses::HANDOVER_WAIT,
+                )
+                .await;
+        }
         signal_shutdown.cancel();
     });
 

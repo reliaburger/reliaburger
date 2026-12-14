@@ -61,6 +61,10 @@ we know of.
   `python3` to serve its update.
 - Optionally, a USB stick you can erase, if you'd rather carry seeds to the
   machines than claim them over the network.
+- Optionally, **one spare address outside the router's DHCP pool**, for a
+  failover address that the cluster keeps on one healthy node, so the
+  router's port forward never names a node that's switched off (see
+  [networking](03_networking.md#an-address-that-moves)).
 
 ## Get the images
 
@@ -1031,6 +1035,11 @@ There are three differences:
   name in your laptop's hosts file.
 - Instead of `relish local stop`, pull a node's power cord. Plug it back in
   later and it rejoins by itself.
+- With a failover address declared (`[address.front]`, `network =
+  "192.168.1.50/24"`), reach the tour's app on it instead:
+  `curl -H 'Host: podinfo.localhost' http://192.168.1.50/`. `relish
+  addresses` says which node holds it; pull that node's cord and the curl
+  answers again within about ten seconds, from another node.
 
 ### Where builds run
 

@@ -302,6 +302,13 @@ machine. Clean up what you add: a lane that makes network namespaces, a
 bridge or `/usr/local/bin/bun` removes them on exit, as
 `qualify-process-runtime.sh --nodes 3` does.
 
+Run `make test-linux` and `make test-rootless-runc` in the VM with a
+`CARGO_TARGET_DIR` on the VM's own disk, under `/var/tmp/` or `/tmp/` as
+`relish dev` does, never one under the virtiofs-mounted `/Users` path. On
+virtiofs every `open()` of the test binary drops its page cache, locked pages
+included, so when nextest starts the next test process from that binary,
+`resident_code`'s check that every page of the code stays locked fails.
+
 ### `make test-linux` in an arm64 Lima VM
 
 On a Mac, the Linux gates run in an arm64 Lima VM, such as the Studio's
@@ -345,6 +352,21 @@ checks both rules against the real `Makefile`, with a fake `uname`, `id` and
 
 An 8 GiB VM can run out of memory linking the lib tests beside other rustc
 processes. `CARGO_BUILD_JOBS=1` keeps it to one at a time.
+
+`make test-failover-bridge` (#2109) is the exception: it builds a bridge and
+veth pairs, so it never runs in `reliaburger-test`. Build its binary there
+(`cargo test --no-run --test failover_address`, the target directory on the
+VM's own disk), then run it as root in a throwaway VM of its own, a small
+Ubuntu 24.04 (2 CPUs, 4 GiB) under a name nobody else uses, and delete that
+VM afterwards:
+
+```sh
+limactl create --name rb-failover-bridge --cpus 2 --memory 4 --tty=false template://ubuntu-24.04
+limactl start rb-failover-bridge
+limactl shell rb-failover-bridge -- sudo env RELIABURGER_BRIDGE_TESTS=1 \
+  ./failover_address --ignored --nocapture --test-threads 1
+limactl delete --force rb-failover-bridge
+```
 
 ### Who runs an ignored test
 
@@ -412,6 +434,7 @@ record goes in [`qualification/`](qualification):
 | Gate | Needs | Who runs it, and when |
 |---|---|---|
 | `make test-apple` | Apple silicon with Apple Container | The maintainer, before any release that touches the Apple Container runtime (`src/grill/apple.rs`) |
+| `make test-failover-bridge` (the failover address on a real bridge, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)) | Root in a throwaway Linux VM of its own, never the shared one: it makes network namespaces, a bridge and veth pairs ([the shared Lima VM](#the-shared-lima-vm)) | The maintainer, before any release that touches the failover address (`src/address/`, `src/bun/addresses.rs`) |
 | `make test-gpu` | An NVIDIA GPU and `nvidia-smi` | The maintainer, before any release that touches GPU detection (`src/bun/gpu.rs`) |
 | `qualify-power-cut-reboot.sh`, which runs `qualify-oci-reboot.sh`, `qualify-discovery-reboot.sh` and `qualify-storage-power-cut.sh` | A disposable VM, which it creates and deletes that can be rebooted or powered off ([below](#pulling-the-plug)) | The maintainer, on every release candidate ([release gate](releasing.md#staging-a-candidate)) |
 | `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs. `--agent-cloud-init` runs the agent playbook's path too, in its own `LIMA_HOME`: each VM reboots into the manual's `agent-cloud-init` block as its user-data, with a throwaway key, and the run checks `cloud-init status --wait`, the `reliaburger` user's key login and `sudo`, setup's `-o json` report against the fields the playbook quotes, each `next` command, the `app`, and that the report's teardown command, `setup --ssh ... --remove --yes`, leaves nothing on any machine before or after a reboot and finds every machine clean when run again | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)); with `--agent-cloud-init`, before any release that touches the agent playbook, setup's report or its removal (`server_removal.rs`), from 0.3.5 ([#2557](https://github.com/reliaburger/reliaburger/issues/2557), [#2574](https://github.com/reliaburger/reliaburger/issues/2574)) |

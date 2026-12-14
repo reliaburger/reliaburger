@@ -135,6 +135,9 @@ listed in `reference`.
 
 ## Health checks
 
+One check answers three questions: has a new instance finished starting,
+should it get traffic, and should it be restarted?
+
 ```toml
 [app.api]
 image = "ghcr.io/example/api:1.4.2"
@@ -144,33 +147,96 @@ path = "/healthz"
 port = 8081               # default: the app's `port`
 interval = 10             # seconds between probes (default 10)
 timeout = 5               # seconds per probe, at most interval (default 5, or interval if shorter)
-threshold_unhealthy = 3   # failed probes before Unhealthy (default 3)
-threshold_healthy = 1     # passing probes before Running (default 1)
+startup_timeout = 300     # seconds a new instance has to pass its first probe (default 300)
+threshold_unhealthy = 3   # failed probes before traffic stops (default 3)
+threshold_healthy = 1     # passing probes before traffic (re)starts (default 1)
+restart_after = 60        # seconds failing while not ready before a restart (default 60)
+restart = true            # false: stop its traffic, never restart it on health
 initial_delay = 0         # seconds before the first probe (default 0)
 ```
 
+Each instance goes through three phases:
+
+- **Starting.** From the moment its process is up. Probes run every
+  `interval` after `initial_delay`, and failures change nothing: the instance
+  gets no traffic and isn't restarted. `threshold_healthy` passes in a row
+  make it ready. If `startup_timeout` runs out first, the instance is given
+  up (see below). A database replaying its log or a model loading its
+  weights says how long it needs here, and isn't killed while it loads.
+- **Ready.** It gets traffic: Onion, the ingress and the service catalogue
+  route to it. `threshold_unhealthy` failed probes in a row make it not
+  ready.
+- **Not ready.** It's withdrawn from traffic at once, everywhere, but its
+  process keeps running and its open connections are left alone.
+  `threshold_healthy` passes put it back, with no restart. Only if it stays not ready
+  for `restart_after` seconds is it restarted, with the usual backoff, and
+  the node records `restart.health_failed` with the probe, how long it had
+  been not ready and the `restart_after` it hit. Only a return to ready
+  (`threshold_healthy` passes in a row) starts that clock again, so a hung
+  app whose probe passes now and then is still restarted (the maintainer's
+  decision of 13 December 2026).
+
+Withdrawing is cheap and undoes itself; restarting throws away the
+instance's caches and moves its load to the others. So an app that's
+overloaded for half a minute, or whose database blips, leaves traffic and
+comes back, instead of every replica being restarted in turn. A deadlocked
+app still gets restarted, a minute later. Set `restart = false` for an app
+whose check only says whether it can serve (a dependency's health, say), and
+whose process you never want killed for it.
+
+`protocol` says how to probe. `http` (the default) and `https` send a `GET`
+for `path` and pass on a 2xx answer (`https` doesn't check the
+certificate). `tcp` connects to the port and passes when the connection is
+accepted, which is what Redis, PostgreSQL, MySQL and most TCP services need:
+
+```toml
+[app.cache]
+image = "redis:7"
+port = 6379
+
+[app.cache.health]
+protocol = "tcp"          # probes health.port, or the app's port
+```
+
+`exec` (a command run inside the instance, passing on exit status 0) is
+parsed, with its `command`, but `relish apply` refuses it until exec probes
+land (#634).
+
 `health.port` works without an app `port`, so an app can probe a separate
-admin listener. `relish apply` refuses a health check with neither, a zero
-interval, timeout or threshold, an `interval` or `initial_delay` over a day
-(86400 seconds), a `timeout` longer than the `interval`, and a `path` that
+admin listener. `relish apply` refuses an `http` or `https` check without a
+`path`, a `path` on a `tcp` or `exec` check, a `command` on anything but
+`exec`, a check with no port to probe, a zero interval, timeout, threshold,
+`startup_timeout` or `restart_after`, an `interval`, `initial_delay`,
+`startup_timeout` or `restart_after` over a day (86400 seconds), a
+`timeout` longer than the `interval`, a `startup_timeout` shorter than
+`initial_delay` plus one `timeout`, a `restart_after` shorter than one
+`interval`, a `restart_after` with `restart = false`, and a `path` that
 doesn't start with a single `/` or that holds whitespace or a control
-character. A query string is fine: `path = "/healthz?full=1"`. Leave `timeout` out and it's 5 seconds or the interval,
-whichever is shorter, so `interval = 2` on its own is fine.
+character. A query string is fine: `path = "/healthz?full=1"`. Defaults bend
+to fit what you did write: leave `timeout` out and it's 5 seconds or the
+interval, whichever is shorter, so `interval = 2` on its own is fine; leave
+`startup_timeout` out and it's 300 seconds or `initial_delay` plus one
+`timeout`, whichever is longer; leave `restart_after` out and it's 60
+seconds or one `interval`, whichever is longer.
 
 A new instance that crashes before its first passing probe is restarted at
 once, with the usual backoff, and records a `restart` event, so `relish wtf`
-sees a crash loop. One whose process stays up but never passes (a wrong
-`path` or `port`, say) is given up after 60 failed probes in a row (about ten
-minutes at the default interval). The node stops its process and marks it
-`failed` instead of restarting it, and records why under
-`restart.never_healthy`. Restarting wouldn't help: the same probe fails the
-same way. Fix the check and apply again.
+sees a crash loop. So is one that crashes while it's not ready. One whose
+process stays up but never passes (a wrong `path` or `port`, say) is given
+up when its `startup_timeout` runs out, however many probes that took. The
+node stops its process and marks it `failed` instead of restarting it, and
+records why under `restart.never_healthy`. Restarting wouldn't help: the
+same probe fails the same way. Fix the check, or give a slow starter a
+longer `startup_timeout`, and apply again. A probe the node couldn't run at all
+(a local error, never counted against the app) doesn't hold the window open
+either: the decision then names the error under `probe_error`.
 
 On a cluster there's one exception. An instance that still has no workload
-identity when its grace runs out, because the leader couldn't sign its
-certificate yet, is restarted under its restart policy instead, and records
-`restart.identity_missing`. An app that waits for its certificate before it
-answers its health check isn't given up while the leader restarts.
+identity when its startup window runs out, because the leader couldn't sign
+its certificate yet, is restarted under its restart policy instead, and
+records `restart.identity_missing`. An app that waits for its certificate
+before it answers its health check isn't given up while the leader restarts.
+The certificate landing starts its startup window again.
 
 An app instance that crashes is restarted after a backoff that doubles with
 each restart: 1 s, 2 s, 4 s, up to five minutes. A run of ten minutes
@@ -621,7 +687,9 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   runs one, and otherwise on the lowest-named node that does, so you don't
   need to know where the app runs. Either way it says where, on stderr, before
   the command starts: `exec: default__web-1 on node-2`. Your stdout gets only
-  the command's output.
+  the command's output. If you meant the node you're connected to, check that
+  line: when that node has no running instance, it names another node. To be
+  sure, name the instance with `--instance`.
 
 `relish`'s own flags go before the app name. After it, `--` starts the
 command, and everything from there on is the command's. You can leave `--`

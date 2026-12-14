@@ -28,6 +28,31 @@ async fn unhealthy_app_is_restarted(ctx: TestContext) -> Result<(), String> {
     .await
 }
 
+/// An app whose check fails, with `restart = false`, leaves traffic and
+/// stays up: it's not ready, never restarted (#634). Withdraw early,
+/// restart late, and here never.
+async fn a_failing_check_withdraws_without_a_restart(ctx: TestContext) -> Result<(), String> {
+    let app = "notready";
+    let spec = ctx
+        .testapp_spec_args(app, "unhealthy-after", 1, &["--count", "3"])
+        .replace("restart_after = 3\n", "restart = false\n");
+    ctx.apply(&spec).await?;
+    ctx.wait_for_cluster(app, "not ready", |instances| {
+        instances.iter().any(|i| i.state == "unhealthy")
+    })
+    .await?;
+    // Well past the 3 s every other testapp case restarts after.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let instances = ctx.cluster_instances(app).await?;
+    if instances.iter().any(|i| i.restart_count > 0) {
+        return Err("a check with restart = false restarted its instance".to_string());
+    }
+    if !instances.iter().any(|i| i.state == "unhealthy") {
+        return Err(format!("the instance left not ready: {instances:?}"));
+    }
+    Ok(())
+}
+
 /// A health check against a hanging app marks it not-healthy without hanging
 /// the agent — `/v1/health` still answers throughout (guards H3).
 async fn hanging_health_check_marks_instance_unhealthy(ctx: TestContext) -> Result<(), String> {
@@ -75,6 +100,14 @@ pub fn cases() -> Vec<TestCase> {
             lease: LeaseScope::Applications,
             peer_namespace: false,
             run: testkit_case!(unhealthy_app_is_restarted),
+        },
+        TestCase {
+            name: "a_failing_check_withdraws_without_a_restart",
+            group: TestGroup::HealthChecks,
+            requires: &[Capability::ProcessRuntime],
+            lease: LeaseScope::Applications,
+            peer_namespace: false,
+            run: testkit_case!(a_failing_check_withdraws_without_a_restart),
         },
         TestCase {
             name: "hanging_health_check_marks_instance_unhealthy",

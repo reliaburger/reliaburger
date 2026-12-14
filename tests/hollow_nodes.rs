@@ -32,7 +32,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
@@ -404,12 +404,15 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
 
     let mut timings = Vec::new();
     let mut last = None;
+    let host = HostLateness::start();
     for _ in 0..5 {
         let started = Instant::now();
         let summary = client.cluster_summary().await.expect("the summary failed");
         timings.push(started.elapsed());
         last = Some(summary);
     }
+    let lateness = host.worst();
+    drop(host);
     let summary = last.unwrap();
     let slowest = timings.iter().max().copied().unwrap();
     let json = serde_json::to_string(&summary).unwrap();
@@ -427,7 +430,14 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
     }
     council.stop();
 
-    assert!(slowest < BUDGET, "the slowest summary took {slowest:?}");
+    // The budget is relish's own second. A host too busy to run a thread
+    // on time stretches every answer by its stall, which says nothing about
+    // the summary, so the stall the probe saw is added to the budget. On a
+    // quiet host that is a millisecond or so (#2801).
+    assert!(
+        slowest < BUDGET + lateness,
+        "the slowest summary took {slowest:?}, with the host up to {lateness:?} late"
+    );
     let nodes = summary.nodes.value.as_ref().unwrap();
     assert_eq!(nodes.alive as usize, NODES + 3);
     let apps = summary.apps.value.as_ref().unwrap();
@@ -449,6 +459,43 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
     }
     // Counts, not rows: the answer doesn't grow with the cluster.
     assert!(json.len() < 8 * 1024, "{} bytes", json.len());
+}
+
+/// The worst wake-up lateness of a plain OS thread sleeping 10 ms at a time,
+/// while it runs: how long the host kept a runnable thread off a CPU.
+struct HostLateness {
+    worst_nanos: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl HostLateness {
+    const STEP: Duration = Duration::from_millis(10);
+
+    fn start() -> Self {
+        let worst_nanos = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (worst, stopping) = (Arc::clone(&worst_nanos), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                let asked = Instant::now();
+                std::thread::sleep(Self::STEP);
+                let late = asked.elapsed().saturating_sub(Self::STEP);
+                let nanos = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
+                worst.fetch_max(nanos, Ordering::Relaxed);
+            }
+        });
+        Self { worst_nanos, stop }
+    }
+
+    fn worst(&self) -> Duration {
+        Duration::from_nanos(self.worst_nanos.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for HostLateness {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The measured run: `RELIABURGER_HOLLOW_NODES` hollow nodes (default 100),

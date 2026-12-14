@@ -3170,6 +3170,13 @@ impl StateMachineInner {
                     });
                 }
             }
+            RaftRequest::Address(change) => {
+                if let Err(refusal) = self.state.addresses.apply(change) {
+                    return Some(CouncilResponse::Refused {
+                        reason: refusal.to_string(),
+                    });
+                }
+            }
             RaftRequest::TestLeaseAppDelete { lease_id, app_id } => {
                 if !self
                     .state
@@ -13330,6 +13337,43 @@ mod tests {
                 expires_at_unix: i64::MAX,
             },
         }))
+    }
+
+    /// #2109: a grant decided at an old generation is answered `Refused`
+    /// and changes nothing, so a stale leader's decision can't put the
+    /// address on a second node.
+    #[test]
+    fn a_stale_address_grant_is_answered_and_changes_nothing() {
+        use crate::address::{AddressChange, AddressPurpose, AddressSpec};
+        let mut inner = StateMachineInner::default();
+        let name: crate::address::AddressName = "front".parse().unwrap();
+        let declare = RaftRequest::Address(Box::new(AddressChange::Declare {
+            name: name.clone(),
+            spec: AddressSpec {
+                network: "192.168.1.50/24".parse().unwrap(),
+                serves: AddressPurpose::Ingress,
+            },
+        }));
+        assert!(inner.apply_request(&declare).is_none());
+        let grant = |node: &str| {
+            RaftRequest::Address(Box::new(AddressChange::Grant {
+                name: name.clone(),
+                node: crate::meat::NodeId(node.into()),
+                generation: 0,
+                at_unix_ms: 0,
+            }))
+        };
+        assert!(inner.apply_request(&grant("n1")).is_none());
+        let before = inner.state.addresses.clone();
+        assert!(matches!(
+            inner.apply_request(&grant("n2")),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert_eq!(inner.state.addresses, before);
+        assert_eq!(
+            inner.state.addresses.records[&name].holder,
+            Some(crate::meat::NodeId("n1".into()))
+        );
     }
 
     /// #1667: a refused ACME change is answered `Refused` and changes

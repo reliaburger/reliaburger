@@ -218,6 +218,10 @@ pub struct BoundProxy {
     pub https_addr: SocketAddr,
     http_listener: TcpListener,
     https_listener: TcpListener,
+    /// The same ports on `[::]`, IPv6 only, when the host has IPv6: a
+    /// failover address may be IPv6 (#2109). Backends stay IPv4.
+    http_listener_v6: Option<TcpListener>,
+    https_listener_v6: Option<TcpListener>,
     tls_acceptor: tokio_rustls::TlsAcceptor,
     file_cert_resolver: Option<Arc<super::tls::FileCertResolver>>,
     /// The ACME certificates the listener serves and the state they follow.
@@ -233,6 +237,8 @@ pub struct BoundProxy {
     open_connections: Arc<Semaphore>,
     connection_timeouts: ConnectionTimeouts,
     state: Arc<ProxyState>,
+    /// `max_connections`: the permits `state.connection_limit` started with.
+    request_capacity: usize,
     shutdown: CancellationToken,
 }
 
@@ -383,6 +389,8 @@ pub async fn bind_proxy_with_acme(
     Ok(BoundProxy {
         http_addr,
         https_addr,
+        http_listener_v6: bind_v6(http_addr.port()),
+        https_listener_v6: bind_v6(https_addr.port()),
         http_listener,
         https_listener,
         tls_acceptor,
@@ -395,6 +403,7 @@ pub async fn bind_proxy_with_acme(
             config.max_open_connections.min(Semaphore::MAX_PERMITS),
         )),
         connection_timeouts: ConnectionTimeouts::PRODUCTION,
+        request_capacity: state.connection_limit.available_permits(),
         state,
         shutdown,
     })
@@ -408,6 +417,34 @@ async fn bind(port: u16) -> Result<TcpListener, WrapperError> {
             addr,
             reason: e.to_string(),
         })
+}
+
+/// Bind `[::]:port` for IPv6 only, beside the IPv4 listener on the same
+/// port. `IPV6_V6ONLY` keeps IPv4 clients on the IPv4 listener, so their
+/// addresses stay plain IPv4 for `X-Forwarded-For` and the per-source
+/// limits. A host without IPv6 just has no second listener.
+fn bind_v6(port: u16) -> Option<TcpListener> {
+    let bound = (|| -> std::io::Result<TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_only_v6(true)?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        let address: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    })();
+    match bound {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            crate::diag!("wrapper: no IPv6 listener on port {port}: {error}");
+            None
+        }
+    }
 }
 
 fn local_addr(listener: &TcpListener) -> Result<SocketAddr, WrapperError> {
@@ -424,6 +461,15 @@ impl BoundProxy {
     pub fn with_connection_timeouts(mut self, timeouts: ConnectionTimeouts) -> Self {
         self.connection_timeouts = timeouts;
         self
+    }
+
+    /// How many requests the proxy is serving at the moment it's asked: the
+    /// failover address handover waits for these before it gives the
+    /// address up (#2109).
+    pub fn in_flight(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
+        let limit = Arc::clone(&self.state.connection_limit);
+        let capacity = self.request_capacity;
+        Arc::new(move || capacity.saturating_sub(limit.available_permits()))
     }
 
     /// Serve both listeners until the shutdown token fires.
@@ -453,6 +499,7 @@ impl BoundProxy {
             .with_state(Arc::clone(&self.state));
 
         let plain_connections = Arc::clone(&self.open_connections);
+        let http_router_v6 = http_router.clone();
         let http = async {
             crate::sesame::connection::serve_router_plain_capped(
                 self.http_listener,
@@ -463,6 +510,43 @@ impl BoundProxy {
             )
             .await;
             Ok::<(), WrapperError>(())
+        };
+        let plain_connections_v6 = Arc::clone(&self.open_connections);
+        let http_v6 = async {
+            if let Some(listener) = self.http_listener_v6 {
+                crate::sesame::connection::serve_router_plain_capped(
+                    listener,
+                    http_router_v6,
+                    self.connection_timeouts,
+                    plain_connections_v6,
+                    self.shutdown.clone(),
+                )
+                .await;
+            }
+            Ok::<(), WrapperError>(())
+        };
+        let https_v6 = {
+            let listener = self.https_listener_v6;
+            let acceptor = self.tls_acceptor.clone();
+            let router = https_router.clone();
+            let admission = TlsAdmission {
+                open_connections: Arc::clone(&self.open_connections),
+                handshake_limit: Arc::clone(&self.handshake_limit),
+                handshake_sources: self.handshake_sources.clone(),
+            };
+            let timeouts = ConnectionTimeouts {
+                tls_handshake: self.handshake_timeout,
+                ..self.connection_timeouts
+            };
+            let shutdown = self.shutdown.clone();
+            async move {
+                match listener {
+                    Some(listener) => {
+                        serve_tls(listener, acceptor, router, admission, timeouts, shutdown).await
+                    }
+                    None => Ok(()),
+                }
+            }
         };
 
         let https = serve_tls(
@@ -497,7 +581,7 @@ impl BoundProxy {
             }
             Ok::<(), WrapperError>(())
         };
-        tokio::try_join!(http, https, reload, acme)?;
+        tokio::try_join!(http, https, http_v6, https_v6, reload, acme)?;
         Ok(())
     }
 }
@@ -1810,6 +1894,44 @@ pub(crate) fn build_upstream_uri(backend: &std::net::SocketAddr, request_uri: &U
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2109: a failover address may be IPv6, so the listeners answer on
+    /// `[::]` as well as `0.0.0.0`, on the same ports.
+    #[tokio::test]
+    async fn the_listeners_answer_over_ipv6_on_the_same_ports() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("skipping: this host has no IPv6 loopback");
+            return;
+        }
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::new(RwLock::new(RoutingTable::new())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(bound.http_addr.is_ipv4());
+        let (http_port, https_port) = (bound.http_addr.port(), bound.https_addr.port());
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let answer = reqwest::Client::new()
+            .get(format!("http://[::1]:{http_port}/"))
+            .header("host", "nobody.test")
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_client_error(), "{}", answer.status());
+        tokio::net::TcpStream::connect(("::1", https_port))
+            .await
+            .unwrap();
+        shutdown.cancel();
+    }
 
     #[test]
     fn build_upstream_uri_with_path() {

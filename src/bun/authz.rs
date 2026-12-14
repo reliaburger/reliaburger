@@ -301,6 +301,14 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // changing the cluster's configuration is an Admin operation (#693).
     route(Get, "/v1/acme", AnyToken),
     gated(Post, "/v1/acme/settings", Admin, Cluster(ADMIN)),
+    // Failover addresses (#2109): anyone may see who holds each; moving or
+    // removing one changes the cluster's front door. Renewals and releases
+    // are a node's own, under its service identity.
+    route(Get, "/v1/addresses", AnyToken),
+    gated(Post, "/v1/addresses/move", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
+    route(Post, "/v1/addresses/renew", System),
+    route(Post, "/v1/addresses/release", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -839,6 +847,7 @@ mod tests {
         include_str!("api/export.rs"),
         include_str!("api/faults.rs"),
         include_str!("api/acme.rs"),
+        include_str!("api/addresses.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
         include_str!("api/internal.rs"),

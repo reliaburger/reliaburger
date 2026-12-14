@@ -159,6 +159,16 @@ that can't unseal the cluster's GitOps credentials (no master key) gets a
 of these, the `gitops` OK row says so. See
 [GitOps](12_operations.md#gitops).
 
+When the cluster declares failover addresses, `wtf` asks the leader who holds
+each. An address nobody holds is an `address-unheld` critical, with the
+leader's reason: no eligible node, and each node's own reason (a rootless
+Bun, no interface on the address's segment, an ingress that isn't ready). An
+address another device answered for when a node probed it is an
+`address-conflict` critical naming that device's MAC; the cluster doesn't
+fight it, so pick another address or move the device. With every address
+held, the `addresses` OK row says so. See
+[An address that moves](03_networking.md#an-address-that-moves).
+
 For `tls = "acme"` routes, `wtf` reads the cluster's ACME state. An account
 the leader can't create or open (a contact the CA refuses, a directory it
 can't reach, no master key to seal it with) is a critical `acme-no-account`
@@ -418,6 +428,8 @@ means, the numbers that decide it and the line of code that does (see
 | `gitops-plaintext-secret` | warning | A secret is plaintext in the GitOps repository |
 | `gitops-local-config` | warning | A node's own `[gitops]` is ignored |
 | `gitops-config-unreadable` | warning | A node can't unseal the GitOps credentials |
+| `address-unheld` | critical | No node holds a failover address |
+| `address-conflict` | critical | Another device answers for a failover address |
 | `acme-no-account` | critical | The leader can't create or open the cluster's ACME account |
 | `acme-no-certificate` | critical | A `tls = "acme"` host has no certificate and its last order failed |
 | `acme-renewal-overdue` | warning | An ACME certificate passed its renewal point a third of its remaining life ago |
@@ -507,10 +519,10 @@ have no node.
 | `placement.quota_blocked` | The namespace quota has no room for the app |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
-| `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node restarted it |
+| `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node withdrew it from traffic, and it went on failing for `restart_after`, so the node restarted it. The evidence names the probe, `not_ready_seconds` and `restart_after_seconds` |
 | `restart.budget_exhausted` | The instance used its whole restart budget, so the node gave up and marked it failed |
-| `restart.never_healthy` | The instance never passed its health check in its startup grace, so the node stopped it and marked it failed instead of restarting it |
-| `restart.identity_missing` | The instance never passed its health check in its startup grace while it still had no workload identity, so the node restarted it instead of failing it |
+| `restart.never_healthy` | The instance never passed its health check within its `startup_timeout` (in the evidence as `startup_timeout_seconds`), so the node stopped it and marked it failed instead of restarting it. When the node couldn't run the probe at all, `probe_error` says why |
+| `restart.identity_missing` | The instance never passed its health check within its `startup_timeout` while it still had no workload identity, so the node restarted it instead of failing it |
 | `restart.sidecar_exited` | A sidecar exited and was restarted on its own |
 | `deploy.refused.policy` | An enforcing policy denied the apply |
 | `deploy.refused.owner` | The apply named an owner the caller can't speak for |

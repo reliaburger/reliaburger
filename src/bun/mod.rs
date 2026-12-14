@@ -4,6 +4,7 @@
 /// supervising their lifecycle, running health checks, computing restart
 /// backoff, detecting GPU hardware, and serving a local HTTP API.
 pub mod acme;
+pub mod addresses;
 pub mod agent;
 pub mod api;
 pub mod audit;

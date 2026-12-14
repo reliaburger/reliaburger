@@ -838,6 +838,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let inputs = crate::firewall::rules::PerimeterInputs {
             nodes: self.collect_cluster_node_ips(),
             admitted: self.join_windows.active(std::time::Instant::now()),
+            // Copied out of the borrow in one statement (the `watch` rule).
+            failover: self
+                .failover_addresses
+                .as_ref()
+                .map(|addresses| addresses.borrow().clone())
+                .unwrap_or_default(),
         };
         if self.last_firewall_inputs.as_ref() == Some(&inputs) {
             return;

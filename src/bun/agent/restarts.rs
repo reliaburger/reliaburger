@@ -984,6 +984,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Some(instance) = self.supervisor.get_instance_mut(&id) {
             if let Ok(state) = instance.state.transition_to(ContainerState::HealthWait) {
                 instance.state = state;
+                // Its startup window starts again (#634).
+                instance.health_counters.start_startup(Instant::now());
             }
             if instance.health_config.is_none()
                 && let Ok(state) = instance.state.transition_to(ContainerState::Running)

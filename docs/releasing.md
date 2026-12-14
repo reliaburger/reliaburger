@@ -2004,8 +2004,10 @@ the real `curl … | sh` install against it on every host we advertise.
    Node 1 comes from `relish init` and carries a node label. Nodes 2 and 3
    enrol with join tokens against the pinned root CA. Then it runs the
    profile, and a required case that's skipped fails the run. The process
-   runtime's row needs the three-node run to pass before it can be Ready
-   (maintainer decision, 5 December 2026, #2646).
+   runtime's row is Ready because the three-node run passes (maintainer
+   decision, 5 December 2026, #2646; first passed on v0.3.6,
+   [2026-12-12-v0.3.6-process-runtime.md](qualification/2026-12-12-v0.3.6-process-runtime.md)).
+   If a candidate's lane fails, the row goes back to Beta until it passes.
 
    The per-case timeout is longer than the default because a probe that
    hangs from the start takes about three minutes to give up on. Each

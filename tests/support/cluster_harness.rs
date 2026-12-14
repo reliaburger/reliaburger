@@ -269,6 +269,9 @@ impl TestHarness {
             timeout = 1
             threshold_unhealthy = 2
             threshold_healthy = 1
+            # Restart after 3 s of failure, not the default 60 s (#634), so the
+            # wall-clock restart tests finish inside their waits.
+            restart_after = 3
         "#
         ))
         .unwrap()

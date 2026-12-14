@@ -1,0 +1,11 @@
+---
+source: src/relish/addresses_cmd.rs
+expression: "render_addresses(&listing(), NOW)"
+---
+front  192.168.1.50/24  serves ingress  generation 7
+  held by wyse-2 for 3h
+  eligible: wyse-2, wyse-3
+front6  2001:db8::50/64  serves ingress  generation 4
+  NOT HELD: another device (aa:bb:cc:dd:ee:ff) answers for it; trying again shortly
+  last move: left wyse-3 20s ago (another device (aa:bb:cc:dd:ee:ff) answers for the address)
+  conflict: aa:bb:cc:dd:ee:ff answered wyse-3's probe 20s ago

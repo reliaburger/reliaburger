@@ -196,6 +196,38 @@ impl Config {
                 }
             })?;
         }
+        self.validate_addresses()
+    }
+
+    /// `[address.<name>]` tables (#2109): DNS-label names, at most
+    /// [`crate::address::MAX_ADDRESSES`], no IP declared twice. The
+    /// council checks the same again against what is already declared.
+    fn validate_addresses(&self) -> Result<(), ConfigError> {
+        let refuse = |name: &str, reason: String| ConfigError::Validation {
+            field: format!("address.{name}"),
+            context: "address".into(),
+            reason,
+        };
+        if self.address.len() > crate::address::MAX_ADDRESSES {
+            return Err(refuse(
+                "*",
+                format!(
+                    "a cluster may declare at most {} addresses",
+                    crate::address::MAX_ADDRESSES
+                ),
+            ));
+        }
+        let mut seen = std::collections::BTreeMap::new();
+        for (name, spec) in &self.address {
+            name.parse::<crate::address::AddressName>()
+                .map_err(|error| refuse(name, error.to_string()))?;
+            if let Some(other) = seen.insert(spec.network.address, name) {
+                return Err(refuse(
+                    name,
+                    format!("{} is already address.{other}", spec.network.address),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -844,17 +876,83 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
     let Some(health) = &app.health else {
         return Ok(());
     };
-    if health.port.or(app.port).is_none() {
+    validate_health(health, app.port, refuse)
+}
+
+/// Check an app's `[health]` block: the fields its `protocol` needs are
+/// there and the ones it can't use aren't, and every timing is in range.
+/// `refuse` builds the error for a field and a reason.
+fn validate_health(
+    health: &super::app::HealthSpec,
+    app_port: Option<u16>,
+    refuse: impl Fn(&str, String) -> ConfigError,
+) -> Result<(), ConfigError> {
+    use super::app::HealthProtocol;
+    let protocol = health.protocol;
+    match protocol {
+        HealthProtocol::Http | HealthProtocol::Https => {
+            let Some(path) = &health.path else {
+                return Err(refuse(
+                    "health.path",
+                    format!("a {protocol} health check needs a path"),
+                ));
+            };
+            // The probe URL is the instance's address followed by this
+            // path, so a path starting with `@` or `//` would move the
+            // probe to another host (#2401).
+            if let Err(reason) = check_http_path(path) {
+                return Err(refuse("health.path", reason));
+            }
+        }
+        HealthProtocol::Tcp | HealthProtocol::Exec => {
+            if health.path.is_some() {
+                return Err(refuse(
+                    "health.path",
+                    format!("a {protocol} health check has no path: path is for http and https"),
+                ));
+            }
+        }
+    }
+    match (protocol, &health.command) {
+        (HealthProtocol::Exec, None) => {
+            return Err(refuse(
+                "health.command",
+                "an exec health check needs a command".to_string(),
+            ));
+        }
+        (HealthProtocol::Exec, Some(command))
+            if command
+                .first()
+                .is_none_or(|program| program.trim().is_empty()) =>
+        {
+            return Err(refuse(
+                "health.command",
+                "an exec health check's command needs a program to run".to_string(),
+            ));
+        }
+        // TODO(#634): exec probes run through `Grill::exec`, with the
+        // timeout killing the command and a per-node cap. Until that lands
+        // the node can't run one, so refuse it rather than leave the app
+        // starting for its whole window.
+        (HealthProtocol::Exec, Some(_)) => {
+            return Err(refuse(
+                "health.protocol",
+                "exec health checks aren't available yet; use tcp or http".to_string(),
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(refuse(
+                "health.command",
+                format!("a {protocol} health check has no command: command is for exec"),
+            ));
+        }
+        (_, None) => {}
+    }
+    if protocol != HealthProtocol::Exec && health.port.or(app_port).is_none() {
         return Err(refuse(
             "health",
             "no port to probe: set health.port or the app's port".to_string(),
         ));
-    }
-    // The probe URL is the instance's address followed by this path, so a
-    // path starting with `@` or `//` would move the probe to another host
-    // (#2401).
-    if let Err(reason) = check_http_path(&health.path) {
-        return Err(refuse("health.path", reason));
     }
     let zero = [
         ("health.interval", health.interval == Some(0)),
@@ -867,6 +965,8 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
             "health.threshold_healthy",
             health.threshold_healthy == Some(0),
         ),
+        ("health.startup_timeout", health.startup_timeout == Some(0)),
+        ("health.restart_after", health.restart_after == Some(0)),
     ];
     if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
         return Err(refuse(field, format!("{field} must be at least 1")));
@@ -876,6 +976,8 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
     let long = [
         ("health.interval", health.interval),
         ("health.initial_delay", health.initial_delay),
+        ("health.startup_timeout", health.startup_timeout),
+        ("health.restart_after", health.restart_after),
     ];
     if let Some((field, Some(value))) = long.iter().find(|(_, v)| v.is_some_and(|v| v > max)) {
         return Err(refuse(
@@ -896,6 +998,39 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
             "health.timeout",
             format!("timeout ({timeout}s) must not be longer than interval ({interval}s)"),
         ));
+    }
+    // The startup window has to hold the first probe, or every instance is
+    // given up before it's asked. Only a window the user wrote can fail
+    // this: the default stretches to cover it.
+    let initial_delay = health.initial_delay.unwrap_or(0);
+    if let Some(startup_timeout) = health.startup_timeout
+        && startup_timeout < initial_delay.saturating_add(timeout)
+    {
+        return Err(refuse(
+            "health.startup_timeout",
+            format!(
+                "startup_timeout ({startup_timeout}s) must cover initial_delay \
+                 ({initial_delay}s) plus one probe's timeout ({timeout}s)"
+            ),
+        ));
+    }
+    if let Some(restart_after) = health.restart_after {
+        if health.restart == Some(false) {
+            return Err(refuse(
+                "health.restart_after",
+                "restart_after has no effect with restart = false: set one or the other"
+                    .to_string(),
+            ));
+        }
+        if restart_after < interval {
+            return Err(refuse(
+                "health.restart_after",
+                format!(
+                    "restart_after ({restart_after}s) must be at least one interval \
+                     ({interval}s)"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -2962,6 +3097,64 @@ exec = "/usr/bin/python3""#,
     // -----------------------------------------------------------------------
 
     #[test]
+    fn address_tables_parse_and_validate() {
+        let config = Config::parse(
+            r#"
+            [address.front]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+
+            [address.front6]
+            network = "2001:db8::50/64"
+            serves = "ingress"
+            "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.address.len(), 2);
+    }
+
+    #[test]
+    fn address_tables_refuse_bad_names_duplicates_and_unknown_purposes() {
+        let duplicate = Config::parse(
+            r#"
+            [address.a]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+            [address.b]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+            "#,
+        )
+        .unwrap();
+        let error = duplicate.validate().unwrap_err().to_string();
+        assert!(error.contains("already address.a"), "{error}");
+
+        let bad_name =
+            Config::parse("[address.Front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"")
+                .unwrap();
+        assert!(bad_name.validate().is_err());
+
+        for toml in [
+            "[address.front]\nnetwork = \"192.168.1.50/32\"\nserves = \"ingress\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"workload\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"\nport = 80",
+        ] {
+            assert!(Config::parse(toml).is_err(), "{toml}");
+        }
+
+        let mut many = String::new();
+        for index in 0..=crate::address::MAX_ADDRESSES {
+            many.push_str(&format!(
+                "[address.a{index}]\nnetwork = \"10.0.0.{}/24\"\nserves = \"ingress\"\n",
+                index + 10
+            ));
+        }
+        assert!(Config::parse(&many).unwrap().validate().is_err());
+    }
+
+    #[test]
     fn validate_namespace_negative_quota_rejected() {
         let config = Config::parse(
             r#"
@@ -3438,6 +3631,170 @@ exec = "/usr/bin/python3""#,
         }
         // A timeout the user wrote still may not outlast the interval.
         assert_app_refused(&format!("{health}\ninterval = 2\ntimeout = 3"), "timeout");
+    }
+
+    /// The error names the field, so a user can see which key to change.
+    fn assert_health_refused(body: &str, field: &str, reason_part: &str) {
+        let error = validate_app_toml(&format!(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\n{body}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(field), "{body}: {error}");
+        assert!(error.contains(reason_part), "{body}: {error}");
+    }
+
+    #[test]
+    fn a_tcp_health_check_needs_no_path() {
+        validate_app_toml("image = \"redis:7\"\nport = 6379\n[app.web.health]\nprotocol = \"tcp\"")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tcp_health_check_still_needs_a_port() {
+        assert_app_refused(
+            "image = \"redis:7\"\n[app.web.health]\nprotocol = \"tcp\"",
+            "health",
+        );
+    }
+
+    #[test]
+    fn an_http_health_check_without_a_path_is_refused() {
+        assert_health_refused("interval = 5", "health.path", "needs a path");
+        assert_health_refused("protocol = \"https\"", "health.path", "https health check");
+    }
+
+    #[test]
+    fn a_path_on_a_tcp_or_exec_check_is_refused() {
+        assert_health_refused(
+            "protocol = \"tcp\"\npath = \"/healthz\"",
+            "health.path",
+            "tcp health check has no path",
+        );
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"true\"]\npath = \"/\"",
+            "health.path",
+            "exec health check has no path",
+        );
+    }
+
+    #[test]
+    fn a_command_on_an_http_or_tcp_check_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\ncommand = [\"true\"]",
+            "health.command",
+            "command is for exec",
+        );
+        assert_health_refused(
+            "protocol = \"tcp\"\ncommand = [\"true\"]",
+            "health.command",
+            "command is for exec",
+        );
+    }
+
+    #[test]
+    fn an_exec_check_without_a_command_is_refused() {
+        assert_health_refused("protocol = \"exec\"", "health.command", "needs a command");
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = []",
+            "health.command",
+            "needs a program",
+        );
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\" \"]",
+            "health.command",
+            "needs a program",
+        );
+    }
+
+    #[test]
+    fn an_exec_check_is_refused_until_exec_probes_land() {
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"pg_isready\", \"-q\"]",
+            "health.protocol",
+            "exec health checks aren't available yet",
+        );
+    }
+
+    #[test]
+    fn zero_startup_timeout_or_restart_after_is_refused() {
+        for field in ["startup_timeout", "restart_after"] {
+            assert_health_refused(
+                &format!("path = \"/\"\n{field} = 0"),
+                &format!("health.{field}"),
+                "at least 1",
+            );
+        }
+    }
+
+    #[test]
+    fn startup_timeout_and_restart_after_longer_than_a_day_are_refused() {
+        for field in ["startup_timeout", "restart_after"] {
+            assert_health_refused(
+                &format!("path = \"/\"\n{field} = 86401"),
+                &format!("health.{field}"),
+                "one day",
+            );
+            validate_app_toml(&format!(
+                "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n{field} = 86400"
+            ))
+            .unwrap_or_else(|error| panic!("{field} = 86400: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_startup_timeout_shorter_than_the_initial_delay_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\ninitial_delay = 60\nstartup_timeout = 30",
+            "health.startup_timeout",
+            "must cover initial_delay",
+        );
+        // It has to hold the first probe's timeout too.
+        assert_health_refused(
+            "path = \"/\"\ninitial_delay = 60\ntimeout = 5\nstartup_timeout = 64",
+            "health.startup_timeout",
+            "must cover initial_delay",
+        );
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n\
+             initial_delay = 60\ntimeout = 5\nstartup_timeout = 65",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_long_initial_delay_alone_stretches_the_default_window() {
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninitial_delay = 600",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_after_shorter_than_an_interval_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\ninterval = 30\nrestart_after = 20",
+            "health.restart_after",
+            "at least one interval",
+        );
+        // A long interval alone stretches the default.
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninterval = 120",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_after_with_restart_false_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\nrestart = false\nrestart_after = 60",
+            "health.restart_after",
+            "no effect with restart = false",
+        );
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\nrestart = false",
+        )
+        .unwrap();
     }
 
     #[test]

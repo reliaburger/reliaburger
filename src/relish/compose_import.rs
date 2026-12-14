@@ -991,7 +991,7 @@ impl Importer<'_> {
         };
 
         let mut health = HealthSpec {
-            path: url.path.clone(),
+            path: Some(url.path.clone()),
             port: None,
             protocol: if url.https {
                 HealthProtocol::Https
@@ -1003,6 +1003,10 @@ impl Importer<'_> {
             threshold_unhealthy: None,
             threshold_healthy: None,
             initial_delay: None,
+            command: None,
+            startup_timeout: None,
+            restart_after: None,
+            restart: None,
         };
         let mut interval = COMPOSE_DEFAULT_INTERVAL_SECS;
         for (key, value) in check {

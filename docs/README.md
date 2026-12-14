@@ -91,7 +91,10 @@ who may connect at all.
 by the cluster's own ingress CA or files you provide. WebSockets and streaming
 pass through in both directions, with a per-route idle timeout and body limit
 for model endpoints that think for minutes and take large prompts, and
-connections drain before an instance stops. Each app can
+connections drain before an instance stops. From 0.4.0 a failover address
+(`[address.NAME]`) keeps one LAN address on exactly one ingress node and moves
+it when that node stops or dies, so a home router's port forward needs no load
+balancer ([manual](manual/03_networking.md#an-address-that-moves)). Each app can
 pick its stop signal, its grace and a pre-stop command, and run sidecars
 that share its network and start before it and stop after it. A Bun restart
 or self-upgrade adopts running sidecars with their app instead of restarting
@@ -1074,6 +1077,10 @@ ownership until captured requests release; an incomplete cleanup can be retried.
 Automatic application restarts refresh DNS and ingress with the replacement's
 confirmed address. Applications with health checks stay out of healthy routing
 until a successful probe; failed backend publication retains cleanup ownership.
+From 0.4.0 a failing health check withdraws an instance from routing at once
+but restarts it only after `restart_after` (60 s) without a return to ready, a
+slow starter gets its `startup_timeout` (300 s) before it's given up, and a
+`tcp` check covers services that don't speak HTTP (#634).
 
 Cluster-signed ingress leaves renew on the first handshake after half their
 validity period. Idle hosts renew when clients return; expired cached leaves

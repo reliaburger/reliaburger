@@ -101,6 +101,9 @@ pub struct CouncilNode {
     node_fault_membership: tokio::sync::Mutex<()>,
     /// When this node, as leader, last served each endpoint consumer.
     consumer_contacts: tokio::sync::Mutex<crate::onion::lease::ConsumerContacts>,
+    /// When this node, as leader, last answered each node's failover
+    /// address renewal (#2109).
+    address_contacts: tokio::sync::Mutex<crate::address::contacts::AddressContacts>,
     /// Master secret for unwrapping CA private keys (in-memory only).
     wrapping_ikm: Option<[u8; 32]>,
     /// The recovery fence (#424) and the Raft metrics as the rest of the node
@@ -243,6 +246,9 @@ impl CouncilNode {
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
                 std::time::Instant::now(),
             )),
+            address_contacts: tokio::sync::Mutex::new(
+                crate::address::contacts::AddressContacts::new(),
+            ),
             wrapping_ikm,
             fence: None,
             #[cfg(test)]
@@ -596,6 +602,14 @@ impl CouncilNode {
     /// so a discharge can never race a poll that renews the same lease.
     pub fn consumer_contacts(&self) -> &tokio::sync::Mutex<crate::onion::lease::ConsumerContacts> {
         &self.consumer_contacts
+    }
+
+    /// The leader's volatile record of failover address renewals (#2109).
+    /// The renewal handler and the assigner both take this lock.
+    pub fn address_contacts(
+        &self,
+    ) -> &tokio::sync::Mutex<crate::address::contacts::AddressContacts> {
+        &self.address_contacts
     }
 
     /// The Raft term this node currently knows.
@@ -2978,22 +2992,29 @@ mod tests {
             .await
             .unwrap();
         let leader = &nodes[(leader_id - 1) as usize];
-        leader.hold_elections_until(std::time::Instant::now() + Duration::from_millis(300));
-        assert!(leader.elections_held());
-        // A later hold extends the deadline; an earlier one doesn't cut it.
+
+        // A short hold ends on its own. The bound only catches a hold that
+        // never ends; it isn't the deadline under test (#2801).
         leader.hold_elections_until(std::time::Instant::now() + Duration::from_millis(100));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            leader.elections_held(),
-            "an earlier deadline cut the hold short"
-        );
-        tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(leader.elections_held());
+        tokio::time::timeout(Duration::from_secs(30), async {
             while leader.elections_held() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("the hold outlived its deadline");
+
+        // A later hold extends the deadline; an earlier one doesn't cut it.
+        // The 30 s hold leaves a stalled host no way to reach its deadline
+        // before the check, and the 1 ms one has long passed by then.
+        leader.hold_elections_until(std::time::Instant::now() + Duration::from_secs(30));
+        leader.hold_elections_until(std::time::Instant::now() + Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            leader.elections_held(),
+            "an earlier deadline cut the hold short"
+        );
         for node in &nodes {
             node.shutdown().await.unwrap();
         }
