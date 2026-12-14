@@ -2748,6 +2748,37 @@ call rewrites the status file to `Stopped`; when it doesn't, the status stays
 call was `stop`. A third test makes the shell fail and expects the fallback
 straight away.
 
+`--no-block` narrows the race but doesn't close it. Re-recording the homepage
+tour for 0.3.6, the "Lose a node" step printed `could not power rb-…-3 off
+from inside (Lima command failed (exit status: 255): ); falling back to
+limactl stop` (#2935). The node had stopped, and the fallback did nothing
+harmful, but the message was wrong. Exit status 255 is ssh's own: the
+connection dropped, which is what happens when the guest beats ssh to
+closing the session. The request had worked.
+
+To tell that apart from a real failure, `power_off` needs the exit code, and
+an `anyhow::Error` only carries text. So `Lima::run` now returns a small
+typed error, `CommandFailed`, defined with `thiserror`, and wraps it in
+`anyhow` as before. Callers that only print it see the same message. The
+one caller that cares asks for it back with `downcast_ref`, which is
+`anyhow`'s way of checking "is the error inside this box a
+`CommandFailed`?", much as `errors.As` does in Go:
+
+```rust
+fn is_dropped_session(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailed>()
+        .is_some_and(|failed| failed.code == Some(SSH_CONNECTION_LOST))
+}
+```
+
+`code` is an `Option<i32>` because a process killed by a signal has no exit
+code at all. A dropped session is then handled like success: we wait for
+`Stopped`, and only print and fall back if the guest is still up at the
+deadline. Any other exit code still falls back at once. Two more tests make
+the fake `limactl` exit 255, once with a guest that stops, which must not
+call `stop`, and once with one that doesn't, which must.
+
 Numbers are the other trap. `relish fault --duration 5m` must fit the request's seconds field:
 
 ```rust

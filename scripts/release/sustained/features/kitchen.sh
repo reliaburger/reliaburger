@@ -66,9 +66,9 @@ if answer.get("exit_code") != 0:
 }
 
 # Run the probe in NODE's soak-kitchen instance through NODE's own API, which
-# runs only its local instances. `relish exec` would run it on the
-# lowest-named node with an instance, whichever node it's sent to (#2682), so
-# every node would read node 1's host path. Prints the agent's JSON answer.
+# runs only its local instances. `relish exec` falls back to another node's
+# instance when NODE's isn't running (#2682), and the probe would read that
+# node's host path under NODE's name. Prints the agent's JSON answer.
 kitchen_exec() {
     local node=$1
     kitchen_probe_request | curl -fsS --max-time 60 --cacert "$ca" -H @"$evidence/.auth-header" \

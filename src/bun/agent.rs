@@ -961,6 +961,14 @@ pub struct BunAgent<G: Grill> {
     /// (empty set) still gets the firewall; comparing the set (not a count)
     /// catches node swaps (M18).
     last_firewall_inputs: Option<crate::firewall::rules::PerimeterInputs>,
+    /// The cluster's declared failover addresses, as the holder loop last
+    /// heard them from the leader (#2109). The perimeter lets them answer
+    /// on the ingress ports only.
+    failover_addresses:
+        Option<tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>>,
+    /// The failover address holder loop's handle (#2109): an upgrade whose
+    /// exec fails lets the node hold addresses again.
+    address_handover: Option<crate::bun::addresses::HandoverHandle>,
     /// Addresses let through the perimeter for a while to enrol (G2).
     join_windows: crate::firewall::rules::JoinWindows,
     /// Deploy history (shared with API for query access).
@@ -1309,6 +1317,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 ..Default::default()
             },
             last_firewall_inputs: None,
+            failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1488,6 +1498,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 ..Default::default()
             },
             last_firewall_inputs: None,
+            failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1761,6 +1773,24 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.perimeter_config.bootstrap_peers = bootstrap_peers;
         self.perimeter_config.operator_cidrs = operator_cidrs;
         self.perimeter_config.service_ports = service_ports;
+        self.last_firewall_inputs = None;
+    }
+
+    /// Follow the cluster's failover addresses (#2109): the perimeter lets
+    /// each answer on `ingress_ports` and nothing else.
+    /// Give the agent the holder loop's handle, so an upgrade whose exec
+    /// fails can tell the loop the node isn't going after all (#2109).
+    pub fn set_address_handover(&mut self, handover: crate::bun::addresses::HandoverHandle) {
+        self.address_handover = Some(handover);
+    }
+
+    pub fn follow_failover_addresses(
+        &mut self,
+        addresses: tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>,
+        ingress_ports: Vec<u16>,
+    ) {
+        self.failover_addresses = Some(addresses);
+        self.perimeter_config.ingress_ports = ingress_ports;
         self.last_firewall_inputs = None;
     }
 

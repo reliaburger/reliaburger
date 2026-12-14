@@ -7550,9 +7550,13 @@ async fn refused_health_publication_prevents_restart_and_preserves_ownership() {
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("health-refusal", root.path());
     let id = InstanceId(format!("default__{name}-0"));
-    let exercise = tokio::time::timeout(Duration::from_secs(12), async {
+    // A hang guard: a quiet host deploys, fails a probe and watches the
+    // 2 s window in about 5 s. A loaded VM can take several times that to
+    // start the process and run its probes, so the guard is a minute, under
+    // nextest's 120 s kill (#2801).
+    let exercise = tokio::time::timeout(Duration::from_secs(60), async {
         let config = reliaburger::config::Config::parse(&format!(
-            "[app.{name}]\nscript = 'exec sleep 60'\nport = 8080\n[app.{name}.health]\npath = '/'\nport = {health_port}\ninterval = 1\ntimeout = 1\nthreshold_unhealthy = 1\nthreshold_healthy = 1\n"
+            "[app.{name}]\nscript = 'exec sleep 600'\nport = 8080\n[app.{name}.health]\npath = '/'\nport = {health_port}\ninterval = 1\ntimeout = 1\nthreshold_unhealthy = 1\nthreshold_healthy = 1\n"
         ))?;
         let (events, mut results) = mpsc::channel(64);
         commands.send(AgentCommand::Deploy { config, events }).await?;

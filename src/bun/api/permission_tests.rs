@@ -1453,6 +1453,11 @@ fn principal_body(path: &str) -> Option<&'static str> {
         "/v1/logs/export" => r#"{"destination":"/nonexistent/reliaburger-export"}"#,
         "/v1/nodes/decommission" => r#"{"node_id":"","workloads_stopped":true,"reason":"test"}"#,
         "/v1/batch/run" => r#"{"batch_id":1,"callback_base_url":null,"jobs":[]}"#,
+        "/v1/addresses/renew" => r#"{"node_id":"node-1","report":{}}"#,
+        "/v1/addresses/release" => {
+            r#"{"node_id":"node-1","name":"front","generation":1,"reason":{"reason":"stopping"}}"#
+        }
+        "/v1/addresses/move" => r#"{"name":"front"}"#,
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }

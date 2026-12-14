@@ -1611,11 +1611,17 @@ mod tests {
                 true
             }
             async fn run(&self, _: &TaskInvocation, _: Duration, _: &CancellationToken) -> Attempt {
+                // The runner waits 195 ms before its command starts, then
+                // the command runs for whatever is left. A busy host can wake
+                // the sleep late; that lateness counts as running time, not
+                // waiting, so the wait the pool sees doesn't depend on how
+                // late the timer fired (#2801).
+                let began = Instant::now();
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 Attempt {
                     outcome: AttemptOutcome::Exited { code: 0 },
                     output: CapturedOutput::default(),
-                    ran: Some(Duration::from_millis(5)),
+                    ran: Some(began.elapsed().saturating_sub(Duration::from_millis(195))),
                 }
             }
         }

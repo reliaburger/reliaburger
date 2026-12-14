@@ -533,6 +533,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
                 synced_at_unix_seconds: None,
                 error: None,
             },
+            front_door: crate::bun::summary::FrontDoorSection::default(),
             jobs: job_runs(state).await,
             jobs_trimmed: jobs_trimmed(state).await,
             leases: Vec::new(),
@@ -587,6 +588,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
         apps,
         upgrade_in_progress: desired.active_upgrade.is_some(),
         gitops,
+        front_door: crate::bun::summary::FrontDoorSection::of(&desired.addresses),
         jobs: job_runs(state).await,
         jobs_trimmed: jobs_trimmed(state).await,
         leases: desired

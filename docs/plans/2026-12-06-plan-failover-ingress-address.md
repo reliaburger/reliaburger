@@ -661,6 +661,16 @@ The maintainer decided on 9 December 2026, about 07:15 GMT: "All recommended, no
 11. What the address answers: **(a)**, only the ingress ports, by an nftables rule per address.
 12. What gates the tag: **(a)**, the Wyse exit test, run by hand before the tag with its record, plus the QEMU appliance lane in the gate.
 
+### 13 December 2026
+
+After the first implementation (#2945), measured in the in-process cluster
+test: a graceful handover takes 2 to 3 s (the leader's next pass, the new
+holder's next renewal, its probe), a crashed holder about 9 s, and a crashed
+holder that was also the leader about 12 s. The maintainer accepted the 2 to
+3 s handover for 0.4.0: the leader doesn't tell the new holder directly, as
+"Taking the address" first had it. The three-namespace bridge test runs in a
+throwaway Lima VM of its own, never in the shared `reliaburger-test` VM.
+
 ## Done when
 
 The record, lease and node side are on `release-1-4-0` with their tests; the

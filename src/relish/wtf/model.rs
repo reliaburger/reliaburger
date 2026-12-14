@@ -524,6 +524,9 @@ pub struct ClusterEvidence {
     /// The cluster's ACME settings and each `acme` host's certificate
     /// (#1667). No key material.
     pub acme: Evidence<crate::wrapper::acme::status::AcmeStatus>,
+    /// The failover addresses, their holders and, from the leader, why an
+    /// unheld one is unheld (#2109).
+    pub addresses: Evidence<crate::address::status::AddressListing>,
     /// What the policies in force would now say about every committed app
     /// and job (#1119), the report `relish policy audit` prints.
     pub policies: Evidence<crate::policy::audit::PolicyAudit>,

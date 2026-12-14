@@ -239,6 +239,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "networking",
     },
     CheckKind {
+        id: "addresses",
+        findings: &["address-unheld", "address-conflict"],
+        sources: &["addresses"],
+        tests: "Reads the cluster's failover addresses from the leader. An address no node \
+                holds is critical, with the leader's reason: no eligible node (each node's \
+                own reason, such as a rootless Bun or no interface on the segment), or \
+                another device answering for it, named by its MAC. Without addresses \
+                there's no row.",
+        docs: "03_networking.md#an-address-that-moves",
+        manual: "networking",
+    },
+    CheckKind {
         id: "gitops",
         findings: &[
             "gitops-plaintext-secret",

@@ -1417,6 +1417,7 @@ mod tests {
                 }),
                 gitops: available(GitOpsObservation::default()),
                 acme: available(Default::default()),
+                addresses: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(Vec::new()),
                 job_waits: available(Vec::new()),
@@ -1542,6 +1543,7 @@ mod tests {
                 synced_at_unix_seconds: None,
                 error: None,
             }),
+            front_door: SummarySection::complete(Default::default()),
             agents: SummarySection::complete(AgentsSection {
                 leases: 1,
                 first_leases: vec![LeaseBrief {

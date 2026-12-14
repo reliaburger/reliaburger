@@ -1,0 +1,5 @@
+---
+source: src/relish/addresses_cmd.rs
+expression: "render_addresses(&AddressListing::default(), NOW)"
+---
+No failover addresses. Declare one with an [address.NAME] table and relish apply.

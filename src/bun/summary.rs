@@ -233,6 +233,8 @@ pub struct ClusterSummary {
     pub certs: Section<CertsSection>,
     /// GitOps sync, `None` when GitOps isn't configured.
     pub gitops: Section<GitOpsSection>,
+    /// The failover addresses and who holds each (#2109).
+    pub front_door: Section<FrontDoorSection>,
     /// Agent leases held and proposals waiting for a person.
     pub agents: Section<AgentsSection>,
 }
@@ -733,6 +735,41 @@ pub struct CertBrief {
     pub not_after_unix_seconds: u64,
 }
 
+/// The cluster's failover addresses (#2109): one entry per address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrontDoorSection {
+    /// Each declared address, by name.
+    pub addresses: Vec<FrontDoorAddress>,
+}
+
+/// One failover address and its holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrontDoorAddress {
+    /// Its name.
+    pub name: String,
+    /// The address.
+    pub address: String,
+    /// The node that holds it, if any.
+    pub holder: Option<String>,
+}
+
+impl FrontDoorSection {
+    /// The section from the council's records.
+    pub fn of(addresses: &crate::address::FailoverAddresses) -> Self {
+        Self {
+            addresses: addresses
+                .records
+                .iter()
+                .map(|(name, record)| FrontDoorAddress {
+                    name: name.to_string(),
+                    address: record.network.address.to_string(),
+                    holder: record.holder.as_ref().map(|node| node.0.clone()),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// GitOps sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitOpsSection {
@@ -980,6 +1017,9 @@ pub struct LeaderView {
     pub upgrade_in_progress: bool,
     /// GitOps sync.
     pub gitops: GitOpsSection,
+    /// The failover addresses and their holders (#2109).
+    #[serde(default)]
+    pub front_door: FrontDoorSection,
     /// Job runs.
     pub jobs: Vec<JobRun>,
     /// Namespaces that may have dropped runs that finished in the last
@@ -1200,6 +1240,10 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
         gitops: match leader {
             Ok(view) => Section::complete(view.gitops.clone()),
             Err(_) => Section::missing(leader_missing("GitOps")),
+        },
+        front_door: match leader {
+            Ok(view) => Section::complete(view.front_door.clone()),
+            Err(_) => Section::missing(leader_missing("the failover addresses")),
         },
         agents: match leader {
             Ok(view) => Section::complete(agents_section(&view.leases, &view.proposals)),
@@ -2023,6 +2067,7 @@ mod tests {
                 synced_at_unix_seconds: None,
                 error: None,
             },
+            front_door: FrontDoorSection::default(),
             jobs: Vec::new(),
             jobs_trimmed: Vec::new(),
             leases: Vec::new(),

@@ -269,6 +269,15 @@ pub async fn collect_with_latency(
         // ACME lives in the council; a standalone node has none.
         Evidence::available(collected_at, Default::default())
     };
+    let addresses = if cluster_enabled {
+        match bounded("failover addresses", client.addresses()).await {
+            Ok(listing) => Evidence::available(collected_at, listing),
+            Err(reason) => Evidence::Unavailable { reason },
+        }
+    } else {
+        // Failover addresses live in the council; a standalone node has none.
+        Evidence::available(collected_at, Default::default())
+    };
     let policies = if cluster_enabled {
         match bounded("policy audit", client.policy_audit()).await {
             Ok(audit) => Evidence::available(collected_at, audit),
@@ -311,6 +320,7 @@ pub async fn collect_with_latency(
             isolation,
             gitops,
             acme,
+            addresses,
             policies,
             backups,
             job_waits,

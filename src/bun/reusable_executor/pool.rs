@@ -2436,6 +2436,17 @@ mod tests {
             true
         }));
         let handle = old.cleanup.as_ref().unwrap().id();
+        // The blocking pool starts the cleanup when it gets a thread, which a
+        // busy host can delay past both short retires below. Wait for it, so
+        // the count afterwards proves the retires didn't start another
+        // (#2615, #2801).
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while started.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the blocking cleanup never started");
         for _ in 0..2 {
             assert!(!pool.retire(&mut old, Duration::from_millis(20)).await);
             assert_eq!(old.cleanup.as_ref().unwrap().id(), handle);
@@ -2454,7 +2465,7 @@ mod tests {
                 root.path(),
             ));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while pool.slots.lock().await[1].busy {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2471,7 +2482,7 @@ mod tests {
             budget.capacity().saturating_sub(&reservation())
         );
         resume.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while pool.slots.lock().await[0].busy {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2671,14 +2682,15 @@ mod tests {
         let budget = ExecutionBudget::new(Resources::new(1000, 1 << 30, 0));
         let pool = pool(&ProcessGrill::new(), HangingKill::default(), &budget);
         let callers = Arc::new(AtomicU64::new(0));
+        let cycles = Arc::new(AtomicU64::new(0));
         let stop = CancellationToken::new();
         // One caller after another, in the executor's order: counted, slot
         // checked out, command started, slot vacated, no longer counted.
         let caller = tokio::spawn({
-            let (pool, callers, stop) = (pool.clone(), callers.clone(), stop.clone());
+            let (pool, callers, cycles, stop) =
+                (pool.clone(), callers.clone(), cycles.clone(), stop.clone());
             async move {
                 let cancel = CancellationToken::new();
-                let mut cycles = 0u64;
                 while !stop.is_cancelled() {
                     callers.fetch_add(1, Ordering::Relaxed);
                     let (index, _, _) = pool
@@ -2690,15 +2702,27 @@ mod tests {
                     tokio::task::yield_now().await;
                     pool.release(index, None).await;
                     callers.fetch_sub(1, Ordering::Relaxed);
-                    cycles += 1;
+                    cycles.fetch_add(1, Ordering::Relaxed);
                     // ...and the next caller starts a moment after it ends.
                     tokio::task::yield_now().await;
                 }
-                cycles
             }
         });
+        // Sample until the caller has cycled enough times and one sample has
+        // caught a command running, not for a fixed number of samples: under
+        // coverage on a loaded host, 20,000 samples once finished before the
+        // caller cycled at all. The deadline only stops a broken caller from
+        // hanging the run.
+        const ENOUGH_CYCLES: u64 = 200;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut seen_active = 0;
-        for _ in 0..20_000 {
+        while cycles.load(Ordering::Relaxed) < ENOUGH_CYCLES || seen_active == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "after 20 s the caller had cycled {} times (wanted {ENOUGH_CYCLES}) \
+                 and {seen_active} active commands were sampled",
+                cycles.load(Ordering::Relaxed)
+            );
             let sample = pool.command_activity(7, &callers).await;
             assert!(
                 sample.active <= sample.callers,
@@ -2710,8 +2734,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         stop.cancel();
-        assert!(caller.await.unwrap() > 0, "the caller never cycled");
-        assert!(seen_active > 0, "never sampled an active command");
+        caller.await.unwrap();
     }
 
     #[tokio::test]

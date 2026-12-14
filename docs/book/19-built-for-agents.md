@@ -3314,7 +3314,7 @@ runs against whatever this build carries:
   paths were relative to `src/`, which made every path an agent quoted subtly
   wrong.
 - `the_digest_is_the_tarballs`: the recorded digest matches the bytes.
-- `the_bundle_stays_under_seven_megabytes_at_release_level`: a debug build
+- `the_bundle_stays_under_ten_megabytes_at_release_level`: a debug build
   compresses at level 3, so the test compresses the tarball at 19 itself and
   checks what a release would embed. The failure message says what to do: drop
   something from the list, or raise the ceiling on purpose. The ceiling was
@@ -3322,7 +3322,11 @@ runs against whatever this build carries:
   queued pull requests together took it to 6.33 MB. Each passed alone; only
   the merge queue, testing them together, crossed the line. The biggest single
   addition was a fuzz corpus, 67 KB compressed, and the fuzz tests read it, so
-  it stays: we raised the ceiling to 7 MiB on purpose instead.
+  it stays: we raised the ceiling to 7 MiB on purpose instead. It went to
+  7.5 MiB in 0.3.6 for the agent work, and to 10 MiB in 0.4.0, when the
+  failover address and the health lifecycle took the bundle 25 KB past
+  7.5 MiB with more of both still to come. Nothing in it was spare, so this
+  time it moved with room to grow instead of by another small step.
 
 The second kind packs a small tree in a temporary directory, so the result is
 known exactly: two packs of the same files give the same digest and the same

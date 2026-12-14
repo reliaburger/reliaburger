@@ -489,6 +489,7 @@ mod tests {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 

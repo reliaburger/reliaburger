@@ -2494,5 +2494,29 @@
     "function": "exec_attach_through_the_relay_reaches_another_node",
     "binary": "reliaburger::placement",
     "test": "exec_attach_through_the_relay_reaches_another_node"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_adds_refreshes_and_removes_v4_and_v6",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_adds_refreshes_and_removes_v4_and_v6"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_expires_by_itself_when_its_lifetime_runs_out",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_expires_by_itself_when_its_lifetime_runs_out"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_probes_and_announces_through_a_packet_socket",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_probes_and_announces_through_a_packet_socket"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
   }
 ]

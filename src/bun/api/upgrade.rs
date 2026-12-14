@@ -8,6 +8,7 @@ use super::*;
 pub(super) async fn upgrade_apply_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     connection: Option<axum::Extension<crate::sesame::connection::ConnectionClosed>>,
+    handover: Option<axum::Extension<crate::bun::addresses::HandoverHandle>>,
     State(state): State<ApiState>,
     body: String,
 ) -> Response {
@@ -26,13 +27,30 @@ pub(super) async fn upgrade_apply_handler(
     };
 
     let answer_delivered = connection.map(|axum::Extension(closed)| closed);
-    match ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeApply {
+    // The exec closes the Wrapper's connections anyway, so hand any failover
+    // address over first, while the next node can take it at once (#2109).
+    // The failover address holder loop's handle, when Bun started one (#2109).
+    let handover = handover.map(|axum::Extension(handover)| handover);
+    if let Some(handover) = &handover {
+        handover
+            .hand_over(
+                crate::address::ReleaseReason::Upgrading,
+                crate::bun::addresses::HANDOVER_WAIT,
+            )
+            .await;
+    }
+    let answer = ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeApply {
         directive,
         response,
         answer_delivered,
     })
-    .await
+    .await;
+    if !matches!(answer, Ok(Ok(())))
+        && let Some(handover) = &handover
     {
+        handover.resume().await;
+    }
+    match answer {
         Ok(Ok(())) => exec_follows(serde_json::json!({ "status": "upgrading" })),
         Ok(Err(crate::bun::BunError::Upgrade(
             error @ crate::upgrade::UpgradeError::AlreadyRunning { .. },
@@ -102,6 +120,7 @@ pub(super) async fn upgrade_status_handler(
 pub(super) async fn upgrade_rollback_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     connection: Option<axum::Extension<crate::sesame::connection::ConnectionClosed>>,
+    handover: Option<axum::Extension<crate::bun::addresses::HandoverHandle>>,
     State(state): State<ApiState>,
     body: String,
 ) -> Response {
@@ -129,13 +148,28 @@ pub(super) async fn upgrade_rollback_handler(
     };
 
     let answer_delivered = connection.map(|axum::Extension(closed)| closed);
-    match ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeRollback {
+    // The failover address holder loop's handle, when Bun started one (#2109).
+    let handover = handover.map(|axum::Extension(handover)| handover);
+    if let Some(handover) = &handover {
+        handover
+            .hand_over(
+                crate::address::ReleaseReason::Upgrading,
+                crate::bun::addresses::HANDOVER_WAIT,
+            )
+            .await;
+    }
+    let answer = ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeRollback {
         version: request.version,
         response,
         answer_delivered,
     })
-    .await
+    .await;
+    if !matches!(answer, Ok(Ok(())))
+        && let Some(handover) = &handover
     {
+        handover.resume().await;
+    }
+    match answer {
         Ok(Ok(())) => exec_follows(serde_json::json!({ "status": "rolling back" })),
         Ok(Err(e)) => (
             StatusCode::CONFLICT,

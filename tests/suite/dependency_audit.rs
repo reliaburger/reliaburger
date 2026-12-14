@@ -265,6 +265,34 @@ fn only_dependencies_lock_the_unmaintained_time_crates_and_audit_excuses_only_th
     }
 }
 
+/// chrono (RUSTSEC-2026-0543) stays excused only while crates we can't
+/// replace without a rewrite still need it: Arrow, Parquet, DataFusion,
+/// object_store, oci-client and openraft 0.9. rmcp 3.13, schemars and
+/// prometheus-parse 0.3 moved to jiff or dropped it (#2036), so a crate
+/// outside this list that brings chrono back fails here, and the exception
+/// can't quietly gain new users.
+#[test]
+fn only_known_dependencies_lock_chrono() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let allowed_prefixes = ["arrow-", "datafusion", "openraft"];
+    let allowed = ["chrono-tz", "object_store", "oci-client", "parquet"];
+    for package in lock.split("[[package]]") {
+        if !package.contains("\n \"chrono\",\n") && !package.contains("\n \"chrono ") {
+            continue;
+        }
+        let name = package
+            .split("\nname = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        assert!(
+            allowed.contains(&name) || allowed_prefixes.iter().any(|p| name.starts_with(p)),
+            "{name} depends on chrono, which is unmaintained (RUSTSEC-2026-0543)"
+        );
+    }
+}
+
 /// RUSTSEC-2026-0620: curve25519-dalek before 5.1.0 can compute a wrong scalar
 /// multiplication on its AVX-512 backend. Only x25519-dalek 2, through age
 /// 0.11.5, locked 4.1.3, and the audit excused it while it was locked. age

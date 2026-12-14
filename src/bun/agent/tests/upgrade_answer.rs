@@ -216,3 +216,59 @@ async fn a_redelivered_directive_leaves_the_node_taking_work() {
     shutdown.cancel();
     let _ = running.await;
 }
+
+/// #2109: the upgrade route hands the node's failover addresses over before
+/// it asks for the exec, and the agent answers before it execs. When the
+/// exec then fails, the node is still here, so the agent tells the holder
+/// loop to take addresses again; otherwise it would stay "leaving" for good.
+#[tokio::test]
+async fn a_failed_exec_lets_the_node_hold_addresses_again() {
+    let Fixture {
+        _dir,
+        data,
+        store,
+        manager,
+        directive,
+    } = fixture();
+    let (mut agent, tx, shutdown) = test_agent();
+    agent.set_upgrade_manager(manager);
+    let (handover, mut requests) = crate::bun::addresses::HandoverHandle::pair();
+    agent.set_address_handover(handover);
+    let running = tokio::spawn(async move { agent.run().await });
+    let delivered = CancellationToken::new();
+    let (response, answer) = oneshot::channel();
+    tx.send(AgentCommand::UpgradeApply {
+        directive,
+        response,
+        answer_delivered: Some(crate::sesame::connection::ConnectionClosed::from_token(
+            delivered.clone(),
+        )),
+    })
+    .await
+    .unwrap();
+    let answer_wait =
+        crate::upgrade::compatibility::QUERY_DEADLINE + std::time::Duration::from_secs(10);
+    tokio::time::timeout(answer_wait, answer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The exec will fail: the staged binary isn't executable.
+    std::fs::write(
+        store.binary_path(&"0.2.0".parse().unwrap()),
+        b"not an executable",
+    )
+    .unwrap();
+    delivered.cancel();
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv())
+        .await
+        .expect("the agent never told the holder loop the node is staying")
+        .unwrap();
+    assert!(
+        matches!(resumed, crate::bun::addresses::Control::Resume),
+        "{resumed:?}"
+    );
+    assert_eq!(marker_phase(&data), None);
+    shutdown.cancel();
+    let _ = running.await;
+}

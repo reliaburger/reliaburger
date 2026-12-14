@@ -779,10 +779,22 @@ The read goes through each node's own `/v1/exec`, never `relish exec`. The first
 used `relish exec soak-kitchen` sent to each node in turn, and the seventh fast soak
 reported 36 wrong host-path reads out of 56: node 2 and node 3 kept "seeing" node 1's
 token. That looked like a host-path mount leaking across nodes, but it was the harness.
-`relish exec` picks the instance itself, the lowest-named node that has one (#2682), so
+`relish exec` picked the instance itself, on the lowest-named node that had one (#2682), so
 every read was node 1's instance. A node's own `/v1/exec` runs only its local instances,
 which is the question the check means to ask, so the kitchen now posts the probe there, as
 the secrets feature already did.
+
+`relish exec` now starts from the node it's sent to (Chapter 3), but that doesn't make it
+the right tool for this. When the node's own instance isn't running, say during a rollout or
+just after a fault, `relish` falls back to another node's instance and says so on stderr,
+which the harness throws away. The read succeeds, and a file named for node 2 holds node 1's
+answer. So every read that names a node goes through one helper in `qualify-sustained.sh`,
+`node_exec NODE APP NAMESPACE SCRIPT`, which posts to that node's `/v1/exec` and fails when the
+node has no instance (a `404`) or the command exits non-zero. The heavy check's
+`identity-NODE.txt` (the `soak-identity` certificate's serial and expiry) and the rotation
+feature's per-node `soak-mtls-a` reads use it. A missing file is honest; a file with the
+wrong node's certificate isn't. `test_no_per_node_read_goes_through_relish_exec` keeps it that
+way: it fails on any `rel_on "$node" exec` in the harness or its features.
 
 The sidecar also tripped one of the soak's oldest checks. The leak checker compares each
 node's runc containers with the cluster's instances, and any container without an instance
@@ -2857,6 +2869,18 @@ runtime runs. The three membership cases deploy nothing at all. The
 placement case does need a label on some node, or it reports "unknown", so
 node 1 carries one.
 
+The first run against a published release was v0.3.6, on both
+architectures: the one-node lane passed its exec-app steps, and the three
+nodes passed all 25 cases that apply, with none of the required ones
+skipped. That was the evidence the row was waiting for, so the process
+runtime is Ready, with its restrictions said plainly: no isolation, by
+design; foreground processes only; no images. The record also says what the
+gate doesn't cover. Sixteen cases need a container runtime (volumes, config
+files, `allow_from`, ingress routes, workload certificates), so the profile
+skips them on this runtime, and the row says those features are tested only
+on containers. Ready is a statement about what the gate ran, not about
+everything the runtime might do.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
@@ -3222,6 +3246,14 @@ exception can't become cover for new code, and it fails if an exception outlives
 in the lockfile. [#2036](https://github.com/reliaburger/reliaburger/issues/2036) removes
 them as upstream moves. Unmaintained means nobody will fix the next bug, not that a bug is
 known, and that's what a dated exception is for.
+
+The first one went in December, without any code of ours changing. `object_store` 0.14.3
+dropped `humantime`, so a `cargo update` took it out of the lockfile, and the test's second
+job turned red until the exception went too. The same refresh took `rmcp` 3.13 and
+`prometheus-parse` 0.3, which moved to `jiff`. That doesn't retire chrono, since Arrow,
+DataFusion, `object_store`, the OCI client and `openraft` 0.9 still need it, but it shrinks
+the list, and a new test fails if any crate outside that list starts locking chrono again
+([the 13 December review](../qualification/2026-12-13-dependency-exceptions.md)).
 
 Sometimes the next major version isn't there to take. bincode's list said 1→3, and bincode
 3.0.0 turned out to be a crate whose only code is a `compile_error!`, published when its

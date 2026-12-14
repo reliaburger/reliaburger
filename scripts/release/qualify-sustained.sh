@@ -561,6 +561,25 @@ api_get() {
     curl -fsS --max-time 20 --cacert "$ca" -H @"$evidence/.auth-header" \
         --connect-to "${vm[node]}:9117:127.0.0.1:$(( api_port + node - 1 ))" "https://${vm[node]}:9117$path"
 }
+# Run SCRIPT under /bin/sh in NAMESPACE/APP's instance on NODE, through
+# NODE's own /v1/exec, which runs only that node's instances and answers 404
+# when it has none. `relish exec` sent to NODE falls back to another node's
+# instance instead, so evidence named for NODE could hold another node's
+# answer (#2682). Prints the command's output (stdout, then stderr) and
+# fails when the request or the command does.
+node_exec() {
+    local node=$1 app=$2 namespace=$3 script=$4
+    python3 -c 'import json, sys; print(json.dumps({"command": ["/bin/sh", "-c", sys.argv[1]]}))' "$script" \
+        | curl -fsS --max-time 60 --cacert "$ca" -H @"$evidence/.auth-header" \
+            -H 'Content-Type: application/json' --data-binary @- \
+            --connect-to "${vm[node]}:9117:127.0.0.1:$(( api_port + node - 1 ))" \
+            "https://${vm[node]}:9117/v1/exec/$app/$namespace" \
+        | python3 -c '
+import json, sys
+answer = json.load(sys.stdin)
+sys.stdout.write(answer.get("output") or "")
+raise SystemExit(0 if answer.get("exit_code") == 0 else 1)'
+}
 kill_bun() {
     local node=$1
     job_mark_fault "$node" "${current_slot:-agent-kill}" wait
@@ -1528,7 +1547,7 @@ collect() {
             api_get "$node" /v1/diagnostics > "$directory/diagnostics-${vm[node]}.json" 2>/dev/null || true
             guest_report | gsh_in "$node" 2>/dev/null | split_report "$directory" "${vm[node]}" || true
             memory_report "$node" cursor > "$directory/memory-${vm[node]}.txt" || true
-            rel_on "$node" exec soak-identity cat /run/reliaburger/identity/cert.pem 2>/dev/null \
+            node_exec "$node" soak-identity default 'cat /run/reliaburger/identity/cert.pem' 2>/dev/null \
                 | openssl x509 -noout -serial -enddate > "$directory/identity-${vm[node]}.txt" 2>/dev/null || true
         else
             guest_report | sed '/^section ingress/,$d' | gsh_in "$node" 2>/dev/null | split_report "$directory" "${vm[node]}" || true

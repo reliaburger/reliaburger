@@ -30,6 +30,8 @@ pub const APP_LIST_HINT: &str = "relish apps";
 pub const JOBS_HINT: &str = "relish jobs";
 pub const FAULTS_HINT: &str = "relish fault list";
 pub const GITOPS_HINT: &str = "relish gitops status";
+/// Where `relish status` sends a reader about an unheld failover address.
+pub const ADDRESSES_HINT: &str = "relish addresses";
 pub const PROPOSALS_HINT: &str = "relish proposal list";
 pub const LEASES_HINT: &str = "relish lease list";
 pub const WTF_HINT: &str = "relish wtf";
@@ -45,6 +47,7 @@ pub const HINTS: &[&str] = &[
     JOBS_HINT,
     FAULTS_HINT,
     GITOPS_HINT,
+    ADDRESSES_HINT,
     PROPOSALS_HINT,
     LEASES_HINT,
     WTF_HINT,
@@ -246,7 +249,44 @@ pub fn section_lines(summary: &ClusterSummary) -> Vec<Line> {
         summary.scoped,
         agents_line,
     ));
+    // The front door gets a line only where an address is declared (#2109).
+    let front_door_declared = summary
+        .front_door
+        .value
+        .as_ref()
+        .is_none_or(|front_door| !front_door.addresses.is_empty());
+    if front_door_declared {
+        lines.push(section_line(
+            "front door",
+            &summary.front_door,
+            summary.scoped,
+            front_door_line,
+        ));
+    }
     lines
+}
+
+/// `192.168.1.50 on wyse-1`; a problem when an address has no holder,
+/// because then nothing answers the router's port forward.
+fn front_door_line(front_door: &crate::bun::summary::FrontDoorSection) -> Line {
+    let mut unheld = 0;
+    let parts: Vec<String> = front_door
+        .addresses
+        .iter()
+        .map(|address| match &address.holder {
+            Some(holder) => format!("{} on {holder}", address.address),
+            None => {
+                unheld += 1;
+                format!("{} on no node", address.address)
+            }
+        })
+        .collect();
+    let text = parts.join(", ");
+    if unheld > 0 {
+        flagged("front door", text, Mark::Problem, Some(ADDRESSES_HINT))
+    } else {
+        quiet("front door", text)
+    }
 }
 
 fn quiet(section: &'static str, text: impl Into<String>) -> Line {

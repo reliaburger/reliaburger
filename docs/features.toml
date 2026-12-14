@@ -505,6 +505,16 @@ docs = ["docs/roadmap.md#releases-after-010"]
 evidence = "#1667 is in milestone 0.4.0."
 needs_maintainer = "The roadmap's 0.3.0 entry and the whitepaper still promise ACME under F08 (#369), but #1667 sits in 0.4.0. Which is it?"
 
+[[group.feature]]
+name = "Failover ingress address"
+status = "planned"
+milestone = "0.4.0"
+summary = "One LAN address that the council keeps on exactly one ingress node and moves when that node stops or dies, so a router's port forward needs no load balancer."
+restrictions = "Layer 2 only: no BGP, and most VPS networks ignore gratuitous ARP. Linux, rootful Bun."
+issues = [2109]
+docs = ["docs/manual/03_networking.md#an-address-that-moves", "docs/design/ingress-wrapper.md"]
+evidence = "#2109 is in milestone 0.4.0; on the release-0-4-0 train with unit, property and in-process tests, before any gate."
+
 # --- Security and identity ---------------------------------------------------
 
 [[group]]
@@ -1248,13 +1258,13 @@ evidence = "docs/README 'Scope and limits'; F02 #360 in Later. The gated suite `
 
 [[group.feature]]
 name = "Process runtime"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "`bun --runtime process` supervises allowlisted host binaries with no container runtime, on macOS or Linux."
-restrictions = "Foreground processes only, no isolation, and no images. A cooperative supervision contract, not a security boundary, by design: it isn't a flaw that will be fixed."
-issues = [360, 2646]
+restrictions = "No isolation, by design: a cooperative supervision contract, not a security boundary, and not a flaw that will be fixed. Foreground processes only, and no images. Volumes, config files, `allow_from`, ingress routes and workload certificates are tested only on container runtimes."
+issues = [360]
 docs = ["docs/README.md#processgrill-built-in-fallback", "docs/manual/00_getting-started.md#from-source-without-containers"]
-evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, so the row is Beta (5 December 2026) and can be Ready once the release gate runs a node with `--runtime process` (the soaks run runc nodes; their process jobs are host jobs, not this runtime; #2646)."
+evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, and (5 December) that the row is Ready once the release gate runs the whole process-grill profile, multi-node cases included. From 0.3.6 the process-runtime lane does: on x86_64 and arm64, one node took an exec app through a restart, a roll and an image refusal, and three nodes in network namespaces passed the profile with no required case skipped (docs/qualification/2026-12-12-v0.3.6-process-runtime.md, #2646)."
 
 [[group.feature]]
 name = "Apple Container"
