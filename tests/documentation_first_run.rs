@@ -265,7 +265,7 @@ command = ["--port", "0"]
             "apps",
             "--instances",
         ],
-        "\"state\": \"running\"",
+        "\"state\": \"ready\"",
     );
     let rows: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert!(

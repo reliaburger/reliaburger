@@ -650,6 +650,7 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
         });
     }
 
+    validate_deploy_against_health(name, app)?;
     validate_app_stop(name, app)?;
     validate_app_inits(name, app)?;
     validate_app_sidecars(name, app)?;
@@ -823,6 +824,43 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
     Ok(())
 }
 
+/// Refuse a `[deploy] health_timeout` shorter than the first passes the
+/// app's health check could give a replacement (`initial_delay` plus
+/// `threshold_healthy` intervals): every deploy would roll back before its
+/// check could pass (review of #2958).
+fn validate_deploy_against_health(
+    name: &str,
+    app: &super::app::AppSpec,
+) -> Result<(), ConfigError> {
+    let Some(written) = app
+        .deploy
+        .as_ref()
+        .and_then(|deploy| deploy.health_timeout.as_deref())
+        .and_then(crate::meat::deploy_types::parse_duration)
+    else {
+        return Ok(());
+    };
+    let Some(check) = crate::bun::health::HealthCheckConfig::for_app(app) else {
+        return Ok(());
+    };
+    let needed = check
+        .initial_delay
+        .saturating_add(check.interval.saturating_mul(check.threshold_healthy));
+    if written < needed {
+        return Err(ConfigError::Validation {
+            field: "deploy.health_timeout".to_string(),
+            context: format!("app {name:?}"),
+            reason: format!(
+                "health_timeout ({}s) is shorter than its health check can first pass: \
+                 initial_delay plus threshold_healthy intervals is {}s",
+                written.as_secs(),
+                needed.as_secs()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse an ingress route every node's routing rebuild would skip, so a
 /// typo like `tls = "acme"` fails at apply and lint instead of silently
 /// serving no route (#700).
@@ -991,6 +1029,16 @@ fn validate_health(
         ));
     }
     let timeout = crate::bun::health::timeout_secs(health.timeout, interval);
+    let max_exec_timeout = crate::bun::health::MAX_EXEC_TIMEOUT_SECS;
+    if protocol == HealthProtocol::Exec && timeout > max_exec_timeout {
+        return Err(refuse(
+            "health.timeout",
+            format!(
+                "an exec health check's timeout ({timeout}s) must be at most \
+                 {max_exec_timeout}s: a running probe holds one of the node's exec slots"
+            ),
+        ));
+    }
     // A probe that may outlast the interval overlaps the next one. Equal is
     // allowed: seconds are whole, so a 1 s interval needs a 1 s timeout.
     // Only a timeout the user wrote can fail this: the default is cut to the
@@ -3707,6 +3755,42 @@ exec = "/usr/bin/python3""#,
             "health.command",
             "needs a program",
         );
+    }
+
+    /// Review of #2958: an exec probe holds one of the node's four slots for
+    /// its whole timeout, so a day-long one could starve every other app's
+    /// probes. Its timeout is capped at a minute.
+    #[test]
+    fn an_exec_check_with_a_timeout_over_a_minute_is_refused() {
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"true\"]\ninterval = 600\ntimeout = 61",
+            "health.timeout",
+            "at most 60s",
+        );
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+             interval = 600\ntimeout = 60",
+        )
+        .unwrap();
+    }
+
+    /// Review of #2958: a `health_timeout` shorter than the first passes a
+    /// check can give rolls every deploy back.
+    #[test]
+    fn a_health_timeout_shorter_than_the_check_can_pass_is_refused() {
+        let error = validate_app_toml(
+            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninterval = 10\n\
+             threshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\nhealth_timeout = \"30s\"",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("health_timeout"), "{error}");
+        assert!(error.contains("35s"), "{error}");
+        validate_app_toml(
+            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninterval = 10\n\
+             threshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\nhealth_timeout = \"35s\"",
+        )
+        .unwrap();
     }
 
     #[test]

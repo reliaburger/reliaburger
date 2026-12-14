@@ -97,11 +97,12 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
     // At least one probe runs even if `initial_delay` consumed the deadline,
     // so a tight `health_timeout` degrades to a single-shot check rather than
     // failing without ever asking the app.
-    let target = crate::bun::probe::ProbeTarget {
+    let mut target = crate::bun::probe::ProbeTarget {
         grill,
         instance: id,
         host: &host,
         exec_slots: crate::bun::probe::exec_probe_slots(),
+        slot_patience: std::time::Duration::ZERO,
     };
     // A deploy gate wants responsiveness, so network probes repeat at up to
     // 500 ms. An exec probe is a process, so it keeps its own interval: a
@@ -112,10 +113,22 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         _ => config.interval.min(std::time::Duration::from_millis(500)),
     };
     loop {
-        last_status = crate::bun::probe::probe_instance(&config, &target)
-            .await
-            .map_err(|error| format!("{}: {error}", id.0))?
-            .status;
+        // A probe waits for its exec slots no longer than the gate has
+        // left (review of #2958): a slot another app holds can't stretch a
+        // deploy past its bound. One that can't get a slot in time fails
+        // the gate like the app not answering.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        target.slot_patience = remaining;
+        last_status = match crate::bun::probe::probe_instance(&config, &target).await {
+            Ok(report) => report.status,
+            Err(crate::bun::probe::ProbeError::Exec(reason)) => {
+                return Err(format!(
+                    "{} failed its health check ({reason}), rolling back",
+                    id.0
+                ));
+            }
+            Err(error) => return Err(format!("{}: {error}", id.0)),
+        };
         if last_status == crate::bun::health::HealthStatus::Healthy {
             consecutive += 1;
             if consecutive >= config.threshold_healthy {
@@ -189,11 +202,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // deploy-op channel: the turn only processes results, and never
             // waits on a connection, a process or a free exec slot.
             tokio::spawn(async move {
+                // A steady probe waits at most one interval for its exec
+                // slots; the next one is due by then anyway.
                 let target = crate::bun::probe::ProbeTarget {
                     grill: &grill,
                     instance: &instance_id,
                     host: &host,
                     exec_slots: crate::bun::probe::exec_probe_slots(),
+                    slot_patience: config.interval,
                 };
                 let report = tokio::select! {
                     _ = shutdown.cancelled() => return,
@@ -262,10 +278,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .schedule_next(instance_id, now);
             return;
         }
-        if status.is_ok()
-            && let Some(instance) = self.supervisor.get_instance_mut(&instance_id)
-        {
-            instance.health_counters.last_probe_output = output;
+        // A probe that couldn't run says nothing about what the command
+        // prints, so it clears the last output rather than leave a stale one
+        // as evidence (review of #2958).
+        if let Some(instance) = self.supervisor.get_instance_mut(&instance_id) {
+            instance.health_counters.last_probe_output = status.is_ok().then_some(output).flatten();
         }
         // A probe that couldn't run isn't the app's failure, but it still
         // moves the startup and restart clocks, so a spec no probe can run

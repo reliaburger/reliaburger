@@ -22,12 +22,51 @@ pub const MAX_CONCURRENT_EXEC_PROBES: usize = 4;
 /// that restarts or gives up its instance. The rest is dropped.
 pub const EXEC_OUTPUT_LIMIT: usize = 4096;
 
-/// The node's exec probe slots: [`MAX_CONCURRENT_EXEC_PROBES`] permits,
-/// shared by the steady-state checks and the deploy gate. One Bun is one
-/// node, so a process-wide semaphore is a per-node cap.
-pub fn exec_probe_slots() -> &'static Semaphore {
-    static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_EXEC_PROBES);
-    &SLOTS
+/// Most of the node's exec slots one app's probes hold at once, so one app
+/// can't starve the others (review of #2958).
+pub const MAX_EXEC_PROBES_PER_APP: usize = 2;
+
+/// The exec probe slots of one node: [`MAX_CONCURRENT_EXEC_PROBES`] for the
+/// node, and [`MAX_EXEC_PROBES_PER_APP`] of them at most for any one app.
+#[derive(Debug)]
+pub struct ExecSlots {
+    /// The node's slots.
+    pub node: Semaphore,
+    per_app: usize,
+    // A std mutex: it's held only to look up or insert an app's semaphore,
+    // never across an await.
+    apps: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Semaphore>>>,
+}
+
+impl ExecSlots {
+    /// `node` slots for the node, at most `per_app` of them per app.
+    pub fn new(node: usize, per_app: usize) -> Self {
+        Self {
+            node: Semaphore::new(node),
+            per_app,
+            apps: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// The semaphore that bounds `app`'s share, made on first use.
+    fn app(&self, app: &str) -> std::sync::Arc<Semaphore> {
+        let mut apps = self
+            .apps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(
+            apps.entry(app.to_string())
+                .or_insert_with(|| std::sync::Arc::new(Semaphore::new(self.per_app))),
+        )
+    }
+}
+
+/// The node's exec probe slots, shared by the steady-state checks and the
+/// deploy gate. One Bun is one node, so a process-wide value is a per-node
+/// cap.
+pub fn exec_probe_slots() -> &'static ExecSlots {
+    static SLOTS: std::sync::OnceLock<ExecSlots> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| ExecSlots::new(MAX_CONCURRENT_EXEC_PROBES, MAX_EXEC_PROBES_PER_APP))
 }
 
 /// What one probe found: its result and, for an exec probe, what the
@@ -60,7 +99,11 @@ pub struct ProbeTarget<'a, G> {
     /// The address a network probe connects to (see `probe_host`).
     pub host: &'a str,
     /// The node's exec probe slots, normally [`exec_probe_slots`].
-    pub exec_slots: &'a Semaphore,
+    pub exec_slots: &'a ExecSlots,
+    /// The longest an exec probe waits for its slots before it gives up as
+    /// a local error: the check's interval for a steady probe, what's left
+    /// of the deadline for a deploy's gate.
+    pub slot_patience: Duration,
 }
 
 /// A local failure which must not be attributed to the workload.
@@ -160,13 +203,26 @@ async fn probe_exec<G: Grill>(
     command: &[String],
     timeout: Duration,
 ) -> Result<ProbeReport, ProbeError> {
-    // The semaphore is never closed, so `acquire` can't fail; if it ever
-    // did, that's this node's problem, not the app's.
-    let _slot = target
-        .exec_slots
-        .acquire()
-        .await
-        .map_err(|error| ProbeError::Exec(error.to_string()))?;
+    // The app's share first, then a node slot, so an app at its share
+    // never holds a node slot it can't use. Neither semaphore is closed, so
+    // `acquire` can't fail; waiting longer than the patience gives up.
+    let app = crate::grill::InstanceIdentity::parse(&target.instance.0).map_or_else(
+        || target.instance.0.clone(),
+        |id| format!("{}/{}", id.namespace, id.app),
+    );
+    let app_slots = target.exec_slots.app(&app);
+    let slots = tokio::time::timeout(target.slot_patience, async {
+        let app_slot = app_slots.acquire().await;
+        let node_slot = target.exec_slots.node.acquire().await;
+        (app_slot, node_slot)
+    })
+    .await;
+    let Ok((Ok(_app_slot), Ok(_node_slot))) = slots else {
+        return Err(ProbeError::Exec(format!(
+            "no exec probe slot on this node within {}s",
+            target.slot_patience.as_secs()
+        )));
+    };
     let ran = tokio::time::timeout(timeout, target.grill.exec(target.instance, command)).await;
     let Ok(ran) = ran else {
         return Ok(ProbeReport {
@@ -386,18 +442,38 @@ mod tests {
         }
     }
 
-    /// Probe the mock's instance with `config`, through `slots`.
+    /// Probe the mock's `default/db` instance with `config`, through
+    /// `slots`.
     async fn exec_probe(
         grill: &crate::grill::mock::MockGrill,
         config: &HealthCheckConfig,
-        slots: &Semaphore,
+        slots: &ExecSlots,
     ) -> Result<ProbeReport, ProbeError> {
-        let instance = InstanceId("default__db-0".into());
+        exec_probe_of(
+            grill,
+            config,
+            slots,
+            "default__db-0",
+            Duration::from_secs(60),
+        )
+        .await
+    }
+
+    /// Probe `instance` with `config`, waiting at most `patience` for slots.
+    async fn exec_probe_of(
+        grill: &crate::grill::mock::MockGrill,
+        config: &HealthCheckConfig,
+        slots: &ExecSlots,
+        instance: &str,
+        patience: Duration,
+    ) -> Result<ProbeReport, ProbeError> {
+        let instance = InstanceId(instance.into());
         let target = ProbeTarget {
             grill,
             instance: &instance,
             host: "127.0.0.1",
             exec_slots: slots,
+            slot_patience: patience,
         };
         probe_instance(config, &target).await
     }
@@ -414,7 +490,7 @@ mod tests {
     async fn an_exec_probe_passes_on_exit_zero() {
         let grill = crate::grill::mock::MockGrill::new();
         grill.push_exec_result(ran(0, "accepting connections\n"));
-        let slots = Semaphore::new(1);
+        let slots = ExecSlots::new(1, 1);
         let report = exec_probe(&grill, &exec_config(Duration::from_secs(2)), &slots)
             .await
             .unwrap();
@@ -429,7 +505,7 @@ mod tests {
     async fn an_exec_probe_fails_on_a_non_zero_exit_and_keeps_what_it_said() {
         let grill = crate::grill::mock::MockGrill::new();
         grill.push_exec_result(ran(2, "no response\n"));
-        let slots = Semaphore::new(1);
+        let slots = ExecSlots::new(1, 1);
         let report = exec_probe(&grill, &exec_config(Duration::from_secs(2)), &slots)
             .await
             .unwrap();
@@ -447,7 +523,7 @@ mod tests {
             exit_code: 127,
             start_failure: Some(crate::grill::StartFailure::from_errno(2)),
         });
-        let slots = Semaphore::new(1);
+        let slots = ExecSlots::new(1, 1);
         let report = exec_probe(&grill, &exec_config(Duration::from_secs(2)), &slots)
             .await
             .unwrap();
@@ -467,14 +543,18 @@ mod tests {
     async fn a_hanging_exec_probe_times_out_and_lets_go_of_the_command() {
         let grill = crate::grill::mock::MockGrill::new();
         grill.block_execs();
-        let slots = Semaphore::new(1);
+        let slots = ExecSlots::new(1, 1);
         let started = std::time::Instant::now();
         let report = exec_probe(&grill, &exec_config(Duration::from_millis(200)), &slots)
             .await
             .unwrap();
         assert_eq!(report.status, HealthStatus::Timeout);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(slots.available_permits(), 1, "the slot wasn't given back");
+        assert_eq!(
+            slots.node.available_permits(),
+            1,
+            "the slot wasn't given back"
+        );
     }
 
     /// The runtime failing to run the command at all (no such instance, an
@@ -482,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn an_exec_probe_the_runtime_cannot_run_is_a_local_error() {
         let grill = crate::grill::mock::MockGrill::new();
-        let slots = Semaphore::new(1);
+        let slots = ExecSlots::new(1, 1);
         let result = exec_probe(&grill, &exec_config(Duration::from_secs(2)), &slots).await;
         assert!(matches!(result, Err(ProbeError::Exec(_))), "{result:?}");
     }
@@ -491,7 +571,7 @@ mod tests {
     async fn an_exec_probes_output_is_cut_to_four_kibibytes() {
         let grill = crate::grill::mock::MockGrill::new();
         grill.push_exec_result(ran(1, &"é".repeat(5000)));
-        let slots = Semaphore::new(1);
+        let slots = ExecSlots::new(1, 1);
         let report = exec_probe(&grill, &exec_config(Duration::from_secs(2)), &slots)
             .await
             .unwrap();
@@ -506,8 +586,8 @@ mod tests {
     async fn an_exec_probe_waits_for_a_slot_without_failing() {
         let grill = crate::grill::mock::MockGrill::new();
         grill.push_exec_result(ran(0, ""));
-        let slots = Semaphore::new(1);
-        let held = slots.try_acquire().unwrap();
+        let slots = ExecSlots::new(1, 1);
+        let held = slots.node.try_acquire().unwrap();
         let config = exec_config(Duration::from_millis(100));
         let probe = exec_probe(&grill, &config, &slots);
         tokio::pin!(probe);
@@ -528,13 +608,24 @@ mod tests {
     async fn no_more_exec_probes_run_at_once_than_the_node_has_slots() {
         let grill = crate::grill::mock::MockGrill::new();
         grill.block_execs();
-        let slots = std::sync::Arc::new(Semaphore::new(MAX_CONCURRENT_EXEC_PROBES));
+        let slots = std::sync::Arc::new(ExecSlots::new(
+            MAX_CONCURRENT_EXEC_PROBES,
+            MAX_EXEC_PROBES_PER_APP,
+        ));
         let mut probes = Vec::new();
-        for _ in 0..40 {
+        for app in 0..40 {
             let grill = grill.clone();
             let slots = std::sync::Arc::clone(&slots);
             probes.push(tokio::spawn(async move {
-                exec_probe(&grill, &exec_config(Duration::from_secs(30)), &slots).await
+                let instance = format!("default__db{app}-0");
+                exec_probe_of(
+                    &grill,
+                    &exec_config(Duration::from_secs(30)),
+                    &slots,
+                    &instance,
+                    Duration::from_secs(60),
+                )
+                .await
             }));
         }
         grill
@@ -550,6 +641,74 @@ mod tests {
         for probe in probes {
             probe.abort();
         }
+    }
+
+    /// Review of #2958: one app can't take every slot on the node. Its own
+    /// probes past its share wait, and another app's still run.
+    #[tokio::test]
+    async fn one_app_holds_at_most_its_share_of_the_exec_slots() {
+        let grill = crate::grill::mock::MockGrill::new();
+        grill.block_execs();
+        let slots = std::sync::Arc::new(ExecSlots::new(4, 2));
+        let mut probes = Vec::new();
+        for (index, instance) in [
+            "default__hog-0",
+            "default__hog-1",
+            "default__hog-2",
+            "default__web-0",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let grill = grill.clone();
+            let slots = std::sync::Arc::clone(&slots);
+            probes.push(tokio::spawn(async move {
+                let _ = index;
+                exec_probe_of(
+                    &grill,
+                    &exec_config(Duration::from_secs(30)),
+                    &slots,
+                    instance,
+                    Duration::from_secs(60),
+                )
+                .await
+            }));
+        }
+        grill.wait_for_execs(3).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let probed: Vec<String> = grill
+            .calls()
+            .iter()
+            .filter(|(operation, _)| operation == "exec")
+            .map(|(_, id)| id.0.clone())
+            .collect();
+        assert_eq!(probed.len(), 3, "{probed:?}");
+        assert_eq!(probed.iter().filter(|id| id.contains("hog")).count(), 2);
+        assert!(probed.iter().any(|id| id == "default__web-0"), "{probed:?}");
+        for probe in probes {
+            probe.abort();
+        }
+    }
+
+    /// Review of #2958: a probe that can't get a slot within its patience
+    /// gives up as a local error, never the app's failure, so a stuck slot
+    /// can't hold a probe (or a deploy's gate) for ever.
+    #[tokio::test]
+    async fn an_exec_probe_that_cannot_get_a_slot_in_time_is_a_local_error() {
+        let grill = crate::grill::mock::MockGrill::new();
+        let slots = ExecSlots::new(1, 1);
+        let _held = slots.node.try_acquire().unwrap();
+        let started = std::time::Instant::now();
+        let result = exec_probe_of(
+            &grill,
+            &exec_config(Duration::from_secs(5)),
+            &slots,
+            "default__db-0",
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(matches!(result, Err(ProbeError::Exec(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

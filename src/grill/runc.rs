@@ -2819,12 +2819,13 @@ mod tests {
         id: &InstanceId,
         config: &crate::bun::health::HealthCheckConfig,
     ) -> crate::bun::probe::ProbeReport {
-        let slots = tokio::sync::Semaphore::new(1);
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
         let target = crate::bun::probe::ProbeTarget {
             grill,
             instance: id,
             host: "127.0.0.1",
             exec_slots: &slots,
+            slot_patience: std::time::Duration::from_secs(60),
         };
         crate::bun::probe::probe_instance(config, &target)
             .await

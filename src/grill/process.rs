@@ -2467,12 +2467,13 @@ mod tests {
             startup_timeout: Duration::from_secs(300),
             restart_after: Some(Duration::from_secs(60)),
         };
-        let slots = tokio::sync::Semaphore::new(1);
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
         let target = crate::bun::probe::ProbeTarget {
             grill: &grill,
             instance: &id,
             host: "127.0.0.1",
             exec_slots: &slots,
+            slot_patience: Duration::from_secs(60),
         };
         let ready =
             crate::bun::probe::probe_instance(&check("test \"$DB_READY\" = yes"), &target).await;
@@ -2519,12 +2520,13 @@ mod tests {
             startup_timeout: Duration::from_secs(300),
             restart_after: Some(Duration::from_secs(60)),
         };
-        let slots = tokio::sync::Semaphore::new(1);
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
         let target = crate::bun::probe::ProbeTarget {
             grill: &grill,
             instance: &id,
             host: "127.0.0.1",
             exec_slots: &slots,
+            slot_patience: Duration::from_secs(60),
         };
         let report = crate::bun::probe::probe_instance(&config, &target).await;
         assert_eq!(

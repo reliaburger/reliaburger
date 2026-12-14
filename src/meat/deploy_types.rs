@@ -168,12 +168,15 @@ impl DeployConfig {
     }
 
     /// How long a deploy waits for one replacement of `spec` to become
-    /// ready before it rolls back (#634, decision 5): `[deploy]
-    /// health_timeout` when the app (or its defaults) sets one, or else the
-    /// startup window its health check gives a new instance, so a database
-    /// with a ten-minute `startup_timeout` isn't rolled back at one minute.
-    /// An app with nothing to probe waits only for its process, for the
-    /// default one minute.
+    /// ready before it rolls back (#634, decision 5, and the review of
+    /// #2958): `[deploy] health_timeout` when the app (or its defaults)
+    /// sets one; else a `startup_timeout` the app's check writes, so a
+    /// database with a ten-minute start isn't rolled back at one; else a
+    /// bounded wait, the default minute or the time the check needs to
+    /// first pass (`initial_delay`, `threshold_healthy` intervals and a
+    /// timeout) if that's longer. The default 300 s window is for a
+    /// running instance's start, not a rollout's: a broken image would hold
+    /// each replica's rollback for five minutes.
     pub fn health_wait(spec: &crate::config::app::AppSpec) -> Duration {
         let written = spec
             .deploy
@@ -183,10 +186,38 @@ impl DeployConfig {
         if let Some(written) = written {
             return written;
         }
-        crate::bun::health::HealthCheckConfig::for_app(spec)
-            .map_or(Self::default().health_timeout, |check| {
-                check.startup_timeout
-            })
+        let default = Self::default().health_timeout;
+        let Some(check) = crate::bun::health::HealthCheckConfig::for_app(spec) else {
+            return default;
+        };
+        if spec
+            .health
+            .as_ref()
+            .is_some_and(|health| health.startup_timeout.is_some())
+        {
+            return check.startup_timeout;
+        }
+        let first_pass = check
+            .initial_delay
+            .saturating_add(check.interval.saturating_mul(check.threshold_healthy))
+            .saturating_add(check.timeout);
+        default.max(first_pass)
+    }
+
+    /// The longest a rollout of `spec` may take on one node before it
+    /// finishes or rolls back: each replacement's [`Self::health_wait`] and
+    /// drain, one replica at a time, or all at once for blue-green.
+    /// `relish apply --wait` waits at least this long by default.
+    pub fn rollout_bound(spec: &crate::config::app::AppSpec) -> Duration {
+        let config = Self::for_app(spec);
+        let step = Self::health_wait(spec).saturating_add(config.drain_timeout);
+        let steps = match config.strategy {
+            DeployStrategy::BlueGreen => 1,
+            DeployStrategy::Rolling => u32::try_from(spec.replica_ordinals().len())
+                .unwrap_or(u32::MAX)
+                .max(1),
+        };
+        step.saturating_mul(steps)
     }
 
     /// Reject a surge/unavailable pair that can't make progress (M7).
@@ -1070,11 +1101,11 @@ mod tests {
         toml::from_str(toml).unwrap()
     }
 
-    /// #634, decision 5: a deploy waits for a replacement to become ready
-    /// for as long as the app gives a new instance to start, unless
-    /// `[deploy] health_timeout` says otherwise.
+    /// #634, decision 5: a deploy waits up to a `startup_timeout` the app
+    /// wrote, so a database with ten minutes to start isn't rolled back at
+    /// one.
     #[test]
-    fn a_deploy_waits_for_readiness_up_to_the_apps_startup_timeout() {
+    fn a_deploy_waits_for_readiness_up_to_a_written_startup_timeout() {
         let database = app(
             "image = \"postgres:17\"\nport = 5432\n[health]\nprotocol = \"tcp\"\n\
              startup_timeout = 600",
@@ -1083,10 +1114,49 @@ mod tests {
             DeployConfig::health_wait(&database),
             Duration::from_secs(600)
         );
+    }
+
+    /// Review of #2958: with no `startup_timeout` written, the default
+    /// 300 s window isn't the deploy's wait. A broken image would hold
+    /// each replica's rollback for five minutes, past `apply --wait`'s own
+    /// default. The deploy keeps a bounded wait: a minute, or the time its
+    /// check needs to pass at the defaults if that's longer.
+    #[test]
+    fn without_a_written_startup_timeout_the_deploy_keeps_a_bounded_wait() {
         let defaulted = app("image = \"web:1\"\nport = 8080\n[health]\npath = \"/healthz\"");
         assert_eq!(
             DeployConfig::health_wait(&defaulted),
-            Duration::from_secs(crate::bun::health::DEFAULT_STARTUP_TIMEOUT_SECS)
+            Duration::from_secs(60)
+        );
+        let slow = app(
+            "image = \"web:1\"\nport = 8080\n[health]\npath = \"/healthz\"\ninterval = 30\n\
+             threshold_healthy = 3\ninitial_delay = 20",
+        );
+        assert_eq!(
+            DeployConfig::health_wait(&slow),
+            Duration::from_secs(20 + 3 * 30 + 5)
+        );
+    }
+
+    /// `apply --wait` outlives the rollout it waits for: one replica at a
+    /// time, each with its health wait and drain, plus a minute.
+    #[test]
+    fn a_rollout_is_bounded_by_its_replicas_waits_and_drains() {
+        let web = app(
+            "image = \"web:1\"\nport = 8080\nreplicas = 3\n[health]\npath = \"/\"\n\
+             startup_timeout = 300\n[deploy]\ndrain_timeout = \"10s\"",
+        );
+        assert_eq!(
+            DeployConfig::rollout_bound(&web),
+            Duration::from_secs(3 * (300 + 10))
+        );
+        let green = app(
+            "image = \"web:1\"\nport = 8080\nreplicas = 3\n[health]\npath = \"/\"\n\
+             startup_timeout = 300\n[deploy]\nstrategy = \"blue-green\"\ndrain_timeout = \"10s\"",
+        );
+        assert_eq!(
+            DeployConfig::rollout_bound(&green),
+            Duration::from_secs(300 + 10)
         );
     }
 

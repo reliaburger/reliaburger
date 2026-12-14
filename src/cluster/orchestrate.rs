@@ -2434,7 +2434,8 @@ pub fn spawn_autoscaler(
                     &mut gaps,
                     app_id,
                     config,
-                    metric.is_some(),
+                    // A warming fleet has metrics, just none to scale on.
+                    metric.is_some() || reading.warming.contains(app_id),
                     now,
                     events.as_ref(),
                 )
@@ -2595,6 +2596,8 @@ struct MetricsReading {
     /// Each app's utilisation of its request. Apps with no data are left
     /// out.
     values: HashMap<crate::meat::types::AppId, f64>,
+    /// Apps whose rows are all starting instances': warming, not missing.
+    warming: HashSet<crate::meat::types::AppId>,
     /// Why the store couldn't be read, or one series couldn't be queried.
     error: Option<String>,
 }
@@ -2676,8 +2679,8 @@ async fn apps_metric_utilisation(
         .map(|elapsed| elapsed.as_secs())
     else {
         return MetricsReading {
-            values: HashMap::new(),
             error: Some("the system clock is before 1970".to_string()),
+            ..MetricsReading::default()
         };
     };
     apps_metric_utilisation_at(rollup_store, apps, now, starting).await
@@ -2748,10 +2751,14 @@ async fn apps_metric_utilisation_at(
             .iter()
             .filter(|(_, config)| config.metric.series_name() == name)
         {
-            if let Some(value) =
-                app_utilisation(&aggregates, app_id, config, window_start(config), starting)
-            {
-                reading.values.insert((*app_id).clone(), value);
+            match app_utilisation(&aggregates, app_id, config, window_start(config), starting) {
+                AppReading::Value(value) => {
+                    reading.values.insert((*app_id).clone(), value);
+                }
+                AppReading::Warming => {
+                    reading.warming.insert((*app_id).clone());
+                }
+                AppReading::Nothing => {}
             }
         }
     }
@@ -2777,29 +2784,51 @@ fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
     newest_complete.saturating_sub(window.as_secs())
 }
 
-/// `app_id`'s utilisation from one series' per-minute `aggregates`, counting
+/// What one app's rows in a series' per-minute aggregates say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AppReading {
+    /// Its utilisation of its request, from the instances that aren't
+    /// starting.
+    Value(f64),
+    /// It has rows in the window, but every one is a starting instance's:
+    /// the fleet is warming, so there's nothing to scale on, and nothing
+    /// missing either (review of #2958).
+    Warming,
+    /// It has no rows in the window.
+    Nothing,
+}
+
+/// `app_id`'s reading from one series' per-minute `aggregates`, counting
 /// only the minutes at or after `start` and only instances that aren't
-/// `starting`. `None` when it has none.
+/// `starting`.
 fn app_utilisation(
     aggregates: &[crate::mayo::rollup_store::ClusterAggregate],
     app_id: &crate::meat::types::AppId,
     config: &crate::meat::autoscaler::AutoscaleConfig,
     start: u64,
     starting: &StartingInstances,
-) -> Option<f64> {
+) -> AppReading {
     let mut total = 0.0;
     let mut n = 0u64;
+    let mut warming = false;
     for agg in aggregates {
-        if agg.count > 0
-            && agg.timestamp >= start
-            && aggregate_is_for_app(&agg.labels, app_id)
-            && !starting.holds(&agg.labels)
-        {
-            total += agg.sum / f64::from(agg.count);
-            n += 1;
+        if agg.count == 0 || agg.timestamp < start || !aggregate_is_for_app(&agg.labels, app_id) {
+            continue;
         }
+        if starting.holds(&agg.labels) {
+            warming = true;
+            continue;
+        }
+        total += agg.sum / f64::from(agg.count);
+        n += 1;
     }
-    (n > 0).then(|| config.utilisation(total / n as f64))
+    if n > 0 {
+        AppReading::Value(config.utilisation(total / n as f64))
+    } else if warming {
+        AppReading::Warming
+    } else {
+        AppReading::Nothing
+    }
 }
 
 /// Whether a rollup aggregate's labels belong to exactly `app_id` (M26).
@@ -8549,10 +8578,25 @@ image = "web:v1"
         let app = AppId::new("web", "default");
         let with = app_utilisation(&rows, &app, &config, 0, &StartingInstances::default());
         let without = app_utilisation(&rows, &app, &config, 0, &starting);
-        assert!(without.unwrap() < with.unwrap(), "{with:?} {without:?}");
+        let (AppReading::Value(with), AppReading::Value(without)) = (with, without) else {
+            panic!("{with:?} {without:?}");
+        };
+        assert!(without < with, "{with} {without}");
         assert_eq!(
-            without,
+            AppReading::Value(without),
             app_utilisation(&rows[..1], &app, &config, 0, &StartingInstances::default())
+        );
+
+        // Review of #2958: a fleet that's all still starting has metrics,
+        // only none the autoscaler counts. That's warming, not a gap: the
+        // leader mustn't warn that it can't see the app's usage.
+        assert_eq!(
+            app_utilisation(&rows[1..], &app, &config, 0, &starting),
+            AppReading::Warming
+        );
+        assert_eq!(
+            app_utilisation(&[], &app, &config, 0, &starting),
+            AppReading::Nothing
         );
     }
 

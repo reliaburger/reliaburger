@@ -136,9 +136,9 @@ startup, readiness and restart:
 |---|---|
 | `readinessProbe` (`httpGet`, `tcpSocket` or `exec`) | the check: `protocol` `http`/`https`, `tcp` or `exec`, with `periodSeconds` as `interval`, `timeoutSeconds`, `failureThreshold` as `threshold_unhealthy` and `successThreshold` as `threshold_healthy` |
 | no `livenessProbe` | `restart = false`: as in Kubernetes, failing the check only withdraws the instance |
-| a `livenessProbe` on the same handler | `restart_after` = its `failureThreshold` × `periodSeconds` |
+| a `livenessProbe` on the same handler | `restart_after` = its `failureThreshold` × `periodSeconds`, less the `threshold_unhealthy` intervals Reliaburger takes to withdraw the instance first (at least one interval), so the restart comes when Kubernetes' would |
 | a `livenessProbe` on another handler | dropped with a warning: Reliaburger restarts on the readiness check |
-| only a `livenessProbe` | the check, with a warning that it now also decides traffic |
+| only a `livenessProbe` | the check, with a warning that it now also decides traffic, and `restart_after` worked out the same way |
 | `startupProbe` | `startup_timeout` = `initialDelaySeconds` + `failureThreshold` × `periodSeconds` |
 | `exec` with `periodSeconds` under 5 | `interval = 5`, with a warning: exec checks run at most every five seconds |
 

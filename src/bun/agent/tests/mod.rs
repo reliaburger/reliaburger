@@ -4089,11 +4089,57 @@ async fn an_exec_checks_restart_carries_what_the_command_said() {
     assert_eq!(decision.details["probe_output"], "exited 2: no response");
 }
 
-/// #634, decision 7: however many instances are due an exec probe, the
-/// node runs at most four at once, and the rest wait in their own tasks
-/// rather than in the turn.
+/// Review of #2958: a probe that couldn't run clears the last output, so
+/// a later decision doesn't quote what an older command printed.
 #[tokio::test]
-async fn forty_exec_checks_run_no_more_than_four_probes_at_once() {
+async fn a_probe_that_cannot_run_clears_the_last_exec_output() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    let id = InstanceId("default__web-0".into());
+    let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
+    agent
+        .complete_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+            Some("exited 2: old".to_string()),
+        )
+        .await;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .health_counters
+            .last_probe_output
+            .is_some()
+    );
+    agent
+        .complete_probe(
+            id.clone(),
+            created_at,
+            Err(crate::bun::probe::ProbeError::Exec("owner gone".into())),
+            None,
+        )
+        .await;
+    assert_eq!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .health_counters
+            .last_probe_output,
+        None
+    );
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
+/// #634, decision 7, and the review of #2958: however many of one app's
+/// instances are due an exec probe, the node runs no more than the app's
+/// share at once, and the rest wait in their own tasks rather than in the
+/// turn.
+#[tokio::test]
+async fn forty_exec_checks_of_one_app_run_no_more_than_its_share_at_once() {
     let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
     let mut config = basic_config();
     config.app.get_mut("web").unwrap().replicas = crate::config::Replicas::Fixed(40);
@@ -4129,7 +4175,7 @@ async fn forty_exec_checks_run_no_more_than_four_probes_at_once() {
         "the tick waited for its probes"
     );
     grill
-        .wait_for_execs(crate::bun::probe::MAX_CONCURRENT_EXEC_PROBES as u32)
+        .wait_for_execs(crate::bun::probe::MAX_EXEC_PROBES_PER_APP as u32)
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let execs = grill
@@ -4137,7 +4183,7 @@ async fn forty_exec_checks_run_no_more_than_four_probes_at_once() {
         .iter()
         .filter(|(operation, _)| operation == "exec")
         .count();
-    assert_eq!(execs, crate::bun::probe::MAX_CONCURRENT_EXEC_PROBES);
+    assert_eq!(execs, crate::bun::probe::MAX_EXEC_PROBES_PER_APP);
     agent.shutdown.cancel();
 }
 

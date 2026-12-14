@@ -63,6 +63,21 @@ use crate::onion::types::ResolveResponse;
 /// long.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long `relish apply --wait` waits for `config` when `--timeout`
+/// isn't given: [`DEFAULT_TIMEOUT`], or the slowest app's rollout bound
+/// plus a minute if that's longer, so the wait never gives up while a
+/// rollout (or its rollback) is still going (review of #2958).
+pub fn default_timeout(config: &Config) -> Duration {
+    config
+        .app
+        .values()
+        .map(crate::meat::deploy_types::DeployConfig::rollout_bound)
+        .max()
+        .map_or(DEFAULT_TIMEOUT, |bound| {
+            DEFAULT_TIMEOUT.max(bound.saturating_add(Duration::from_secs(60)))
+        })
+}
+
 /// How often the cluster is asked again.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1128,7 +1143,7 @@ pub async fn run(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
     break_lease: bool,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<CommandOutcome, RelishError> {
     let client = BunClient::default_local().breaking_leases(break_lease);
     run_with_client(source, output, timeout, POLL_INTERVAL, &client).await
@@ -1142,7 +1157,7 @@ pub async fn run(
 pub async fn run_with_client(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
-    timeout: Duration,
+    timeout: Option<Duration>,
     poll: Duration,
     client: &BunClient,
 ) -> Result<CommandOutcome, RelishError> {
@@ -1167,11 +1182,12 @@ pub async fn run_with_client(
 pub async fn apply_and_wait(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
-    timeout: Duration,
+    timeout: Option<Duration>,
     poll: Duration,
     client: &BunClient,
 ) -> Result<ApplyWaitData, RelishError> {
     let config = super::commands::load_manifest(source).await?;
+    let timeout = timeout.unwrap_or_else(|| default_timeout(&config));
     client.health().await?;
     let result = client.apply(&config).await?;
     let targets = targets(&config);
@@ -1316,6 +1332,26 @@ mod tests {
             unanswered: Vec::new(),
             unreachable: Default::default(),
         }
+    }
+
+    /// Review of #2958: `apply --wait` with no `--timeout` waits at least
+    /// as long as the slowest app's rollout may take, so it never reports
+    /// "not ready in time" while the rollout is still going, or rolling
+    /// back.
+    #[test]
+    fn the_default_wait_outlives_the_slowest_rollout() {
+        let quick = Config::parse("[app.web]\nimage = \"web:1\"").unwrap();
+        assert_eq!(default_timeout(&quick), DEFAULT_TIMEOUT);
+        let slow = Config::parse(
+            "[app.db]\nimage = \"postgres:17\"\nport = 5432\nreplicas = 2\n[app.db.health]\n\
+             protocol = \"tcp\"\nstartup_timeout = 600",
+        )
+        .unwrap();
+        assert!(
+            default_timeout(&slow) > Duration::from_secs(2 * 600),
+            "{:?}",
+            default_timeout(&slow)
+        );
     }
 
     #[test]

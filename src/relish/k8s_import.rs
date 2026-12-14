@@ -1198,7 +1198,7 @@ fn import_probes(
     if let Some(health) = health.as_mut() {
         match (readiness, liveness) {
             (Some(readiness), Some(liveness)) if same_handler(readiness, liveness) => {
-                health.restart_after = Some(probe_budget(liveness, 0));
+                health.restart_after = Some(restart_after_for(liveness, health));
             }
             (Some(_), Some(_)) => warn(
                 "livenessProbe checks another handler than readinessProbe and is not \
@@ -1207,14 +1207,10 @@ fn import_probes(
                     .to_string(),
             ),
             (Some(_), None) => health.restart = Some(false),
-            (None, Some(liveness)) => health.restart_after = Some(probe_budget(liveness, 0)),
+            (None, Some(liveness)) => {
+                health.restart_after = Some(restart_after_for(liveness, health));
+            }
             (None, None) => {}
-        }
-        // `restart_after` must hold at least one interval.
-        if let (Some(after), Some(interval)) = (health.restart_after, health.interval)
-            && after < interval
-        {
-            health.restart_after = Some(interval);
         }
     }
     if let Some(startup) = container.startup_probe.as_ref() {
@@ -1238,6 +1234,21 @@ fn import_probes(
         }
     }
     app.health = health;
+}
+
+/// The `restart_after` that restarts when Kubernetes' `liveness` probe
+/// would: its `failureThreshold × periodSeconds` counts from the first
+/// failure, and `restart_after` from the withdrawal `threshold_unhealthy`
+/// intervals later, so the withdrawal's share comes off. At least one
+/// interval, which validation asks for (review of #2958).
+fn restart_after_for(liveness: &k8s_openapi::api::core::v1::Probe, health: &HealthSpec) -> u64 {
+    let interval = health
+        .interval
+        .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS);
+    let withdrawal = u64::from(health.threshold_unhealthy.unwrap_or(3)).saturating_mul(interval);
+    probe_budget(liveness, 0)
+        .saturating_sub(withdrawal)
+        .max(interval)
 }
 
 /// `failureThreshold × periodSeconds` plus `extra`, with Kubernetes'
@@ -4400,7 +4411,10 @@ spec:
         result.config.validate().unwrap();
     }
 
-    /// A liveness probe on the same handler restarts after its own budget.
+    /// A liveness probe on the same handler restarts when Kubernetes would:
+    /// its budget counts from the first failure, ours from the withdrawal
+    /// `threshold_unhealthy` intervals later, so `restart_after` is the
+    /// budget less that (review of #2958).
     #[test]
     fn a_liveness_probe_on_the_same_handler_becomes_restart_after() {
         let result = import_probes_yaml(
@@ -4408,7 +4422,8 @@ spec:
              tcpSocket: {port: 5432}\n          failureThreshold: 6\n          periodSeconds: 10\n",
         );
         let health = imported_health(&result);
-        assert_eq!(health.restart_after, Some(60));
+        // 6 × 10 s of liveness budget, less readiness' 3 × 10 s to withdraw.
+        assert_eq!(health.restart_after, Some(30));
         assert_eq!(health.restart, None);
         result.config.validate().unwrap();
     }
@@ -4433,7 +4448,8 @@ spec:
         );
         let health = imported_health(&result);
         assert_eq!(health.command, Some(vec!["pg_isready".to_string()]));
-        assert_eq!(health.restart_after, Some(30));
+        // 3 × 10 s of budget, all of it spent withdrawing: one interval more.
+        assert_eq!(health.restart_after, Some(10));
         assert!(probe_warnings(&result).contains("also decides traffic"));
         result.config.validate().unwrap();
     }

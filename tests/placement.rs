@@ -6029,7 +6029,7 @@ async fn apply_and_wait_once_routed(
         match reliaburger::relish::apply_wait::apply_and_wait(
             source,
             reliaburger::relish::OutputFormat::Json,
-            timeout,
+            Some(timeout),
             poll,
             client,
         )

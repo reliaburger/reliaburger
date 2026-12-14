@@ -217,9 +217,11 @@ startup_timeout = 600     # a database replaying its log may need longer than 30
 `redis-cli ping` and `mysqladmin ping` work the same way, and so does
 `grpc_health_probe` for a gRPC service. An exec probe is a process, and on
 runc a `runc exec` too, so it costs more than a TCP connect: `relish apply`
-refuses an `interval` under 5 seconds for one, and a node runs at most four
-exec probes at once. A probe waiting for its turn isn't failing; its
-`timeout` starts once it runs. A command that doesn't exit within its
+refuses an `interval` under 5 seconds or a `timeout` over 60 for one, and a
+node runs at most four exec probes at once, no more than two of them for any
+one app. A probe waiting for its turn isn't failing; its `timeout` starts
+once it runs. One that waits a whole `interval` for its turn gives up as the
+node's problem, not the app's. A command that doesn't exit within its
 `timeout` fails the probe and is killed, along with anything it started.
 Use commands that don't leave a daemon behind. A program the image doesn't
 have fails the probe too, and the decision says `couldn't start`. The first
@@ -1255,12 +1257,17 @@ keeps the scale: an app running three replicas still runs three, and a deploy
 that only changed `replicas` isn't a version to roll back to.
 
 A new instance that doesn't become ready within `health_timeout` fails the
-deploy. Leave `health_timeout` out and the deploy waits as long as the app's
-`[health] startup_timeout` gives a new instance (300 seconds by default), so a
-database with `startup_timeout = 600` isn't rolled back at one minute; an app
-with no health check waits 60 seconds for its process. Set `health_timeout`
-to fail a deploy sooner than that. A blue-green deploy waits the same way for
-every green instance before it switches. With `auto_rollback` (the default) the node puts the previous version
+deploy. Leave `health_timeout` out and the deploy waits 60 seconds, or as long
+as the check needs to pass once (`initial_delay`, `threshold_healthy`
+intervals and a `timeout`) if that's longer. An app that writes
+`[health] startup_timeout` gets that instead, so a database with
+`startup_timeout = 600` isn't rolled back at one minute. `relish apply` refuses
+a `health_timeout` shorter than `initial_delay` plus `threshold_healthy`
+intervals: every deploy would roll back before its check could pass. A
+blue-green deploy waits the same way for every green instance before it
+switches. `relish apply --wait` without `--timeout` waits at least as long as
+the slowest app's rollout may take (each replica's wait and drain, one at a
+time, and a minute), so it doesn't give up while a rollout is still going. With `auto_rollback` (the default) the node puts the previous version
 back without ever running fewer replicas than it started with: if old
 instances had already retired, it restarts them on the previous spec first and
 only then stops the new ones. If even the previous spec won't start, it keeps
