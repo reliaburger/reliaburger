@@ -45,6 +45,65 @@ class LongestGap(unittest.TestCase):
             self.assertEqual(failover_gaps.main(["gap", log, "13000", "15"]), 1)
 
 
+class Probe(unittest.TestCase):
+    """The prober keeps one connection alive, as a browser does, so the
+    lane sees what a handover does to a kept-alive client (#2109 review)."""
+
+    def serve(self, close_every):
+        import http.server
+        import threading
+
+        connections = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            served = 0
+
+            def setup(self):
+                super().setup()
+                connections.append(self.client_address)
+
+            def do_GET(self):
+                Handler.served += 1
+                close = close_every and Handler.served % close_every == 0
+                self.send_response(404)
+                self.send_header("content-length", "0")
+                if close:
+                    self.send_header("connection", "close")
+                self.end_headers()
+                if close:
+                    self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return f"http://127.0.0.1:{server.server_address[1]}/", connections
+
+    def probe_log(self, url, tries):
+        with tempfile.TemporaryDirectory() as directory:
+            log = os.path.join(directory, "probe.log")
+            failover_gaps.probe(url, log, 0.01, tries=tries)
+            with open(log, encoding="utf-8") as lines:
+                return lines.read().splitlines()
+
+    def test_every_try_reuses_one_kept_alive_connection(self):
+        url, connections = self.serve(close_every=0)
+        lines = self.probe_log(url, 6)
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(all(" ok 404" in line for line in lines), lines)
+        self.assertEqual(len(connections), 1, connections)
+
+    def test_a_closed_connection_is_opened_again_and_still_answers(self):
+        url, connections = self.serve(close_every=2)
+        lines = self.probe_log(url, 6)
+        self.assertTrue(all(" ok 404" in line for line in lines), lines)
+        self.assertEqual(len(connections), 3, connections)
+
+
 class HolderOf(unittest.TestCase):
     LISTING = {
         "addresses": [

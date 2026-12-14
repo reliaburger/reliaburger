@@ -2622,8 +2622,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 reliaburger::meat::NodeId(node_name.clone()),
             );
             settings.address_interface = config.ingress.address_interface.clone();
-            // A stalled agent loop counts too: it has stopped following
-            // the cluster.
+            // A stalled agent loop is reported apart: the Wrapper still
+            // serves, so the leader moves the address only to a node that
+            // can take it.
             let loop_stalled = reliaburger::bun::addresses::stalled_loop_check(
                 loop_meter.heartbeat(),
                 reliaburger::bun::addresses::STALLED_LOOP_UNREADY,
@@ -2631,8 +2632,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             settings.unready = Arc::new(move || {
                 (view_lease.is_enforced() && !view_lease.is_valid())
                     .then(|| "this node's view of the cluster has lapsed".to_string())
-                    .or_else(|| loop_stalled())
             });
+            settings.stalled = loop_stalled;
             settings.in_flight = bound.in_flight();
             settings.connection_drain = Some(bound.connection_drain());
             settings.ingress_http_port = Some(bound.http_addr.port());

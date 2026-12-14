@@ -720,7 +720,7 @@ async fn serve_tls(
                     .layer(axum::Extension(axum::extract::ConnectInfo(remote)));
                 let acceptor = acceptor.clone();
                 let connection_shutdown = shutdown.clone();
-                let drain = drain.subscribe();
+                let drain = tcp.local_addr().ok().map(|local| drain.watch(local.ip()));
                 tokio::spawn(async move {
                     let _connection_permit = connection_permit;
                     // Hold the handshake slots only until the handshake
@@ -746,7 +746,7 @@ async fn serve_tls(
                         router,
                         timeouts,
                         Some(MAX_TLS_CONNECTION_LIFETIME),
-                        Some(drain),
+                        drain,
                         connection_shutdown,
                     )
                     .await;
@@ -1998,7 +1998,7 @@ mod tests {
             .is_err(),
             "closed before draining started"
         );
-        drain.start();
+        drain.start("127.0.0.1".parse().unwrap());
         let mut rest = Vec::new();
         let closed = tokio::time::timeout(
             std::time::Duration::from_secs(5),

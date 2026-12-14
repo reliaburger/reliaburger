@@ -186,14 +186,14 @@ impl LeaderLink for HttpLeaderLink {
     }
 }
 
-/// An agent loop turn that has run this long makes the node's ingress
-/// unready, so its failover addresses move (#2109). Ten times the loop's
+/// An agent loop turn that has run this long counts as a stall, which the
+/// node reports to the leader (#2109). Ten times the loop's
 /// one-second turn budget: slow turns of a second or two happen on a busy
 /// node and shouldn't move an address, a loop wedged for ten seconds has
 /// stopped following the cluster.
 pub const STALLED_LOOP_UNREADY: Duration = Duration::from_secs(10);
 
-/// A readiness check for [`HolderSettings::unready`]: the reason, while
+/// A stall check for [`HolderSettings::stalled`]: the reason, while
 /// the agent loop's turn in progress has run longer than `after`.
 pub fn stalled_loop_check(
     heartbeat: Arc<crate::bun::loop_watchdog::LoopHeartbeat>,
@@ -327,6 +327,9 @@ pub struct HolderSettings {
     pub cannot_hold: Option<String>,
     /// Why the ingress isn't ready now, or `None` when it is.
     pub unready: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Why the agent loop counts as stalled now, or `None`. Reported to the
+    /// leader, never a reason to give an address up unasked.
+    pub stalled: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     /// How many ingress requests are in flight, for the handover drain.
     pub in_flight: Arc<dyn Fn() -> usize + Send + Sync>,
     /// How long the handover drain waits at most.
@@ -355,6 +358,7 @@ impl HolderSettings {
             address_interface: None,
             cannot_hold: None,
             unready: Arc::new(|| None),
+            stalled: Arc::new(|| None),
             in_flight: Arc::new(|| 0),
             drain: HANDOVER_DRAIN,
             connection_drain: None,
@@ -470,6 +474,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 .collect(),
             interface_named: self.settings.address_interface.is_some(),
             upgrading: matches!(self.leaving, Some(ReleaseReason::Upgrading)),
+            stalled: (self.settings.stalled)(),
         }
     }
 
@@ -715,7 +720,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 // so reach the next holder, instead of sending their next
                 // request to an address this node is about to let go.
                 if let Some(drain) = &self.settings.connection_drain {
-                    drain.start();
+                    drain.start(network.address);
                 }
                 let deadline = Instant::now() + self.settings.drain;
                 while (self.settings.in_flight)() > 0 && Instant::now() < deadline {
@@ -725,7 +730,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 // node through it: connections to the node's own address
                 // may be kept alive again.
                 if let Some(drain) = &self.settings.connection_drain {
-                    drain.stop();
+                    drain.stop(network.address);
                 }
                 None
             }
@@ -1309,41 +1314,48 @@ mod tests {
     /// address is gone, the node keeps connections alive again.
     #[tokio::test]
     async fn a_handover_ends_kept_alive_connections_while_it_drains() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let leader = granted_to("n1");
         let layer = Arc::new(RecordingLayer::new(lan()));
         let drain = crate::sesame::connection::ConnectionDrain::new();
-        let watching = drain.subscribe();
-        let draining_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A client holding an idle keep-alive to the address, and nothing
+        // in flight: the review found the drain then turned on and off with
+        // no await between, and the connection never saw it.
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::spawn(crate::sesame::connection::serve_http_connection_with_drain(
+            server,
+            axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+            crate::sesame::connection::ConnectionTimeouts::PRODUCTION,
+            None,
+            Some(drain.watch(front().address)),
+            CancellationToken::new(),
+        ));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: front\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = [0u8; 512];
+        assert!(client.read(&mut answer).await.unwrap() > 0);
         let mut settings = HolderSettings::new(NodeId("n1".into()));
-        let seen = Arc::clone(&draining_seen);
-        settings.in_flight = Arc::new(move || {
-            let draining = *watching.borrow();
-            if draining {
-                seen.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            1
-        });
         settings.drain = Duration::from_millis(200);
         settings.connection_drain = Some(drain.clone());
         let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
         task.round().await;
-        assert!(!*drain.subscribe().borrow(), "draining before any handover");
+        assert_eq!(drain.drains_started(front().address), 0);
         task.leave_all(ReleaseReason::Stopping).await;
-        assert!(
-            draining_seen.load(std::sync::atomic::Ordering::SeqCst),
-            "the drain never ended kept-alive connections"
-        );
-        assert!(
-            !*drain.subscribe().borrow(),
-            "still draining after the handover"
-        );
+        assert_eq!(drain.drains_started(front().address), 1);
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("the idle keep-alive outlived the handover");
+        assert!(closed.is_ok());
     }
 
-    /// #2109: an agent loop wedged in one turn stops the node routing new
-    /// deploys, so its ingress counts as unready and its addresses move.
-    /// A turn within the limit, or no turn at all, is healthy.
+    /// #2109: an agent loop wedged in one turn has stopped following the
+    /// cluster, which the node reports as a stall. A turn within the limit,
+    /// or no turn at all, isn't one.
     #[test]
-    fn a_stalled_agent_loop_makes_the_ingress_unready() {
+    fn a_turn_stuck_past_the_limit_counts_as_a_stall() {
         let heartbeat = Arc::new(crate::bun::loop_watchdog::LoopHeartbeat::new());
         let check = stalled_loop_check(Arc::clone(&heartbeat), Duration::from_millis(50));
         assert_eq!(check(), None, "unready with no turn in progress");
@@ -1355,6 +1367,29 @@ mod tests {
         assert!(detail.contains("deploy"), "{detail}");
         heartbeat.finish();
         assert_eq!(check(), None, "still unready after the turn finished");
+    }
+
+    /// #2109 review: a stalled agent loop doesn't make the holder give its
+    /// address up by itself, since its Wrapper still serves and it may be
+    /// the only node that can hold it. It tells the leader, which moves the
+    /// address if another node can take it.
+    #[tokio::test]
+    async fn a_holder_whose_agent_loop_stalls_reports_it_and_keeps_the_address() {
+        let leader = granted_to("n1");
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut settings = HolderSettings::new(NodeId("n1".into()));
+        settings.stalled = Arc::new(|| Some("the agent loop has been stuck for 12 s".into()));
+        let mut task = HolderTask::new(settings, Arc::clone(&leader), Arc::clone(&layer));
+        task.round().await;
+        task.round().await;
+        let report = last_report(&leader);
+        assert!(report.stalled.is_some(), "the stall wasn't reported");
+        assert!(report.unready.is_none(), "a stall made the ingress unready");
+        assert!(
+            layer.is_present(front().address),
+            "the holder gave the address up"
+        );
+        assert_eq!(holder_of(&leader), Some(NodeId("n1".into())));
     }
 
     /// The last report the fake leader heard.

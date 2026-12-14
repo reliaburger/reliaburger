@@ -3,7 +3,8 @@
 
     failover_gaps.py probe URL LOG [--every SECONDS]
         Ask URL for an answer every SECONDS (0.2 by default) until killed,
-        appending one line per try to LOG: the Unix time in milliseconds
+        over one kept-alive connection as a browser would, appending one
+        line per try to LOG: the Unix time in milliseconds
         and `ok` (any HTTP status, a 404 for an unknown host among them) or
         `fail` and why. Only the holder's Wrapper answers on the failover
         address, so any status proves the address arrived somewhere.
@@ -18,11 +19,11 @@
         output, or exits 1 when none does.
 """
 
+import http.client
 import json
 import sys
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 
 
 def parse_log(text):
@@ -65,18 +66,42 @@ def holder_of(listing, name):
     return None
 
 
-def probe(url, log, every):
-    while True:
+def probe(url, log, every, tries=None):
+    """Ask url for an answer every `every` seconds over one kept-alive
+    connection, as a browser holds one, opening a new one only when the
+    server closed it or a try failed. A request on a kept-alive connection
+    that the server closed before it could read it is sent once more on a
+    fresh one, as HTTP clients do for an idempotent request; one that fails
+    on a fresh connection is a failure. `tries` stops after that many."""
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or "/"
+    connection = None
+    done = 0
+    while tries is None or done < tries:
         started = time.time()
-        try:
-            with urllib.request.urlopen(url, timeout=1) as answer:
+        outcome = None
+        for _attempt in range(2):
+            reused = connection is not None
+            if connection is None:
+                connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=1)
+            try:
+                connection.request("GET", path, headers={"host": parts.hostname})
+                answer = connection.getresponse()
+                answer.read()
                 outcome = f"ok {answer.status}"
-        except urllib.error.HTTPError as error:
-            outcome = f"ok {error.code}"
-        except (urllib.error.URLError, OSError) as error:
-            outcome = f"fail {error}"
+                if answer.will_close:
+                    connection.close()
+                    connection = None
+                break
+            except (http.client.HTTPException, OSError) as error:
+                connection.close()
+                connection = None
+                outcome = f"fail {error}"
+                if not reused:
+                    break
         with open(log, "a", encoding="utf-8") as out:
             out.write(f"{int(started * 1000)} {outcome}\n")
+        done += 1
         time.sleep(max(0.0, every - (time.time() - started)))
 
 

@@ -675,6 +675,12 @@ pub struct HolderReport {
     /// The node is upgrading or rebooting.
     #[serde(default)]
     pub upgrading: bool,
+    /// Why the node's agent loop counts as stalled, if it does. Its
+    /// Wrapper still serves, so it keeps what it holds; the leader moves
+    /// an address away only when another node can take it, and offers the
+    /// node nothing new for [`super::contacts::STALL_COOLDOWN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<String>,
     /// The hardware addresses of the node's interfaces, so the leader can
     /// tell this node's answers for an address it holds from another
     /// device's.
