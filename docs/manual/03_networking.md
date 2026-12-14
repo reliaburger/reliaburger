@@ -620,6 +620,10 @@ relish addresses move front --to wyse-2
 relish addresses remove front   # its holder gives it up first
 ```
 
+Moving or removing an address is for a person: an agent's token is refused,
+whatever its role, and gets the command to hand to you instead. Agent
+proposals cover changes to apps; the front door isn't one.
+
 The address answers on the ingress ports and nothing else: the perimeter
 drops everything else sent to it, the API and DNS included, from anyone. A
 node learns of a newly declared address at its next renewal, and its

@@ -388,7 +388,8 @@ address_interface = "enp1s0"   # optional; default: the interface on the address
   like everything else; the concept budget goes up by one command.
 - `relish addresses move <name> [--to <node>]`: a graceful handover by hand,
   for maintenance before 0.4.1's cordon exists and for the exit test.
-  Admin-only, and an agent's call becomes a proposal (0.2.8's rule).
+  Admin-only, and a person's: an agent token is refused (decided 13
+  December 2026, below).
 - `relish status`: one line, `Front door: 192.168.1.50 on wyse-1`, critical
   when an address has no holder.
 - `relish wtf` checks:
@@ -670,6 +671,15 @@ holder that was also the leader about 12 s. The maintainer accepted the 2 to
 3 s handover for 0.4.0: the leader doesn't tell the new holder directly, as
 "Taking the address" first had it. The three-namespace bridge test runs in a
 throwaway Lima VM of its own, never in the shared `reliaburger-test` VM.
+
+Also on 13 December: agents can't move or remove an address. The plan first
+said an agent's `relish addresses move` would become a proposal, but the
+[agent proposals design](2026-11-08-design-agent-proposals.md) ("What an
+agent may propose") covers changes to apps in one namespace, and leaves
+platform changes to a person. An address is cluster-wide and touches no app,
+so it's a platform change: an agent token, whatever its role, is refused
+with the command to draft for its human, and no proposal kind is added in
+0.4.0.
 
 ## Done when
 
