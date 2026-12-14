@@ -39,7 +39,7 @@ async fn deploy_app_reaches_running() {
 
     let statuses = harness.client.status().await.unwrap();
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52,11 +52,11 @@ async fn health_check_healthy_app_transitions_to_running() {
 
     let status = harness
         .wait_for_instance("testapp", Duration::from_secs(6), |status| {
-            status.state == "running"
+            status.is_ready()
         })
         .await;
     assert_eq!(
-        status.state, "running",
+        status.state, "ready",
         "expected running after health check passes, got {}",
         status.state
     );
@@ -82,7 +82,7 @@ async fn health_check_failing_app_never_reaches_running() {
     let statuses = harness.client.status().await.unwrap();
     // Should still be in health-wait (never got healthy) or possibly restarted
     assert!(
-        statuses[0].state == "health-wait" || statuses[0].state == "pending",
+        statuses[0].state == "starting" || statuses[0].state == "pending",
         "expected health-wait or pending, got {}",
         statuses[0].state
     );
@@ -132,7 +132,7 @@ async fn stop_app_transitions_to_stopped() {
 
     // Verify running
     let statuses = harness.client.status().await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     // Stop
     harness.client.stop("worker", "default").await.unwrap();
@@ -432,7 +432,7 @@ async fn init_container_success_allows_app_start() {
     assert_eq!(result.created, 1);
 
     let statuses = harness.client.status().await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -471,8 +471,8 @@ async fn health_check_hang_stays_in_health_wait() {
 
     let statuses = harness.client.status().await.unwrap();
     assert_eq!(
-        statuses[0].state, "health-wait",
-        "expected health-wait when probes hang, got {}",
+        statuses[0].state, "starting",
+        "expected starting when probes hang, got {}",
         statuses[0].state
     );
 
@@ -513,10 +513,7 @@ async fn health_check_triggers_restart() {
     let status = harness
         .wait_for_instance("testapp", Duration::from_secs(15), |status| {
             status.restart_count > 0
-                && matches!(
-                    status.state.as_str(),
-                    "running" | "health-wait" | "unhealthy"
-                )
+                && matches!(status.state.as_str(), "ready" | "starting" | "not-ready")
         })
         .await;
     assert!(
@@ -530,10 +527,7 @@ async fn health_check_triggers_restart() {
     // the old container, re-creates, and re-starts — so the instance reaches a
     // live post-create state, never stuck in Preparing/Pending.
     assert!(
-        matches!(
-            status.state.as_str(),
-            "running" | "health-wait" | "unhealthy"
-        ),
+        matches!(status.state.as_str(), "ready" | "starting" | "not-ready"),
         "restart re-drive stalled: instance stuck in {}",
         status.state
     );
@@ -1111,9 +1105,7 @@ async fn network_fault_without_ebpf_is_rejected_not_faked() {
     .unwrap();
     harness.client.apply(&config).await.unwrap();
     harness
-        .wait_for_instance("svc", Duration::from_secs(2), |status| {
-            status.state == "running"
-        })
+        .wait_for_instance("svc", Duration::from_secs(2), |status| status.is_ready())
         .await;
 
     let fault = FaultRequest {

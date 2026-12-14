@@ -260,10 +260,13 @@ them out of an entry's `details` (or a decision's `evidence`) and put them in
 check's `probe_output` (what the app's own check command printed) goes the
 same way, with origin `probe_body`.
 
-Instance states are part of the contract too. Each instance's `state` is the
-runtime's word (`health-wait`, `running`, `unhealthy`, ...), and an instance
-with a health check also has `health`, whose `phase` is `starting`, `ready`
-or `not-ready`: the words `relish apps` shows. A `not-ready` instance is
+Instance states are part of the contract too. Each instance's `state` is
+`starting`, `ready` or `not-ready` while its process runs (starting up, taking
+traffic, or withdrawn from it), and otherwise `pending`, `preparing`,
+`initialising`, `stopping`, `stopped` or `failed`. `runtime_state` keeps the
+runtime's own word (`health-wait`, `running`, `unhealthy`, ...) for
+debugging, and an instance with a health check also has `health`, with how
+long it's been in its phase and why. A `not-ready` instance is
 withdrawn from traffic but still running; it's restarted only after
 `limit_seconds` of it (`restart_after`), if at all. Before 1.0 these names can
 change; this section says what they are.

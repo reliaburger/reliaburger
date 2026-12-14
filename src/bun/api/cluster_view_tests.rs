@@ -778,7 +778,7 @@ async fn a_scoped_token_keeps_its_events_when_another_namespace_is_busy() {
 
 fn instance(id: &str) -> InstanceStatus {
     serde_json::from_value(serde_json::json!({
-        "id": id, "app_name": "web", "namespace": "default", "state": "running",
+        "id": id, "app_name": "web", "namespace": "default", "state": "ready",
         "restart_count": 0, "host_port": null, "pid": null
     }))
     .unwrap()

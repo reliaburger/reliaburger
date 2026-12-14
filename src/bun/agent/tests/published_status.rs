@@ -49,7 +49,7 @@ async fn status_answers_from_the_snapshot_while_the_loop_is_busy() {
         "status was answered only after the turn finished"
     );
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     let age = statuses[0]
         .status_age_ms
         .expect("the answer didn't carry its age");
@@ -207,7 +207,7 @@ async fn a_slow_liveness_check_does_not_hide_a_pid_that_answered() {
     grill.set_call_delay(MockCall::State, Some(std::time::Duration::from_secs(2)));
     let statuses = agent.get_status().await;
     assert_eq!(statuses[0].pid, Some(4242), "{statuses:?}");
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert!(statuses[0].runtime_unknown, "{statuses:?}");
 }
 
@@ -220,7 +220,7 @@ async fn a_pid_the_runtime_could_not_read_is_unknown_not_absent() {
     grill.set_pid(4242);
     grill.set_fail_pid(true);
     let statuses = agent.get_status().await;
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert_eq!(statuses[0].pid, None);
     assert!(statuses[0].runtime_unknown, "{statuses:?}");
 }

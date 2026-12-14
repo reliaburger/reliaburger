@@ -245,6 +245,7 @@ pub fn add_job_rows(
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
             cpu_percent: sample.cpu_percent,
             memory_bytes: sample.memory_bytes,
@@ -267,7 +268,7 @@ mod tests {
             id: id.to_string(),
             app_name: "web".to_string(),
             namespace: "default".to_string(),
-            state: "running".to_string(),
+            state: "ready".to_string(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -280,6 +281,7 @@ mod tests {
             sidecars: Vec::new(),
             reason: None,
             health: None,
+            runtime_state: None,
         }
     }
 

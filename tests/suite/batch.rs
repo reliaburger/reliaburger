@@ -600,6 +600,7 @@ async fn a_previous_named_run_cannot_complete_a_new_batch_before_dispatch_acknow
                         sidecars: Vec::new(),
                         reason: None,
                         health: None,
+                        runtime_state: None,
                     }]);
                     let _ = observed_tx.send(()).await;
                 }

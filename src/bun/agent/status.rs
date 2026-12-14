@@ -39,8 +39,17 @@ pub struct InstanceStatus {
     pub app_name: String,
     /// Namespace.
     pub namespace: String,
-    /// Current lifecycle state.
+    /// Where the instance is (#634, decision 11): `starting`, `ready` or
+    /// `not-ready` for the three health phases (the runtime's `health-wait`,
+    /// `running` and `unhealthy`), and the runtime's own word for the rest:
+    /// `pending`, `preparing`, `initialising`, `starting`, `stopping`,
+    /// `stopped` or `failed`.
     pub state: String,
+    /// The runtime's own word for the state (`health-wait`, `running`,
+    /// `unhealthy`, ...), for debugging. `None` in an answer from a node
+    /// that doesn't report it, and for a job run's row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_state: Option<String>,
     /// Number of restarts.
     pub restart_count: u32,
     /// Allocated host port, if any.
@@ -100,22 +109,10 @@ pub struct InstanceStatus {
 }
 
 impl InstanceStatus {
-    /// The instance's state as `relish apps` and the dashboard name it
-    /// (#634, decision 11): `starting`, `ready` or `not-ready` for the three
-    /// health phases, the runtime's word for everything else. `state` keeps
-    /// the runtime's word (`health-wait`, `running`, `unhealthy`). An
-    /// instance with no health check is ready once it runs.
-    pub fn state_word(&self) -> String {
-        if let Some(health) = &self.health {
-            return health.phase.word().to_string();
-        }
-        match self.state.as_str() {
-            "health-wait" => "starting",
-            "running" => "ready",
-            "unhealthy" => "not-ready",
-            other => other,
-        }
-        .to_string()
+    /// Whether the instance is ready: running and, if it has a health
+    /// check, passing it, so it takes traffic (#634).
+    pub fn is_ready(&self) -> bool {
+        self.state == crate::bun::health::HealthPhase::Ready.word()
     }
 }
 
@@ -785,7 +782,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         id: instance.id.0.clone(),
                         app_name: instance.app_name.clone(),
                         namespace: instance.namespace.clone(),
-                        state: instance.state.to_string(),
+                        state: crate::bun::health::state_word(instance.state),
+                        runtime_state: Some(instance.state.to_string()),
                         restart_count: instance.restart_count,
                         host_port: instance.host_port,
                         exit_code: None,

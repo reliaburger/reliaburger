@@ -272,7 +272,7 @@ command = ["--port", "0"]
         rows.as_array()
             .unwrap()
             .iter()
-            .any(|row| { row["app_name"] == "cluster-hello" && row["state"] == "running" })
+            .any(|row| { row["app_name"] == "cluster-hello" && row["state"] == "ready" })
     );
 }
 

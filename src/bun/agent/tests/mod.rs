@@ -4359,6 +4359,40 @@ async fn the_not_ready_event_says_whether_a_restart_follows() {
     }
 }
 
+/// #634, decision 11 (maintainer, 13 Dec 2026): an instance's `state` is
+/// its health phase, `starting`, `ready` or `not-ready`, and the runtime's
+/// own word moves to `runtime_state`.
+#[tokio::test]
+async fn an_instances_state_is_its_health_phase() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    let id = InstanceId("default__web-0".into());
+    let status_of = |agent: &BunAgent<MockGrill>| {
+        agent
+            .status_entries()
+            .into_iter()
+            .find(|entry| entry.status.id == id.0)
+            .unwrap()
+            .status
+    };
+    for (state, word) in [
+        (ContainerState::HealthWait, "starting"),
+        (ContainerState::Running, "ready"),
+        (ContainerState::Unhealthy, "not-ready"),
+        (ContainerState::Failed, "failed"),
+    ] {
+        agent.supervisor.get_instance_mut(&id).unwrap().state = state;
+        let status = status_of(&agent);
+        assert_eq!(status.state, word, "{state}");
+        assert_eq!(
+            status.runtime_state.as_deref(),
+            Some(state.to_string().as_str())
+        );
+        assert_eq!(status.is_ready(), word == "ready");
+    }
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
 /// #634: withdrawals and returns are decisions (`health.not_ready`,
 /// `health.ready`), and a flapping instance can't flood the event log: the
 /// fourth withdrawal in an hour records `health.flapping`, and the rest
@@ -4896,7 +4930,7 @@ async fn lease_cleanup_retires_owned_instances_without_erasing_another_namespace
         "cleanup must retire its status record too"
     );
     assert_eq!(instances[0].namespace, "rbtest-keep");
-    assert_eq!(instances[0].state, "running");
+    assert_eq!(instances[0].state, "ready");
 }
 
 /// A standalone `relish stop` keeps the stopped replicas owned but
@@ -9161,7 +9195,7 @@ async fn status_returns_all_instances() {
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].app_name, "web");
     // Without health checks, goes straight to Running
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     shutdown.cancel();
     agent_handle.await.unwrap();
@@ -9186,7 +9220,7 @@ async fn running_instance_status_carries_its_image() {
         .unwrap();
     let statuses = resp_rx.await.unwrap();
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert_eq!(statuses[0].image.as_deref(), Some("myapp:v1"));
 
     shutdown.cancel();
@@ -9252,7 +9286,7 @@ async fn deploy_with_health_check_starts_in_health_wait() {
     // health check timer.
     let state = &statuses[0].state;
     assert!(
-        state == "health-wait" || state == "running",
+        state == "starting" || state == "running",
         "expected health-wait or running, got {state}"
     );
 
@@ -10941,7 +10975,7 @@ async fn deploy_with_init_container_succeeds() {
         .await
         .unwrap();
     let statuses = resp_rx.await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     shutdown.cancel();
     agent_handle.await.unwrap();
@@ -16922,7 +16956,7 @@ async fn status_answers_promptly_when_one_instance_holds_its_runtime_lock() {
         if status.id == slow.0 {
             assert!(status.runtime_unknown, "{status:?}");
             assert_eq!(status.pid, None);
-            assert_eq!(status.state, "running", "known state was dropped");
+            assert_eq!(status.state, "ready", "known state was dropped");
         } else {
             assert!(!status.runtime_unknown, "{status:?}");
             assert_eq!(status.pid, Some(4242));
@@ -16958,7 +16992,7 @@ fn runtime_unknown_is_serialised_only_when_set() {
         id: "default__web-0".into(),
         app_name: "web".into(),
         namespace: "default".into(),
-        state: "running".into(),
+        state: "ready".into(),
         restart_count: 0,
         host_port: None,
         exit_code: None,
@@ -16971,6 +17005,7 @@ fn runtime_unknown_is_serialised_only_when_set() {
         sidecars: Vec::new(),
         reason: None,
         health: None,
+        runtime_state: None,
     };
     let plain = serde_json::to_value(&status).unwrap();
     assert!(plain.get("runtime_unknown").is_none(), "{plain}");

@@ -16,9 +16,9 @@ pub fn aggregate(app: &TuiApp) -> Vec<(String, String, usize, usize, String, u32
                 instance.instance.app_name.clone(),
                 instance.instance.namespace.clone(),
             ))
-            .or_insert((0, 0, "running".into(), 0, Vec::new()));
+            .or_insert((0, 0, "ready".into(), 0, Vec::new()));
         entry.1 += 1;
-        if instance.instance.state == "running" {
+        if instance.instance.is_ready() {
             entry.0 += 1;
         } else {
             entry.2 = instance.instance.state.clone();

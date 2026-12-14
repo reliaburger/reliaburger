@@ -1981,7 +1981,7 @@ async fn stub_bun_for_exec(
             "id": "default__web-0",
             "app_name": "web",
             "namespace": "default",
-            "state": "running",
+            "state": "ready",
             "restart_count": 0,
             "host_port": null,
             "pid": null

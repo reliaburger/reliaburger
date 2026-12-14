@@ -4021,7 +4021,7 @@ async fn status_answers_while_a_restart_journals_to_a_stalled_disk() {
             let (response, answer) = oneshot::channel();
             tx.send(AgentCommand::Status { response }).await.unwrap();
             if answer.await.unwrap().iter().any(|instance| {
-                instance.restart_count > 0 && instance.state.eq_ignore_ascii_case("running")
+                instance.restart_count > 0 && instance.state.eq_ignore_ascii_case("ready")
             }) {
                 break;
             }
@@ -5606,7 +5606,7 @@ async fn no_instance_runs_before_its_record_is_on_disk() {
         observed += 1;
         for status in &statuses {
             assert!(
-                !status.state.eq_ignore_ascii_case("running") || recorded,
+                !status.state.eq_ignore_ascii_case("ready") || recorded,
                 "{} was {} before its adoption record was on disk",
                 status.id,
                 status.state
@@ -5614,7 +5614,7 @@ async fn no_instance_runs_before_its_record_is_on_disk() {
         }
         if statuses
             .iter()
-            .any(|status| status.state.eq_ignore_ascii_case("running"))
+            .any(|status| status.state.eq_ignore_ascii_case("ready"))
         {
             break;
         }
@@ -5674,7 +5674,7 @@ async fn status_answers_while_a_restart_rewrites_its_record_on_a_slow_disk() {
         loop {
             let statuses = instance_statuses(&running).await;
             if statuses.iter().any(|status| {
-                status.restart_count > 0 && status.state.eq_ignore_ascii_case("running")
+                status.restart_count > 0 && status.state.eq_ignore_ascii_case("ready")
             }) {
                 break;
             }

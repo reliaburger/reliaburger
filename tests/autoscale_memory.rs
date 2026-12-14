@@ -137,7 +137,7 @@ async fn running_replicas(client: &BunClient, app: &str) -> usize {
         .map(|statuses| {
             statuses
                 .iter()
-                .filter(|status| status.app_name == app && status.state == "running")
+                .filter(|status| status.app_name == app && status.is_ready())
                 .count()
         })
         .unwrap_or(0)

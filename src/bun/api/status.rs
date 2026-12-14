@@ -451,6 +451,7 @@ pub(super) async fn common_local_statuses(state: &ApiState) -> Vec<InstanceStatu
             sidecars: Vec::new(),
             reason: None,
             health: None,
+            runtime_state: None,
         };
         if let Some((runtime, physical, binding)) = node.singleton_runtime(id) {
             let index = rows.len();

@@ -1136,7 +1136,7 @@ import json, sys
 want = {app: int(count) for app, count in (item.split("=", 1) for item in sys.argv[2:])}
 running = {}
 for instance in json.load(open(sys.argv[1])):
-    if instance["state"] == "running":
+    if instance["state"] == "ready":
         running[instance["app_name"]] = running.get(instance["app_name"], 0) + 1
 sys.exit(0 if all(running.get(app, 0) >= n for app, n in want.items()) else 1)
 PY
@@ -1852,7 +1852,7 @@ one_of_several() {
     instances_json > "$evidence/.chaos-status.json" 2>/dev/null || return 0
     python3 - "$evidence/.chaos-status.json" "$1" <<'PY'
 import json, sys
-ids = sorted(i["id"] for i in json.load(open(sys.argv[1])) if i["app_name"] == sys.argv[2] and i["state"] == "running")
+ids = sorted(i["id"] for i in json.load(open(sys.argv[1])) if i["app_name"] == sys.argv[2] and i["state"] == "ready")
 print(ids[0] if len(ids) >= 2 else "")
 PY
 }

@@ -131,7 +131,7 @@ fn overview(app: &TuiApp, row: &NodeRow, lines: &mut Vec<Line<'static>>) {
     let instances = app.node_instances(&node.node_id);
     let running = instances
         .iter()
-        .filter(|row| row.instance.state == "running")
+        .filter(|row| row.instance.is_ready())
         .count();
     lines.extend([
         Line::raw(format!("address          {}", node.address)),
@@ -178,7 +178,7 @@ fn workloads(app: &TuiApp, name: &str, lines: &mut Vec<Line<'static>>) {
             instance.app_name.clone(),
             instance.namespace.clone(),
             instance.id.clone(),
-            instance.state_word(),
+            instance.state.clone(),
             instance.restart_count.to_string(),
             instance.image.clone().unwrap_or_else(|| "-".into()),
         ]);

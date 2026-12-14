@@ -86,7 +86,7 @@ async fn admit_console_kill(
         Some(status.id.as_str()) == request.target_instance.as_deref()
             && status.app_name == request.target_service
             && status.namespace == namespace
-            && status.state == "running"
+            && status.is_ready()
     });
     if !runs_here {
         return Err(forbidden(format!(
@@ -946,7 +946,7 @@ pub(super) async fn route_workload_fault(
                 && status.instance.namespace == namespace
         })
         .map(|status| WorkloadInstance {
-            running: status.instance.state == "running",
+            running: status.instance.is_ready(),
             node: status.node,
             instance_id: status.instance.id,
             task_index: None,
@@ -1106,7 +1106,7 @@ pub(super) async fn route_network_fault(
                     status.instance.app_name == source && status.instance.namespace == namespace
                 })
                 .map(|status| WorkloadInstance {
-                    running: status.instance.state == "running",
+                    running: status.instance.is_ready(),
                     node: status.node,
                     instance_id: status.instance.id,
                     task_index: None,

@@ -293,10 +293,7 @@ pub fn rollup(desired: &[DesiredAppEvidence], instances: &Instances) -> Vec<AppR
                     row.instance.app_name == app.app && row.instance.namespace == app.namespace
                 })
                 .collect();
-            let running = own
-                .iter()
-                .filter(|row| row.instance.state == "running")
-                .count();
+            let running = own.iter().filter(|row| row.instance.is_ready()).count();
             let running = u32::try_from(running).unwrap_or(u32::MAX);
             let nodes: BTreeSet<&str> = own.iter().map(|row| row.node.as_str()).collect();
             let unseen = unseen_replicas(&app.placements, &instances.unreachable);
@@ -398,7 +395,7 @@ pub fn filter_instances(
     rows.iter()
         .filter(|row| app_matches(&row.instance.app_name, &row.instance.namespace, args))
         .filter(|row| args.node.as_deref().is_none_or(|node| node == row.node))
-        .filter(|row| !args.unhealthy || row.instance.state != "running")
+        .filter(|row| !args.unhealthy || !row.instance.is_ready())
         .cloned()
         .collect()
 }
@@ -494,7 +491,7 @@ pub fn render_instances(
                 s.id,
                 s.app_name,
                 s.namespace,
-                s.state_word(),
+                s.state,
                 super::commands::pid_cell(s),
                 s.restart_count,
                 age_cell(s.age_seconds)
@@ -633,7 +630,7 @@ fn unknown_on_unreachable(app: &DesiredAppEvidence, cluster: &Instances) -> Opti
         .filter(|row| {
             row.instance.app_name == app.app
                 && row.instance.namespace == app.namespace
-                && row.instance.state == "running"
+                && row.instance.is_ready()
         })
         .count();
     let running = u32::try_from(running).unwrap_or(u32::MAX);
@@ -733,6 +730,7 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
         }
     }
@@ -746,10 +744,10 @@ mod tests {
         ];
         let instances = Instances {
             rows: vec![
-                instance("node-1", "web", 0, "running"),
-                instance("node-2", "web", 1, "running"),
-                instance("node-3", "web", 2, "running"),
-                instance("node-1", "api", 0, "running"),
+                instance("node-1", "web", 0, "ready"),
+                instance("node-2", "web", 1, "ready"),
+                instance("node-3", "web", 2, "ready"),
+                instance("node-1", "api", 0, "ready"),
                 instance("node-2", "api", 1, "failed"),
             ],
             unanswered: Vec::new(),
@@ -901,12 +899,12 @@ mod tests {
             restart_count,
             refused: None,
         };
-        let mut web = instance("node-1", "web", 0, "running");
+        let mut web = instance("node-1", "web", 0, "ready");
         web.instance.sidecars = vec![
             sidecar("proxy", SidecarState::Running, 0),
             sidecar("logs", SidecarState::Backoff, 3),
         ];
-        let rows = vec![web, instance("node-2", "api", 1, "running")];
+        let rows = vec![web, instance("node-2", "api", 1, "ready")];
         insta::assert_snapshot!(render_instances(&rows, &[], &Instances::default()));
 
         // #2336: sidecars beside an app still starting say so, while one
@@ -962,7 +960,7 @@ mod tests {
     #[test]
     fn a_refused_sidecar_is_listed_with_its_reason() {
         use crate::bun::agent::{SidecarState, SidecarStatus};
-        let mut web = instance("node-1", "web", 0, "running");
+        let mut web = instance("node-1", "web", 0, "ready");
         web.instance.sidecars = vec![SidecarStatus {
             name: "proxy".into(),
             id: "prod__web-0__sidecar-proxy".into(),
@@ -1021,9 +1019,9 @@ mod tests {
                 withdrawals_last_hour: flips,
             })
         };
-        let mut starting = instance("node-1", "db", 0, "health-wait");
+        let mut starting = instance("node-1", "db", 0, "starting");
         starting.instance.health = health(HealthPhase::Starting, Some(130), Some(600), None, 0);
-        let mut ready = instance("node-1", "db", 1, "running");
+        let mut ready = instance("node-1", "db", 1, "ready");
         ready.instance.health = health(HealthPhase::Ready, None, None, None, 0);
         let mut not_ready = instance("node-2", "db", 2, "unhealthy");
         not_ready.instance.health = health(
@@ -1033,7 +1031,7 @@ mod tests {
             Some("exited 2"),
             5,
         );
-        let plain = instance("node-2", "web", 0, "running");
+        let plain = instance("node-2", "web", 0, "ready");
         insta::assert_snapshot!(render_instances(
             &[starting, ready, not_ready, plain],
             &[],

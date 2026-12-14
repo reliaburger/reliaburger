@@ -831,7 +831,7 @@ fn collect_replicas(
                     .filter(|instance| {
                         instance.app_name == desired.app
                             && instance.namespace == desired.namespace
-                            && instance.state == "running"
+                            && instance.is_ready()
                     })
                     .count();
                 if count > 0 {
@@ -2135,6 +2135,7 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             }]),
             version: Err("unused".into()),
             council: Err("unused".into()),

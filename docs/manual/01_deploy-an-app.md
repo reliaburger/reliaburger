@@ -275,8 +275,9 @@ node-2                   default__db-1        db              default      not-r
                                               not-ready 40s (restart in 20s): exited 2 (exec pg_isready -q)
 ```
 
-`-o json` carries the same under each instance's `health`; `state` keeps the
-runtime's word (`health-wait`, `running`, `unhealthy`). `relish apply --wait`
+`-o json` says the phase in each instance's `state`, with the details under
+`health`, and the runtime's own word (`health-wait`, `running`,
+`unhealthy`) in `runtime_state`. `relish apply --wait`
 says how far into its window a slow starter is (`1 starting (2m10s of 10m) on
 node-1`), so a database replaying its log doesn't look stuck. The node records
 `health.not_ready` and `health.ready` decisions as an instance leaves and

@@ -1164,7 +1164,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
     let serving = loop {
         let instances = every_instance_of(&nodes, "edge").await;
         if let [(node, id, state, Some(pid), _)] = instances.as_slice()
-            && state == "running"
+            && state == "ready"
             && status_line(app_port).await.as_deref() == Some("HTTP/1.1 200 OK")
         {
             assert_eq!(node, "h1");
@@ -1195,7 +1195,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
             [(
                 "h1".to_string(),
                 serving.0.clone(),
-                "running".to_string(),
+                "ready".to_string(),
                 Some(serving.1),
                 0
             )],
@@ -1479,7 +1479,7 @@ async fn web_pids(node: &Node) -> Vec<u32> {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| s.app_name == "web" && s.state == "running")
+        .filter(|s| s.app_name == "web" && s.is_ready())
         .filter_map(|s| s.pid)
         .collect()
 }
@@ -2988,7 +2988,7 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
             .is_some_and(|statuses| {
                 statuses
                     .iter()
-                    .any(|status| status.app_name == "api" && status.state == "running")
+                    .any(|status| status.app_name == "api" && status.is_ready())
             });
         if dead && restarted {
             break;
@@ -3290,7 +3290,7 @@ async fn losing_the_leader_node_places_only_its_replica_on_the_survivors() {
             .await
             .unwrap()
             .into_iter()
-            .filter(|status| status.app_name == "web" && status.state == "running")
+            .filter(|status| status.app_name == "web" && status.is_ready())
             .filter_map(|status| status.pid)
             .collect();
         assert!(
@@ -3310,7 +3310,7 @@ async fn losing_the_leader_node_places_only_its_replica_on_the_survivors() {
     let mut leftovers = Vec::new();
     for node in &survivors {
         for status in node.client.status().await.unwrap() {
-            if status.app_name == "web" && status.state != "running" {
+            if status.app_name == "web" && !status.is_ready() {
                 leftovers.push(format!("{}/{} {}", node.name, status.id, status.state));
             }
         }
@@ -3457,7 +3457,7 @@ async fn running_web_instances(nodes: &[&Node]) -> usize {
         if let Ok(statuses) = node.client.status().await {
             count += statuses
                 .iter()
-                .filter(|s| s.app_name == "web" && s.state == "running")
+                .filter(|s| s.app_name == "web" && s.is_ready())
                 .count();
         }
     }
@@ -3490,7 +3490,7 @@ async fn web_process(node: &Node) -> Option<(u32, u32)> {
         .await
         .ok()?
         .into_iter()
-        .find(|status| status.app_name == "web" && status.state == "running")
+        .find(|status| status.app_name == "web" && status.is_ready())
         .and_then(|status| Some((status.pid?, status.restart_count)))
 }
 
@@ -4953,7 +4953,7 @@ async fn capacity_refusal_from_the_live_scheduler_forwards_without_committing_an
                 .filter(|row| {
                     row.instance.app_name == "capacity"
                         && row.instance.namespace == lease.namespace
-                        && row.instance.state == "running"
+                        && row.instance.is_ready()
                 })
                 .count()
                 == 1
@@ -5063,9 +5063,7 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
             let rows = leader.client.cluster_status().await.unwrap();
             if rows
                 .iter()
-                .filter(|row| {
-                    row.instance.namespace == lease.namespace && row.instance.state == "running"
-                })
+                .filter(|row| row.instance.namespace == lease.namespace && row.instance.is_ready())
                 .count()
                 == 3
             {
@@ -5104,9 +5102,7 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
             let rows = leader.client.cluster_status().await.unwrap();
             if rows
                 .iter()
-                .filter(|row| {
-                    row.instance.namespace == lease.namespace && row.instance.state == "running"
-                })
+                .filter(|row| row.instance.namespace == lease.namespace && row.instance.is_ready())
                 .count()
                 == 1
             {
@@ -5506,7 +5502,7 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
         running.push(
             statuses
                 .iter()
-                .filter(|s| s.app_name == "web" && s.state == "running")
+                .filter(|s| s.app_name == "web" && s.is_ready())
                 .count(),
         );
         generated.extend(
@@ -5995,7 +5991,7 @@ async fn running_instances(nodes: &[&Node], app: &str) -> Vec<String> {
             found.extend(
                 statuses
                     .iter()
-                    .filter(|s| s.app_name == app && s.state == "running")
+                    .filter(|s| s.app_name == app && s.is_ready())
                     .map(|s| format!("{}/{}", node.name, s.id)),
             );
         }

@@ -255,7 +255,7 @@ fn assess_app(
     } else {
         on_applied_image(target, &all).unwrap_or_else(|| all.clone())
     };
-    let is_running = |row: &&&ClusterInstanceStatus| row.instance.state == "running";
+    let is_running = |row: &&&ClusterInstanceStatus| row.instance.is_ready();
     let running = u32::try_from(own.iter().filter(is_running).count()).unwrap_or(u32::MAX);
     let older = u32::try_from(all.iter().filter(is_running).count())
         .unwrap_or(u32::MAX)
@@ -534,8 +534,7 @@ const ON_THE_WAY: &[(&str, &str)] = &[
     ("preparing", "preparing"),
     ("initialising", "running init containers"),
     ("starting", "starting"),
-    ("health-wait", "starting"),
-    ("unhealthy", "not ready"),
+    ("not-ready", "not ready"),
     ("failed", "failed"),
 ];
 
@@ -574,7 +573,7 @@ fn phase(
     }
     let mut nodes: Vec<&str> = own
         .iter()
-        .filter(|row| row.instance.state == "running")
+        .filter(|row| row.instance.is_ready())
         .map(|row| row.node.as_str())
         .collect();
     nodes.sort_unstable();
@@ -601,7 +600,7 @@ fn phase(
             ("preparing", Some(image)) => format!("pulling {image}"),
             // How far into its startup window the furthest one is, so a
             // slow database doesn't look stuck (#634).
-            ("health-wait", _) => match startup_progress(own) {
+            ("starting", _) => match startup_progress(own) {
                 Some(progress) => format!("{words} ({progress})"),
                 None => words.to_string(),
             },
@@ -618,7 +617,7 @@ fn phase(
             .filter(|row| {
                 row.instance.app_name == target.app
                     && row.instance.namespace == target.namespace
-                    && row.instance.state == "running"
+                    && row.instance.is_ready()
                     && !own
                         .iter()
                         .any(|kept| kept.node == row.node && kept.instance.id == row.instance.id)
@@ -1306,6 +1305,7 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 health: None,
+                runtime_state: None,
             },
         }
     }
@@ -1324,8 +1324,8 @@ mod tests {
             &[target("web")],
             &[evidence("web", 2, Some(true))],
             &instances(vec![
-                instance("node-1", "web", "web-0", "running"),
-                instance("node-2", "web", "web-1", "running"),
+                instance("node-1", "web", "web-0", "ready"),
+                instance("node-2", "web", "web-1", "ready"),
             ]),
         );
         assert!(seen[0].ready, "{seen:?}");
@@ -1340,9 +1340,9 @@ mod tests {
             &[target("web")],
             &[evidence("web", 3, Some(false))],
             &instances(vec![
-                instance("node-1", "web", "web-0", "running"),
+                instance("node-1", "web", "web-0", "ready"),
                 instance("node-2", "web", "web-1", "preparing"),
-                instance("node-3", "web", "web-2", "health-wait"),
+                instance("node-3", "web", "web-2", "starting"),
             ]),
         );
         assert!(!seen[0].ready);
@@ -1357,7 +1357,7 @@ mod tests {
     /// so a database replaying its log doesn't look stuck.
     #[test]
     fn a_starting_replica_says_how_far_into_its_startup_window_it_is() {
-        let mut starting = instance("node-3", "web", "web-0", "health-wait");
+        let mut starting = instance("node-3", "web", "web-0", "starting");
         starting.instance.health = Some(crate::bun::health::InstanceHealth {
             phase: crate::bun::health::HealthPhase::Starting,
             for_seconds: Some(130),
@@ -1384,7 +1384,7 @@ mod tests {
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 1, Some(false))],
-            &instances(vec![instance("node-1", "web", "web-0", "running")]),
+            &instances(vec![instance("node-1", "web", "web-0", "ready")]),
         );
         assert!(!seen[0].ready);
         assert_eq!(seen[0].phase, "1/1 running; finishing the rollout");
@@ -1392,7 +1392,7 @@ mod tests {
 
     /// One running instance of `app` from `image`.
     fn running_image(node: &str, app: &str, id: &str, image: &str) -> ClusterInstanceStatus {
-        let mut row = instance(node, app, id, "running");
+        let mut row = instance(node, app, id, "ready");
         row.instance.image = Some(image.to_string());
         row
     }
@@ -1458,7 +1458,7 @@ mod tests {
         };
         let observation = look(
             vec![evidence("web", 1, None)],
-            vec![instance("node-1", "web", "web-0", "running")],
+            vec![instance("node-1", "web", "web-0", "ready")],
         );
         assert!(assess(std::slice::from_ref(&process), &observation)[0].ready);
         let notice = rollouts_notice(&[process], &observation).unwrap();
@@ -1485,7 +1485,7 @@ mod tests {
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 1, None)],
-            &instances(vec![instance("local", "web", "web-0", "running")]),
+            &instances(vec![instance("local", "web", "web-0", "ready")]),
         );
         assert!(seen[0].ready);
     }
@@ -1535,8 +1535,8 @@ mod tests {
         let mut placed = evidence("agent", 3, Some(true));
         placed.desired.scheduled_replicas = 2;
         let rows = instances(vec![
-            instance("node-1", "agent", "agent-0", "running"),
-            instance("node-2", "agent", "agent-1", "running"),
+            instance("node-1", "agent", "agent-0", "ready"),
+            instance("node-2", "agent", "agent-1", "ready"),
         ]);
         let seen = assessed(&[daemon], &[placed.clone()], &rows);
         assert!(seen[0].ready, "{seen:?}");
@@ -1554,8 +1554,8 @@ mod tests {
         let mut held = evidence("api", 4, Some(true));
         held.desired.scheduled_replicas = 2;
         let rows = instances(vec![
-            instance("node-1", "api", "api-0", "running"),
-            instance("node-2", "api", "api-1", "running"),
+            instance("node-1", "api", "api-0", "ready"),
+            instance("node-2", "api", "api-1", "ready"),
         ]);
         assert!(assessed(&[scaled.clone()], &[held.clone()], &rows)[0].ready);
         // Not while some of its replicas found no node.
@@ -1606,7 +1606,7 @@ mod tests {
 
     /// A service `web` replica on `node` with host port `port`, running.
     fn replica(node: &str, id: &str, port: u16) -> ClusterInstanceStatus {
-        let mut row = instance(node, "web", id, "running");
+        let mut row = instance(node, "web", id, "ready");
         row.instance.host_port = Some(port);
         row
     }
@@ -1930,8 +1930,8 @@ mod tests {
                     evidence("db", 1, Some(false)),
                 ],
                 vec![
-                    instance("node-1", "web", "web-0", "running"),
-                    instance("node-2", "db", "db-0", "running"),
+                    instance("node-1", "web", "web-0", "ready"),
+                    instance("node-2", "db", "db-0", "ready"),
                 ],
             )),
             Ok(look(
@@ -1940,8 +1940,8 @@ mod tests {
                     evidence("db", 1, Some(true)),
                 ],
                 vec![
-                    instance("node-1", "web", "web-0", "running"),
-                    instance("node-2", "db", "db-0", "running"),
+                    instance("node-1", "web", "web-0", "ready"),
+                    instance("node-2", "db", "db-0", "ready"),
                 ],
             )),
         ];
@@ -1984,7 +1984,7 @@ mod tests {
             Ok(look(vec![evidence("web", 1, None)], Vec::new())),
             Ok(look(
                 vec![evidence("web", 1, None)],
-                vec![instance("node-1", "web", "web-0", "running")],
+                vec![instance("node-1", "web", "web-0", "ready")],
             )),
         ];
         let mut notices = Vec::new();
@@ -2090,7 +2090,7 @@ mod tests {
         });
         let looks = vec![Ok(look(
             vec![failed],
-            vec![instance("node-2", "web", "web-0", "running")],
+            vec![instance("node-2", "web", "web-0", "ready")],
         ))];
         let report = wait_until_ready(
             &[target("web")],

@@ -62,10 +62,7 @@ pub fn render_app_detail(data: &AppDetailData) -> String {
          </div>\n",
         escape_html(&data.namespace),
         escape_html(&data.state),
-        data.instances
-            .iter()
-            .filter(|i| i.state_word() == "ready")
-            .count(),
+        data.instances.iter().filter(|i| i.is_ready()).count(),
         data.desired_instances,
     ));
     if let Some(reason) = &data.blocked {
@@ -313,6 +310,7 @@ mod tests {
                     sidecars: Vec::new(),
                     reason: None,
                     health: None,
+                    runtime_state: None,
                 },
                 InstanceStatus {
                     exit_code: None,
@@ -331,6 +329,7 @@ mod tests {
                     sidecars: Vec::new(),
                     reason: None,
                     health: None,
+                    runtime_state: None,
                 },
             ],
             env: vec![

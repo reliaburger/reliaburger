@@ -6,6 +6,6 @@ NODE                     INSTANCE             APP             NAMESPACE    STATE
 node-1                   prod__db-0           db              prod         starting   100        0        1h
                                               starting 2m10s/10m (exec pg_isready -q)
 node-1                   prod__db-1           db              prod         ready      101        1        2h
-node-2                   prod__db-2           db              prod         not-ready  102        2        3h
+node-2                   prod__db-2           db              prod         unhealthy  102        2        3h
                                               not-ready 40s (restart in 20s): exited 2 [withdrawn 5x in the last hour] (exec pg_isready -q)
 node-2                   prod__web-0          web             prod         ready      100        0        1h

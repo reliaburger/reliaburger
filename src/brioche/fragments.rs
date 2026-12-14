@@ -108,7 +108,7 @@ pub fn render_instance_table_fragment(instances: &[InstanceStatus]) -> String {
     for inst in instances {
         // The health phase's name and its why, as `relish apps` shows it
         // (#634): `not-ready 40s (restart in 20s): exited 2`.
-        let state = inst.state_word();
+        let state = inst.state.clone();
         let dot = status_dot(&state);
         let shown = match &inst.health {
             Some(health) if health.phase != crate::bun::health::HealthPhase::Ready => {
@@ -173,7 +173,7 @@ mod tests {
             namespace: "default".to_string(),
             instances_running: 2,
             instances_desired: 3,
-            state: "running".to_string(),
+            state: "ready".to_string(),
             unseen: Vec::new(),
         }];
         let html = render_apps_table_fragment(&apps);
@@ -189,7 +189,7 @@ mod tests {
             namespace: "prod".to_string(),
             instances_running: 1,
             instances_desired: 1,
-            state: "running".to_string(),
+            state: "ready".to_string(),
             unseen: Vec::new(),
         }];
         let html = render_apps_table_fragment(&apps);
@@ -247,7 +247,7 @@ mod tests {
                 id: "web-1".to_string(),
                 app_name: "web".to_string(),
                 namespace: "default".to_string(),
-                state: "running".to_string(),
+                state: "ready".to_string(),
                 restart_count: 0,
                 host_port: Some(8080),
                 pid: Some(1234),
@@ -259,13 +259,14 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
             InstanceStatus {
                 exit_code: None,
                 id: "web-2".to_string(),
                 app_name: "web".to_string(),
                 namespace: "default".to_string(),
-                state: "running".to_string(),
+                state: "ready".to_string(),
                 restart_count: 1,
                 host_port: None,
                 pid: None,
@@ -277,6 +278,7 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
         ];
         let html = render_instance_table_fragment(&instances);

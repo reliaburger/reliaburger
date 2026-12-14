@@ -277,7 +277,7 @@ secrets_node_of() {
     name=$(instances_json 2>/dev/null | python3 -c '
 import json, sys
 for instance in json.load(sys.stdin):
-    if instance.get("app_name") == sys.argv[1] and instance.get("state") == "running":
+    if instance.get("app_name") == sys.argv[1] and instance.get("state") == "ready":
         print(instance.get("node", "")); break' "$1" 2>/dev/null) || return 0
     [ -z "$name" ] || node_index "$name" || true
 }

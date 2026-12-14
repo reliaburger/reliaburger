@@ -961,7 +961,7 @@ async fn service_cgroup_kill_of_bun_and_owners_retires_the_launch_and_redeploys(
     assert!(
         running
             .iter()
-            .any(|instance| instance.app_name == name && instance.state == "running"),
+            .any(|instance| instance.app_name == name && instance.is_ready()),
         "{running:?}"
     );
     recovered.client.stop(&name, "default").await.unwrap();

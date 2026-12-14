@@ -6086,6 +6086,7 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
             cpu_percent: cpu,
             memory_bytes: memory,

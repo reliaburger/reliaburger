@@ -268,6 +268,7 @@ async fn complete_entry<G: Grill>(
     if exited {
         // The loop hasn't noticed yet; its next tick will.
         status.state = ContainerState::Stopped.to_string();
+        status.runtime_state = Some(ContainerState::Stopped.to_string());
     }
     // An exited instance has no process, whatever the pid read saw first,
     // so its pid is known even when that read failed.

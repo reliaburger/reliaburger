@@ -3177,13 +3177,7 @@ fn active_instances(
                 && instance.namespace == namespace
                 && matches!(
                     instance.state.as_str(),
-                    "pending"
-                        | "preparing"
-                        | "initialising"
-                        | "starting"
-                        | "health-wait"
-                        | "running"
-                        | "unhealthy"
+                    "pending" | "preparing" | "initialising" | "starting" | "ready" | "not-ready"
                 )
         })
         .count()
@@ -4523,7 +4517,7 @@ mod tests {
             id: "default__hooked-0".into(),
             app_name: "hooked".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -4536,6 +4530,7 @@ mod tests {
             sidecars: Vec::new(),
             reason: None,
             health: None,
+            runtime_state: None,
         };
         let agent = tokio::spawn(async move {
             while let Some(command) = received.recv().await {
@@ -4933,7 +4928,7 @@ mod tests {
             id: "default__web-0".into(),
             app_name: "web".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -4946,6 +4941,7 @@ mod tests {
             sidecars: Vec::new(),
             reason: None,
             health: None,
+            runtime_state: None,
         };
         // The ordinals of every deploy the node was asked for.
         let deploys = Arc::new(std::sync::Mutex::new(Vec::<Vec<u32>>::new()));
@@ -5175,7 +5171,7 @@ mod tests {
                 id: format!("default__web-{ordinal}"),
                 app_name: "web".into(),
                 namespace: "default".into(),
-                state: "running".into(),
+                state: "ready".into(),
                 restart_count: 0,
                 host_port: None,
                 exit_code: None,
@@ -5188,6 +5184,7 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             })
             .collect();
         let deploys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -5775,7 +5772,7 @@ mod tests {
                             id: "default__web-0".into(),
                             app_name: "web".into(),
                             namespace: "default".into(),
-                            state: "running".into(),
+                            state: "ready".into(),
                             restart_count: 0,
                             host_port: Some(30000),
                             exit_code: None,
@@ -5788,6 +5785,7 @@ mod tests {
                             sidecars: Vec::new(),
                             reason: None,
                             health: None,
+                            runtime_state: None,
                         }]);
                     }
                     AgentCommand::SyncClusterConsumer { response, .. } => {
@@ -6405,7 +6403,7 @@ image = "busybox:latest"
             id: "default__writer-0".into(),
             app_name: "writer".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -6418,6 +6416,7 @@ image = "busybox:latest"
             sidecars: Vec::new(),
             reason: None,
             health: None,
+            runtime_state: None,
         };
         let mut asked = Vec::new();
         let mut deploys = 0;
@@ -6732,7 +6731,7 @@ image = "busybox:latest"
                 id: "live-0".into(),
                 app_name: "live".into(),
                 namespace: "default".into(),
-                state: "running".into(),
+                state: "ready".into(),
                 restart_count: 0,
                 host_port: None,
                 exit_code: None,
@@ -6745,6 +6744,7 @@ image = "busybox:latest"
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
             crate::bun::agent::InstanceStatus {
                 id: "stopped-0".into(),
@@ -6763,6 +6763,7 @@ image = "busybox:latest"
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
         ];
         retain_live_assignments(&mut applied, &statuses);
@@ -6813,7 +6814,7 @@ image = "web:v1"
             id: id.into(),
             app_name: "web".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -6826,6 +6827,7 @@ image = "web:v1"
             sidecars: Vec::new(),
             reason: None,
             health: None,
+            runtime_state: None,
         };
         let statuses = vec![running("web-0"), running("web-1"), running("web-g2-0")];
 

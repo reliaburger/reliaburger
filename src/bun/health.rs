@@ -37,6 +37,11 @@ pub const DEFAULT_RESTART_AFTER_SECS: u64 = 60;
 /// exec probe starts a process (#634, decision 7).
 pub const MIN_EXEC_INTERVAL_SECS: u64 = 5;
 
+/// The longest `health.timeout` an exec check may have, in seconds: each
+/// running exec probe holds one of the node's few exec slots for as long as
+/// it runs, so a long one would starve every other app's (review of #2958).
+pub const MAX_EXEC_TIMEOUT_SECS: u64 = 60;
+
 /// The longest `health.interval`, `health.initial_delay`,
 /// `health.startup_timeout` or `health.restart_after` validation accepts,
 /// in seconds: one day.
@@ -396,6 +401,13 @@ impl HealthPhase {
             Self::NotReady => "not-ready",
         }
     }
+}
+
+/// An instance's state as its status names it (#634, decision 11): the
+/// health phase's word for `HealthWait`, `Running` and `Unhealthy`, and the
+/// runtime's own word for every other state.
+pub fn state_word(state: ContainerState) -> String {
+    HealthPhase::of(state).map_or_else(|| state.to_string(), |phase| phase.word().to_string())
 }
 
 impl fmt::Display for HealthPhase {

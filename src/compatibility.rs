@@ -443,7 +443,10 @@ pub struct Compatibility {
 /// An older node can't read a spec without a path or with the new
 /// protocols; this bump already keeps it out of the cluster. Each
 /// instance's status (`/v1/status`, the cluster status relay) also gains
-/// an optional `health` object, and decisions gain the `health.*` rules
+/// an optional `health` object and `runtime_state`, its `state` says
+/// `starting`, `ready` or `not-ready` where it said `health-wait`, `running`
+/// or `unhealthy` (an older reader counts no instance as running), and
+/// decisions gain the `health.*` rules
 /// and a `probe_output` evidence key: both additive JSON an older reader
 /// ignores, recorded here with the rest of #634.
 ///

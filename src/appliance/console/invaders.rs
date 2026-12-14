@@ -178,7 +178,7 @@ pub fn invaders(rows: &[TopRow], popped: &BTreeSet<String>) -> Vec<Invader> {
 /// Whether a workload row is a running app instance, the only kind of row
 /// that gets an invader.
 fn is_app_instance(row: &TopRow) -> bool {
-    row.tasks.is_none() && !row.instance.id.starts_with("run-") && row.instance.state == "running"
+    row.tasks.is_none() && !row.instance.id.starts_with("run-") && row.instance.is_ready()
 }
 
 /// An instance id without its `{namespace}__` prefix: `web-0` for
@@ -303,7 +303,7 @@ impl Game {
         };
         let still_running = rows.iter().any(|row| {
             row.instance.id == awaiting.instance
-                && row.instance.state == "running"
+                && row.instance.is_ready()
                 && row.instance.restart_count == awaiting.restarts
         });
         if !still_running {
@@ -527,6 +527,7 @@ mod tests {
                 reason: None,
                 sidecars: Vec::new(),
                 health: None,
+                runtime_state: None,
             },
             cpu_percent: None,
             memory_bytes: None,
@@ -541,10 +542,10 @@ mod tests {
     #[test]
     fn only_running_app_instances_get_an_invader() {
         let rows = vec![
-            row("default__web-0", "web", "default", "running", None),
+            row("default__web-0", "web", "default", "ready", None),
             row("tasks", "nightly", "default", "running", Some(4)),
-            row("run-42", "migrate", "default", "running", None),
-            row("default__web-1", "web", "default", "running", None),
+            row("run-42", "migrate", "default", "ready", None),
+            row("default__web-1", "web", "default", "ready", None),
             row("default__web-2", "web", "default", "pending", None),
         ];
         let popped = BTreeSet::from(["default__web-1".to_string()]);
@@ -573,7 +574,7 @@ mod tests {
         );
 
         let running = |restarts| {
-            let mut row = row("default__web-0", "web", "default", "running", None);
+            let mut row = row("default__web-0", "web", "default", "ready", None);
             row.instance.restart_count = restarts;
             row
         };
@@ -606,7 +607,7 @@ mod tests {
             },
             100,
         );
-        let still = [row("default__web-0", "web", "default", "running", None)];
+        let still = [row("default__web-0", "web", "default", "ready", None)];
         game.workloads_seen(&still, 100 + UNCONFIRMED_HOLD_SECONDS - 1);
         game.cannon = CELL_WIDTH + 3;
         game.fire(&invaders, true);
@@ -621,9 +622,9 @@ mod tests {
     #[test]
     fn labels_drop_the_namespace_unless_two_would_collide() {
         let rows = vec![
-            row("default__web-0", "web", "default", "running", None),
-            row("team-b__web-0", "web", "team-b", "running", None),
-            row("team-b__api-g2-1", "api", "team-b", "running", None),
+            row("default__web-0", "web", "default", "ready", None),
+            row("team-b__web-0", "web", "team-b", "ready", None),
+            row("team-b__api-g2-1", "api", "team-b", "ready", None),
         ];
         let labels: Vec<String> = invaders(&rows, &BTreeSet::new())
             .into_iter()

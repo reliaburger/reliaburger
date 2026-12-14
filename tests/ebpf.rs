@@ -4893,7 +4893,7 @@ async fn agent_adoption_restores_durable_egress_ownership_before_live_checks() {
     let instances = status.await.unwrap();
     let running = instances
         .iter()
-        .any(|instance| instance.id == id.0 && instance.state == "running");
+        .any(|instance| instance.id == id.0 && instance.is_ready());
     let (response, retired) = oneshot::channel();
     commands
         .send(AgentCommand::Retire {
@@ -7571,13 +7571,13 @@ async fn refused_health_publication_prevents_restart_and_preserves_ownership() {
             let instances = result.await?;
             let instance = instances.iter().find(|instance| instance.id == id.0)
                 .ok_or_else(|| anyhow::anyhow!("health owner disappeared"))?;
-            if !frozen && instance.state == "running" {
+            if !frozen && instance.is_ready() {
                 freeze_egress_map(&*ebpf.lock().await, "backend_map");
                 healthy.store(false, Ordering::SeqCst);
                 frozen = true;
             }
             anyhow::ensure!(instance.restart_count == 0, "restart began before kernel health withdrawal was confirmed: {instance:?}");
-            if frozen && instance.state == "unhealthy" {
+            if frozen && instance.state == "not-ready" {
                 let since = unhealthy_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= Duration::from_secs(2) { break; }
             }

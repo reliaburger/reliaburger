@@ -599,7 +599,7 @@ async fn wait_capacity_workloads(
                         .filter(|row| {
                             row.instance.app_name == app.name
                                 && row.instance.namespace == app.namespace
-                                && row.instance.state == "running"
+                                && row.instance.is_ready()
                         })
                         .count()
                         == 1
@@ -674,9 +674,7 @@ async fn client_hosting(test: &TestContext, app: &str) -> Result<BunClient, Stri
             .await
             .map_err(|error| format!("could not locate {app}: {error}"))?;
         if statuses.iter().any(|instance| {
-            instance.app_name == app
-                && instance.namespace == test.namespace
-                && instance.state == "running"
+            instance.app_name == app && instance.namespace == test.namespace && instance.is_ready()
         }) {
             return Ok(client);
         }
@@ -874,7 +872,7 @@ mod tests {
                         } else {
                             serde_json::json!([{
                                 "node":"worker", "id":"capacity-0-0", "app_name":"capacity-0",
-                                "namespace":"rbtest-capacity", "state":"running", "restart_count":0,
+                                "namespace":"rbtest-capacity", "state":"ready", "restart_count":0,
                                 "host_port":null, "exit_code":null, "pid":42
                             }])
                         };

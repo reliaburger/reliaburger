@@ -4,7 +4,7 @@
     "exit": 1
   },
   "apps --instances -o json": {
-    "stdout": "[\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__chatty-0\",\n    \"app_name\": \"chatty\",\n    \"namespace\": \"default\",\n    \"state\": \"running\",\n    \"restart_count\": 0,\n    \"host_port\": 31405,\n    \"pid\": 52204,\n    \"status_age_ms\": 0,\n    \"age_seconds\": 44\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-g1-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"stopped\",\n    \"restart_count\": 4,\n    \"host_port\": 31404,\n    \"exit_code\": 1,\n    \"pid\": null,\n    \"status_age_ms\": 0,\n    \"age_seconds\": 38\n  }\n]\n",
+    "stdout": "[\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__chatty-0\",\n    \"app_name\": \"chatty\",\n    \"namespace\": \"default\",\n    \"state\": \"ready\",\n    \"restart_count\": 0,\n    \"host_port\": 31405,\n    \"pid\": 52204,\n    \"status_age_ms\": 0,\n    \"age_seconds\": 44\n  },\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-g1-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"stopped\",\n    \"restart_count\": 4,\n    \"host_port\": 31404,\n    \"exit_code\": 1,\n    \"pid\": null,\n    \"status_age_ms\": 0,\n    \"age_seconds\": 38\n  }\n]\n",
     "exit": 0
   },
   "logs chatty --tail 20": {

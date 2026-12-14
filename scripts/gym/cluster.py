@@ -262,7 +262,7 @@ class LocalCluster:
         def running():
             ours = [i for i in self.instances()
                     if i["app"] == name and (not namespace or i["namespace"] == namespace)]
-            return bool(ours) and all(i["state"] == "running" for i in ours)
+            return bool(ours) and all(i["state"] == "ready" for i in ours)
 
         self._wait(f"{app} to run", running, timeout=180)
 
@@ -520,7 +520,8 @@ def fixed_after(read, settle_seconds, sleep):
     before = read()
     sleep(FIXED_WATCH_SECONDS)
     after = read()
-    running = bool(after) and all(state == "running" for state, _ in after)
+    # Reliaburger calls a serving instance `ready` (#634), k3s `running`.
+    running = bool(after) and all(state in ("ready", "running") for state, _ in after)
     stable = sum(count for _, count in before) == sum(count for _, count in after)
     return {
         "fixed": running and stable and len(before) == len(after),

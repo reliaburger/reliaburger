@@ -129,7 +129,7 @@ pub fn node_impact(
 
 /// Ready as the app detail's Overview counts it.
 fn is_ready(row: &ClusterInstanceStatus) -> bool {
-    row.instance.state == "running"
+    row.instance.is_ready()
 }
 
 fn council_impact(
@@ -206,6 +206,7 @@ mod tests {
                 sidecars: Vec::new(),
                 reason: None,
                 health: None,
+                runtime_state: None,
             },
         }
     }
@@ -257,7 +258,7 @@ mod tests {
     #[test]
     fn a_single_replica_app_goes_down_with_its_node() {
         let mut data = healthy();
-        data.instances.push(instance("cache", "node-1", "running"));
+        data.instances.push(instance("cache", "node-1", "ready"));
         let impact = impact_on(&data, "node-1", None);
         assert_eq!(risk_of(&impact, "cache"), AppRisk::GoesDown);
         assert_eq!(impact.apps[0].app, "cache", "the worst comes first");
@@ -272,7 +273,7 @@ mod tests {
     #[test]
     fn an_app_with_two_ready_replicas_elsewhere_keeps_going() {
         let mut data = healthy();
-        data.instances.push(instance("web", "node-3", "running"));
+        data.instances.push(instance("web", "node-3", "ready"));
         let impact = impact_on(&data, "node-1", None);
         assert_eq!(risk_of(&impact, "web"), AppRisk::Keeps);
     }
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn an_app_that_keeps_data_on_the_node_says_so() {
         let mut data = healthy();
-        let mut db = instance("db", "node-1", "running");
+        let mut db = instance("db", "node-1", "ready");
         db.instance.data_on_node = true;
         data.instances.push(db);
         let impact = impact_on(&data, "node-1", None);
@@ -316,7 +317,7 @@ mod tests {
     #[test]
     fn apps_in_other_namespaces_are_separate() {
         let mut data = healthy();
-        let mut other = instance("web", "node-1", "running");
+        let mut other = instance("web", "node-1", "ready");
         other.instance.namespace = "team-b".into();
         data.instances.push(other);
         let impact = impact_on(&data, "node-1", None);

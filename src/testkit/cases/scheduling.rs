@@ -20,9 +20,9 @@ async fn schedule_fixed_replicas_across_nodes(ctx: TestContext) -> Result<(), St
             .status()
             .await
             .map(|statuses| {
-                statuses.iter().any(|i| {
-                    i.app_name == app && i.namespace == ctx.namespace && i.state == "running"
-                })
+                statuses
+                    .iter()
+                    .any(|i| i.app_name == app && i.namespace == ctx.namespace && i.is_ready())
             })
             .unwrap_or(false);
         if hosts_a_replica {

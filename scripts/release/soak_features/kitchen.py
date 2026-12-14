@@ -326,7 +326,7 @@ def judge_status(state, status, fault_window):
     found = []
     counts = state.setdefault("status_counts", {})
     for instance in status if isinstance(status, list) else ():
-        if instance.get("app_name") != "soak-kitchen" or instance.get("state") != "running":
+        if instance.get("app_name") != "soak-kitchen" or instance.get("state") != "ready":
             continue
         node = instance.get("node")
         helper = next((s for s in instance.get("sidecars") or () if s.get("name") == "helper"), None)

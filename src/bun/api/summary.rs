@@ -416,7 +416,7 @@ async fn local_app_instances(state: &ApiState) -> Vec<AppInstances> {
                 running: 0,
                 not_running: 0,
             });
-        if status.state == "running" {
+        if status.is_ready() {
             entry.running += 1;
         } else {
             entry.not_running += 1;

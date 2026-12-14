@@ -97,6 +97,7 @@ fn instance(id: &str, app: &str, state: &str) -> InstanceStatus {
         sidecars: Vec::new(),
         reason: None,
         health: None,
+        runtime_state: None,
     }
 }
 
@@ -212,7 +213,7 @@ fn spawn_fake_agent(
                         })
                         .map(|candidate| crate::bun::port_forward::Candidate {
                             instance: candidate.id.clone(),
-                            running: candidate.state == "running",
+                            running: candidate.state == "ready",
                             container_ip: Some(std::net::Ipv4Addr::LOCALHOST),
                             host_port: None,
                             generation: 1,
@@ -240,7 +241,7 @@ fn spawn_fake_agent(
                     let found = instances.iter().find(|candidate| {
                         candidate.app_name == app_name
                             && candidate.namespace == namespace
-                            && candidate.state == "running"
+                            && candidate.state == "ready"
                             && wanted.as_deref().is_none_or(|id| candidate.id == id)
                     });
                     let _ = response.send(match found {
@@ -597,8 +598,8 @@ async fn a_workload_fault_reaches_the_node_that_runs_its_target() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -633,8 +634,8 @@ async fn the_replica_rail_counts_replicas_on_every_node() {
     // One replica on each node: killing both leaves nothing, even though
     // each node alone would think it was only losing its own copy.
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
 
@@ -654,8 +655,8 @@ async fn the_replica_rail_counts_replicas_on_every_node() {
 #[tokio::test]
 async fn a_replica_refusal_names_the_recent_kill_it_counted() {
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     let (status, body) = inject(&cluster, 0, &kill(1)).await;
@@ -710,7 +711,7 @@ async fn a_replica_refusal_names_the_recent_kill_it_counted() {
 async fn a_replica_refusal_without_recent_kills_has_no_wait() {
     let cluster = start_cluster(vec![(
         "node-1",
-        vec![instance("default/web-0", "web", "running")],
+        vec![instance("default/web-0", "web", "ready")],
     )])
     .await;
     let response = reqwest::Client::new()
@@ -732,9 +733,9 @@ async fn a_replica_refusal_without_recent_kills_has_no_wait() {
 #[tokio::test]
 async fn a_fault_on_several_owners_reports_every_fault_it_created() {
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
-        ("node-3", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
+        ("node-3", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
 
@@ -789,7 +790,7 @@ async fn a_network_fault_on_every_caller_lands_on_every_node() {
     // the connect hook and the DNS responder act on the caller's node.
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
         ("node-3", vec![]),
     ])
     .await;
@@ -818,14 +819,14 @@ async fn a_network_fault_on_every_caller_lands_on_every_node() {
 
 #[tokio::test]
 async fn a_network_fault_from_one_source_lands_only_where_that_source_runs() {
-    let mut other_tenant = instance("team-b/frontend-0", "frontend", "running");
+    let mut other_tenant = instance("team-b/frontend-0", "frontend", "ready");
     other_tenant.namespace = "team-b".to_string();
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
         ("node-2", vec![other_tenant]),
         (
             "node-3",
-            vec![instance("default/frontend-0", "frontend", "running")],
+            vec![instance("default/frontend-0", "frontend", "ready")],
         ),
     ])
     .await;
@@ -856,8 +857,8 @@ async fn the_cluster_fault_list_and_clear_reach_every_node() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -894,9 +895,9 @@ async fn the_cluster_fault_list_and_clear_reach_every_node() {
 /// (#2844), and never sees or touches another tenant's.
 #[tokio::test]
 async fn a_scoped_token_lists_and_clears_only_its_own_faults_on_every_node() {
-    let mut team_b_web = instance("team-b/web-0", "web", "running");
+    let mut team_b_web = instance("team-b/web-0", "web", "ready");
     team_b_web.namespace = "team-b".to_string();
-    let mut team_a_web = instance("team-a/web-0", "web", "running");
+    let mut team_a_web = instance("team-a/web-0", "web", "ready");
     team_a_web.namespace = "team-a".to_string();
     let cluster = start_cluster(vec![
         ("node-1", vec![team_a_web]),
@@ -995,7 +996,7 @@ fn delay_on_db() -> FaultRequest {
 async fn one_injection_on_three_nodes_is_one_fault_cleared_everywhere_by_its_id() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/db-0", "db", "running")]),
+        ("node-2", vec![instance("default/db-0", "db", "ready")]),
         ("node-3", vec![]),
     ])
     .await;
@@ -1036,7 +1037,7 @@ async fn one_injection_on_three_nodes_is_one_fault_cleared_everywhere_by_its_id(
 async fn clearing_one_copy_of_an_injection_clears_every_copy() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/db-0", "db", "running")]),
+        ("node-2", vec![instance("default/db-0", "db", "ready")]),
         ("node-3", vec![]),
     ])
     .await;
@@ -1074,9 +1075,9 @@ async fn clearing_one_copy_of_an_injection_clears_every_copy() {
 /// `--yes` and `-o json` need nothing more.
 #[tokio::test]
 async fn a_clear_with_no_target_clears_what_the_token_may_clear() {
-    let mut team_b_web = instance("team-b/web-0", "web", "running");
+    let mut team_b_web = instance("team-b/web-0", "web", "ready");
     team_b_web.namespace = "team-b".to_string();
-    let mut team_a_web = instance("team-a/web-0", "web", "running");
+    let mut team_a_web = instance("team-a/web-0", "web", "ready");
     team_a_web.namespace = "team-a".to_string();
     let cluster = start_cluster(vec![
         ("node-1", vec![team_a_web]),
@@ -1133,12 +1134,12 @@ async fn a_clear_with_no_target_clears_what_the_token_may_clear() {
 #[tokio::test]
 async fn top_merges_every_node_and_warns_about_the_missing_one() {
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/api-0", "api", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/api-0", "api", "ready"),
             ],
         ),
     ])
@@ -1191,8 +1192,8 @@ async fn the_relay_reaches_a_peer_with_the_callers_own_credential() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/api-0", "api", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/api-0", "api", "ready"),
             ],
         ),
     ])
@@ -1242,7 +1243,7 @@ async fn the_relay_reaches_a_peer_with_the_callers_own_credential() {
 async fn the_relay_reaches_a_member_gossip_no_longer_counts_as_alive() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     cluster
@@ -1275,8 +1276,8 @@ async fn a_node_fault_clear_reaches_a_member_gossip_has_declared_dead() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -1567,7 +1568,7 @@ fn the_relay_forwards_exec_to_one_app_and_nothing_nested() {
 async fn the_relay_forwards_only_the_diagnostic_reads() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     let operator = Some(cluster.operator.as_str());
@@ -1607,7 +1608,7 @@ async fn the_relay_forwards_only_the_diagnostic_reads() {
 async fn the_relay_refuses_encoded_backslashes_tabs_and_newlines() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     let operator = Some(cluster.operator.as_str());
@@ -1648,8 +1649,8 @@ async fn the_relay_keeps_the_query_string() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -1914,8 +1915,8 @@ async fn a_forward_streams_through_the_relay_to_the_node_that_runs_the_instance(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/api-0", "api", "running")]),
-        ("node-2", vec![instance("default__web-0", "web", "running")]),
+        ("node-1", vec![instance("default/api-0", "api", "ready")]),
+        ("node-2", vec![instance("default__web-0", "web", "ready")]),
     ])
     .await;
     let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1975,7 +1976,7 @@ async fn a_forward_streams_through_the_relay_to_the_node_that_runs_the_instance(
 async fn the_streamed_relay_passes_back_a_refusal() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default__web-0", "web", "running")]),
+        ("node-2", vec![instance("default__web-0", "web", "ready")]),
     ])
     .await;
     let reader = crate::relish::client::BunClient::new(&cluster.nodes[0].url)
@@ -2017,8 +2018,8 @@ async fn the_streamed_relay_passes_back_a_refusal() {
 /// node-choice tests below share (#2682).
 async fn web_on_two_of_three_nodes() -> FakeCluster {
     start_cluster(vec![
-        ("node-1", vec![instance("default__web-0", "web", "running")]),
-        ("node-2", vec![instance("default__web-1", "web", "running")]),
+        ("node-1", vec![instance("default__web-0", "web", "ready")]),
+        ("node-2", vec![instance("default__web-1", "web", "ready")]),
         ("node-3", vec![]),
     ])
     .await
