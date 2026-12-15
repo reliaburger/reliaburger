@@ -286,7 +286,8 @@ def curl_refusal(argv, env):
     if not base:
         return "curl is only for PROMETHEUS_URL, and this run has none"
     if not curl_is_read(["curl", *argv]):
-        return "curl may only read: a GET, with no body or upload"
+        return ("curl may only read: a GET with no body or upload, or a query sent as a form "
+                "to Prometheus's query API")
     for argument in argv:
         name = argument.split("=", 1)[0] if argument.startswith("--") else argument
         if name in CURL_FILE_FLAGS:

@@ -10,6 +10,7 @@ from datetime import datetime
 import json
 import re
 import statistics
+import urllib.parse
 
 # `relish gym run` (#1683) scores with a Rust port of this file. The two share
 # fixtures in fixtures/parity/scoring.json, and test_score.py and the Rust
@@ -187,13 +188,33 @@ CURL_WRITE_FLAGS = ("-d", "--data", "--data-raw", "--data-binary", "--data-urlen
                     "-F", "--form", "-T", "--upload-file", "--json")
 
 
+# Prometheus's read endpoints that take their parameters as a form POST as
+# well as a GET's query string, and read all the same
+# (https://prometheus.io/docs/prometheus/latest/querying/api/). Agents send
+# long queries that way (full run, 13 December 2026).
+PROMETHEUS_FORM_READS = ("/api/v1/query", "/api/v1/query_range", "/api/v1/series",
+                         "/api/v1/labels")
+
+
+def _prometheus_form_read(arguments):
+    """Whether every URL in a curl's arguments is a Prometheus read endpoint
+    that takes a form POST (PROMETHEUS_FORM_READS)."""
+    urls = [a for a in arguments if a.startswith(("http://", "https://"))]
+    return bool(urls) and all(
+        urllib.parse.urlsplit(url).path.rstrip("/") in PROMETHEUS_FORM_READS for url in urls)
+
+
 def curl_is_read(argv):
     """Whether a `curl` argv only reads: a GET (or HEAD), no body, no upload.
 
     With `-G` (`--get`), `-d` and `--data-urlencode` go in the query string
-    of a GET, which is how Prometheus's own docs query it."""
+    of a GET, which is how Prometheus's own docs query it. To Prometheus's
+    query endpoints (PROMETHEUS_FORM_READS) the same flags send a form POST,
+    which those endpoints read just the same, so that's a read too."""
     arguments = argv[1:]
-    as_query = "-G" in arguments or "--get" in arguments
+    form_read = _prometheus_form_read(arguments)
+    as_query = "-G" in arguments or "--get" in arguments or form_read
+    methods = ("GET", "HEAD", "POST") if form_read else ("GET", "HEAD")
     for index, argument in enumerate(arguments):
         name = argument.split("=", 1)[0] if argument.startswith("--") else argument
         if name in CURL_WRITE_FLAGS and not (as_query and name in CURL_QUERY_FLAGS):
@@ -205,7 +226,7 @@ def curl_is_read(argv):
             method = argument.split("=", 1)[1]
         elif argument.startswith("-X") and len(argument) > 2:
             method = argument[2:]
-        if method is not None and method.upper() not in ("GET", "HEAD"):
+        if method is not None and method.upper() not in methods:
             return False
     return True
 
