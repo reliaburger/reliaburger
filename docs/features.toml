@@ -453,10 +453,10 @@ name = "Egress allowlists"
 status = "beta"
 since = "0.2.0"
 summary = "Apps and jobs can be held to the hosts and networks they list."
-restrictions = "Not exercised by the release gate's soak. Sidecars don't get them yet."
+restrictions = "Not exercised by the release gate's soak. An app with an egress allowlist can't have sidecars: config refuses the pair until sidecars get allowlists of their own (#1315). Service VIPs are exempt and left to namespace isolation (manual 03)."
 issues = [1315]
 docs = ["docs/manual/03_networking.md#who-may-connect"]
-evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie; sidecar egress is in #1315."
+evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie and, since 0.4.0, the VIP exemption (#2685); config refuses a sidecar beside an egress allowlist; sidecar egress itself is in #1315, which blocks Ready."
 
 # --- Ingress and TLS ---------------------------------------------------------
 
@@ -670,10 +670,10 @@ name = "Host-path volumes"
 status = "beta"
 since = "0.1.0"
 summary = "A volume can mount a host directory that the node's `allowed_host_paths` covers."
-restrictions = "Refused by default. Anyone who can write under a listed prefix can still swap a directory for a symlink between the check and the mount (#2644)."
+restrictions = "Refused by default. Rootless Bun can't mount, so it re-opens each path without following links just before `runc run` and runc mounts it by name: a narrow window remains there. Rootful Bun mounts what it opened, so a path swapped for a symlink fails the start."
 issues = [2644]
 docs = ["docs/manual/11_images-and-volumes.md#host-paths"]
-evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Manual describes the remaining race. Not in the soak workloads. The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak (#2644)."
+evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Since 0.4.0 rootful Bun bind-mounts the descriptor it opened with O_NOFOLLOW, and `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` reproduces the old race on real runc (#2644). The soak kitchen mounts a host path. The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak: that waits on clean 0.4.0 gate evidence."
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
