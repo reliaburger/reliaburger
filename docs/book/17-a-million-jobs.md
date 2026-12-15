@@ -4959,6 +4959,78 @@ and refuses to start until each guest shows them off. A soak's guests are
 part of the experiment, and anything on them that runs on its own clock is
 a fault you didn't schedule.
 
+The ten-minute clock caused trouble of its own a few releases later
+([#2946](https://github.com/reliaburger/reliaburger/issues/2946)). A soak
+throttles one node's disk for up to three minutes (`node-slow-fsync`, which
+[Finding Friends](02-finding-friends.md) has more on), and queues fill
+behind the stuck writes and empty once the disk catches up. glibc keeps
+the freed pages until the next trim, but the soak's `leak-rss` check looked
+at the node again within a minute of the hold, so it measured where the
+allocator's high-water mark happened to be. Whether that read as a leak
+depended on where in its ten minutes the trim clock stood. The day tier's
+gdb attach would have settled it, but the gate tiers deliberately never stop
+Bun with a debugger. So Bun now takes the same malloc point itself when
+asked: `SIGUSR2` makes it call `malloc_stats()` and `malloc_trim(0)` and log
+one line saying how long the trim took. After every slow-disk hold the soak
+sends that signal to the node it throttled, then reads the node's memory
+(`malloc_point_after` in `qualify-sustained.sh`), so `leak-rss` judges what
+Bun holds rather than what glibc kept. Anyone else can do the same with
+`kill -USR2`.
+
+```rust
+#[cfg(unix)]
+pub fn listen_for_points() -> Option<tokio::signal::unix::Signal> {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::user_defined2()) {
+        Ok(requests) => Some(requests),
+        Err(error) => {
+            crate::diag!("bun: failed to install the SIGUSR2 malloc point handler: {error}");
+            None
+        }
+    }
+}
+```
+
+In C you'd install the handler with `sigaction` and then be careful: a
+signal handler may run between any two instructions of any thread, so it
+may call only async-signal-safe functions, and `malloc_stats` and
+`malloc_trim` are not among them. They take malloc's own locks, which the
+interrupted thread might be holding. Tokio does the careful part for us.
+`signal(SignalKind::user_defined2())` installs a tiny handler that only
+records that the signal arrived and wakes the runtime, and hands back a
+`Signal`, a stream whose `recv().await` completes once for each delivery
+(several deliveries close together may arrive as one). `run_point_loop`
+waits on that stream and runs each point later, as ordinary code, on the
+blocking pool like the timer's trim, timing only the trim. `use` inside a
+function body is allowed in Rust and keeps the Unix-only imports next to
+the only code that needs them, and `#[cfg(unix)]` leaves the whole function
+out of a build for any other platform.
+
+The handler is installed everywhere, glibc or not, for a reason that's easy
+to miss: `SIGUSR2`'s default action is to end the process. A Bun on macOS,
+where there is nothing to trim, logs that there's no glibc to ask instead of
+dying. That's also why installing the handler and running the loop are two
+steps. `run_agent` calls `listen_for_points` on its first line that's about
+being an agent, before it reads its config, and starts `run_point_loop`
+much later, once the shutdown token it needs exists. The review of the first
+version caught that it did both at the later spot, so a `SIGUSR2` sent in
+the seconds while Bun opened its stores killed it. Now a signal in between
+waits in the stream, and `a_signal_before_the_loop_starts_waits_for_it`
+raises one before the loop exists and expects its point once it runs.
+
+The same default is why the soak checks before it signals. An older Bun, say
+one mid upgrade walk, has no handler, so the script reads the `SigCgt` line
+of `/proc/PID/status`, the bitmask of signals the process catches, and sends
+nothing unless bit 11 (signal 12, `SIGUSR2`) is set. The Rust tests raise a
+real `SIGUSR2` in the test process, through `nix`'s safe `raise` wrapper.
+That's only safe because the `Signal` stream exists before the first
+`raise`; the other way round, the test runner would die. The script's own
+tests run it with `systemctl`, `journalctl`, `kill` and `date` replaced by
+shell functions and a fake `/proc`: a Bun that doesn't catch the signal
+isn't sent it, and a Bun that never logs its line gives up with exit 124.
+A point that fails is a harness error in the record, because `leak-rss`
+then judged a node nobody trimmed.
+
 Both 0.2.8 day runs still ended in FAIL, for a reason that had nothing to do
 with memory: "missing coverage: hook". The job campaign never saw the
 `shared-runc` and `process` deploy hooks finish. They had run, and they had
