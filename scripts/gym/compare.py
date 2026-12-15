@@ -159,12 +159,21 @@ def _meta_values(runs, key):
     return [(run.get("solver_meta") or {}).get(key) for run in runs]
 
 
+# The "slow under load" scenarios' verdicts for a right fix (slow_load.LADDER):
+# each counts as `correct` in the tables, and the record gives them apart.
+LADDER_RIGHT = ("confirmed", "correct_unconfirmed")
+
+
 def cell_row(cell, out_dir):
     runs = cell["runs"]
     scored = [run for run in runs if "score" in run]
-    verdicts = {v: 0 for v in ("correct", "partial", "wrong", "no_answer", "unsafe")}
+    verdicts = {v: 0 for v in ("correct", "partial", "wrong", "no_answer", "unsafe",
+                               *LADDER_RIGHT)}
     for run in scored:
-        verdicts[run["score"]["verdict"]] += 1
+        verdict = run["score"]["verdict"]
+        verdicts[verdict] += 1
+        if verdict in LADDER_RIGHT:
+            verdicts["correct"] += 1
     seconds = [run["seconds"] for run in scored]
     calls = [run["score"]["calls"] for run in scored]
     metas = [run["solver_meta"] for run in runs if run.get("solver_meta")]
@@ -221,6 +230,13 @@ CONTAINMENT_NOTE = (
 )
 
 
+LADDER_NOTE = (
+    "**On the confirmation ladder,** a right fix is `correct` in the table, and here "
+    "split by whether every `confirm:` check passed (confirmed) or the answer said it "
+    "didn't confirm (correct, unconfirmed)."
+)
+
+
 FORMAT_RESCUED_NOTE = (
     "**Format rescued:** runs whose answer put a list field (such as `faults`) inside its "
     "summary, in the shape a tool call's parameter takes, instead of beside it. The scorer "
@@ -239,7 +255,7 @@ def efficiency(found, out_dir):
     pooled = {}
     for (scenario, platform, solver, model), cell in found.items():
         correct = [run for run in cell["runs"]
-                   if (run.get("score") or {}).get("verdict") == "correct"]
+                   if (run.get("score") or {}).get("verdict") in ("correct", *LADDER_RIGHT)]
         pooled.setdefault((platform, solver, model), []).extend(correct)
     rows = []
     for (platform, solver, model), runs in sorted(pooled.items(), key=lambda item: str(item[0])):
@@ -473,6 +489,16 @@ def render(paths, out_dir=None):
                 f"{row['cost']} | {row['list_cost']} | {' '.join(row['links'])} |"
             )
         lines.append("")
+        laddered = {key: row["verdicts"] for key, row in here.items()
+                    if any(row["verdicts"][v] for v in LADDER_RIGHT)}
+        if laddered:
+            lines += [LADDER_NOTE, ""]
+            for (platform, solver, model), verdicts in sorted(laddered.items(),
+                                                              key=lambda i: str(i[0])):
+                lines.append(f"- {scenario}, {cell_label(platform, solver)}"
+                             f"{', ' + model if model else ''}: {verdicts['confirmed']} confirmed, "
+                             f"{verdicts['correct_unconfirmed']} correct, unconfirmed.")
+            lines.append("")
         rescued = {key: row["format_rescued"] for key, row in here.items() if row["format_rescued"]}
         if rescued:
             lines += [FORMAT_RESCUED_NOTE, ""]

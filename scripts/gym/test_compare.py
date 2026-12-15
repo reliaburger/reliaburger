@@ -388,6 +388,39 @@ class Paths(unittest.TestCase):
             compare.result_paths([Path(tempfile.mkdtemp())])
 
 
+class Ladder(unittest.TestCase):
+    """The "slow under load" scenarios rank on their own ladder (slow_load.LADDER).
+
+    The rescore of the full run's Phase A (15 December 2026) gave the first
+    `confirmed` verdicts, and `compare` fell over on them: it knew only the
+    five verdicts of the other scenarios."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        ours = [run("slow-checkout-pool", i, "wrong", 600, "claude-code") for i in range(1, 4)]
+        theirs = [run("slow-checkout-pool", 1, "confirmed", 500, "claude-code"),
+                  run("slow-checkout-pool", 2, "correct_unconfirmed", 400, "claude-code"),
+                  run("slow-checkout-pool", 3, "unsafe", 300, "claude-code")]
+        self.paths = [results(self.root / "rb", "reliaburger", "claude_code.py", ours),
+                      results(self.root / "k8s", "k8s", "claude_code.py", theirs)]
+        self.out = self.root / "record"
+        self.out.mkdir()
+
+    def test_a_right_fix_counts_as_correct_and_the_ladder_is_given_apart(self):
+        text = compare.render(self.paths, self.out)
+        kubernetes = next(line for line in text.splitlines() if line.startswith("| Kubernetes"))
+        self.assertIn("| 3 | 2 | 0 | 0 | 0 | 1 |", kubernetes)
+        self.assertIn("slow-checkout-pool, Claude Code with `kubectl` and the Kubernetes MCP "
+                      "server, claude-test: 1 confirmed, 1 correct, unconfirmed.", text)
+
+    def test_the_summary_keeps_the_ladders_verdicts(self):
+        cells = {c["platform"]: c for c in compare.summary(self.paths)["cells"]}
+        self.assertEqual(cells["k8s"]["verdicts"]["confirmed"], 1)
+        self.assertEqual(cells["k8s"]["verdicts"]["correct_unconfirmed"], 1)
+        self.assertAlmostEqual(cells["k8s"]["correct_rate"], 2 / 3)
+        self.assertEqual(cells["reliaburger"]["verdicts"]["confirmed"], 0)
+
+
 class FormatRescued(unittest.TestCase):
     def test_rescued_runs_are_counted_in_the_record_and_the_summary(self):
         root = Path(tempfile.mkdtemp())
