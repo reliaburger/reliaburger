@@ -658,11 +658,18 @@ pub fn node_address_clash<'a>(
 /// segment or names an `[ingress] address_interface`. `relish apply` warns
 /// rather than refuses, since a node on that segment may join later. With
 /// no reports (a leader that took over a moment ago, or no ingress node
-/// yet) there's nothing to judge by, and no warning.
+/// yet) there's nothing to judge by, and no warning; nor is there from a
+/// report that lists no interface and names none, which says nothing about
+/// where its node is.
 pub fn off_segment_warnings<'a>(
     specs: impl IntoIterator<Item = (&'a String, &'a AddressSpec)>,
     reports: &[&HolderReport],
 ) -> Vec<String> {
+    let reports: Vec<&HolderReport> = reports
+        .iter()
+        .copied()
+        .filter(|report| report.interface_named || !report.interfaces.is_empty())
+        .collect();
     if reports.is_empty() {
         return Vec::new();
     }
@@ -1302,8 +1309,10 @@ mod tests {
         };
         assert!(off_segment_warnings(&specs, &[&elsewhere, &named]).is_empty());
         // Before any ingress node has said where it is (a new leader, or no
-        // ingress yet), there's nothing to judge by.
+        // ingress yet), there's nothing to judge by, and a report with no
+        // interfaces says nothing either.
         assert!(off_segment_warnings(&specs, &[]).is_empty());
+        assert!(off_segment_warnings(&specs, &[&HolderReport::default()]).is_empty());
     }
 
     #[test]

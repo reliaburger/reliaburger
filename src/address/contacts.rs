@@ -57,6 +57,11 @@ pub struct AddressContacts {
     failures: BTreeMap<NodeId, Failures>,
     /// When each node last reported its agent loop stalled.
     stalls: BTreeMap<NodeId, Instant>,
+    /// Each node's latest report, from an answered renewal or an idle one
+    /// (nothing declared, so no proof and no answer time). It says where
+    /// the node is, for `relish apply`'s segment warning, and survives a
+    /// new term: a node's interfaces don't change with the leader.
+    reported: BTreeMap<NodeId, HolderReport>,
 }
 
 impl AddressContacts {
@@ -86,6 +91,7 @@ impl AddressContacts {
         if report.stalled.is_some() {
             self.stalls.insert(node.clone(), now);
         }
+        self.reported.insert(node.clone(), report.clone());
         self.nodes.insert(
             node,
             Contact {
@@ -162,6 +168,17 @@ impl AddressContacts {
     pub fn nodes(&self) -> impl Iterator<Item = (&NodeId, &Contact)> {
         self.nodes.iter()
     }
+
+    /// Keep what an idle renewal said about `node`, without counting it as
+    /// heard: it was answered without a leadership proof.
+    pub fn note_report(&mut self, node: NodeId, report: HolderReport) {
+        self.reported.insert(node, report);
+    }
+
+    /// Every node's latest report, answered or idle.
+    pub fn reports(&self) -> impl Iterator<Item = &HolderReport> {
+        self.reported.values()
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +186,32 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// An idle renewal (nothing declared, answered without a proof) tells
+    /// the leader where a node is, for `relish apply`'s segment warning,
+    /// but isn't an answered renewal: it doesn't count as hearing from it.
+    #[test]
+    fn an_idle_report_says_where_a_node_is_without_counting_as_heard() {
+        let start = Instant::now();
+        let mut contacts = AddressContacts::new();
+        let report = HolderReport {
+            interface_named: true,
+            ..HolderReport::default()
+        };
+        contacts.note_report(NodeId("n1".into()), report.clone());
+        assert_eq!(contacts.nodes().count(), 0);
+        assert_eq!(contacts.last_heard(&NodeId("n1".into())), None);
+        assert_eq!(contacts.reports().collect::<Vec<_>>(), vec![&report]);
+        // A new term forgets who renewed, not where the nodes are.
+        contacts.observe_term(2, start);
+        assert_eq!(contacts.reports().count(), 1);
+        // An answered renewal's report replaces it.
+        contacts.record(NodeId("n1".into()), HolderReport::default(), start);
+        assert_eq!(
+            contacts.reports().collect::<Vec<_>>(),
+            vec![&HolderReport::default()]
+        );
+    }
 
     #[test]
     fn a_new_term_counts_every_holder_as_heard_when_it_began() {

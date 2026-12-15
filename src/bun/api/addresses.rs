@@ -95,6 +95,13 @@ pub(super) async fn address_renew_handler(
         .read_desired(|desired| desired.addresses.records.is_empty())
         .await;
     if named_leader && nothing_declared {
+        // Keep where the node is, so the first `relish apply` of an
+        // address can warn when no node is on its segment.
+        council
+            .address_contacts()
+            .lock()
+            .await
+            .note_report(crate::meat::NodeId(request.node_id), request.report);
         return Json(crate::address::RenewAnswer::default()).into_response();
     }
     // The proof starts after this request arrived, so it says this node

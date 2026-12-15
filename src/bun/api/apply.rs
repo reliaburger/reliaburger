@@ -1063,10 +1063,7 @@ pub(super) async fn cluster_apply(
         Vec::new()
     } else {
         let contacts = council.address_contacts().lock().await;
-        let reports: Vec<&crate::address::types::HolderReport> = contacts
-            .nodes()
-            .map(|(_, contact)| &contact.report)
-            .collect();
+        let reports: Vec<&crate::address::types::HolderReport> = contacts.reports().collect();
         crate::address::types::off_segment_warnings(&config.address, &reports)
             .into_iter()
             .map(|warning| format!("warning: {warning}"))

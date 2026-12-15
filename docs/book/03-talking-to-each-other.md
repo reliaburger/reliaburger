@@ -1461,6 +1461,11 @@ pub fn off_segment_warnings<'a>(
     specs: impl IntoIterator<Item = (&'a String, &'a AddressSpec)>,
     reports: &[&HolderReport],
 ) -> Vec<String> {
+    let reports: Vec<&HolderReport> = reports
+        .iter()
+        .copied()
+        .filter(|report| report.interface_named || !report.interfaces.is_empty())
+        .collect();
     if reports.is_empty() {
         return Vec::new();
     }
@@ -1476,7 +1481,9 @@ pub fn off_segment_warnings<'a>(
 }
 ```
 
-`impl IntoIterator<Item = ...>` in argument position means "any type that can be turned into an iterator of these pairs", so the caller passes `&config.address`, a `&BTreeMap<String, AddressSpec>`, and a test passes a map of its own; iterating a borrowed map yields borrowed keys and values, which is why the items are references with the lifetime `'a`. `reports` is a slice of references because the reports live inside the leader's `AddressContacts`, behind a lock: the handler borrows them for as long as it holds the lock and copies nothing. The empty case is deliberate. A leader elected a second ago has heard from nobody yet, and "outside every node's segment" from a leader that knows no nodes would be a false alarm, so it says nothing.
+`impl IntoIterator<Item = ...>` in argument position means "any type that can be turned into an iterator of these pairs", so the caller passes `&config.address`, a `&BTreeMap<String, AddressSpec>`, and a test passes a map of its own; iterating a borrowed map yields borrowed keys and values, which is why the items are references with the lifetime `'a`. `reports` is a slice of references because the reports live inside the leader's `AddressContacts`, behind a lock: the handler borrows them for as long as it holds the lock and copies nothing. `.copied()` turns the iterator's `&&HolderReport` items (a reference to each slice element, which is itself a reference) into `&HolderReport`, which is cheap because a shared reference is `Copy`. The empty case is deliberate. A leader elected a second ago has heard from nobody yet, and "outside every node's segment" from a leader that knows no nodes would be a false alarm, so it says nothing. So does a report with no interfaces, which says nothing about where its node is.
+
+Review found that, as first written, the warning never fired for the one address it was for: the first. With nothing declared, the leader answers a renewal at once, without a leadership proof, because there's nothing to fence, and it returned before writing anything down. The nodes, for their part, skipped listing their interfaces while idle, so as not to run `ip` twice a second forever. The notebook was empty exactly when someone typed their first `[address.front]`, and the API test hadn't noticed because it filled the notebook by hand. Now an idle node lists its interfaces every 30 seconds (`IDLE_INTERFACES_EVERY`) and sends the cached list in between, and the leader keeps the latest report from an idle renewal too (`note_report`), apart from the answered renewals: an idle report says where a node is, not that its lease was renewed, so it doesn't count as hearing from it. The new test goes through `/v1/addresses/renew` and `/v1/apply` on a fresh cluster, the way the first address arrives.
 
 What did we not build? BGP and anycast, which no home router speaks. Cloud floating IPs, which move only through a provider's API (most VPS networks ignore gratuitous ARP). And keeping established connections across a failover: a connection to the node that died dies with it, and the client reconnects to the new holder.
 

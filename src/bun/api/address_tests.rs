@@ -141,3 +141,64 @@ async fn apply_warns_about_an_address_outside_every_nodes_segment() {
     assert!(status.is_success(), "{status}: {body}");
     assert!(!body.contains("network segment"), "{body}");
 }
+
+/// The first address on a fresh cluster: nothing is declared, so renewals
+/// take the leader's idle path, and the warning must still see where the
+/// nodes are.
+#[tokio::test]
+async fn the_first_address_on_a_fresh_cluster_is_warned_about_when_off_segment() {
+    let council = seeded_council("address-first").await;
+    let (admin_token, admin) = named_user_token("operator", ApiRole::Admin);
+    let service = "address-first-service-token".to_string();
+    let (app, _shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin_token],
+        Some(service.clone()),
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(Arc::clone(&council)),
+    )
+    .await;
+    let post = |path: &'static str, bearer: Option<String>, body: String| {
+        let app = app.clone();
+        async move {
+            let mut request = axum::http::Request::post(path)
+                .header("content-type", "application/json")
+                .extension(axum::extract::ConnectInfo(
+                    "203.0.113.9:40000".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            let response = app
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    // An idle ingress node's renewal, on the 192.168.1.0/24 segment.
+    let renewal = serde_json::json!({
+        "node_id": "wyse-1",
+        "report": { "interfaces": [{ "address": "192.168.1.11", "prefix": 24 }] }
+    });
+    let (status, body) = post("/v1/addresses/renew", Some(service), renewal.to_string()).await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    let (status, body) = post(
+        "/v1/apply",
+        Some(admin),
+        "[address.lost]\nnetwork = \"10.9.0.50/24\"\nserves = \"ingress\"\n".into(),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(
+        body.contains(
+            "warning: address.lost: 10.9.0.50/24 is outside every ingress node's network segment"
+        ),
+        "{body}"
+    );
+}
