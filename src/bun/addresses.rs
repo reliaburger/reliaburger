@@ -392,6 +392,10 @@ struct Slot {
     announcements_left: u8,
 }
 
+/// How often a node with no address declared lists its interfaces for
+/// its renewals.
+pub const IDLE_INTERFACES_EVERY: Duration = Duration::from_secs(30);
+
 /// The holder loop's state between rounds.
 pub struct HolderTask<L: LeaderLink, A: AddressLayer> {
     settings: HolderSettings,
@@ -408,6 +412,8 @@ pub struct HolderTask<L: LeaderLink, A: AddressLayer> {
     next_observation: Instant,
     /// The observation in progress, if one is.
     observing: Option<tokio::task::JoinHandle<()>>,
+    /// The interfaces an idle round reports, and when they were listed.
+    idle_interfaces: Option<(Instant, Vec<InterfaceAddress>)>,
 }
 
 impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
@@ -423,6 +429,7 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
             observed: Arc::new(watch::Sender::new(Observed::default())),
             next_observation: Instant::now(),
             observing: None,
+            idle_interfaces: None,
         }
     }
 
@@ -444,6 +451,20 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
                 Vec::new()
             }
         }
+    }
+
+    /// The interfaces an idle round reports: listed at most every
+    /// [`IDLE_INTERFACES_EVERY`].
+    async fn idle_interfaces(&mut self) -> Vec<InterfaceAddress> {
+        let now = Instant::now();
+        if let Some((listed, interfaces)) = &self.idle_interfaces
+            && now.saturating_duration_since(*listed) < IDLE_INTERFACES_EVERY
+        {
+            return interfaces.clone();
+        }
+        let interfaces = self.interfaces().await;
+        self.idle_interfaces = Some((now, interfaces.clone()));
+        interfaces
     }
 
     fn report(&self, interfaces: &[InterfaceAddress]) -> HolderReport {
@@ -483,13 +504,15 @@ impl<L: LeaderLink, A: AddressLayer> HolderTask<L, A> {
 
     /// One round: renew, follow the answer, check leases, sweep.
     pub async fn round(&mut self) {
-        // With nothing declared and nothing held there's nothing to report
-        // a segment for, so skip spawning `ip` twice a second on every
-        // ingress node. The first round after a declaration reports them.
+        // With nothing declared and nothing held, the leader needs the
+        // node's segments only for `relish apply`'s warning about a first
+        // address, so list them every IDLE_INTERFACES_EVERY rather than
+        // spawning `ip` twice a second on every ingress node.
         let idle = self.declared.is_empty() && self.slots.is_empty();
         let interfaces = if idle {
-            Vec::new()
+            self.idle_interfaces().await
         } else {
+            self.idle_interfaces = None;
             self.interfaces().await
         };
         let report = self.report(&interfaces);
@@ -1091,6 +1114,35 @@ mod tests {
             .filter(|call| matches!(call, LayerCall::Announce(_)))
             .count();
         assert_eq!(announced, 3);
+    }
+
+    /// With nothing declared a node still tells the leader its segments, so
+    /// `relish apply` can warn about a first address no node could hold;
+    /// it lists them only every [`IDLE_INTERFACES_EVERY`], not every round.
+    #[tokio::test]
+    async fn an_idle_node_reports_its_interfaces_but_lists_them_rarely() {
+        let leader = Arc::new(FakeLeader::default());
+        let layer = Arc::new(RecordingLayer::new(lan()));
+        let mut task = HolderTask::new(
+            HolderSettings::new(NodeId("n1".into())),
+            Arc::clone(&leader),
+            Arc::clone(&layer),
+        );
+        task.round().await;
+        task.round().await;
+        task.round().await;
+        let reports = leader.reports.lock().unwrap().clone();
+        assert_eq!(reports.len(), 3);
+        for report in &reports {
+            assert_eq!(
+                report.interfaces,
+                vec![crate::address::types::AddressNetworkOnInterface {
+                    address: "192.168.1.11".parse().unwrap(),
+                    prefix: 24,
+                }]
+            );
+        }
+        assert_eq!(layer.interface_reads(), 1, "three idle rounds, one `ip`");
     }
 
     #[tokio::test]

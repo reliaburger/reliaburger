@@ -285,6 +285,7 @@ struct Recorded {
     answers: BTreeMap<IpAddr, Vec<String>>,
     macs: Vec<String>,
     calls: Vec<LayerCall>,
+    interface_reads: usize,
     fail_removes: bool,
     probe_delay: Duration,
 }
@@ -359,11 +360,17 @@ impl RecordingLayer {
     pub fn calls(&self) -> Vec<LayerCall> {
         self.with(|recorded| recorded.calls.clone())
     }
+
+    /// How many times the interfaces were listed (`ip` on a real node).
+    pub fn interface_reads(&self) -> usize {
+        self.with(|recorded| recorded.interface_reads)
+    }
 }
 
 impl AddressLayer for RecordingLayer {
     fn interfaces(&self) -> Result<Vec<InterfaceAddress>, LayerError> {
         Ok(self.with(|recorded| {
+            recorded.interface_reads += 1;
             let now = Instant::now();
             let mut interfaces = recorded.interfaces.clone();
             for (address, expires) in &recorded.present {

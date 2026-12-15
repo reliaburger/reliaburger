@@ -588,6 +588,17 @@ enabled = true
 address_interface = "enp1s0"   # optional; default: the interface on the address's segment
 ```
 
+If no ingress node has an address on the segment and none names its
+interface, `relish apply` still writes the address, since a node on that
+segment may join later, but warns that nobody can hold it yet:
+
+```text
+warning: address.front: 10.9.0.50/24 is outside every ingress node's network segment, so no node can hold it until a node with an address in 10.9.0.50/24 joins or one sets [ingress] address_interface
+```
+
+A typo in the address (`192.186.1.50` for `192.168.1.50`) usually shows up
+here first.
+
 What happens when things go wrong:
 
 | Event | What happens | Traffic moves after |

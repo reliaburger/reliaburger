@@ -344,7 +344,7 @@ up to eight, no two with the same IP. `relish addresses` shows who holds each
 
 | Field | Meaning |
 |-------|---------|
-| `network` | The address and its segment's prefix, such as `"192.168.1.50/24"` or `"2001:db8::50/64"`. A node holds it only with an address of its own on that segment, unless `[ingress] address_interface` names the interface |
+| `network` | The address and its segment's prefix, such as `"192.168.1.50/24"` or `"2001:db8::50/64"`. A node holds it only with an address of its own on that segment, unless `[ingress] address_interface` names the interface; `relish apply` warns when no ingress node can |
 | `serves` | What it's for: `"ingress"`, the only value today |
 
 ## Template fields

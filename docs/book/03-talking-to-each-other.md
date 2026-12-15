@@ -1446,6 +1446,45 @@ The observation runs on a task of its own, `tokio::spawn`ed from the holder loop
 
 The address is the front door and nothing else, too. The perimeter's nftables rules drop anything sent to a failover address except the ingress ports, so the address you publish in DNS doesn't also answer on the management API. And the Wrapper now listens on `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` set so IPv4 clients keep plain IPv4 addresses in `X-Forwarded-For`, because a failover address may be IPv6.
 
+#### An address nobody can hold
+
+Type `192.186.1.50` when you meant `192.168.1.50` and the cluster takes you at your word. No node has an address of its own on `192.186.1.0/24`, so no node is eligible, the address sits unheld, and you find out when `relish wtf` says `address-unheld` or the router's port forward goes nowhere. Should `relish apply` refuse it? It can't know enough to. A Wyse on that segment might be plugged in tomorrow, and refusing a manifest because of the nodes you have today would make you apply it twice. So apply writes the address and warns:
+
+```text
+warning: address.front: 192.186.1.50/24 is outside every ingress node's network segment, so no node can hold it until a node with an address in 192.186.1.50/24 joins or one sets [ingress] address_interface
+```
+
+Who knows the segments? Not the gossip directory, which carries one address per node, and not `node.toml`, which only the node reads. The leader does: every ingress node's renewal already lists its interfaces, with their prefixes, so the assigner can tell who's eligible. A manifest with an address is forwarded to the leader like any other apply, and the check reads the same notebook:
+
+```rust
+pub fn off_segment_warnings<'a>(
+    specs: impl IntoIterator<Item = (&'a String, &'a AddressSpec)>,
+    reports: &[&HolderReport],
+) -> Vec<String> {
+    let reports: Vec<&HolderReport> = reports
+        .iter()
+        .copied()
+        .filter(|report| report.interface_named || !report.interfaces.is_empty())
+        .collect();
+    if reports.is_empty() {
+        return Vec::new();
+    }
+    specs
+        .into_iter()
+        .filter(|(_, spec)| {
+            !reports
+                .iter()
+                .any(|report| report.interface_named || report.on_segment(&spec.network))
+        })
+        .map(|(name, spec)| format!("address.{name}: ... "))
+        .collect()
+}
+```
+
+`impl IntoIterator<Item = ...>` in argument position means "any type that can be turned into an iterator of these pairs", so the caller passes `&config.address`, a `&BTreeMap<String, AddressSpec>`, and a test passes a map of its own; iterating a borrowed map yields borrowed keys and values, which is why the items are references with the lifetime `'a`. `reports` is a slice of references because the reports live inside the leader's `AddressContacts`, behind a lock: the handler borrows them for as long as it holds the lock and copies nothing. `.copied()` turns the iterator's `&&HolderReport` items (a reference to each slice element, which is itself a reference) into `&HolderReport`, which is cheap because a shared reference is `Copy`. The empty case is deliberate. A leader elected a second ago has heard from nobody yet, and "outside every node's segment" from a leader that knows no nodes would be a false alarm, so it says nothing. So does a report with no interfaces, which says nothing about where its node is.
+
+Review found that, as first written, the warning never fired for the one address it was for: the first. With nothing declared, the leader answers a renewal at once, without a leadership proof, because there's nothing to fence, and it returned before writing anything down. The nodes, for their part, skipped listing their interfaces while idle, so as not to run `ip` twice a second forever. The notebook was empty exactly when someone typed their first `[address.front]`, and the API test hadn't noticed because it filled the notebook by hand. Now an idle node lists its interfaces every 30 seconds (`IDLE_INTERFACES_EVERY`) and sends the cached list in between, and the leader keeps the latest report from an idle renewal too (`note_report`), apart from the answered renewals: an idle report says where a node is, not that its lease was renewed, so it doesn't count as hearing from it. The new test goes through `/v1/addresses/renew` and `/v1/apply` on a fresh cluster, the way the first address arrives.
+
 What did we not build? BGP and anycast, which no home router speaks. Cloud floating IPs, which move only through a provider's API (most VPS networks ignore gratuitous ARP). And keeping established connections across a failover: a connection to the node that died dies with it, and the client reconnects to the new holder.
 
 ## The Perimeter: nftables Firewall

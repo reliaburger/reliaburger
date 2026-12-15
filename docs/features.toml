@@ -513,7 +513,7 @@ summary = "One LAN address that the council keeps on exactly one ingress node an
 restrictions = "Layer 2 only: no BGP, and most VPS networks ignore gratuitous ARP. Linux, rootful Bun."
 issues = [2109]
 docs = ["docs/manual/03_networking.md#an-address-that-moves", "docs/design/ingress-wrapper.md"]
-evidence = "#2109 is in milestone 0.4.0; on the release-0-4-0 train with unit, property and in-process tests, before any gate."
+evidence = "Built on the release-0-4-0 train (#2109): unit, property, in-process cluster, network-namespace and bridge tests, and the QEMU appliance trio. The soak moves it every cycle and the staged install moves it once, both on probation. Planned until a gate exercises it and the Wyse exit test passes."
 
 # --- Security and identity ---------------------------------------------------
 

@@ -653,6 +653,44 @@ pub fn node_address_clash<'a>(
     })
 }
 
+/// One warning for each `[address.NAME]` that none of the ingress nodes in
+/// `reports` could hold, because none has an address of its own on its
+/// segment or names an `[ingress] address_interface`. `relish apply` warns
+/// rather than refuses, since a node on that segment may join later. With
+/// no reports (a leader that took over a moment ago, or no ingress node
+/// yet) there's nothing to judge by, and no warning; nor is there from a
+/// report that lists no interface and names none, which says nothing about
+/// where its node is.
+pub fn off_segment_warnings<'a>(
+    specs: impl IntoIterator<Item = (&'a String, &'a AddressSpec)>,
+    reports: &[&HolderReport],
+) -> Vec<String> {
+    let reports: Vec<&HolderReport> = reports
+        .iter()
+        .copied()
+        .filter(|report| report.interface_named || !report.interfaces.is_empty())
+        .collect();
+    if reports.is_empty() {
+        return Vec::new();
+    }
+    specs
+        .into_iter()
+        .filter(|(_, spec)| {
+            !reports
+                .iter()
+                .any(|report| report.interface_named || report.on_segment(&spec.network))
+        })
+        .map(|(name, spec)| {
+            let network = spec.network;
+            format!(
+                "address.{name}: {network} is outside every ingress node's network segment, so no \
+                 node can hold it until a node with an address in {network} joins or one sets \
+                 [ingress] address_interface"
+            )
+        })
+        .collect()
+}
+
 /// What a node tells the leader with every renewal: whether it could hold
 /// an address, and which segments it is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1221,6 +1259,60 @@ mod tests {
             Some("address.back: 192.168.1.12 is node wyse-2's own address; pick a free one")
         );
         assert_eq!(node_address_clash(&specs, &nodes[..1]), None);
+    }
+
+    fn on(addresses: &[&str]) -> HolderReport {
+        HolderReport {
+            interfaces: addresses
+                .iter()
+                .map(|text| {
+                    let (address, prefix) = text.split_once('/').unwrap();
+                    AddressNetworkOnInterface {
+                        address: address.parse().unwrap(),
+                        prefix: prefix.parse().unwrap(),
+                    }
+                })
+                .collect(),
+            ..HolderReport::default()
+        }
+    }
+
+    #[test]
+    fn an_address_outside_every_nodes_segment_is_warned_about() {
+        let specs = std::collections::BTreeMap::from([
+            ("front".to_string(), spec("192.168.1.50/24")),
+            ("lost".to_string(), spec("10.9.0.50/24")),
+        ]);
+        let wyse_1 = on(&["127.0.0.1/8", "192.168.1.11/24"]);
+        let wyse_2 = on(&["192.168.1.12/24"]);
+        assert_eq!(
+            off_segment_warnings(&specs, &[&wyse_1, &wyse_2]),
+            vec![
+                "address.lost: 10.9.0.50/24 is outside every ingress node's network segment, \
+                 so no node can hold it until a node with an address in 10.9.0.50/24 joins \
+                 or one sets [ingress] address_interface"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_address_some_node_could_hold_gets_no_warning() {
+        let specs = std::collections::BTreeMap::from([("front".to_string(), spec("10.9.0.50/24"))]);
+        let elsewhere = on(&["192.168.1.11/24"]);
+        let on_segment = on(&["10.9.0.7/24"]);
+        assert!(off_segment_warnings(&specs, &[&elsewhere, &on_segment]).is_empty());
+        // A node that names its interface holds an address on any segment.
+        let named = HolderReport {
+            interface_named: true,
+            ..elsewhere.clone()
+        };
+        assert!(off_segment_warnings(&specs, &[&elsewhere, &named]).is_empty());
+        // Before any ingress node has said where it is (a new leader, or no
+        // ingress yet), there's nothing to judge by, and a report with no
+        // interfaces says nothing either.
+        assert!(off_segment_warnings(&specs, &[]).is_empty());
+        assert!(off_segment_warnings(&specs, &[&HolderReport::default()]).is_empty());
     }
 
     #[test]

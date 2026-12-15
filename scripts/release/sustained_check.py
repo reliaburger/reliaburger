@@ -1092,6 +1092,7 @@ def evaluate(evidence, snapshot):
     now = meta.get("ts", int(time.time()))
     fault_window = bool(state.get("window"))
     expected_nodes = state.get("nodes", [])
+    metadata = read_json(evidence, "metadata.json") or {}
     findings = []
 
     forwards = read_json(snapshot, "forwards.json")
@@ -1199,7 +1200,9 @@ def evaluate(evidence, snapshot):
         findings += regression_findings(raise_highest(state, "redis", None), regressions)
 
     report = read_json(snapshot, "wtf.json")
+    feature_wtf = None
     if report is not None:
+        report, feature_wtf = feature_wtf_entries(report, metadata)
         report, notes = excuse_expected_restarts(report, workload_restart_expectations(evidence), now)
         findings += notes
         findings += wtf_findings(state, report, now, fault_window)
@@ -1226,7 +1229,6 @@ def evaluate(evidence, snapshot):
     by_node_after = instances_by_node(status_after) if isinstance(status_after, list) else None
     baseline = state.get("baseline", {})
     leaks = []
-    metadata = read_json(evidence, "metadata.json") or {}
     jobs_enabled = metadata.get("job_soak") is True
     job_found=job_findings(evidence,snapshot,now,fault_window,state)
     findings += job_found
@@ -1319,7 +1321,7 @@ def evaluate(evidence, snapshot):
         for problem in registry.get("unavailable", []):
             findings.append(finding("registry", "info" if fault_window else "fail", problem))
 
-    findings += feature_findings(state, metadata, snapshot, now, fault_window)
+    findings += feature_findings(state, metadata, snapshot, now, fault_window, feature_wtf)
 
     clean = None
     if meta.get("kind") in ("settle", "heavy"):
@@ -1436,9 +1438,37 @@ def on_probation(module, item=None):
     return bool((item or {}).get("probation", default))
 
 
-def feature_findings(state, metadata, snapshot, now, fault_window):
-    """Each listed feature's findings for SNAPSHOT. A failure on probation is
-    kept in state (feature_probation) and reported as a warning."""
+def feature_wtf_entries(report, metadata):
+    """Take each listed feature's own `relish wtf` entries out of REPORT.
+
+    A feature whose module names `WTF_RESOURCES` (affected_resource values,
+    such as `address.soak-front`) owns what the product says about them: on
+    probation they mustn't fail a settle or the run. Returns the report
+    without them, which the soak gates on, and {feature: {"critical": [...],
+    "warnings": [...]}}, which feature_findings hands to that feature's
+    `wtf_findings`."""
+    owned = {resource: name for name, module in active_features(metadata)
+             for resource in getattr(module, "WTF_RESOURCES", ())}
+    if not owned:
+        return report, {}
+    trimmed, taken = dict(report), {}
+    for key in ("critical", "warnings"):
+        kept = []
+        for entry in report.get(key, []):
+            name = owned.get(entry.get("affected_resource"))
+            if name is None:
+                kept.append(entry)
+            else:
+                taken.setdefault(name, {"critical": [], "warnings": []})[key].append(entry)
+        trimmed[key] = kept
+    return trimmed, taken
+
+
+def feature_findings(state, metadata, snapshot, now, fault_window, wtf=None):
+    """Each listed feature's findings for SNAPSHOT, and, when WTF (from
+    feature_wtf_entries) is given, its `wtf_findings` for its own entries. A
+    failure on probation is kept in state (feature_probation) and reported
+    as a warning."""
     result = []
     dropped = dropped_features(metadata)
     for name, module in active_features(metadata):
@@ -1447,6 +1477,9 @@ def feature_findings(state, metadata, snapshot, now, fault_window):
         own = state.setdefault("features", {}).setdefault(name, {})
         try:
             found = list(module.findings(own, Path(snapshot), now, fault_window))
+            if wtf is not None and hasattr(module, "wtf_findings"):
+                entries = wtf.get(name, {"critical": [], "warnings": []})
+                found += module.wtf_findings(own, entries, now, fault_window)
         except Exception as error:  # a broken check fails the check, not every check after it
             found = [finding(f"feature:{name}", "fail", f"the {name} feature's findings raised {error!r}")]
         for item in found:
