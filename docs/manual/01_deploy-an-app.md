@@ -251,8 +251,9 @@ port, such as a model server loading its weights, needs one, with
 
 > **Changed in 0.4.0.** Before 0.4.0 an app without `[health]` got traffic
 > as soon as its process started, so its first clients could get refused
-> connections while it opened its port. Now it gets traffic only once the
-> port accepts. An app that declares a `port` it never listens on (an `nginx`
+> connections while it opened its port. Now it waits for the port to accept,
+> up to five minutes, before it takes traffic, and a deploy waits for it as
+> long. An app that declares a `port` it never listens on (an `nginx`
 > left on `port = 8080` when it listens on 80, say) never becomes ready and
 > is given up after five minutes: set `port` to the port the app listens on,
 > or drop it if nothing connects to the app.
@@ -1232,7 +1233,7 @@ image = "nginx:alpine"
 strategy = "rolling"      # or "blue-green"
 max_surge = 1             # default 1
 max_unavailable = 0       # default 0
-health_timeout = "60s"    # default: the app's startup_timeout (300s), or 60s with no check
+health_timeout = "60s"    # default: a written startup_timeout; 300s with a port and no [health]; else 60s
 drain_timeout = "30s"     # default 30s
 auto_rollback = true      # default true
 ```
@@ -1283,7 +1284,10 @@ deploy. Leave `health_timeout` out and the deploy waits 60 seconds, or as long
 as the check needs to pass once (`initial_delay`, `threshold_healthy`
 intervals and a `timeout`) if that's longer. An app that writes
 `[health] startup_timeout` gets that instead, so a database with
-`startup_timeout = 600` isn't rolled back at one minute. `relish apply` refuses
+`startup_timeout = 600` isn't rolled back at one minute. An app with a `port`
+and no `[health]` waits up to the implicit check's 300 seconds for its port to
+accept, so a JVM or a model server that opens its port after a couple of
+minutes deploys as it did before 0.4.0. `relish apply` refuses
 a `health_timeout` too short for the check to pass `threshold_healthy` times
 from `initial_delay` (the deploy probes every half second, or every interval
 for exec): every deploy would roll back before its check could pass. A

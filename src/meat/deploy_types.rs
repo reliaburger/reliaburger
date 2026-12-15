@@ -176,7 +176,9 @@ impl DeployConfig {
     /// first pass (`initial_delay`, `threshold_healthy` intervals and a
     /// timeout) if that's longer. The default 300 s window is for a
     /// running instance's start, not a rollout's: a broken image would hold
-    /// each replica's rollback for five minutes.
+    /// each replica's rollback for five minutes. The exception is an app
+    /// with a `port` and no `[health]`: its implicit TCP check waits its
+    /// whole startup window, 300 s.
     pub fn health_wait(spec: &crate::config::app::AppSpec) -> Duration {
         let written = spec
             .deploy
@@ -190,10 +192,14 @@ impl DeployConfig {
         let Some(check) = crate::bun::health::HealthCheckConfig::for_app(spec) else {
             return default;
         };
+        // The implicit TCP check of an app with a `port` and no `[health]`
+        // (#634, decision 6) waits its whole startup window: the app never
+        // opted into a check, so one whose port opens after a minute (a
+        // JVM, a model server) mustn't be rolled back on every deploy.
         if spec
             .health
             .as_ref()
-            .is_some_and(|health| health.startup_timeout.is_some())
+            .is_none_or(|health| health.startup_timeout.is_some())
         {
             return check.startup_timeout;
         }
@@ -1158,6 +1164,35 @@ mod tests {
             DeployConfig::rollout_bound(&green),
             Duration::from_secs(300 + 10)
         );
+    }
+
+    /// #634, decision 6: an app with a `port` and no `[health]` never opted
+    /// into a check, so a replacement whose port opens after 90 s (a JVM, a
+    /// model server) must not be rolled back at a minute, as it would have
+    /// been with the explicit-check rule. Its deploy waits the implicit
+    /// check's own 300 s window, one replica at a time or all at once.
+    #[test]
+    fn a_deploy_waits_for_an_implicit_check_up_to_its_startup_window() {
+        let jvm = app("image = \"shop:1\"\nport = 8080\nreplicas = 3");
+        let wait = DeployConfig::health_wait(&jvm);
+        assert_eq!(wait, Duration::from_secs(300));
+        assert!(wait > Duration::from_secs(90), "a 90 s start rolls back");
+        let drain = DeployConfig::for_app(&jvm).drain_timeout;
+        assert_eq!(
+            DeployConfig::rollout_bound(&jvm),
+            (Duration::from_secs(300) + drain) * 3
+        );
+        let green = app(
+            "image = \"shop:1\"\nport = 8080\nreplicas = 3\n[deploy]\nstrategy = \"blue-green\"",
+        );
+        assert_eq!(DeployConfig::health_wait(&green), Duration::from_secs(300));
+        assert_eq!(
+            DeployConfig::rollout_bound(&green),
+            Duration::from_secs(300) + DeployConfig::for_app(&green).drain_timeout
+        );
+        // `[deploy] health_timeout` still wins.
+        let written = app("image = \"shop:1\"\nport = 8080\n[deploy]\nhealth_timeout = \"90s\"");
+        assert_eq!(DeployConfig::health_wait(&written), Duration::from_secs(90));
     }
 
     #[test]
