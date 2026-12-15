@@ -183,6 +183,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let Some(instance) = self.supervisor.get_instance(&instance_id) else {
                 continue;
             };
+            // A check is registered before its process starts. One that falls
+            // due while the instance is still on its way up is looked at
+            // again next tick, so its first probe comes as soon as it starts
+            // rather than a whole interval later (#634: every app with a
+            // `port` is probed now).
+            if matches!(
+                instance.state,
+                ContainerState::Pending
+                    | ContainerState::Preparing
+                    | ContainerState::Initialising
+                    | ContainerState::Starting
+            ) {
+                self.supervisor
+                    .health_checker_mut()
+                    .schedule_at(instance_id, now + HEALTH_TICK_INTERVAL);
+                continue;
+            }
             if !matches!(
                 instance.state,
                 ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy
@@ -230,6 +247,45 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     _ = results.send(result) => {},
                 }
             });
+        }
+    }
+
+    /// Probe, for real, every starting instance whose check is a TCP
+    /// connect, and apply the result, as the next health tick would. For
+    /// tests that drive the agent without running its loop: an instance
+    /// whose app listens on its port (#634) is ready afterwards, and one
+    /// whose port nothing listens on is still starting. An instance with
+    /// an address of its own isn't on this host, so it's left for the test
+    /// to deliver its probe's result.
+    #[cfg(test)]
+    pub(super) async fn settle_tcp_checks(&mut self) {
+        let starting: Vec<(
+            InstanceId,
+            Instant,
+            crate::bun::health::HealthCheckConfig,
+            String,
+        )> = self
+            .supervisor
+            .list_instances()
+            .into_iter()
+            .filter(|instance| {
+                instance.state == ContainerState::HealthWait && instance.container_ip.is_none()
+            })
+            .filter_map(|instance| {
+                let config = instance.health_config.clone()?;
+                matches!(config.kind, crate::bun::health::ProbeKind::Tcp { .. }).then(|| {
+                    (
+                        instance.id.clone(),
+                        instance.created_at,
+                        config,
+                        probe_host(None),
+                    )
+                })
+            })
+            .collect();
+        for (id, created_at, config, host) in starting {
+            let status = crate::bun::probe::probe(&config, &host).await;
+            self.complete_health_probe(id, created_at, status).await;
         }
     }
 

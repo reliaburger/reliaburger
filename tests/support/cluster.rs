@@ -377,6 +377,26 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
 /// (a node's `buildah --version` probe, say) keeps it for its lifetime. A
 /// lease's free-port check binds and closes every port in its block, so
 /// such a child can hold a just-leased port when the node binds it (#2597).
+/// Stand in for an app listening on `port` on this host: accept every
+/// connection to `127.0.0.1:port`, and close it at once, for the rest of
+/// the test process.
+///
+/// An app with a `port` and no `[health]` is routed only once that port
+/// accepts a connection (#634). The in-process cluster's nodes share one
+/// host, so every replica's check probes the same `127.0.0.1:port`, and one
+/// listener answers for all of them. Calling it again for the same port, or
+/// for a port something else already listens on, changes nothing.
+pub fn listen_on(port: u16) {
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+}
+
 pub fn is_port_taken(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::AddrInUse
 }

@@ -235,6 +235,28 @@ the node's `[process_workloads] allowed_binaries` must name its program, as it
 must the app's own (placement and the node both check). Until mount isolation
 lands (#714), it sees the host as the app does.
 
+An app with a `port` and no `[health]` still gets a check: a TCP connect to
+its port, at the defaults above (every 10 seconds, a 5 second timeout and a
+300 second `startup_timeout`). It decides traffic only. The instance is
+routed once its port accepts a connection, withdrawn after three refused
+connects in a row and routed again when the port accepts, but it's never
+restarted for it, as if `restart = false`. An instance whose port never opens
+is given up when its `startup_timeout` runs out, like any check that never
+passes, and records `restart.never_healthy`. A crash is still restarted. An
+app with no `port` has nothing to connect to, so it's ready once its process
+runs. Write a `[health]` to change any of this: an explicit check replaces
+the implicit one. An app that takes longer than five minutes to open its
+port, such as a model server loading its weights, needs one, with
+`protocol = "tcp"` and a longer `startup_timeout`.
+
+> **Changed in 0.4.0.** Before 0.4.0 an app without `[health]` got traffic
+> as soon as its process started, so its first clients could get refused
+> connections while it opened its port. Now it gets traffic only once the
+> port accepts. An app that declares a `port` it never listens on (an `nginx`
+> left on `port = 8080` when it listens on 80, say) never becomes ready and
+> is given up after five minutes: set `port` to the port the app listens on,
+> or drop it if nothing connects to the app.
+
 `health.port` works without an app `port`, so an app can probe a separate
 admin listener. `relish apply` refuses an `http` or `https` check without a
 `path`, a `path` on a `tcp` or `exec` check, a `command` on anything but
@@ -825,8 +847,8 @@ applied 2 app(s); waiting up to 5m for them to run
 ```
 
 An app is ready when it runs as many replicas as it wants, each of them has
-passed its health check (an app without one counts as healthy once its
-process starts), and, on a cluster, its spec has finished rolling out. That
+passed its health check (an app with a `port` and no `[health]` once its
+port accepts a connection, and an app with neither once its process starts), and, on a cluster, its spec has finished rolling out. That
 last part matters for an update: the old version's instances are still
 running when `apply` returns, so `--wait` waits for the leader to record
 that the new spec runs healthy on every node it's placed on, after the

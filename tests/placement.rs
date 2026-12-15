@@ -765,6 +765,7 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
     "#,
     )
     .unwrap();
+    listen_on_app_ports(&config);
     let apps = [("backend", 2), ("frontend", 3)];
     let names = ["backend", "frontend"];
     let converged = async |cycle: usize| {
@@ -3133,6 +3134,7 @@ async fn start_spread_cluster_running(
         assert!(ready, "no leader elected");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let config = reliaburger::config::Config::parse(config).unwrap();
+        listen_on_app_ports(&config);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut last_apply: Option<tokio::time::Instant> = None;
         loop {
@@ -4254,6 +4256,7 @@ async fn ingress_reaches_nodes_without_local_replicas() {
     "#,
     )
     .unwrap();
+    listen_on_app_ports(&config);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut converged = false;
     let mut last_apply = tokio::time::Instant::now() - Duration::from_secs(8);
@@ -5470,8 +5473,20 @@ async fn wait_for_released_web(node: &Node, count: usize) {
 }
 
 /// Apply `toml` through `node` until the council holds its `web` spec.
+/// Stand in for every app in `config` listening on its `port`, so each
+/// one's implicit TCP check passes (#634): the in-process nodes share this
+/// host, so their replicas couldn't each bind it.
+fn listen_on_app_ports(config: &reliaburger::config::Config) {
+    for app in config.app.values() {
+        if let Some(port) = app.port {
+            cluster_support::listen_on(port);
+        }
+    }
+}
+
 async fn apply_web(node: &Node, toml: &str) {
     let config = reliaburger::config::Config::parse(toml).unwrap();
+    listen_on_app_ports(&config);
     // A host `script` app's version is its script (#914).
     let web = config.app.get("web").unwrap();
     let wanted = (web.command.clone(), web.script.clone());
@@ -6218,6 +6233,9 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     for round in 0..3 {
         let queue = format!("queue{round}");
         let port = 6379 + round;
+        // The queue listens on its port, so its implicit TCP check passes
+        // (#634).
+        cluster_support::listen_on(port);
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]

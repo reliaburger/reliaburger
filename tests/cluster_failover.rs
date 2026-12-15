@@ -440,6 +440,8 @@ fn daemonset_spec(command_seconds: u32) -> reliaburger::config::app::AppSpec {
 /// A single-replica app with a port, so it lands on exactly one node and
 /// becomes a resolvable service with a backend.
 fn ported_service_spec(name_port: u16) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(name_port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -609,6 +611,8 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
 /// A ported service with an ingress route on `host`, plus `extra` ingress
 /// settings.
 fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -751,6 +755,8 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// its own address, so it rolls surge-first. A host app with a port shares
 /// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         image = "cheese:{version}"
@@ -902,6 +908,8 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
 /// [`versioned_service_spec`] it ignores SIGTERM, so blue keeps serving
 /// through its whole `drain_timeout` while it retires.
 fn blue_green_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         image = "bg:{version}"

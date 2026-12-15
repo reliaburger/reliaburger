@@ -1790,6 +1790,31 @@ The withdrawals themselves are decisions now: `health.not_ready` and `health.rea
 
 `wtf` gained two more things from the same evidence: `never-ready`, for an instance its node gave up at the end of its startup window and that hasn't run since, and a note, not a warning, for one past half its window. A slow starter is usually doing exactly what its `startup_timeout` says it would.
 
+### The check nobody wrote
+
+Kubernetes routes to a pod with no readiness probe as soon as its containers start, and until 0.4.0 so did we: an app with no `[health]` jumped from `HealthWait` straight to `Running`, and its backend went into every node's service map. But "the process started" and "the process is listening" are a few hundred milliseconds to a few seconds apart, and every connection in that gap is refused. Every deploy of an app that never wrote a check had that gap.
+
+An app that declares a `port` has already told us the question to ask. So since 0.4.0 it gets a check it didn't write: a TCP connect to that port (#634, decision 6). `HealthCheckConfig::for_app` is the one place that decides what an app is probed with, and every caller (the supervisor, the deploy gate, adoption after a Bun restart, the restart path) goes through it, so the change is a few lines:
+
+```rust
+pub fn for_app(app: &crate::config::app::AppSpec) -> Option<Self> {
+    let Some(health) = app.health.as_ref() else {
+        return app.port.map(Self::implicit_tcp);
+    };
+    Self::resolve(health, health.port.or(app.port))
+}
+```
+
+`app.port.map(Self::implicit_tcp)` passes a function where a closure would go. `Option::map` wants anything callable with the value inside, and `implicit_tcp` takes a `u16` and returns a `HealthCheckConfig`, so its path is enough; it's the same as writing `|port| Self::implicit_tcp(port)`. An app with no `port` has `None` there, `map` returns `None`, and the instance is ready once it runs, as before: there's nothing to connect to.
+
+`implicit_tcp` uses the default timings with one difference: `restart_after` is `None`. The check decides traffic and nothing else. Nobody asked us to kill their app when a port stops answering, and a TCP connect says less about an app's health than a check its author chose. So it withdraws the instance after three refused connects and puts it back after one accepted one, but never restarts it; a crash is still a crash and the state sweep restarts it as before. A startup whose port never opens is given up at the default `startup_timeout`, five minutes, like any check that never passes. That's the one behaviour change an existing user can hit: an app that declares a `port` it never listens on was "ready" before and is now given up as `never-ready`.
+
+An explicit `[health]` replaces the implicit check entirely; it never runs alongside one. `an_app_with_a_port_and_no_health_gets_an_implicit_tcp_check`, `an_app_without_a_port_has_no_implicit_check` and `an_explicit_health_check_wins_over_the_implicit_one` in `src/bun/health.rs` pin the three cases. `an_app_with_a_port_and_no_health_is_ready_only_while_its_port_accepts` in `src/bun/agent/tests/mod.rs` drives the whole lifecycle through the agent with real connects. It binds a socket without listening on it (a connect to it is refused, as one is before an app opens its port), checks the instance stays starting, calls `listen` and checks it's ready, drops the listener and checks it's withdrawn, then winds its not-ready clock back a day and checks it's still there, unrestarted.
+
+The first time we switched it on, about a hundred library tests failed or timed out, and that was the interesting part. Our own fixtures were full of apps that declared `port = 8080` with nothing behind it: the mock runtime starts no process, so nothing had ever listened. Every one of those tests had been describing an app that, from 0.4.0, would never become ready, and every rolling deploy among them now waited out its whole health gate against a closed port. We fixed the fixtures rather than the rule. `listening_port()` in `src/grill/mock.rs` is a port on `127.0.0.1` that one background thread accepts and closes connections on, set up once per test process in a `OnceLock`. A fixture app that needs its port (most do: the service map, Onion and the ingress are keyed by it) declares that one; the agent tests pass their TOML through `listening`, which moves `port = 8080` there. One whose port served no purpose, like the console's kill-mode tests, lost it. A few tests give the mock's instances addresses like `10.0.2.5`, which aren't on this host, so for them the test delivers the passing probe itself with `answer_probe`, the way the older health tests already deliver results. `drain_deploy`, which deploys a config in the agent tests, now lets each new instance's TCP check run once, as the agent's next health tick would. The in-process cluster's nodes all share one host, so its replicas couldn't each bind their app's port; `listen_on(port)` in `tests/support/cluster.rs` stands in for all of them. Outside the tests, the same audit found an example whose nginx was declared on 8080 while it listens on 80.
+
+The tests that run the agent's whole loop turned up one real problem. A check is registered when the instance is prepared, before its process starts, and the first health tick usually finds it still `Starting`. The loop then skipped it and scheduled the next probe a whole interval later, ten seconds by default. For an app with an explicit check that was a slow first probe nobody had noticed; for every app with a port it would have been ten seconds of "starting" on every deploy, the opposite of what the check is for. Now a check that falls due while its instance is still on its way up is looked at again at the next tick (`HealthChecker::schedule_at`, one second later), and `a_fresh_app_that_listens_is_ready_within_a_few_ticks` holds a three-replica deploy to ready within five seconds.
+
 ## Restart backoff
 
 When a container fails, you want to restart it. But you don't want to restart it immediately, because if it's crashing due to a configuration error or a missing dependency, it'll just crash again. And again. And again. Each failed start consumes CPU, writes logs, and might even make things worse (imagine a container that corrupts a database on startup before crashing).
@@ -2759,6 +2784,8 @@ async fn drive_instance_startup(
     Ok(())
 }
 ```
+
+(This is Phase 1's version. Since 0.4.0 the test is on the resolved check, `instance.health_config.is_none()`, because an app with a `port` and no `[health]` gets an implicit TCP check: see "The check nobody wrote" above.)
 
 Each `transition_to` call validates the transition against the state machine. Try to go from Pending to Running directly? The state machine rejects it. This isn't defensive programming: it's the compiler and the state machine working together to ensure the lifecycle always follows the expected sequence.
 

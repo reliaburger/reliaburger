@@ -135,9 +135,9 @@ pub(super) fn calls_of(grill: &MockGrill, operation: &str) -> usize {
 }
 
 pub(super) fn replicated(app: &str, replicas: u32) -> Config {
-    Config::parse(&format!(
+    Config::parse(&listening(&format!(
         "[app.{app}]\nimage = '{app}:v1'\nport = 8080\nreplicas = {replicas}\n"
-    ))
+    )))
     .unwrap()
 }
 
@@ -243,9 +243,9 @@ async fn status_answers_while_a_deploy_resolves_an_egress_allowlist() {
     running.stalls.set(LoopStall::EgressDns, STALL);
     running.measure_from_here();
     let (events, _progress) = mpsc::channel(64);
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         "[app.web]\nimage = 'web:v1'\nport = 8080\n[app.web.egress]\nallow = ['203.0.113.9:443']\n",
-    )
+    ))
     .unwrap();
     tx.send(AgentCommand::Deploy { config, events })
         .await
@@ -2988,6 +2988,8 @@ async fn web_journalling_discovery() -> (
     expect_complete(&drain_deploy(&mut agent, basic_config()).await);
     let id = InstanceId("default__web-0".into());
     let service = crate::onion::service_id::ServiceId::new("default", "web");
+    // At 10.0.2.5 the instance isn't on this host: its app answers here.
+    answer_probe(&mut agent, &id).await;
     let mut health = crate::bun::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
@@ -3180,6 +3182,11 @@ async fn forty_hanging_exec_probes_beside_a_stalled_write_keep_every_turn_in_bud
         .map(|instance| instance.id.clone())
         .collect();
     assert_eq!(ids.len(), 40);
+    // At 10.0.2.5 the instances aren't on this host: each app answers its
+    // TCP check (#634) here, so all forty are ready.
+    for id in &ids {
+        answer_probe(&mut agent, id).await;
+    }
     let now = std::time::Instant::now();
     for id in &ids {
         agent.supervisor.get_instance_mut(id).unwrap().health_config = Some(health.clone());
@@ -3978,10 +3985,16 @@ async fn a_restart_publication_leaves_its_slow_journal_write_in_flight() {
         Some(vec![id.0.clone()])
     );
 
-    // The look after it finds the backend recorded and publishes it.
+    // The look after it finds the backend recorded and publishes it,
+    // starting: it's routed once its app answers its TCP check (#634).
     let reached = agent.loop_stalls.reached(LoopStall::Persist);
     restart_step_turn(&mut agent).await;
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached);
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait
+    );
+    answer_probe(&mut agent, &id).await;
     assert_eq!(
         agent.supervisor.get_instance(&id).unwrap().state,
         ContainerState::Running
@@ -4020,8 +4033,11 @@ async fn status_answers_while_a_restart_journals_to_a_stalled_disk() {
         loop {
             let (response, answer) = oneshot::channel();
             tx.send(AgentCommand::Status { response }).await.unwrap();
+            // At 10.0.2.9 the replacement isn't on this host, so its TCP
+            // check (#634) can't pass here: running and starting is done.
             if answer.await.unwrap().iter().any(|instance| {
-                instance.restart_count > 0 && instance.state.eq_ignore_ascii_case("ready")
+                instance.restart_count > 0
+                    && instance.runtime_state.as_deref() == Some("health-wait")
             }) {
                 break;
             }
@@ -4163,6 +4179,12 @@ async fn a_fresh_start_publication_leaves_its_slow_journal_write_in_flight() {
     let (_, result) = finish_fresh_turn(&mut agent, &id, &evidence).await;
     result.unwrap();
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached);
+    // Published starting; routed once its app answers its TCP check (#634).
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait
+    );
+    answer_probe(&mut agent, &id).await;
     assert_eq!(
         agent.supervisor.get_instance(&id).unwrap().state,
         ContainerState::Running
@@ -4966,7 +4988,7 @@ async fn a_rolling_deploy_completes_when_its_journal_writes_outlast_the_turn() {
         agent.run().await;
         agent
     });
-    let v2 = Config::parse("[app.web]\nimage = \"myapp:v2\"\nport = 8080\n").unwrap();
+    let v2 = Config::parse(&listening("[app.web]\nimage = \"myapp:v2\"\nport = 8080\n")).unwrap();
     expect_complete(&send_deploy(&tx, v2).await);
     shutdown.cancel();
     let agent = task.await.unwrap();
@@ -5700,7 +5722,10 @@ async fn status_answers_while_a_rolling_replacement_writes_its_record_to_a_slow_
         .set(LoopStall::RecordWrite, SLOW_RECORD_WRITE);
     running.measure_from_here();
     let before = running.stalls.reached(LoopStall::RecordWrite);
-    let next = Config::parse("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = 1\n").unwrap();
+    let next = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = 1\n",
+    ))
+    .unwrap();
     let progress = deploy_through_the_loop(&tx, next).await;
     reached(&running.stalls, LoopStall::RecordWrite, before + 1).await;
     deploy_completes(progress).await;

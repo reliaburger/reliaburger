@@ -301,7 +301,7 @@ fn operations_on(grill: &MockGrill, id: &InstanceId, from: usize) -> Vec<String>
 }
 
 fn hooked_web(image: &str) -> Config {
-    Config::parse(&format!(
+    Config::parse(&listening(&format!(
         r#"
         [app.web]
         image = "{image}"
@@ -309,7 +309,7 @@ fn hooked_web(image: &str) -> Config {
         pre_stop = ["/bin/drain"]
         pre_stop_timeout = "2s"
         "#
-    ))
+    )))
     .unwrap()
 }
 
