@@ -3181,6 +3181,10 @@ def main(argv=None):
                      exit=entry["exit"],
                      detail=f"{malloc_points.label(entry)} ({entry['via']}): RSS {entry['before'].get('rss_kb')} kB before the trim, "
                             f"{entry['after'].get('rss_kb')} kB after; malloc in use {entry['in_use_bytes']} B")
+        # A failed post-hold point leaves leak-rss judging an untrimmed node (#2946).
+        reason = malloc_points.failed(entry)
+        if reason:
+            append_event(args.evidence, phase="harness-error", target="malloc-point", detail=reason)
         return 0
     if args.command == "malloc-due":
         metadata_path = Path(args.evidence) / "metadata.json"

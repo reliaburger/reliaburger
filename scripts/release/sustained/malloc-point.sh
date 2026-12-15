@@ -24,11 +24,14 @@
 set -u
 : "${bun_memory_awk:?bun_memory_awk must hold bun-memory.awk}"
 malloc_via=${malloc_via:-gdb}
+# The tests point these at a fake /proc and a short wait.
+proc=${proc:-/proc}
+point_wait=${point_wait:-120}
 point_line='bun: malloc point on SIGUSR2:'
 pid=$(systemctl show -p MainPID --value reliaburger.service)
 memory() {
     echo "bun_pid $pid"
-    awk "$bun_memory_awk" /proc/"$pid"/status /proc/"$pid"/smaps_rollup /proc/"$pid"/smaps 2>/dev/null
+    awk "$bun_memory_awk" "$proc/$pid/status" "$proc/$pid/smaps_rollup" "$proc/$pid/smaps" 2>/dev/null
 }
 # Whether the process whose /proc status file is $1 catches SIGUSR2
 # (signal 12, bit 11 of the SigCgt mask).
@@ -54,15 +57,16 @@ case $malloc_via in
         echo "exit ${PIPESTATUS[0]}"
         ;;
     signal)
-        if ! catches_usr2 /proc/"$pid"/status; then
+        if ! catches_usr2 "$proc/$pid/status"; then
             echo "Bun $pid does not catch SIGUSR2: no malloc point handler, not sent"
             echo 'exit 3'
         elif ! kill -USR2 "$pid"; then
             echo 'exit 1'
         else
-            # Bun logs its line once malloc_stats and the trim are done.
+            # Bun logs its line once malloc_stats and the trim are done;
+            # point_wait half-seconds, a minute by default.
             result=124
-            for _ in $(seq 120); do
+            for _ in $(seq "$point_wait"); do
                 if journal_since "$since" | grep -qF "$point_line"; then result=0; break; fi
                 sleep 0.5
             done

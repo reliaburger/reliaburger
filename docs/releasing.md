@@ -2182,9 +2182,11 @@ the real `curl … | sh` install against it on every host we advertise.
    pages glibc kept from the queues that filled behind the stalled disk
    ([#2946](https://github.com/reliaburger/reliaburger/issues/2946)). The
    report goes in `malloc/after-node-slow-fsync-N/` and a `malloc.jsonl`
-   row, which the record tables beside any day-tier points. Nothing stops,
+   row, which the record tables beside any day-tier points, and the
+   record's deviations say the harness trims after each hold. Nothing stops,
    so no failure is excused, and a Bun that doesn't catch `SIGUSR2` (its
-   `SigCgt` mask says) isn't sent it.
+   `SigCgt` mask says) isn't sent it. A point that fails any other way is a
+   `harness-error` event, since `leak-rss` then judged an untrimmed node.
    The soak VMs use Lima's default gRPC port forwarder, the one quickstart
    users run; the harness unsets `LIMA_SSH_PORT_FORWARDER` so a caller's
    shell can't switch it. 0.2.0's soaks forwarded over SSH instead, because

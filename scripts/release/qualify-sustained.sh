@@ -225,6 +225,8 @@ fi
 # The day tier asks Bun's malloc what it holds at hours 6, 12, 18 and 24
 # (#1417); no gated tier attaches a debugger to Bun.
 malloc_points=false
+# Whether the record already says the harness trims after slow-fsync holds.
+malloc_after_recorded=false
 [ "$tier" != day ] || malloc_points=true
 [ -z "$seed" ] || [[ $seed =~ ^[0-9]+$ ]] || fail '--seed must be a whole number'
 # A final tier owes every upgrade walk and a candidate it verified itself
@@ -1029,6 +1031,10 @@ malloc_point_after() {
     local node=$1 fault=$2 directory=$evidence/malloc/after-$2
     mkdir -p "$directory"
     say "malloc point after $fault on ${vm[node]}: SIGUSR2 for malloc_stats and malloc_trim(0)"
+    [ "$malloc_after_recorded" = true ] || {
+        meta deviations+ "after each \`node-slow-fsync\` hold the harness sent the throttled node's Bun SIGUSR2, which prints \`malloc_stats()\` and calls \`malloc_trim(0)\`, before the settle's checks judged its RSS (#2946): \`leak-rss\` there reads Bun's memory after a trim, not glibc's high-water mark (malloc/after-*/, \`malloc.jsonl\`)"
+        malloc_after_recorded=true
+    }
     { printf 'bun_memory_awk=%q\nmalloc_via=signal\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
         | gsh_in "$node" > "$directory/${vm[node]}.txt" 2>&1 || true
     check malloc-point "$evidence" --node "${vm[node]}" --after "$fault" --report "$directory/${vm[node]}.txt" \

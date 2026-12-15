@@ -3363,6 +3363,60 @@ class MallocPoints(Evidence):
         # The hour points still fall due as before.
         self.assertEqual(self.due(NOW + 6 * 3600), "6")
 
+    def test_a_signal_point_that_failed_is_a_harness_error(self):
+        # #2946 review: leak-rss would then judge a node nobody trimmed, so
+        # the failed point must show beside the run's harness errors.
+        for exit_code, after in ((124, "node-slow-fsync-3"), (3, "node-slow-fsync-6"), (0, "node-slow-fsync-9")):
+            self.point(report=SIGNAL_REPORT.replace("exit 0", f"exit {exit_code}"), after=after)
+        errors = [item for item in checker.read_events(self.evidence) if item["phase"] == "harness-error"]
+        # Exit 3 is an older Bun that doesn't catch SIGUSR2: not sent, by design.
+        self.assertEqual([item["detail"] for item in errors],
+                         ["rb-a-2 after node-slow-fsync-3: the SIGUSR2 malloc point exited 124, so leak-rss "
+                          "judged this node untrimmed"])
+        self.assertEqual(errors[0]["target"], "malloc-point")
+        text = "\n".join(checker.malloc_points.section(self.evidence))
+        self.assertIn("- rb-a-2, after node-slow-fsync-3: signal exited 124", text)
+        self.assertIn("- rb-a-2, after node-slow-fsync-6: Bun doesn't catch SIGUSR2, so no point was taken", text)
+
+    def run_guest_signal_point(self, caught, journal_line):
+        """sustained/malloc-point.sh's signal branch, with systemctl,
+        journalctl, kill and date stubbed and a fake /proc."""
+        import subprocess
+        temp = Path(self.temp.name)
+        proc = temp / "proc" / "4242"
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / "status").write_text(f"Name:\tbun\nSigCgt:\t{caught}\n")
+        sent = temp / "kills.txt"
+        stubs = (f"bun_memory_awk='{{}}'\nmalloc_via=signal\nproc={temp / 'proc'}\npoint_wait=2\n"
+                 "systemctl() { echo 4242; }\n"
+                 f"journalctl() {{ printf '%s\\n' {journal_line!r}; }}\n"
+                 f"kill() {{ echo \"$*\" >> {sent}; }}\n"
+                 "date() { echo 1794571200.25; }\n"
+                 "sleep() { :; }\n")
+        guest = (Path(__file__).parent / "sustained" / "malloc-point.sh").read_text()
+        result = subprocess.run(["bash", "-s"], input=stubs + guest, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        attach = checker.malloc_points.sections(result.stdout)["attach"]
+        return attach, sent.read_text() if sent.exists() else ""
+
+    def test_the_guest_script_does_not_signal_a_bun_that_would_die_of_it(self):
+        attach, sent = self.run_guest_signal_point("0000000180004002", "")
+        self.assertIn("exit 3", attach)
+        self.assertIn("does not catch SIGUSR2", attach)
+        self.assertEqual(sent, "")
+
+    def test_the_guest_script_gives_up_when_bun_never_logs_its_point(self):
+        attach, sent = self.run_guest_signal_point("0000000000004a02", "bun: something else")
+        self.assertEqual(sent.strip(), "-USR2 4242")
+        self.assertIn("exit 124", attach)
+
+    def test_the_guest_script_reports_bun_s_line_once_it_appears(self):
+        line = "bun: malloc point on SIGUSR2: malloc_stats above, malloc_trim took 3 ms, released memory: yes"
+        attach, sent = self.run_guest_signal_point("0000000000004a02", line)
+        self.assertEqual(sent.strip(), "-USR2 4242")
+        self.assertIn(line, attach)
+        self.assertIn("exit 0", attach)
+
     def test_a_signal_point_excuses_no_failure(self):
         # SIGUSR2 doesn't stop Bun the way a gdb attach does.
         self.point(report=SIGNAL_REPORT, after="node-slow-fsync-3")
@@ -3400,6 +3454,11 @@ class MallocPoints(Evidence):
         function = function[:function.index("\n}\n")]
         self.assertIn("malloc_via=signal", function)
         self.assertIn("--after", function)
+        # The record says once per run that the harness trimmed the throttled
+        # node, as install_gdb does for the day tier's points (#2946 review).
+        self.assertIn("meta deviations+", function)
+        self.assertIn('[ "$malloc_after_recorded" = true ] ||', function)
+        self.assertIn("malloc_after_recorded=false", script)
 
     def due(self, now, warm=("rb-a-1", "rb-a-2", "rb-a-3")):
         state = checker.load_state(self.evidence)

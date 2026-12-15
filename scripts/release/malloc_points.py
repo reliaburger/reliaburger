@@ -47,6 +47,8 @@ WARM_WAIT = 30 * 60
 # still the attach's.
 EXCUSE_AFTER = 180
 # The memory kinds kept before and after the trim, from bun-memory.awk.
+# malloc-point.sh's exit for a Bun that doesn't catch SIGUSR2.
+NOT_SENT = 3
 KINDS = ("rss_kb", "anonymous_kb", "heap_kb", "arena_kb", "other_anon_kb")
 
 _FIELD = re.compile(r"(system bytes|in use bytes|max mmap regions|max mmap bytes)\s*=\s*(\d+)\s*$")
@@ -168,6 +170,15 @@ def due(rows, state, started, now):
     return None
 
 
+def failed(entry):
+    """Why a SIGUSR2 point that should have trimmed its node didn't, or None.
+    A Bun that doesn't catch SIGUSR2 (NOT_SENT) is skipped by design."""
+    if entry.get("via") != "signal" or entry.get("exit") in (0, NOT_SENT):
+        return None
+    return (f"{entry['node']} {label(entry)}: the SIGUSR2 malloc point exited {entry.get('exit')}, "
+            "so leak-rss judged this node untrimmed")
+
+
 def label(entry):
     """When a point ran, for the record: `hour 6` or `after node-slow-fsync-3`."""
     return f"hour {entry['hour']}" if entry.get("hour") is not None else f"after {entry.get('after_fault')}"
@@ -236,7 +247,9 @@ def section(evidence):
                      f"{_mib(before)} | "
                      f"{_mib(after)} | {given} | {_change(entry, 'heap_kb')} | {_change(entry, 'arena_kb')} | "
                      f"{_mib_bytes(entry.get('in_use_bytes'))} | {_mib_bytes(entry.get('system_bytes'))} |")
-        if entry.get("exit") != 0:
+        if entry.get("via") == "signal" and entry.get("exit") == NOT_SENT:
+            notes.append(f"- {entry['node']}, {label(entry)}: Bun doesn't catch SIGUSR2, so no point was taken.")
+        elif entry.get("exit") != 0:
             notes.append(f"- {entry['node']}, {label(entry)}: {entry.get('via')} exited {entry.get('exit')}; "
                          "see malloc/ in the evidence.")
         elif entry.get("arenas"):
