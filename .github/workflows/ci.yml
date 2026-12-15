@@ -354,13 +354,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Free the runner's disk
-        # The coverage run needs about 70 GB of the image's 74 GB free: 24 GB
-        # of instrumented build, then one .profraw per test process, 46 GB
-        # in all. On 18 Nov 2026 a full / lost the runner three times. This
-        # frees 25 GB or more of SDKs nothing here uses, in the
-        # background beside the cache restore and the build.
+        # The coverage run needs more than the image's 74 GB free: the
+        # instrumented build, then one .profraw per test process, about
+        # 8 MiB each and 90 to 100 GB in all on the 0.4.0 train. On 18 Nov
+        # 2026 a full / lost the runner three times. This frees 25 GB or
+        # more of SDKs nothing here uses, in the background beside the
+        # cache restore and the build.
         run: |
           nohup scripts/ci/free-runner-disk > "$RUNNER_TEMP/free-runner-disk.log" 2>&1 < /dev/null &
+      - name: Compress the build's target directory
+        # Before the cache restore fills target/. The profiles are mostly
+        # zero counters and shrink to about a quarter under zstd: with them
+        # the train's lowest free disk fell to 9.5 GiB, under the floor
+        # below (15 Dec 2026). Best effort; the floor still holds.
+        run: scripts/ci/compress-target target "$RUNNER_TEMP/target.btrfs" 140G
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.98.0
@@ -451,6 +458,9 @@ jobs:
           kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")" 2>/dev/null || true
           echo "Disk freed before the build:"
           cat "$RUNNER_TEMP/free-runner-disk.log" || true
+          echo "target/ uncompressed, then its image on /:"
+          du -sh --apparent-size target 2>/dev/null || true
+          du -sh "$RUNNER_TEMP/target.btrfs" 2>/dev/null || echo "no image: target/ is a plain directory"
           echo "Kernel OOM lines:"
           sudo dmesg -T | grep -iE 'oom|killed process' || echo "none"
           scripts/ci/assert-headroom "$RUNNER_TEMP/portable-linux-resources.log" 10485760

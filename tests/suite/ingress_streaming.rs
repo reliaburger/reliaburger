@@ -354,6 +354,108 @@ async fn a_streamed_body_that_grows_past_the_route_limit_is_refused_with_413() {
     shutdown.cancel();
 }
 
+/// How a raw client frames the body it uploads.
+#[derive(Clone, Copy)]
+enum Framing {
+    /// A `Content-Length` header the proxy can refuse before reading.
+    Declared,
+    /// Chunked: the proxy finds out only as the body grows.
+    Chunked,
+}
+
+/// A backend that reads every request body to the end before it answers.
+fn reading_backend() -> axum::Router {
+    axum::Router::new().route(
+        "/",
+        axum::routing::post(|body: Body| async move {
+            let mut stream = body.into_data_stream();
+            while let Some(Ok(_)) = stream.next().await {}
+            "the backend saw the end of the body"
+        }),
+    )
+}
+
+/// Upload a 3 MiB body through a route limited to `limit` from a raw
+/// socket that keeps writing whatever the proxy answers, the way a slow
+/// real client does. Returns the response, or the first error a write or
+/// the read hit.
+async fn upload_slowly(
+    framing: Framing,
+    app: axum::Router,
+    limit: &str,
+) -> Result<String, std::io::Error> {
+    let port = backend(app).await;
+    let (url, shutdown) = proxy(port, ingress(None, Some(limit)), WrapperConfig::default()).await;
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let mut socket = tokio::net::TcpStream::connect(address).await?;
+    let length = match framing {
+        Framing::Declared => format!("content-length: {}", 3 * MIB),
+        Framing::Chunked => "transfer-encoding: chunked".to_string(),
+    };
+    socket
+        .write_all(
+            format!("POST / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\n{length}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let piece = vec![b'x'; 64 * 1024];
+    for index in 0..(3 * MIB) / piece.len() {
+        if let Framing::Chunked = framing {
+            socket
+                .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                .await?;
+        }
+        socket.write_all(&piece).await?;
+        if let Framing::Chunked = framing {
+            socket.write_all(b"\r\n").await?;
+        }
+        // Give the proxy and the backend time to answer, and, if they are
+        // going to, close, while a good part of the body is still to come.
+        let pause = if index == 0 || index == 34 { 300 } else { 2 };
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+    if let Framing::Chunked = framing {
+        socket.write_all(b"0\r\n\r\n").await?;
+    }
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).await?;
+    shutdown.cancel();
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// A client that writes its whole over-limit body, slowly, still reads the
+/// 413: the proxy reads and drops the rest instead of resetting the
+/// connection under the client's writes (#2961).
+#[tokio::test]
+async fn a_client_still_writing_a_declared_body_past_the_limit_reads_the_413() {
+    let response = upload_slowly(Framing::Declared, reading_backend(), "2Mi")
+        .await
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+}
+
+/// The same for a chunked body, refused once it has grown past the limit.
+#[tokio::test]
+async fn a_client_still_writing_a_streamed_body_past_the_limit_reads_the_413() {
+    let response = upload_slowly(Framing::Chunked, reading_backend(), "2Mi")
+        .await
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+}
+
+/// A backend may answer before it has read the upload, an authentication
+/// failure for one. The client still writing its body reads that answer,
+/// not a reset (#2961).
+#[tokio::test]
+async fn a_client_still_writing_reads_a_backend_answer_that_came_early() {
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(|| async { (axum::http::StatusCode::UNAUTHORIZED, "who are you") }),
+    );
+    let response = upload_slowly(Framing::Chunked, app, "64Mi").await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+}
+
 /// Read one HTTP/1.1 request head off a raw socket.
 async fn request_head(socket: &mut tokio::net::TcpStream) -> String {
     let mut head = Vec::new();
