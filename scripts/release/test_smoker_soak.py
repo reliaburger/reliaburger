@@ -10,9 +10,9 @@ import unittest
 import smoker_soak
 
 LISTING = [
-    dict(id="soak-writer-0", app_name="soak-writer", node="rb-a-2", state="running"),
-    dict(id="frontend-0", app_name="frontend", node="rb-a-1", state="running"),
-    dict(id="frontend-1", app_name="frontend", node="rb-a-3", state="running"),
+    dict(id="soak-writer-0", app_name="soak-writer", node="rb-a-2", state="ready"),
+    dict(id="frontend-0", app_name="frontend", node="rb-a-1", state="ready"),
+    dict(id="frontend-1", app_name="frontend", node="rb-a-3", state="ready"),
     dict(id="soak-redis-0", app_name="soak-redis", node="rb-a-3", state="pending"),
 ]
 
@@ -58,11 +58,11 @@ class Placement(unittest.TestCase):
         self.assertEqual(smoker_soak.placed(LISTING, LISTING, "rb-a-3"), ([], 0))
 
     def test_a_restart_keeps_its_id_and_is_no_placement(self):
-        after = [dict(item, state="running") for item in LISTING]
+        after = [dict(item, state="ready") for item in LISTING]
         self.assertEqual(smoker_soak.placed(LISTING, after, "rb-a-3"), ([], 0))
 
     def test_a_placement_elsewhere_is_counted(self):
-        after = LISTING + [dict(id="frontend-9", app_name="frontend", node="rb-a-1", state="running")]
+        after = LISTING + [dict(id="frontend-9", app_name="frontend", node="rb-a-1", state="ready")]
         self.assertEqual(smoker_soak.placed(LISTING, after, "rb-a-3"), ([], 1))
 
     def test_a_placement_on_the_drained_node_is_named(self):
@@ -88,8 +88,8 @@ class CommandLine(unittest.TestCase):
 
     def test_placed_fails_on_a_placement_on_the_node(self):
         before = self.write("before.json", LISTING)
-        after = self.write("after.json", LISTING + [dict(id="x-1", app_name="x", node="rb-a-2", state="running"),
-                                                    dict(id="y-1", app_name="y", node="rb-a-1", state="running")])
+        after = self.write("after.json", LISTING + [dict(id="x-1", app_name="x", node="rb-a-2", state="ready"),
+                                                    dict(id="y-1", app_name="y", node="rb-a-1", state="ready")])
         self.assertEqual(self.run_main("placed", before, after, "rb-a-2"), (1, "on-node 1 elsewhere 1 x-1\n"))
         self.assertEqual(self.run_main("placed", before, after, "rb-a-3"), (0, "on-node 0 elsewhere 2\n"))
 

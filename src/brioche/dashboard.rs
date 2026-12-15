@@ -204,9 +204,13 @@ pub fn render_summary_fragment(summary: Option<&ClusterSummary>) -> String {
 /// Return a coloured dot span based on state.
 pub fn status_dot(state: &str) -> &'static str {
     match state.to_lowercase().as_str() {
-        "running" | "alive" | "healthy" => "<span class=\"dot-green\">●</span>",
-        "pending" | "preparing" | "degraded" | "troubled" => "<span class=\"dot-amber\">●</span>",
-        "failed" | "unhealthy" | "dead" | "blocked" | "down" => "<span class=\"dot-red\">●</span>",
+        "running" | "alive" | "healthy" | "ready" => "<span class=\"dot-green\">●</span>",
+        "pending" | "preparing" | "degraded" | "troubled" | "starting" => {
+            "<span class=\"dot-amber\">●</span>"
+        }
+        "failed" | "unhealthy" | "dead" | "blocked" | "down" | "not-ready" => {
+            "<span class=\"dot-red\">●</span>"
+        }
         _ => "<span class=\"dot-grey\">●</span>",
     }
 }

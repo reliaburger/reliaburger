@@ -476,7 +476,7 @@ fn instance(app: &str) -> InstanceStatus {
         id: format!("{NAMESPACE}/{app}-0"),
         app_name: app.to_string(),
         namespace: NAMESPACE.to_string(),
-        state: "running".to_string(),
+        state: "ready".to_string(),
         restart_count: 0,
         host_port: None,
         exit_code: None,
@@ -488,6 +488,8 @@ fn instance(app: &str) -> InstanceStatus {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
+        runtime_state: None,
     }
 }
 

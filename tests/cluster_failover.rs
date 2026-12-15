@@ -1090,6 +1090,263 @@ async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
+/// A one-replica service pinned by the `health=yes` label whose `tcp`
+/// health check probes `check_port`, a listener the test opens and closes
+/// (#634). The process itself only sleeps, so the check alone decides.
+fn health_checked_spec(
+    port: u16,
+    check_port: u16,
+    version: &str,
+    strategy: &str,
+) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        image = "ready:{version}"
+        command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.2; done"]
+        replicas = 1
+        port = {port}
+        [env]
+        VERSION = "{version}"
+        [placement]
+        required = ["health=yes"]
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_unhealthy = 1
+        threshold_healthy = 1
+        restart_after = 300
+        [deploy]
+        strategy = "{strategy}"
+        drain_timeout = "2s"
+        health_timeout = "10s"
+        "#
+    ))
+    .unwrap()
+}
+
+/// Three nodes, the third labelled `health=yes`, settled and reporting.
+async fn health_cluster(fixture: &mut Fixture, first: usize) -> Vec<WiredNode> {
+    let all: Vec<usize> = (0..3).collect();
+    let mut nodes = Vec::with_capacity(3);
+    nodes.push(fixture.start_node(first, vec![], true, None).await);
+    let seed = fixture.gossip(first);
+    nodes.push(fixture.start_node(first + 1, vec![seed], true, None).await);
+    let pinned = NodePlacement {
+        labels: BTreeMap::from([("health".to_string(), "yes".to_string())]),
+        ..NodePlacement::default()
+    };
+    nodes.push(
+        fixture
+            .start_node_with(first + 2, vec![seed], true, None, pinned)
+            .await,
+    );
+    wait_until(
+        "three settled voters",
+        Duration::from_secs(60),
+        async || settled_voters(&pick(&nodes, &all)).is_some_and(|voters| voters.len() == 3),
+    )
+    .await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+    nodes
+}
+
+/// Whether every node's view of `app` has exactly `healthy` healthy
+/// backends.
+async fn every_node_sees_healthy(nodes: &[WiredNode], app: &str, healthy: usize) -> bool {
+    for node in nodes {
+        if node
+            .resolve(app)
+            .await
+            .is_none_or(|info| info.healthy_backends != healthy)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The restart count of `app`'s instances on `node`.
+async fn restarts_of(node: &WiredNode, app: &str) -> Vec<u32> {
+    let (response, answer) = tokio::sync::oneshot::channel();
+    if node
+        .cmd_tx
+        .send(reliaburger::bun::agent::AgentCommand::Status { response })
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    answer
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|instance| instance.app_name == app)
+        .map(|instance| instance.restart_count)
+        .collect()
+}
+
+/// #634: an instance whose check starts failing leaves every node's view
+/// (and so Onion and the ingress on every node) within one report, comes
+/// back once the check passes again, and isn't restarted: withdrawing is
+/// cheap and undoes itself, restarting comes only after `restart_after`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let nodes = health_cluster(&mut fixture, 320).await;
+    let all: Vec<usize> = (0..3).collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let check_port = listener.local_addr().unwrap().port();
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("ready", "default"),
+            spec: Box::new(health_checked_spec(6393, check_port, "v1", "rolling")),
+        },
+    )
+    .await;
+    wait_until(
+        "ready is routable on every node",
+        Duration::from_secs(90),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    let before = restarts_of(&nodes[2], "ready").await;
+    assert_eq!(before.len(), 1, "one instance on the labelled node");
+
+    // The check fails: the node withdraws it, and the leader's next
+    // catalogue takes it out of the other nodes' views.
+    drop(listener);
+    wait_until(
+        "ready is withdrawn on every node",
+        Duration::from_secs(30),
+        async || every_node_sees_healthy(&nodes, "ready", 0).await,
+    )
+    .await;
+
+    // The check passes again: back everywhere, with no restart.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    wait_until(
+        "ready is routable on every node again",
+        Duration::from_secs(30),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    assert_eq!(
+        restarts_of(&nodes[2], "ready").await,
+        before,
+        "the instance was restarted while it was only not ready"
+    );
+    drop(listener);
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// #634: a blue-green deploy whose green set never becomes ready never takes
+/// traffic: every node keeps routing to blue alone through the attempt and
+/// after the rollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let nodes = health_cluster(&mut fixture, 330).await;
+    let all: Vec<usize> = (0..3).collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let check_port = listener.local_addr().unwrap().port();
+    // A port nothing listens on: green's check can never pass.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let app_id = AppId::new("ready", "default");
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: app_id.clone(),
+            spec: Box::new(health_checked_spec(6394, check_port, "v1", "blue-green")),
+        },
+    )
+    .await;
+    wait_until(
+        "blue is routable on every node",
+        Duration::from_secs(90),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    let blue: BTreeSet<u16> = nodes[0]
+        .resolve("ready")
+        .await
+        .expect("ready resolves")
+        .backends
+        .into_iter()
+        .map(|backend| backend.host_port)
+        .collect();
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id,
+            spec: Box::new(health_checked_spec(6394, closed_port, "v2", "blue-green")),
+        },
+    )
+    .await;
+    // Past green's 10 s health_timeout and its rollback: every sample must
+    // route only to blue, and to blue healthy.
+    let started = tokio::time::Instant::now();
+    let mut wrong = Vec::new();
+    while started.elapsed() < Duration::from_secs(25) {
+        for node in &nodes {
+            let view = node.resolve("ready").await;
+            let routed: BTreeSet<u16> = view
+                .iter()
+                .flat_map(|info| info.backends.iter())
+                .filter(|backend| backend.healthy)
+                .map(|backend| backend.host_port)
+                .collect();
+            if routed != blue {
+                wrong.push(format!(
+                    "{} at {:?}: {view:?}",
+                    node.name,
+                    started.elapsed()
+                ));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        wrong.is_empty(),
+        "green took traffic or blue left it ({} samples):\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    drop(listener);
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn eight_plus_node_cluster_reconciles_and_reports_through_leader_failover() {

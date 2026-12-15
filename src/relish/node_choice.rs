@@ -50,7 +50,7 @@ pub(crate) async fn choose_node(
             .filter(|instance| {
                 instance.app_name == app
                     && instance.namespace == namespace
-                    && instance.state == "running"
+                    && instance.is_ready()
                     && wanted(instance)
             })
             .map(|instance| instance.id)

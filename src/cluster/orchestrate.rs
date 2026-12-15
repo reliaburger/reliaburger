@@ -2361,6 +2361,7 @@ fn effective_replicas(spec: &AppSpec, override_replicas: Option<u32>, alive_coun
 pub fn spawn_autoscaler(
     council: Arc<CouncilNode>,
     rollup_store: Arc<tokio::sync::RwLock<crate::mayo::rollup_store::RollupStore>>,
+    reports: watch::Receiver<AggregatedState>,
     interval: Duration,
     events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
     shutdown: CancellationToken,
@@ -2419,7 +2420,10 @@ pub fn spawn_autoscaler(
                 .iter()
                 .map(|(app_id, config, _)| (*app_id, config))
                 .collect();
-            let reading = apps_metric_utilisation(&rollup_store, &wanted).await;
+            // Copied out of the watch in one statement: no borrow is held
+            // across the read below.
+            let starting = StartingInstances::from_reports(&reports.borrow());
+            let reading = apps_metric_utilisation(&rollup_store, &wanted, &starting).await;
             read_failing = note_metrics_read_error(read_failing, reading.error.as_deref());
             let metrics = reading.values;
             for (app_id, config, baseline) in &scaled {
@@ -2430,7 +2434,8 @@ pub fn spawn_autoscaler(
                     &mut gaps,
                     app_id,
                     config,
-                    metric.is_some(),
+                    // A warming fleet has metrics, just none to scale on.
+                    metric.is_some() || reading.warming.contains(app_id),
                     now,
                     events.as_ref(),
                 )
@@ -2591,19 +2596,82 @@ struct MetricsReading {
     /// Each app's utilisation of its request. Apps with no data are left
     /// out.
     values: HashMap<crate::meat::types::AppId, f64>,
+    /// Apps whose rows are all starting instances': warming, not missing.
+    warming: HashSet<crate::meat::types::AppId>,
     /// Why the store couldn't be read, or one series couldn't be queried.
     error: Option<String>,
 }
 
+/// The instances the nodes report as still starting (#634, decision 9),
+/// as `(node, namespace, app, ordinal)`.
+///
+/// A JVM or a model warming up burns CPU before it serves anything, so
+/// counting it would make a scale-up raise the average it was meant to
+/// lower, and the autoscaler would scale again. Kubernetes' HPA sets
+/// such pods aside the same way. Only *starting* instances are left out: a
+/// ready instance that went not ready under load is exactly the load the
+/// autoscaler has to see.
+#[derive(Debug, Default)]
+struct StartingInstances(HashSet<(String, String, String, u32)>);
+
+impl StartingInstances {
+    /// The starting instances in the nodes' latest reports.
+    fn from_reports(reports: &AggregatedState) -> Self {
+        let mut starting = HashSet::new();
+        for (node, report) in &reports.reports {
+            for app in &report.running_apps {
+                if app.health_status == crate::reporting::types::ReportHealthStatus::Starting {
+                    starting.insert((
+                        node.0.clone(),
+                        app.namespace.clone(),
+                        app.app_name.clone(),
+                        app.instance_id,
+                    ));
+                }
+            }
+        }
+        Self(starting)
+    }
+
+    /// Whether a metric row's labels (`node` and `instance`) name a
+    /// starting instance.
+    fn holds(&self, labels_json: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let Ok(labels) = serde_json::from_str::<serde_json::Value>(labels_json) else {
+            return false;
+        };
+        let (Some(node), Some(instance)) = (
+            labels.get("node").and_then(|node| node.as_str()),
+            labels
+                .get("instance")
+                .and_then(|instance| instance.as_str()),
+        ) else {
+            return false;
+        };
+        crate::grill::InstanceIdentity::parse(instance).is_some_and(|identity| {
+            self.0.contains(&(
+                node.to_string(),
+                identity.namespace,
+                identity.app,
+                identity.ordinal,
+            ))
+        })
+    }
+}
+
 /// Average utilisation of each app's resource request over the app's
 /// `[autoscale] evaluation_window`, as a fraction, from the leader's rollup
-/// store, read now. See [`apps_metric_utilisation_at`].
+/// store, read now, leaving out the `starting` instances. See
+/// [`apps_metric_utilisation_at`].
 async fn apps_metric_utilisation(
     rollup_store: &tokio::sync::RwLock<crate::mayo::rollup_store::RollupStore>,
     apps: &[(
         &crate::meat::types::AppId,
         &crate::meat::autoscaler::AutoscaleConfig,
     )],
+    starting: &StartingInstances,
 ) -> MetricsReading {
     let Some(now) = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2611,11 +2679,11 @@ async fn apps_metric_utilisation(
         .map(|elapsed| elapsed.as_secs())
     else {
         return MetricsReading {
-            values: HashMap::new(),
             error: Some("the system clock is before 1970".to_string()),
+            ..MetricsReading::default()
         };
     };
-    apps_metric_utilisation_at(rollup_store, apps, now).await
+    apps_metric_utilisation_at(rollup_store, apps, now, starting).await
 }
 
 /// Average utilisation of each app's resource request over the app's
@@ -2645,6 +2713,7 @@ async fn apps_metric_utilisation_at(
         &crate::meat::autoscaler::AutoscaleConfig,
     )],
     now: u64,
+    starting: &StartingInstances,
 ) -> MetricsReading {
     let mut reading = MetricsReading::default();
     if apps.is_empty() {
@@ -2682,9 +2751,14 @@ async fn apps_metric_utilisation_at(
             .iter()
             .filter(|(_, config)| config.metric.series_name() == name)
         {
-            if let Some(value) = app_utilisation(&aggregates, app_id, config, window_start(config))
-            {
-                reading.values.insert((*app_id).clone(), value);
+            match app_utilisation(&aggregates, app_id, config, window_start(config), starting) {
+                AppReading::Value(value) => {
+                    reading.values.insert((*app_id).clone(), value);
+                }
+                AppReading::Warming => {
+                    reading.warming.insert((*app_id).clone());
+                }
+                AppReading::Nothing => {}
             }
         }
     }
@@ -2710,23 +2784,51 @@ fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
     newest_complete.saturating_sub(window.as_secs())
 }
 
-/// `app_id`'s utilisation from one series' per-minute `aggregates`, counting
-/// only the minutes at or after `start`. `None` when it has none.
+/// What one app's rows in a series' per-minute aggregates say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AppReading {
+    /// Its utilisation of its request, from the instances that aren't
+    /// starting.
+    Value(f64),
+    /// It has rows in the window, but every one is a starting instance's:
+    /// the fleet is warming, so there's nothing to scale on, and nothing
+    /// missing either (review of #2958).
+    Warming,
+    /// It has no rows in the window.
+    Nothing,
+}
+
+/// `app_id`'s reading from one series' per-minute `aggregates`, counting
+/// only the minutes at or after `start` and only instances that aren't
+/// `starting`.
 fn app_utilisation(
     aggregates: &[crate::mayo::rollup_store::ClusterAggregate],
     app_id: &crate::meat::types::AppId,
     config: &crate::meat::autoscaler::AutoscaleConfig,
     start: u64,
-) -> Option<f64> {
+    starting: &StartingInstances,
+) -> AppReading {
     let mut total = 0.0;
     let mut n = 0u64;
+    let mut warming = false;
     for agg in aggregates {
-        if agg.count > 0 && agg.timestamp >= start && aggregate_is_for_app(&agg.labels, app_id) {
-            total += agg.sum / f64::from(agg.count);
-            n += 1;
+        if agg.count == 0 || agg.timestamp < start || !aggregate_is_for_app(&agg.labels, app_id) {
+            continue;
         }
+        if starting.holds(&agg.labels) {
+            warming = true;
+            continue;
+        }
+        total += agg.sum / f64::from(agg.count);
+        n += 1;
     }
-    (n > 0).then(|| config.utilisation(total / n as f64))
+    if n > 0 {
+        AppReading::Value(config.utilisation(total / n as f64))
+    } else if warming {
+        AppReading::Warming
+    } else {
+        AppReading::Nothing
+    }
 }
 
 /// Whether a rollup aggregate's labels belong to exactly `app_id` (M26).
@@ -3104,13 +3206,7 @@ fn active_instances(
                 && instance.namespace == namespace
                 && matches!(
                     instance.state.as_str(),
-                    "pending"
-                        | "preparing"
-                        | "initialising"
-                        | "starting"
-                        | "health-wait"
-                        | "running"
-                        | "unhealthy"
+                    "pending" | "preparing" | "initialising" | "starting" | "ready" | "not-ready"
                 )
         })
         .count()
@@ -4088,8 +4184,7 @@ fn deploy_terminal_timeout(spec: &AppSpec) -> Duration {
             .map_or(Duration::ZERO, |pre_stop| pre_stop.timeout);
         stop.grace.unwrap_or_default().saturating_add(pre_stop)
     });
-    let per_replica = config
-        .health_timeout
+    let per_replica = crate::meat::deploy_types::DeployConfig::health_wait(spec)
         .saturating_add(config.drain_timeout)
         .saturating_add(stop)
         .saturating_add(crate::bun::execution_budget::CLAIM_PATIENCE);
@@ -4451,7 +4546,7 @@ mod tests {
             id: "default__hooked-0".into(),
             app_name: "hooked".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -4463,6 +4558,8 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         };
         let agent = tokio::spawn(async move {
             while let Some(command) = received.recv().await {
@@ -4860,7 +4957,7 @@ mod tests {
             id: "default__web-0".into(),
             app_name: "web".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -4872,6 +4969,8 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         };
         // The ordinals of every deploy the node was asked for.
         let deploys = Arc::new(std::sync::Mutex::new(Vec::<Vec<u32>>::new()));
@@ -5101,7 +5200,7 @@ mod tests {
                 id: format!("default__web-{ordinal}"),
                 app_name: "web".into(),
                 namespace: "default".into(),
-                state: "running".into(),
+                state: "ready".into(),
                 restart_count: 0,
                 host_port: None,
                 exit_code: None,
@@ -5113,6 +5212,8 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             })
             .collect();
         let deploys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -5700,7 +5801,7 @@ mod tests {
                             id: "default__web-0".into(),
                             app_name: "web".into(),
                             namespace: "default".into(),
-                            state: "running".into(),
+                            state: "ready".into(),
                             restart_count: 0,
                             host_port: Some(30000),
                             exit_code: None,
@@ -5712,6 +5813,8 @@ mod tests {
                             data_on_node: false,
                             sidecars: Vec::new(),
                             reason: None,
+                            health: None,
+                            runtime_state: None,
                         }]);
                     }
                     AgentCommand::SyncClusterConsumer { response, .. } => {
@@ -6329,7 +6432,7 @@ image = "busybox:latest"
             id: "default__writer-0".into(),
             app_name: "writer".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -6341,6 +6444,8 @@ image = "busybox:latest"
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         };
         let mut asked = Vec::new();
         let mut deploys = 0;
@@ -6655,7 +6760,7 @@ image = "busybox:latest"
                 id: "live-0".into(),
                 app_name: "live".into(),
                 namespace: "default".into(),
-                state: "running".into(),
+                state: "ready".into(),
                 restart_count: 0,
                 host_port: None,
                 exit_code: None,
@@ -6667,6 +6772,8 @@ image = "busybox:latest"
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             },
             crate::bun::agent::InstanceStatus {
                 id: "stopped-0".into(),
@@ -6684,6 +6791,8 @@ image = "busybox:latest"
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             },
         ];
         retain_live_assignments(&mut applied, &statuses);
@@ -6734,7 +6843,7 @@ image = "web:v1"
             id: id.into(),
             app_name: "web".into(),
             namespace: "default".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -6746,6 +6855,8 @@ image = "web:v1"
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         };
         let statuses = vec![running("web-0"), running("web-1"), running("web-g2-0")];
 
@@ -8048,7 +8159,9 @@ image = "web:v1"
         let reader = Arc::clone(&store);
         let task = tokio::spawn(async move {
             let apps: Vec<_> = apps.iter().map(|(app, config)| (app, config)).collect();
-            apps_metric_utilisation(&reader, &apps).await.values
+            apps_metric_utilisation(&reader, &apps, &StartingInstances::default())
+                .await
+                .values
         });
         gate.entered.notified().await;
         let write =
@@ -8191,7 +8304,13 @@ image = "web:v1"
             .ingest(&burner_rollup("node-1", aligned - 120));
         let config = soak_autoscale_config();
         let app = AppId::new("burner", "default");
-        let reading = apps_metric_utilisation_at(&store, &[(&app, &config)], aligned + 5).await;
+        let reading = apps_metric_utilisation_at(
+            &store,
+            &[(&app, &config)],
+            aligned + 5,
+            &StartingInstances::default(),
+        )
+        .await;
         assert!(reading.error.is_none(), "{reading:?}");
         let value = reading.values.get(&app).copied();
         assert!(
@@ -8274,8 +8393,13 @@ image = "web:v1"
         // follower's push of the minute that just ended.
         let config = soak_autoscale_config();
         let app = AppId::new("burner", "default");
-        let reading =
-            apps_metric_utilisation_at(&rollups, &[(&app, &config)], aligned + 60 + 20).await;
+        let reading = apps_metric_utilisation_at(
+            &rollups,
+            &[(&app, &config)],
+            aligned + 60 + 20,
+            &StartingInstances::default(),
+        )
+        .await;
         let value = reading.values.get(&app).copied();
         assert!(
             value.is_some_and(|v| (v - 1.0).abs() < 1e-9),
@@ -8401,13 +8525,88 @@ image = "web:v1"
         );
     }
 
+    /// #634, decision 9: a replica still starting (a JVM warming up) is
+    /// left out of the app's average, so a scale-up doesn't feed itself; a
+    /// ready one is counted, whatever its load.
+    #[test]
+    fn the_autoscaler_leaves_starting_instances_out_of_the_average() {
+        let mut reports = AggregatedState {
+            leadership_epoch: None,
+            receive_deadlines: Default::default(),
+            reports: HashMap::new(),
+            stale_nodes: Default::default(),
+            stale_since: Default::default(),
+            capabilities: HashMap::new(),
+            readiness: HashMap::new(),
+        };
+        let mut report = report(4000, 100);
+        let mut warming = running_app("default", "web", 30001, false);
+        warming.instance_id = 1;
+        report.running_apps = vec![running_app("default", "web", 30000, true), warming];
+        reports.reports.insert(NodeId::new("node-a"), report);
+        let starting = StartingInstances::from_reports(&reports);
+
+        let row = |instance: &str, cpu: f64| crate::mayo::rollup_store::ClusterAggregate {
+            timestamp: 600,
+            metric_name: "process_cpu_percent".into(),
+            labels: serde_json::json!({
+                "app": "default/web",
+                "instance": instance,
+                "node": "node-a",
+            })
+            .to_string(),
+            min: cpu,
+            max: cpu,
+            sum: cpu,
+            count: 1,
+        };
+        let rows = [row("default__web-0", 10.0), row("default__web-1", 90.0)];
+        let spec = crate::config::app::AutoscaleSpec {
+            metric: "cpu".to_string(),
+            target: "50%".to_string(),
+            min: 1,
+            max: 5,
+            evaluation_window: None,
+            cooldown: None,
+            scale_down_threshold: None,
+        };
+        let cpu = Some(crate::config::types::ResourceRange {
+            request: 100,
+            limit: 100,
+        });
+        let config = crate::meat::autoscaler::AutoscaleConfig::from_spec(&spec, cpu, None).unwrap();
+        let app = AppId::new("web", "default");
+        let with = app_utilisation(&rows, &app, &config, 0, &StartingInstances::default());
+        let without = app_utilisation(&rows, &app, &config, 0, &starting);
+        let (AppReading::Value(with), AppReading::Value(without)) = (with, without) else {
+            panic!("{with:?} {without:?}");
+        };
+        assert!(without < with, "{with} {without}");
+        assert_eq!(
+            AppReading::Value(without),
+            app_utilisation(&rows[..1], &app, &config, 0, &StartingInstances::default())
+        );
+
+        // Review of #2958: a fleet that's all still starting has metrics,
+        // only none the autoscaler counts. That's warming, not a gap: the
+        // leader mustn't warn that it can't see the app's usage.
+        assert_eq!(
+            app_utilisation(&rows[1..], &app, &config, 0, &starting),
+            AppReading::Warming
+        );
+        assert_eq!(
+            app_utilisation(&[], &app, &config, 0, &starting),
+            AppReading::Nothing
+        );
+    }
+
     /// One app's utilisation, read the way the autoscaler reads them all.
     async fn one_app_utilisation(
         store: &tokio::sync::RwLock<crate::mayo::rollup_store::RollupStore>,
         config: &crate::meat::autoscaler::AutoscaleConfig,
         app_id: &AppId,
     ) -> Option<f64> {
-        apps_metric_utilisation(store, &[(app_id, config)])
+        apps_metric_utilisation(store, &[(app_id, config)], &StartingInstances::default())
             .await
             .values
             .get(app_id)

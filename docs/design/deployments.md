@@ -49,7 +49,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 When an App's image changes (via `git push` through Lettuce or `relish deploy` via CLI), Reliaburger performs a rolling deployment. The system replaces instances one at a time (or in batches governed by `max_surge`), ensuring that at every step in the process, at least the configured number of healthy replicas are serving traffic. The sequence for each instance is:
 
 1. Start a new instance with the new image version on the target node (using a new dynamically allocated host port).
-2. Wait for the health check to pass within `health_timeout`.
+2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` (300 s by default; 60 s for an app with no check, which waits only for its process) (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
 3. Add the new instance to Wrapper's routing pool and Onion's service map.
 4. Remove the old instance from Wrapper's routing pool and Onion's service map.
 5. Wait for in-flight requests to drain (up to `drain_timeout`).
@@ -1326,7 +1326,7 @@ health_timeout = "60s"
 | `strategy` | `"rolling"` or `"blue-green"` | `"rolling"` | Deploy strategy |
 | `max_surge` | integer | `1` | Maximum extra instances during rolling update. Higher values trade resources for speed. An app with a managed volume always rolls with `max_surge = 0` (and `max_unavailable` at least 1, blue-green included), since old and new instances would share the volume. So does a host app (`exec` or `script`) with a `port`, since it listens on that port on the node itself and a replacement beside the old instance couldn't bind it (#2599). |
 | `drain_timeout` | duration string | `"30s"` | How long to wait for in-flight connections to complete before force-stopping |
-| `health_timeout` | duration string | `"60s"` | How long to wait for a new instance's health check endpoint to return success |
+| `health_timeout` | duration string | the app's `startup_timeout` (`"60s"` with no check) | How long to wait for a new instance to become ready |
 | `auto_rollback` | boolean | `true` | `true`: actively revert all upgraded instances on failure. `false`: halt and leave the mixed old/new state for the operator to decide. |
 | `autoscale.metric` | `"cpu"` or `"memory"` | (none) | Metric to scale on. Autoscaling is disabled if this section is absent. Any other value fails validation; `"memory"` also requires a `memory` request. |
 | `autoscale.target` | string (`"70%"` or `"0.7"`) | (required if autoscale set) | Target utilisation of the per-replica request (of one core for CPU with no request) |

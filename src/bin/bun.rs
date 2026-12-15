@@ -1956,6 +1956,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     if let Some((membership_rx, metrics_rx, aggregated_rx, directory_rx, roster_rx)) = orchestration
     {
         upgrade_membership_rx = Some(membership_rx.clone());
+        // The autoscaler leaves starting instances out of its averages
+        // (#634), and the reports say which they are.
+        let autoscaler_reports = aggregated_rx.clone();
         if let Some(council) = &api_council {
             capacity_admission = Some(reliaburger::cluster::orchestrate::spawn_leader_scheduler(
                 Arc::clone(council),
@@ -1978,6 +1981,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 reliaburger::cluster::orchestrate::spawn_autoscaler(
                     Arc::clone(council),
                     Arc::clone(rollup_store),
+                    autoscaler_reports.clone(),
                     std::time::Duration::from_secs(30),
                     Some(Arc::clone(&event_store)),
                     shutdown.clone(),

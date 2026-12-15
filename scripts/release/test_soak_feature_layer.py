@@ -660,7 +660,7 @@ class FeatureWant(unittest.TestCase):
             log.touch()
             clock = Path(directory) / "clock"
             clock.write_text("1000\n")
-            instances = [dict(app_name=app, state="running", node="n") for app, count in running.items()
+            instances = [dict(app_name=app, state="ready", node="n") for app, count in running.items()
                          for _ in range(count)]
             (Path(directory) / "instances.json").write_text(json.dumps(instances))
             names = " ".join(features)

@@ -601,9 +601,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
         Ok(())
     }
 
-    /// Refuse a host app whose image-less init container or pre-stop command
-    /// runs a binary the allowlist doesn't name. Both run on the host, like
-    /// their app (#935, #1121), so the same deny-by-default rule applies.
+    /// Refuse a host app whose image-less init container, pre-stop command
+    /// or exec health check runs a binary the allowlist doesn't name. All
+    /// run on the host, like their app (#935, #1121, #634), so the same
+    /// deny-by-default rule applies.
     fn admit_host_inits(&self, app_name: &str, spec: &AppSpec) -> Result<(), BunError> {
         for binary in crate::meat::filter::host_init_binaries(spec) {
             self.process_manager
@@ -620,6 +621,16 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 .map_err(|e| BunError::DeployFailed {
                     app_name: app_name.to_string(),
                     reason: format!("pre_stop rejected: {e}"),
+                })?;
+        }
+        // So does its exec health check: the probe has the same exposure
+        // as the workload it checks (#634, decision 8).
+        if let Some(binary) = crate::meat::filter::host_health_binary(spec) {
+            self.process_manager
+                .prepare_exec(binary)
+                .map_err(|e| BunError::DeployFailed {
+                    app_name: app_name.to_string(),
+                    reason: format!("exec health check rejected: {e}"),
                 })?;
         }
         Ok(())
@@ -1077,6 +1088,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 })?;
 
         instance.health_counters.last_probe_error = None;
+        instance.health_counters.last_failure = crate::bun::health::failure_words(
+            status,
+            instance.health_counters.last_probe_output.as_deref(),
+        );
         // Update counters
         if status.is_healthy() {
             instance.health_counters.record_healthy();
@@ -1104,6 +1119,9 @@ impl<G: Grill> WorkloadSupervisor<G> {
         );
         if let Some(new_state) = transition {
             instance.state = instance.state.transition_to(new_state)?;
+            if new_state == ContainerState::Unhealthy {
+                instance.health_counters.record_withdrawal(now);
+            }
         }
         instance.health_counters.advance_clocks(instance.state, now);
 
@@ -3014,6 +3032,51 @@ mod tests {
             &host("image = 'migrate:v2'\ncommand = ['/usr/bin/migrate']"),
         )
         .unwrap();
+    }
+
+    /// #634, decision 8: a host app's exec health check runs on the host,
+    /// so its binary needs the allowlist as the app's does. A container's
+    /// runs in its image and needs no entry.
+    #[test]
+    fn a_host_apps_exec_health_check_is_refused_when_its_binary_isnt_allowlisted() {
+        let root = tempfile::tempdir().unwrap();
+        let image = MockGrill::new();
+        image.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        let runtime = crate::grill::mixed::MixedGrill::new(
+            image,
+            MockGrill::new(),
+            root.path().join("routes"),
+        );
+        let sup = WorkloadSupervisor::with_process_config(
+            runtime,
+            PortAllocator::new(30000, 31000),
+            crate::config::process_workloads::ProcessWorkloadsConfig {
+                allowed_binaries: vec!["/bin/sh".into()],
+                mount_isolation: false,
+            },
+        );
+        let app = |source: &str, command: &str| {
+            crate::config::Config::parse(&format!(
+                "[app.db]\n{source}\n[app.db.health]\nprotocol = 'exec'\ncommand = {command}"
+            ))
+            .unwrap()
+            .app
+            .remove("db")
+            .unwrap()
+        };
+
+        let error = sup
+            .admit_app("db", &app("exec='/bin/sh'", "['/usr/bin/pg_isready']"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("exec health check") && error.contains("/usr/bin/pg_isready"),
+            "{error}"
+        );
+        sup.admit_app("db", &app("exec='/bin/sh'", "['/bin/sh', '-c', 'true']"))
+            .unwrap();
+        sup.admit_app("db", &app("image='postgres:17'", "['/usr/bin/pg_isready']"))
+            .unwrap();
     }
 
     #[test]

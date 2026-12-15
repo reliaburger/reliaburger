@@ -20,7 +20,7 @@ async fn unhealthy_app_is_restarted(ctx: TestContext) -> Result<(), String> {
         let restarted = instances.iter().any(|i| i.restart_count >= 1);
         let live = instances
             .iter()
-            .any(|i| matches!(i.state.as_str(), "running" | "health-wait" | "unhealthy"));
+            .any(|i| matches!(i.state.as_str(), "ready" | "starting" | "not-ready"));
         // Both: the count rose AND something is genuinely re-created and
         // driving, never stuck in `preparing` (the H1 failure mode).
         restarted && live
@@ -38,7 +38,7 @@ async fn a_failing_check_withdraws_without_a_restart(ctx: TestContext) -> Result
         .replace("restart_after = 3\n", "restart = false\n");
     ctx.apply(&spec).await?;
     ctx.wait_for_cluster(app, "not ready", |instances| {
-        instances.iter().any(|i| i.state == "unhealthy")
+        instances.iter().any(|i| i.state == "not-ready")
     })
     .await?;
     // Well past the 3 s every other testapp case restarts after.
@@ -47,7 +47,7 @@ async fn a_failing_check_withdraws_without_a_restart(ctx: TestContext) -> Result
     if instances.iter().any(|i| i.restart_count > 0) {
         return Err("a check with restart = false restarted its instance".to_string());
     }
-    if !instances.iter().any(|i| i.state == "unhealthy") {
+    if !instances.iter().any(|i| i.state == "not-ready") {
         return Err(format!("the instance left not ready: {instances:?}"));
     }
     Ok(())
@@ -61,7 +61,7 @@ async fn hanging_health_check_marks_instance_unhealthy(ctx: TestContext) -> Resu
     ctx.wait_for_cluster(app, "unhealthy, failed, or restarted", |instances| {
         instances
             .iter()
-            .any(|i| matches!(i.state.as_str(), "unhealthy" | "failed") || i.restart_count >= 1)
+            .any(|i| matches!(i.state.as_str(), "not-ready" | "failed") || i.restart_count >= 1)
     })
     .await?;
     ctx.client
@@ -85,7 +85,7 @@ async fn slow_but_within_timeout_app_stays_running(ctx: TestContext) -> Result<(
     if instances.iter().any(|i| i.restart_count > 0) {
         return Err("a slow-but-within-timeout app flapped (restarted)".to_string());
     }
-    if !instances.iter().any(|i| i.state == "running") {
+    if !instances.iter().any(|i| i.is_ready()) {
         return Err("slow app is not running".to_string());
     }
     Ok(())

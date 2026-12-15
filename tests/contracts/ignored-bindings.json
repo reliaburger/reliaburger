@@ -115,6 +115,18 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_an_exec_health_check_follows_the_redis_server",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_an_exec_health_check_follows_the_redis_server"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_hanging_exec_health_check_leaves_no_process_in_the_container"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_local_user_cannot_reach_a_containers_set_id_files",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_local_user_cannot_reach_a_containers_set_id_files"
@@ -364,6 +376,18 @@
     "function": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
     "binary": "reliaburger::cluster_failover",
     "test": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_blue_green_whose_green_is_never_ready_never_takes_traffic"
   },
   {
     "source": "tests/cluster_failover.rs",

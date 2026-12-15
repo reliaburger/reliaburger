@@ -111,6 +111,7 @@ cpu = "50m-200m"
 [app.hello.health]
 path = "/"
 protocol = "http"
+restart = false
 
 [app.hello.env]
 GREETING = "hello"
@@ -119,7 +120,7 @@ LOG_LEVEL = "info"
 [app.hello.ingress]
 host = "hello.localhost"
 path = "/"</code></pre></div>
-<p>The readiness probe became the health check. Memory comes out in bytes; <code>"16Mi-64Mi"</code> means the same, if you'd rather keep the file tidy.</p>
+<p>The readiness probe became the health check, with <code>restart = false</code>: Kubernetes never restarts a pod for failing readiness alone, so neither does the import. Memory comes out in bytes; <code>"16Mi-64Mi"</code> means the same, if you'd rather keep the file tidy.</p>
 <div class="terminal"><div class="terminal-heading">OUTPUT <span>relish lint hello.toml</span></div><pre><code class="language-text">config valid: 1 app(s), 0 job(s)</code></pre></div>
       </section>
       <section id="run"><h2>Run it <a class="permalink" href="#run" aria-label="Link to running it">#</a></h2>

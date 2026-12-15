@@ -365,7 +365,7 @@ impl TestContext {
                 if instances.iter().any(|instance| {
                     instance.app_name == app
                         && instance.namespace == self.namespace
-                        && instance.state == "running"
+                        && instance.is_ready()
                 }) {
                     return Ok((node, client));
                 }
@@ -590,9 +590,7 @@ impl TestContext {
         self.wait_for(
             app,
             &format!("{replicas} running replica(s)"),
-            |instances| {
-                instances.iter().filter(|i| i.state == "running").count() as u32 >= replicas
-            },
+            |instances| instances.iter().filter(|i| i.is_ready()).count() as u32 >= replicas,
         )
         .await
     }
@@ -828,9 +826,7 @@ impl TestContext {
         self.wait_for_cluster(
             app,
             &format!("{replicas} running replica(s)"),
-            |instances| {
-                instances.iter().filter(|i| i.state == "running").count() as u32 >= replicas
-            },
+            |instances| instances.iter().filter(|i| i.is_ready()).count() as u32 >= replicas,
         )
         .await
     }
@@ -1898,7 +1894,7 @@ mod tests {
                     get(|| async {
                         axum::Json(serde_json::json!([
                             {"id":"web-0", "app_name":"web", "namespace":"rbtest-nodes-00",
-                             "state":"running", "restart_count":0, "host_port":null, "pid":null}
+                             "state":"ready", "restart_count":0, "host_port":null, "pid":null}
                         ]))
                     }),
                 );
@@ -2060,7 +2056,7 @@ mod tests {
     fn exec_router(namespace: &str, exec: axum::routing::MethodRouter) -> axum::Router {
         let instances = serde_json::json!([{
             "id": "web-0", "app_name": "web", "namespace": namespace,
-            "state": "running", "restart_count": 0, "host_port": null, "pid": null
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": null
         }]);
         axum::Router::new()
             .route(
@@ -2117,7 +2113,7 @@ mod tests {
         let counted = reads.clone();
         let instances = serde_json::json!([{
             "id": "web-0", "app_name": "web", "namespace": "rbtest-wait",
-            "state": "running", "restart_count": 0, "host_port": null, "pid": null
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": null
         }]);
         let router = axum::Router::new()
             .route(

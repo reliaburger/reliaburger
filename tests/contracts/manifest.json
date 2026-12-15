@@ -4478,6 +4478,32 @@
           ]
         },
         {
+          "id": "issue-634-runc_an_exec_health_check_follows_the_redis_server",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_an_exec_health_check_follows_the_redis_server",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/bun/probe.rs",
+            "src/grill/process_owner/exec.rs"
+          ]
+        },
+        {
+          "id": "issue-634-runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/bun/probe.rs",
+            "src/grill/process_owner/exec.rs"
+          ]
+        },
+        {
           "id": "issue-2420-runc_a_hostname_change_leaves_live_containers_under_control",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_hostname_change_leaves_live_containers_under_control",
@@ -9441,6 +9467,46 @@
       ],
       "boundaries": [
         "The in-process cluster runs without durable discovery, so it never fences an execution; the order against the leader's fence is pinned by the agent tests in src/bun/agent/tests/cutover.rs, not by this case."
+      ]
+    },
+    {
+      "id": "issue-634-readiness-withdraws-without-a-restart",
+      "issue": 634,
+      "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with each new spec written straight to the council and a tcp check against a listener the test opens and closes"
+      ],
+      "cases": [
+        {
+          "id": "issue-634-a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/bun/agent/health_checks.rs"
+          ]
+        },
+        {
+          "id": "issue-634-a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/bun/agent/deploy_worker.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A not-ready instance is restarted only after restart_after; the cases keep it shorter than that."
+      ],
+      "boundaries": [
+        "Routing is judged by each node's service view, which Onion and the ingress install; no request is sent through the ingress here."
       ]
     },
     {

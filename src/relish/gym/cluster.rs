@@ -45,7 +45,7 @@ pub struct Instance {
     pub node: String,
     /// Its id.
     pub id: String,
-    /// Its state, lowercase (`running`, `pending`...).
+    /// Its state, lowercase (`ready`, `pending`...).
     pub state: String,
 }
 

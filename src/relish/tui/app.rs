@@ -267,6 +267,8 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             },
         });
         app.update(Msg::Data(DataUpdate::Status(Err(

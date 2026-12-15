@@ -1245,6 +1245,16 @@ is that it's accepted while it's valid, refused after the retirement, and that t
 stops serving the old key on time. Rotating the root itself (#362) and the Ingress CA,
 whose finalise waits 90 days, stay out of the gate.
 
+### Withdrawn, but not restarted
+
+The health lifecycle (chapter 1, "Withdraw early, restart late") changed what a failing check does, and a gate that only watched for restarts couldn't tell the new behaviour from a broken one. So it got a lane of its own, `features/health.*` and `soak_features/health.py`, built from the same three hooks as the kitchen.
+
+Three apps run on every node, small enough to fit what the admission budget below had left (8 MiB a node, so their requests are 2 to 4 MiB): a Redis with a `tcp` check, a BusyBox "database" that only listens 20 seconds after it starts, with an `exec` check and a two-minute `startup_timeout`, and a BusyBox web server whose HTTP check reads a file. Each cycle's slot takes one node's flip instance, deletes the file through that node's own `/v1/exec`, and times three things: when the node calls it `unhealthy`, when no node's `/v1/resolve` still routes to it, and, after the file is back, when every node routes to it again. Its restart count before and after goes on the same line. The flip's `restart_after` is ten minutes, well past the slot's waits, so a restart there is a bug, not a timing.
+
+The checker adds two things the flips can't show. The slow starter must never be given up, or seen starting past its window, outside a fault window: under the old rules its 20 s of refused connections cost a probe count that a slow node could stretch past the grace. And at every check `ps` inside each `soak-health-db` must show at most one `wget`, the probe in flight: two would be one its timeout didn't kill, which is the leak the runc tests in chapter 1 look for on one machine and this looks for over eight hours.
+
+The ingress half of the plan's lane (a host prober that proves no request reached a not-ready instance) isn't here yet; `/v1/resolve` on every node is the routing those requests would follow, and it's what the flips check.
+
 ### The third fast pass: the budget nobody added up
 
 The features' third fast tier ran on 6 December 2026, and its first ten-minute cycle took

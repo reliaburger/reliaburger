@@ -451,6 +451,8 @@ means, the numbers that decide it and the line of code that does (see
 | `policy-audit` | warning | A committed app or job breaks an audit policy |
 | `crashloop` | critical | An app restarted 3 times in 15 minutes |
 | `no-backends` | critical | A service has no healthy backend |
+| `never-ready` | warning | A node gave an instance up: it never passed its health check within its `startup_timeout` |
+| `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |
 | `launch-failed` | critical | The runtime refused to launch an app |
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
@@ -533,6 +535,9 @@ have no node.
 | `restart.never_healthy` | The instance never passed its health check within its `startup_timeout` (in the evidence as `startup_timeout_seconds`), so the node stopped it and marked it failed instead of restarting it. When the node couldn't run the probe at all, `probe_error` says why |
 | `restart.identity_missing` | The instance never passed its health check within its `startup_timeout` while it still had no workload identity, so the node restarted it instead of failing it |
 | `restart.sidecar_exited` | A sidecar exited and was restarted on its own |
+| `health.not_ready` | A ready instance failed `threshold` health probes in a row, so the node withdrew it from traffic. It keeps running; it's restarted only if it stays not ready for `restart_after` |
+| `health.ready` | A not-ready instance passed `threshold_healthy` probes in a row, so the node put it back in service without a restart |
+| `health.flapping` | An instance was withdrawn 4 times in an hour without a restart. The node records the first three withdrawals and returns of each hour and this one, then stops, so a flapping app can't flood the event log; `relish wtf` raises `health-flapping` |
 | `deploy.refused.policy` | An enforcing policy denied the apply |
 | `deploy.refused.owner` | The apply named an owner the caller can't speak for |
 | `deploy.refused.council` | The council refused the write: a lease, an owner elsewhere, a quota |

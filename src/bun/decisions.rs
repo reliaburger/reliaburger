@@ -39,6 +39,9 @@ pub enum DecisionKind {
     Restart,
     /// Why the cluster refused a deploy.
     Refusal,
+    /// Why a node withdrew an instance from service or put it back,
+    /// without restarting it (#634).
+    Health,
 }
 
 /// One rule a decision can name.
@@ -236,6 +239,10 @@ pub const RULES: &[DecisionRule] = &[
                 "probe_error",
                 "why the last probe couldn't run on the node, when it couldn't",
             ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
             ("interval_seconds", "seconds between probes"),
             (
                 "not_ready_seconds",
@@ -274,10 +281,108 @@ pub const RULES: &[DecisionRule] = &[
                 "probe_error",
                 "why the last probe couldn't run on the node, when it couldn't",
             ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
             ("interval_seconds", "the time between probes"),
             (
                 "startup_timeout_seconds",
                 "seconds it had to pass its first check (`startup_timeout`)",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "health.not_ready",
+        kind: DecisionKind::Health,
+        meaning: "a ready instance failed its health check `threshold` times in a row, so the \
+                  node withdrew it from service; it keeps running, and is restarted only if it \
+                  stays not ready for `restart_after`",
+        evidence: &[
+            ("instance", "the instance"),
+            ("consecutive_failures", "failed probes in a row"),
+            (
+                "threshold",
+                "failed probes in a row that withdraw it (`threshold_unhealthy`)",
+            ),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
+            ("interval_seconds", "seconds between probes"),
+            (
+                "withdrawals_last_hour",
+                "times it was withdrawn in the last hour without a restart",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "health.ready",
+        kind: DecisionKind::Health,
+        meaning: "a not-ready instance passed its health check `threshold_healthy` times in a \
+                  row, so the node put it back in service without restarting it",
+        evidence: &[
+            ("instance", "the instance"),
+            ("consecutive_failures", "failed probes in a row"),
+            (
+                "threshold",
+                "failed probes in a row that withdraw it (`threshold_unhealthy`)",
+            ),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
+            ("interval_seconds", "seconds between probes"),
+            (
+                "withdrawals_last_hour",
+                "times it was withdrawn in the last hour without a restart",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "health.flapping",
+        kind: DecisionKind::Health,
+        meaning: "an instance was withdrawn from service four times in an hour without a \
+                  restart, so the node stops recording each withdrawal this hour",
+        evidence: &[
+            ("instance", "the instance"),
+            ("consecutive_failures", "failed probes in a row"),
+            (
+                "threshold",
+                "failed probes in a row that withdraw it (`threshold_unhealthy`)",
+            ),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
+            ("interval_seconds", "seconds between probes"),
+            (
+                "withdrawals_last_hour",
+                "times it was withdrawn in the last hour without a restart",
             ),
         ],
     },
@@ -446,6 +551,7 @@ mod tests {
                 DecisionKind::Placement => "placement.",
                 DecisionKind::Restart => "restart.",
                 DecisionKind::Refusal => "deploy.refused.",
+                DecisionKind::Health => "health.",
             };
             assert!(rule.id.starts_with(prefix), "{}", rule.id);
             assert!(!rule.evidence.is_empty(), "{} has no evidence", rule.id);

@@ -286,7 +286,9 @@ on every node:
 | `node` | The node it runs on |
 | `id` | The instance |
 | `app_name`, `namespace` | Its app |
-| `state` | `pending`, `preparing`, `initialising`, `starting`, `health-wait`, `running`, `unhealthy`, `stopping`, `stopped` or `failed`. `running` means it passes its health check |
+| `state` | `pending`, `preparing`, `initialising`, `starting`, `ready`, `not-ready`, `stopping`, `stopped` or `failed`. `ready` means it runs and passes its health check, so it takes traffic; `not-ready` means it runs but fails it, withdrawn from traffic |
+| `runtime_state` | The runtime's own word, for debugging: `health-wait`, `running` and `unhealthy` where `state` says `starting`, `ready` and `not-ready` |
+| `health` | For an instance with a health check in one of the three health phases: `phase` (the same word as `state`), `for_seconds` and `limit_seconds` (how long it's been starting or not ready, against its `startup_timeout` or `restart_after`), `probe`, `last_failure` (`refused`, `timed out`, `exited 2`) and `withdrawals_last_hour` |
 | `restart_count` | How often it restarted |
 | `host_port`, `pid` | Its published port and process, or `null` |
 | `exit_code`, `reason` | Present for a stopped or failed instance, when known |

@@ -2917,7 +2917,8 @@ async fn main() -> ExitCode {
             Err(error) => Err(error),
             Ok(source) if wait => {
                 use reliaburger::relish::apply_wait;
-                let timeout = timeout.unwrap_or(apply_wait::DEFAULT_TIMEOUT);
+                // Without --timeout the wait outlives the slowest app's
+                // rollout (apply_wait::default_timeout).
                 // Like `status`: a failure exits 3, 4 or 5, never 1, which
                 // means "applied, not ready in time".
                 return match apply_wait::run(&source, cli.output, break_lease, timeout).await {

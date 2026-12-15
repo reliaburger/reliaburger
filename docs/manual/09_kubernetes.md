@@ -49,7 +49,7 @@ and isn't applied.
 From the pod template it takes the first container's image, `command`, `args`,
 `workingDir`, plain `env` values, CPU and memory requests and limits,
 `nodeSelector` (as `placement.required`), init containers, `runAsUser` and
-`runAsGroup`, and an `httpGet` readiness probe as the health check. An init
+`runAsGroup`, and its probes as the health check (see "Probes" below). An init
 container brings its image, `command`, `args` (added to the end of `command`)
 and environment, read the way the app's is: plain `env` values come across, a
 ConfigMap in the input is flattened, and a `valueFrom` or a Secret in `envFrom`
@@ -115,8 +115,6 @@ sentence on what to do instead:
   each node (see `images-and-volumes`);
 - `hostNetwork`, `hostPID`, `hostIPC` and a port's `hostPort`: an app always
   runs in its own namespaces;
-- `startupProbe`: the warning gives the `[health] initial_delay` that allows
-  the same start-up time (`failureThreshold` times `periodSeconds`);
 - `readOnlyRootFilesystem`, `allowPrivilegeEscalation`, `runAsNonRoot` and
   `seccompProfile`: every container runs in its own user namespace with
   Docker's default capabilities, Docker's default seccomp filter and
@@ -131,6 +129,19 @@ sentence on what to do instead:
 - a sidecar's probes, `securityContext`, ports and everything else a sidecar
   doesn't carry.
 
+Probes fold into Reliaburger's one `[health]` check, which decides
+startup, readiness and restart:
+
+| Kubernetes | Reliaburger |
+|---|---|
+| `readinessProbe` (`httpGet`, `tcpSocket` or `exec`) | the check: `protocol` `http`/`https`, `tcp` or `exec`, with `periodSeconds` as `interval`, `timeoutSeconds`, `failureThreshold` as `threshold_unhealthy` and `successThreshold` as `threshold_healthy` |
+| no `livenessProbe` | `restart = false`: as in Kubernetes, failing the check only withdraws the instance |
+| a `livenessProbe` on the same handler | `restart_after` = its `failureThreshold` × `periodSeconds`, less the `threshold_unhealthy` intervals Reliaburger takes to withdraw the instance first (at least one interval), so the restart comes when Kubernetes' would |
+| a `livenessProbe` on another handler | dropped with a warning: Reliaburger restarts on the readiness check |
+| only a `livenessProbe` | the check, with a warning that it now also decides traffic, and `restart_after` worked out the same way |
+| `startupProbe` | `startup_timeout` = `initialDelaySeconds` + `failureThreshold` × `periodSeconds` |
+| `exec` with `periodSeconds` under 5 | `interval = 5`, with a warning: exec checks run at most every five seconds |
+
 The rest of the usual ones:
 
 - a job's extra containers: a job runs only the first;
@@ -140,7 +151,8 @@ The rest of the usual ones:
   allowed_host_paths` entry on every node that runs it (see
   `images-and-volumes`);
 - `tolerations`, `affinity` and `topologySpreadConstraints`;
-- `livenessProbe`, and `exec`, `tcpSocket` or gRPC readiness probes;
+- a gRPC probe: run `grpc_health_probe` as an exec check instead;
+- a `livenessProbe` on another handler than the `readinessProbe`;
 - `lifecycle.postStart`, a `sleep`, `httpGet` or `tcpSocket` preStop (a node
   already withdraws and drains an instance before it signals it), and a
   `stopSignal` Reliaburger doesn't accept, such as `SIGKILL`;
@@ -285,7 +297,8 @@ The report drops `expose 33060`, because an app has one port.
 | `ports`, `expose` | `port`: the first TCP container port |
 | a named or anonymous volume | `[[app.NAME.volumes]]` with a managed directory |
 | a bind mount | `[[app.NAME.volumes]]` with `source`, made absolute against the Compose file's directory |
-| a `healthcheck` that runs `curl` or `wget` on a local URL | `[app.NAME.health]`, with `interval`, `timeout`, `retries` and `start_period` |
+| a `healthcheck` that runs `curl` or `wget` on a local URL | `[app.NAME.health]` probing that URL over HTTP, with `interval`, `timeout`, `retries` and `start_period` |
+| any other `healthcheck` (`pg_isready`, `redis-cli ping`) | an `exec` check running the same command in the container: `CMD` as written, `CMD-SHELL` or a string through `/bin/sh -c` |
 | `deploy.replicas`, `scale` | `replicas` |
 | `deploy.mode: global` | `replicas = "*"` |
 | `working_dir` | `working_dir` |
@@ -318,10 +331,14 @@ The approximations, each a line in the report:
 - `:ro` and `read_only`: Reliaburger mounts volumes read-write;
 - an env file: its values are now plain text in the TOML, so encrypt the
   secrets with `relish secret encrypt`;
-- a health check: the node probes the URL over HTTP from outside the
-  container, instead of running `curl` inside it. Compose probes every 30
-  seconds by default, so the importer writes `interval = 30` when the file
-  gives none;
+- a health check: a `curl` or `wget` of a local URL becomes an HTTP probe
+  from the node, which is cheaper than a process; anything else runs in the
+  container as an exec check, at least every 5 seconds. Compose probes
+  every 30 seconds by default, so the importer writes `interval = 30` when
+  the file gives none. Compose never restarts a container for failing its
+  check, so the import sets `restart = false`: it's withdrawn while it fails.
+  `start_period`, in which Compose doesn't count failures, becomes
+  `startup_timeout`, plus the `retries` intervals Compose allows after it;
 - `restart: "no"` and `on-failure`: Reliaburger restarts an app whenever it
   exits, so a one-shot task belongs in a `[job.NAME]`;
 - a `container_name` other than the service's name;
@@ -336,8 +353,6 @@ And what's dropped, each by name and with what to do instead:
   Reliaburger starts apps independently, routes to a dependency only once
   its health check passes, and restarts a dependent that exits, so the
   dependent must retry until the dependency answers;
-- a health check that runs anything else (`pg_isready`, `redis-cli ping`):
-  Reliaburger health checks are HTTP probes;
 - networks other than `default`, and `network_mode`: every app in a
   namespace reaches every other, and namespaces with `allow_from` separate
   them;

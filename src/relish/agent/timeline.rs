@@ -643,7 +643,8 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
 fn explain_step(entry: &TimelineEntry) -> Option<NextStep> {
     let rule = entry.rule.as_deref()?;
     let flag = match crate::bun::decisions::rule(rule)?.kind {
-        crate::bun::decisions::DecisionKind::Restart => {
+        crate::bun::decisions::DecisionKind::Restart
+        | crate::bun::decisions::DecisionKind::Health => {
             format!(
                 "--restart {}",
                 super::shell_quote(entry.details.get("instance")?)

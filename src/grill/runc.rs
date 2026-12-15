@@ -2793,6 +2793,151 @@ mod tests {
         assert!(result.output.starts_with("a\na\n"));
     }
 
+    /// An exec health check of `command` with a `timeout`, as `[health]`
+    /// with `protocol = "exec"` resolves to.
+    fn exec_check(
+        command: &[&str],
+        timeout: std::time::Duration,
+    ) -> crate::bun::health::HealthCheckConfig {
+        crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: command.iter().map(|word| word.to_string()).collect(),
+            },
+            interval: std::time::Duration::from_secs(10),
+            timeout,
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: std::time::Duration::ZERO,
+            startup_timeout: std::time::Duration::from_secs(300),
+            restart_after: Some(std::time::Duration::from_secs(60)),
+        }
+    }
+
+    /// Run `config` once against `id` through `grill`.
+    async fn exec_probe(
+        grill: &RuncGrill,
+        id: &InstanceId,
+        config: &crate::bun::health::HealthCheckConfig,
+    ) -> crate::bun::probe::ProbeReport {
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill,
+            instance: id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+            slot_patience: std::time::Duration::from_secs(60),
+        };
+        crate::bun::probe::probe_instance(config, &target)
+            .await
+            .unwrap()
+    }
+
+    /// #634: `redis-cli ping` as an exec health check passes while the
+    /// server answers and fails once it has gone, with what redis-cli said.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_an_exec_health_check_follows_the_redis_server() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__redis-probe-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        // The server runs beside a sleep, so shutting it down leaves the
+        // container running and the check able to fail.
+        let (grill, spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{REDIS_IMAGE}\"\n\
+                 command = [\"/bin/sh\", \"-c\", \"redis-server --save '' --appendonly no & exec sleep 3635\"]\n"
+            ),
+        );
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let ping = exec_check(&["redis-cli", "ping"], std::time::Duration::from_secs(5));
+        let mut passed = None;
+        for _ in 0..50 {
+            let report = exec_probe(&grill, &id, &ping).await;
+            if report.status == crate::bun::health::HealthStatus::Healthy {
+                passed = Some(report);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let shutdown = grill
+            .exec(
+                &id,
+                &["redis-cli".into(), "shutdown".into(), "nosave".into()],
+            )
+            .await;
+        let mut failed = None;
+        for _ in 0..50 {
+            let report = exec_probe(&grill, &id, &ping).await;
+            if report.status != crate::bun::health::HealthStatus::Healthy {
+                failed = Some(report);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        grill.kill(&id).await.unwrap();
+
+        let passed = passed.expect("redis-cli ping never passed");
+        assert_eq!(passed.output.as_deref(), Some("exited 0: PONG"));
+        shutdown.unwrap();
+        let failed = failed.expect("redis-cli ping still passed after the server shut down");
+        assert_eq!(failed.status, crate::bun::health::HealthStatus::Unhealthy);
+        assert!(
+            failed
+                .output
+                .as_deref()
+                .is_some_and(|said| said.starts_with("exited 1")),
+            "{failed:?}"
+        );
+    }
+
+    /// #634: an exec health check that hangs inside a container fails at
+    /// its timeout, and the hung command is killed in the container too:
+    /// `runc exec` runs it in a session of its own, which the exec helper's
+    /// cancellation reaches (#710), so no probe process is left behind.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_hanging_exec_health_check_leaves_no_process_in_the_container() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__hung-probe-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (grill, spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!("image = \"{ALPINE_IMAGE}\"\ncommand = [\"sleep\", \"3636\"]\n"),
+        );
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        // A marker no other process on the host has in its command line.
+        let hang = exec_check(&["sleep", "3637"], std::time::Duration::from_secs(1));
+        let report = exec_probe(&grill, &id, &hang).await;
+        let probe_alive = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+                .any(|cmdline| cmdline == b"sleep\x003637\x00")
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut alive = probe_alive();
+        while alive && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            alive = probe_alive();
+        }
+        grill.kill(&id).await.unwrap();
+
+        assert_eq!(report.status, crate::bun::health::HealthStatus::Timeout);
+        assert!(!alive, "the hung probe's `sleep 3637` outlived its timeout");
+    }
+
     /// #2412: a set-uid file a container writes, and the unpacked image it
     /// runs from, are out of reach of an unprivileged local user, while the
     /// container itself still starts from both a writable and a read-only

@@ -9139,7 +9139,7 @@ async fn cluster_status_refuses_to_report_success_when_a_member_is_unreachable()
 async fn namespace_scoped_token_sees_only_its_namespace_in_status() {
     let status = |id: &str, namespace: &str| -> InstanceStatus {
         serde_json::from_value(serde_json::json!({
-            "id": id, "app_name": "web", "namespace": namespace, "state": "running",
+            "id": id, "app_name": "web", "namespace": namespace, "state": "ready",
             "restart_count": 0, "host_port": null, "pid": null
         }))
         .unwrap()
@@ -9232,7 +9232,7 @@ async fn setup_two_tenant_dashboard(
 ) {
     let status = |id: &str, app: &str, namespace: &str| -> InstanceStatus {
         serde_json::from_value(serde_json::json!({
-            "id": id, "app_name": app, "namespace": namespace, "state": "running",
+            "id": id, "app_name": app, "namespace": namespace, "state": "ready",
             "restart_count": 0, "host_port": null, "pid": null
         }))
         .unwrap()
@@ -9836,7 +9836,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
 #[test]
 fn dashboard_states_come_from_the_shared_app_rollup() {
     let mut running: InstanceStatus = serde_json::from_value(serde_json::json!({
-        "id":"web-0", "app_name":"web", "namespace":"default", "state":"running",
+        "id":"web-0", "app_name":"web", "namespace":"default", "state":"ready",
         "restart_count":0,"host_port":null,"pid":null
     }))
     .unwrap();

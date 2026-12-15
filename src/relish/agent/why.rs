@@ -175,7 +175,11 @@ impl Question {
     /// The rule of `entry`'s decision, when it's one this question is about.
     fn asks_about(&self, entry: &TimelineEntry) -> Option<&'static decisions::DecisionRule> {
         let rule = entry.rule.as_deref().and_then(decisions::rule)?;
-        if rule.kind != self.kind() {
+        // A restart question also hears why the instance was withdrawn and
+        // put back, which comes before a health restart (#634).
+        let health_for_restart =
+            matches!(self, Question::Restart(_)) && rule.kind == DecisionKind::Health;
+        if rule.kind != self.kind() && !health_for_restart {
             return None;
         }
         let about = match self {
@@ -1432,9 +1436,14 @@ mod tests {
             }
             for line in production_lines(text) {
                 for literal in line.split('"').skip(1).step_by(2) {
-                    let rule_like = ["placement.", "restart.", "deploy.refused."]
-                        .iter()
-                        .any(|prefix| literal.starts_with(prefix))
+                    // `health.` is also how config fields are named
+                    // (`health.path`), so only the node's code counts.
+                    let health_rule =
+                        literal.starts_with("health.") && path.starts_with("src/bun/");
+                    let rule_like = (health_rule
+                        || ["placement.", "restart.", "deploy.refused."]
+                            .iter()
+                            .any(|prefix| literal.starts_with(prefix)))
                         && literal
                             .chars()
                             .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_');

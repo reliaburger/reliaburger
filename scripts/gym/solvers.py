@@ -559,7 +559,7 @@ class ScriptedSolver:
             rows = [row for row in instances if row.get("app_name") == app]
             if app in failing:
                 states[app] = "failing"
-            elif rows and all(row.get("node") not in unreachable and row.get("state") == "running"
+            elif rows and all(row.get("node") not in unreachable and row.get("state") == "ready"
                               for row in rows):
                 states[app] = "running"
             else:

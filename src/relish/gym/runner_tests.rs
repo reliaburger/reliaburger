@@ -94,7 +94,7 @@ impl GymCluster for FakeCluster {
             .map(|ordinal| Instance {
                 node: "node-1".into(),
                 id: format!("{namespace}__{app}-{ordinal}"),
-                state: "running".into(),
+                state: "ready".into(),
             })
             .collect())
     }

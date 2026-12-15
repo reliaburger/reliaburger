@@ -179,11 +179,11 @@ title = "Running apps"
 name = "Apps, replicas and health checks"
 status = "ready"
 since = "0.1.0"
-summary = "An `[app.*]` block gives an image, replicas, resources, environment, config files and HTTP, HTTPS or TCP health checks. From 0.4.0 one check tells startup, readiness and restart apart: a slow starter gets its `startup_timeout`, a failing instance leaves traffic at once, and it is restarted only after `restart_after` without a return to ready."
+summary = "An `[app.*]` block gives an image, replicas, resources, environment, config files and HTTP, HTTPS, TCP or exec health checks (exec runs a command such as `pg_isready` inside the instance, at most four at once per node). From 0.4.0 one check tells startup, readiness and restart apart: a slow starter gets its `startup_timeout`, a failing instance leaves traffic at once, and it is restarted only after `restart_after` without a return to ready. `relish apps`, the dashboard and `apply --wait` show `starting`, `ready` and `not-ready` with how long and why, and `relish wtf` flags an instance given up as never ready or flapping between ready and not ready."
 restrictions = "GPU requests above zero are refused until GPU support lands."
 issues = []
 docs = ["docs/manual/01_deploy-an-app.md", "docs/manual/01_deploy-an-app.md#health-checks"]
-evidence = "The gate's soak runs six apps with health checks (scripts/release/sustained/soak-workloads.toml); the staged install applies the burger demo. GPU refusal: manual 01 'What a field can't do'."
+evidence = "The gate's soak runs six apps with health checks (scripts/release/sustained/soak-workloads.toml) and, from 0.4.0, the health lane (scripts/release/sustained/features/health.*, soak_features/health.py): a tcp, an exec and an http check on every node, one withdrawn and restored without a restart each cycle; the staged install applies the burger demo. GPU refusal: manual 01 'What a field can't do'."
 
 [[group.feature]]
 name = "Rolling deploys with automatic rollback"

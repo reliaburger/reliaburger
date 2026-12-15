@@ -254,7 +254,13 @@ the audit records and events about them carry them too. `relish agent
 timeline`, `relish agent explain`, `relish events` and `relish audit` take
 them out of an entry's `details` (or a decision's `evidence`) and put them in
 `author_text`, an `untrusted` object with origin `lease_purpose` or
-`proposal_reason`; it's left out when the record has neither.
+`proposal_reason`; it's left out when the record has neither. An exec health
+check's `probe_output` (what the app's own check command printed) goes the
+same way, with origin `probe_body`.
+
+An instance's `state` is `starting`, `ready` or `not-ready` while it runs
+(`runtime_state` keeps the runtime's word); `not-ready` means withdrawn from
+traffic, still running.
 
 The rest of `relish` keeps the same rule under `-o json` and `-o yaml`:
 `relish logs` puts each line's `text`, `relish events` each `message`, and

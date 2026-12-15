@@ -19,6 +19,9 @@ pub(super) enum DeployOp {
         instance_id: InstanceId,
         created_at: Instant,
         status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
+        /// What an exec probe's command said, as evidence; `None` for the
+        /// network kinds.
+        output: Option<String>,
     },
     /// Enforce the image trust policy on one image reference (an app's or an
     /// init container's); returns the digest-pinned image, if any.
@@ -1446,8 +1449,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 instance_id,
                 created_at,
                 status,
+                output,
             } => {
-                self.complete_health_probe(instance_id, created_at, status)
+                self.complete_probe(instance_id, created_at, status, output)
                     .await;
             }
             DeployOp::EnforceImageSignature { image, reply } => {

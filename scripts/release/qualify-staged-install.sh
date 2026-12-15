@@ -168,7 +168,7 @@ burger_apps='counter diner top-bun lettuce tomato cheese patty bottom-bun'
 burgers_running() {
     "$relish" apps --instances 2>/dev/null | awk -v apps="$burger_apps" '
         $1 == "NODE" { rows = 1; next }
-        rows && $5 == "running" { n[$3]++ }
+        rows && $5 == "ready" { n[$3]++ }
         END {
             split(apps, want, " ")
             for (i in want) if (n[want[i]] < 1) exit 1
@@ -185,7 +185,7 @@ ingress_origin() {
 apps_running() {
     "$relish" apps --instances 2>/dev/null | awk '
         $1 == "NODE" { rows = 1; next }
-        rows && NF >= 5 { seen[$3] = 1; if ($5 != "running") pending = 1 }
+        rows && NF >= 5 { seen[$3] = 1; if ($5 != "ready") pending = 1 }
         END { exit !(!pending && seen["frontend"] && seen["backend"] && seen["redis"] && seen["loadgen"]) }'
 }
 

@@ -106,7 +106,16 @@ pub fn render_instance_table_fragment(instances: &[InstanceStatus]) -> String {
         "<table>\n<tr><th>ID</th><th>State</th><th>Restarts</th><th>Port</th><th>PID</th></tr>\n",
     );
     for inst in instances {
-        let dot = status_dot(&inst.state);
+        // The health phase's name and its why, as `relish apps` shows it
+        // (#634): `not-ready 40s (restart in 20s): exited 2`.
+        let state = inst.state.clone();
+        let dot = status_dot(&state);
+        let shown = match &inst.health {
+            Some(health) if health.phase != crate::bun::health::HealthPhase::Ready => {
+                health.describe()
+            }
+            _ => state.clone(),
+        };
         let port = inst
             .host_port
             .map(|p| p.to_string())
@@ -118,7 +127,7 @@ pub fn render_instance_table_fragment(instances: &[InstanceStatus]) -> String {
         html.push_str(&format!(
             "<tr><td>{}</td><td>{dot} {}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&inst.id),
-            escape_html(&inst.state),
+            escape_html(&shown),
             inst.restart_count,
             port,
             pid,
@@ -132,6 +141,31 @@ pub fn render_instance_table_fragment(instances: &[InstanceStatus]) -> String {
 mod tests {
     use super::*;
 
+    /// #634: the dashboard names the health phases and says why an
+    /// instance isn't ready, as `relish apps` does.
+    #[test]
+    fn instance_table_shows_the_health_phase_and_why() {
+        let mut instance: InstanceStatus = serde_json::from_value(serde_json::json!({
+            "id": "default__db-0", "app_name": "db", "namespace": "default",
+            "state": "unhealthy", "restart_count": 0, "host_port": null, "pid": null
+        }))
+        .unwrap();
+        instance.health = Some(crate::bun::health::InstanceHealth {
+            phase: crate::bun::health::HealthPhase::NotReady,
+            for_seconds: Some(40),
+            limit_seconds: Some(60),
+            probe: "tcp port 5432".to_string(),
+            last_failure: Some("refused".to_string()),
+            withdrawals_last_hour: 1,
+        });
+        let html = render_instance_table_fragment(&[instance]);
+        assert!(
+            html.contains("not-ready 40s (restart in 20s): refused"),
+            "{html}"
+        );
+        assert!(html.contains("dot-red"), "{html}");
+    }
+
     #[test]
     fn fragment_apps_table_no_wrapper() {
         let apps = vec![DashboardApp {
@@ -139,7 +173,7 @@ mod tests {
             namespace: "default".to_string(),
             instances_running: 2,
             instances_desired: 3,
-            state: "running".to_string(),
+            state: "ready".to_string(),
             unseen: Vec::new(),
         }];
         let html = render_apps_table_fragment(&apps);
@@ -155,7 +189,7 @@ mod tests {
             namespace: "prod".to_string(),
             instances_running: 1,
             instances_desired: 1,
-            state: "running".to_string(),
+            state: "ready".to_string(),
             unseen: Vec::new(),
         }];
         let html = render_apps_table_fragment(&apps);
@@ -213,7 +247,7 @@ mod tests {
                 id: "web-1".to_string(),
                 app_name: "web".to_string(),
                 namespace: "default".to_string(),
-                state: "running".to_string(),
+                state: "ready".to_string(),
                 restart_count: 0,
                 host_port: Some(8080),
                 pid: Some(1234),
@@ -224,13 +258,15 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             },
             InstanceStatus {
                 exit_code: None,
                 id: "web-2".to_string(),
                 app_name: "web".to_string(),
                 namespace: "default".to_string(),
-                state: "running".to_string(),
+                state: "ready".to_string(),
                 restart_count: 1,
                 host_port: None,
                 pid: None,
@@ -241,6 +277,8 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             },
         ];
         let html = render_instance_table_fragment(&instances);

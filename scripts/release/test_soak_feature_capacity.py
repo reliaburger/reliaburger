@@ -81,7 +81,7 @@ def instances(autoscale=1, fits=1, over=0, node="rb-a-1"):
     rows = []
     for app, namespace, count in (("soak-autoscale", "default", autoscale), ("soak-quota-fits", "soak-quota", fits),
                                   ("soak-quota-over", "soak-quota", over)):
-        rows += [dict(node=node, id=f"{app}-{index}", app_name=app, namespace=namespace, state="running")
+        rows += [dict(node=node, id=f"{app}-{index}", app_name=app, namespace=namespace, state="ready")
                  for index in range(count)]
     return rows
 
@@ -377,7 +377,7 @@ api_get() {
     esac
     printf '[%s%s]\n' "$fits" "$over"
 }
-instances_json() { echo '[{"node": "rb-a-1", "id": "f-0", "app_name": "soak-quota-fits", "namespace": "soak-quota", "state": "running"}]'; }
+instances_json() { echo '[{"node": "rb-a-1", "id": "f-0", "app_name": "soak-quota-fits", "namespace": "soak-quota", "state": "ready"}]'; }
 """
 
 

@@ -2371,6 +2371,21 @@ the real `curl … | sh` install against it on every host we advertise.
    generation), Init containers and Host-path volumes. The last two stay
    Beta until #2293 and #2644 land.
 
+   The `health` feature (#634, on probation in 0.4.0) runs three small
+   apps on every node: `soak-health-cache` (Redis with a `tcp` check),
+   `soak-health-db` (a slow starter that listens 20 s after it starts, with
+   an `exec` check and `startup_timeout = 120`) and `soak-health-flip` (an
+   HTTP check on a file). Each cycle's slot, outside fault windows, removes
+   the file in one node's `soak-health-flip` through that node's
+   `/v1/exec`, waits for it to go `unhealthy` and for every node's
+   `/v1/resolve` to stop routing to it, puts the file back and waits for it
+   to return; its restart count must not move (inventory item
+   `feature:health:flip`, owed every other cycle). Settle and heavy checks
+   fail on a `soak-health-db` given up or still starting past its window,
+   and on more than one probe process in it (a leaked exec probe). Rows:
+   Health lifecycle (withdrawn and restored without a restart, no route to
+   a not-ready instance), Exec health checks and TCP health checks.
+
    The `capacity` feature (namespace quotas and autoscaling, on probation
    in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
    `soak-quota-over`, three replicas into `soak-quota`'s room for two, and

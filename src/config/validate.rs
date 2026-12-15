@@ -650,6 +650,7 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
         });
     }
 
+    validate_deploy_against_health(name, app)?;
     validate_app_stop(name, app)?;
     validate_app_inits(name, app)?;
     validate_app_sidecars(name, app)?;
@@ -823,6 +824,49 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
     Ok(())
 }
 
+/// Refuse a `[deploy] health_timeout` shorter than the deploy's gate needs
+/// to see `threshold_healthy` passes (its first probe at `initial_delay`,
+/// the rest at its cadence): every deploy would roll back before its check
+/// could pass (review of #2958).
+fn validate_deploy_against_health(
+    name: &str,
+    app: &super::app::AppSpec,
+) -> Result<(), ConfigError> {
+    let Some(written) = app
+        .deploy
+        .as_ref()
+        .and_then(|deploy| deploy.health_timeout.as_deref())
+        .and_then(crate::meat::deploy_types::parse_duration)
+    else {
+        return Ok(());
+    };
+    let Some(check) = crate::bun::health::HealthCheckConfig::for_app(app) else {
+        return Ok(());
+    };
+    // The gate's cadence (`wait_instance_healthy`): its own interval for an
+    // exec check, at most half a second for the others.
+    let cadence = match check.kind {
+        crate::bun::health::ProbeKind::Exec { .. } => check.interval,
+        _ => check.interval.min(std::time::Duration::from_millis(500)),
+    };
+    let needed = check
+        .initial_delay
+        .saturating_add(cadence.saturating_mul(check.threshold_healthy.saturating_sub(1)));
+    if written < needed {
+        return Err(ConfigError::Validation {
+            field: "deploy.health_timeout".to_string(),
+            context: format!("app {name:?}"),
+            reason: format!(
+                "health_timeout ({}s) is shorter than its health check can first pass: \
+                 initial_delay and threshold_healthy probes take {}s",
+                written.as_secs(),
+                needed.as_secs()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse an ingress route every node's routing rebuild would skip, so a
 /// typo like `tls = "acme"` fails at apply and lint instead of silently
 /// serving no route (#700).
@@ -930,16 +974,7 @@ fn validate_health(
                 "an exec health check's command needs a program to run".to_string(),
             ));
         }
-        // TODO(#634): exec probes run through `Grill::exec`, with the
-        // timeout killing the command and a per-node cap. Until that lands
-        // the node can't run one, so refuse it rather than leave the app
-        // starting for its whole window.
-        (HealthProtocol::Exec, Some(_)) => {
-            return Err(refuse(
-                "health.protocol",
-                "exec health checks aren't available yet; use tcp or http".to_string(),
-            ));
-        }
+        (HealthProtocol::Exec, Some(_)) => {}
         (_, Some(_)) => {
             return Err(refuse(
                 "health.command",
@@ -988,7 +1023,28 @@ fn validate_health(
     let interval = health
         .interval
         .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS);
+    // Each exec probe starts a process, on runc a `runc exec` too (#634).
+    let min_exec = crate::bun::health::MIN_EXEC_INTERVAL_SECS;
+    if protocol == HealthProtocol::Exec && interval < min_exec {
+        return Err(refuse(
+            "health.interval",
+            format!(
+                "an exec health check's interval ({interval}s) must be at least {min_exec}s: \
+                 each probe starts a process"
+            ),
+        ));
+    }
     let timeout = crate::bun::health::timeout_secs(health.timeout, interval);
+    let max_exec_timeout = crate::bun::health::MAX_EXEC_TIMEOUT_SECS;
+    if protocol == HealthProtocol::Exec && timeout > max_exec_timeout {
+        return Err(refuse(
+            "health.timeout",
+            format!(
+                "an exec health check's timeout ({timeout}s) must be at most \
+                 {max_exec_timeout}s: a running probe holds one of the node's exec slots"
+            ),
+        ));
+    }
     // A probe that may outlast the interval overlaps the next one. Equal is
     // allowed: seconds are whole, so a 1 s interval needs a 1 s timeout.
     // Only a timeout the user wrote can fail this: the default is cut to the
@@ -3707,13 +3763,76 @@ exec = "/usr/bin/python3""#,
         );
     }
 
+    /// Review of #2958: an exec probe holds one of the node's four slots for
+    /// its whole timeout, so a day-long one could starve every other app's
+    /// probes. Its timeout is capped at a minute.
     #[test]
-    fn an_exec_check_is_refused_until_exec_probes_land() {
+    fn an_exec_check_with_a_timeout_over_a_minute_is_refused() {
         assert_health_refused(
-            "protocol = \"exec\"\ncommand = [\"pg_isready\", \"-q\"]",
-            "health.protocol",
-            "exec health checks aren't available yet",
+            "protocol = \"exec\"\ncommand = [\"true\"]\ninterval = 600\ntimeout = 61",
+            "health.timeout",
+            "at most 60s",
         );
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+             interval = 600\ntimeout = 60",
+        )
+        .unwrap();
+    }
+
+    /// Review of #2958: a `health_timeout` shorter than the deploy's gate
+    /// needs to see `threshold_healthy` passes rolls every deploy back. The
+    /// gate's first probe is at `initial_delay`, and the next ones come every
+    /// interval for exec, every half second otherwise.
+    #[test]
+    fn a_health_timeout_shorter_than_the_check_can_pass_is_refused() {
+        let exec = |timeout: &str| {
+            validate_app_toml(&format!(
+                "image = \"db:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+                 interval = 10\nthreshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\n\
+                 health_timeout = \"{timeout}\""
+            ))
+        };
+        let error = exec("20s").unwrap_err().to_string();
+        assert!(error.contains("health_timeout"), "{error}");
+        assert!(error.contains("25s"), "{error}");
+        exec("25s").unwrap();
+        // An HTTP gate probes every half second: 5 s holds one pass.
+        validate_app_toml(
+            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n\
+             [app.web.deploy]\nhealth_timeout = \"5s\"",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_exec_check_with_a_command_is_accepted() {
+        validate_app_toml(
+            "image = \"postgres:17\"\nport = 5432\n[app.web.health]\nprotocol = \"exec\"\n\
+             command = [\"pg_isready\", \"-q\"]",
+        )
+        .unwrap();
+        // Exec probes nothing over the network, so it needs no port.
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]",
+        )
+        .unwrap();
+    }
+
+    /// An exec probe is a process, so it can't run more often than every
+    /// five seconds (#634, decision 7).
+    #[test]
+    fn an_exec_check_faster_than_every_five_seconds_is_refused() {
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"true\"]\ninterval = 4\ntimeout = 2",
+            "health.interval",
+            "at least 5s",
+        );
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+             interval = 5",
+        )
+        .unwrap();
     }
 
     #[test]

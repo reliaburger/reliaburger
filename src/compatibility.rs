@@ -441,7 +441,14 @@ pub struct Compatibility {
 /// `path` (a `tcp` check has none), `protocol` values `tcp` and `exec`, and
 /// optional `command`, `startup_timeout`, `restart_after` and `restart`.
 /// An older node can't read a spec without a path or with the new
-/// protocols; this bump already keeps it out of the cluster.
+/// protocols; this bump already keeps it out of the cluster. Each
+/// instance's status (`/v1/status`, the cluster status relay) also gains
+/// an optional `health` object and `runtime_state`, its `state` says
+/// `starting`, `ready` or `not-ready` where it said `health-wait`, `running`
+/// or `unhealthy` (an older reader counts no instance as running), and
+/// decisions gain the `health.*` rules
+/// and a `probe_output` evidence key: both additive JSON an older reader
+/// ignores, recorded here with the rest of #634.
 ///
 /// Failover addresses (#2109): `DesiredState::addresses` (each declared
 /// address, its holder and generation, with no serde default) and the

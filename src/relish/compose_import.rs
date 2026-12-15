@@ -25,6 +25,9 @@ use super::k8s_import::{ImportResult, MigrationReport, MigrationWarning, empty_a
 
 /// Compose's own health-check interval when a file gives none.
 const COMPOSE_DEFAULT_INTERVAL_SECS: u64 = 30;
+/// Failures in a row before Compose calls a container unhealthy, when the
+/// health check doesn't say.
+const COMPOSE_DEFAULT_RETRIES: u32 = 3;
 
 /// The report's name for the file's top level.
 const TOP_LEVEL: &str = "compose";
@@ -446,7 +449,7 @@ impl Importer<'_> {
                 "healthcheck" => {
                     if let Some((health, port)) = self.read_healthcheck(resource, value) {
                         app.health = Some(health);
-                        probe_port = Some(port);
+                        probe_port = port;
                     }
                 }
                 "depends_on" => self.read_depends_on(service, value, known, jobs, is_job),
@@ -944,8 +947,22 @@ impl Importer<'_> {
     // -----------------------------------------------------------------------
 
     /// A health check whose test fetches a local URL with `curl` or `wget`
-    /// becomes an HTTP probe; the port it names comes back beside it.
-    fn read_healthcheck(&mut self, resource: &str, value: &Value) -> Option<(HealthSpec, u16)> {
+    /// becomes an HTTP probe, which is cheaper than a process, and the port
+    /// it names comes back beside it. Any other test (`pg_isready`,
+    /// `redis-cli ping`) becomes an exec check running the same command in
+    /// the container (#634): `CMD` as written, `CMD-SHELL` or a string
+    /// through `/bin/sh -c`.
+    ///
+    /// Compose never restarts a container for failing its check, so the
+    /// imported one has `restart = false`. `start_period` is time in which
+    /// failures don't count, which is what `startup_timeout` gives; Compose
+    /// then allows `retries` more failures, so the window is `start_period`
+    /// plus `retries` intervals.
+    fn read_healthcheck(
+        &mut self,
+        resource: &str,
+        value: &Value,
+    ) -> Option<(HealthSpec, Option<u16>)> {
         let Value::Mapping(check) = value else {
             self.drop_key(resource, "healthcheck", "isn't a mapping");
             return None;
@@ -953,19 +970,24 @@ impl Importer<'_> {
         if check.get("disable").and_then(Value::as_bool) == Some(true) {
             return None;
         }
-        let words: Vec<String> = match check.get("test") {
+        let shell =
+            |script: &str| vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        // The words a URL is looked for in, and the command an exec check runs.
+        let (words, command): (Vec<String>, Vec<String>) = match check.get("test") {
             None => return None,
-            Some(Value::String(shell)) => shlex::split(shell).unwrap_or_default(),
+            Some(Value::String(script)) => {
+                (shlex::split(script).unwrap_or_default(), shell(script))
+            }
             Some(Value::Sequence(items)) => {
                 let items: Vec<String> = items.iter().filter_map(scalar_string).collect();
                 match items.first().map(String::as_str) {
                     Some("NONE") => return None,
-                    Some("CMD") => items[1..].to_vec(),
-                    Some("CMD-SHELL") => items
-                        .get(1)
-                        .and_then(|shell| shlex::split(shell))
-                        .unwrap_or_default(),
-                    _ => items,
+                    Some("CMD") => (items[1..].to_vec(), items[1..].to_vec()),
+                    Some("CMD-SHELL") => {
+                        let script = items.get(1).cloned().unwrap_or_default();
+                        (shlex::split(&script).unwrap_or_default(), shell(&script))
+                    }
+                    _ => (items.clone(), items),
                 }
             }
             Some(other) => {
@@ -978,37 +1000,36 @@ impl Importer<'_> {
             }
         };
         let written = words.join(" ");
-        let Some(url) = probe_url(&words) else {
-            self.drop_key(
-                resource,
-                "healthcheck",
-                format!(
-                    "`{written}` runs a command in the container; Reliaburger health checks are \
-                     HTTP probes from the node, so add [health] path by hand if the app serves one"
-                ),
-            );
+        let url = probe_url(&words);
+        if url.is_none()
+            && command
+                .first()
+                .is_none_or(|program| program.trim().is_empty())
+        {
+            self.drop_key(resource, "healthcheck.test", "runs no command");
             return None;
-        };
+        }
 
         let mut health = HealthSpec {
-            path: Some(url.path.clone()),
+            path: url.as_ref().map(|url| url.path.clone()),
             port: None,
-            protocol: if url.https {
-                HealthProtocol::Https
-            } else {
-                HealthProtocol::Http
+            protocol: match &url {
+                Some(url) if url.https => HealthProtocol::Https,
+                Some(_) => HealthProtocol::Http,
+                None => HealthProtocol::Exec,
             },
             interval: None,
             timeout: None,
             threshold_unhealthy: None,
             threshold_healthy: None,
             initial_delay: None,
-            command: None,
+            command: url.is_none().then_some(command),
             startup_timeout: None,
             restart_after: None,
-            restart: None,
+            restart: Some(false),
         };
         let mut interval = COMPOSE_DEFAULT_INTERVAL_SECS;
+        let mut start_period = None;
         for (key, value) in check {
             let key = key.as_str().unwrap_or("?");
             let seconds = || {
@@ -1028,7 +1049,7 @@ impl Importer<'_> {
                     None => self.drop_key(resource, "healthcheck.timeout", "isn't a duration"),
                 },
                 "start_period" => match seconds() {
-                    Some(secs) => health.initial_delay = Some(secs),
+                    Some(secs) => start_period = Some(secs),
                     None => self.drop_key(resource, "healthcheck.start_period", "isn't a duration"),
                 },
                 "retries" => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
@@ -1047,6 +1068,19 @@ impl Importer<'_> {
                 ),
             }
         }
+        // An exec probe is a process: Reliaburger runs one at most every
+        // five seconds.
+        let floor = crate::bun::health::MIN_EXEC_INTERVAL_SECS;
+        if url.is_none() && interval < floor {
+            self.warn(
+                resource,
+                format!(
+                    "healthcheck interval {interval}s is shorter than the {floor}s an exec \
+                     health check allows; it's {floor}s"
+                ),
+            );
+            interval = floor;
+        }
         // Compose probes every 30 s unless told otherwise; Reliaburger's
         // default is 10 s, so write the interval down to keep the cadence.
         health.interval = Some(interval);
@@ -1062,17 +1096,41 @@ impl Importer<'_> {
                 ),
             );
         }
-        self.warn(
-            resource,
-            format!(
-                "healthcheck `{written}` runs in the container; the node probes {} {} on port \
-                 {} instead",
-                if url.https { "HTTPS" } else { "HTTP" },
-                url.path,
-                url.port
+        if let Some(start_period) = start_period {
+            let retries = u64::from(
+                health
+                    .threshold_unhealthy
+                    .unwrap_or(COMPOSE_DEFAULT_RETRIES),
+            );
+            let timeout = crate::bun::health::timeout_secs(health.timeout, interval);
+            health.startup_timeout = Some(
+                start_period
+                    .saturating_add(retries.saturating_mul(interval))
+                    .max(timeout)
+                    .min(crate::bun::health::MAX_HEALTH_DELAY_SECS),
+            );
+        }
+        match &url {
+            Some(url) => self.warn(
+                resource,
+                format!(
+                    "healthcheck `{written}` runs in the container; the node probes {} {} on \
+                     port {} instead",
+                    if url.https { "HTTPS" } else { "HTTP" },
+                    url.path,
+                    url.port
+                ),
             ),
-        );
-        Some((health, url.port))
+            None => self.warn(
+                resource,
+                format!(
+                    "healthcheck `{written}` runs in the container as an exec health check; \
+                     like Compose, Reliaburger stops sending it traffic while it fails and \
+                     doesn't restart it (restart = false)"
+                ),
+            ),
+        }
+        Some((health, url.map(|url| url.port)))
     }
 
     // -----------------------------------------------------------------------
@@ -1784,6 +1842,45 @@ mod tests {
         insta::assert_snapshot!(render(&import(&fixture("media-stack.yaml"))));
     }
 
+    /// #634: `pg_isready`, `redis-cli ping` and their kind become exec
+    /// checks that run the same command, and never restart, as in Compose.
+    #[test]
+    fn a_command_health_check_becomes_an_exec_check() {
+        let result = import(
+            "services:\n  db:\n    image: postgres:17\n    healthcheck:\n      \
+             test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]\n      interval: 10s\n      \
+             retries: 5\n      start_period: 60s\n",
+        );
+        let health = result.config.app["db"].health.clone().unwrap();
+        assert_eq!(health.protocol, HealthProtocol::Exec);
+        assert_eq!(
+            health.command,
+            Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "pg_isready -U postgres".to_string()
+            ])
+        );
+        assert_eq!(health.restart, Some(false));
+        assert_eq!(
+            health.startup_timeout,
+            Some(110),
+            "60s plus five 10s retries"
+        );
+        assert_eq!(health.threshold_unhealthy, Some(5));
+        assert_applies(&result);
+
+        let redis = import(
+            "services:\n  cache:\n    image: redis:7\n    healthcheck:\n      \
+             test: [\"CMD\", \"redis-cli\", \"ping\"]\n",
+        );
+        assert_eq!(
+            redis.config.app["cache"].health.as_ref().unwrap().command,
+            Some(vec!["redis-cli".to_string(), "ping".to_string()])
+        );
+        assert_applies(&redis);
+    }
+
     #[test]
     fn every_shape_of_health_check() {
         insta::assert_snapshot!(render(&import(&fixture("healthchecks.yaml"))));
@@ -2075,7 +2172,6 @@ mod tests {
         deploy_restart_policy_is_reported: "deploy.restart_policy" => "    deploy:\n      restart_policy: {condition: on-failure}\n",
         deploy_labels_are_reported: "deploy.labels" => "    deploy:\n      labels: [a=b]\n",
         health_start_interval_is_reported: "healthcheck.start_interval" => "    healthcheck:\n      test: [\"CMD\", \"curl\", \"http://localhost/\"]\n      start_interval: 5s\n",
-        a_command_health_check_is_reported: "healthcheck" => "    healthcheck:\n      test: [\"CMD\", \"pg_isready\"]\n",
         a_tmpfs_volume_is_reported: "volumes" => "    volumes:\n      - type: tmpfs\n        target: /tmp\n",
         a_bind_propagation_is_reported: "volume ./x:/x bind" => "    volumes:\n      - type: bind\n        source: ./x\n        target: /x\n        bind: {propagation: rshared}\n",
         a_home_directory_mount_is_reported: "volumes" => "    volumes: [\"~/data:/data\"]\n",

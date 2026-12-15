@@ -4045,6 +4045,148 @@ async fn a_not_ready_instance_is_withdrawn_at_once_and_restarted_after_restart_a
     assert_eq!(decision.details["probe"], "http port 8080 path /healthz");
 }
 
+/// #634: an exec check's restart says what the command printed, as
+/// evidence the app wrote.
+#[tokio::test]
+async fn an_exec_checks_restart_carries_what_the_command_said() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into(), "-q".into()],
+    };
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    let fail = Ok(super::super::health::HealthStatus::Unhealthy);
+    let said = || Some("exited 2: no response".to_string());
+    agent
+        .complete_probe(id.clone(), created_at, fail.clone(), said())
+        .await;
+    age_not_ready(&mut agent, &id);
+    agent
+        .complete_probe(id.clone(), created_at, fail, said())
+        .await;
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.health_failed")
+        })
+        .unwrap_or_else(|| panic!("no restart.health_failed in {recorded:?}"));
+    assert_eq!(decision.details["probe"], "exec pg_isready -q");
+    assert_eq!(decision.details["probe_output"], "exited 2: no response");
+}
+
+/// Review of #2958: a probe that couldn't run clears the last output, so
+/// a later decision doesn't quote what an older command printed.
+#[tokio::test]
+async fn a_probe_that_cannot_run_clears_the_last_exec_output() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    let id = InstanceId("default__web-0".into());
+    let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
+    agent
+        .complete_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+            Some("exited 2: old".to_string()),
+        )
+        .await;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .health_counters
+            .last_probe_output
+            .is_some()
+    );
+    agent
+        .complete_probe(
+            id.clone(),
+            created_at,
+            Err(crate::bun::probe::ProbeError::Exec("owner gone".into())),
+            None,
+        )
+        .await;
+    assert_eq!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .health_counters
+            .last_probe_output,
+        None
+    );
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
+/// #634, decision 7, and the review of #2958: however many of one app's
+/// instances are due an exec probe, the node runs no more than the app's
+/// share at once, and the rest wait in their own tasks rather than in the
+/// turn.
+#[tokio::test]
+async fn forty_exec_checks_of_one_app_run_no_more_than_its_share_at_once() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    let mut config = basic_config();
+    config.app.get_mut("web").unwrap().replicas = crate::config::Replicas::Fixed(40);
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    grill.block_execs();
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into()],
+    };
+    health.timeout = std::time::Duration::from_secs(30);
+    let now = Instant::now();
+    let ids: Vec<InstanceId> = agent
+        .supervisor
+        .list_instances()
+        .iter()
+        .map(|instance| instance.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 40);
+    for id in &ids {
+        agent
+            .supervisor
+            .register_health(id.clone(), health.clone(), now);
+    }
+    let started = std::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    agent.run_health_checks().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "the tick waited for its probes"
+    );
+    grill
+        .wait_for_execs(crate::bun::probe::MAX_EXEC_PROBES_PER_APP as u32)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let execs = grill
+        .calls()
+        .iter()
+        .filter(|(operation, _)| operation == "exec")
+        .count();
+    assert_eq!(execs, crate::bun::probe::MAX_EXEC_PROBES_PER_APP);
+    agent.shutdown.cancel();
+}
+
 /// #634: a dependency outage makes the check fail for a while, then pass
 /// again. The instance leaves traffic and comes back without a restart.
 #[tokio::test]
@@ -4261,6 +4403,106 @@ async fn the_not_ready_event_says_whether_a_restart_follows() {
         );
         agent.retire_workload("web", "default").await.unwrap();
     }
+}
+
+/// #634, decision 11 (maintainer, 13 Dec 2026): an instance's `state` is
+/// its health phase, `starting`, `ready` or `not-ready`, and the runtime's
+/// own word moves to `runtime_state`.
+#[tokio::test]
+async fn an_instances_state_is_its_health_phase() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    let id = InstanceId("default__web-0".into());
+    let status_of = |agent: &BunAgent<MockGrill>| {
+        agent
+            .status_entries()
+            .into_iter()
+            .find(|entry| entry.status.id == id.0)
+            .unwrap()
+            .status
+    };
+    for (state, word) in [
+        (ContainerState::HealthWait, "starting"),
+        (ContainerState::Running, "ready"),
+        (ContainerState::Unhealthy, "not-ready"),
+        (ContainerState::Failed, "failed"),
+    ] {
+        agent.supervisor.get_instance_mut(&id).unwrap().state = state;
+        let status = status_of(&agent);
+        assert_eq!(status.state, word, "{state}");
+        assert_eq!(
+            status.runtime_state.as_deref(),
+            Some(state.to_string().as_str())
+        );
+        assert_eq!(status.is_ready(), word == "ready");
+    }
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
+/// #634: withdrawals and returns are decisions (`health.not_ready`,
+/// `health.ready`), and a flapping instance can't flood the event log: the
+/// fourth withdrawal in an hour records `health.flapping`, and the rest
+/// record nothing.
+#[tokio::test]
+async fn readiness_changes_are_recorded_until_the_instance_flaps() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..6 {
+        for status in [
+            super::super::health::HealthStatus::Unhealthy,
+            super::super::health::HealthStatus::Healthy,
+        ] {
+            agent
+                .complete_health_probe(id.clone(), created_at, Ok(status))
+                .await;
+        }
+    }
+    let recorded = events.read().await.recent(100, None, None);
+    let rules: Vec<&str> = recorded
+        .iter()
+        .filter_map(|event| event.details.get("rule").map(String::as_str))
+        .filter(|rule| rule.starts_with("health."))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "health.not_ready",
+            "health.ready",
+            "health.not_ready",
+            "health.ready",
+            "health.not_ready",
+            "health.ready",
+            "health.flapping",
+        ],
+        "{recorded:?}"
+    );
+    let status = agent
+        .status_entries()
+        .into_iter()
+        .find(|entry| entry.status.id == id.0)
+        .unwrap()
+        .status;
+    let health = status
+        .health
+        .expect("an instance with a check reports its health");
+    assert_eq!(health.phase, super::super::health::HealthPhase::Ready);
+    assert_eq!(health.withdrawals_last_hour, 6);
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 0);
+    agent.retire_workload("web", "default").await.unwrap();
 }
 
 #[tokio::test]
@@ -4734,7 +4976,7 @@ async fn lease_cleanup_retires_owned_instances_without_erasing_another_namespace
         "cleanup must retire its status record too"
     );
     assert_eq!(instances[0].namespace, "rbtest-keep");
-    assert_eq!(instances[0].state, "running");
+    assert_eq!(instances[0].state, "ready");
 }
 
 /// A standalone `relish stop` keeps the stopped replicas owned but
@@ -8999,7 +9241,7 @@ async fn status_returns_all_instances() {
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].app_name, "web");
     // Without health checks, goes straight to Running
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     shutdown.cancel();
     agent_handle.await.unwrap();
@@ -9024,7 +9266,7 @@ async fn running_instance_status_carries_its_image() {
         .unwrap();
     let statuses = resp_rx.await.unwrap();
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert_eq!(statuses[0].image.as_deref(), Some("myapp:v1"));
 
     shutdown.cancel();
@@ -9090,7 +9332,7 @@ async fn deploy_with_health_check_starts_in_health_wait() {
     // health check timer.
     let state = &statuses[0].state;
     assert!(
-        state == "health-wait" || state == "running",
+        state == "starting" || state == "running",
         "expected health-wait or running, got {state}"
     );
 
@@ -10779,7 +11021,7 @@ async fn deploy_with_init_container_succeeds() {
         .await
         .unwrap();
     let statuses = resp_rx.await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     shutdown.cancel();
     agent_handle.await.unwrap();
@@ -11237,21 +11479,18 @@ fn tail_lines_empty_string() {
 fn rolling_health_wait_honours_the_configured_timeout_not_a_5s_cap() {
     // M7: a configured 60s health_timeout must be used in full, not
     // clamped to 5s (which would fail a slow-starting container).
-    let config = crate::meat::deploy_types::DeployConfig {
-        health_timeout: std::time::Duration::from_secs(60),
-        ..Default::default()
+    let spec = |timeout: &str| -> AppSpec {
+        toml::from_str(&format!(
+            "image = \"web:1\"\n[deploy]\nhealth_timeout = \"{timeout}\""
+        ))
+        .unwrap()
     };
     assert_eq!(
-        super::deploy_worker::effective_health_wait(&config),
+        super::deploy_worker::effective_health_wait(&spec("60s")),
         std::time::Duration::from_secs(60)
     );
-
-    let short = crate::meat::deploy_types::DeployConfig {
-        health_timeout: std::time::Duration::from_secs(2),
-        ..Default::default()
-    };
     assert_eq!(
-        super::deploy_worker::effective_health_wait(&short),
+        super::deploy_worker::effective_health_wait(&spec("2s")),
         std::time::Duration::from_secs(2),
         "a short timeout is still honoured exactly"
     );
@@ -16763,7 +17002,7 @@ async fn status_answers_promptly_when_one_instance_holds_its_runtime_lock() {
         if status.id == slow.0 {
             assert!(status.runtime_unknown, "{status:?}");
             assert_eq!(status.pid, None);
-            assert_eq!(status.state, "running", "known state was dropped");
+            assert_eq!(status.state, "ready", "known state was dropped");
         } else {
             assert!(!status.runtime_unknown, "{status:?}");
             assert_eq!(status.pid, Some(4242));
@@ -16799,7 +17038,7 @@ fn runtime_unknown_is_serialised_only_when_set() {
         id: "default__web-0".into(),
         app_name: "web".into(),
         namespace: "default".into(),
-        state: "running".into(),
+        state: "ready".into(),
         restart_count: 0,
         host_port: None,
         exit_code: None,
@@ -16811,6 +17050,8 @@ fn runtime_unknown_is_serialised_only_when_set() {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
+        runtime_state: None,
     };
     let plain = serde_json::to_value(&status).unwrap();
     assert!(plain.get("runtime_unknown").is_none(), "{plain}");

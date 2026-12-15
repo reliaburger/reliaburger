@@ -405,7 +405,7 @@ class Status(Snapshots):
     """`relish apps --instances` shows helper running, its count steady."""
 
     def status(self, helper, app_restarts=0, fault_window=False):
-        instance = dict(node="rb-a-1", id="default__soak-kitchen-0", app_name="soak-kitchen", state="running",
+        instance = dict(node="rb-a-1", id="default__soak-kitchen-0", app_name="soak-kitchen", state="ready",
                         restart_count=app_restarts)
         if helper is not None:
             instance["sidecars"] = [helper]

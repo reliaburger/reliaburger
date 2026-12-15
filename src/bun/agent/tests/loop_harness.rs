@@ -3088,6 +3088,7 @@ async fn a_health_change_waits_for_no_discovery_write_in_flight() {
             instance_id: id.clone(),
             created_at,
             status: Ok(crate::bun::health::HealthStatus::Unhealthy),
+            output: None,
         })
         .await;
     let took = probe.elapsed();
@@ -3136,6 +3137,119 @@ async fn a_health_change_waits_for_no_discovery_write_in_flight() {
     agent.retire_workload("web", "default").await.unwrap();
 }
 
+/// #634: forty instances whose exec probes all hang to their timeout, on a
+/// node whose consumer journal write has stalled. The probes run in their
+/// own tasks, four at a time, and each result comes back as a turn of its
+/// own. Every such turn ends inside the budget and journals at most two
+/// writes (the #939 shape): nothing in a turn waits on a process, a slot or
+/// the stalled write.
+#[tokio::test]
+async fn forty_hanging_exec_probes_beside_a_stalled_write_keep_every_turn_in_budget() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    let root = tempfile::tempdir().unwrap();
+    agent.set_records_dir(root.path().join("records"));
+    agent.set_volumes_dir(root.path().join("volumes"));
+    agent
+        .enable_fresh_discovery_ownership(&root.path().join("discovery"))
+        .await
+        .unwrap();
+    grill.set_pid(std::process::id());
+    grill.set_container_ip("10.0.2.5".parse().unwrap());
+    grill
+        .set_network_reference(original_test_network_reference())
+        .await;
+    let mut config = basic_config();
+    config.app.get_mut("web").unwrap().replicas = crate::config::Replicas::Fixed(40);
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+
+    let mut health = crate::bun::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = crate::bun::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into()],
+    };
+    health.timeout = std::time::Duration::from_millis(200);
+    health.threshold_unhealthy = 1;
+    let ids: Vec<InstanceId> = agent
+        .supervisor
+        .list_instances()
+        .iter()
+        .map(|instance| instance.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 40);
+    let now = std::time::Instant::now();
+    for id in &ids {
+        agent.supervisor.get_instance_mut(id).unwrap().health_config = Some(health.clone());
+        agent
+            .supervisor
+            .register_health(id.clone(), health.clone(), now);
+    }
+
+    // A consumer step's journal write stalls and stays in flight, and every
+    // later write stalls as long.
+    agent
+        .loop_stalls
+        .set(LoopStall::Persist, STALLED_JOURNAL_WRITE);
+    let landing = agent
+        .write_discovery_inventory(
+            &service,
+            |_| {},
+            Some(tokio::time::Instant::now()),
+            crate::bun::agent::discovery_ownership::WriteOwner::ConsumerStep,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        landing,
+        crate::bun::agent::discovery_ownership::Landing::InFlight
+    ));
+
+    grill.block_execs();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let tick = agent.begin_turn(LoopBranch::HealthTick, None);
+    agent.run_health_checks().await;
+    agent.turn_deadline = None;
+    agent.loop_meter.finish(tick);
+    let tick = agent.loop_meter.last_turn().unwrap();
+    assert!(tick.took < TURN_BUDGET, "{tick}");
+
+    for result in 0..ids.len() {
+        let op = tokio::time::timeout(LANDING_PATIENCE, agent.deploy_ops_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("probe result {result} never came"))
+            .expect("the deploy-op channel closed");
+        let reached = agent.loop_stalls.reached(LoopStall::Persist);
+        let turn = agent.begin_turn(LoopBranch::DeployOp, Some("health_probe_result"));
+        agent.handle_deploy_op(op).await;
+        agent.turn_deadline = None;
+        agent.loop_meter.finish(turn);
+        let turn = agent.loop_meter.last_turn().unwrap();
+        assert!(turn.took < TURN_BUDGET, "probe result {result}: {turn}");
+        let writes = agent.loop_stalls.reached(LoopStall::Persist) - reached;
+        assert!(
+            writes <= 2,
+            "probe result {result} journalled {writes} writes: {turn}"
+        );
+    }
+    let withdrawn = ids
+        .iter()
+        .filter(|id| agent.supervisor.get_instance(id).unwrap().state == ContainerState::Unhealthy)
+        .count();
+    assert_eq!(withdrawn, ids.len(), "every hung probe should fail");
+    assert!(
+        ids.iter()
+            .all(|id| agent.supervisor.get_instance(id).unwrap().restart_count == 0),
+        "a timed-out probe restarted an instance before its restart_after"
+    );
+    agent
+        .loop_stalls
+        .set(LoopStall::Persist, std::time::Duration::ZERO);
+    agent.settle_discovery_write().await;
+}
+
 /// A turn that does wait for a write in flight says so in its slow-turn
 /// line, rather than reporting only its own (fast) journal write (#1100).
 #[tokio::test]
@@ -3173,6 +3287,7 @@ async fn probe_turn(
             instance_id: id.clone(),
             created_at,
             status: Ok(status),
+            output: None,
         })
         .await;
     agent.turn_deadline = None;
@@ -3906,7 +4021,7 @@ async fn status_answers_while_a_restart_journals_to_a_stalled_disk() {
             let (response, answer) = oneshot::channel();
             tx.send(AgentCommand::Status { response }).await.unwrap();
             if answer.await.unwrap().iter().any(|instance| {
-                instance.restart_count > 0 && instance.state.eq_ignore_ascii_case("running")
+                instance.restart_count > 0 && instance.state.eq_ignore_ascii_case("ready")
             }) {
                 break;
             }
@@ -5491,7 +5606,7 @@ async fn no_instance_runs_before_its_record_is_on_disk() {
         observed += 1;
         for status in &statuses {
             assert!(
-                !status.state.eq_ignore_ascii_case("running") || recorded,
+                !status.state.eq_ignore_ascii_case("ready") || recorded,
                 "{} was {} before its adoption record was on disk",
                 status.id,
                 status.state
@@ -5499,7 +5614,7 @@ async fn no_instance_runs_before_its_record_is_on_disk() {
         }
         if statuses
             .iter()
-            .any(|status| status.state.eq_ignore_ascii_case("running"))
+            .any(|status| status.state.eq_ignore_ascii_case("ready"))
         {
             break;
         }
@@ -5559,7 +5674,7 @@ async fn status_answers_while_a_restart_rewrites_its_record_on_a_slow_disk() {
         loop {
             let statuses = instance_statuses(&running).await;
             if statuses.iter().any(|status| {
-                status.restart_count > 0 && status.state.eq_ignore_ascii_case("running")
+                status.restart_count > 0 && status.state.eq_ignore_ascii_case("ready")
             }) {
                 break;
             }

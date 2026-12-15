@@ -147,7 +147,7 @@ impl Node {
             let running = self.deployer.status().await.is_ok_and(|instances| {
                 instances
                     .iter()
-                    .any(|instance| instance.app_name == "web" && instance.state == "running")
+                    .any(|instance| instance.app_name == "web" && instance.is_ready())
             });
             if running {
                 return;

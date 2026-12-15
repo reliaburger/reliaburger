@@ -97,10 +97,38 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
     // At least one probe runs even if `initial_delay` consumed the deadline,
     // so a tight `health_timeout` degrades to a single-shot check rather than
     // failing without ever asking the app.
+    let mut target = crate::bun::probe::ProbeTarget {
+        grill,
+        instance: id,
+        host: &host,
+        exec_slots: crate::bun::probe::exec_probe_slots(),
+        slot_patience: std::time::Duration::ZERO,
+    };
+    // A deploy gate wants responsiveness, so network probes repeat at up to
+    // 500 ms. An exec probe is a process, so it keeps its own interval: a
+    // process every 500 ms per replacement is a cost the node pays in the
+    // busiest minute it has.
+    let cadence = match config.kind {
+        crate::bun::health::ProbeKind::Exec { .. } => config.interval,
+        _ => config.interval.min(std::time::Duration::from_millis(500)),
+    };
     loop {
-        last_status = crate::bun::probe::probe(&config, &host)
-            .await
-            .map_err(|error| format!("{}: {error}", id.0))?;
+        // A probe waits for its exec slots no longer than the gate has
+        // left (review of #2958): a slot another app holds can't stretch a
+        // deploy past its bound. One that can't get a slot in time fails
+        // the gate like the app not answering.
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        target.slot_patience = remaining;
+        last_status = match crate::bun::probe::probe_instance(&config, &target).await {
+            Ok(report) => report.status,
+            Err(crate::bun::probe::ProbeError::Exec(reason)) => {
+                return Err(format!(
+                    "{} failed its health check ({reason}), rolling back",
+                    id.0
+                ));
+            }
+            Err(error) => return Err(format!("{}: {error}", id.0)),
+        };
         if last_status == crate::bun::health::HealthStatus::Healthy {
             consecutive += 1;
             if consecutive >= config.threshold_healthy {
@@ -116,13 +144,20 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
             ));
         }
         tokio::time::sleep(
-            config
-                .interval
-                .min(deadline.saturating_duration_since(std::time::Instant::now()))
-                .min(std::time::Duration::from_millis(500)),
+            cadence.min(deadline.saturating_duration_since(std::time::Instant::now())),
         )
         .await;
     }
+}
+
+/// The state `instance_id` is in, if the supervisor knows it.
+fn instance_state<G: Grill>(
+    supervisor: &crate::bun::supervisor::WorkloadSupervisor<G>,
+    instance_id: &InstanceId,
+) -> Option<ContainerState> {
+    supervisor
+        .get_instance(instance_id)
+        .map(|instance| instance.state)
 }
 
 /// The address to probe an instance's health check at.
@@ -162,15 +197,33 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let created_at = instance.created_at;
             let results = self.deploy_ops_tx.clone();
             let shutdown = self.shutdown.clone();
+            let grill = self.supervisor.grill().clone();
+            // The probe runs in its own task and reports back over the
+            // deploy-op channel: the turn only processes results, and never
+            // waits on a connection, a process or a free exec slot.
             tokio::spawn(async move {
-                let status = tokio::select! {
+                // A steady probe waits at most one interval for its exec
+                // slots; the next one is due by then anyway.
+                let target = crate::bun::probe::ProbeTarget {
+                    grill: &grill,
+                    instance: &instance_id,
+                    host: &host,
+                    exec_slots: crate::bun::probe::exec_probe_slots(),
+                    slot_patience: config.interval,
+                };
+                let report = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    status = crate::bun::probe::probe(&config, &host) => status,
+                    report = crate::bun::probe::probe_instance(&config, &target) => report,
+                };
+                let (status, output) = match report {
+                    Ok(report) => (Ok(report.status), report.output),
+                    Err(error) => (Err(error), None),
                 };
                 let result = DeployOp::HealthProbeResult {
                     instance_id,
                     created_at,
                     status,
+                    output,
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => {},
@@ -180,11 +233,27 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
     }
 
+    /// Apply one network probe's result to its instance. For tests that
+    /// deliver results without an exec probe's output.
+    #[cfg(test)]
     pub(super) async fn complete_health_probe(
         &mut self,
         instance_id: InstanceId,
         created_at: Instant,
         status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
+    ) {
+        self.complete_probe(instance_id, created_at, status, None)
+            .await;
+    }
+
+    /// Apply one probe's result to its instance: [`Self::complete_health_probe`]
+    /// with what an exec probe's command said, kept as evidence.
+    pub(super) async fn complete_probe(
+        &mut self,
+        instance_id: InstanceId,
+        created_at: Instant,
+        status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
+        output: Option<String>,
     ) {
         self.health_inflight.remove(&instance_id);
         let now = Instant::now();
@@ -209,9 +278,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .schedule_next(instance_id, now);
             return;
         }
+        // A probe that couldn't run says nothing about what the command
+        // prints, so it clears the last output rather than leave a stale one
+        // as evidence (review of #2958).
+        if let Some(instance) = self.supervisor.get_instance_mut(&instance_id) {
+            instance.health_counters.last_probe_output = status.is_ok().then_some(output).flatten();
+        }
         // A probe that couldn't run isn't the app's failure, but it still
         // moves the startup and restart clocks, so a spec no probe can run
         // doesn't leave the instance starting for ever.
+        let before = instance_state(&self.supervisor, &instance_id);
         let transition = match status {
             Ok(status) => self
                 .supervisor
@@ -230,31 +306,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.record_never_healthy(&instance_id).await;
             }
         }
-        if let Ok(Some(ContainerState::Unhealthy)) = transition
-            && let Some(instance) = self.supervisor.get_instance(&instance_id)
-        {
-            self.record_event(
-                crate::bun::events::EventKind::Health,
-                crate::bun::events::EventSeverity::Warning,
-                Some(instance.app_name.clone()),
-                Some(instance.namespace.clone()),
-                format!(
-                    "instance {} is not ready: withdrawn from service; {}",
-                    instance_id.0,
-                    match instance
-                        .health_config
-                        .as_ref()
-                        .and_then(|config| config.restart_after)
-                    {
-                        Some(after) => format!(
-                            "restarted unless it's ready again within {}s",
-                            after.as_secs()
-                        ),
-                        None => "it won't be restarted (restart = false)".to_string(),
-                    }
-                ),
+        if let Ok(Some(next @ (ContainerState::Unhealthy | ContainerState::Running))) = transition
+            && matches!(
+                before,
+                Some(ContainerState::Running | ContainerState::Unhealthy)
             )
-            .await;
+        {
+            self.record_readiness_change(&instance_id, next, now).await;
         }
         // Retry publication even when health state already changed on an earlier
         // probe. A refused or deferred withdrawal must not advance the restart
@@ -284,6 +342,83 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.supervisor
             .health_checker_mut()
             .schedule_next(instance_id, now);
+    }
+
+    /// Record a ready instance's withdrawal (`health.not_ready`) or a
+    /// not-ready one's return (`health.ready`) (#634).
+    ///
+    /// Rate-limited per instance, so a flapping app doesn't flood the event
+    /// log: only the first [`FLAPPING_WITHDRAWALS_PER_HOUR`] withdrawals in
+    /// an hour, and the returns after them, are recorded. The withdrawal
+    /// that reaches the limit records `health.flapping` instead, and the
+    /// rest are left to `relish wtf` and the instance's status.
+    ///
+    /// [`FLAPPING_WITHDRAWALS_PER_HOUR`]: crate::bun::health::FLAPPING_WITHDRAWALS_PER_HOUR
+    async fn record_readiness_change(
+        &self,
+        instance_id: &InstanceId,
+        now_state: ContainerState,
+        now: Instant,
+    ) {
+        use crate::bun::health::FLAPPING_WITHDRAWALS_PER_HOUR;
+        let Some(instance) = self.supervisor.get_instance(instance_id) else {
+            return;
+        };
+        let withdrawals = instance.health_counters.withdrawals_in_the_last_hour(now);
+        let (rule, severity, message) = match now_state {
+            ContainerState::Unhealthy if withdrawals < FLAPPING_WITHDRAWALS_PER_HOUR => (
+                "health.not_ready",
+                crate::bun::events::EventSeverity::Warning,
+                format!(
+                    "instance {} is not ready: withdrawn from service; {}",
+                    instance_id.0,
+                    match instance
+                        .health_config
+                        .as_ref()
+                        .and_then(|config| config.restart_after)
+                    {
+                        Some(after) => format!(
+                            "restarted unless it's ready again within {}s",
+                            after.as_secs()
+                        ),
+                        None => "it won't be restarted (restart = false)".to_string(),
+                    }
+                ),
+            ),
+            ContainerState::Unhealthy if withdrawals == FLAPPING_WITHDRAWALS_PER_HOUR => (
+                "health.flapping",
+                crate::bun::events::EventSeverity::Warning,
+                format!(
+                    "instance {} was withdrawn {withdrawals} times in the last hour without a \
+                     restart; further withdrawals aren't recorded as events this hour",
+                    instance_id.0
+                ),
+            ),
+            ContainerState::Running if withdrawals < FLAPPING_WITHDRAWALS_PER_HOUR => (
+                "health.ready",
+                crate::bun::events::EventSeverity::Info,
+                format!(
+                    "instance {} is ready again: back in service, not restarted",
+                    instance_id.0
+                ),
+            ),
+            _ => return,
+        };
+        let mut decision =
+            crate::bun::decisions::Decision::new(rule).with("instance", &instance_id.0);
+        for (key, value) in health_evidence(instance) {
+            decision = decision.with(key, value);
+        }
+        decision = decision.with("withdrawals_last_hour", withdrawals.to_string());
+        self.record_decision(
+            crate::bun::events::EventKind::Health,
+            severity,
+            Some(instance.app_name.clone()),
+            Some(instance.namespace.clone()),
+            message,
+            decision,
+        )
+        .await;
     }
 
     /// Restart a not-ready instance whose withdrawal is published, once it
@@ -573,6 +708,10 @@ pub(super) fn health_evidence(
     }
     if let Some(error) = &instance.health_counters.last_probe_error {
         evidence.push(("probe_error", error.clone()));
+    }
+    // The app wrote this: `relish` shows it inside `untrusted`.
+    if let Some(output) = &instance.health_counters.last_probe_output {
+        evidence.push(("probe_output", output.clone()));
     }
     evidence
 }

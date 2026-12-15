@@ -198,14 +198,48 @@ port = 6379
 protocol = "tcp"          # probes health.port, or the app's port
 ```
 
-`exec` (a command run inside the instance, passing on exit status 0) is
-parsed, with its `command`, but `relish apply` refuses it until exec probes
-land (#634).
+`exec` runs a `command` inside the instance, where the app runs, with the
+app's own environment, and passes when it exits 0 within `timeout`. It's for
+the services whose own client says whether they're up:
+
+```toml
+[app.db]
+image = "postgres:17"
+port = 5432
+
+[app.db.health]
+protocol = "exec"
+command = ["pg_isready", "-q"]
+interval = 10             # at least 5 for exec
+startup_timeout = 600     # a database replaying its log may need longer than 300
+```
+
+`redis-cli ping` and `mysqladmin ping` work the same way, and so does
+`grpc_health_probe` for a gRPC service. An exec probe is a process, and on
+runc a `runc exec` too, so it costs more than a TCP connect: `relish apply`
+refuses an `interval` under 5 seconds or a `timeout` over 60 for one, and a
+node runs at most four exec probes at once, no more than two of them for any
+one app. A probe waiting for its turn isn't failing; its `timeout` starts
+once it runs. One that waits a whole `interval` for its turn gives up as the
+node's problem, not the app's. A command that doesn't exit within its
+`timeout` fails the probe and is killed, along with anything it started.
+Use commands that don't leave a daemon behind. A program the image doesn't
+have fails the probe too, and the decision says `couldn't start`. The first
+4 KiB of what the command printed, and its exit status, go into the
+`restart.health_failed` and `restart.never_healthy` decisions as
+`probe_output`, which `relish ... -o json` shows inside `untrusted`: the app
+wrote it.
+
+On an `exec` or `script` app the check runs on the host, beside the app, so
+the node's `[process_workloads] allowed_binaries` must name its program, as it
+must the app's own (placement and the node both check). Until mount isolation
+lands (#714), it sees the host as the app does.
 
 `health.port` works without an app `port`, so an app can probe a separate
 admin listener. `relish apply` refuses an `http` or `https` check without a
 `path`, a `path` on a `tcp` or `exec` check, a `command` on anything but
-`exec`, a check with no port to probe, a zero interval, timeout, threshold,
+`exec`, an `exec` check without one or with an `interval` under 5 seconds, a
+check with no port to probe, a zero interval, timeout, threshold,
 `startup_timeout` or `restart_after`, an `interval`, `initial_delay`,
 `startup_timeout` or `restart_after` over a day (86400 seconds), a
 `timeout` longer than the `interval`, a `startup_timeout` shorter than
@@ -230,6 +264,29 @@ same probe fails the same way. Fix the check, or give a slow starter a
 longer `startup_timeout`, and apply again. A probe the node couldn't run at all
 (a local error, never counted against the app) doesn't hold the window open
 either: the decision then names the error under `probe_error`.
+
+`relish apps NAME` names the three phases, with how long and why under any
+instance that isn't ready:
+
+```text
+$ relish apps db
+NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
+node-1                   default__db-0        db              default      starting   4121       0        2m
+                                              starting 2m10s/10m (exec pg_isready -q)
+node-2                   default__db-1        db              default      not-ready  3990       0        3h
+                                              not-ready 40s (restart in 20s): exited 2 (exec pg_isready -q)
+```
+
+`-o json` says the phase in each instance's `state`, with the details under
+`health`, and the runtime's own word (`health-wait`, `running`,
+`unhealthy`) in `runtime_state`. `relish apply --wait`
+says how far into its window a slow starter is (`1 starting (2m10s of 10m) on
+node-1`), so a database replaying its log doesn't look stuck. The node records
+`health.not_ready` and `health.ready` decisions as an instance leaves and
+rejoins traffic. An instance that does that four times in an hour without a
+restart is flapping: the node stops recording each flip, and `relish wtf`
+raises `health-flapping`. It also raises `never-ready` for an instance given up
+at its `startup_timeout`, and notes one that's past half its window.
 
 On a cluster there's one exception. An instance that still has no workload
 identity when its startup window runs out, because the leader couldn't sign
@@ -493,7 +550,11 @@ Every 30 seconds the leader averages each replica's use over
 sends the leader one summary per minute, after the minute is over. So the
 leader counts the window back from the newest complete minute, plus the
 minute before that one in case the newest hasn't arrived yet. Expect the first
-scale 1–3 minutes after load changes, depending on the window.
+scale 1–3 minutes after load changes, depending on the window. Replicas still
+in their startup window are left out of the average: a JVM or a model warming
+up burns CPU before it serves anything, and counting it would make a scale-up
+look like more load and scale again. A replica that's not ready (withdrawn
+after failing its check) still counts: that's load the app has.
 
 If the leader has no usage for an app for longer than its window plus two
 minutes, it can't scale it. It says so once, with a warning event, and again
@@ -1149,7 +1210,7 @@ image = "nginx:alpine"
 strategy = "rolling"      # or "blue-green"
 max_surge = 1             # default 1
 max_unavailable = 0       # default 0
-health_timeout = "60s"    # default 60s
+health_timeout = "60s"    # default: the app's startup_timeout (300s), or 60s with no check
 drain_timeout = "30s"     # default 30s
 auto_rollback = true      # default true
 ```
@@ -1195,8 +1256,19 @@ falls back to the cluster-wide history. A rollback changes the version and
 keeps the scale: an app running three replicas still runs three, and a deploy
 that only changed `replicas` isn't a version to roll back to.
 
-A new instance that doesn't turn healthy within `health_timeout` fails the
-deploy. With `auto_rollback` (the default) the node puts the previous version
+A new instance that doesn't become ready within `health_timeout` fails the
+deploy. Leave `health_timeout` out and the deploy waits 60 seconds, or as long
+as the check needs to pass once (`initial_delay`, `threshold_healthy`
+intervals and a `timeout`) if that's longer. An app that writes
+`[health] startup_timeout` gets that instead, so a database with
+`startup_timeout = 600` isn't rolled back at one minute. `relish apply` refuses
+a `health_timeout` too short for the check to pass `threshold_healthy` times
+from `initial_delay` (the deploy probes every half second, or every interval
+for exec): every deploy would roll back before its check could pass. A
+blue-green deploy waits the same way for every green instance before it
+switches. `relish apply --wait` without `--timeout` waits at least as long as
+the slowest app's rollout may take (each replica's wait and drain, one at a
+time, and a minute), so it doesn't give up while a rollout is still going. With `auto_rollback` (the default) the node puts the previous version
 back without ever running fewer replicas than it started with: if old
 instances had already retired, it restarts them on the previous spec first and
 only then stops the new ones. If even the previous spec won't start, it keeps

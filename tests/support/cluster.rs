@@ -623,6 +623,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         reliaburger::cluster::orchestrate::spawn_autoscaler(
             Arc::clone(&council),
             Arc::clone(&rollup_store),
+            aggregated_rx.clone(),
             Duration::from_millis(500),
             Some(Arc::clone(&event_store)),
             shutdown.clone(),

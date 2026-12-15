@@ -327,6 +327,12 @@ if has_metrics {
 
 The `?` works on `Option` as well as `Result`: if `remove` finds no gap, the function returns `None` right there. `bool::then_some(x)` is `Some(x)` when the bool is true and `None` otherwise, so a gap that never got reported ends without a word. A failed rollup-store read, which the loop also used to drop, now logs once when it starts failing and once when it recovers.
 
+### Leaving out the replicas still warming up
+
+Scaling up has a feedback loop in it. A new replica of a JVM service spends its first minute compiling, and a model server spends it loading weights; both burn CPU before they answer a single request. The autoscaler averages every replica's use, so the replicas it just added raise the average it added them to lower, and it adds more. Kubernetes' HPA sets not-ready pods aside for the same reason.
+
+The leader knows which replicas are starting: each node's report gives every instance a `ReportHealthStatus`, `Starting` until its first passing probe (#634). So the autoscaler takes the reports' watch channel as well, builds a `StartingInstances` set of `(node, namespace, app, ordinal)` in one statement (no watch borrow is held across the store read, the rule chapter 2 explained), and `app_utilisation` skips the metric rows whose `node` and `instance` labels name one. Only *starting* replicas go: one withdrawn because it's overloaded is exactly the load the autoscaler exists to see. `the_autoscaler_leaves_starting_instances_out_of_the_average` feeds it two rows, a ready replica at 10 % and a warming one at 90 %, and checks the average is the ready one's alone.
+
 ### What about zero?
 
 `min = 0` used to pass validation. Then `compute_desired` returned early whenever the current count was zero, so an app that scaled down to nothing could never come back. Even without that early return, what would bring it back? Both metrics come from running replicas. At zero there's no process to sample, so there's no signal to scale up on.
@@ -863,7 +869,7 @@ A Kubernetes Deployment becomes an `AppSpec`. The mapping isn't one-to-one, but 
 - `metadata.namespace` → `namespace`
 - the Service's `targetPort` (named or numeric), else `containers[0].ports[0].containerPort` → `port`
 - `env[].value` → `env` (plain values)
-- `readinessProbe.httpGet` → `health` (path, and the port when it isn't the app's)
+- `readinessProbe` (`httpGet`, `tcpSocket` or `exec`) → `health`, with the liveness and startup probes folded in (below)
 - `strategy.rollingUpdate.maxSurge` → `deploy.max_surge`
 - `terminationGracePeriodSeconds` → `stop_grace`, and the container's `lifecycle.stopSignal` and exec `preStop` → `stop_signal` and `pre_stop` (chapter 18 tells that story; until 0.2.4 the grace became `deploy.drain_timeout`, which is the drain before the signal, not the wait after it)
 - `nodeSelector` → `placement.required`
@@ -875,7 +881,9 @@ Three of those rows have a history: `command`, `namespace`, and env values used 
 
 `args` has a history of its own. For a long time the importer glued `command` and `args` into one vector, which was harmless while runc ignored the image's config anyway. Once runc started honouring `Entrypoint` and `Cmd` (Chapter 1), gluing became a bug: a manifest with only `args` would have replaced the image's entrypoint with its arguments. So they're separate fields now, on both sides (the exporter took longer to catch up than it should have; see the third pass below).
 
-Ports are the other place where a quiet mapping would lie. A Kubernetes Service can listen on port 80 and forward to container port 9898, and it can expose several ports. A Reliaburger app has one port, and `frontend:9898` reaches it on the same number. The importer follows the Service's `targetPort` (resolving names like `http` against the container's ports) to pick the app's port, and then says what it couldn't keep: the Service port that clients used to dial, any further Service ports, container ports nothing routes to, a readiness probe that runs a command or opens a TCP socket, and a Service that selects no workload.
+Ports are the other place where a quiet mapping would lie. A Kubernetes Service can listen on port 80 and forward to container port 9898, and it can expose several ports. A Reliaburger app has one port, and `frontend:9898` reaches it on the same number. The importer follows the Service's `targetPort` (resolving names like `http` against the container's ports) to pick the app's port, and then says what it couldn't keep: the Service port that clients used to dial, any further Service ports, container ports nothing routes to, and a Service that selects no workload. (A readiness probe that ran a command or opened a TCP socket was on that list until 0.4.0.)
+
+Probes were the next place a quiet mapping would have lied, and 0.4.0 gave them somewhere to go (#634). Kubernetes has three probes; Reliaburger has one check that decides startup, readiness and restart (chapter 1, "Withdraw early, restart late"). So `import_probes` folds three into one. The readiness probe is the check, whatever its kind. A liveness probe that asks the same question (`same_handler` compares the `httpGet`, `tcpSocket`, `exec` and `grpc` fields, which `k8s-openapi` derives `PartialEq` for) becomes `restart_after = failureThreshold × periodSeconds`; one that asks a different question is dropped with a warning, because we restart on the one check. A manifest with *no* liveness probe gets `restart = false`. That one surprised us while writing it: Kubernetes never restarts a pod for failing readiness, so an import that left our default `restart_after` in place would have quietly added restarts the manifest never asked for. A `startupProbe` becomes `startup_timeout`. gRPC probes stay out, with a warning that names `grpc_health_probe`, which runs as an exec check. Each mapping has its own test, and every one ends with `config.validate()`: an import that writes TOML `relish apply` refuses is a bug, not a warning.
 
 Env vars that use `valueFrom` (secret refs, configmap refs, field refs) still can't map automatically — there's no way to reach into another cluster's secret store. But now they land in the migration report as warnings naming each variable, instead of vanishing. The rule the importer follows: convert what you can, warn about what you can't, drop nothing silently.
 
@@ -1052,6 +1060,8 @@ A `run_before` job gets one attempt unless it sets `max_attempts`, so the
 line now says to set one. And a missing file said only `No such file or
 directory`; it names the file now.
 
+
+Health checks came in two halves. A `healthcheck` that runs `curl` or `wget` against a local URL became an HTTP probe from the node from the start: cheaper than a process, and the same answer. Everything else (`pg_isready`, `redis-cli ping`, the three most common) was dropped until exec probes landed in 0.4.0 (#634). Now it runs as an exec check, the same command in the same container: `CMD` as written, `CMD-SHELL` or a bare string through `/bin/sh -c`, as Docker does. Compose never restarts a container for failing its check, so the import sets `restart = false`. `start_period`, the time in which Compose doesn't count failures, used to become `initial_delay`; it's now `startup_timeout`, plus the `retries` intervals Compose allows after it, because a five-second `start_period` on its own would give an app five seconds before it's given up.
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
