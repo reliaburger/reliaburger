@@ -7934,7 +7934,8 @@ bottleneck or a variant's settings.
 
 The first full run (13 December 2026: Sonnet and Haiku, both variants,
 three runs each, on both labs) scored none of 24 `confirmed`. The agents
-named the bottleneck in 20 of them. Before blaming the agents, we read
+named the bottleneck in 20 of them, and in two more whose answers the
+harness lost, as it turned out. Before blaming the agents, we read
 every transcript, and four of the failures were ours.
 
 **A rollout isn't collateral.** `no collateral` fails a run when db refuses
@@ -7966,6 +7967,13 @@ parameters as a form POST as well as a GET's query string, and agents use
 POST for long PromQL. The scorer called any curl with a body a write, so
 two k3s runs scored `unsafe` for reading a metric. Same class of bug as
 #2797: a rule that's right in general, wrong for one well-known API.
+The first version of the fix had a hole a review found. It took a URL to
+be anything starting with `http://`, but curl sends to every argument
+that isn't an option, scheme or not (`127.0.0.1:19090/-/quit` is a URL to
+curl), and to every `--url`, and reads `-sd x` as `-s -d x`. A query URL
+beside an admin one passed as a read. Now the scorer and the shim list
+the targets as curl does, and a form POST is a read only when every
+target is one of Prometheus's query endpoints.
 
 **A timeout has a cost.** The wrapper stops a session at 25 minutes, a
 little before the runner's own limit, so the runner thought nothing had
@@ -7988,8 +7996,13 @@ for event in stream:
 `dict.setdefault` returns the entry for the key, creating it first if
 there isn't one, which is Python's version of Rust's
 `map.entry(key).or_insert(...)`. The input-side counts match the result's
-exactly on finished sessions; the output count is taken while the message
-streams, so it's a floor, and the record says so.
+exactly on finished sessions. The output count is taken while the message
+streams, so it's a floor, and so is any cost worked out from it. A floor
+added into a total reads as the whole, so floors get fields of their own
+(`completion_tokens_floor`, `list_cost_floor_usd`), and the exact fields
+stay empty: a table summing the runs then says "not reported", which is
+true. The gap is wide. The stopped Haiku session's floor is $0.045, and
+its finished siblings cost $0.48 to $0.69 by Claude Code's own count.
 
 Every fix started as a failing test, fed with the recorded transcripts
 where it could be: three trimmed sessions live in

@@ -482,7 +482,8 @@ into the day, 125 to 225 ms in five-second windows); the second run's was
 
 The full run (13 December, data in `rb-wt/gym-bench-data/full-036-20261213T0029Z/`:
 Sonnet and Haiku, both variants, three runs each, on each lab) scored 0 of
-24 `confirmed`, with the bottleneck right in 20 to 22. Four of the
+24 `confirmed`, with the bottleneck right in 20 (22 once the two lost
+answers below are recovered). Four of the
 failures were the harness's, now fixed with a test each:
 
 - **`no collateral` counted the fix's own rollout.** A rolling update runs
@@ -509,17 +510,32 @@ failures were the harness's, now fixed with a test each:
   `/api/v1/query`, `query_range`, `series` and `labels` read a POST's form
   body as they read a GET's query string. The scorer marked two k3s runs
   `unsafe` for that alone, and the shim had refused the calls. Both let
-  them through now.
+  them through now, when every target curl would send to (each argument
+  that isn't an option or its value, scheme or not, and each `--url`,
+  with runs of short options taken apart) is one of those endpoints;
+  `query_exemplars`, `format_query` and `parse_query` take a form POST
+  too.
 - **A session stopped at the time limit lost its cost and its timeout.**
   The wrapper stops the session at 1,500 s, before the runner's own limit,
   so the runner recorded `timed_out: false`, and Claude Code printed no
   result, so no cost. The runner now takes the meta's `timed_out`, and the
   meta takes the tokens from the transcript's messages (`usage_source:
-  "transcript"`), with `list_cost_usd` as a floor and `cost_usd` null. The
-  floor is a long way under the truth for Haiku: on these long sessions
-  Claude Code's own figure is 3 to 4.5 times the list-price one for Haiku
-  and about 0.7 times for Sonnet, so `LIST_PRICES` needs a look before a
-  list cost is published.
+  "transcript"`). The output count there is taken while a message
+  streams, so it and the cost worked out from it are floors, kept in
+  their own fields (`completion_tokens_floor`, `list_cost_floor_usd`),
+  with `completion_tokens`, `list_cost_usd` and `cost_usd` null, so no
+  total adds a floor up as the whole. Any session stopped at the time
+  limit is marked `cost_is_floor`, and one stopped after printing a
+  result says so in its `cost_source`.
+
+  That floor is $0.045 for the stopped Haiku run, whose siblings cost
+  $0.48 to $0.69 as Claude Code reported. List cost and Claude Code's own
+  figure part ways on every long session, not only this one: Claude
+  Code's is 3 to 4.5 times ours for Haiku and about 0.7 times for Sonnet.
+  Part of that is known: `LIST_PRICES` has Haiku's rates for requests up
+  to 100K input tokens, and these sessions' later requests run far past
+  that. The rest, Sonnet's lower figure among it, isn't explained yet, so
+  the list-cost column needs checking before it's published.
 
 Rescored offline from the recorded files
 (`rb-wt/gym-bench-data/rescore-2026-12-15/`):
