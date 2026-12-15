@@ -1437,6 +1437,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     tokio::spawn(reliaburger::bun::malloc_trim::run_malloc_trim_loop(
         shutdown.clone(),
     ));
+    // `kill -USR2` asks for malloc_stats and a trim now (#2946).
+    #[cfg(unix)]
+    tokio::spawn(reliaburger::bun::malloc_trim::run_malloc_point_listener(
+        shutdown.clone(),
+    ));
     let readiness = reliaburger::bun::readiness::ReadinessTracker::new();
     for name in ["agent", "api", "registry"] {
         readiness.register(name, true).await;

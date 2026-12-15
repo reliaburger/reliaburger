@@ -2175,7 +2175,16 @@ the real `curl … | sh` install against it on every host we advertise.
    node's writes at 20 IOPS, that node's agent-loop turns over the 1 s budget
    are recorded as info, not failures: a turn that journals there is slow by
    construction (#972). Every other node's turns, and that node's once the
-   window closes, still fail the tier.
+   window closes, still fail the tier. Once the throttle is lifted, and
+   before the settle's checks judge that node's RSS, the harness sends its
+   Bun `SIGUSR2`: Bun prints `malloc_stats()` to its journal and calls
+   `malloc_trim(0)`, so `leak-rss` reads the memory Bun holds, not the
+   pages glibc kept from the queues that filled behind the stalled disk
+   ([#2946](https://github.com/reliaburger/reliaburger/issues/2946)). The
+   report goes in `malloc/after-node-slow-fsync-N/` and a `malloc.jsonl`
+   row, which the record tables beside any day-tier points. Nothing stops,
+   so no failure is excused, and a Bun that doesn't catch `SIGUSR2` (its
+   `SigCgt` mask says) isn't sent it.
    The soak VMs use Lima's default gRPC port forwarder, the one quickstart
    users run; the harness unsets `LIMA_SSH_PORT_FORWARDER` so a caller's
    shell can't switch it. 0.2.0's soaks forwarded over SSH instead, because

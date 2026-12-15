@@ -14,6 +14,12 @@
 //! Tokio's blocking pool, because it locks each arena while it works and
 //! must not stall a runtime worker. On any other C library (macOS, musl)
 //! there is nothing to call and the loop returns at once.
+//!
+//! `SIGUSR2` asks for a malloc point at once (#2946): glibc's
+//! `malloc_stats()` report on stderr, so the journal, then a trim, then one
+//! line saying how long the trim took. The soak sends it after a slow-disk
+//! fault, so its leak check reads the memory Bun holds rather than the
+//! free pages glibc kept from the stall.
 
 use std::time::{Duration, Instant};
 
@@ -47,6 +53,84 @@ pub fn trim_now() -> bool {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         false
+    }
+}
+
+/// The start of the line Bun writes after each malloc point, which the
+/// soak waits for in the journal.
+pub const POINT_LINE_PREFIX: &str = "bun: malloc point on SIGUSR2:";
+
+/// One malloc point: glibc's `malloc_stats()` report on stderr, then
+/// [`trim_now`]. Returns whether the trim released memory; always `false`
+/// where [`SUPPORTED`] is `false`.
+pub fn point_now() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: malloc_stats takes no arguments and only reads malloc's
+        // own state under its per-arena locks, writing the report to
+        // stderr through glibc's stdio, so any thread may call it.
+        unsafe { libc::malloc_stats() };
+    }
+    trim_now()
+}
+
+/// The line Bun writes after a malloc point whose trim took `took`.
+pub fn point_line(took: Duration, released: bool) -> String {
+    if !SUPPORTED {
+        return format!("{POINT_LINE_PREFIX} no glibc malloc here, nothing to report");
+    }
+    let released = if released { "yes" } else { "no" };
+    format!(
+        "{POINT_LINE_PREFIX} malloc_stats above, malloc_trim took {} ms, released memory: {released}",
+        took.as_millis()
+    )
+}
+
+/// Take a malloc point each time Bun gets `SIGUSR2`, until `shutdown`.
+///
+/// The handler is installed on every Unix, glibc or not, so the signal
+/// never falls through to its default action, which ends the process.
+#[cfg(unix)]
+pub async fn run_malloc_point_listener(shutdown: CancellationToken) {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::user_defined2()) {
+        Ok(requests) => run_point_loop(requests, shutdown, point_now).await,
+        Err(error) => {
+            crate::diag!("bun: failed to install the SIGUSR2 malloc point handler: {error}")
+        }
+    }
+}
+
+/// Call `point` on the blocking pool for each signal `requests` receives,
+/// until `shutdown`, and report each one on stderr.
+#[cfg(unix)]
+pub async fn run_point_loop<F>(
+    mut requests: tokio::signal::unix::Signal,
+    shutdown: CancellationToken,
+    point: F,
+) where
+    F: Fn() -> bool + Clone + Send + 'static,
+{
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            received = requests.recv() => {
+                if received.is_none() {
+                    return;
+                }
+            }
+        }
+        let point = point.clone();
+        let timed = move || {
+            let started = Instant::now();
+            let released = point();
+            (started.elapsed(), released)
+        };
+        // A join error means the runtime is shutting down.
+        let Ok((took, released)) = tokio::task::spawn_blocking(timed).await else {
+            return;
+        };
+        crate::diag!("{}", point_line(took, released));
     }
 }
 
@@ -192,6 +276,58 @@ mod tests {
         // Free something first so glibc has pages it could hand back.
         drop(vec![0u8; 4 << 20]);
         let released = trim_now();
+        if !SUPPORTED {
+            assert!(!released);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_point_signal_runs_one_point_per_signal() {
+        use nix::sys::signal::{Signal, raise};
+        use tokio::signal::unix::{SignalKind, signal};
+
+        // The stream is registered before the first raise, so tokio's
+        // handler, not the default action, catches it.
+        let requests = signal(SignalKind::user_defined2()).unwrap();
+        let shutdown = CancellationToken::new();
+        let (point, mut calls) = reporting_trim();
+        let points = tokio::spawn(run_point_loop(requests, shutdown.clone(), point));
+        for _ in 0..2 {
+            raise(Signal::SIGUSR2).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), calls.recv())
+                .await
+                .expect("a point within 5 s of the signal")
+                .unwrap();
+        }
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), points)
+            .await
+            .expect("the loop returns on the cancel")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_point_line_says_how_long_the_trim_took() {
+        let line = point_line(Duration::from_millis(12), true);
+        if SUPPORTED {
+            assert_eq!(
+                line,
+                "bun: malloc point on SIGUSR2: malloc_stats above, malloc_trim took 12 ms, released memory: yes"
+            );
+        } else {
+            assert_eq!(
+                line,
+                "bun: malloc point on SIGUSR2: no glibc malloc here, nothing to report"
+            );
+        }
+        assert!(point_line(Duration::ZERO, false).starts_with(POINT_LINE_PREFIX));
+    }
+
+    #[test]
+    fn point_now_is_safe_to_call_and_a_no_op_off_glibc() {
+        drop(vec![0u8; 4 << 20]);
+        let released = point_now();
         if !SUPPORTED {
             assert!(!released);
         }

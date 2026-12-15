@@ -3026,7 +3026,9 @@ def main(argv=None):
     point = commands.add_parser("malloc-point", help="keep one node's malloc_stats/malloc_trim report in malloc.jsonl (#1417)")
     point.add_argument("evidence")
     point.add_argument("--node", required=True)
-    point.add_argument("--hour", required=True, type=int)
+    when = point.add_mutually_exclusive_group(required=True)
+    when.add_argument("--hour", type=int)
+    when.add_argument("--after", help="the fault the point follows, such as node-slow-fsync-3 (#2946)")
     point.add_argument("--report", required=True)
     due = commands.add_parser("malloc-due", help="print the soak hour whose malloc point is due now, if any (#1417)")
     due.add_argument("evidence")
@@ -3170,14 +3172,14 @@ def main(argv=None):
         print(choose(args.evidence, args.what, args.low, args.high))
         return 0
     if args.command == "malloc-point":
-        entry = malloc_points.row(args.node, args.hour, Path(args.report).read_text(errors="replace"))
+        entry = malloc_points.row(args.node, args.hour, Path(args.report).read_text(errors="replace"), args.after)
         malloc_points.append(args.evidence, entry)
         start, end = entry["attach_start"], entry["attach_end"]
         timed = isinstance(start, float) and isinstance(end, float)
         append_event(args.evidence, phase="diagnostic:malloc-trim", target=args.node,
                      ts=int(start) if timed else None, duration=math.ceil(end - start) if timed else None,
-                     exit=entry["gdb_exit"],
-                     detail=f"hour {args.hour}: RSS {entry['before'].get('rss_kb')} kB before the trim, "
+                     exit=entry["exit"],
+                     detail=f"{malloc_points.label(entry)} ({entry['via']}): RSS {entry['before'].get('rss_kb')} kB before the trim, "
                             f"{entry['after'].get('rss_kb')} kB after; malloc in use {entry['in_use_bytes']} B")
         return 0
     if args.command == "malloc-due":

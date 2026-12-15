@@ -1013,11 +1013,26 @@ malloc_point() {
     say "malloc point, hour $hour: malloc_stats and malloc_trim(0) in each node's Bun"
     for node in 1 2 3; do
         [ "${down[node]}" = 0 ] || continue
-        { printf 'bun_memory_awk=%q\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
+        { printf 'bun_memory_awk=%q\nmalloc_via=gdb\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
             | gsh_in "$node" > "$directory/${vm[node]}.txt" 2>&1 || true
         check malloc-point "$evidence" --node "${vm[node]}" --hour "$hour" --report "$directory/${vm[node]}.txt" \
             || event --phase harness-error --target malloc-point --detail "${vm[node]} hour $hour"
     done
+}
+
+# A malloc point on one node after a fault, every tier (#2946): Bun takes
+# it itself on SIGUSR2, so no debugger and no pause. A slow-disk hold fills
+# queues that Bun frees once the disk catches up, and glibc keeps those
+# pages until Bun's ten-minute trim; without this, leak-rss judged the
+# node on that high-water mark. The report is kept in malloc/after-FAULT/.
+malloc_point_after() {
+    local node=$1 fault=$2 directory=$evidence/malloc/after-$2
+    mkdir -p "$directory"
+    say "malloc point after $fault on ${vm[node]}: SIGUSR2 for malloc_stats and malloc_trim(0)"
+    { printf 'bun_memory_awk=%q\nmalloc_via=signal\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
+        | gsh_in "$node" > "$directory/${vm[node]}.txt" 2>&1 || true
+    check malloc-point "$evidence" --node "${vm[node]}" --after "$fault" --report "$directory/${vm[node]}.txt" \
+        || event --phase harness-error --target malloc-point --detail "${vm[node]} after $fault"
 }
 
 wait_cluster() {
@@ -1838,6 +1853,8 @@ slot_node_fault() {
     done
     gsh "$node" "$(node_fault_script "$kind" stop)" >> "$log" 2>&1 \
         || record_failure "node-$kind" "could not remove $kind from ${vm[node]}; see ${log##*/}"
+    # Before the settle's checks judge the node's RSS (#2946).
+    [ "$kind" != slow-fsync ] || malloc_point_after "$node" "node-$kind-$node_fault_index"
     settle "fault:node-$kind" 300 || true
     avoid=0
 }

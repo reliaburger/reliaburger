@@ -760,3 +760,24 @@ and each cause has its own fix:
   cluster even though the other nodes keep running.
 - A node's own logs are in its service manager's journal; on a laptop cluster,
   `relish local status` prints the VM names for `limactl shell`.
+
+## When Bun's memory looks high
+
+Bun allocates through the C library's `malloc`. On Linux, glibc keeps memory
+that Bun has freed, ready for its next allocation, so after a burst (a slow
+disk that queued writes, a big log query) `top` and `relish nodes` can show
+Bun's resident memory well above what it's using. Bun hands those pages back
+every ten minutes. To see the split at once, send Bun `SIGUSR2` on the node:
+
+```sh
+sudo kill -USR2 "$(systemctl show -p MainPID --value reliaburger.service)"
+journalctl -u reliaburger.service -n 30 -o cat
+```
+
+Bun writes glibc's `malloc_stats()` report to its journal, then gives every
+free page back and logs `bun: malloc point on SIGUSR2:` with how long that
+took. In the report, `in use bytes` is what Bun holds and `system bytes` is
+what malloc had from the kernel. Resident memory that falls after the signal
+was free memory, not a leak; `in use bytes` that keeps rising from one signal
+to the next is worth an issue. Nothing pauses, and it's safe on a busy node.
+On macOS there's no glibc to ask, and Bun just says so.
