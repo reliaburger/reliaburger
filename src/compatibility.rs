@@ -458,7 +458,7 @@ pub struct Compatibility {
 /// summary's leader view. An older node can't read the entry or the
 /// snapshot; this bump already keeps it out of the cluster.
 ///
-/// The 0.4.1 train (65/80): a worker keeps one connection open to the
+/// The 0.4.0 train (65/80): a worker keeps one connection open to the
 /// leader's report listener and sends every report over it, each frame
 /// acknowledged before the next (#2605). A frame is unchanged, but a
 /// listener from before serves one frame a connection, so a newer worker
