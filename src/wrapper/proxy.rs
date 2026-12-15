@@ -43,6 +43,9 @@ pub struct ProxyState {
     /// counted in KiB. A request that would take the total past it is
     /// answered 503 before its body is read (#2381).
     pub request_body_budget: Arc<Semaphore>,
+    /// Slots for reading and dropping request bodies the proxy won't
+    /// forward, [`MAX_UNREAD_BODY_DRAINS`] of them (#2961).
+    pub unread_body_drains: Arc<Semaphore>,
     /// Shared drain tracker. When Bun retires an old backend it starts a
     /// drain here; the proxy bumps that instance's in-flight count around
     /// each forwarded request so Bun waits for it to reach zero before
@@ -346,6 +349,7 @@ pub async fn bind_proxy_with_acme(
         request_body_budget: Arc::new(Semaphore::new(
             budget_units(config.request_body_budget_bytes).min(Semaphore::MAX_PERMITS),
         )),
+        unread_body_drains: Arc::new(Semaphore::new(MAX_UNREAD_BODY_DRAINS)),
         drains,
         view_lease,
         empty_pool_log: Default::default(),
@@ -991,7 +995,8 @@ struct BodyProgress {
 struct StreamingBody {
     /// What arrived before the proxy gave up buffering. Sent first.
     prefix: Option<axum::body::Bytes>,
-    rest: axum::body::BodyDataStream,
+    /// The rest of the body, until the stream ends or fails.
+    rest: Option<axum::body::BodyDataStream>,
     /// Bytes read from the client so far, the prefix included.
     received: u64,
     /// The route's body limit.
@@ -999,30 +1004,46 @@ struct StreamingBody {
     /// How long the client may send nothing.
     idle: std::time::Duration,
     progress: Arc<BodyProgress>,
-    /// Set once the stream has failed, so it ends instead of reading on.
-    failed: bool,
+    /// [`ProxyState::unread_body_drains`], for the rest of a body the
+    /// upstream request didn't take.
+    unread_drains: Arc<Semaphore>,
     /// The prefix's share of the body budget, returned when the body ends.
     _budget: OwnedSemaphorePermit,
+}
+
+impl Drop for StreamingBody {
+    /// The upstream request can end with the client still sending: the
+    /// backend answered early, or the proxy gave up on it. Read and drop
+    /// the rest, so the client hears the answer instead of a reset (#2961).
+    fn drop(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            discard_unread_body(rest, self.idle, &self.unread_drains);
+        }
+    }
 }
 
 impl StreamingBody {
     /// The body as a stream of chunks. A chunk past the limit, a client
     /// that goes quiet for the body deadline, or a broken client body fails
-    /// the stream, which fails the upstream request, and records why.
+    /// the stream, which fails the upstream request, and records why. The
+    /// rest of a body past the limit is read and dropped, so the client
+    /// reads its 413 (#2961).
     fn into_stream(
         self,
     ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send {
         use futures_util::StreamExt;
         futures_util::stream::unfold(self, |mut body| async move {
-            if body.failed {
-                return None;
-            }
             if let Some(prefix) = body.prefix.take() {
                 body.progress.activity.notify_one();
                 return Some((Ok(prefix), body));
             }
-            let refusal = match tokio::time::timeout(body.idle, body.rest.next()).await {
-                Ok(None) => return None,
+            let rest = body.rest.as_mut()?;
+            let refusal = match tokio::time::timeout(body.idle, rest.next()).await {
+                Ok(None) => {
+                    // Finished: nothing left for `Drop` to discard.
+                    drop(body.rest.take());
+                    return None;
+                }
                 Ok(Some(Ok(chunk))) => {
                     body.received = body.received.saturating_add(chunk.len() as u64);
                     if body.received <= body.limit {
@@ -1035,7 +1056,11 @@ impl StreamingBody {
                 Err(_) => StatusCode::REQUEST_TIMEOUT,
             };
             let _ = body.progress.refusal.set(refusal);
-            body.failed = true;
+            if let Some(rest) = body.rest.take()
+                && refusal == StatusCode::PAYLOAD_TOO_LARGE
+            {
+                discard_unread_body(rest, body.idle, &body.unread_drains);
+            }
             let error = std::io::Error::other(format!("request body refused: {refusal}"));
             Some((Err(error), body))
         })
@@ -1055,13 +1080,80 @@ impl StreamingBody {
 /// Only the first [`REQUEST_BODY_BUFFER_BYTES`] are held. A body that ends
 /// within them comes back whole; a longer one comes back as a
 /// [`StreamingBody`], which applies the same limits to the rest as it flows.
+///
+/// A body refused with 413 or 503 is one the client is still sending, so
+/// the refusal hands back what is left of it, for the caller to discard
+/// after answering (#2961).
 async fn read_request_body(
     body: Body,
     declared_length: Option<u64>,
     max_bytes: u64,
     idle: std::time::Duration,
     budget: &Arc<Semaphore>,
-) -> Result<RequestBody, StatusCode> {
+    unread_drains: &Arc<Semaphore>,
+) -> Result<RequestBody, BodyRefusal> {
+    let mut stream = body.into_data_stream();
+    match buffer_request_body(&mut stream, declared_length, max_bytes, idle, budget).await {
+        Ok(Buffered::Whole { bytes, permit }) => Ok(RequestBody::Whole {
+            bytes,
+            _budget: permit,
+        }),
+        Ok(Buffered::Partial { buffer, permit }) => Ok(RequestBody::Streaming(StreamingBody {
+            received: buffer.len() as u64,
+            prefix: Some(axum::body::Bytes::from(buffer)),
+            rest: Some(stream),
+            limit: max_bytes,
+            idle,
+            progress: Arc::default(),
+            unread_drains: Arc::clone(unread_drains),
+            _budget: permit,
+        })),
+        Err(status) => {
+            let unsent = matches!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE | StatusCode::SERVICE_UNAVAILABLE
+            );
+            Err(BodyRefusal {
+                status,
+                unread: unsent.then_some(stream),
+            })
+        }
+    }
+}
+
+/// A request body the proxy won't forward.
+struct BodyRefusal {
+    /// What the client is told.
+    status: StatusCode,
+    /// The rest of a body the client is still sending, when it is worth
+    /// reading and dropping so the client hears the refusal.
+    unread: Option<axum::body::BodyDataStream>,
+}
+
+/// How much of a request body [`buffer_request_body`] read.
+enum Buffered {
+    /// All of it.
+    Whole {
+        bytes: axum::body::Bytes,
+        permit: OwnedSemaphorePermit,
+    },
+    /// The first [`REQUEST_BODY_BUFFER_BYTES`] or a little more; the rest is
+    /// still in the stream.
+    Partial {
+        buffer: Vec<u8>,
+        permit: OwnedSemaphorePermit,
+    },
+}
+
+/// Hold the start of a request body, within the limits
+/// [`read_request_body`] describes.
+async fn buffer_request_body(
+    stream: &mut axum::body::BodyDataStream,
+    declared_length: Option<u64>,
+    max_bytes: u64,
+    idle: std::time::Duration,
+    budget: &Arc<Semaphore>,
+) -> Result<Buffered, StatusCode> {
     use futures_util::StreamExt;
 
     if declared_length.is_some_and(|length| length > max_bytes) {
@@ -1083,14 +1175,13 @@ async fn read_request_body(
     let mut held_units = budget_units(reserved);
     let mut permit = take(held_units)?;
     let mut buffer = Vec::new();
-    let mut stream = body.into_data_stream();
     while buffer.len() <= REQUEST_BODY_BUFFER_BYTES {
         let chunk = match tokio::time::timeout(idle, stream.next()).await {
             Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
             Ok(None) => {
-                return Ok(RequestBody::Whole {
+                return Ok(Buffered::Whole {
                     bytes: axum::body::Bytes::from(buffer),
-                    _budget: permit,
+                    permit,
                 });
             }
             Ok(Some(Err(_))) => return Err(StatusCode::BAD_REQUEST),
@@ -1106,16 +1197,70 @@ async fn read_request_body(
             held_units = needed_units;
         }
     }
-    Ok(RequestBody::Streaming(StreamingBody {
-        received: buffer.len() as u64,
-        prefix: Some(axum::body::Bytes::from(buffer)),
-        rest: stream,
-        limit: max_bytes,
-        idle,
-        progress: Arc::default(),
-        failed: false,
-        _budget: permit,
-    }))
+    Ok(Buffered::Partial { buffer, permit })
+}
+
+/// How long the proxy goes on reading a request body it won't forward,
+/// after it has answered (#2961).
+const UNREAD_BODY_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most of a request body it won't forward that the proxy reads and
+/// drops. Enough for an honest client that overshot a limit by a few MiB;
+/// a longer body is reset, as it was before #2961.
+const UNREAD_BODY_LINGER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many unread bodies a node reads and drops at once. A drain outlives
+/// its request, so neither the request permits nor the body budget count
+/// it, and a client opening many connections that each declare a huge
+/// body could otherwise leave a drain, and an open socket, behind on every
+/// one. Past the cap the body is dropped and the client reset, as before
+/// #2961; 64 covers honest overshoots on a busy node.
+const MAX_UNREAD_BODY_DRAINS: usize = 64;
+
+/// Read and drop what is left of a request body the proxy won't forward,
+/// in the background, for at most [`UNREAD_BODY_LINGER`] and
+/// [`UNREAD_BODY_LINGER_BYTES`], and no longer than `idle` between chunks.
+/// Each drain holds one of `slots` until it ends; with none free, the body
+/// is dropped at once. True if a drain started.
+///
+/// Closing a connection with request bytes still unread makes the kernel
+/// reset it, and a client still writing its body then sees the reset
+/// instead of the answer the proxy has already sent: a 413, a 503, or a
+/// backend's early answer (#2961). Reading on keeps the connection open
+/// until the client has finished sending, as nginx's lingering close does.
+/// The task ends with the connection, or at the bounds, so it needs no
+/// shutdown signal of its own.
+fn discard_unread_body(
+    mut rest: axum::body::BodyDataStream,
+    idle: std::time::Duration,
+    slots: &Arc<Semaphore>,
+) -> bool {
+    // A body dropped while the runtime shuts down has no client left to
+    // read an answer, and `tokio::spawn` would panic without a runtime.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+        return false;
+    };
+    runtime.spawn(async move {
+        use futures_util::StreamExt;
+        // Held until the drain ends, however it ends.
+        let _slot = slot;
+        let drain = async {
+            let mut discarded: u64 = 0;
+            while discarded < UNREAD_BODY_LINGER_BYTES {
+                match tokio::time::timeout(idle, rest.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        discarded = discarded.saturating_add(chunk.len() as u64);
+                    }
+                    _ => return,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(UNREAD_BODY_LINGER, drain).await;
+    });
+    true
 }
 
 /// The upstream sent nothing for the route's idle timeout.
@@ -1314,11 +1459,29 @@ async fn do_proxy(
         body_limit,
         listener.request_body_idle,
         &state.request_body_budget,
+        &state.unread_body_drains,
     )
     .await
     {
         Ok(request_body) => request_body,
-        Err(status) => return status.into_response(),
+        Err(BodyRefusal { status, unread }) => {
+            // A client waiting for `100 Continue` hasn't sent its body, and
+            // reading would ask it to (#2961).
+            let expects_continue = parts
+                .headers
+                .get(axum::http::header::EXPECT)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+            if let Some(unread) = unread
+                && !expects_continue
+            {
+                discard_unread_body(
+                    unread,
+                    listener.request_body_idle,
+                    &state.unread_body_drains,
+                );
+            }
+            return status.into_response();
+        }
     };
     // Held until the proxy answers: it carries the whole body's budget share.
     let (upstream_body, progress, _whole_body) = match request_body {
@@ -3243,6 +3406,37 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         condition()
+    }
+
+    /// A body that stays open until its sender is dropped.
+    fn open_body() -> (
+        tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+        axum::body::BodyDataStream,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        (sender, Body::from_stream(stream).into_data_stream())
+    }
+
+    /// #2961: drains of unread bodies outlive their requests, so they count
+    /// against a node-wide cap of their own. Past it, the body is dropped
+    /// (and the client reset) instead, and every drain gives its slot back
+    /// when it ends.
+    #[tokio::test]
+    async fn unread_body_drains_stop_at_the_cap_and_give_their_slots_back() {
+        let drains = Arc::new(Semaphore::new(2));
+        let idle = std::time::Duration::from_secs(30);
+        let mut senders = Vec::new();
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            let (sender, body) = open_body();
+            senders.push(sender);
+            started.push(discard_unread_body(body, idle, &drains));
+        }
+        assert_eq!(started, [true, true, false]);
+        assert_eq!(drains.available_permits(), 0);
+        drop(senders);
+        assert!(eventually(|| drains.available_permits() == 2).await);
     }
 
     /// #2381: a body that stops arriving is answered 408 once it has been
