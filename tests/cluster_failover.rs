@@ -2782,29 +2782,40 @@ mod controller;
 
 const POSTGRES_PAIR: &str = include_str!("../examples/controller/postgres-pair.toml");
 
+/// The port the stand-in for Postgres listens on, in place of the
+/// template's 5432, which a developer's own Postgres may hold.
+const STAND_IN_PORT: u16 = 6397;
+
 /// The published Postgres pair template with a stand-in for Postgres. The
 /// fixture's nodes run each container's command as a host process and pull
 /// nothing, so the image can't run, and a host process can't enforce a
 /// memory limit, so the template's limit has to go too. The stand-in keeps
 /// the rest of the shape, one instance per member, a port, pinned to its
-/// rack, owned by the controller, and runs `sleep`. Its image comes from a
+/// rack, owned by the controller, and listens on its port with Python's
+/// HTTP server: the app has a `port` and no `[health]`, so it's ready only
+/// once that port accepts a connection (#634). Its image comes from a
 /// registry the platform policies trust, so the controller's writes pass
 /// them.
 fn stand_in_pair() -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
-    assert!(
-        POSTGRES_PAIR.contains(image),
-        "the template's image line moved"
-    );
-    assert!(
-        POSTGRES_PAIR.contains(memory),
-        "the template's memory line moved"
-    );
-    POSTGRES_PAIR.replace(memory, "").replace(
-        image,
-        "image = \"registry.example.com/postgres:${version}\"\ncommand = [\"/bin/sleep\", \"600\"]\n",
-    )
+    let port = "port = 5432\n";
+    for (line, what) in [(image, "image"), (memory, "memory"), (port, "port")] {
+        assert!(
+            POSTGRES_PAIR.contains(line),
+            "the template's {what} line moved"
+        );
+    }
+    POSTGRES_PAIR
+        .replace(memory, "")
+        .replace(port, &format!("port = {STAND_IN_PORT}\n"))
+        .replace(
+            image,
+            &format!(
+                "image = \"registry.example.com/postgres:${{version}}\"\n\
+                 command = [\"python3\", \"-m\", \"http.server\", \"{STAND_IN_PORT}\", \"--bind\", \"127.0.0.1\"]\n"
+            ),
+        )
 }
 
 /// The node, by name, whose report lists `app` running, as the leader in

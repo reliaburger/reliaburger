@@ -1137,8 +1137,9 @@ functions, one per kind of change:
   active `use` with its own `owner` and `namespace` as parameters and the
   apply endpoint expands it. The 0.2.4 exit test runs it on three nodes
   (`tests/cluster_failover.rs`), failing over when the node under the active
-  member is killed, with Postgres replaced by a `sleep` stand-in because the
-  fixture runs host processes.
+  member is killed, with Postgres replaced by a stand-in (Python's HTTP
+  server on the app's port, so it passes the implicit readiness check)
+  because the fixture runs host processes.
 
 ---
 

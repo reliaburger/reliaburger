@@ -4964,10 +4964,15 @@ Two things here are stand-ins, and it's better to say so plainly. **Postgres
 is a stand-in.** The fixture's nodes run each container's command as a host
 process (`tests/support/host_containers.rs`) and pull nothing, and a host
 process can't enforce a memory limit. So the test takes the published
-template and changes two lines: its image becomes one from a trusted
-registry with `command = ["/bin/sleep", "600"]`, and its memory limit goes.
-Everything else (the parameters, the port, the rack placement, the owner)
-is the published file. **The failover has no data.** The controller fails
+template and changes three lines: its image becomes one from a trusted
+registry with a command, its memory limit goes, and its port moves from
+5432 to 6397, which a developer's own Postgres won't hold. The command was
+`/bin/sleep 600` until 0.4.0. Then an app with a `port` and no `[health]`
+became ready only once that port accepts a connection (#634), and a
+stand-in that never listened never became ready, so the controller failed
+it over while it was healthy. Now it runs `python3 -m http.server` on its
+port. Everything else (the parameters, the rack placement, the owner) is
+the published file. **The failover has no data.** The controller fails
 over a cold standby, and the standby starts empty. A real database failover
 streams the data ahead of time, promotes the standby and fences the old
 primary, and that is the database's job and the controller author's, not the
