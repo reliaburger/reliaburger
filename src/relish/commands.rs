@@ -3003,9 +3003,10 @@ pub fn export_k8s(file: &Path, strict: bool, output: OutputFormat) -> Result<(),
 }
 
 /// Show every workload in the cluster with its node, state and latest CPU and
-/// memory, and the percent of its CPU periods throttled. The figures are the
-/// last samples the node's metrics collector took (every few seconds), not a
-/// live meter; `-` means no sample yet.
+/// memory, the percent of its CPU periods throttled and, for an app that
+/// exports a latency histogram, its request rate beside p50 and p99 (#2849).
+/// The figures are the last samples the node's metrics collector took
+/// (every few seconds), not a live meter; `-` means no sample yet.
 pub async fn top(output: OutputFormat) -> Result<(), RelishError> {
     let client = BunClient::default_local();
     let top = client.cluster_top().await?;
@@ -3047,8 +3048,19 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
         return "no workloads running\n".to_string();
     }
     let mut output = format!(
-        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}\n",
-        "NODE", "APP", "NAMESPACE", "STATE", "PID", "RESTARTS", "CPU", "MEMORY", "THROTTLED"
+        "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9} {:>8} {:>8} {:>8}\n",
+        "NODE",
+        "APP",
+        "NAMESPACE",
+        "STATE",
+        "PID",
+        "RESTARTS",
+        "CPU",
+        "MEMORY",
+        "THROTTLED",
+        "REQ/S",
+        "P50",
+        "P99"
     );
     for row in rows {
         // A job row stands for many tasks, so it shows their count, not a PID.
@@ -3067,9 +3079,26 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             .cpu_throttled_percent
             .map(|share| format!("{share:.1}%"))
             .unwrap_or_else(|| "-".to_string());
+        // #2849: the request rate the percentiles were measured at.
+        let (rate, p50, p99) = match &row.latency {
+            Some(latency) => {
+                let observation = |value: Option<f64>| {
+                    value.map_or_else(
+                        || "-".to_string(),
+                        |value| super::metrics_cmd::format_observation(&latency.metric, value),
+                    )
+                };
+                (
+                    super::metrics_cmd::format_rate(latency.requests_per_second),
+                    observation(latency.p50),
+                    observation(latency.p99),
+                )
+            }
+            None => ("-".to_string(), "-".to_string(), "-".to_string()),
+        };
         let _ = writeln!(
             output,
-            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9}",
+            "{:<18} {:<20} {:<12} {:<10} {:<8} {:<9} {:>7} {:>10} {:>9} {:>8} {:>8} {:>8}",
             row.node,
             row.instance.app_name,
             row.instance.namespace,
@@ -3078,7 +3107,10 @@ fn render_top(rows: &[crate::bun::top::TopRow]) -> String {
             row.instance.restart_count,
             cpu,
             memory,
-            throttled
+            throttled,
+            rate,
+            p50,
+            p99
         );
     }
     output
@@ -6092,6 +6124,7 @@ mod tests {
             memory_bytes: memory,
             cpu_throttled_percent: None,
             tasks: None,
+            latency: None,
         }
     }
 
@@ -6166,6 +6199,33 @@ mod tests {
         unlimited.cpu_throttled_percent = Some(0.0);
         let unmeasured = top_row("rb-3", "default__podinfo-2", Some(17), Some(1.0), Some(900));
         insta::assert_snapshot!(render_top(&[capped, unlimited, unmeasured]));
+    }
+
+    /// #2849: an app with a latency histogram shows its request rate
+    /// beside p50 and p99; one without shows `-`.
+    #[test]
+    fn top_shows_request_rate_beside_latency() {
+        let mut busy = top_row(
+            "rb-1",
+            "default__podinfo-0",
+            Some(2311),
+            Some(25.0),
+            Some(24_117_248),
+        );
+        busy.latency = Some(crate::bun::top::TopLatency {
+            metric: "http_request_duration_seconds".to_string(),
+            requests_per_second: 42.5,
+            p50: Some(0.012),
+            p99: Some(0.84),
+        });
+        let quiet = top_row(
+            "rb-2",
+            "default__podinfo-1",
+            Some(2290),
+            Some(1.0),
+            Some(900),
+        );
+        insta::assert_snapshot!(render_top(&[busy, quiet]));
     }
 
     #[test]

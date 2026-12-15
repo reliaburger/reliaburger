@@ -363,8 +363,8 @@ explains. So a steady load, one slow minute, a fast app and latency that
 merely grows in step with load raise nothing. A histogram whose name says
 neither `_seconds` nor `_milliseconds` isn't judged, since the 100 ms floor
 needs a unit. Its details list every band's p99, and its next step is
-`relish metrics web --by-load`. The check runs in `relish wtf`, not yet in
-`relish agent context`.
+`relish metrics web --by-load`. `relish agent context` and `relish agent
+diagnose` run the check too.
 
 ### A runc that loses exec exits
 

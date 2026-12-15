@@ -204,7 +204,13 @@ The TUI and the web dashboard (Brioche) chart live CPU and memory. The CLI
 namespace, state, PID, restarts, the latest CPU and memory sample each
 node's collector took (`process_cpu_percent`, `process_memory_bytes`), and
 `THROTTLED`, the share of the instance's CPU periods that ran out of its CPU
-limit between the last two samples. A `-` means no sample yet. Array tasks run outside the app supervisor, so they get
+limit between the last two samples. For an app that exports a latency
+histogram, `REQ/S`, `P50` and `P99` are different: not one sample but the
+instance's request rate and latency over the last two minutes (three
+scrapes, when `[metrics] app_scrape_interval_secs` is over 40), all from
+that histogram, so the rate is the traffic the percentiles describe (see
+[Latency against load](#latency-against-load)). A `-` means no sample yet,
+or no latency histogram. Array tasks run outside the app supervisor, so they get
 one row per job definition and profile on each node instead: the PID column
 shows how many tasks run there (`tasks:27`), and CPU and memory come from the
 tasks' cgroups on Linux (`job_cpu_percent`, `job_memory_bytes`). A node that
@@ -440,8 +446,9 @@ histogram, `--quantile` other percentiles, and `-o json` carries each band's
 opens in and the one still running are left out, because they hold only part
 of a minute's requests.
 
-`relish wtf` looks for the same knee over the last twenty minutes; see
-`latency-knee` in [Diagnostics](07_diagnostics.md#every-finding).
+`relish wtf` and `relish agent context` look for the same knee over the
+last twenty minutes; see `latency-knee` in
+[Diagnostics](07_diagnostics.md#every-finding).
 
 A scrape takes at most an 8 MiB response and 20,000 samples; one over either
 limit fails whole, so nothing from it is stored, `up` is 0 for that instance

@@ -7,6 +7,11 @@
 //! node joins its own statuses to its own samples, and the node the CLI talks
 //! to merges the finished rows. That keeps a PID from one VM ever being
 //! matched against a sample from another.
+//!
+//! An instance of an app that exports a latency histogram also gets its
+//! request rate and p50 and p99 over the same window (#2849): the
+//! histogram's `+Inf` bucket counts the requests it timed, so the rate
+//! and the percentiles describe the same requests, side by side.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,6 +30,13 @@ pub const THROTTLED_PERIODS_METRIC: &str = crate::mayo::collector::CPU_THROTTLED
 
 /// How far back a node looks for a workload's latest sample.
 pub const USAGE_WINDOW_SECS: u64 = 120;
+
+/// The window a node reads for `relish top`: [`USAGE_WINDOW_SECS`], or
+/// three app scrapes when they're further apart, since a request rate
+/// needs two intervals after the first sample (#2849).
+pub fn usage_window_secs(app_scrape_interval_secs: u64) -> u64 {
+    USAGE_WINDOW_SECS.max(app_scrape_interval_secs.saturating_mul(3))
+}
 
 /// One workload instance with its node and latest resource use.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +59,73 @@ pub struct TopRow {
     /// on the node, never one row per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tasks: Option<u64>,
+    /// The instance's request rate beside its latency percentiles, from
+    /// its app's latency histogram (#2849); `None` when the app exports
+    /// none or it has fewer than three samples in the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<TopLatency>,
+}
+
+/// An instance's request rate and latency percentiles over the window,
+/// all from its latency histogram, so they describe the same requests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopLatency {
+    /// The histogram read, by its base name; its unit is in the name
+    /// (`_seconds`).
+    pub metric: String,
+    /// Requests the histogram timed, per second.
+    pub requests_per_second: f64,
+    /// Median latency, in the histogram's unit; `None` with no requests.
+    pub p50: Option<f64>,
+    /// 99th-percentile latency, in the histogram's unit; `None` with no
+    /// requests.
+    pub p99: Option<f64>,
+}
+
+/// Each instance's [`TopLatency`] from this node's stored `_bucket` rows,
+/// keyed by namespace, app and instance id. Each app's latency histogram
+/// is picked as `/v1/diagnostics` picks it. The `node` label is ignored:
+/// the store is this node's own, so every row is from here.
+pub fn latest_latency(
+    rows: &[(u64, String, String, f64)],
+) -> HashMap<(String, String, String), TopLatency> {
+    let mut latency = HashMap::new();
+    for app in crate::bun::diagnostics::app_latency_histograms(rows) {
+        for histogram in &app.instances {
+            let Some((rate, buckets)) = crate::mayo::load::recent_rate(histogram) else {
+                continue;
+            };
+            let [p50, p99] = crate::mayo::load::LOAD_QUANTILES
+                .map(|q| crate::mayo::series::histogram_quantile(q, &buckets));
+            latency.insert(
+                (
+                    app.namespace.clone(),
+                    app.app.clone(),
+                    histogram.instance.clone(),
+                ),
+                TopLatency {
+                    metric: app.metric.clone(),
+                    requests_per_second: rate,
+                    p50,
+                    p99,
+                },
+            );
+        }
+    }
+    latency
+}
+
+/// Give each row its instance's latency, matched by namespace, app and
+/// instance id. Job rows have none.
+pub fn add_latency(rows: &mut [TopRow], latency: &HashMap<(String, String, String), TopLatency>) {
+    for row in rows.iter_mut().filter(|row| row.tasks.is_none()) {
+        let key = (
+            row.instance.namespace.clone(),
+            row.instance.app_name.clone(),
+            row.instance.id.clone(),
+        );
+        row.latency = latency.get(&key).cloned();
+    }
 }
 
 /// Every node's rows, plus one message per node that didn't answer.
@@ -192,6 +271,7 @@ pub fn node_rows(
                 memory_bytes: sample.memory_bytes,
                 cpu_throttled_percent: sample.cpu_throttled_percent,
                 tasks: None,
+                latency: None,
             }
         })
         .collect()
@@ -251,6 +331,7 @@ pub fn add_job_rows(
             memory_bytes: sample.memory_bytes,
             cpu_throttled_percent: None,
             tasks: Some(tasks),
+            latency: None,
         });
     }
 }
@@ -470,5 +551,71 @@ mod tests {
         assert_eq!(rows[1].cpu_percent, None);
         assert_eq!(rows[2].cpu_percent, None);
         assert_eq!(rows[2].memory_bytes, None);
+    }
+
+    /// #2849: three scrapes a minute apart need three minutes; the usual
+    /// ten-second scrapes keep the two-minute window.
+    #[test]
+    fn the_window_holds_three_app_scrapes() {
+        assert_eq!(usage_window_secs(0), 120);
+        assert_eq!(usage_window_secs(10), 120);
+        assert_eq!(usage_window_secs(60), 180);
+    }
+
+    fn bucket(
+        at: u64,
+        instance: &str,
+        metric: &str,
+        le: &str,
+        value: f64,
+    ) -> (u64, String, String, f64) {
+        let labels = serde_json::json!({
+            "app": "default/web", "namespace": "default", "instance": instance, "le": le,
+        });
+        (at, format!("{metric}_bucket"), labels.to_string(), value)
+    }
+
+    /// #2849: an instance's request rate sits beside its p50 and p99, all
+    /// from its latency histogram; an instance with one interval has none.
+    #[test]
+    fn each_instance_gets_its_request_rate_beside_its_percentiles() {
+        let latency = "http_request_duration_seconds";
+        let mut rows = Vec::new();
+        // web-0: 20 requests a second, 90% under 100 ms, over 20 s after
+        // the first interval.
+        for (at, fast, all) in [
+            (0, 0.0, 0.0),
+            (10, 90.0, 100.0),
+            (20, 270.0, 300.0),
+            (30, 450.0, 500.0),
+        ] {
+            rows.push(bucket(at, "default__web-0", latency, "0.1", fast));
+            rows.push(bucket(at, "default__web-0", latency, "1", all));
+            rows.push(bucket(at, "default__web-0", latency, "+Inf", all));
+        }
+        // web-1 has only two samples: one interval, too few to time.
+        for (at, all) in [(20, 0.0), (30, 50.0)] {
+            rows.push(bucket(at, "default__web-1", latency, "+Inf", all));
+        }
+        let latency = latest_latency(&rows);
+        let key = |id: &str| ("default".to_string(), "web".to_string(), id.to_string());
+        let web = &latency[&key("default__web-0")];
+        assert_eq!(web.metric, "http_request_duration_seconds");
+        assert_eq!(web.requests_per_second, 20.0);
+        assert!(web.p50.is_some_and(|p50| p50 < 0.1), "{web:?}");
+        assert!(web.p99.is_some_and(|p99| p99 > 0.1), "{web:?}");
+        assert!(!latency.contains_key(&key("default__web-1")));
+
+        let mut table = node_rows(
+            "node-1",
+            vec![
+                status("default__web-0", Some(7)),
+                status("default__web-1", Some(8)),
+            ],
+            &HashMap::new(),
+        );
+        add_latency(&mut table, &latency);
+        assert_eq!(table[0].latency.as_ref(), Some(web));
+        assert_eq!(table[1].latency, None);
     }
 }
