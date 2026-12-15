@@ -1,6 +1,7 @@
 title: Kill It and Watch It Come Back: Hands-on with Reliaburger
 description: Miko Pawlikowski's Reliaburger workshop at SREday Amsterdam, 2 November 2026: what it does, how it differs from Kubernetes, and a hands-on tour.
 footer: reliaburger.com · SREday Amsterdam · 2 November 2026
+template: plain
 date: 2026-11-02
 kind: workshop
 event: SREday Amsterdam

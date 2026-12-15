@@ -1,6 +1,7 @@
 title: Ten years of Kubernetes lessons, in one binary
 description: Miko Pawlikowski's keynote at SREday London, 24 September 2026, introducing Reliaburger 0.1.0: ten years of Kubernetes scars, building an orchestrator with Claude and Codex, and a closer look at gossip and service discovery.
 footer: reliaburger.com · SREday London · 24 September 2026
+template: plain
 date: 2026-09-24
 kind: keynote
 event: SREday London

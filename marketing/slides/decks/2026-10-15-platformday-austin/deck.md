@@ -1,6 +1,7 @@
 title: Kill It and Watch It Come Back: Hands-on with Reliaburger
 description: Mark Pawlikowski's Reliaburger workshop at PLATFORMday Austin, 15 October 2026: who builds it, what is inside, Kubernetes side by side, a live demo and what comes next.
 footer: reliaburger.com · PLATFORMday Austin · 15 October 2026
+template: plain
 date: 2026-10-15
 kind: workshop
 event: PLATFORMday Austin

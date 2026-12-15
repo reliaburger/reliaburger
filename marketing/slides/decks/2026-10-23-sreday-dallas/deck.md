@@ -1,6 +1,7 @@
 title: Kill It and Watch It Come Back: Hands-on with Reliaburger
 description: Mark Pawlikowski's Reliaburger workshop at SREday Dallas, 23 October 2026: who builds it, what is inside, Kubernetes side by side, a live demo and what comes next.
 footer: reliaburger.com · SREday Dallas · 23 October 2026
+template: plain
 date: 2026-10-23
 kind: workshop
 event: SREday Dallas

@@ -149,13 +149,10 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 .gravy img { height: 7.4em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
 .gravy.small img { height: 5.6em; }
 .gravy.wide img { height: 5.4em; }
-@keyframes boil { 0% { transform: rotate(0) scale(1); } 25% { transform: rotate(-2.2deg) scale(1.03, .98); } 50% { transform: rotate(0) scale(.99, 1.03); } 75% { transform: rotate(2.2deg) scale(1.03, .98); } 100% { transform: rotate(0) scale(1); } }
-.gravy img:hover { animation: boil .5s steps(4, jump-none) infinite; }
-@keyframes settle { 0% { transform: translateY(1.2em); opacity: 0; } 100% { transform: none; opacity: 1; } }
-.slide.current .gravy img { animation: settle .5s steps(6, jump-none) .25s both; }
-.slide.current .gravy img:hover { animation: boil .5s steps(4, jump-none) infinite; }
+.gravy img { transition: transform .15s ease-out; }
+.gravy img:hover { transform: scale(1.04); }
 .bubble { pointer-events: auto; max-width: 15em; margin: 0 1.6em .55em 0; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: .9em .9em .2em .9em; padding: .5em .8em; font-size: .62em; line-height: 1.35; opacity: 0; transform: translateY(.4em) scale(.96); transform-origin: 100% 100%; transition: opacity .25s, transform .25s; }
-.slide.current .bubble { opacity: 1; transform: none; transition-delay: .7s; }
+.slide.current .bubble { opacity: 1; transform: none; }
 .gravy:hover .bubble { border-color: var(--accent); color: var(--accent); transition-delay: 0s; }
 .slide:not(.L-step) .gravy { flex-direction: row; align-items: center; }
 .slide:not(.L-step) .gravy .bubble { margin: 0 .4em 2.2em 0; border-radius: .9em .9em .2em .9em; }
@@ -172,6 +169,9 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Phones held upright: the same slide, restacked, and it may scroll */
+/* template: plain (talks already given): the slides as they were, nothing moves in. */
+.deck.plain .slide.current .body > * { animation: none; }
+
 @media screen and (max-aspect-ratio: 4/5) {
   .deck { font-size: 4.6vw; }
   .slide { padding: 1.2em 1.2em 1em; overflow-y: auto; }

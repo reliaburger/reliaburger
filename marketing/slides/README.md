@@ -47,6 +47,11 @@ youtube: https://youtu.be/...
 
 `date`, `kind`, `event`, `speaker` and `youtube` feed the timeline.
 
+Two more header lines choose the look. `template: plain` is for talks already
+given: the slides as they were, no Gravy and nothing animating in. Without it
+a deck uses the capybara template. Gravy's lines (`@gravy pose: line`) stay
+hidden unless the header says `chatter: on`.
+
 A slide starts with its options, one per line, then its content:
 
 | Option | What it does |

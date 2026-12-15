@@ -1,6 +1,7 @@
 title: Reliaburger: one agent, one CLI, nothing to assemble
 description: Mark Pawlikowski's online Reliaburger workshop of 28 October 2026: what it does, how it differs from Kubernetes, and a hands-on tour.
 footer: reliaburger.com · Online workshop · 28 October 2026
+template: plain
 date: 2026-10-28
 kind: workshop
 event: Online workshop

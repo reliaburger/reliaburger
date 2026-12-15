@@ -1,6 +1,7 @@
 title: Scrutiny, not popularity
 description: Miko Pawlikowski's short deck of November 2026 on a Reliaburger design goal: trust an orchestrator for what anyone can check, not for how many people run it.
 footer: reliaburger.com · Scrutiny, not popularity · November 2026
+template: plain
 date: 2026-11-10
 kind: talk
 event: Design talk

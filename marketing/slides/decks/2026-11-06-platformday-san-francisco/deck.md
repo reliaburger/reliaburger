@@ -1,6 +1,7 @@
 title: Kill It and Watch It Come Back: Hands-on with Reliaburger
 description: Mark Pawlikowski's Reliaburger workshop at PLATFORMday San Francisco, 6 November 2026: who builds it, what is inside, Kubernetes side by side, the commands that matter and the roadmap.
 footer: reliaburger.com · PLATFORMday San Francisco · 6 November 2026
+template: plain
 date: 2026-11-06
 kind: workshop
 event: PLATFORMday San Francisco

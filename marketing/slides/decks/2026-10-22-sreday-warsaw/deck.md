@@ -1,6 +1,7 @@
 title: Kill It and Watch It Come Back: Hands-on with Reliaburger
 description: The hands-on Reliaburger workshop at SREday Warsaw, 22 October 2026, by Anna Andriushchenko and Petras Bazdaras: install it, meet the chef, the list of scars, and go break stuff.
 footer: reliaburger.com · SREday Warsaw · 22 October 2026
+template: plain
 date: 2026-10-22
 kind: workshop
 event: SREday Warsaw
