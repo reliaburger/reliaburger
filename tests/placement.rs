@@ -5472,7 +5472,6 @@ async fn wait_for_released_web(node: &Node, count: usize) {
     }
 }
 
-/// Apply `toml` through `node` until the council holds its `web` spec.
 /// Stand in for every app in `config` listening on its `port`, so each
 /// one's implicit TCP check passes (#634): the in-process nodes share this
 /// host, so their replicas couldn't each bind it.
@@ -5484,6 +5483,7 @@ fn listen_on_app_ports(config: &reliaburger::config::Config) {
     }
 }
 
+/// Apply `toml` through `node` until the council holds its `web` spec.
 async fn apply_web(node: &Node, toml: &str) {
     let config = reliaburger::config::Config::parse(toml).unwrap();
     listen_on_app_ports(&config);

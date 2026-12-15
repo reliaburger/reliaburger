@@ -367,16 +367,6 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         .unwrap_or_else(|error| panic!("cannot start wired node {name}: {error}"))
 }
 
-/// Whether a node failed to start only because a port in its block was
-/// taken. The node hasn't started, so a fixture whose node no one has been
-/// told about yet may lease a fresh block and try again.
-///
-/// On macOS a port can be taken by our own process's children. There's no
-/// `SOCK_CLOEXEC`, so a socket is inheritable from `socket()` until std
-/// marks it close-on-exec, and a child another thread spawns in that gap
-/// (a node's `buildah --version` probe, say) keeps it for its lifetime. A
-/// lease's free-port check binds and closes every port in its block, so
-/// such a child can hold a just-leased port when the node binds it (#2597).
 /// Stand in for an app listening on `port` on this host: accept every
 /// connection to `127.0.0.1:port`, and close it at once, for the rest of
 /// the test process.
@@ -397,6 +387,16 @@ pub fn listen_on(port: u16) {
     });
 }
 
+/// Whether a node failed to start only because a port in its block was
+/// taken. The node hasn't started, so a fixture whose node no one has been
+/// told about yet may lease a fresh block and try again.
+///
+/// On macOS a port can be taken by our own process's children. There's no
+/// `SOCK_CLOEXEC`, so a socket is inheritable from `socket()` until std
+/// marks it close-on-exec, and a child another thread spawns in that gap
+/// (a node's `buildah --version` probe, say) keeps it for its lifetime. A
+/// lease's free-port check binds and closes every port in its block, so
+/// such a child can hold a just-leased port when the node binds it (#2597).
 pub fn is_port_taken(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::AddrInUse
 }
