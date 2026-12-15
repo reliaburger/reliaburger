@@ -241,7 +241,7 @@ def slide(chunk, number, total, meta, gravy_dir):
         f'<div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span>'
         f'<span class="section">{section}</span></div>'
         f'<div class="body">{kicker}{blocks(body)}{gravy}</div>'
-        f'<div class="bottom"><span><button class="back" type="button">back</button>'
+        f'<div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button>'
         f'<span class="foot">{inline(meta.get("footer", ""))}</span></span>'
         f'<span class="num">{number:02d} / {total:02d}</span></div>{notes}</section>'
     )

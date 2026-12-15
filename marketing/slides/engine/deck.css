@@ -30,8 +30,9 @@ b, strong { font-weight: 650; }
 .slide.dark .mark { color: #a83b15; }
 .section { text-transform: uppercase; }
 .bottom .num { color: var(--ink); font-weight: 600; }
-.back { font: inherit; letter-spacing: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px; padding: .35em .7em; margin-right: 1.2em; cursor: pointer; }
-.back:hover { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.back, .full { font: inherit; letter-spacing: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px; padding: .35em .7em; margin-right: 1.2em; cursor: pointer; }
+.full[hidden] { display: none; }
+.back:hover, .full:hover { color: var(--paper); background: var(--ink); border-color: var(--ink); }
 .body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; position: relative; padding: 1em 0 .4em; }
 
 /* Type */
@@ -208,7 +209,7 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
   .slide, .slide.current { position: relative; display: flex; inset: auto; width: 13.333in; height: 7.45in; break-after: page; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .slide .body > *, .slide .gravy img { animation: none !important; opacity: 1 !important; }
   .bubble { opacity: 1; transform: none; }
-  .progress, .toast, .back, .notes { display: none; }
+  .progress, .toast, .back, .full, .notes { display: none; }
   .slide:last-of-type { break-after: auto; }
   .deck > :not(.slide) { display: none; }
 }

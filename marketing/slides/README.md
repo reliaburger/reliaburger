@@ -9,7 +9,7 @@ one web page that looks like reliaburger.com: paper, ink, one rust accent, the
 - **A click on a command copies it**, and the slide stays where it is.
 - **Things react when you point at them**: cards lift, table rows light up,
   Gravy the capybara wobbles on twos, like the stop-motion film.
-- `N` shows the speaker notes, `F` goes full screen, the address keeps the
+- `N` shows the speaker notes, `F` or the `full screen` button goes full screen, the address keeps the
   slide number (`#7`), and printing gives one slide a page.
 - Held upright on a phone, a slide restacks and scrolls.
 

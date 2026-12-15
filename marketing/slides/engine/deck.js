@@ -24,6 +24,22 @@
   function next() { if (current < slides.length - 1) show(current + 1); }
   function back() { if (current > 0) show(current - 1); }
 
+  // Full screen: the F key or the button beside "back". Phones that can't do
+  // it (Safari on an iPhone) don't get the button.
+  var canFull = !!document.documentElement.requestFullscreen;
+  function fullButtons() { return document.querySelectorAll(".full"); }
+  function toggleFull() {
+    if (!canFull) return;
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen();
+  }
+  function labelFull() {
+    var text = document.fullscreenElement ? "exit full screen" : "full screen";
+    fullButtons().forEach(function (button) { button.textContent = text; button.hidden = !canFull; });
+  }
+  document.addEventListener("fullscreenchange", labelFull);
+  labelFull();
+
   function say(message) {
     toast.textContent = message;
     toast.classList.add("show");
@@ -70,6 +86,7 @@
     var target = event.target;
     var copy = target.closest("[data-copy]");
     if (copy) { copyFrom(copy); return; }
+    if (target.closest(".full")) { toggleFull(); return; }
     if (target.closest(".back")) { back(); return; }
     if (target.closest("a, button, .gravy, .notes, input, textarea")) return;
     if (String(window.getSelection()) !== "") return;
@@ -85,8 +102,7 @@
     else if (key === "End") show(slides.length - 1);
     else if (key === "n" || key === "N") document.body.classList.toggle("show-notes");
     else if (key === "f" || key === "F") {
-      if (document.fullscreenElement) document.exitFullscreen();
-      else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
+      toggleFull();
     }
   });
 
