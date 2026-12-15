@@ -466,7 +466,10 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         result.update(
             {
                 "solver_exit": attempt.exit_code,
-                "timed_out": attempt.timed_out,
+                # A solver that stops its own session at a time limit below
+                # the runner's (claude_code.py's GYM_CLAUDE_TIMEOUT) says so
+                # in its meta, and exits before the runner's limit.
+                "timed_out": attempt.timed_out or bool((meta or {}).get("timed_out")),
                 "seconds": round(attempt.seconds, 1),
                 "patch_result": patch_result,
                 "score": scored,

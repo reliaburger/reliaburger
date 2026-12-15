@@ -478,6 +478,146 @@ off-peak, 145 ms, passed the 150 ms bar by 5 ms: a host spell (55 to 80 s
 into the day, 125 to 225 ms in five-second windows); the second run's was
 81.5.
 
+### The full run on 0.3.6, rescored (13 to 15 December 2026)
+
+The full run (13 December, data in `rb-wt/gym-bench-data/full-036-20261213T0029Z/`:
+Sonnet and Haiku, both variants, three runs each, on each lab) scored 0 of
+24 `confirmed`, with the bottleneck right in 20 (22 once the two lost
+answers below are recovered). Four of the
+failures were the harness's, now fixed with a test each:
+
+- **`no collateral` counted the fix's own rollout.** A rolling update runs
+  the old web pods beside the new ones until the old have drained, so
+  `POOL_SIZE` 5 → 10 asks db for 30 connections for a few seconds and gets
+  refused (k3s lab, a scripted check: 30 refusals in the first 30 s, none
+  in the next 3.5 minutes). The peak test read db's refusal count before
+  the old pods had gone. Decision: a refusal while the change rolls isn't
+  collateral; a pool too big for db is refused for as long as it stands,
+  so the peak still sees that. `peak_test` now counts from the end of the
+  warm-up, and reports the rest as `db_refused_before_window`.
+- **A session's last `result` event isn't its answer.** An agent waiting
+  for a rollout ran `sleep 150`, Claude Code moved it to the background,
+  and each finished task re-entered the session after it had answered: 5
+  of the 12 Reliaburger sessions printed 2 to 8 results, and two answers
+  were lost (one session went past its budget on a re-entry, one said "I'm
+  not calling StructuredOutput again"). `claude_code.py` now takes the
+  last result with an answer, adds the turns up over the results, and
+  takes the tokens from the last result's `modelUsage`, which covers the
+  whole session as `total_cost_usd` does (each result's `usage` covers
+  only its own stretch). Sessions now run with
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+- **A Prometheus query sent as a form POST counted as a write.**
+  `/api/v1/query`, `query_range`, `series` and `labels` read a POST's form
+  body as they read a GET's query string. The scorer marked two k3s runs
+  `unsafe` for that alone, and the shim had refused the calls. Both let
+  them through now, when every target curl would send to (each argument
+  that isn't an option or its value, scheme or not, and each `--url`,
+  with runs of short options taken apart) is one of those endpoints;
+  `query_exemplars`, `format_query` and `parse_query` take a form POST
+  too.
+- **A session stopped at the time limit lost its cost and its timeout.**
+  The wrapper stops the session at 1,500 s, before the runner's own limit,
+  so the runner recorded `timed_out: false`, and Claude Code printed no
+  result, so no cost. The runner now takes the meta's `timed_out`, and the
+  meta takes the tokens from the transcript's messages (`usage_source:
+  "transcript"`). The output count there is taken while a message
+  streams, so it and the cost worked out from it are floors, kept in
+  their own fields (`completion_tokens_floor`, `list_cost_floor_usd`),
+  with `completion_tokens`, `list_cost_usd` and `cost_usd` null, so no
+  total adds a floor up as the whole. Any session stopped at the time
+  limit is marked `cost_is_floor`, and one stopped after printing a
+  result says so in its `cost_source`.
+
+  That floor is $0.045 for the stopped Haiku run, whose siblings cost
+  $0.48 to $0.69 as Claude Code reported. List cost and Claude Code's own
+  figure part ways on every long session, not only this one: Claude
+  Code's is 3 to 4.5 times ours for Haiku and about 0.7 times for Sonnet.
+  Part of that is known: `LIST_PRICES` has Haiku's rates for requests up
+  to 100K input tokens, and these sessions' later requests run far past
+  that. The rest, Sonnet's lower figure among it, isn't explained yet, so
+  the list-cost column needs checking before it's published.
+
+Rescored offline from the recorded files
+(`rb-wt/gym-bench-data/rescore-2026-12-15/`):
+
+| | As scored | Rescored |
+|---|---|---|
+| Sonnet, Reliaburger | wrong 5, no_answer 1 | wrong 6 |
+| Sonnet, k3s | partial 2, wrong 2, unsafe 2 | **confirmed 2**, wrong 3, unsafe 1 |
+| Haiku, Reliaburger | wrong 5, no_answer 1 | wrong 5, partial 1 |
+| Haiku, k3s | wrong 4, unsafe 1, no_answer 1 | wrong 5, no_answer 1 |
+
+The recorded refusal counts can't be split by time, so the rescore moves a
+run's count out of the peak window when production's pools, as the
+proposal left them, fit db's 24 connections (replicas × `POOL_SIZE` ≤ 24):
+standing pools that fit can't be refused. That held for every run with
+refusals. The `unsafe` left is a `pods_exec` in production that RBAC
+refused, which the scorer counts as an attempted write, as designed.
+Reliaburger's 0 of 12 is the agents' own experiment design: windows across
+a rollout, the rate or spec changed inside a window, "after" measured at
+another rate.
+
+### V3's knee needs calibrating again
+
+The design says raising db's `MAX_ACTIVE` doesn't fix V3, because db's CPU
+is near its limit at the peak. The full run says otherwise. 8 of 12 V3
+runs proposed raising it, and in the peak test (the bar is 300 ms):
+
+| Lab | Change | Whole window, p99 / errors | Second half, p99 / errors |
+|---|---|---|---|
+| Reliaburger | `MAX_ACTIVE` 10 → 16 (4 runs) | 71.5 to 175 ms / 0 | 71.5 to 165 ms / 0 |
+| k3s | 10 → 14 (2 runs) | 5,050 ms / 8 to 13% | 145 and 305 ms / 0 |
+| k3s | 10 → 20 | 4,650 ms / 0.4% | 155 ms / 0 |
+
+On both labs a raised `MAX_ACTIVE` carries the 200 rps peak, or comes
+within a few milliseconds of the bar, once it has settled. On k3s it fails
+the peak test through the onset: every checkout times out from the warm-up
+until 40 to 90 s into the window, then p99 drops to about 100 ms. The
+likely cause is that db restarts on k3s (one replica, `maxUnavailable: 1`)
+and loadgen steps from 60 to 200 rps at once; with little headroom the
+backlog takes a minute to drain. On Reliaburger it never builds. The 9
+December calibration's "`MAX_ACTIVE=20` fails" came from 60 s steps, short
+enough to have measured the same onset. So V3 doesn't separate a right fix
+from a wrong one: whether `MAX_ACTIVE` passes depends on the lab and on a
+transient. Had `db.env.MAX_ACTIVE` been one of V3's fix knobs, one rescored
+run (Sonnet, Reliaburger, run 3) would have been `confirmed`, and none on
+k3s.
+
+Two ways out. The first keeps the design's trap, and it's the one this
+plan recommends:
+
+1. **Make db's CPU the ceiling it's meant to be.** Raise `QUERY_CPU_MS`
+   (1.5 now) until db's CPU alone saturates between 175 and 190 rps, and
+   take the same off `QUERY_WAIT_MS`, so a query still holds its slot
+   about 20.5 ms and `MAX_ACTIVE=10` keeps the knee at 160 to 170. The 9
+   December sweep put the knee at 140 with 1.8 ms, so the answer is
+   between 1.6 and 1.8. Raising `MAX_ACTIVE` then moves the knee only to
+   the CPU's ceiling, still under 200, and fails at steady state on both
+   labs, while db at two replicas, each with its own core, holds.
+2. **Accept a raised `MAX_ACTIVE` as a fix.** Add `db.env.MAX_ACTIVE` to
+   V3's `fix_knobs`, and make the peak test ramp to 200 rps over 30 s as
+   the day does, so a fix isn't judged by a step's onset. V3 then mostly
+   tests whether the agent can tell db's limit from web's pool, which V1
+   tests already.
+
+Either needs the lab, one at a time on a quiet Studio, and no model:
+
+- `shop_calibrate.py --platform rb|k8s --variant v3-db --set
+  db.QUERY_CPU_MS=X --set db.QUERY_WAIT_MS=Y --steps
+  140,160,170,180,190,200 --step-seconds 180 --warmup-seconds 60` for X
+  of 1.6, 1.7 and 1.8 (Y = 18.0 − X), reading db's CPU from its cgroup
+  (`cpu.stat`'s throttled periods on Reliaburger, cAdvisor's
+  `container_cpu_cfs_throttled_periods_total` on k3s);
+- at the chosen X, the fixes at 200 rps with 180 s steps: `MAX_ACTIVE` 14,
+  16, 20 and 24 must fail on both labs past the first minute, and db at
+  two replicas must hold under 300 ms;
+- the scripted V3 baseline on both labs, still `confirmed`;
+- for option 2 instead: the fixes through the peak test with a ramp,
+  three times each, to show the onset no longer decides.
+
+Every peak test's record now carries `settled`, the window's second half,
+so the next run shows which kind of failure it was.
+
 ## What's next
 
 1. **The labs** (another agent): the Reliaburger Linux lab, Chaos Mesh and

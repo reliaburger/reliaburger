@@ -31,6 +31,17 @@ def cost_figures(costs, correct):
     return figures
 
 
+# The verdicts for a right answer: `correct`, and on the "slow under load"
+# scenarios' ladder (slow_load.LADDER) a right fix, confirmed or not.
+RIGHT_VERDICTS = ("correct", "confirmed", "correct_unconfirmed")
+
+
+def right_answers(runs):
+    """How many of `runs` (with a solver meta, so paid for) gave a right answer."""
+    return sum(1 for run in runs if run.get("solver_meta")
+               and (run.get("score") or {}).get("verdict") in RIGHT_VERDICTS)
+
+
 def money(value):
     """Dollars to two decimals, or two significant figures below a cent."""
     if value == 0 or value >= 0.01:
@@ -144,8 +155,7 @@ def render(document, scenarios):
         elif budgets:
             lines.append("- Budget per session: "
                          + ", ".join(f"{model} ${budget:g}" for model, budget in budgets))
-        correct = sum(1 for run in runs if run.get("solver_meta")
-                      and (run.get("score") or {}).get("verdict") == "correct")
+        correct = right_answers(runs)
         reported = cost_figures([meta.get("cost_usd") for meta in metas], correct)
         if reported["total"] is not None:
             source = distinct("cost_source")

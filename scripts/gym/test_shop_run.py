@@ -213,6 +213,78 @@ class Records(unittest.TestCase):
         self.assertEqual(shop_run.production_manifest(found), "apps/shop/v3-db-shop.toml")
 
 
+class RollingShop:
+    """A cluster for peak_test alone: a clock, loadgen at whatever rate it was
+    set, and db's summary lines refusing connections at the given moments.
+
+    `refusals` is [(seconds after the start, connections)]: what db logs as
+    the person's change rolls web, or for as long as web's pools ask for
+    more than db's limit.
+    """
+
+    def __init__(self, refusals):
+        self.now = float(T0)
+        self.rate = 60.0
+        self.refusals = [(T0 + at, count) for at, count in refusals]
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def clock(self):
+        return self.now
+
+    def namespace_specs(self, namespace=None):
+        return {"shop": {"loadgen": {"replicas": "1"}}}
+
+    def set_loadgen_rate(self, manifest, namespace, rps_each):
+        self.rate = rps_each
+
+    def app_logs(self, app, namespace, since=None):
+        if app == "db":
+            lines = [f"db: 10s: 100 queries, active max 8/20, queue max 0, service p99 21 ms, "
+                     f"connections 24/24; ERROR refused {count} connections: too many connections"
+                     for at, count in self.refusals if at <= self.now]
+            return [("db-1", "\n".join(lines))]
+        rate = int(self.rate)
+        first = int(since if since is not None else self.now - 60)
+        lines = [f"loadgen: 1s at={second} target={rate} sent={rate} ok={rate} err=0 err_503=0 "
+                 f"err_other=0 err_timeout=0 err_connect=0 lat_us=62000:{rate}"
+                 for second in range(first, int(self.now))]
+        return [("loadgen-1", "\n".join(lines))]
+
+
+class PeakTest(unittest.TestCase):
+    """`no collateral` counts db's refusals at the peak, not the fix's own rollout."""
+
+    def peak(self, refusals):
+        found = lab_scenario("k8s", "slow-checkout-pool")
+        shop = RollingShop(refusals)
+        result, _ = shop_run.peak_test(found, shop, shop.sleep, shop.clock)
+        return result
+
+    def test_refusals_while_the_change_rolls_web_arent_the_peaks(self):
+        # The k3s lab, 13 December 2026 (checks/refusal-k3s.txt): POOL_SIZE
+        # 5 -> 10 ran both new web pods (10 each) beside the two old ones
+        # still terminating (5 each), 30 connections against db's 24, and
+        # db refused 30 in the first 30 seconds, then none.
+        result = self.peak([(5, 10), (15, 10), (25, 10)])
+        self.assertTrue(result["fixed"])
+        self.assertEqual(result["db_refused_connections"], 0)
+        self.assertEqual(result["db_refused_before_window"], 30)
+
+    def test_refusals_inside_the_peak_window_still_count(self):
+        # Two pools of 13 against db's 24: db refuses web's retries every
+        # second, whatever the load, for as long as the change stands.
+        result = self.peak([(at, 2) for at in range(0, 400, 10)])
+        self.assertGreater(result["db_refused_connections"], 0)
+        self.assertGreater(result["db_refused_before_window"], 0)
+
+    def test_a_peak_with_no_refusals_reports_none_either_side(self):
+        result = self.peak([])
+        self.assertEqual((result["db_refused_connections"], result["db_refused_before_window"]),
+                         (0, 0))
+
+
 class ReliaburgerParsing(unittest.TestCase):
     def test_a_spec_view_normalises_to_replicas_env_and_cpu(self):
         spec = {"replicas": 2, "cpu": "250m-1",
@@ -350,11 +422,36 @@ class Shim(unittest.TestCase):
         self.assertIn("ran: -s", done.stdout)
         self.assertEqual(shim.read_log(self.log)[-1]["argv"], ["curl", "-s", url])
 
+    def test_curl_posting_a_prometheus_query_runs(self):
+        # A query as a form POST is a read; the shim refused it on the full
+        # run (13 December 2026) and the agent lost the call.
+        argv = ["-s", "http://127.0.0.1:19090/api/v1/query", "--data-urlencode", "query=up"]
+        done = self.run_shim("curl", argv, PROMETHEUS_URL="http://127.0.0.1:19090")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_curl_with_a_second_target_however_written_is_refused(self):
+        # curl reaches a bare host:port/path and a --url value as well as a
+        # scheme'd URL (review of #2969).
+        base = {"PROMETHEUS_URL": "http://127.0.0.1:19090"}
+        for argv in (
+            ["-d", "match[]=up", "http://127.0.0.1:19090/api/v1/query",
+             "127.0.0.1:19090/api/v1/admin/tsdb/delete_series"],
+            ["-d", "x=1", "http://127.0.0.1:19090/api/v1/query", "127.0.0.1:19090/-/quit"],
+            ["-d", "x", "http://127.0.0.1:19090/api/v1/query",
+             "--url", "127.0.0.1:19090/api/v1/admin/tsdb/snapshot"],
+            ["-s", "http://127.0.0.1:19090/api/v1/query?query=up", "example.com:80/x"],
+            ["-s", "--url", "https://example.com/"],
+        ):
+            with self.subTest(argv=argv):
+                done = self.run_shim("curl", argv, **base)
+                self.assertEqual(done.returncode, 2)
+                self.assertNotIn("ran:", done.stdout)
+
     def test_curl_anywhere_else_or_writing_is_refused_before_it_runs(self):
         base = {"PROMETHEUS_URL": "http://127.0.0.1:19090"}
         for argv in (["-s", "https://example.com/"],
                      ["-X", "POST", "http://127.0.0.1:19090/api/v1/admin/tsdb/snapshot"],
-                     ["--data", "q=1", "http://127.0.0.1:19090/api/v1/query"],
+                     ["--data", "q=1", "http://127.0.0.1:19090/api/v1/admin/tsdb/delete_series"],
                      ["-o", "/tmp/x", "http://127.0.0.1:19090/api/v1/query"],
                      ["http://127.0.0.1:190901/api"]):
             with self.subTest(argv=argv):

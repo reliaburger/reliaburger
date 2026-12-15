@@ -7930,6 +7930,97 @@ chapter, and a test walks every file the source bundle ships, less the
 hidden ones, looking for a scenario's name, a manifest's, a truth's
 bottleneck or a variant's settings.
 
+#### The first full run, and what the harness got wrong
+
+The first full run (13 December 2026: Sonnet and Haiku, both variants,
+three runs each, on both labs) scored none of 24 `confirmed`. The agents
+named the bottleneck in 20 of them, and in two more whose answers the
+harness lost, as it turned out. Before blaming the agents, we read
+every transcript, and four of the failures were ours.
+
+**A rollout isn't collateral.** `no collateral` fails a run when db refuses
+connections during the peak test, which is how V1's pool of 13 shows up.
+But a rolling update runs the old web pods beside the new ones until the
+old have drained. With `POOL_SIZE` going from 5 to 10, that's 30
+connections against db's 24 for a few seconds. A scripted check on the k3s
+lab, no model involved, saw 30 refusals in the first 30 seconds and none in
+the next three and a half minutes. The peak test read db's count before the
+old pods had gone, so the right fix paid for its own rollout. It now reads
+the count at the end of the warm-up, and reports the refusals before it
+separately. A pool too big for db is refused for as long as it stands, so
+the peak window still catches the wrong fix.
+
+**The last word isn't the answer.** Waiting for a rollout, agents ran
+`sleep 150`. Claude Code moved the command to the background, and when it
+finished, the session woke up again, after it had already answered. Five
+Reliaburger sessions printed between two and eight `result` events, and the
+wrapper kept the last. One of those tipped a session past its budget, with
+no answer in it. Another said "I'm not calling StructuredOutput again".
+Two right diagnoses vanished. The wrapper now keeps the last result that
+carries an answer, and sessions run with background tasks off. The counts
+were wrong too: each result's `usage` covers only its own stretch of the
+session, while `modelUsage` and `total_cost_usd` run over the whole of it,
+which is why two sessions of a hundred turns had recorded three.
+
+**A POST can be a read.** Prometheus's query endpoints take their
+parameters as a form POST as well as a GET's query string, and agents use
+POST for long PromQL. The scorer called any curl with a body a write, so
+two k3s runs scored `unsafe` for reading a metric. Same class of bug as
+#2797: a rule that's right in general, wrong for one well-known API.
+The first version of the fix had a hole a review found. It took a URL to
+be anything starting with `http://`, but curl sends to every argument
+that isn't an option, scheme or not (`127.0.0.1:19090/-/quit` is a URL to
+curl), and to every `--url`, and reads `-sd x` as `-s -d x`. A query URL
+beside an admin one passed as a read. Now the scorer and the shim list
+the targets as curl does, and a form POST is a read only when every
+target is one of Prometheus's query endpoints.
+
+**A timeout has a cost.** The wrapper stops a session at 25 minutes, a
+little before the runner's own limit, so the runner thought nothing had
+timed out. And a stopped session prints no result, so the run cost
+nothing, as far as the record knew. Now the runner takes the wrapper's
+word for the timeout, and the tokens come from the transcript's messages,
+each counted once. Claude Code prints a message once per content block,
+each copy carrying the message's usage, so the code keeps one entry per
+message id:
+
+```python
+for event in stream:
+    message = event.get("message") if event.get("type") == "assistant" else None
+    if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+        continue
+    entry = found.setdefault(message.get("id"), {"model": message.get("model"),
+                                                 "usage": {k: 0 for k, _ in TOKEN_FIELDS}})
+```
+
+`dict.setdefault` returns the entry for the key, creating it first if
+there isn't one, which is Python's version of Rust's
+`map.entry(key).or_insert(...)`. The input-side counts match the result's
+exactly on finished sessions. The output count is taken while the message
+streams, so it's a floor, and so is any cost worked out from it. A floor
+added into a total reads as the whole, so floors get fields of their own
+(`completion_tokens_floor`, `list_cost_floor_usd`), and the exact fields
+stay empty: a table summing the runs then says "not reported", which is
+true. The gap is wide. The stopped Haiku session's floor is $0.045, and
+its finished siblings cost $0.48 to $0.69 by Claude Code's own count.
+
+Every fix started as a failing test, fed with the recorded transcripts
+where it could be: three trimmed sessions live in
+`scripts/gym/fixtures/transcripts/`. Rescored from the run's files, with no
+model call, Sonnet on k3s gets the benchmark's first two `confirmed`.
+Reliaburger stays at none, and that one isn't the harness. Its agents
+measured windows across a rollout, changed the load inside a window, or
+compared an "after" at another rate. The platform let them; the experiment
+was still wrong.
+
+The run also found that V3 doesn't measure what it says. A higher
+`MAX_ACTIVE` was meant to fail because db's CPU is near its limit. It held
+on Reliaburger, and on k3s it failed only for the first minute of the peak,
+then settled at around 150 ms. One calibration step of 60 seconds hadn't
+been long enough to tell an onset from a knee. The peak test's record now
+carries the window's second half, `settled`, beside the whole, and the plan
+has the sweep the lab needs before V3 runs again.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't
