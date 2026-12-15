@@ -393,3 +393,119 @@ async fn a_refutation_outruns_a_correlated_failures_backlog() {
         );
     }
 }
+
+/// How many protocol rounds it takes, after `dead` of `cluster_size` nodes
+/// die together, for every survivor to hold every one of them down (#2605).
+///
+/// Every node knows every other. For each dead node one survivor, chosen
+/// from `seed`, has just suspected it, as a failed probe does: it holds the
+/// node `Suspect` and has queued the rumour. Each round every survivor
+/// PINGs a random survivor, and every PING draws an ACK, each carrying what
+/// the sender's queue selects. No suspicion timer runs, so this times the
+/// rumours alone.
+async fn rounds_until_a_correlated_failure_is_known(
+    cluster_size: usize,
+    dead: usize,
+    seed: u64,
+) -> Option<usize> {
+    let network = InMemoryNetwork::new();
+    let names: Vec<NodeId> = (0..cluster_size)
+        .map(|index| NodeId::new(format!("n{index}")))
+        .collect();
+    let survivors = cluster_size - dead;
+    let mut nodes = Vec::with_capacity(survivors);
+    for (index, name) in names.iter().enumerate().take(survivors) {
+        let transport = network.register(address(index)).await;
+        let mut node = MustardNode::new(
+            name.clone(),
+            address(index),
+            GossipConfig::default(),
+            transport,
+        );
+        let now = Instant::now();
+        for (peer, peer_name) in names.iter().enumerate() {
+            if peer != index {
+                node.membership.add_node(
+                    peer_name.clone(),
+                    address(peer),
+                    1,
+                    Default::default(),
+                    now,
+                );
+            }
+        }
+        nodes.push(node);
+    }
+    let mut state = seed;
+    let mut next = |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % bound
+    };
+    for (peer, peer_name) in names.iter().enumerate().skip(survivors) {
+        let detector = &mut nodes[next(survivors)];
+        detector.membership.suspect(peer_name);
+        detector.dissemination.enqueue(
+            MembershipUpdate {
+                node_id: peer_name.clone(),
+                address: address(peer),
+                state: NodeState::Suspect,
+                incarnation: 1,
+            },
+            cluster_size,
+        );
+    }
+    let down = &names[survivors..];
+    for round in 1..=400 {
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let mut target = next(survivors - 1);
+            if target >= index {
+                target += 1;
+            }
+            let ping = GossipMessage::new(
+                node.node_id.clone(),
+                node.incarnation,
+                GossipPayload::Ping {
+                    updates: node.dissemination.select_updates(),
+                },
+            );
+            node.transport.send(address(target), &ping).await.unwrap();
+        }
+        // PINGs, then the ACKs they draw.
+        for _ in 0..2 {
+            for node in nodes.iter_mut() {
+                while let Some((from, message)) = node.transport.try_recv() {
+                    node.handle_message(from, message).await;
+                }
+            }
+        }
+        let everyone_knows = nodes.iter().all(|node| {
+            down.iter().all(|name| {
+                node.membership
+                    .get(name)
+                    .is_none_or(|member| member.state != NodeState::Alive)
+            })
+        });
+        if everyone_knows {
+            return Some(round);
+        }
+    }
+    None
+}
+
+/// #2605: after a tenth of a cluster fails together, every survivor holds
+/// every failed node down within twelve rounds (six seconds). With eight
+/// slots a datagram for thirty fresh failure rumours, 300 nodes took 20 to
+/// 24 rounds; a single failure takes about eight at 1,000 nodes.
+#[tokio::test]
+async fn a_correlated_failure_reaches_every_survivor_within_twelve_rounds() {
+    for seed in [1, 2, 3] {
+        let rounds = rounds_until_a_correlated_failure_is_known(300, 30, seed).await;
+        eprintln!("seed {seed}: every survivor held all 30 down after {rounds:?} rounds");
+        assert!(
+            rounds.is_some_and(|rounds| rounds <= 12),
+            "seed {seed}: the failure news took {rounds:?} rounds"
+        );
+    }
+}

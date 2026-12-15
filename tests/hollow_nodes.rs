@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 
 use reliaburger::config::Config;
 use reliaburger::council::types::RaftRequest;
+use reliaburger::mustard::NodeState;
+use reliaburger::mustard::stats::{PiggybackCounts, RumourClass, RumourCounts};
 use reliaburger::relish::client::BunClient;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -171,6 +173,160 @@ pub struct ChurnReport {
     pub rescheduled_ms: Option<u64>,
     /// Nodes restarted → the council lists them alive again.
     pub rejoined_ms: Option<u64>,
+    /// Where the detection time goes (#2605).
+    pub detection: Option<DetectionReport>,
+}
+
+/// Where failure detection spends its time (#2605): when each stopped node
+/// is first held down somewhere in the fleet, when the fleet and the council
+/// hold it down, and what the dissemination queues did meanwhile. Every
+/// time is from the moment the harness began stopping nodes.
+#[derive(Debug, Default, Serialize)]
+pub struct DetectionReport {
+    /// Stopping every victim took this long.
+    pub stop_ms: u64,
+    /// Hollow nodes still running, whose views the fleet times are over.
+    pub observers: usize,
+    /// Per stopped node: some running hollow node holds it Suspect or
+    /// worse. `errors` counts stopped nodes it never happened for. Sampled
+    /// every [`DETECTION_SAMPLE`].
+    pub fleet_first_down: Summary,
+    /// Per stopped node: some running hollow node holds it Dead.
+    pub fleet_first_dead: Summary,
+    /// Per stopped node: half the running hollow nodes hold it down.
+    pub fleet_half_down: Summary,
+    /// Per stopped node: every running hollow node holds it down.
+    pub fleet_all_down: Summary,
+    /// Per stopped node: the council stops listing it alive.
+    pub council_not_alive: Summary,
+    /// Per stopped node: the council lists it dead.
+    pub council_dead: Summary,
+    /// Every second: how many stopped nodes each milestone had reached.
+    pub timeline: Vec<DetectionSample>,
+    /// The running hollow nodes' dissemination queues, from the stop until
+    /// the council listed none of the stopped nodes alive.
+    pub rumour_queue: Option<RumourQueueReport>,
+}
+
+/// How many of the stopped nodes had reached each milestone at one moment.
+#[derive(Debug, Default, Serialize)]
+pub struct DetectionSample {
+    pub at_ms: u64,
+    pub fleet_some_down: usize,
+    pub fleet_some_dead: usize,
+    pub fleet_half_down: usize,
+    pub fleet_all_down: usize,
+    pub council_not_alive: usize,
+    pub council_dead: usize,
+}
+
+/// The fleet's dissemination queues over one window (#2605), summed over
+/// the hollow nodes running through it.
+#[derive(Debug, Default, Serialize)]
+pub struct RumourQueueReport {
+    pub seconds: f64,
+    pub nodes: usize,
+    /// Datagrams that drew piggybacked updates, per node per second.
+    pub datagrams_per_node_s: f64,
+    /// Updates per datagram: at most `MAX_PIGGYBACK_UPDATES`, or
+    /// `MAX_FAILURE_PIGGYBACK_UPDATES` of failure news.
+    pub updates_per_datagram: f64,
+    /// Share of datagrams that ran out of room with updates still queued.
+    pub full_share: f64,
+    /// Mean queue length as a datagram was built.
+    pub mean_queue_depth: f64,
+    /// `Dead` and `Left` rumours.
+    pub down: RumourClassReport,
+    /// `Suspect` rumours.
+    pub suspect: RumourClassReport,
+}
+
+/// One class of failure rumour over a window, fleet-wide.
+#[derive(Debug, Default, Serialize)]
+pub struct RumourClassReport {
+    pub queued: u64,
+    pub first_sends: u64,
+    pub first_send_wait_ms_mean: f64,
+    /// The longest first-send wait any node has seen since it started, not
+    /// only in this window.
+    pub first_send_wait_ms_max: u64,
+    pub waited_over_1s: u64,
+    pub waited_over_5s: u64,
+    pub sends: u64,
+    pub spent: u64,
+    pub superseded: u64,
+    /// Rumours still queued at the window's end, as far as the counters
+    /// tell: queued less spent and superseded.
+    pub in_flight_at_end: u64,
+}
+
+impl RumourClassReport {
+    fn between(before: RumourCounts, after: RumourCounts) -> Self {
+        let delta = |pick: fn(&RumourCounts) -> u64| pick(&after).saturating_sub(pick(&before));
+        let first_sends = delta(|c| c.first_sends);
+        Self {
+            queued: delta(|c| c.queued),
+            first_sends,
+            first_send_wait_ms_mean: delta(|c| c.first_send_wait_ms_total) as f64
+                / first_sends.max(1) as f64,
+            first_send_wait_ms_max: after.first_send_wait_ms_max,
+            waited_over_1s: delta(|c| c.waited_over_1s),
+            waited_over_5s: delta(|c| c.waited_over_5s),
+            sends: delta(|c| c.sends),
+            spent: delta(|c| c.spent),
+            superseded: delta(|c| c.superseded),
+            in_flight_at_end: after.queued.saturating_sub(after.spent + after.superseded),
+        }
+    }
+}
+
+/// The fleet's rumour and piggyback counters at one moment.
+#[derive(Debug, Clone, Copy, Default)]
+struct RumourTotals {
+    at: Option<Instant>,
+    nodes: usize,
+    down: RumourCounts,
+    suspect: RumourCounts,
+    piggyback: PiggybackCounts,
+}
+
+fn add_rumours(total: &mut RumourCounts, one: RumourCounts) {
+    total.queued += one.queued;
+    total.first_sends += one.first_sends;
+    total.first_send_wait_ms_total += one.first_send_wait_ms_total;
+    total.first_send_wait_ms_max = total.first_send_wait_ms_max.max(one.first_send_wait_ms_max);
+    total.waited_over_1s += one.waited_over_1s;
+    total.waited_over_5s += one.waited_over_5s;
+    total.sends += one.sends;
+    total.spent += one.spent;
+    total.superseded += one.superseded;
+}
+
+impl RumourQueueReport {
+    fn between(before: RumourTotals, after: RumourTotals) -> Self {
+        let seconds = match (before.at, after.at) {
+            (Some(start), Some(end)) => end.duration_since(start).as_secs_f64().max(0.001),
+            _ => 0.001,
+        };
+        let datagrams = after
+            .piggyback
+            .datagrams
+            .saturating_sub(before.piggyback.datagrams);
+        let per_datagram = |pick: fn(&PiggybackCounts) -> u64| {
+            pick(&after.piggyback).saturating_sub(pick(&before.piggyback)) as f64
+                / datagrams.max(1) as f64
+        };
+        Self {
+            seconds,
+            nodes: after.nodes,
+            datagrams_per_node_s: datagrams as f64 / seconds / after.nodes.max(1) as f64,
+            updates_per_datagram: per_datagram(|p| p.updates),
+            full_share: per_datagram(|p| p.full),
+            mean_queue_depth: per_datagram(|p| p.queue_depth_total),
+            down: RumourClassReport::between(before.down, after.down),
+            suspect: RumourClassReport::between(before.suspect, after.suspect),
+        }
+    }
 }
 
 /// Percentiles of a set of samples, in milliseconds.
@@ -1149,6 +1305,40 @@ impl Fleet {
         lost
     }
 
+    /// The running nodes' rumour and piggyback counters, summed (#2605).
+    fn rumour_totals(&self) -> RumourTotals {
+        let mut totals = RumourTotals {
+            at: Some(Instant::now()),
+            ..RumourTotals::default()
+        };
+        for node in self.nodes.iter().flatten() {
+            totals.nodes += 1;
+            add_rumours(
+                &mut totals.down,
+                node.gossip.rumour_counts(RumourClass::Down),
+            );
+            add_rumours(
+                &mut totals.suspect,
+                node.gossip.rumour_counts(RumourClass::Suspect),
+            );
+            let piggyback = node.gossip.piggyback_counts();
+            totals.piggyback.datagrams += piggyback.datagrams;
+            totals.piggyback.updates += piggyback.updates;
+            totals.piggyback.full += piggyback.full;
+            totals.piggyback.queue_depth_total += piggyback.queue_depth_total;
+        }
+        totals
+    }
+
+    /// Every running node's roster watch.
+    fn rosters(&self) -> Vec<Roster> {
+        self.nodes
+            .iter()
+            .flatten()
+            .map(|node| node.roster_rx.clone())
+            .collect()
+    }
+
     /// Record the gossip counters as `phase` starts.
     fn mark(&mut self, phase: &'static str) {
         let mut totals = [0u64; 3];
@@ -1526,26 +1716,93 @@ async fn churn(
     for index in &victims {
         churn.replicas_lost += fleet.stop(*index).await;
     }
-    let names = &names;
-    churn.detected_ms = time_until(wait, Duration::from_millis(500), move || async move {
-        council.nodes().await.is_some_and(|nodes| {
-            let alive = alive_names(&nodes);
-            names.iter().all(|name| !alive.contains(name))
+    let mut detection = DetectionReport {
+        stop_ms: millis(stopped.elapsed()),
+        ..DetectionReport::default()
+    };
+    let rumours_before = fleet.rumour_totals();
+    detection.observers = rumours_before.nodes;
+    let watch = FleetDetectionWatch::start(fleet.rosters(), &names, stopped);
+
+    // The council's view and the replicas, polled together, until the
+    // council lists every stopped node dead or the wait runs out (#2605).
+    let mut council_not_alive: Vec<Option<Duration>> = vec![None; count];
+    let mut council_dead: Vec<Option<Duration>> = vec![None; count];
+    let mut rumours_at_detection = None;
+    loop {
+        if let Some(nodes) = council.nodes().await {
+            let now = stopped.elapsed();
+            let states: std::collections::HashMap<&str, &str> = nodes
+                .iter()
+                .map(|node| (node.node_id.as_str(), node.state.as_str()))
+                .collect();
+            for (index, name) in names.iter().enumerate() {
+                let state = states.get(name.as_str()).copied();
+                if state != Some("alive") {
+                    council_not_alive[index].get_or_insert(now);
+                }
+                if matches!(state, Some("dead" | "left")) {
+                    council_dead[index].get_or_insert(now);
+                }
+            }
+        }
+        if churn.detected_ms.is_none() && council_not_alive.iter().all(Option::is_some) {
+            churn.detected_ms = Some(millis(stopped.elapsed()));
+            rumours_at_detection = Some(fleet.rumour_totals());
+        }
+        if churn.rescheduled_ms.is_none() && fleet.running().await >= wanted {
+            churn.rescheduled_ms = Some(millis(stopped.elapsed()));
+        }
+        let all_dead = council_dead.iter().all(Option::is_some);
+        if (all_dead && churn.rescheduled_ms.is_some()) || stopped.elapsed() > wait {
+            break;
+        }
+        tokio::time::sleep(DETECTION_SAMPLE).await;
+    }
+    let milestones = watch.finish();
+    let ms = |times: &[Option<Duration>]| {
+        Summary::of(
+            times
+                .iter()
+                .flatten()
+                .map(|t| t.as_secs_f64() * 1000.0)
+                .collect(),
+            times.iter().filter(|t| t.is_none()).count(),
+        )
+    };
+    detection.fleet_first_down = ms(&milestones.some_down);
+    detection.fleet_first_dead = ms(&milestones.some_dead);
+    detection.fleet_half_down = ms(&milestones.half_down);
+    detection.fleet_all_down = ms(&milestones.all_down);
+    detection.council_not_alive = ms(&council_not_alive);
+    detection.council_dead = ms(&council_dead);
+    let last = stopped.elapsed();
+    let reached = |times: &[Option<Duration>], at: Duration| {
+        times.iter().flatten().filter(|t| **t <= at).count()
+    };
+    detection.timeline = (0..=last.as_secs())
+        .map(|second| {
+            let at = Duration::from_secs(second);
+            DetectionSample {
+                at_ms: second * 1000,
+                fleet_some_down: reached(&milestones.some_down, at),
+                fleet_some_dead: reached(&milestones.some_dead, at),
+                fleet_half_down: reached(&milestones.half_down, at),
+                fleet_all_down: reached(&milestones.all_down, at),
+                council_not_alive: reached(&council_not_alive, at),
+                council_dead: reached(&council_dead, at),
+            }
         })
-    })
-    .await
-    .map(|_| millis(stopped.elapsed()));
-    let view = &*fleet;
-    churn.rescheduled_ms = time_until(wait, Duration::from_millis(200), move || async move {
-        view.running().await >= wanted
-    })
-    .await
-    .map(|_| millis(stopped.elapsed()));
+        .collect();
+    detection.rumour_queue =
+        rumours_at_detection.map(|after| RumourQueueReport::between(rumours_before, after));
+    churn.detection = Some(detection);
 
     let restarted = Instant::now();
     if fleet.start(&victims, plan.start_parallelism).await.is_err() {
         return churn;
     }
+    let names = &names;
     churn.rejoined_ms = time_until(wait, Duration::from_millis(500), move || async move {
         council.nodes().await.is_some_and(|nodes| {
             let alive = alive_names(&nodes);
@@ -1555,6 +1812,93 @@ async fn churn(
     .await
     .map(|_| millis(restarted.elapsed()));
     churn
+}
+
+/// How often detection is sampled, in the fleet and at the council.
+const DETECTION_SAMPLE: Duration = Duration::from_millis(500);
+
+/// Per stopped node, when each fleet milestone first held.
+#[derive(Debug, Default)]
+struct FleetMilestones {
+    some_down: Vec<Option<Duration>>,
+    some_dead: Vec<Option<Duration>>,
+    half_down: Vec<Option<Duration>>,
+    all_down: Vec<Option<Duration>>,
+}
+
+/// Watches every running hollow node's roster for the stopped nodes, on a
+/// thread of its own: a scan of a thousand rosters of a thousand members
+/// takes milliseconds, which the fleet's runtime shouldn't pay (#2605).
+struct FleetDetectionWatch {
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<FleetMilestones>,
+}
+
+type Roster =
+    tokio::sync::watch::Receiver<Vec<reliaburger::mustard::membership::MembershipSnapshot>>;
+
+impl FleetDetectionWatch {
+    fn start(rosters: Vec<Roster>, victims: &[String], since: Instant) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let index: std::collections::HashMap<String, usize> = victims
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), i))
+            .collect();
+        let count = victims.len();
+        let handle = std::thread::spawn(move || {
+            let mut milestones = FleetMilestones {
+                some_down: vec![None; count],
+                some_dead: vec![None; count],
+                half_down: vec![None; count],
+                all_down: vec![None; count],
+            };
+            let observers = rosters.len().max(1);
+            while !thread_stop.load(Ordering::Relaxed) {
+                let mut down = vec![0usize; count];
+                let mut dead = vec![0usize; count];
+                for roster in &rosters {
+                    // One borrow at a time, released before the next.
+                    let members = roster.borrow();
+                    for member in members.iter() {
+                        let Some(&i) = index.get(&member.node_id.0) else {
+                            continue;
+                        };
+                        if member.state != NodeState::Alive {
+                            down[i] += 1;
+                        }
+                        if member.state.is_down() {
+                            dead[i] += 1;
+                        }
+                    }
+                }
+                let now = since.elapsed();
+                for i in 0..count {
+                    if down[i] > 0 {
+                        milestones.some_down[i].get_or_insert(now);
+                    }
+                    if dead[i] > 0 {
+                        milestones.some_dead[i].get_or_insert(now);
+                    }
+                    if down[i] * 2 >= observers {
+                        milestones.half_down[i].get_or_insert(now);
+                    }
+                    if down[i] >= observers {
+                        milestones.all_down[i].get_or_insert(now);
+                    }
+                }
+                std::thread::sleep(DETECTION_SAMPLE);
+            }
+            milestones
+        });
+        Self { stop, handle }
+    }
+
+    fn finish(self) -> FleetMilestones {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.join().unwrap()
+    }
 }
 
 #[test]

@@ -1,7 +1,9 @@
 /// Piggyback dissemination queue.
 ///
 /// Membership updates are not sent as dedicated messages. Instead,
-/// they piggyback on every PING/ACK exchange. Each update is broadcast
+/// they piggyback on every PING/ACK exchange, up to
+/// [`MAX_PIGGYBACK_UPDATES`] a message, or [`MAX_FAILURE_PIGGYBACK_UPDATES`]
+/// when they are failure news (#2605). Each update is broadcast
 /// a limited number of times: `3 * ceil(log2(cluster_size))`, and at
 /// least 6 (see `broadcast_count`), which is enough for O(log N)
 /// convergence across the whole cluster.
@@ -14,10 +16,13 @@
 /// supersedes an older one still queued, which is then never sent.
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::time::Instant;
 
 use crate::meat::NodeId;
 
-use super::message::{MAX_PIGGYBACK_UPDATES, MembershipUpdate};
+use super::NodeState;
+use super::message::{MAX_FAILURE_PIGGYBACK_UPDATES, MAX_PIGGYBACK_UPDATES, MembershipUpdate};
+use super::stats::{GossipStats, RumourClass};
 
 /// An update waiting to be piggybacked onto outgoing messages.
 #[derive(Debug, Clone)]
@@ -29,6 +34,19 @@ struct QueuedUpdate {
     /// Whether this update goes ahead of everything else: an `Alive` that
     /// overturns a failure claim (#696, #2441).
     urgent: bool,
+    /// When the queue took it, for the wait to its first send (#2605).
+    enqueued_at: Instant,
+    /// Whether it has gone out at least once.
+    sent: bool,
+}
+
+/// Which failure-rumour counters an update counts towards, if any.
+fn rumour_class(state: NodeState) -> Option<RumourClass> {
+    match state {
+        NodeState::Dead | NodeState::Left => Some(RumourClass::Down),
+        NodeState::Suspect => Some(RumourClass::Suspect),
+        NodeState::Alive => None,
+    }
 }
 
 /// How SWIM ranks two updates about the same node: incarnation first, then
@@ -124,14 +142,23 @@ pub struct DisseminationQueue {
     /// can't afford. A node's record goes when its last entry leaves the
     /// heap, so this never outgrows the queue.
     newest: HashMap<NodeId, NodeEntries>,
+    /// Where the queue counts its failure rumours and datagram draws
+    /// (#2605).
+    stats: GossipStats,
 }
 
 impl DisseminationQueue {
-    /// Create an empty dissemination queue.
+    /// Create an empty dissemination queue with counters of its own.
     pub fn new() -> Self {
+        Self::with_stats(GossipStats::default())
+    }
+
+    /// Create an empty dissemination queue that counts into `stats`.
+    pub fn with_stats(stats: GossipStats) -> Self {
         Self {
             queue: BinaryHeap::new(),
             newest: HashMap::new(),
+            stats,
         }
     }
 
@@ -179,10 +206,15 @@ impl DisseminationQueue {
             }
         }
         let broadcasts = broadcast_count(cluster_size);
+        if let Some(class) = rumour_class(update.state) {
+            self.stats.record_rumour_queued(class);
+        }
         self.queue.push(QueuedUpdate {
             update,
             remaining_broadcasts: broadcasts,
             urgent,
+            enqueued_at: Instant::now(),
+            sent: false,
         });
         // Scale the trigger with the cluster: one queued update per member is
         // normal, so compacting at a flat threshold would fire constantly on a
@@ -264,6 +296,9 @@ impl DisseminationQueue {
 
     /// Select at most `max_count` updates whose encoded size adds up to at
     /// most `byte_budget`, to piggyback on the next outgoing message.
+    /// Failure rumours and urgent refutations may go past `max_count`, by
+    /// up to `MAX_FAILURE_PIGGYBACK_UPDATES - MAX_PIGGYBACK_UPDATES` more,
+    /// while the bytes last (#2605).
     ///
     /// Highest-priority updates are selected first. Selection stops at the
     /// first update that doesn't fit, which stays queued with its broadcast
@@ -276,19 +311,35 @@ impl DisseminationQueue {
         byte_budget: usize,
         max_count: usize,
     ) -> Vec<MembershipUpdate> {
-        let mut selected = Vec::with_capacity(max_count.min(MAX_PIGGYBACK_UPDATES));
+        // A slot the caller kept back for itself comes off both counts.
+        let failure_count =
+            max_count.saturating_add(MAX_FAILURE_PIGGYBACK_UPDATES - MAX_PIGGYBACK_UPDATES);
+        let mut selected = Vec::with_capacity(failure_count.min(MAX_FAILURE_PIGGYBACK_UPDATES));
         let mut sent = Vec::new();
         let mut room = byte_budget;
+        let depth = self.queue.len();
+        let now = Instant::now();
 
-        while selected.len() < max_count {
+        while selected.len() < failure_count {
             let Some(mut entry) = self.queue.pop() else {
                 break;
             };
+            let class = rumour_class(entry.update.state);
+            // The heap hands out urgent updates and failure rumours first,
+            // so the first ordinary update past the ordinary count ends the
+            // datagram.
+            if class.is_none() && !entry.urgent && selected.len() >= max_count {
+                self.queue.push(entry);
+                break;
+            }
             let stale = self
                 .newest
                 .get(&entry.update.node_id)
                 .is_some_and(|entries| entries.best > rank(&entry.update));
             if stale {
+                if let Some(class) = class {
+                    self.stats.record_rumour_superseded(class);
+                }
                 self.forget(&entry.update.node_id);
                 continue;
             }
@@ -299,13 +350,26 @@ impl DisseminationQueue {
             }
             room -= cost;
             selected.push(entry.update.clone());
+            if let Some(class) = class {
+                let first_wait =
+                    (!entry.sent).then(|| now.saturating_duration_since(entry.enqueued_at));
+                self.stats.record_rumour_sent(class, first_wait);
+            }
+            entry.sent = true;
             entry.remaining_broadcasts -= 1;
             if entry.remaining_broadcasts > 0 {
                 sent.push(entry);
             } else {
+                if let Some(class) = class {
+                    self.stats.record_rumour_spent(class);
+                }
                 self.forget(&entry.update.node_id);
             }
         }
+        // Whatever is still queued here (and not merely waiting for its
+        // next turn in `sent`) had no room in this datagram.
+        self.stats
+            .record_piggyback(depth, selected.len(), !self.queue.is_empty());
 
         // Re-queue what still has broadcasts left only now, so one message
         // never carries the same update twice.
@@ -382,7 +446,144 @@ mod tests {
             update: u,
             remaining_broadcasts: 3,
             urgent: false,
+            enqueued_at: Instant::now(),
+            sent: false,
         }
+    }
+
+    // -- rumour-queue counters (#2605) ------------------------------------------
+
+    #[test]
+    fn failure_rumours_are_counted_from_queue_to_retirement() {
+        let stats = GossipStats::default();
+        let mut queue = DisseminationQueue::with_stats(stats.clone());
+        // Two members: broadcast_count(2) is 6.
+        queue.enqueue(update("a", NodeState::Alive), 2);
+        queue.enqueue(update("s", NodeState::Suspect), 2);
+        queue.enqueue(update("d", NodeState::Dead), 2);
+
+        // Room for one update per datagram: Dead goes first, then Suspect,
+        // then Alive.
+        let one = update("d", NodeState::Dead).encoded_len();
+        let first = queue.select_updates_within(one, MAX_PIGGYBACK_UPDATES);
+        assert_eq!(first[0].node_id, NodeId::new("d"));
+        // The Suspect about `s` is superseded by a Dead before it is sent.
+        queue.enqueue(update("s", NodeState::Dead), 2);
+        for _ in 0..20 {
+            queue.select_updates_within(one, MAX_PIGGYBACK_UPDATES);
+        }
+        assert!(queue.is_empty());
+
+        let down = stats.rumour_counts(RumourClass::Down);
+        assert_eq!(down.queued, 2);
+        assert_eq!(down.first_sends, 2);
+        assert_eq!(down.sends, 12, "two Dead rumours, six broadcasts each");
+        assert_eq!(down.spent, 2);
+        assert_eq!(down.superseded, 0);
+        let suspect = stats.rumour_counts(RumourClass::Suspect);
+        assert_eq!(suspect.queued, 1);
+        assert_eq!(suspect.first_sends, 0);
+        assert_eq!(suspect.sends, 0);
+        assert_eq!(suspect.superseded, 1);
+
+        let piggyback = stats.piggyback_counts();
+        assert_eq!(piggyback.datagrams, 21);
+        // 12 Dead sends and 6 Alive ones, one per datagram.
+        assert_eq!(piggyback.updates, 18);
+        // The first datagram and the eleven other Dead sends each left
+        // another update behind; the Alive sends had the queue to
+        // themselves once the stale Suspect was discarded.
+        assert_eq!(piggyback.full, 12, "{piggyback:?}");
+        assert!(piggyback.queue_depth_total > 0);
+    }
+
+    #[test]
+    fn a_rumours_first_send_records_how_long_it_waited() {
+        let stats = GossipStats::default();
+        let mut queue = DisseminationQueue::with_stats(stats.clone());
+        queue.enqueue(update("d", NodeState::Dead), 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        queue.select_updates();
+        queue.select_updates();
+
+        let down = stats.rumour_counts(RumourClass::Down);
+        assert_eq!(down.first_sends, 1, "only the first send records a wait");
+        assert_eq!(down.sends, 2);
+        assert!(down.first_send_wait_ms_total >= 20);
+        assert_eq!(down.first_send_wait_ms_max, down.first_send_wait_ms_total);
+        assert_eq!(down.waited_over_1s, 0);
+    }
+
+    // -- failure rumours' bigger budget (#2605) --------------------------------
+
+    #[test]
+    fn failure_rumours_fill_more_slots_than_ordinary_updates() {
+        let mut queue = DisseminationQueue::new();
+        for i in 0..40 {
+            queue.enqueue(update(&format!("d{i}"), NodeState::Dead), 1_000);
+        }
+        for i in 0..10 {
+            queue.enqueue(update(&format!("a{i}"), NodeState::Alive), 1_000);
+        }
+        let selected = queue.select_updates_within(usize::MAX, MAX_PIGGYBACK_UPDATES);
+        assert_eq!(selected.len(), MAX_FAILURE_PIGGYBACK_UPDATES);
+        assert!(
+            selected
+                .iter()
+                .all(|update| update.state == NodeState::Dead),
+            "failure rumours go first and take the extra slots"
+        );
+    }
+
+    #[test]
+    fn ordinary_updates_still_stop_at_the_ordinary_count() {
+        let mut queue = DisseminationQueue::new();
+        for i in 0..3 {
+            queue.enqueue(update(&format!("s{i}"), NodeState::Suspect), 1_000);
+        }
+        for i in 0..20 {
+            queue.enqueue(update(&format!("a{i}"), NodeState::Alive), 1_000);
+        }
+        // Three Suspects, then Alives up to the ordinary count.
+        let selected = queue.select_updates_within(usize::MAX, MAX_PIGGYBACK_UPDATES);
+        assert_eq!(selected.len(), MAX_PIGGYBACK_UPDATES);
+        let suspects = selected
+            .iter()
+            .filter(|update| update.state == NodeState::Suspect)
+            .count();
+        assert_eq!(suspects, 3);
+    }
+
+    #[test]
+    fn a_slot_the_caller_kept_back_comes_off_the_failure_budget_too() {
+        let mut queue = DisseminationQueue::new();
+        for i in 0..40 {
+            queue.enqueue(update(&format!("d{i}"), NodeState::Dead), 1_000);
+        }
+        // `probe_message` keeps one slot for its claim about the peer.
+        let selected = queue.select_updates_within(usize::MAX, MAX_PIGGYBACK_UPDATES - 1);
+        assert_eq!(selected.len(), MAX_FAILURE_PIGGYBACK_UPDATES - 1);
+    }
+
+    #[test]
+    fn urgent_refutations_take_the_failure_budget() {
+        let mut queue = DisseminationQueue::new();
+        for i in 0..20 {
+            queue.enqueue_urgent(update(&format!("r{i}"), NodeState::Alive), 1_000);
+        }
+        let selected = queue.select_updates_within(usize::MAX, MAX_PIGGYBACK_UPDATES);
+        assert_eq!(selected.len(), 20);
+    }
+
+    #[test]
+    fn failure_rumours_still_stop_at_the_byte_budget() {
+        let mut queue = DisseminationQueue::new();
+        for i in 0..40 {
+            queue.enqueue(update(&format!("d{i:02}"), NodeState::Dead), 1_000);
+        }
+        let cost = update("d10", NodeState::Dead).encoded_len();
+        let selected = queue.select_updates_within(cost * 12, MAX_PIGGYBACK_UPDATES);
+        assert_eq!(selected.len(), 12);
     }
 
     // -- byte budget, refutation priority, superseding (#696) -----------------
@@ -432,7 +633,9 @@ mod tests {
         refutation.incarnation = 2;
         queue.enqueue_urgent(refutation.clone(), 100);
 
-        let selected = queue.select_updates_within(usize::MAX, 1);
+        // Room for one update: it's the refutation.
+        let room = refutation.encoded_len();
+        let selected = queue.select_updates_within(room, MAX_PIGGYBACK_UPDATES);
         assert_eq!(selected, vec![refutation]);
     }
 
