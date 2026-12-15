@@ -288,7 +288,14 @@ def build(deck_dir):
 """
     target = OUT / deck_dir.name
     target.mkdir(parents=True, exist_ok=True)
-    (target / "index.html").write_text(page, encoding="utf-8")
+    original = deck_dir / "original.pdf"
+    meta["original"] = original.exists()
+    if original.exists():
+        # A talk already given, with its real slides: publish those, not a rebuilt page.
+        shutil.copyfile(original, target / f"{deck_dir.name}.pdf")
+        (target / "index.html").unlink(missing_ok=True)
+    else:
+        (target / "index.html").write_text(page, encoding="utf-8")
     print(f"{deck_dir.name}: {len(slides)} slides")
     meta["slug"] = deck_dir.name
     meta["slides"] = len(slides)
@@ -309,13 +316,14 @@ def timeline(decks):
     for deck in decks:
         rows.append({"date": deck["date"], "kind": deck.get("kind", "talk"), "title": deck["title"],
                      "where": deck.get("event", ""), "who": deck.get("speaker", ""),
-                     "youtube": deck.get("youtube", ""), "slug": deck["slug"], "slides": deck["slides"]})
+                     "youtube": deck.get("youtube", ""), "slug": deck["slug"], "slides": deck["slides"],
+                     "original": deck["original"]})
     for line in (ROOT / "timeline.md").read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         cells = [c.strip() for c in line.split("|")] + [""] * 6
         rows.append({"date": cells[0], "kind": cells[1], "title": cells[2], "where": cells[3],
-                     "who": cells[4], "youtube": cells[5], "slug": "", "slides": 0})
+                     "who": cells[4], "youtube": cells[5], "slug": "", "slides": 0, "original": False})
     rows.sort(key=lambda r: (r["date"], r["kind"] == "release"), reverse=True)
     items, month = [], None
     for row in rows:
@@ -330,8 +338,11 @@ def timeline(decks):
         links = []
         if row["slug"]:
             base = f'../assets/media/{row["slug"]}/'
-            links.append(f'<a class="pdf-link" href="{base}">SLIDES</a>')
-            if (OUT / row["slug"] / f'{row["slug"]}.pdf').exists():
+            if row["original"]:
+                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}.pdf">SLIDES</a>')
+            else:
+                links.append(f'<a class="pdf-link" href="{base}">SLIDES</a>')
+            if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}.pdf').exists():
                 links.append(f'<a class="pdf-link" href="{base}{row["slug"]}.pdf">PDF</a>')
         if row["youtube"]:
             links.append(f'<a class="pdf-link" href="{html.escape(row["youtube"])}">VIDEO</a>')

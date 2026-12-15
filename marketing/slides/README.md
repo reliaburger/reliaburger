@@ -47,6 +47,10 @@ youtube: https://youtu.be/...
 
 `date`, `kind`, `event`, `speaker` and `youtube` feed the timeline.
 
+A talk already given keeps its real slides: put their PDF in the deck's folder
+as `original.pdf` and the site publishes that instead of a rebuilt page (the
+`deck.md` stays for the timeline and as the talk's text).
+
 Two more header lines choose the look. `template: plain` is for talks already
 given: the slides as they were, no Gravy and nothing animating in. Without it
 a deck uses the capybara template. Gravy's lines (`@gravy pose: line`) stay

@@ -106,7 +106,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      PLATFORMday San Francisco · Mark Pawlikowski · 17 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-11-06-platformday-san-francisco/) [PDF](https://reliaburger.com/assets/media/2026-11-06-platformday-san-francisco/2026-11-06-platformday-san-francisco.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-11-06-platformday-san-francisco/2026-11-06-platformday-san-francisco.pdf)
 
 17.  2 November 2026
 
@@ -116,7 +116,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      SREday Amsterdam · Miko Pawlikowski · 21 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/) [PDF](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/2026-11-02-sreday-amsterdam.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/2026-11-02-sreday-amsterdam.pdf)
 
 18.  2 November 2026
 
@@ -144,7 +144,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      Online workshop · Mark Pawlikowski · 21 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-10-28-online-workshop/) [PDF](https://reliaburger.com/assets/media/2026-10-28-online-workshop/2026-10-28-online-workshop.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-10-28-online-workshop/2026-10-28-online-workshop.pdf)
 
 23.  25 October 2026
 
@@ -158,7 +158,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      SREday Dallas · Mark Pawlikowski · 29 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-10-23-sreday-dallas/) [PDF](https://reliaburger.com/assets/media/2026-10-23-sreday-dallas/2026-10-23-sreday-dallas.pdf) [VIDEO](https://youtu.be/YXqt3QBX1tI)
+     [SLIDES](https://reliaburger.com/assets/media/2026-10-23-sreday-dallas/2026-10-23-sreday-dallas.pdf) [VIDEO](https://youtu.be/YXqt3QBX1tI)
 
 25.  22 October 2026
 
@@ -186,7 +186,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      PLATFORMday Austin · Mark Pawlikowski · 29 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-10-15-platformday-austin/) [PDF](https://reliaburger.com/assets/media/2026-10-15-platformday-austin/2026-10-15-platformday-austin.pdf) [VIDEO](https://youtu.be/4zbfI4lgkgE)
+     [SLIDES](https://reliaburger.com/assets/media/2026-10-15-platformday-austin/2026-10-15-platformday-austin.pdf) [VIDEO](https://youtu.be/4zbfI4lgkgE)
 
 29.  ### September 2026
 
