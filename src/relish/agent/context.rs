@@ -24,7 +24,7 @@
 //!
 //! "Slow at peak" needs latency beside load (#2849): `latency` gives each
 //! app that exports a latency histogram its request rate beside p50 and
-//! p99 in the newest whole minute, and `wtf`'s `latency-knee` warning
+//! p99 in its last complete minute, and `wtf`'s `latency-knee` warning
 //! names the rate at which p99 took off.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -394,8 +394,8 @@ pub struct FindingLine {
     pub detail: Option<String>,
 }
 
-/// An app's newest whole minute, from its latency histogram (#2849).
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+/// An app's last complete minute, from its latency histogram (#2849).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LatencyLine {
     /// The app.
     pub app: String,
@@ -404,7 +404,7 @@ pub struct LatencyLine {
     /// The histogram.
     pub metric: String,
     /// Requests per second.
-    pub req_per_second: f64,
+    pub requests_per_second: f64,
     /// Median latency; absent with no requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p50: Option<String>,
@@ -557,8 +557,18 @@ pub fn context(
     }
 }
 
-/// Each app's request rate and p50 and p99 in its newest whole minute,
-/// busiest first, at most [`LATENCY_APPS_MAX`] (#2849).
+/// The minute `latency` reports, by its start: the second-newest whole
+/// minute at `collected_at`. The newest one can still be missing a scrape
+/// that hasn't landed, or be cut short by the client's clock running ahead
+/// of the nodes'; a minute that ended a minute ago has room for both.
+fn latency_minute(collected_at: u64) -> u64 {
+    let minute = crate::mayo::load::MINUTE_SECONDS;
+    (collected_at - collected_at % minute).saturating_sub(2 * minute)
+}
+
+/// Each app's request rate and p50 and p99 in [`latency_minute`], busiest
+/// first, at most [`LATENCY_APPS_MAX`] (#2849). An app with no data in that
+/// minute is left out.
 fn latency_section(
     inputs: &WtfInputs,
     latency: &Evidence<Vec<LatencyObservation>>,
@@ -575,10 +585,13 @@ fn latency_section(
             return Section::unknown(reason.clone());
         }
     };
+    let minute = latency_minute(inputs.collected_at);
     let mut items: Vec<LatencyLine> = wtf::app_latencies(inputs, observations)
         .into_iter()
         .filter_map(|app| {
-            let newest = app.minutes.last()?;
+            // An app with nothing in that minute has stopped, or stopped
+            // being scraped: an older minute isn't "now".
+            let newest = app.minutes.iter().find(|item| item.minute == minute)?;
             let observation = |q: f64| {
                 crate::mayo::series::histogram_quantile(q, &newest.buckets)
                     .map(|value| crate::relish::metrics_cmd::format_observation(app.metric, value))
@@ -587,19 +600,25 @@ fn latency_section(
                 app: app.app.to_string(),
                 namespace: app.namespace.to_string(),
                 metric: app.metric.to_string(),
-                req_per_second: (newest.requests_per_second() * 100.0).round() / 100.0,
+                requests_per_second: (newest.requests_per_second() * 100.0).round() / 100.0,
                 p50: observation(0.5),
                 p99: observation(0.99),
             })
         })
         .collect();
-    items.sort_by(|left, right| right.req_per_second.total_cmp(&left.req_per_second));
+    items.sort_by(|left, right| {
+        right
+            .requests_per_second
+            .total_cmp(&left.requests_per_second)
+    });
     let reason = match items.len().checked_sub(LATENCY_APPS_MAX) {
         Some(more) if more > 0 => {
             items.truncate(LATENCY_APPS_MAX);
-            Some(format!(
-                "{more} quieter apps left out; `relish top` has every instance"
-            ))
+            let trimmed = format!("{more} quieter apps left out; `relish top` has every instance");
+            Some(match reason {
+                Some(reason) => format!("{reason}; {trimmed}"),
+                None => trimmed,
+            })
         }
         _ => reason,
     };
@@ -1898,6 +1917,10 @@ mod tests {
     fn latency_puts_each_apps_request_rate_beside_its_percentiles() {
         let mut inputs = inputs();
         inputs.cluster.faults = available(Vec::new());
+        // Its minutes stop at index 10: it stopped nine minutes ago, so it
+        // has no "now" to show.
+        let mut gone = latency("gone", |_| (500.0, 0.004));
+        gone.minutes.truncate(11);
         let evidence = available(vec![
             // 20 ms up to 80 req/s, 800 ms past it.
             latency("web", |index| {
@@ -1905,6 +1928,7 @@ mod tests {
                 (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
             }),
             latency("api", |_| (2.5, 0.004)),
+            gone,
         ]);
         let mut report = wtf::diagnose(&inputs);
         wtf::check_latency(&mut report, &inputs, &evidence);
@@ -1925,9 +1949,10 @@ mod tests {
         let apps: Vec<(&str, f64)> = latency
             .items
             .iter()
-            .map(|line| (line.app.as_str(), line.req_per_second))
+            .map(|line| (line.app.as_str(), line.requests_per_second))
             .collect();
-        assert_eq!(apps, [("web", 100.0), ("api", 2.5)]);
+        // The second-newest whole minute, index 17: 95 req/s for web.
+        assert_eq!(apps, [("web", 95.0), ("api", 2.5)]);
         assert_eq!(latency.items[0].p99.as_deref(), Some("995.0ms"));
         assert_eq!(latency.items[1].p50.as_deref(), Some("2.5ms"));
 
@@ -1960,6 +1985,37 @@ mod tests {
             },
         );
         assert_eq!(unread.state, SectionState::Unknown);
+    }
+
+    /// #2849: past ten apps the quieter ones are cut, and a partial view
+    /// keeps saying why it's partial.
+    #[test]
+    fn a_partial_latency_list_cut_to_ten_keeps_both_reasons() {
+        let apps = (0..12)
+            .map(|index| {
+                latency(&format!("app-{index}"), move |_| {
+                    (index as f64 + 1.0, 0.004)
+                })
+            })
+            .collect();
+        let section = latency_section(
+            &inputs(),
+            &Evidence::Degraded {
+                observed_at: NOW,
+                value: apps,
+                reason: "node node-3: timed out".to_string(),
+            },
+        );
+        assert_eq!(section.state, SectionState::Partial);
+        assert_eq!(section.items.len(), LATENCY_APPS_MAX);
+        assert_eq!(section.items[0].app, "app-11");
+        assert_eq!(
+            section.reason.as_deref(),
+            Some(
+                "node node-3: timed out; 2 quieter apps left out; `relish top` has every \
+                 instance"
+            )
+        );
     }
 
     /// #2880: a crash loop is why an app fails; its throttling gets no step
@@ -2119,7 +2175,27 @@ mod tests {
         limit: usize,
         max_bytes: usize,
     ) -> (Rendered, Value) {
-        let report = wtf::diagnose(inputs);
+        rendered_with_latency(
+            inputs,
+            summary,
+            events,
+            limit,
+            max_bytes,
+            &available(Vec::new()),
+        )
+    }
+
+    /// [`rendered`], with the latency evidence `run` would have collected.
+    fn rendered_with_latency(
+        inputs: &WtfInputs,
+        summary: Result<ClusterSummary, RelishError>,
+        events: Result<ClusterEvents, RelishError>,
+        limit: usize,
+        max_bytes: usize,
+        latency: &Evidence<Vec<LatencyObservation>>,
+    ) -> (Rendered, Value) {
+        let mut report = wtf::diagnose(inputs);
+        wtf::check_latency(&mut report, inputs, latency);
         let answer = context(
             inputs,
             &report,
@@ -2129,7 +2205,7 @@ mod tests {
             Ok(ProposalListing::default()),
             limit,
             NodeAddresses::default(),
-            &available(Vec::new()),
+            latency,
         );
         let rendered = render_answer_expendable(
             CommandName::Context,
@@ -2957,12 +3033,19 @@ mod tests {
 
     /// `context` over a node-loss cluster, with ten events.
     fn node_loss_context(ledger: bool) -> (Rendered, Value) {
-        rendered(
+        // gym-3's latency histograms are as unreadable as the rest of its
+        // evidence, so the list is partial (#2849).
+        rendered_with_latency(
             &node_loss_inputs(ledger),
             Ok(node_loss_summary(ledger)),
             Ok(events(DEFAULT_EVENTS as u64)),
             DEFAULT_EVENTS,
             DEFAULT_MAX_BYTES,
+            &Evidence::Degraded {
+                observed_at: NOW,
+                value: Vec::new(),
+                reason: gym_3_refuses("diagnostics"),
+            },
         )
     }
 

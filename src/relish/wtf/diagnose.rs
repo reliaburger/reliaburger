@@ -2151,7 +2151,7 @@ pub fn check_latency(
 /// One app's latency over the last [`LATENCY_KNEE_WINDOW_SECONDS`]: its
 /// instances' latency histograms added up minute by minute, whole minutes
 /// only (#2849).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct AppLatency<'a> {
     /// Application name.
     pub app: &'a str,

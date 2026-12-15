@@ -205,11 +205,12 @@ namespace, state, PID, restarts, the latest CPU and memory sample each
 node's collector took (`process_cpu_percent`, `process_memory_bytes`), and
 `THROTTLED`, the share of the instance's CPU periods that ran out of its CPU
 limit between the last two samples. For an app that exports a latency
-histogram, `REQ/S`, `P50` and `P99` are the instance's request rate and
-latency over the last two minutes, all from that histogram, so the rate is
-the traffic the percentiles describe (see [Latency against
-load](#latency-against-load)). A `-` means no sample yet, or no latency
-histogram. Array tasks run outside the app supervisor, so they get
+histogram, `REQ/S`, `P50` and `P99` are different: not one sample but the
+instance's request rate and latency over the last two minutes (three
+scrapes, when `[metrics] app_scrape_interval_secs` is over 40), all from
+that histogram, so the rate is the traffic the percentiles describe (see
+[Latency against load](#latency-against-load)). A `-` means no sample yet,
+or no latency histogram. Array tasks run outside the app supervisor, so they get
 one row per job definition and profile on each node instead: the PID column
 shows how many tasks run there (`tasks:27`), and CPU and memory come from the
 tasks' cgroups on Linux (`job_cpu_percent`, `job_memory_bytes`). A node that

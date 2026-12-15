@@ -31,6 +31,13 @@ pub const THROTTLED_PERIODS_METRIC: &str = crate::mayo::collector::CPU_THROTTLED
 /// How far back a node looks for a workload's latest sample.
 pub const USAGE_WINDOW_SECS: u64 = 120;
 
+/// The window a node reads for `relish top`: [`USAGE_WINDOW_SECS`], or
+/// three app scrapes when they're further apart, since a request rate
+/// needs two intervals after the first sample (#2849).
+pub fn usage_window_secs(app_scrape_interval_secs: u64) -> u64 {
+    USAGE_WINDOW_SECS.max(app_scrape_interval_secs.saturating_mul(3))
+}
+
 /// One workload instance with its node and latest resource use.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopRow {
@@ -77,7 +84,8 @@ pub struct TopLatency {
 
 /// Each instance's [`TopLatency`] from this node's stored `_bucket` rows,
 /// keyed by namespace, app and instance id. Each app's latency histogram
-/// is picked as `/v1/diagnostics` picks it.
+/// is picked as `/v1/diagnostics` picks it. The `node` label is ignored:
+/// the store is this node's own, so every row is from here.
 pub fn latest_latency(
     rows: &[(u64, String, String, f64)],
 ) -> HashMap<(String, String, String), TopLatency> {
@@ -543,6 +551,15 @@ mod tests {
         assert_eq!(rows[1].cpu_percent, None);
         assert_eq!(rows[2].cpu_percent, None);
         assert_eq!(rows[2].memory_bytes, None);
+    }
+
+    /// #2849: three scrapes a minute apart need three minutes; the usual
+    /// ten-second scrapes keep the two-minute window.
+    #[test]
+    fn the_window_holds_three_app_scrapes() {
+        assert_eq!(usage_window_secs(0), 120);
+        assert_eq!(usage_window_secs(10), 120);
+        assert_eq!(usage_window_secs(60), 180);
     }
 
     fn bucket(

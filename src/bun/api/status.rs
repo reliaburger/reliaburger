@@ -341,22 +341,30 @@ pub(super) async fn top_handler(
     Json(crate::bun::top::ClusterTop { rows, warnings }).into_response()
 }
 
+/// Each instance's latency, keyed by namespace, app and instance id.
+type LocalLatency =
+    std::collections::HashMap<(String, String, String), crate::bun::top::TopLatency>;
+
 /// The CPU and memory samples since `since` in this node's metrics store,
-/// newest per instance, and the throttled percent over the newest interval
-/// of its CPU period counters. The store's read guard is held only to copy a
-/// snapshot, in one statement, not through the query (#2530): `relish top`
-/// used to hold it through its query, and the collector's write and every
-/// read queued behind that write waited for it. Missing samples give an
-/// empty map.
-pub(super) async fn latest_local_usage(
+/// newest per instance, the throttled percent over the newest interval of
+/// its CPU period counters, and each instance's request rate and latency
+/// (#2849). Both queries run on one snapshot. The store's read guard is
+/// held only to copy that snapshot, in one statement, not through the
+/// queries (#2530): `relish top` used to hold it through its query, and the
+/// collector's write and every read queued behind that write waited for
+/// it. Missing samples give empty maps.
+pub(super) async fn local_top_samples(
     mayo: &tokio::sync::RwLock<crate::mayo::store::MayoStore>,
     since: u64,
-) -> std::collections::HashMap<(String, u32), crate::bun::top::Usage> {
+) -> (
+    std::collections::HashMap<(String, u32), crate::bun::top::Usage>,
+    LocalLatency,
+) {
     use crate::bun::top::{CPU_METRIC, MEMORY_METRIC, PERIODS_METRIC, THROTTLED_PERIODS_METRIC};
     let Ok(snapshot) = mayo.read().await.snapshot_since(since).await else {
-        return std::collections::HashMap::new();
+        return Default::default();
     };
-    match snapshot
+    let usage = snapshot
         .query_names_since(
             &[
                 CPU_METRIC,
@@ -367,33 +375,33 @@ pub(super) async fn latest_local_usage(
             since,
         )
         .await
-    {
-        Ok(samples) => crate::bun::top::latest_usage(&samples),
-        Err(_) => std::collections::HashMap::new(),
-    }
+        .map(|samples| crate::bun::top::latest_usage(&samples))
+        .unwrap_or_default();
+    let latency = super::node_info::stored_latency_rows(&snapshot, since)
+        .await
+        .map(|rows| crate::bun::top::latest_latency(&rows))
+        .unwrap_or_default();
+    (usage, latency)
 }
 
 /// This node's workloads joined to their latest samples in its own store.
 pub(super) async fn local_top_rows(
     state: &ApiState,
 ) -> Result<Vec<crate::bun::top::TopRow>, String> {
-    use crate::bun::top::USAGE_WINDOW_SECS;
-
     let statuses = local_statuses(state).await?;
     let (usage, latency) = match &state.mayo {
         Some(mayo) => {
+            let window = crate::bun::top::usage_window_secs(
+                state.static_capabilities.app_scrape_interval_secs,
+            );
             let since = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
-                .saturating_sub(USAGE_WINDOW_SECS);
+                .saturating_sub(window);
             // Missing samples leave the columns empty; they don't hide the
             // workloads themselves.
-            let latency = super::node_info::stored_latency_rows(mayo, since)
-                .await
-                .map(|rows| crate::bun::top::latest_latency(&rows))
-                .unwrap_or_default();
-            (latest_local_usage(mayo, since).await, latency)
+            local_top_samples(mayo, since).await
         }
         None => Default::default(),
     };

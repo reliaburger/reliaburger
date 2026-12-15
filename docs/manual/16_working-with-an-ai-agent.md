@@ -371,7 +371,7 @@ relish agent context
 `data` has `relish status`'s screen (`status`: `verdict`, `lines` and the
 summary's `apps`), `wtf`'s findings in one line each (`critical`,
 `warnings`), the checks it couldn't make (`unknown`), each app's request
-rate beside its p50 and p99 in the newest whole minute (`latency`, the
+rate beside its p50 and p99 in the last complete minute (`latency`, the
 busiest ten), the Smoker `faults`
 (the `active` count and the ten that expire soonest, each with who injected
 it, when, for how long and why), `leases`, open `proposals` and the newest
