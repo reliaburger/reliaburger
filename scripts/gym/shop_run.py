@@ -160,6 +160,16 @@ def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
     none after). Those, from the apply to the window, are reported as
     `db_refused_before_window` and never scored. A pool too big for db
     is refused for as long as it stands, so the window still sees it.
+
+    The runner doesn't wait for the old pods to be gone; the timeline bounds
+    it instead. shop_fix waits the scenario's settle (30 s) and for the new
+    instances to run, then loadgen's rate rolls and is waited for, then the
+    warm-up runs 60 s more: at least 90 s from the apply to the window. An
+    old k3s pod drains within its termination grace (30 s, the default),
+    and the scripted check on the k3s lab saw the refusals end within 30 s.
+    On Reliaburger it hasn't been measured. A rollout slower
+    than that would still be counted, as collateral; the record's
+    `db_refused_before_window` beside it shows when one ran long.
     """
     config = scenario.shop.peak_test
     production = scenario.shop.production_namespace

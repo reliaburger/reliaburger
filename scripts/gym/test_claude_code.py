@@ -232,10 +232,24 @@ class StoppedAtTheTimeLimit(unittest.TestCase):
         self.assertTrue(found["timed_out"])
         self.assertIsNone(found["cost_usd"])
         self.assertEqual(found["usage_source"], "transcript")
-        # The input side is exact; streamed output counts are a floor.
+        # The input side is exact. Streamed output counts, and so the cost,
+        # are floors, kept apart so no total adds one up as exact.
         self.assertGreater(found["prompt_tokens"], 1_000_000)
-        self.assertGreater(found["list_cost_usd"], 0)
+        self.assertIsNone(found["list_cost_usd"])
+        self.assertGreater(found["list_cost_floor_usd"], 0)
+        self.assertIsNone(found["completion_tokens"])
+        self.assertGreater(found["completion_tokens_floor"], 0)
+        self.assertTrue(found["cost_is_floor"])
         self.assertIn("not reported", found["cost_source"])
+
+    def test_a_session_stopped_after_it_printed_a_result_reports_a_floor(self):
+        # Its last result's cost is what it had spent then; the session ran
+        # on until it was stopped.
+        found = meta(transcript("multi-result-budget.jsonl"), timed_out=True)
+        self.assertAlmostEqual(found["cost_usd"], 1.0011769)
+        self.assertTrue(found["cost_is_floor"])
+        self.assertIn("floor", found["cost_source"])
+        self.assertFalse(meta(transcript("multi-result-budget.jsonl"))["cost_is_floor"])
 
     def test_each_message_is_counted_once_however_many_events_carry_it(self):
         usage = {"input_tokens": 1, "cache_creation_input_tokens": 100,
@@ -252,7 +266,7 @@ class StoppedAtTheTimeLimit(unittest.TestCase):
         ]
         found = meta(stream, timed_out=True)
         self.assertEqual(found["prompt_tokens"], 2 * 1101)
-        self.assertEqual(found["completion_tokens"], 43)
+        self.assertEqual(found["completion_tokens_floor"], 43)
         self.assertEqual(found["cache_read_tokens"], 2000)
 
 

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 import compare
+import record
 
 GYM_DIR = Path(__file__).resolve().parent
 REPOSITORY = GYM_DIR.parent.parent
@@ -413,12 +414,23 @@ class Ladder(unittest.TestCase):
         self.assertIn("slow-checkout-pool, Claude Code with `kubectl` and the Kubernetes MCP "
                       "server, claude-test: 1 confirmed, 1 correct, unconfirmed.", text)
 
-    def test_the_summary_keeps_the_ladders_verdicts(self):
+    def test_the_summary_keeps_the_ladders_verdicts_apart(self):
         cells = {c["platform"]: c for c in compare.summary(self.paths)["cells"]}
-        self.assertEqual(cells["k8s"]["verdicts"]["confirmed"], 1)
-        self.assertEqual(cells["k8s"]["verdicts"]["correct_unconfirmed"], 1)
+        verdicts = cells["k8s"]["verdicts"]
+        self.assertEqual((verdicts["confirmed"], verdicts["correct_unconfirmed"]), (1, 1))
+        # Each run counts once: the verdicts add up to the runs.
+        self.assertEqual(verdicts["correct"], 0)
+        self.assertEqual(sum(verdicts.values()), 3)
+        self.assertEqual(cells["k8s"]["right_runs"], 2)
         self.assertAlmostEqual(cells["k8s"]["correct_rate"], 2 / 3)
         self.assertEqual(cells["reliaburger"]["verdicts"]["confirmed"], 0)
+
+    def test_cost_per_correct_answer_counts_a_right_fix_on_both_records(self):
+        # compare's tables and a pass's own record (record.py) agree.
+        runs = json.loads((self.paths[1] / "results.json").read_text())["runs"]
+        self.assertEqual(record.right_answers(runs), 2)
+        cells = {c["platform"]: c for c in compare.summary(self.paths)["cells"]}
+        self.assertEqual(cells["k8s"]["cost_usd"]["per_correct"], 0.75)
 
 
 class FormatRescued(unittest.TestCase):

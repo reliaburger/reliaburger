@@ -89,8 +89,11 @@ after the answer, before they were off). The answer is the last result
 that has one (answer_result); turns add up over the results, and tokens
 are the whole session's (session_usage). A session stopped at the time
 limit prints no result: its `cost_usd` is null, its tokens and
-`list_cost_usd` come from the transcript's messages (`usage_source`
-says which), and it's recorded as timed out.
+a floor of its cost (`list_cost_floor_usd`) and its output tokens
+(`completion_tokens_floor`) come from the transcript's messages
+(`usage_source` says which), with `list_cost_usd` and `completion_tokens`
+null so no total takes a floor for the whole. Any session stopped at the
+time limit has `cost_is_floor` set: it spent more than it reported.
 """
 import json
 import os
@@ -152,8 +155,11 @@ INHERITED_OVERRIDES = {
 COST_SOURCE = "Claude Code's total_cost_usd"
 # What the meta says when the session printed no result: stopped at the time
 # limit, it never reported a cost.
-NO_COST_SOURCE = ("not reported: the session printed no result; list_cost_usd is worked out "
-                  "from the transcript's messages, a floor")
+NO_COST_SOURCE = ("not reported: the session printed no result; list_cost_floor_usd is worked "
+                  "out from the transcript's messages, a floor")
+# What the meta adds when a session that had printed a result was stopped at
+# the time limit later: it spent more than its last result says.
+FLOOR_NOTE = "; a floor: the session ran on after this result until it was stopped"
 # Claude Code settings every session runs with, the gym's own (session_env).
 # Background tasks off: an agent waiting for a rollout ran `sleep 150`, Claude
 # Code moved it to the background, and each finished task re-entered the
@@ -638,6 +644,8 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
     ]
     denials = result.get("permission_denials") or []
     usage, usage_source = session_usage(stream)
+    # Exact figures, as opposed to the transcript's floors.
+    exact = usage_source != "transcript"
     model_usage = result.get("modelUsage") if results else transcript_model_usage(stream)
     # Each result counts the turns of its own stretch.
     turns = [e["num_turns"] for e in results if isinstance(e.get("num_turns"), int)]
@@ -663,14 +671,25 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
         "max_turns": int(_flag(argv, "--max-turns")) if "--max-turns" in argv else None,
         "cost_usd": result.get("total_cost_usd"),
-        "cost_source": COST_SOURCE if results else NO_COST_SOURCE,
-        "list_cost_usd": list_cost(model_usage),
+        "cost_source": (NO_COST_SOURCE if not results
+                        else COST_SOURCE + FLOOR_NOTE if timed_out else COST_SOURCE),
+        # Every cost figure here is what was spent up to the last result, or
+        # less: true for any session stopped at the time limit.
+        "cost_is_floor": bool(timed_out or not results),
+        # From the transcript, only a floor: kept apart, so a total that
+        # adds the runs' list costs up says "not reported" rather than
+        # passing a floor off as the whole.
+        "list_cost_usd": list_cost(model_usage) if exact else None,
+        "list_cost_floor_usd": list_cost(model_usage) if not exact else None,
         "usage_source": usage_source,
         "list_prices_date": LIST_PRICES_DATE,
         "prompt_tokens": prompt_tokens if usage else None,
         "cache_read_tokens": usage.get("cache_read_input_tokens"),
         "cache_write_tokens": usage.get("cache_creation_input_tokens"),
-        "completion_tokens": usage.get("output_tokens"),
+        # A streamed message's output is counted early: from the transcript
+        # it's a floor, kept apart like the cost.
+        "completion_tokens": usage.get("output_tokens") if exact else None,
+        "completion_tokens_floor": usage.get("output_tokens") if not exact else None,
         "result_subtype": result.get("subtype"),
         "tools": init.get("tools"),
         "mcp_servers": init.get("mcp_servers"),
