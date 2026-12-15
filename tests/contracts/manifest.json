@@ -9472,7 +9472,7 @@
     {
       "id": "issue-634-readiness-withdraws-without-a-restart",
       "issue": 634,
-      "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic.",
+      "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic; a rolling replacement whose port opens 20 s late is neither killed nor routed to before it's ready, then takes the traffic with no rollback.",
       "supported_paths": [
         "In-process clusters on the real cluster runtime, with each new spec written straight to the council and a tcp check against a listener the test opens and closes"
       ],
@@ -9493,6 +9493,18 @@
           "id": "issue-634-a_blue_green_whose_green_is_never_ready_never_takes_traffic",
           "binary": "reliaburger::cluster_failover",
           "test": "a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/bun/agent/deploy_worker.rs"
+          ]
+        },
+        {
+          "id": "issue-634-a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays",
           "requires": [
             "cluster-tests"
           ],

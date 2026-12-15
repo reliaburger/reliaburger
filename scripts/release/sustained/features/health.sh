@@ -6,18 +6,29 @@
 #
 # Each cycle's slot flips soak-health-flip on one node: it removes the file
 # the instance's check asks for, waits for the node to withdraw it and for
-# every node's routing to stop sending it traffic, puts the file back and
-# waits for it to return. The instance must not restart. Each flip appends
-# one line to $evidence/health/flips.txt:
+# every node's routing to stop sending it traffic, then asks node 1's
+# ingress for /who twenty times: the flipped instance answers with this
+# cycle's marker, so any such answer is a request served by a not-ready
+# instance. Then it puts the file back and waits for the instance to
+# return. The instance must not restart. Each flip appends one line to
+# $evidence/health/flips.txt:
 #
 #   EPOCH flip node=NODE instance=ID withdrawn=S routed_out=S restored=S \
-#       restarts=BEFORE->AFTER ok|fail DETAIL
+#       restarts=BEFORE->AFTER ingress=ANSWERED/STRAY ok|fail DETAIL
 #
 # with each S the seconds from the file's removal (or, for restored, its
-# return) to the moment, or `-` when it never came.
+# return) to the moment, or `-` when it never came. ANSWERED counts the
+# ingress requests a soak-health-flip instance answered, STRAY those the
+# flipped one answered; `ingress=-` when the prober didn't run (node 1
+# down, or the instance never left routing).
+#
+# The harness sets ingress_port, node 1's ingress forward on the host.
 
 # How long each wait of a flip may take.
 health_wait_budget=90
+# Requests the host prober sends through the ingress while an instance is
+# flipped, 250 ms apart.
+health_probe_requests=20
 
 # Run `/bin/sh -c SCRIPT` in NODE's instance of APP through NODE's own API,
 # which runs only its local instances (#2682). Prints the agent's answer.
@@ -76,6 +87,27 @@ raise SystemExit(1)' "$directory/resolve-${vm[other]}.json" "${vm[node]}" "$inst
     return "$routed"
 }
 
+# GET /who on soak-health-flip's route through node 1's ingress. Prints the
+# body, or nothing when the request failed.
+health_ingress_get() {
+    curl -s --max-time 2 -H 'Host: flip.soak.localhost' "http://127.0.0.1:${ingress_port:?}/who" 2>/dev/null || true
+}
+
+# The host prober: health_probe_requests GETs through the ingress while the
+# instance flipped with MARKER is out of routing. Prints `ANSWERED STRAY`.
+health_ingress_probe() {
+    local marker=$1 answered=0 stray=0 body index
+    for (( index = 0; index < health_probe_requests; index++ )); do
+        body=$(health_ingress_get)
+        case $body in
+            "soak-health-flip $marker") answered=$(( answered + 1 )); stray=$(( stray + 1 )) ;;
+            "soak-health-flip "*) answered=$(( answered + 1 )) ;;
+        esac
+        sleep 0.25
+    done
+    echo "$answered $stray"
+}
+
 # Seconds since EPOCH, or `-` when STATUS isn't 0.
 health_since() { if [ "$2" -eq 0 ]; then echo $(( $(date +%s) - $1 )); else echo -; fi; }
 
@@ -87,24 +119,26 @@ feature_health_want() {
 feature_health_cycle() {
     local index=$1 node line id state before host_port removed returned verdict=ok detail=
     local withdrawn=- routed_out=- restored=- after='?' deadline status directory
+    local marker=flipped-$1 ingress=- answered stray
     node=$(( index % 3 + 1 ))
     [ "${down[node]:-0}" = 0 ] || { event --phase feature:health:flip --verdict skip --detail "cycle $index: ${vm[node]} is down"; return 0; }
     directory=$evidence/health/flip-$index
     mkdir -p "$directory" || return 1
     line=$(health_flip_instance "$node")
     read -r id state before host_port <<< "$line"
-    if [ -z "${id:-}" ] || [ "$state" != running ]; then
-        event --phase feature:health:flip --verdict fail --detail "cycle $index: no running soak-health-flip on ${vm[node]} (${line:-none})"
+    if [ -z "${id:-}" ] || [ "$state" != ready ]; then
+        event --phase feature:health:flip --verdict fail --detail "cycle $index: no ready soak-health-flip on ${vm[node]} (${line:-none})"
         return 0
     fi
     removed=$(date +%s)
-    health_exec "$node" soak-health-flip 'rm -f /srv/flip/health' > "$directory/remove.json" 2>&1 || { verdict=fail; detail="the exec that removes the file failed"; }
+    health_exec "$node" soak-health-flip "echo 'soak-health-flip $marker' > /srv/flip/who; rm -f /srv/flip/health" \
+        > "$directory/remove.json" 2>&1 || { verdict=fail; detail="the exec that removes the file failed"; }
     if [ "$verdict" = ok ]; then
         deadline=$(( removed + health_wait_budget ))
         status=1
         while [ "$(date +%s)" -lt "$deadline" ]; do
             read -r _ state _ _ <<< "$(health_flip_instance "$node")"
-            if [ "$state" = unhealthy ]; then status=0; break; fi
+            if [ "$state" = not-ready ]; then status=0; break; fi
             sleep 2
         done
         withdrawn=$(health_since "$removed" "$status")
@@ -116,32 +150,43 @@ feature_health_cycle() {
         routed_out=$(health_since "$removed" "$status")
         [ "$withdrawn" != - ] && [ "$routed_out" != - ] || { verdict=fail; detail="not withdrawn everywhere within $health_wait_budget s"; }
     fi
+    if [ "$verdict" = ok ] && [ "${down[1]:-0}" = 0 ]; then
+        read -r answered stray <<< "$(health_ingress_probe "$marker")"
+        ingress=$answered/$stray
+        if [ "$stray" -gt 0 ]; then
+            verdict=fail; detail="$stray of $health_probe_requests requests through the ingress answered by the not-ready instance"
+        elif [ "$answered" -eq 0 ]; then
+            verdict=fail; detail="the ingress answered none of $health_probe_requests requests"
+        fi
+    fi
     returned=$(date +%s)
-    health_exec "$node" soak-health-flip 'echo ok > /srv/flip/health' > "$directory/restore.json" 2>&1 \
+    health_exec "$node" soak-health-flip "echo 'soak-health-flip ready' > /srv/flip/who; echo ok > /srv/flip/health" \
+        > "$directory/restore.json" 2>&1 \
         || { verdict=fail; detail="${detail:+$detail; }the exec that restores the file failed"; }
     deadline=$(( returned + health_wait_budget ))
     status=1
     while [ "$(date +%s)" -lt "$deadline" ]; do
         read -r _ state after _ <<< "$(health_flip_instance "$node")"
-        if [ "$state" = running ] && health_still_routed "$node" "$id" "$host_port" "$directory"; then status=0; break; fi
+        if [ "$state" = ready ] && health_still_routed "$node" "$id" "$host_port" "$directory"; then status=0; break; fi
         sleep 2
     done
     restored=$(health_since "$returned" "$status")
     [ "$restored" != - ] || { verdict=fail; detail="${detail:+$detail; }not back in service within $health_wait_budget s"; }
     read -r _ _ after _ <<< "$(health_flip_instance "$node")"
     [ "${after:-?}" = "$before" ] || { verdict=fail; detail="${detail:+$detail; }restarted while it was flipped"; }
-    printf '%s flip node=%s instance=%s withdrawn=%s routed_out=%s restored=%s restarts=%s->%s %s %s\n' \
-        "$removed" "${vm[node]}" "$id" "$withdrawn" "$routed_out" "$restored" "$before" "${after:-?}" \
+    printf '%s flip node=%s instance=%s withdrawn=%s routed_out=%s restored=%s restarts=%s->%s ingress=%s %s %s\n' \
+        "$removed" "${vm[node]}" "$id" "$withdrawn" "$routed_out" "$restored" "$before" "${after:-?}" "$ingress" \
         "$verdict" "${detail:-withdrawn and restored without a restart}" >> "$evidence/health/flips.txt"
     if [ "$verdict" = ok ]; then
-        feature_done health flip "cycle $index: ${vm[node]} withdrawn in $withdrawn s, routed out in $routed_out s, back in $restored s"
+        feature_done health flip "cycle $index: ${vm[node]} withdrawn in $withdrawn s, routed out in $routed_out s, back in $restored s, ingress $ingress"
     else
         event --phase feature:health:flip --verdict fail --detail "cycle $index: ${vm[node]}: $detail"
     fi
 }
 
-# The slot's budget (feature-layer.sh): three waits and a minute.
-feature_health_budget() { echo $(( 3 * health_wait_budget + 60 )); }
+# The slot's budget (feature-layer.sh): three waits, the prober and a
+# minute.
+feature_health_budget() { echo $(( 3 * health_wait_budget + health_probe_requests * 3 + 60 )); }
 
 feature_health_plan() {
     echo feature:health:flip

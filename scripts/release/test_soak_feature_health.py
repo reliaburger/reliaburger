@@ -22,12 +22,13 @@ health = checker.feature_modules()["health"]
 
 
 def flip_line(at=NOW - 600, instance="default__soak-health-flip-0", verdict="ok", before=0, after=0,
-              withdrawn="6", routed_out="9", restored="5", detail="withdrawn and restored without a restart"):
+              withdrawn="6", routed_out="9", restored="5", ingress="20/0",
+              detail="withdrawn and restored without a restart"):
     return (f"{at} flip node=rb-a-1 instance={instance} withdrawn={withdrawn} routed_out={routed_out} "
-            f"restored={restored} restarts={before}->{after} {verdict} {detail}\n")
+            f"restored={restored} restarts={before}->{after} ingress={ingress} {verdict} {detail}\n")
 
 
-def instance(app, phase=None, state="running", for_seconds=None, node="rb-a-1", restarts=0):
+def instance(app, phase=None, state="ready", for_seconds=None, node="rb-a-1", restarts=0):
     row = {"node": node, "id": f"default__{app}-0", "app_name": app, "namespace": "default",
            "state": state, "restart_count": restarts}
     if phase:
@@ -75,6 +76,104 @@ class Workloads(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.stdout.split(), ["soak-health-cache=3", "soak-health-db=3", "soak-health-flip=3"])
 
+    def test_the_flip_app_has_a_route_and_answers_who_it_is(self):
+        flip = tomllib.loads(TOML.read_text())["app"]["soak-health-flip"]
+        self.assertEqual(flip["ingress"]["host"], "flip.soak.localhost")
+        self.assertIn("echo 'soak-health-flip ready' > /srv/flip/who", flip["command"][-1])
+
+
+# A stand-in cluster for feature_health_cycle: one soak-health-flip instance
+# on rb-a-1 whose state follows the execs health.sh sends it, every node's
+# /v1/resolve following that state, and an ingress whose answer the test
+# picks (INGRESS_ANSWER: `ready`, `stray` or `none`).
+STUBS = r"""
+vm=(x rb-a-1 rb-a-2 rb-a-3); down=(0 0 0 0); ingress_port=1
+sleep() { :; }
+event() { echo "event $*"; }
+feature_done() { echo "done $*"; }
+flipped() { [ -f "$evidence/flipped" ]; }
+instances_json() {
+    local state=ready
+    flipped && state=not-ready
+    printf '[{"app_name": "soak-health-flip", "node": "%s", "id": "rb-a-1:flip-0", ' "${FLIP_NODE:-rb-a-1}"
+    printf '"state": "%s", "restart_count": 0, "host_port": 30001}]' "$state"
+}
+health_exec() {
+    echo "$3" >> "$evidence/execs.txt"
+    case $3 in
+        *"rm -f /srv/flip/health"*) touch "$evidence/flipped" ;;
+        *"echo ok > /srv/flip/health"*) rm -f "$evidence/flipped" ;;
+    esac
+    echo '{"exit_code": 0}'
+}
+api_get() {
+    local healthy=true
+    flipped && healthy=false
+    printf '[{"app_name": "soak-health-flip", "backends": [{"instance_id": "rb-a-1:flip-0", "host_port": 30001, "healthy": %s}]}]' "$healthy"
+}
+health_ingress_get() {
+    case ${INGRESS_ANSWER:-ready} in
+        ready) echo 'soak-health-flip ready' ;;
+        stray) echo 'soak-health-flip flipped-0' ;;
+    esac
+}
+"""
+
+
+class Cycle(unittest.TestCase):
+    """feature_health_cycle against the stand-in: the instance states it
+    waits for are the ones `relish apps --instances` reports (#634's
+    `ready` and `not-ready`), and the host prober's verdict lands in the
+    flip's line."""
+
+    def cycle(self, **env):
+        with tempfile.TemporaryDirectory() as evidence:
+            result = subprocess.run(
+                ["bash", "-c", f'. "{HOOKS}"; {STUBS} feature_health_cycle 0'],
+                capture_output=True, text=True, timeout=60,
+                env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "evidence": evidence, **env})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            flips = (Path(evidence) / "health" / "flips.txt").read_text()
+            execs = (Path(evidence) / "execs.txt").read_text()
+        return result.stdout, flips, execs
+
+    def test_a_clean_flip_is_withdrawn_probed_and_restored(self):
+        stdout, flips, execs = self.cycle()
+        self.assertIn("done health flip", stdout)
+        self.assertRegex(flips, r"restarts=0->0 ingress=20/0 ok ")
+        self.assertIn("echo 'soak-health-flip flipped-0' > /srv/flip/who", execs)
+        self.assertIn("echo 'soak-health-flip ready' > /srv/flip/who", execs)
+        self.assertEqual(self.failing_flips(flips), [])
+
+    def test_a_request_answered_by_the_flipped_instance_fails_the_flip(self):
+        stdout, flips, _ = self.cycle(INGRESS_ANSWER="stray")
+        self.assertIn("feature:health:flip --verdict fail", stdout)
+        self.assertIn("ingress=20/20 fail 20 of 20 requests through the ingress answered by the not-ready instance",
+                      flips)
+        self.assertEqual(self.failing_flips(flips), ["health-flip"])
+
+    def test_an_ingress_that_answers_nothing_fails_the_flip(self):
+        _, flips, _ = self.cycle(INGRESS_ANSWER="none")
+        self.assertIn("ingress=0/0 fail the ingress answered none", flips)
+
+    def test_no_probe_while_node_one_is_down(self):
+        with tempfile.TemporaryDirectory() as evidence:
+            # Cycle 1 flips node 2; node 1, whose ingress the host reaches,
+            # is down, so the flip is judged on routing alone.
+            result = subprocess.run(
+                ["bash", "-c", f'. "{HOOKS}"; {STUBS} down=(0 1 0 0); feature_health_cycle 1'],
+                capture_output=True, text=True, timeout=60,
+                env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "evidence": evidence,
+                     "FLIP_NODE": "rb-a-2", "INGRESS_ANSWER": "stray"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            flips = (Path(evidence) / "health" / "flips.txt").read_text()
+        self.assertIn("node=rb-a-2", flips)
+        self.assertIn(" ingress=- ok ", flips)
+
+    def failing_flips(self, flips):
+        found = health.judge_flips({}, flips)
+        return [item["check"] for item in found if item["severity"] == "fail"]
+
 
 class Snapshots(unittest.TestCase):
     def setUp(self):
@@ -108,17 +207,28 @@ class Snapshots(unittest.TestCase):
         self.assertEqual(self.state["flip_restarts"], 1)
 
     def test_a_flip_never_withdrawn_fails(self):
-        found = self.check({"health-flips.txt": flip_line(verdict="fail", routed_out="-",
+        found = self.check({"health-flips.txt": flip_line(verdict="fail", routed_out="-", ingress="-",
                                                           detail="not withdrawn everywhere within 90 s")})
         self.assertEqual(self.failing(found), ["health-flip"])
+
+    def test_ingress_answers_are_summed_and_a_stray_one_fails_even_if_marked_ok(self):
+        self.check({"health-flips.txt": flip_line(ingress="20/0")})
+        found = self.check({"health-flips.txt": flip_line(at=NOW - 300, ingress="19/1")})
+        self.assertEqual(self.failing(found), ["health-flip"])
+        self.assertEqual((self.state["ingress_answered"], self.state["ingress_stray"]), (39, 1))
+
+    def test_a_flip_the_prober_skipped_counts_no_answers(self):
+        self.check({"health-flips.txt": flip_line(ingress="-")})
+        self.assertEqual(self.state["flips_ok"], 1)
+        self.assertNotIn("ingress_answered", self.state)
 
     def test_the_slow_starter_given_up_or_starting_past_its_window_fails_outside_faults(self):
         given_up = [instance("soak-health-db", state="failed")]
         self.assertEqual(self.failing(self.check({"status.json": given_up})), ["health-exec"])
-        late = [instance("soak-health-db", phase="starting", state="health-wait", for_seconds=400)]
+        late = [instance("soak-health-db", phase="starting", state="starting", for_seconds=400)]
         self.assertEqual(self.failing(self.check({"status.json": late})), ["health-exec"])
         self.assertEqual(self.failing(self.check({"status.json": late}, fault_window=True)), [])
-        on_time = [instance("soak-health-db", phase="starting", state="health-wait", for_seconds=15)]
+        on_time = [instance("soak-health-db", phase="starting", state="starting", for_seconds=15)]
         self.assertEqual(self.failing(self.check({"status.json": on_time})), [])
 
     def test_ready_reads_are_counted_for_both_checks(self):
@@ -141,7 +251,7 @@ class Snapshots(unittest.TestCase):
 
 class Gates(unittest.TestCase):
     def test_a_clean_run_passes_every_row(self):
-        state = dict(flips_ok=4, exec_ready_reads=9, tcp_ready_reads=9, process_reads=9)
+        state = dict(flips_ok=4, exec_ready_reads=9, tcp_ready_reads=9, process_reads=9, ingress_answered=80)
         rows = health.gates(state, {"tier": "final"}, 0)
         self.assertEqual([row["verdict"] for row in rows], ["PASS", "PASS", "PASS"])
         self.assertEqual(rows[0]["feature"], "Health lifecycle")
@@ -149,6 +259,12 @@ class Gates(unittest.TestCase):
     def test_a_failed_flip_or_too_few_fail_the_lifecycle_row(self):
         self.assertEqual(health.gates(dict(flips_ok=4, flips_failed=1), {"tier": "final"}, 0)[0]["verdict"], "FAIL")
         self.assertEqual(health.gates(dict(flips_ok=1), {"tier": "final"}, 0)[0]["verdict"], "FAIL")
+
+    def test_a_request_to_a_not_ready_instance_or_no_ingress_answer_fails_the_lifecycle_row(self):
+        clean = dict(flips_ok=4, ingress_answered=80)
+        self.assertEqual(health.gates(clean, {"tier": "final"}, 0)[0]["verdict"], "PASS")
+        self.assertEqual(health.gates(dict(clean, ingress_stray=1), {"tier": "final"}, 0)[0]["verdict"], "FAIL")
+        self.assertEqual(health.gates(dict(flips_ok=4), {"tier": "final"}, 0)[0]["verdict"], "FAIL")
 
     def test_the_run_owes_a_flip_for_every_other_cycle(self):
         self.assertEqual(health.required({"tier": "final"}), {"feature:health:flip": 4})
