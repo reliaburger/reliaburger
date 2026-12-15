@@ -13,6 +13,7 @@ WATCH = HERE / "watch-runner"
 HEADROOM = HERE / "assert-headroom"
 FREE_DISK = HERE / "free-runner-disk"
 GIVE_SWAP = HERE / "give-swap"
+COMPRESS_TARGET = HERE / "compress-target"
 SNAPSHOT = HERE / "runner-snapshot"
 WATCH_MACOS = HERE / "watch-macos-memory"
 
@@ -756,6 +757,86 @@ class FreeRunnerDiskTests(unittest.TestCase):
             result = host.run(FREE_DISK, FREE_ROOT=str(root))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("absent /opt/ghc", result.stdout)
+
+
+class CompressTargetTests(unittest.TestCase):
+    """target/ on compressed btrfs, so the coverage run's profiles cost / a
+    quarter of their size, and a plain directory whenever that can't be had."""
+
+    def host(self, directory, mkfs=True, module=True, mount=True):
+        host = FakeHost(directory)
+        calls = host.root / "calls"
+        log = f'echo "$(basename "$0") $*" >> "{calls}"\n'
+        if mkfs:
+            host.write_tool("mkfs.btrfs", log)
+        host.write_tool("modprobe", log + ("true\n" if module else "false\n"))
+        host.write_tool("apt-get", log)
+        host.write_tool("uname", 'echo 6.11.0-1018-azure\n')
+        host.write_tool("truncate", log)
+        host.write_tool("mount", log + ("true\n" if mount else "false\n"))
+        host.write_tool("chown", log)
+        return host
+
+    def compress(self, host, target):
+        image = host.root / "target.btrfs"
+        result = host.run(COMPRESS_TARGET, str(target), str(image), "140G")
+        calls = host.root / "calls"
+        return result, calls.read_text() if calls.exists() else ""
+
+    def test_it_mounts_the_target_as_compressed_btrfs_from_a_sparse_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory)
+            target = host.root / "work" / "target"
+            image = host.root / "target.btrfs"
+            result, calls = self.compress(host, target)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls.splitlines(), [
+                "modprobe btrfs",
+                f"truncate -s 140G {image}",
+                f"mkfs.btrfs -q {image}",
+                f"mount -o loop,compress-force=zstd:1,discard=async,noatime {image} {target}",
+                f"chown {os.getuid()}:{os.getgid()} {target}",
+            ])
+            self.assertTrue(target.is_dir())
+            self.assertIn("is btrfs with zstd compression", result.stdout)
+
+    def test_it_installs_btrfs_progs_when_the_image_lacks_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, mkfs=False)
+            result, calls = self.compress(host, host.root / "target")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls.splitlines(), ["apt-get install -y -qq btrfs-progs"])
+            self.assertIn("no compressed target: no mkfs.btrfs", result.stdout)
+
+    def test_without_the_module_the_target_stays_a_plain_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, module=False)
+            result, calls = self.compress(host, host.root / "target")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("apt-get install -y -qq linux-modules-extra-6.11.0-1018-azure", calls)
+            self.assertNotIn("mount", calls)
+            self.assertIn("no compressed target: this kernel has no btrfs module", result.stdout)
+
+    def test_a_failed_mount_leaves_a_plain_directory_and_no_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory, mount=False)
+            (host.root / "target.btrfs").write_text("image")
+            result, calls = self.compress(host, host.root / "target")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("chown", calls)
+            self.assertFalse((host.root / "target.btrfs").exists())
+            self.assertIn("no compressed target: the mount failed", result.stdout)
+
+    def test_it_never_hides_what_the_target_already_holds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = self.host(directory)
+            target = host.root / "target"
+            target.mkdir()
+            (target / "kept").write_text("x")
+            result, calls = self.compress(host, target)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls, "")
+            self.assertIn("isn't empty", result.stdout)
 
 
 if __name__ == "__main__":
