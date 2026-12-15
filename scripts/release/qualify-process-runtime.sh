@@ -167,7 +167,10 @@ within() {
 sha256() { sha256sum "$1" | awk '{print $1}'; }
 web() { "$relish" apps web -o json | "$python" -c "import json,sys; i=json.load(sys.stdin)[0]; print(i['$1'])"; }
 # An instance whose check passes is `ready` (#634), whatever the runtime says.
-ready() { [ "$(web state)" = ready ]; }
+# A pull request that changes this lane runs it against the latest published
+# release (process-runtime.yml), and releases before 0.4.0 still call it
+# `running`, so both words count until 0.4.0 is the latest release.
+ready() { case "$(web state)" in ready | running) return 0 ;; *) return 1 ;; esac; }
 restarted() { [ "$(web restart_count)" -ge 1 ] && ready; }
 serves() { [ "$(curl -fsS --max-time 2 http://127.0.0.1:18080/version 2>/dev/null)" = "$1" ]; }
 
