@@ -68,3 +68,76 @@ async fn an_agent_token_cannot_move_or_remove_an_address() {
     assert!(front.move_requested.is_none() && !front.removing);
     assert!(desired.proposals.proposals.is_empty());
 }
+
+/// An address on no ingress node's segment can't be held until a node on
+/// that segment joins. `relish apply` writes it, since one may join later,
+/// and says so as a warning; an address some node could hold gets none.
+#[tokio::test]
+async fn apply_warns_about_an_address_outside_every_nodes_segment() {
+    let council = seeded_council("address-segment").await;
+    let (admin_token, admin) = named_user_token("operator", ApiRole::Admin);
+    {
+        let mut contacts = council.address_contacts().lock().await;
+        contacts.record(
+            crate::meat::NodeId("wyse-1".into()),
+            crate::address::types::HolderReport {
+                interfaces: vec![crate::address::types::AddressNetworkOnInterface {
+                    address: "192.168.1.11".parse().unwrap(),
+                    prefix: 24,
+                }],
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+        );
+    }
+    let (app, _shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin_token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(Arc::clone(&council)),
+    )
+    .await;
+    let apply = |manifest: &'static str| {
+        let app = app.clone();
+        let admin = admin.clone();
+        async move {
+            let request = axum::http::Request::post("/v1/apply")
+                .header("authorization", format!("Bearer {admin}"))
+                .extension(axum::extract::ConnectInfo(
+                    "203.0.113.9:40000".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(manifest))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+
+    let (status, body) =
+        apply("[address.lost]\nnetwork = \"10.9.0.50/24\"\nserves = \"ingress\"\n").await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(
+        body.contains(
+            "warning: address.lost: 10.9.0.50/24 is outside every ingress node's network segment"
+        ),
+        "{body}"
+    );
+    let desired = council.desired_state().await;
+    assert!(
+        desired
+            .addresses
+            .records
+            .contains_key(&"lost".parse().unwrap()),
+        "a warning still writes the address"
+    );
+
+    let (status, body) =
+        apply("[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"\n").await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(!body.contains("network segment"), "{body}");
+}

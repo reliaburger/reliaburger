@@ -1056,6 +1056,22 @@ pub(super) async fn cluster_apply(
         .iter()
         .map(|resource| crate::lettuce::types::managed_apply_warning(resource))
         .collect();
+    // A failover address no ingress node could hold goes in, with a
+    // warning: a node on its segment may join later (#2109). The leader
+    // knows each ingress node's segments from its renewals.
+    let address_warnings: Vec<String> = if config.address.is_empty() {
+        Vec::new()
+    } else {
+        let contacts = council.address_contacts().lock().await;
+        let reports: Vec<&crate::address::types::HolderReport> = contacts
+            .nodes()
+            .map(|(_, contact)| &contact.report)
+            .collect();
+        crate::address::types::off_segment_warnings(&config.address, &reports)
+            .into_iter()
+            .map(|warning| format!("warning: {warning}"))
+            .collect()
+    };
 
     // Someone else's agent lease on an app stops a person's apply, by
     // name, unless they asked to break it (#1686). A test lease's apply
@@ -1111,6 +1127,7 @@ pub(super) async fn cluster_apply(
         for message in owner_notes
             .into_iter()
             .chain(gitops_warnings)
+            .chain(address_warnings)
             .chain(filled)
             .chain(policy_warnings)
             .chain(host_path_notes(&config))
