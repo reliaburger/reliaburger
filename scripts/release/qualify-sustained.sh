@@ -1705,7 +1705,7 @@ settle_timed_out() {
     local label=$1 deadline=$2 elapsed=$3
     close_window close
     event --phase "$label" --verdict fail --settle-seconds "$elapsed" --detail "not settled within $deadline s"
-    record_failure settle "$label did not settle within $deadline s" "${last_snapshot:-}"
+    record_failure settle "$label did not settle within $deadline s" "${last_snapshot:-}" '' '' "${4:-open}"
 }
 settle_succeeded() {
     local label=$1 seconds=$2

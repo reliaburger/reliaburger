@@ -24,6 +24,13 @@ front_address_lead=5
 front_address_probe_seconds=40
 # How long the setup waits for a holder that answers.
 front_address_setup_wait=120
+# The longest gap between answers, in ms, after a move by hand and after a
+# kill: soak_features/front_address.py's MOVE_BUDGET_MS and KILL_BUDGET_MS.
+front_address_move_budget_ms=10000
+front_address_kill_budget_ms=15000
+# Seconds between a read that finds two nodes with the address and the
+# read that confirms it: a handover in flight isn't two holders.
+front_address_confirm_after=2
 front_address_helper() { python3 "$feature_checks_dir/front_address.py" "$@"; }
 
 # The address, `A.B.C.D/P`, once the setup has picked it.
@@ -53,16 +60,39 @@ front_address_holder() {
     done
 }
 
-# `NODE yes|no` for each node that's up: whether the address is on one of
-# its interfaces.
-front_address_on_interfaces() {
-    local node ip answer
+# One read of every node that's up, all at once, so a handover can't look
+# like two holders because one node was read before it and another after:
+# `NODE yes|no`, whether the address is on one of its interfaces.
+front_address_read_interfaces() {
+    local node ip reads pids=()
     ip=$(front_address_ip)
+    reads=$(mktemp -d "$evidence/front_address/.reads.XXXXXX") || return 1
     for node in 1 2 3; do
         [ "${down[node]:-0}" = 0 ] || continue
-        answer=$(gsh "$node" "ip -o addr show to $ip" 2>/dev/null) || continue
-        if [ -n "$answer" ]; then echo "${vm[node]} yes"; else echo "${vm[node]} no"; fi
+        { gsh "$node" "ip -o addr show to $ip" > "$reads/$node" 2>/dev/null && touch "$reads/$node.ok"; } &
+        pids+=($!)
     done
+    [ "${#pids[@]}" -eq 0 ] || wait "${pids[@]}"
+    for node in 1 2 3; do
+        [ -f "$reads/$node.ok" ] || continue
+        if [ -s "$reads/$node" ]; then echo "${vm[node]} yes"; else echo "${vm[node]} no"; fi
+    done
+    rm -rf "$reads"
+}
+
+# The nodes with the address, as front_address_read_interfaces prints them.
+# A read with two is read again front_address_confirm_after seconds later,
+# and only the second counts; the first is kept as a `#` line.
+front_address_on_interfaces() {
+    local first
+    first=$(front_address_read_interfaces)
+    if [ "$(grep -c ' yes$' <<< "$first")" -le 1 ]; then
+        printf '%s\n' "$first"
+        return 0
+    fi
+    printf '# first read: %s\n' "$(tr '\n' ',' <<< "$first")"
+    sleep "$front_address_confirm_after"
+    front_address_read_interfaces
 }
 
 # The script a guest prober runs: a plain HTTP request to the address every
@@ -88,12 +118,21 @@ feature_front_address_applied() {
     local directory=$evidence/front_address network interfaces holder prober deadline
     mkdir -p "$directory" || return 1
     if [ ! -s "$directory/network" ]; then
+        # The staged install removes its staged-front; one it left behind
+        # goes now, or its findings would land on the soak's own report.
+        front_address_holder "$directory/before-setup.json" > /dev/null
+        if front_address_helper declared --name staged-front "$directory/before-setup.json"; then
+            rel addresses remove staged-front > "$directory/remove-staged.log" 2>&1 || return 1
+        fi
         # shellcheck disable=SC2207  # ADDRESS/PREFIX words, no globs
         interfaces=($(front_address_interfaces))
-        network=$(front_address_helper pick ${interfaces[@]+"${interfaces[@]}"}) || return 1
+        network=$(front_address_helper pick ${interfaces[@]+"${interfaces[@]}"} \
+            --listing "$directory/before-setup.json") || return 1
         printf '[address.soak-front]\nnetwork = "%s"\nserves = "ingress"\n' "$network" > "$directory/address.toml"
-        rel apply -f "$directory/address.toml" > "$directory/apply.log" 2>&1 || return 1
+        # Written before the apply, so a teardown after an apply that
+        # committed and then failed still removes it.
         echo "$network" > "$directory/network"
+        rel apply -f "$directory/address.toml" > "$directory/apply.log" 2>&1 || return 1
         meta notes+ "The failover address soak-front is $network, on the VMs' user-v2 segment; a guest probes it"
     fi
     deadline=$(( $(date +%s) + front_address_setup_wait ))
@@ -113,7 +152,7 @@ feature_front_address_applied() {
 # One move: by hand on even cycles, a SIGKILL of the holder's Bun on odd.
 feature_front_address_cycle() {
     local index=$1 kind=move directory holder prober probe_pid before after to=- verdict=ok detail=
-    local requests answered gap holders started
+    local requests answered gap holders started budget
     [ $(( index % 2 )) -eq 0 ] || kind='kill'
     directory=$evidence/front_address/$kind-$index
     mkdir -p "$directory" || return 1
@@ -142,7 +181,9 @@ feature_front_address_cycle() {
     fi
     wait "$probe_pid" || true
     if [ "$kind" = kill ]; then
-        settle feature:front_address:kill 300 || true
+        # On probation: a kill that doesn't settle is recorded, not an
+        # open failure of the soak.
+        settle fault:front-address-kill 300 probation || true
         event --phase effect:front-address-kill --target "${vm[holder]}" --detail "MainPID $before -> $(main_pid "$holder")"
         avoid=0
     fi
@@ -151,9 +192,15 @@ feature_front_address_cycle() {
     front_address_on_interfaces > "$directory/holders.txt"
     holders=$(grep -c ' yes$' "$directory/holders.txt" || true)
     read -r requests answered gap <<< "$(front_address_helper probe "$directory/probe.txt")"
+    budget=$front_address_move_budget_ms
+    [ "$kind" = move ] || budget=$front_address_kill_budget_ms
     if [ "$verdict" = ok ]; then
         if [ "${answered:-0}" -eq 0 ]; then
             verdict=fail; detail="nothing answered the prober"
+        elif [ "${gap:--}" = - ] || [ "$gap" -gt "$budget" ]; then
+            verdict=fail; detail="the longest gap, ${gap:--} ms, is over the $(( budget / 1000 )) s budget"
+        elif [ -z "$after" ]; then
+            verdict=fail; detail="no node holds the address after the $kind"
         elif [ "$holders" != 1 ]; then
             verdict=fail; detail="$holders nodes have the address on an interface"
         elif [ "$kind" = move ] && [ "${after:-}" = "$holder" ]; then
@@ -179,9 +226,13 @@ feature_front_address_plan() {
 }
 
 # Dropped at setup (feature-layer.sh): remove the address, if it went in.
+# A failed remove is fine only when the address isn't declared.
 feature_front_address_teardown() {
-    [ -s "$evidence/front_address/network" ] || return 0
-    rel addresses remove soak-front > "$evidence/front_address/remove.log" 2>&1
+    local directory=$evidence/front_address
+    [ -s "$directory/network" ] || return 0
+    rel addresses remove soak-front > "$directory/remove.log" 2>&1 && return 0
+    front_address_holder "$directory/teardown.json" > /dev/null
+    [ -s "$directory/teardown.json" ] && ! front_address_helper declared "$directory/teardown.json"
 }
 
 # At every settle and heavy check: the moves so far, the cluster's listing

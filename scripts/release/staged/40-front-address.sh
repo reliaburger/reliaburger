@@ -17,11 +17,13 @@ front_name=staged-front
 front_helper=$repository/scripts/release/soak_features/front_address.py
 front_row='Failover ingress address'
 
-# Run a command as root in one quickstart VM.
+# Run a command as root in one quickstart VM, for at most 60 s: perl's
+# alarm outlives the exec, and macOS has no `timeout`.
 front_guest() {
     local vm=$1
     shift
-    LIMA_HOME=$home/lima "$front_limactl" shell --workdir / "$vm" sudo bash -c "$*"
+    LIMA_HOME=$home/lima perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' 60 \
+        "$front_limactl" shell --workdir / "$vm" sudo bash -c "$*"
 }
 
 # The holder in `relish addresses -o json`, or nothing.
@@ -79,8 +81,12 @@ front_address_step() {
 for node in json.load(open(sys.argv[1]))["nodes"]:
     print(node["name"], node.get("address") or "-")' "$state")
     fi
+    # Clear of anything already declared (a soak's soak-front, on a kept
+    # cluster).
+    "$relish" -o json addresses > "$evidence/front-addresses.json" 2>>"$evidence/tour.log" || true
     if [ -z "$front_limactl" ] || [ "${#front_vms[@]}" -lt 2 ] \
-            || ! front_network=$(python3 "$front_helper" pick ${interfaces[@]+"${interfaces[@]}"}); then
+            || ! front_network=$(python3 "$front_helper" pick ${interfaces[@]+"${interfaces[@]}"} \
+                --listing "$evidence/front-addresses.json"); then
         feature_check "$front_row" 'a declared address comes up and answers' FAIL \
             "no limactl, fewer than two VMs, or no node address to pick beside (${interfaces[*]:-none})"
         return 0

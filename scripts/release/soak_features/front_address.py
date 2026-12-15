@@ -54,6 +54,12 @@ import sustained_check  # noqa: E402
 
 PROBATION = True
 
+# The product's own `relish wtf` findings about the address (address-unheld,
+# address-conflict, address-intruder, address-unreachable) are this lane's:
+# sustained_check takes them out of the report the soak gates on and hands
+# them to wtf_findings below, so on probation they're warnings.
+WTF_RESOURCES = ("address.soak-front",)
+
 # The address's name in the cluster.
 NAME = "soak-front"
 # The host part the address takes in its segment, counted from the
@@ -70,16 +76,18 @@ MOVE = re.compile(
     r"gap_ms=(\S+) holders=(\d+) (ok|fail) (.*)$")
 
 
-def pick(interfaces):
+def pick(interfaces, declared=()):
     """The address for `soak-front` and its prefix, `A.B.C.D/P`, on the
     segment of the first of `interfaces` (each a node's `ADDRESS/PREFIX`,
     blank for a node whose guest didn't answer), HOST_OFFSET hosts into it
-    and clear of every node's own address."""
+    and clear of every node's own address and every address in `declared`
+    (the staged install's, say, if it was never removed)."""
     networks = [ipaddress.ip_interface(text) for text in interfaces if text.strip()]
     if not networks:
         raise ValueError("no node address to put the failover address beside")
     segment = networks[0].network
     taken = {interface.ip for interface in networks}
+    taken |= {ipaddress.ip_interface(text).ip for text in declared}
     for offset in range(HOST_OFFSET, segment.num_addresses - 1):
         candidate = segment.network_address + offset
         if candidate not in taken:
@@ -173,6 +181,14 @@ def judge_holders(state, text):
         "front-address-holder", "fail", f"{NAME} is on an interface of {len(holders)} nodes: {', '.join(holders)}")]
 
 
+def wtf_findings(state, entries, now, fault_window):
+    """The product's findings about soak-front, held to the core's limits:
+    critical for five minutes, a warning for ten, and nothing inside a
+    fault window."""
+    found = sustained_check.wtf_findings(state.setdefault("wtf", {}), entries, now, fault_window)
+    return [dict(item, check="front-address-wtf") for item in found]
+
+
 def findings(state, snapshot, now, fault_window):
     found = judge_moves(state, sustained_check.read(snapshot, "front-address-moves.txt"))
     found += judge_listing(state, sustained_check.read_json(snapshot, "front-address.json"), fault_window)
@@ -227,6 +243,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("pick", help="the address to declare, beside the nodes' own")
     command.add_argument("interfaces", nargs="+", help="each node's ADDRESS/PREFIX")
+    command.add_argument("--listing", help="a GET /v1/addresses answer whose addresses are taken")
     command = commands.add_parser("probe", help="`REQUESTS ANSWERED GAP_MS` for a prober's output")
     command.add_argument("file")
     for name, text in (("holder", "the address's holder in a GET /v1/addresses answer, or nothing"),
@@ -237,7 +254,7 @@ def main(argv=None):
     arguments = parser.parse_args(argv)
     if arguments.command == "pick":
         try:
-            print(pick(arguments.interfaces))
+            print(pick(arguments.interfaces, declared_networks(arguments.listing)))
         except ValueError as error:
             print(f"front_address.py: {error}", file=sys.stderr)
             return 1
@@ -250,6 +267,18 @@ def main(argv=None):
             return 0 if entry is not None else 1
         print((entry or {}).get("holder") or "")
     return 0
+
+
+def declared_networks(path):
+    """Every address in the GET /v1/addresses answer at PATH, or none."""
+    if not path:
+        return []
+    try:
+        listing = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return []
+    entries = listing.get("addresses") if isinstance(listing, dict) else None
+    return [item["network"] for item in entries or () if isinstance(item.get("network"), str)]
 
 
 def listed(path, name):

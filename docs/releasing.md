@@ -2417,8 +2417,13 @@ the real `curl … | sh` install against it on every host we advertise.
    longest gap between answers must be at most 10 s after a move by hand
    and 15 s after a kill, with one node holding it after. Settle and heavy
    checks fail on no holder or another device answering outside fault
-   windows, and on two nodes with the address on an interface at any time.
-   Rows: Failover ingress address (moves; one holder, never two).
+   windows, and on two nodes with the address on an interface at any time
+   (the three nodes are read at once, and two holders are read again 2 s
+   later before they count). The product's own `relish wtf` findings about
+   `address.soak-front` are taken out of the report the soak gates on and
+   judged by the lane (`WTF_RESOURCES`), so on probation they're warnings,
+   and the kill's settle times out on probation too. Rows: Failover ingress
+   address (moves; one holder, never two).
 
    The `capacity` feature (namespace quotas and autoscaling, on probation
    in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
