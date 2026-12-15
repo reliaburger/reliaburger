@@ -115,6 +115,7 @@ health_ingress_get() {
     case ${INGRESS_ANSWER:-ready} in
         ready) echo 'soak-health-flip ready' ;;
         stray) echo 'soak-health-flip flipped-0' ;;
+        earlier) echo 'soak-health-flip flipped-7' ;;
     esac
 }
 """
@@ -151,6 +152,13 @@ class Cycle(unittest.TestCase):
         self.assertIn("ingress=20/20 fail 20 of 20 requests through the ingress answered by the not-ready instance",
                       flips)
         self.assertEqual(self.failing_flips(flips), ["health-flip"])
+
+    def test_an_answer_with_any_flip_marker_is_stray_not_only_this_cycles(self):
+        # An instance still carrying an earlier cycle's marker is one whose
+        # restore went wrong; an answer from it is no better.
+        stdout, flips, _ = self.cycle(INGRESS_ANSWER="earlier")
+        self.assertIn("feature:health:flip --verdict fail", stdout)
+        self.assertIn("ingress=20/20 fail", flips)
 
     def test_an_ingress_that_answers_nothing_fails_the_flip(self):
         _, flips, _ = self.cycle(INGRESS_ANSWER="none")

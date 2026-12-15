@@ -2905,10 +2905,27 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         },
     )
     .await;
-
-    kill(&nodes[0]).await;
     let db_a = AppId::new("db-a", "pg");
     let db_b = AppId::new("db-b", "pg");
+
+    // Healthy, it's left alone: more checks than the threshold, and every
+    // one waits. A controller that read the runtime's `running` from
+    // `state`, which now says `ready` (#634), counted a healthy db-a as
+    // down and failed it over every CHECK_THRESHOLD checks.
+    for check in 0..=CHECK_THRESHOLD {
+        let decision = check_once(&mut db_failover, &api).await;
+        assert!(
+            matches!(decision, Some(controller::Decision::Wait { .. })),
+            "steady check {check}: {decision:?}"
+        );
+    }
+    let state = nodes[1].council.desired_state().await;
+    assert!(
+        state.apps.contains_key(&db_a) && !state.apps.contains_key(&db_b),
+        "the controller failed a healthy db-a over"
+    );
+
+    kill(&nodes[0]).await;
     wait_until(
         "the controller fails over to db-b, running on rack b",
         Duration::from_secs(150),

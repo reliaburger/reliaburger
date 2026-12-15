@@ -76,7 +76,8 @@ fn exec_checked_spec(ctx: &TestContext, app: &str, arguments: &[&str]) -> String
 
 /// An `exec` check decides readiness on the process runtime (#634): one
 /// whose command exits 0 makes its app ready; one whose command exits
-/// non-zero keeps its app starting, out of traffic, and doesn't restart it.
+/// non-zero keeps its app starting, out of traffic, and doesn't restart it,
+/// and its status names the exit (`exited 2`) as the last failure.
 /// On the process runtime the check runs on the host beside its app, so
 /// this is the case the process-runtime lane (#2646) has for it.
 async fn an_exec_check_decides_readiness(ctx: TestContext) -> Result<(), String> {
@@ -102,11 +103,23 @@ async fn an_exec_check_decides_readiness(ctx: TestContext) -> Result<(), String>
             instance.state, instance.restart_count
         ));
     }
-    if !instances
+    let Some(instance) = instances
         .iter()
-        .any(|instance| instance.state == "starting")
-    {
+        .find(|instance| instance.state == "starting")
+    else {
         return Err(format!("{failing} should still be starting: {instances:?}"));
+    };
+    // The check's own evidence: `bun --no-such-flag` is a usage error,
+    // which clap ends with status 2.
+    let last_failure = instance
+        .health
+        .as_ref()
+        .and_then(|health| health.last_failure.as_deref());
+    if last_failure != Some("exited 2") {
+        return Err(format!(
+            "{failing}'s last failure should be `exited 2`, the check's exit status: {:?}",
+            instance.health
+        ));
     }
     Ok(())
 }

@@ -7,9 +7,8 @@
 # Each cycle's slot flips soak-health-flip on one node: it removes the file
 # the instance's check asks for, waits for the node to withdraw it and for
 # every node's routing to stop sending it traffic, then asks node 1's
-# ingress for /who twenty times: the flipped instance answers with this
-# cycle's marker, so any such answer is a request served by a not-ready
-# instance. Then it puts the file back and waits for the instance to
+# ingress for /who twenty times: the flipped instance answers with a flip
+# marker, so any such answer is a request served by a not-ready instance. Then it puts the file back and waits for the instance to
 # return. The instance must not restart. Each flip appends one line to
 # $evidence/health/flips.txt:
 #
@@ -94,13 +93,15 @@ health_ingress_get() {
 }
 
 # The host prober: health_probe_requests GETs through the ingress while the
-# instance flipped with MARKER is out of routing. Prints `ANSWERED STRAY`.
+# flipped instance is out of routing. Prints `ANSWERED STRAY`. Any flip
+# marker is stray, not only this cycle's: an instance still carrying an
+# earlier one is one whose restore went wrong.
 health_ingress_probe() {
-    local marker=$1 answered=0 stray=0 body index
+    local answered=0 stray=0 body index
     for (( index = 0; index < health_probe_requests; index++ )); do
         body=$(health_ingress_get)
         case $body in
-            "soak-health-flip $marker") answered=$(( answered + 1 )); stray=$(( stray + 1 )) ;;
+            "soak-health-flip flipped-"*) answered=$(( answered + 1 )); stray=$(( stray + 1 )) ;;
             "soak-health-flip "*) answered=$(( answered + 1 )) ;;
         esac
         sleep 0.25
@@ -151,7 +152,7 @@ feature_health_cycle() {
         [ "$withdrawn" != - ] && [ "$routed_out" != - ] || { verdict=fail; detail="not withdrawn everywhere within $health_wait_budget s"; }
     fi
     if [ "$verdict" = ok ] && [ "${down[1]:-0}" = 0 ]; then
-        read -r answered stray <<< "$(health_ingress_probe "$marker")"
+        read -r answered stray <<< "$(health_ingress_probe)"
         ingress=$answered/$stray
         if [ "$stray" -gt 0 ]; then
             verdict=fail; detail="$stray of $health_probe_requests requests through the ingress answered by the not-ready instance"

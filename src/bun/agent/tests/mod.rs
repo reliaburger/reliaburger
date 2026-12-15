@@ -9326,14 +9326,14 @@ async fn deploy_with_health_check_starts_in_health_wait() {
         .await
         .unwrap();
     let statuses = resp_rx.await.unwrap();
-    // The instance should be in health-wait (awaiting first health check)
-    // or running (if the mock health check resolved before we queried status).
+    // The instance should be starting (awaiting its first health check)
+    // or ready (if the mock health check resolved before we queried status).
     // Both are correct — it's a race between the status query and the
     // health check timer.
     let state = &statuses[0].state;
     assert!(
-        state == "starting" || state == "running",
-        "expected health-wait or running, got {state}"
+        state == "starting" || state == "ready",
+        "expected starting or ready, got {state}"
     );
 
     shutdown.cancel();
