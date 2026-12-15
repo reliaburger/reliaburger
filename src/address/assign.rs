@@ -199,10 +199,19 @@ fn choose(
     if let Some(to) = wanted {
         return Ok(to.clone());
     }
+    // A move by hand is asked to take the address somewhere else: the node
+    // that just handed it over ranks last, so it gets the address back only
+    // when no other node can hold it.
+    let moved_from = record
+        .last_move
+        .as_ref()
+        .filter(|last| matches!(last.reason, Some(ReleaseReason::Moved)))
+        .and_then(|last| last.from.as_ref());
     eligible
         .into_iter()
         .min_by_key(|node| {
             (
+                Some(node) == moved_from,
                 node == leader,
                 holding.get(node).copied().unwrap_or(0),
                 node.clone(),
@@ -579,6 +588,60 @@ mod tests {
             assign(&addresses, &contacts, &node("n1"), start, backoff).len(),
             1
         );
+    }
+
+    /// A move by hand that names no node, then the handover: n2 held the
+    /// address with n1 leading.
+    fn moved_from_n2(contacts: &AddressContacts, start: Instant) -> FailoverAddresses {
+        let mut addresses = declared();
+        step(&mut addresses, contacts, &node("n1"), start, 0);
+        assert_eq!(holder(&addresses), Some(node("n2")));
+        for change in [
+            AddressChange::RequestMove {
+                name: name(),
+                to: None,
+            },
+            AddressChange::Release {
+                name: name(),
+                node: node("n2"),
+                generation: 1,
+                reason: ReleaseReason::Moved,
+                at_unix_ms: 0,
+            },
+        ] {
+            addresses.apply(&change).unwrap();
+        }
+        addresses
+    }
+
+    #[test]
+    fn a_move_naming_no_node_goes_to_another_node() {
+        // The Wyse lab, 15 December 2026: `relish addresses move front`
+        // handed the address straight back to wyse-2, which still ranked
+        // first as the non-leader holding nothing.
+        let start = Instant::now();
+        let contacts = contacts(start, &["n1", "n2", "n3"]);
+        let mut addresses = moved_from_n2(&contacts, start);
+        step(&mut addresses, &contacts, &node("n1"), start, 0);
+        assert_eq!(holder(&addresses), Some(node("n3")));
+    }
+
+    #[test]
+    fn a_move_with_nowhere_else_to_go_comes_back() {
+        // Only the old holder can take it: held beats unheld.
+        let start = Instant::now();
+        let mut contacts = contacts(start, &["n1", "n2"]);
+        let mut addresses = moved_from_n2(&contacts, start);
+        contacts.record(
+            node("n1"),
+            HolderReport {
+                unready: Some("listener not bound".into()),
+                ..on_lan()
+            },
+            start,
+        );
+        step(&mut addresses, &contacts, &node("n1"), start, 0);
+        assert_eq!(holder(&addresses), Some(node("n2")));
     }
 
     #[test]
