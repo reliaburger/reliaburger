@@ -1964,6 +1964,15 @@ the real `curl … | sh` install against it on every host we advertise.
 
    `scripts/release/staged_ui.py` holds its checks.
 
+   `40-front-address.sh` (#2109, on probation for 0.4.0) declares
+   `staged-front`, a failover address 200 hosts into the VMs' own segment,
+   and checks that a node takes it and answers a `curl` from another VM
+   within 90 s, that `relish addresses move` hands it to another node that
+   answers within 30 s, and that `relish addresses remove` takes it away, so
+   a soak bootstrapped from the install starts without it. The VMs' segment
+   is Lima's `user-v2` network, which carries ARP between guests but not to
+   the host, so every request comes from a guest.
+
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
 
@@ -2396,6 +2405,20 @@ the real `curl … | sh` install against it on every host we advertise.
    and on more than one probe process in it (a leaked exec probe). Rows:
    Health lifecycle (withdrawn and restored without a restart, no route to
    a not-ready instance), Exec health checks and TCP health checks.
+
+   The `front_address` feature (#2109, on probation in 0.4.0) declares
+   `soak-front` at setup on the VMs' own segment and waits for a holder
+   that answers. Each cycle's slot moves it: on even cycles with `relish
+   addresses move`, on odd ones by a SIGKILL of the holder's Bun inside a
+   fault window the soak settles (inventory items
+   `feature:front_address:move` and `feature:front_address:kill`, each owed
+   on half the cycles that try it). A guest that doesn't hold the address
+   sends it a plain HTTP request every 250 ms for 40 s throughout, and the
+   longest gap between answers must be at most 10 s after a move by hand
+   and 15 s after a kill, with one node holding it after. Settle and heavy
+   checks fail on no holder or another device answering outside fault
+   windows, and on two nodes with the address on an interface at any time.
+   Rows: Failover ingress address (moves; one holder, never two).
 
    The `capacity` feature (namespace quotas and autoscaling, on probation
    in 0.4.0) runs two probes in each cycle's slot. The quota probe applies
