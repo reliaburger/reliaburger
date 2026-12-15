@@ -195,6 +195,25 @@ pub fn merged(minutes: &[&LoadMinute]) -> Vec<Bucket> {
     series::merge_buckets(minutes.iter().map(|minute| minute.buckets.clone()))
 }
 
+/// An instance's request rate, in requests per second, and its buckets
+/// over its newest scrape intervals, for `relish top` (#2849): every
+/// interval but the first, whose start [`InstanceHistogram`] doesn't keep.
+/// `None` with fewer than two intervals, too few to time.
+pub fn recent_rate(histogram: &InstanceHistogram) -> Option<(f64, Vec<Bucket>)> {
+    let first = *histogram.steps.keys().next()?;
+    let last = *histogram.steps.keys().next_back()?;
+    if last <= first {
+        return None;
+    }
+    let buckets = series::merge_buckets(
+        histogram
+            .steps
+            .range(first + 1..)
+            .map(|(_, buckets)| buckets.clone()),
+    );
+    Some((observations(&buckets) / (last - first) as f64, buckets))
+}
+
 /// The mean of several minutes' request rates; zero for none.
 pub fn mean_rate(minutes: &[&LoadMinute]) -> f64 {
     if minutes.is_empty() {
@@ -236,6 +255,34 @@ pub(crate) mod tests {
             minute: minute * MINUTE_SECONDS,
             buckets,
         }
+    }
+
+    /// #2849: `relish top`'s rate is the requests after the first
+    /// interval over the time they took; one interval can't be timed.
+    #[test]
+    fn the_recent_rate_counts_every_interval_after_the_first() {
+        let step = |count| {
+            vec![
+                Bucket {
+                    upper_bound: 0.1,
+                    count,
+                },
+                Bucket {
+                    upper_bound: f64::INFINITY,
+                    count,
+                },
+            ]
+        };
+        let mut histogram = InstanceHistogram {
+            instance: "web-0".to_string(),
+            node: None,
+            steps: BTreeMap::from([(10, step(999.0)), (20, step(50.0)), (30, step(70.0))]),
+        };
+        let (rate, buckets) = recent_rate(&histogram).expect("a rate");
+        assert_eq!(rate, 6.0);
+        assert_eq!(observations(&buckets), 120.0);
+        histogram.steps.retain(|at, _| *at == 10);
+        assert_eq!(recent_rate(&histogram), None);
     }
 
     #[test]

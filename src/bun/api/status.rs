@@ -380,7 +380,7 @@ pub(super) async fn local_top_rows(
     use crate::bun::top::USAGE_WINDOW_SECS;
 
     let statuses = local_statuses(state).await?;
-    let usage = match &state.mayo {
+    let (usage, latency) = match &state.mayo {
         Some(mayo) => {
             let since = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -389,12 +389,18 @@ pub(super) async fn local_top_rows(
                 .saturating_sub(USAGE_WINDOW_SECS);
             // Missing samples leave the columns empty; they don't hide the
             // workloads themselves.
-            latest_local_usage(mayo, since).await
+            let latency = super::node_info::stored_latency_rows(mayo, since)
+                .await
+                .map(|rows| crate::bun::top::latest_latency(&rows))
+                .unwrap_or_default();
+            (latest_local_usage(mayo, since).await, latency)
         }
-        None => std::collections::HashMap::new(),
+        None => Default::default(),
     };
     let node = local_node_name(state);
     let mut rows = crate::bun::top::node_rows(&node, statuses, &usage);
+    // #2849: request rate beside latency, for apps with a latency histogram.
+    crate::bun::top::add_latency(&mut rows, &latency);
     // Array tasks run outside the supervisor, so they have no instance
     // status; the executor's telemetry says what runs here and what it uses.
     if let Some(executor) = &state.task_arrays.node {

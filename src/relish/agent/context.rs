@@ -21,6 +21,11 @@
 //! "every other app (N) running", says why the unknowns are unknown, and
 //! notes when each finding already names its cause, so `next` only
 //! confirms it.
+//!
+//! "Slow at peak" needs latency beside load (#2849): `latency` gives each
+//! app that exports a latency histogram its request rate beside p50 and
+//! p99 in the newest whole minute, and `wtf`'s `latency-knee` warning
+//! names the rate at which p99 took off.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -47,8 +52,8 @@ use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 use crate::relish::status_cmd::wtf_check;
 use crate::relish::wtf::{
-    self, CorrelatedEvent, Evidence, FaultObservation, ReplicaObservation, WtfCause, WtfFinding,
-    WtfInputs, WtfReport,
+    self, CorrelatedEvent, Evidence, FaultObservation, LatencyObservation, ReplicaObservation,
+    WtfCause, WtfFinding, WtfInputs, WtfReport,
 };
 
 /// How many events `--events` asks for unless told otherwise. Ten, not
@@ -105,6 +110,10 @@ pub const CONTEXT_PROPOSALS_MAX: usize = 20;
 /// points at `relish apps --unhealthy`; it still closes with how many run.
 pub const BRIEF_APPS_MAX: usize = 50;
 
+/// The most apps `latency` lists, busiest first. `relish top` has every
+/// instance.
+pub const LATENCY_APPS_MAX: usize = 10;
+
 /// What `brief.causes` says when each finding names its cause.
 const CAUSES_NAMED: &str = "each finding names its cause; the steps in `next` only confirm it";
 
@@ -139,6 +148,8 @@ pub struct ContextData {
     pub warnings: Vec<FindingLine>,
     /// Checks whose evidence couldn't be read. Unknown is never OK.
     pub unknown: Vec<UnknownLine>,
+    /// Request rate beside p50 and p99 per app, busiest first (#2849).
+    pub latency: Section<LatencyLine>,
     /// Smoker faults injected now, with who injected them: what you see
     /// may be a drill.
     pub faults: FaultList,
@@ -383,6 +394,25 @@ pub struct FindingLine {
     pub detail: Option<String>,
 }
 
+/// An app's newest whole minute, from its latency histogram (#2849).
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct LatencyLine {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The histogram.
+    pub metric: String,
+    /// Requests per second.
+    pub req_per_second: f64,
+    /// Median latency; absent with no requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p50: Option<String>,
+    /// p99 latency; absent with no requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p99: Option<String>,
+}
+
 /// One cluster event.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TimelineEntry {
@@ -409,15 +439,15 @@ pub struct TimelineEntry {
 pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered {
     let client = BunClient::local().await;
     let (collected, summary, events, leases, proposals, nodes) = tokio::join!(
-        wtf::collect(&client, None),
+        wtf::collect_with_latency(&client, None),
         tokio::time::timeout(SUMMARY_TIMEOUT, client.cluster_summary()),
         tokio::time::timeout(EVENTS_TIMEOUT, client.events(args.events)),
         tokio::time::timeout(EVENTS_TIMEOUT, client.leases()),
         tokio::time::timeout(EVENTS_TIMEOUT, client.proposals()),
         NodeAddresses::fetch(&client),
     );
-    let inputs = match collected {
-        Ok(inputs) => inputs,
+    let (inputs, latency) = match collected {
+        Ok(collected) => collected,
         Err(error) => {
             return render_answer::<()>(
                 CommandName::Context,
@@ -433,7 +463,8 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
     let events = events.unwrap_or(Err(RelishError::RequestTimeout));
     let leases = leases.unwrap_or(Err(RelishError::RequestTimeout));
     let proposals = proposals.unwrap_or(Err(RelishError::RequestTimeout));
-    let report = wtf::diagnose(&inputs);
+    let mut report = wtf::diagnose(&inputs);
+    wtf::check_latency(&mut report, &inputs, &latency);
     render_answer_expendable(
         CommandName::Context,
         BuildInfo::current(),
@@ -446,6 +477,7 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
             proposals,
             args.events,
             nodes,
+            &latency,
         )),
         &[],
         max_bytes,
@@ -456,7 +488,8 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
 
 /// The context of a cluster from what `wtf` collected and diagnosed, the
 /// cluster summary and the newest `limit` events, `nodes`' addresses named
-/// in their messages. Pure, so the tests run it over fixtures.
+/// in their messages, and each app's `latency` histogram. Pure, so the
+/// tests run it over fixtures.
 // For the Rust reader: clippy counts arguments, and past seven it asks for
 // a struct. Each of these is a separate source the caller fetched, and a
 // struct holding them would only be built here.
@@ -470,6 +503,7 @@ pub fn context(
     proposals: Result<ProposalListing, RelishError>,
     limit: usize,
     nodes: NodeAddresses,
+    latency: &Evidence<Vec<LatencyObservation>>,
 ) -> Answer<ContextData> {
     // The first error lines and the events' messages share one redactor,
     // so an address gets the same alias in both.
@@ -508,6 +542,7 @@ pub fn context(
         critical,
         warnings,
         unknown: unknown_lines(report),
+        latency: latency_section(inputs, latency),
         faults: FaultList::from_evidence(&inputs.cluster.faults, &unreachable, live_faults),
         leases: lease_section(leases),
         proposals: proposal_section(proposals),
@@ -519,6 +554,59 @@ pub fn context(
         data,
         next,
         warnings: Vec::new(),
+    }
+}
+
+/// Each app's request rate and p50 and p99 in its newest whole minute,
+/// busiest first, at most [`LATENCY_APPS_MAX`] (#2849).
+fn latency_section(
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+) -> Section<LatencyLine> {
+    let (state, reason, observations) = match latency {
+        Evidence::Available { value, .. } => (SectionState::Known, None, value),
+        Evidence::AvailableWithCaveat { value, caveat, .. } => {
+            (SectionState::Known, Some(caveat.clone()), value)
+        }
+        Evidence::Degraded { value, reason, .. } => {
+            (SectionState::Partial, Some(reason.clone()), value)
+        }
+        Evidence::Unavailable { reason } | Evidence::Unsupported { reason } => {
+            return Section::unknown(reason.clone());
+        }
+    };
+    let mut items: Vec<LatencyLine> = wtf::app_latencies(inputs, observations)
+        .into_iter()
+        .filter_map(|app| {
+            let newest = app.minutes.last()?;
+            let observation = |q: f64| {
+                crate::mayo::series::histogram_quantile(q, &newest.buckets)
+                    .map(|value| crate::relish::metrics_cmd::format_observation(app.metric, value))
+            };
+            Some(LatencyLine {
+                app: app.app.to_string(),
+                namespace: app.namespace.to_string(),
+                metric: app.metric.to_string(),
+                req_per_second: (newest.requests_per_second() * 100.0).round() / 100.0,
+                p50: observation(0.5),
+                p99: observation(0.99),
+            })
+        })
+        .collect();
+    items.sort_by(|left, right| right.req_per_second.total_cmp(&left.req_per_second));
+    let reason = match items.len().checked_sub(LATENCY_APPS_MAX) {
+        Some(more) if more > 0 => {
+            items.truncate(LATENCY_APPS_MAX);
+            Some(format!(
+                "{more} quieter apps left out; `relish top` has every instance"
+            ))
+        }
+        _ => reason,
+    };
+    Section {
+        state,
+        reason,
+        items,
     }
 }
 
@@ -905,6 +993,11 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             format!("relish agent spec {app}{namespace_flag}"),
             "its settings, required labels and resources, secrets left out",
         ),
+        // #2849: p50 and p99 per request-rate band show where it bends.
+        "latency-knee" => (
+            format!("relish metrics {app} --by-load{namespace_flag}"),
+            "p50 and p99 per request-rate band: the rate at which latency takes off",
+        ),
         "rollout-failed" | "deploy-stuck" => (
             format!("relish agent timeline --app {app}{namespace_flag}"),
             "the deploys and events that led here",
@@ -1076,7 +1169,9 @@ fn rank(id: &str) -> Rank {
         // Throttling is what load looks like from outside, as an alert is
         // (#2880): a warning that an app can be healthy under, so it never
         // hides another finding's step, and a crash loop's step answers it.
-        "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling" => Rank::AppSymptom,
+        // A knee, like throttling, is load seen from outside (#2849).
+        "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling"
+        | "latency-knee" => Rank::AppSymptom,
         "node-dead" | "unreachable-nodes" => Rank::Node,
         "namespace-isolation"
         | "registry-needs-mtls"
@@ -1323,8 +1418,8 @@ mod tests {
     use crate::relish::agent::{BuildInfo, DEFAULT_MAX_BYTES, Rendered};
     use crate::relish::wtf::{
         AlertObservation, ApplicationEvidence, ClusterEvidence, CouncilObservation, Evidence,
-        FaultObservation, GitOpsObservation, IsolationObservation, LogObservation, NodeObservation,
-        ReplicaObservation, RestartObservation, WtfInputs,
+        FaultObservation, GitOpsObservation, IsolationObservation, LatencyObservation,
+        LogObservation, NodeObservation, ReplicaObservation, RestartObservation, WtfInputs,
     };
     use serde_json::Value;
 
@@ -1712,6 +1807,7 @@ mod tests {
             Ok(ProposalListing::default()),
             DEFAULT_EVENTS,
             NodeAddresses::default(),
+            &available(Vec::new()),
         );
         answer.next.into_iter().map(|step| step.run).collect()
     }
@@ -1758,6 +1854,112 @@ mod tests {
                 .any(|run| run == "relish metrics web --name process_cpu_throttled_percent"),
             "{runs:?}"
         );
+    }
+
+    /// One instance of `app` over the last nineteen whole minutes, each
+    /// at `rate_and_latency(index)` requests a second and seconds per
+    /// request (#2849).
+    fn latency(app: &str, rate_and_latency: impl Fn(u64) -> (f64, f64)) -> LatencyObservation {
+        let now_minute = NOW - NOW % 60;
+        let minutes: Vec<crate::mayo::load::LoadMinute> = (0..19)
+            .map(|index| {
+                let (rate, latency) = rate_and_latency(index);
+                crate::mayo::load::tests::minute_at(0, rate, latency)
+            })
+            .collect();
+        LatencyObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            instance: format!("default__{app}-0"),
+            node: "node-1".to_string(),
+            metric: "http_request_duration_seconds".to_string(),
+            bounds: minutes[0]
+                .buckets
+                .iter()
+                .map(|bucket| match bucket.upper_bound {
+                    bound if bound.is_infinite() => "+Inf".to_string(),
+                    bound => bound.to_string(),
+                })
+                .collect(),
+            minutes: (0..19)
+                .zip(&minutes)
+                .map(|(index, minute)| crate::bun::diagnostics::LatencyMinute {
+                    minute: now_minute - (19 - index) * 60,
+                    counts: minute.buckets.iter().map(|bucket| bucket.count).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// #2849: each app's request rate sits beside its p50 and p99, the
+    /// busiest app first; a knee is a warning on the app, and its step is
+    /// the table of p99 by request rate.
+    #[test]
+    fn latency_puts_each_apps_request_rate_beside_its_percentiles() {
+        let mut inputs = inputs();
+        inputs.cluster.faults = available(Vec::new());
+        let evidence = available(vec![
+            // 20 ms up to 80 req/s, 800 ms past it.
+            latency("web", |index| {
+                let rate = 10.0 + 5.0 * index as f64;
+                (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+            }),
+            latency("api", |_| (2.5, 0.004)),
+        ]);
+        let mut report = wtf::diagnose(&inputs);
+        wtf::check_latency(&mut report, &inputs, &evidence);
+        let answer = context(
+            &inputs,
+            &report,
+            Ok(summary()),
+            Ok(events(0)),
+            Ok(leases()),
+            Ok(ProposalListing::default()),
+            DEFAULT_EVENTS,
+            NodeAddresses::default(),
+            &evidence,
+        );
+
+        let latency = &answer.data.latency;
+        assert_eq!(latency.state, SectionState::Known);
+        let apps: Vec<(&str, f64)> = latency
+            .items
+            .iter()
+            .map(|line| (line.app.as_str(), line.req_per_second))
+            .collect();
+        assert_eq!(apps, [("web", 100.0), ("api", 2.5)]);
+        assert_eq!(latency.items[0].p99.as_deref(), Some("995.0ms"));
+        assert_eq!(latency.items[1].p50.as_deref(), Some("2.5ms"));
+
+        let knee = answer
+            .data
+            .warnings
+            .iter()
+            .find(|line| line.id == "latency-knee")
+            .expect("a knee");
+        assert_eq!(knee.resource, "app.web/default");
+        assert!(
+            knee.title.contains("at 85.00 req/s and up"),
+            "{}",
+            knee.title
+        );
+        // Alone, the knee's step is the table of p99 by request rate.
+        let mut alone = report.clone();
+        alone.critical.clear();
+        alone
+            .warnings
+            .retain(|finding| finding.id == "latency-knee");
+        let runs = next_for(&alone);
+        assert_eq!(runs[0], "relish metrics web --by-load", "{runs:?}");
+
+        // Unread latency is unknown, never an empty list.
+        let unread = latency_section(
+            &inputs,
+            &Evidence::Unavailable {
+                reason: "node node-1: timed out".to_string(),
+            },
+        );
+        assert_eq!(unread.state, SectionState::Unknown);
     }
 
     /// #2880: a crash loop is why an app fails; its throttling gets no step
@@ -1834,6 +2036,7 @@ mod tests {
             Ok(ProposalListing::default()),
             DEFAULT_EVENTS,
             NodeAddresses::from_pairs([("node-3".to_string(), "10.0.0.3:9443".to_string())]),
+            &available(Vec::new()),
         );
         let crashloop = answer
             .data
@@ -1895,6 +2098,7 @@ mod tests {
             Ok(ProposalListing::default()),
             DEFAULT_EVENTS,
             NodeAddresses::default(),
+            &available(Vec::new()),
         );
         let ids: Vec<&str> = answer
             .data
@@ -1925,6 +2129,7 @@ mod tests {
             Ok(ProposalListing::default()),
             limit,
             NodeAddresses::default(),
+            &available(Vec::new()),
         );
         let rendered = render_answer_expendable(
             CommandName::Context,

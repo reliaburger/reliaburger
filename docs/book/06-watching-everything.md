@@ -411,7 +411,50 @@ web p99 rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s
 
 The tests build the series the issue describes: `a_p99_that_takes_off_at_the_busiest_rates_is_a_knee` (20 ms up to 80 req/s, 800 ms past it), `latency_growing_in_step_with_load_is_no_knee` (3 ms per req/s, which never reaches 3x across a band), `a_steady_load_has_no_knee_however_slow`, `a_short_slow_peak_is_no_knee` (two minutes don't, three do), and `a_knee_must_be_slow_enough_to_notice_and_at_the_busy_end`.
 
-One thing here is a compromise. The latency minutes don't live in `WtfInputs`, the evidence struct every check reads; they travel beside it, and `relish wtf` adds the `latency` check to the report after `diagnose`, the way it adds `environment`. Rust struct literals must name every field (there's no default for a missing one, as Go's zero values give), so a new field in `WtfInputs` changes every place that builds one, and the agent tools, which were being rewritten on another branch at the time, build several. Folding it in is a small follow-up once that work lands. Until then, `relish agent context` doesn't see the knee.
+One thing here is a compromise. The latency minutes don't live in `WtfInputs`, the evidence struct every check reads; they travel beside it, and `relish wtf` adds the `latency` check to the report after `diagnose`, the way it adds `environment`. Rust struct literals must name every field (there's no default for a missing one, as Go's zero values give), so a new field in `WtfInputs` changes every place that builds one, and the agent tools, which were being rewritten on another branch at the time, build several. So `collect_with_latency` returns the two side by side, as a tuple, and each command that wants the knee calls `check_latency` itself. `relish agent context` and `relish agent diagnose` now do, so an agent gets the same warning a person does, and its `next` step for it is `relish metrics web --by-load`.
+
+### Beside every row
+
+The issue asked for one more thing: the rate next to the percentiles wherever latency shows up, so nobody has to line the two up by hand. Two places were still missing it.
+
+`relish top` is the first command most people run when something feels slow, and it showed CPU, memory and throttling but no traffic. It now ends each row with `REQ/S`, `P50` and `P99`:
+
+```text
+NODE               APP                  NAMESPACE    STATE      PID      RESTARTS      CPU     MEMORY THROTTLED    REQ/S      P50      P99
+rb-1               podinfo              default      running    2311     0           25.0%   23.0 MiB         -    42.50   12.0ms  840.0ms
+rb-2               podinfo              default      running    2290     0            1.0%      900 B         -        -        -        -
+```
+
+As everywhere else in this chapter, all three come from the latency histogram, over the same two minutes `top` already reads its CPU and memory from. Each node does the work for its own instances: `stored_latency_rows` reads the latency `_bucket` series from the node's Mayo store (the same query `/v1/diagnostics` makes, now shared), `app_latency_histograms` picks each app's histogram and turns the counters into per-interval increases, and `top::latest_latency` keys the answer by namespace, app and instance id, which is the `instance` label the scraper puts on every sample.
+
+The rate needs a time, and here there's a small trap. `bucket_increases` keys each interval by when it *ended*; the first interval's start, the oldest sample, isn't kept. So `mayo::load::recent_rate` leaves the first interval out and divides the rest by the time between the first and last ends:
+
+```rust
+let first = *histogram.steps.keys().next()?;
+let last = *histogram.steps.keys().next_back()?;
+if last <= first {
+    return None;
+}
+let buckets = series::merge_buckets(
+    histogram.steps.range(first + 1..).map(|(_, buckets)| buckets.clone()),
+);
+Some((observations(&buckets) / (last - first) as f64, buckets))
+```
+
+`steps` is a `BTreeMap`, so its keys come out sorted, and `next_back()` takes the largest without walking the rest (a `BTreeMap` iterator runs from both ends). `range(first + 1..)` is every entry after the first: `first + 1..` is a `RangeFrom`, an open-ended range value, the same type `&v[1..]` uses for slices. One interval gives `last == first` and no rate, which is the honest answer: one interval can't be timed.
+
+Picking p50 and p99 shows off a small Rust feature:
+
+```rust
+let [p50, p99] = crate::mayo::load::LOAD_QUANTILES
+    .map(|q| crate::mayo::series::histogram_quantile(q, &buckets));
+```
+
+`LOAD_QUANTILES` is a fixed-size array, `[f64; 2]`, and arrays have their own `map` that returns another array of the same length, here `[Option<f64>; 2]`. Because the length is part of the type, `let [p50, p99] = ...` destructures it with no runtime check. Try `let [p50, p99, p999] = ...` and it's a compile error, not an index out of bounds. A `Vec` couldn't promise that.
+
+The other place is `relish agent context`, the first call an agent makes. It gets a `latency` section: for each app with a latency histogram, its request rate beside its p50 and p99 in the newest whole minute, busiest first and at most ten, so the answer stays the same size on a cluster with three hundred apps. With the knee warning in `warnings`, an agent reads "web: 100 req/s, p99 995 ms" next to "web p99 rose to 995.0ms at 85.00 req/s and up" without fetching a single series. `latency_section` in `src/relish/agent/context.rs` reads the same `app_latencies` the knee check does, so the two can't disagree about which minutes they looked at.
+
+`relish top` reads the node's own store, and `agent context` the twenty minutes `/v1/diagnostics` already sends. Neither needed a new endpoint.
 
 ## Alert evaluation
 

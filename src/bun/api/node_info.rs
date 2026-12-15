@@ -425,45 +425,52 @@ async fn local_latency(
         };
     };
     let since = now.saturating_sub(window_seconds);
-    // Copy a snapshot under the read guard, in one statement, and query it
-    // after (#2530).
-    let snapshot = mayo.read().await.snapshot_since(since).await;
-    let snapshot = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return DiagnosticSource::Unavailable {
-                reason: format!("could not read the metrics store: {error}"),
-            };
-        }
-    };
-    let rows = match snapshot.metric_names_since(since).await {
-        Ok(names) => {
-            let buckets: Vec<&str> = names
-                .iter()
-                .map(String::as_str)
-                .filter(|name| {
-                    name.strip_suffix("_bucket").is_some_and(|base| {
-                        crate::mayo::series::pick_latency_histogram(std::iter::once(base)).is_some()
-                    })
-                })
-                .collect();
-            if buckets.is_empty() {
-                Ok(Vec::new())
-            } else {
-                snapshot.query_names_since(&buckets, since).await
-            }
-        }
-        Err(error) => Err(error),
-    };
+    let rows = stored_latency_rows(mayo, since).await;
     match rows {
         Ok(rows) => DiagnosticSource::Available {
             observed_at: now,
             value: latency_history(&rows),
         },
-        Err(error) => DiagnosticSource::Unavailable {
-            reason: format!("could not read the stored latency histograms: {error}"),
-        },
+        Err(reason) => DiagnosticSource::Unavailable { reason },
     }
+}
+
+/// The stored rows since `since` of every `_bucket` series whose name
+/// reads as latency, for `/v1/diagnostics` and `relish top` (#2849). Only
+/// those are read, so the query stays small however many histograms the
+/// apps export. The error says what couldn't be read.
+pub(super) async fn stored_latency_rows(
+    mayo: &tokio::sync::RwLock<crate::mayo::store::MayoStore>,
+    since: u64,
+) -> Result<Vec<(u64, String, String, f64)>, String> {
+    // Copy a snapshot under the read guard, in one statement, and query it
+    // after (#2530).
+    let snapshot = mayo
+        .read()
+        .await
+        .snapshot_since(since)
+        .await
+        .map_err(|error| format!("could not read the metrics store: {error}"))?;
+    let names = snapshot
+        .metric_names_since(since)
+        .await
+        .map_err(|error| format!("could not read the stored latency histograms: {error}"))?;
+    let buckets: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            name.strip_suffix("_bucket").is_some_and(|base| {
+                crate::mayo::series::pick_latency_histogram(std::iter::once(base)).is_some()
+            })
+        })
+        .collect();
+    if buckets.is_empty() {
+        return Ok(Vec::new());
+    }
+    snapshot
+        .query_names_since(&buckets, since)
+        .await
+        .map_err(|error| format!("could not read the stored latency histograms: {error}"))
 }
 
 /// `GET /v1/diagnostics/apps` — desired replicas and scheduler coverage.

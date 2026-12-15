@@ -51,6 +51,10 @@ expression: value
       "reason": "gym-3 doesn't answer, so its faults can't be read; the live nodes report none",
       "state": "unknown"
     },
+    "latency": {
+      "items": [],
+      "state": "known"
+    },
     "leases": {
       "items": [
         {

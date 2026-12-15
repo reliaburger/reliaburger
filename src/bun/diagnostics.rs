@@ -298,15 +298,31 @@ fn bound_label(bound: f64) -> String {
     }
 }
 
-/// Each instance's latency histogram over the window, minute by minute,
-/// from the stored `(timestamp, name, labels JSON, value)` rows of
-/// `_bucket` series (#2849). Rows are grouped by app; each app's latency
-/// histogram is picked from the ones it has
-/// ([`crate::mayo::series::pick_latency_histogram`]), and each instance's
-/// bucket increases are cut into whole minutes. Rows without an app,
-/// namespace and instance label (the node's own histograms) are skipped.
-/// Pure, so the tests run it over rows.
-pub(crate) fn latency_history(rows: &[(u64, String, String, f64)]) -> Vec<LatencyEvidence> {
+/// One app's latency histogram on a node, from its stored `_bucket` rows:
+/// the histogram picked for the app and each instance's bucket increases
+/// (#2849).
+#[derive(Debug, Clone)]
+pub(crate) struct AppLatencyHistogram {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// The histogram read, by its base name
+    /// ([`crate::mayo::series::pick_latency_histogram`]).
+    pub metric: String,
+    /// Each instance's bucket increases per scrape interval.
+    pub instances: Vec<crate::mayo::series::InstanceHistogram>,
+}
+
+/// Each app's latency histogram from stored `(timestamp, name, labels
+/// JSON, value)` rows of `_bucket` series (#2849). Rows are grouped by
+/// app, and each app's latency histogram is picked from the ones it has.
+/// Rows without an app, namespace and instance label (the node's own
+/// histograms) are skipped. `/v1/diagnostics` and `relish top` both read
+/// latency this way.
+pub(crate) fn app_latency_histograms(
+    rows: &[(u64, String, String, f64)],
+) -> Vec<AppLatencyHistogram> {
     use crate::mayo::rollup::MetricsQueryRow;
     use crate::mayo::series;
     type AppKey = (String, String);
@@ -340,12 +356,27 @@ pub(crate) fn latency_history(rows: &[(u64, String, String, f64)]) -> Vec<Latenc
                 value: *value,
             });
     }
+    apps.into_iter()
+        .filter_map(|((app, namespace), histograms)| {
+            let metric = series::pick_latency_histogram(histograms.keys().copied())?;
+            Some(AppLatencyHistogram {
+                instances: series::bucket_increases(&histograms[metric]),
+                metric: metric.to_string(),
+                app,
+                namespace,
+            })
+        })
+        .collect()
+}
+
+/// Each instance's latency histogram over the window, minute by minute,
+/// from the stored rows of `_bucket` series (#2849): each app's latency
+/// histogram ([`app_latency_histograms`]) with each instance's bucket
+/// increases cut into whole minutes. Pure, so the tests run it over rows.
+pub(crate) fn latency_history(rows: &[(u64, String, String, f64)]) -> Vec<LatencyEvidence> {
     let mut evidence = Vec::new();
-    for ((app, namespace), histograms) in apps {
-        let Some(metric) = series::pick_latency_histogram(histograms.keys().copied()) else {
-            continue;
-        };
-        for histogram in series::bucket_increases(&histograms[metric]) {
+    for app in app_latency_histograms(rows) {
+        for histogram in app.instances {
             let minutes = crate::mayo::load::instance_minutes(&histogram);
             let mut bounds: Vec<f64> = minutes
                 .iter()
@@ -370,10 +401,10 @@ pub(crate) fn latency_history(rows: &[(u64, String, String, f64)]) -> Vec<Latenc
                 })
                 .collect();
             evidence.push(LatencyEvidence {
-                app: app.clone(),
-                namespace: namespace.clone(),
+                app: app.app.clone(),
+                namespace: app.namespace.clone(),
                 instance: histogram.instance,
-                metric: metric.to_string(),
+                metric: app.metric.clone(),
                 bounds: bounds.into_iter().map(bound_label).collect(),
                 minutes,
             });

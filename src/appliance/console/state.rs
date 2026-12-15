@@ -384,6 +384,7 @@ mod tests {
             memory_bytes: None,
             cpu_throttled_percent: None,
             tasks: None,
+            latency: None,
         }
     }
 

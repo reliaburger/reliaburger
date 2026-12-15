@@ -699,7 +699,7 @@ See [observability](04_observability.md).
 
 - `relish tui`: Launch the interactive terminal UI
 - `relish dashboard`: Open a read-only web dashboard through the current authenticated context
-- `relish top`: Show every workload on every node, with its latest CPU, memory and CPU throttling
+- `relish top`: Show every workload on every node, with its latest CPU, memory, CPU throttling and request rate beside p50 and p99
 - `relish metrics <APP>`: Show an app's own Prometheus metrics, scraped by the nodes running it
 - `relish logs <NAME>`: Stream logs from an app or job
 - `relish logs-export --dest <DEST>`: Copy a node's Parquet log files here, or have it ship them to object storage

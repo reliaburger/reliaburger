@@ -47,6 +47,10 @@ expression: value
       ],
       "state": "known"
     },
+    "latency": {
+      "items": [],
+      "state": "known"
+    },
     "leases": {
       "items": [
         {
