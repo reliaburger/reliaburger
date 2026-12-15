@@ -1252,14 +1252,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Run one tick's restart work to completion, runtime steps included,
-    /// the way the old inline restart did. For tests that drive the agent
-    /// without running its loop.
+    /// the way the old inline restart did, and give each restarted
+    /// instance's TCP check its first probe (`settle_tcp_checks`). For tests
+    /// that drive the agent without running its loop.
     #[cfg(test)]
     pub(super) async fn drive_pending_restarts_to_completion(&mut self) {
         self.begin_restart_cleanups().await;
         self.settle_restart_steps().await;
         self.begin_restart_launches().await;
         self.settle_restart_steps().await;
+        self.settle_tcp_checks().await;
     }
 
     /// Retain a partially created runtime for observed cleanup and bounded retry.

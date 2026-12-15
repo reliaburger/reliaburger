@@ -1106,7 +1106,7 @@ loop {
 }
 ```
 
-**Health checks for workloads without a `health` field:** Bun uses process liveness as the health signal. If the main process exits, the workload is considered unhealthy and is restarted per the restart policy.
+**Health checks for workloads without a `health` field:** an app that declares a `port` gets an implicit TCP check on it (#634, decision 6; `HealthCheckConfig::implicit_tcp` in `src/bun/health.rs`): a connect at the default timings (every 10 s, a 5 s timeout, a 300 s `startup_timeout`, `threshold_unhealthy = 3`, `threshold_healthy = 1`). It decides readiness only: the instance is routed once the port accepts, withdrawn when it stops accepting, and never restarted on health (`restart_after` is `None`, as with `restart = false`). An instance whose port never opens is given up at the end of its startup window with `restart.never_healthy`, as with any check. An app with no `port` has nothing to probe, so Bun uses process liveness as the health signal: running means ready. Either way, if the main process exits, the workload is restarted per the restart policy. Before 0.4.0 an app with a `port` and no `health` was also ready as soon as its process ran, so its first clients could be refused while it opened the port. A check is registered before the instance's process starts; one that falls due while the instance is still `Pending`, `Preparing`, `Initialising` or `Starting` is looked at again at the next health tick (1 s) rather than a whole `interval` later, so a fresh instance is probed as soon as it runs.
 
 ### 5.4 Cgroup Management
 

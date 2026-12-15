@@ -20,6 +20,9 @@ use status_snapshot::{STATUS_FRESHNESS_WAIT, STATUS_SNAPSHOT_MAX_AGE};
 async fn status_answers_from_the_snapshot_while_the_loop_is_busy() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 1)).await);
+    // On a paused clock a real connect can lose to its own timeout, so the
+    // app's answer to its TCP check (#634) is delivered rather than probed.
+    answer_probe(&mut agent, &InstanceId("default__web-0".into())).await;
     let reader = agent.status_reader();
     agent.publish_status();
 

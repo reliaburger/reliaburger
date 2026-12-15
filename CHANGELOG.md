@@ -18,6 +18,7 @@ Not released yet: this is what the train carries.
 ### Upgrading
 
 - 0.4.0 moves the wire protocol from 63 to 64 and the state format from 79 to 80 (64/80), once for the whole release, so a 0.3.6 cluster can't roll onto it in place: nodes refuse 63/79 peers and data directories. Start a fresh cluster.
+- An app with a `port` and no `[health]` now gets a TCP check on that port: it waits for the port to accept, up to 5 minutes, before taking traffic (a deploy waits for it as long, so a slow starter isn't rolled back), and leaves traffic while the port refuses. The check never restarts it. An app that declares a `port` it never listens on never becomes ready, and is given up after five minutes as `never-ready`: set `port` to the port the app listens on, or remove it if nothing connects to the app. An app that needs more than five minutes to open its port needs a `[health]` with `protocol = "tcp"` and a longer `startup_timeout` ([#634](https://github.com/reliaburger/reliaburger/issues/634)).
 
 ## [0.3.6] - 2026-12-12
 

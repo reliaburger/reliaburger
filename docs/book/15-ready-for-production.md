@@ -1249,11 +1249,13 @@ whose finalise waits 90 days, stay out of the gate.
 
 The health lifecycle (chapter 1, "Withdraw early, restart late") changed what a failing check does, and a gate that only watched for restarts couldn't tell the new behaviour from a broken one. So it got a lane of its own, `features/health.*` and `soak_features/health.py`, built from the same three hooks as the kitchen.
 
-Three apps run on every node, small enough to fit what the admission budget below had left (8 MiB a node, so their requests are 2 to 4 MiB): a Redis with a `tcp` check, a BusyBox "database" that only listens 20 seconds after it starts, with an `exec` check and a two-minute `startup_timeout`, and a BusyBox web server whose HTTP check reads a file. Each cycle's slot takes one node's flip instance, deletes the file through that node's own `/v1/exec`, and times three things: when the node calls it `unhealthy`, when no node's `/v1/resolve` still routes to it, and, after the file is back, when every node routes to it again. Its restart count before and after goes on the same line. The flip's `restart_after` is ten minutes, well past the slot's waits, so a restart there is a bug, not a timing.
+Three apps run on every node, small enough to fit what the admission budget below had left (8 MiB a node, so their requests are 2 to 4 MiB): a Redis with a `tcp` check, a BusyBox "database" that only listens 20 seconds after it starts, with an `exec` check and a two-minute `startup_timeout`, and a BusyBox web server whose HTTP check reads a file. Each cycle's slot takes one node's flip instance, deletes the file through that node's own `/v1/exec`, and times three things: when the node calls it `not-ready`, when no node's `/v1/resolve` still routes to it, and, after the file is back, when every node routes to it again. Its restart count before and after goes on the same line. The flip's `restart_after` is ten minutes, well past the slot's waits, so a restart there is a bug, not a timing.
 
 The checker adds two things the flips can't show. The slow starter must never be given up, or seen starting past its window, outside a fault window: under the old rules its 20 s of refused connections cost a probe count that a slow node could stretch past the grace. And at every check `ps` inside each `soak-health-db` must show at most one `wget`, the probe in flight: two would be one its timeout didn't kill, which is the leak the runc tests in chapter 1 look for on one machine and this looks for over eight hours.
 
-The ingress half of the plan's lane (a host prober that proves no request reached a not-ready instance) isn't here yet; `/v1/resolve` on every node is the routing those requests would follow, and it's what the flips check.
+`/v1/resolve` is what a node says it routes to, which isn't quite the same as where a request goes. So once every node has let the flipped instance go, a host prober asks node 1's ingress for the flip app's `/who`, twenty times, a quarter of a second apart. Each instance writes `soak-health-flip ready` there when it starts, and the flip writes `soak-health-flip flipped-CYCLE` into the one it takes out, so an answer carrying a flip marker is a request a not-ready instance served. Any marker counts, not only this cycle's: an instance still answering with an earlier one is one whose restore went wrong, and an answer from it is no better. The line gains `ingress=ANSWERED/STRAY`, and the gate row wants at least one answer over the run and no stray one. An ingress that answered nothing fails the flip too: without answers the check proves nothing. Node 1 is the only ingress forwarded to the host, so a flip while it's down records `ingress=-` and is judged on routing alone.
+
+Writing the prober turned up a bug the lane had shipped with. `health.sh` waited for the flip instance's `state` to read `running`, then `unhealthy`, and #634 had renamed those to `ready` and `not-ready` in the same release. Every flip would have failed with "no running soak-health-flip" before it started, and the checker's unit tests couldn't see it, because they fed it lines `health.sh` had supposedly written. The new tests in `test_soak_feature_health.py` source `health.sh` itself against a stand-in cluster (shell functions in place of `relish`, `/v1/exec`, `/v1/resolve` and the ingress) and run a whole cycle, so the words it waits for are tested against the ones Bun reports. The process-runtime lane had the same stale `running` in its first step, and now waits for `ready`.
 
 ### The third fast pass: the budget nobody added up
 
@@ -4289,7 +4291,7 @@ cluster.
 
 ### The cases are the tests
 
-The ordinary catalogue is now 42 cases across 13 groups: scheduling, service
+The ordinary catalogue is now 43 cases across 13 groups: scheduling, service
 discovery, deployments, health checks, secrets and config, firewall, workload
 identity, ingress, volumes, process workloads, jobs, image registry and cluster
 coordination. Each name is a behaviour sentence
@@ -4896,7 +4898,7 @@ Pickle under the lease's namespace, deploys it by digest and checks that its
 HTTP server answers from inside the container. A successful upload alone can't
 pass it.
 
-That completes the catalogue: thirteen groups, thirty-nine cases (forty-one since #2206 and #2216, below, and forty-two since #634 added `a_failing_check_withdraws_without_a_restart`). Not all of
+That completes the catalogue: thirteen groups, thirty-nine cases (forty-one since #2206 and #2216, below, forty-two since #634 added `a_failing_check_withdraws_without_a_restart`, and forty-three with its `an_exec_check_decides_readiness`, the exec check the process-runtime lane runs). Not all of
 them run everywhere — the process-runtime cases skip on runc and the container
 cases skip on a process cluster; firewall wants eBPF, ingress wants the proxy,
 the registry cases need a declared reachable endpoint. But every skip names its reason, every

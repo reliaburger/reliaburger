@@ -440,6 +440,8 @@ fn daemonset_spec(command_seconds: u32) -> reliaburger::config::app::AppSpec {
 /// A single-replica app with a port, so it lands on exactly one node and
 /// becomes a resolvable service with a backend.
 fn ported_service_spec(name_port: u16) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(name_port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -609,6 +611,8 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
 /// A ported service with an ingress route on `host`, plus `extra` ingress
 /// settings.
 fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -751,6 +755,8 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// its own address, so it rolls surge-first. A host app with a port shares
 /// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         image = "cheese:{version}"
@@ -902,6 +908,8 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
 /// [`versioned_service_spec`] it ignores SIGTERM, so blue keeps serving
 /// through its whole `drain_timeout` while it retires.
 fn blue_green_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         image = "bg:{version}"
@@ -1343,6 +1351,239 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
         wrong.join("\n")
     );
     drop(listener);
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// A one-replica rolling service pinned by `health=yes`, like
+/// [`health_checked_spec`], whose `tcp` check on `check_port` has a minute
+/// to pass once (`health_timeout`, the bound a replacement is waited for,
+/// and `startup_timeout`), and a `restart_after` far shorter than its slow
+/// start (#634). `max_unavailable = 0`, so the old instance serves until
+/// the new one is ready.
+fn slow_start_spec(port: u16, check_port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        image = "ready:{version}"
+        command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.2; done"]
+        replicas = 1
+        port = {port}
+        [env]
+        VERSION = "{version}"
+        [placement]
+        required = ["health=yes"]
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_unhealthy = 1
+        threshold_healthy = 1
+        startup_timeout = 60
+        restart_after = 3
+        [deploy]
+        strategy = "rolling"
+        max_surge = 1
+        max_unavailable = 0
+        drain_timeout = "2s"
+        health_timeout = "60s"
+        "#
+    ))
+    .unwrap()
+}
+
+/// `app`'s instances on `node`, as (id, state, restart count, host port).
+async fn instances_of(node: &WiredNode, app: &str) -> Vec<(String, String, u32, Option<u16>)> {
+    let (response, answer) = tokio::sync::oneshot::channel();
+    if node
+        .cmd_tx
+        .send(reliaburger::bun::agent::AgentCommand::Status { response })
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    answer
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|instance| instance.app_name == app)
+        .map(|instance| {
+            (
+                instance.id,
+                instance.state,
+                instance.restart_count,
+                instance.host_port,
+            )
+        })
+        .collect()
+}
+
+/// The host ports each node routes `app` to as healthy, one set per node.
+async fn healthy_ports(nodes: &[WiredNode], app: &str) -> Vec<BTreeSet<u16>> {
+    let mut views = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let view = node.resolve(app).await;
+        views.push(
+            view.iter()
+                .flat_map(|info| info.backends.iter())
+                .filter(|backend| backend.healthy)
+                .map(|backend| backend.host_port)
+                .collect(),
+        );
+    }
+    views
+}
+
+/// #634: a rolling deploy whose new instance opens its port only 20 s after
+/// it starts. Through those 20 s the new instance is starting: it isn't
+/// killed or replaced, no node routes to it, and the old instance keeps
+/// serving everywhere. Once the port opens, every node moves to the new
+/// instance with no sample lacking a healthy backend, and the deploy isn't
+/// rolled back. With `health_timeout = "15s"` it fails: the deploy gives
+/// the new instance up and rolls back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let nodes = health_cluster(&mut fixture, 340).await;
+    let all: Vec<usize> = (0..3).collect();
+    let old_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let old_check = old_listener.local_addr().unwrap().port();
+    // The new version's check port: free now, opened 20 s into the rollout.
+    let late = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let late_check = late.local_addr().unwrap().port();
+    drop(late);
+    let app_id = AppId::new("ready", "default");
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: app_id.clone(),
+            spec: Box::new(slow_start_spec(6395, old_check, "v1")),
+        },
+    )
+    .await;
+    wait_until(
+        "v1 is routable on every node",
+        Duration::from_secs(90),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    let old: BTreeSet<u16> = healthy_ports(&nodes[..1], "ready").await.remove(0);
+    assert_eq!(old.len(), 1, "one v1 backend: {old:?}");
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id,
+            spec: Box::new(slow_start_spec(6395, late_check, "v2")),
+        },
+    )
+    .await;
+
+    // The port stays shut for 20 s. Every sample must route to v1 alone,
+    // and once v2's instance appears it must stay the same instance,
+    // starting, never restarted.
+    let started = tokio::time::Instant::now();
+    let mut wrong = Vec::new();
+    let mut starter: Option<(String, Option<u16>)> = None;
+    while started.elapsed() < Duration::from_secs(20) {
+        for (node, routed) in nodes.iter().zip(healthy_ports(&nodes, "ready").await) {
+            if routed != old {
+                wrong.push(format!(
+                    "{} at {:?} routes to {routed:?}, not v1's {old:?}",
+                    node.name,
+                    started.elapsed()
+                ));
+            }
+        }
+        for (id, state, restarts, host_port) in instances_of(&nodes[2], "ready").await {
+            if host_port.is_some_and(|port| old.contains(&port)) {
+                continue;
+            }
+            match &mut starter {
+                None => starter = Some((id.clone(), host_port)),
+                Some((first, _)) if *first != id => wrong.push(format!(
+                    "at {:?} a second new instance {id} replaced {first}",
+                    started.elapsed()
+                )),
+                Some((_, port)) => *port = port.or(host_port),
+            }
+            // Before its process is up it may still be pending, preparing
+            // or starting; never ready, not-ready or restarted.
+            let early = matches!(state.as_str(), "pending" | "preparing" | "starting");
+            if !early || restarts != 0 {
+                wrong.push(format!(
+                    "at {:?} the new instance {id} is {state} with {restarts} restarts",
+                    started.elapsed()
+                ));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (starter_id, starter_port) = starter.expect("v2's instance appeared within 20 s");
+    let starter_port = starter_port.expect("v2's instance has a host port");
+
+    // The port opens: every node moves to the starter, never without a
+    // healthy backend on the way.
+    let late = std::net::TcpListener::bind(("127.0.0.1", late_check)).unwrap();
+    let opened = tokio::time::Instant::now();
+    loop {
+        let views = healthy_ports(&nodes, "ready").await;
+        for (node, routed) in nodes.iter().zip(&views) {
+            if routed.is_empty() {
+                wrong.push(format!(
+                    "{} at {:?} after the port opened has no healthy backend",
+                    node.name,
+                    opened.elapsed()
+                ));
+            }
+        }
+        if views
+            .iter()
+            .all(|routed| *routed == BTreeSet::from([starter_port]))
+        {
+            break;
+        }
+        assert!(
+            opened.elapsed() < Duration::from_secs(60),
+            "the nodes never moved to v2 once its port opened: {views:?}; {wrong:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Not rolled back: a few seconds on, the starter still serves, ready,
+    // with no restart.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for routed in healthy_ports(&nodes, "ready").await {
+        assert_eq!(
+            routed,
+            BTreeSet::from([starter_port]),
+            "v2 left traffic after it became ready"
+        );
+    }
+    let now = instances_of(&nodes[2], "ready").await;
+    assert!(
+        now.iter().any(|(id, state, restarts, _)| *id == starter_id
+            && state == "ready"
+            && *restarts == 0),
+        "v2's instance {starter_id} isn't ready and unrestarted: {now:?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "the slow starter took traffic, was replaced, or left a node without a backend \
+         ({} samples):\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    drop((old_listener, late));
     fixture.root.cancel();
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
@@ -2541,29 +2782,40 @@ mod controller;
 
 const POSTGRES_PAIR: &str = include_str!("../examples/controller/postgres-pair.toml");
 
+/// The port the stand-in for Postgres listens on, in place of the
+/// template's 5432, which a developer's own Postgres may hold.
+const STAND_IN_PORT: u16 = 6397;
+
 /// The published Postgres pair template with a stand-in for Postgres. The
 /// fixture's nodes run each container's command as a host process and pull
 /// nothing, so the image can't run, and a host process can't enforce a
 /// memory limit, so the template's limit has to go too. The stand-in keeps
 /// the rest of the shape, one instance per member, a port, pinned to its
-/// rack, owned by the controller, and runs `sleep`. Its image comes from a
+/// rack, owned by the controller, and listens on its port with Python's
+/// HTTP server: the app has a `port` and no `[health]`, so it's ready only
+/// once that port accepts a connection (#634). Its image comes from a
 /// registry the platform policies trust, so the controller's writes pass
 /// them.
 fn stand_in_pair() -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
-    assert!(
-        POSTGRES_PAIR.contains(image),
-        "the template's image line moved"
-    );
-    assert!(
-        POSTGRES_PAIR.contains(memory),
-        "the template's memory line moved"
-    );
-    POSTGRES_PAIR.replace(memory, "").replace(
-        image,
-        "image = \"registry.example.com/postgres:${version}\"\ncommand = [\"/bin/sleep\", \"600\"]\n",
-    )
+    let port = "port = 5432\n";
+    for (line, what) in [(image, "image"), (memory, "memory"), (port, "port")] {
+        assert!(
+            POSTGRES_PAIR.contains(line),
+            "the template's {what} line moved"
+        );
+    }
+    POSTGRES_PAIR
+        .replace(memory, "")
+        .replace(port, &format!("port = {STAND_IN_PORT}\n"))
+        .replace(
+            image,
+            &format!(
+                "image = \"registry.example.com/postgres:${{version}}\"\n\
+                 command = [\"python3\", \"-m\", \"http.server\", \"{STAND_IN_PORT}\", \"--bind\", \"127.0.0.1\"]\n"
+            ),
+        )
 }
 
 /// The node, by name, whose report lists `app` running, as the leader in
@@ -2672,10 +2924,27 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         },
     )
     .await;
-
-    kill(&nodes[0]).await;
     let db_a = AppId::new("db-a", "pg");
     let db_b = AppId::new("db-b", "pg");
+
+    // Healthy, it's left alone: more checks than the threshold, and every
+    // one waits. A controller that read the runtime's `running` from
+    // `state`, which now says `ready` (#634), counted a healthy db-a as
+    // down and failed it over every CHECK_THRESHOLD checks.
+    for check in 0..=CHECK_THRESHOLD {
+        let decision = check_once(&mut db_failover, &api).await;
+        assert!(
+            matches!(decision, Some(controller::Decision::Wait { .. })),
+            "steady check {check}: {decision:?}"
+        );
+    }
+    let state = nodes[1].council.desired_state().await;
+    assert!(
+        state.apps.contains_key(&db_a) && !state.apps.contains_key(&db_b),
+        "the controller failed a healthy db-a over"
+    );
+
+    kill(&nodes[0]).await;
     wait_until(
         "the controller fails over to db-b, running on rack b",
         Duration::from_secs(150),

@@ -235,6 +235,29 @@ the node's `[process_workloads] allowed_binaries` must name its program, as it
 must the app's own (placement and the node both check). Until mount isolation
 lands (#714), it sees the host as the app does.
 
+An app with a `port` and no `[health]` still gets a check: a TCP connect to
+its port, at the defaults above (every 10 seconds, a 5 second timeout and a
+300 second `startup_timeout`). It decides traffic only. The instance is
+routed once its port accepts a connection, withdrawn after three refused
+connects in a row and routed again when the port accepts, but it's never
+restarted for it, as if `restart = false`. An instance whose port never opens
+is given up when its `startup_timeout` runs out, like any check that never
+passes, and records `restart.never_healthy`. A crash is still restarted. An
+app with no `port` has nothing to connect to, so it's ready once its process
+runs. Write a `[health]` to change any of this: an explicit check replaces
+the implicit one. An app that takes longer than five minutes to open its
+port, such as a model server loading its weights, needs one, with
+`protocol = "tcp"` and a longer `startup_timeout`.
+
+> **Changed in 0.4.0.** Before 0.4.0 an app without `[health]` got traffic
+> as soon as its process started, so its first clients could get refused
+> connections while it opened its port. Now it waits for the port to accept,
+> up to five minutes, before it takes traffic, and a deploy waits for it as
+> long. An app that declares a `port` it never listens on (an `nginx`
+> left on `port = 8080` when it listens on 80, say) never becomes ready and
+> is given up after five minutes: set `port` to the port the app listens on,
+> or drop it if nothing connects to the app.
+
 `health.port` works without an app `port`, so an app can probe a separate
 admin listener. `relish apply` refuses an `http` or `https` check without a
 `path`, a `path` on a `tcp` or `exec` check, a `command` on anything but
@@ -470,7 +493,7 @@ state and how often each has restarted on its own:
 
 ```text
 NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
-node-1                   default__api-0       api             default      running    4211       0        2h
+node-1                   default__api-0       api             default      ready      4211       0        2h
                          + proxy              sidecar                      running    -          0        -
                          + logs               sidecar                      backoff    -          3        -
 ```
@@ -825,8 +848,8 @@ applied 2 app(s); waiting up to 5m for them to run
 ```
 
 An app is ready when it runs as many replicas as it wants, each of them has
-passed its health check (an app without one counts as healthy once its
-process starts), and, on a cluster, its spec has finished rolling out. That
+passed its health check (an app with a `port` and no `[health]` once its
+port accepts a connection, and an app with neither once its process starts), and, on a cluster, its spec has finished rolling out. That
 last part matters for an update: the old version's instances are still
 running when `apply` returns, so `--wait` waits for the leader to record
 that the new spec runs healthy on every node it's placed on, after the
@@ -1210,7 +1233,7 @@ image = "nginx:alpine"
 strategy = "rolling"      # or "blue-green"
 max_surge = 1             # default 1
 max_unavailable = 0       # default 0
-health_timeout = "60s"    # default: the app's startup_timeout (300s), or 60s with no check
+health_timeout = "60s"    # default: a written startup_timeout; 300s with a port and no [health]; else 60s
 drain_timeout = "30s"     # default 30s
 auto_rollback = true      # default true
 ```
@@ -1261,7 +1284,10 @@ deploy. Leave `health_timeout` out and the deploy waits 60 seconds, or as long
 as the check needs to pass once (`initial_delay`, `threshold_healthy`
 intervals and a `timeout`) if that's longer. An app that writes
 `[health] startup_timeout` gets that instead, so a database with
-`startup_timeout = 600` isn't rolled back at one minute. `relish apply` refuses
+`startup_timeout = 600` isn't rolled back at one minute. An app with a `port`
+and no `[health]` waits up to the implicit check's 300 seconds for its port to
+accept, so a JVM or a model server that opens its port after a couple of
+minutes deploys as it did before 0.4.0. `relish apply` refuses
 a `health_timeout` too short for the check to pass `threshold_healthy` times
 from `initial_delay` (the deploy probes every half second, or every interval
 for exec): every deploy would roll back before its check could pass. A

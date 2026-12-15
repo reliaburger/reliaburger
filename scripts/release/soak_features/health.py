@@ -7,8 +7,12 @@ check:
 
   health-flips.txt           one line per flip:
                              `EPOCH flip node=NODE instance=ID withdrawn=S
-                             routed_out=S restored=S restarts=B->A ok|fail
-                             DETAIL`
+                             routed_out=S restored=S restarts=B->A
+                             ingress=ANSWERED/STRAY ok|fail DETAIL`, where
+                             ANSWERED counts the host prober's requests
+                             through node 1's ingress that an instance
+                             answered while one was out of routing, and
+                             STRAY those the not-ready one answered
   health-procs-NODE.json     NODE's /v1/exec answer for `ps -o pid,args` in
                              its soak-health-db instance
 
@@ -20,7 +24,8 @@ checks" row:
 
   Health lifecycle   a failing check withdraws the instance from every
                      node's routing and a passing one puts it back, with no
-                     restart (the flips)
+                     restart, and no request through the ingress reaches it
+                     while it's out (the flips)
   Exec checks        the slow starter is never given up or seen starting
                      past its startup_timeout, and no probe process outlives
                      its timeout (at most one `wget` in flight)
@@ -43,7 +48,8 @@ DB_PROBE = "5433/ready"
 
 FLIP = re.compile(
     r"(\d+) flip node=(\S+) instance=(\S+) withdrawn=(\S+) routed_out=(\S+) restored=(\S+) "
-    r"restarts=(\S+)->(\S+) (ok|fail) (.*)$")
+    r"restarts=(\S+)->(\S+) ingress=(\S+) (ok|fail) (.*)$")
+INGRESS = re.compile(r"(\d+)/(\d+)$")
 
 
 def bump(state, key, by=1):
@@ -58,12 +64,18 @@ def judge_flips(state, text):
         match = FLIP.match(line.strip())
         if not match:
             continue
-        at, node, instance, withdrawn, routed_out, restored, before, after, verdict, detail = match.groups()
+        at, node, instance, withdrawn, routed_out, restored, before, after, ingress, verdict, detail = \
+            match.groups()
         key = f"{at}|{instance}"
         if key in seen:
             continue
         seen.append(key)
-        if verdict == "ok" and before == after:
+        probed = INGRESS.match(ingress)
+        stray = int(probed.group(2)) if probed else 0
+        if probed:
+            bump(state, "ingress_answered", int(probed.group(1)))
+            bump(state, "ingress_stray", stray)
+        if verdict == "ok" and before == after and not stray:
             bump(state, "flips_ok")
             for name, value in (("withdrawn", withdrawn), ("routed_out", routed_out), ("restored", restored)):
                 if value.isdigit():
@@ -75,7 +87,7 @@ def judge_flips(state, text):
         found.append(sustained_check.finding(
             "health-flip", "fail",
             f"{instance}: withdrawn {withdrawn} s, out of routing {routed_out} s, back {restored} s, "
-            f"restarts {before} -> {after}: {detail}", node))
+            f"restarts {before} -> {after}, ingress {ingress}: {detail}", node))
     return found
 
 
@@ -166,11 +178,13 @@ def gates(state, metadata, elapsed):
                     verdict="PASS" if passed else "FAIL")
 
     return [
-        row("Health lifecycle", "withdrawn and restored without a restart, no route to a not-ready instance",
+        row("Health lifecycle", "withdrawn and restored without a restart, no request to a not-ready instance",
             f"{get('flips_ok', 0)} flips, {get('flips_failed', 0)} failed, {get('flip_restarts', 0)} restarted; "
-            f"slowest out of routing {get('routed_out_max', '-')} s, back {get('restored_max', '-')} s",
-            f"≥ {owed}, 0 failed",
-            get("flips_ok", 0) >= owed and not get("flips_failed")),
+            f"slowest out of routing {get('routed_out_max', '-')} s, back {get('restored_max', '-')} s; "
+            f"{get('ingress_answered', 0)} ingress answers while out, {get('ingress_stray', 0)} from it",
+            f"≥ {owed}, 0 failed, ≥ 1 ingress answer, 0 from it",
+            get("flips_ok", 0) >= owed and not get("flips_failed")
+            and get("ingress_answered", 0) >= 1 and not get("ingress_stray")),
         row("Exec health checks", "the slow starter is never given up; no probe outlives its timeout",
             f"{get('exec_ready_reads', 0)} ready reads, {get('exec_given_up', 0)} given up, "
             f"{get('process_reads', 0)} process reads, {get('process_leaks', 0)} leaks",

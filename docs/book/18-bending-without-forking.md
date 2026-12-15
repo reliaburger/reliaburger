@@ -4904,6 +4904,18 @@ the owner table has a test at the level where it lives.
   applied and `db-a` deleted. A second test points the controller at another
   namespace and gets a 403.
 
+  A third, `the_example_controller_leaves_a_ready_active_app_alone`, came
+  later and the hard way. The controller counted an app's instances whose
+  `state` was `running`. In 0.4.0 the health lifecycle (#634, chapter 1)
+  moved that word to `runtime_state` and made `state` say `ready`, so the
+  count was always zero. A healthy `db-a` looked down to the controller,
+  which failed it over to `db-b` every `threshold` checks, then back. None of
+  the tests saw it, because each one either had nothing running or stopped
+  checking once the failover it expected had happened. The fix is one word,
+  `ready`. The new test serves a ready `db-a` for more checks than the
+  threshold and expects every one to wait. The exit test below now does the
+  same on three nodes before it kills one.
+
 ### The exit test
 
 ([#1126](https://github.com/reliaburger/reliaburger/issues/1126),
@@ -4952,10 +4964,15 @@ Two things here are stand-ins, and it's better to say so plainly. **Postgres
 is a stand-in.** The fixture's nodes run each container's command as a host
 process (`tests/support/host_containers.rs`) and pull nothing, and a host
 process can't enforce a memory limit. So the test takes the published
-template and changes two lines: its image becomes one from a trusted
-registry with `command = ["/bin/sleep", "600"]`, and its memory limit goes.
-Everything else (the parameters, the port, the rack placement, the owner)
-is the published file. **The failover has no data.** The controller fails
+template and changes three lines: its image becomes one from a trusted
+registry with a command, its memory limit goes, and its port moves from
+5432 to 6397, which a developer's own Postgres won't hold. The command was
+`/bin/sleep 600` until 0.4.0. Then an app with a `port` and no `[health]`
+became ready only once that port accepts a connection (#634), and a
+stand-in that never listened never became ready, so the controller failed
+it over while it was healthy. Now it runs `python3 -m http.server` on its
+port. Everything else (the parameters, the rack placement, the owner) is
+the published file. **The failover has no data.** The controller fails
 over a cold standby, and the standby starts empty. A real database failover
 streams the data ahead of time, promotes the standby and fences the old
 primary, and that is the database's job and the controller author's, not the

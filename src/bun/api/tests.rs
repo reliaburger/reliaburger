@@ -14201,7 +14201,9 @@ async fn console_node_on(
     cmd_tx
         .send(AgentCommand::Deploy {
             config: crate::config::Config::parse(
-                "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 2\n",
+                // No `port`: the console kills instances, and an app with one
+                // would wait for it to accept before it's ready (#634).
+                "[app.web]\nimage = \"web:v1\"\nreplicas = 2\n",
             )
             .unwrap(),
             events,

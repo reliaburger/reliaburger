@@ -278,7 +278,8 @@ on every node:
 
 ```json
 [{"node": "node-2", "id": "db-a-0", "app_name": "db-a", "namespace": "pg",
-  "state": "running", "restart_count": 0, "host_port": 31002, "pid": 4242}]
+  "state": "ready", "runtime_state": "running", "restart_count": 0,
+  "host_port": 31002, "pid": 4242}]
 ```
 
 | Field | Means |
@@ -347,8 +348,8 @@ without notice.
 `examples/controller/main.rs` is a small controller that uses nothing but this
 page. It keeps one of two apps running, a cold-standby pair pinned to
 different racks (`examples/controller/pair.toml`). Only the active app exists.
-When it has had no running instance for a few checks in a row, the
-controller applies the standby and deletes the app that failed. Which app is
+When it has had no ready instance (`state` is `ready`) for a few checks in
+a row, the controller applies the standby and deletes the app that failed. Which app is
 active lives in the cluster, so the controller can restart at any time; its
 only memory is the count of missed checks.
 

@@ -188,13 +188,37 @@ impl HealthCheckConfig {
         Self::resolve(spec, Some(spec.port.unwrap_or(app_port)))
     }
 
-    /// The health check `app` declares, if any: probing `health.port`, or
-    /// the app's port when it names none. `None` when the app has no health
-    /// check, or one validation refuses (an HTTP or TCP check with no port
-    /// at all, an HTTP check with no path, an exec check with no command).
+    /// The health check `app` runs, if any: the `[health]` it declares,
+    /// probing `health.port` or else the app's port; or, for an app with a
+    /// `port` and no `[health]`, the implicit check ([`Self::implicit_tcp`]).
+    /// `None` for an app with neither, or with a check validation refuses
+    /// (an HTTP or TCP check with no port at all, an HTTP check with no
+    /// path, an exec check with no command).
     pub fn for_app(app: &crate::config::app::AppSpec) -> Option<Self> {
-        let health = app.health.as_ref()?;
+        let Some(health) = app.health.as_ref() else {
+            return app.port.map(Self::implicit_tcp);
+        };
         Self::resolve(health, health.port.or(app.port))
+    }
+
+    /// The check an app with a `port` and no `[health]` gets (#634,
+    /// decision 6): a TCP connect to `port`, at the default timings. It
+    /// decides readiness only. It never restarts the instance
+    /// (`restart_after` is `None`), and a startup that never passes is given
+    /// up after [`DEFAULT_STARTUP_TIMEOUT_SECS`], as any check's is.
+    pub fn implicit_tcp(port: u16) -> Self {
+        let interval = DEFAULT_HEALTH_INTERVAL_SECS;
+        let timeout = timeout_secs(None, interval);
+        Self {
+            kind: ProbeKind::Tcp { port },
+            interval: Duration::from_secs(interval),
+            timeout: Duration::from_secs(timeout),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(startup_timeout_secs(None, 0, timeout)),
+            restart_after: None,
+        }
     }
 
     fn resolve(spec: &HealthSpec, port: Option<u16>) -> Option<Self> {
@@ -747,6 +771,18 @@ impl HealthChecker {
         }
     }
 
+    /// Schedule the next check for an instance at `deadline`, whatever its
+    /// interval: for a check that fell due before its instance could be
+    /// probed.
+    pub fn schedule_at(&mut self, instance_id: InstanceId, deadline: Instant) {
+        if self.configs.contains_key(&instance_id) {
+            self.heap.push(Reverse(HealthCheckEntry {
+                deadline,
+                instance_id,
+            }));
+        }
+    }
+
     /// Number of currently registered instances.
     pub fn registered_count(&self) -> usize {
         self.configs.len()
@@ -1055,6 +1091,55 @@ mod tests {
             ..make_spec("/healthz")
         };
         assert_eq!(resolve(&spec, 80).restart_after, None);
+    }
+
+    fn app(toml_str: &str) -> crate::config::app::AppSpec {
+        toml::from_str(toml_str).unwrap()
+    }
+
+    /// #634, decision 6: an app with a `port` and no `[health]` is ready
+    /// once the port accepts a connection. The check only decides
+    /// readiness: it never restarts, and a startup that never passes is
+    /// given up after the default window.
+    #[test]
+    fn an_app_with_a_port_and_no_health_gets_an_implicit_tcp_check() {
+        let config =
+            HealthCheckConfig::for_app(&app("image = \"redis:7\"\nport = 6379\n")).unwrap();
+        assert_eq!(config.kind, ProbeKind::Tcp { port: 6379 });
+        assert_eq!(config.restart_after, None);
+        assert_eq!(
+            config.startup_timeout,
+            Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            config.interval,
+            Duration::from_secs(DEFAULT_HEALTH_INTERVAL_SECS)
+        );
+        assert_eq!(config.threshold_healthy, 1);
+        assert_eq!(config.threshold_unhealthy, 3);
+        assert_eq!(config.initial_delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn an_app_without_a_port_has_no_implicit_check() {
+        assert!(HealthCheckConfig::for_app(&app("image = \"worker:1\"\n")).is_none());
+    }
+
+    #[test]
+    fn an_explicit_health_check_wins_over_the_implicit_one() {
+        let config = HealthCheckConfig::for_app(&app(
+            "image = \"web:1\"\nport = 8080\n[health]\npath = \"/healthz\"\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.kind,
+            ProbeKind::Http {
+                path: "/healthz".to_string(),
+                tls: false,
+                port: 8080
+            }
+        );
+        assert_eq!(config.restart_after, Some(Duration::from_secs(60)));
     }
 
     #[test]

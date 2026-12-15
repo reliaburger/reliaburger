@@ -141,6 +141,7 @@ startup, readiness and restart:
 | only a `livenessProbe` | the check, with a warning that it now also decides traffic, and `restart_after` worked out the same way |
 | `startupProbe` | `startup_timeout` = `initialDelaySeconds` + `failureThreshold` × `periodSeconds` |
 | `exec` with `periodSeconds` under 5 | `interval = 5`, with a warning: exec checks run at most every five seconds |
+| no probes, with a port | no `[health]`: the app gets the implicit TCP check on its `port`, so it's routed once the port accepts rather than once its process starts (from 0.4.0), and never restarted for it |
 
 The rest of the usual ones:
 

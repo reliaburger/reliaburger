@@ -1333,3 +1333,27 @@ impl super::Grill for MockGrill {
         Ok(adopted)
     }
 }
+
+/// A port on 127.0.0.1 that accepts every connection, for test fixtures
+/// whose app declares a `port`.
+///
+/// An app with a `port` and no `[health]` is ready only once that port
+/// accepts a connection (#634, decision 6), and the probe is a real TCP
+/// connect even when the runtime is this mock. A fixture that declares this
+/// port is an app that listens; one that declares a port nothing listens on
+/// is an app that never becomes ready. One listener serves the whole test
+/// process: a thread accepts each connection and closes it at once.
+#[cfg(test)]
+pub fn listening_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    })
+}

@@ -49,7 +49,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 When an App's image changes (via `git push` through Lettuce or `relish deploy` via CLI), Reliaburger performs a rolling deployment. The system replaces instances one at a time (or in batches governed by `max_surge`), ensuring that at every step in the process, at least the configured number of healthy replicas are serving traffic. The sequence for each instance is:
 
 1. Start a new instance with the new image version on the target node (using a new dynamically allocated host port).
-2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` (300 s by default; 60 s for an app with no check, which waits only for its process) (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
+2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` when the app writes one; else 60 s, or the time its check needs to pass once if that's longer. An app with a `port` and no `[health]` waits its implicit TCP check's whole 300 s window for the port to accept, since it never opted into a check and a slow starter mustn't roll back on every deploy; an app with neither waits 60 s for its process (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
 3. Add the new instance to Wrapper's routing pool and Onion's service map.
 4. Remove the old instance from Wrapper's routing pool and Onion's service map.
 5. Wait for in-flight requests to drain (up to `drain_timeout`).
@@ -1137,8 +1137,9 @@ functions, one per kind of change:
   active `use` with its own `owner` and `namespace` as parameters and the
   apply endpoint expands it. The 0.2.4 exit test runs it on three nodes
   (`tests/cluster_failover.rs`), failing over when the node under the active
-  member is killed, with Postgres replaced by a `sleep` stand-in because the
-  fixture runs host processes.
+  member is killed, with Postgres replaced by a stand-in (Python's HTTP
+  server on the app's port, so it passes the implicit readiness check)
+  because the fixture runs host processes.
 
 ---
 
