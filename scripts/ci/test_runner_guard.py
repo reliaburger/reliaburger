@@ -1,6 +1,7 @@
 """protect-runner and watch-runner keep the GitHub runner alive and watched
 while the Ubuntu 26.04 privileged tests run (#1943)."""
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -52,8 +53,8 @@ class FakeHost:
         return directory
 
     def run(self, script, *arguments, **extra):
-        environment = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
-                           PROC_ROOT=str(self.proc), **extra)
+        environment = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                       "PROC_ROOT": str(self.proc), **extra}
         return subprocess.run([str(script), *arguments], env=environment,
                               capture_output=True, text=True, timeout=30)
 
@@ -778,8 +779,17 @@ class CompressTargetTests(unittest.TestCase):
         return host
 
     def compress(self, host, target):
+        # Only the fake tools and the few real ones the script needs, never
+        # the host's PATH: a runner with btrfs-progs installed would
+        # otherwise supply the mkfs.btrfs a test leaves out (15 Dec 2026,
+        # CI policy on #2968).
+        system = host.root / "system"
+        system.mkdir()
+        for name in ("bash", "sh", "ls", "mkdir", "rm", "id", "basename", "cat"):
+            (system / name).symlink_to(shutil.which(name))
         image = host.root / "target.btrfs"
-        result = host.run(COMPRESS_TARGET, str(target), str(image), "140G")
+        result = host.run(COMPRESS_TARGET, str(target), str(image), "140G",
+                          PATH=f"{host.bin}:{system}")
         calls = host.root / "calls"
         return result, calls.read_text() if calls.exists() else ""
 
