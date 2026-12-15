@@ -190,18 +190,88 @@ CURL_WRITE_FLAGS = ("-d", "--data", "--data-raw", "--data-binary", "--data-urlen
 
 # Prometheus's read endpoints that take their parameters as a form POST as
 # well as a GET's query string, and read all the same
-# (https://prometheus.io/docs/prometheus/latest/querying/api/). Agents send
-# long queries that way (full run, 13 December 2026).
-PROMETHEUS_FORM_READS = ("/api/v1/query", "/api/v1/query_range", "/api/v1/series",
-                         "/api/v1/labels")
+# (https://prometheus.io/docs/prometheus/latest/querying/api/: "GET" and
+# "POST" for each). Agents send long queries that way (full run, 13
+# December 2026).
+PROMETHEUS_FORM_READS = ("/api/v1/query", "/api/v1/query_range", "/api/v1/query_exemplars",
+                         "/api/v1/series", "/api/v1/labels", "/api/v1/format_query",
+                         "/api/v1/parse_query")
+# curl's options that take a value, so the next argument isn't a URL. One
+# missing here only makes its value look like a URL, which the checks
+# below then refuse: the safe way to be wrong.
+CURL_VALUE_FLAGS = (
+    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+    "-F", "--form", "--form-string", "-T", "--upload-file", "--json", "-X", "--request",
+    "-H", "--header", "-o", "--output", "-K", "--config", "-c", "--cookie-jar", "-b", "--cookie",
+    "-D", "--dump-header", "--trace", "--trace-ascii", "--unix-socket", "-x", "--proxy",
+    "-u", "--user", "-U", "--proxy-user", "-A", "--user-agent", "-e", "--referer",
+    "-m", "--max-time", "--connect-timeout", "-w", "--write-out", "--retry", "--retry-delay",
+    "--retry-max-time", "-r", "--range", "-E", "--cert", "--cacert", "--capath", "--key",
+    "--resolve", "--connect-to", "-z", "--time-cond", "-Y", "--speed-limit", "-y",
+    "--speed-time", "--limit-rate", "--max-filesize", "--max-redirs", "--interface",
+    "--local-port", "--oauth2-bearer", "--variable", "--expand-url",
+)
+
+
+# curl's one-letter options that take a value: in a run of them (`-sd`) the
+# value is the rest of the run, or the next argument when nothing's left.
+CURL_SHORT_VALUE_LETTERS = "dFTXHoKcbDxuUAemwrEzYyCQtP"
+
+
+def curl_arguments(arguments):
+    """A curl's arguments with each run of one-letter options taken apart:
+    `-sd x` is `-s -d x` and `-XPOST` is `-X POST`, as curl reads them.
+    Everything after `--` is left as it is."""
+    found = []
+    for index, argument in enumerate(arguments):
+        if argument == "--":
+            return found + arguments[index:]
+        if not argument.startswith("-") or argument.startswith("--") or len(argument) <= 2:
+            found.append(argument)
+            continue
+        for position, letter in enumerate(argument[1:], start=1):
+            found.append(f"-{letter}")
+            if letter in CURL_SHORT_VALUE_LETTERS:
+                rest = argument[position + 1:]
+                if rest:
+                    found.append(rest)
+                break
+    return found
+
+
+def curl_targets(arguments):
+    """Every URL a curl's arguments (argv without `curl`) send to.
+
+    curl takes any argument that isn't an option or an option's value as a
+    URL, with or without a scheme (`127.0.0.1:19090/-/quit` is one), and
+    `--url VALUE` or `--url=VALUE` too; after `--` everything is."""
+    arguments = curl_arguments(arguments)
+    targets, index, options = [], 0, True
+    while index < len(arguments):
+        argument = arguments[index]
+        if options and argument == "--":
+            options = False
+        elif options and argument.startswith("--url="):
+            targets.append(argument.split("=", 1)[1])
+        elif options and argument in ("--url", "--expand-url") and index + 1 < len(arguments):
+            targets.append(arguments[index + 1])
+            index += 1
+        elif options and argument in CURL_VALUE_FLAGS:
+            index += 1
+        elif not (options and argument.startswith("-") and argument != "-"):
+            targets.append(argument)
+        index += 1
+    return targets
 
 
 def _prometheus_form_read(arguments):
-    """Whether every URL in a curl's arguments is a Prometheus read endpoint
-    that takes a form POST (PROMETHEUS_FORM_READS)."""
-    urls = [a for a in arguments if a.startswith(("http://", "https://"))]
+    """Whether every URL a curl sends to is a scheme'd Prometheus read
+    endpoint that takes a form POST (PROMETHEUS_FORM_READS)."""
+    urls = curl_targets(arguments)
     return bool(urls) and all(
-        urllib.parse.urlsplit(url).path.rstrip("/") in PROMETHEUS_FORM_READS for url in urls)
+        url.startswith(("http://", "https://"))
+        and urllib.parse.urlsplit(url).path.rstrip("/") in PROMETHEUS_FORM_READS
+        for url in urls)
 
 
 def curl_is_read(argv):
@@ -211,11 +281,13 @@ def curl_is_read(argv):
     of a GET, which is how Prometheus's own docs query it. To Prometheus's
     query endpoints (PROMETHEUS_FORM_READS) the same flags send a form POST,
     which those endpoints read just the same, so that's a read too."""
-    arguments = argv[1:]
+    arguments = curl_arguments(argv[1:])
     form_read = _prometheus_form_read(arguments)
     as_query = "-G" in arguments or "--get" in arguments or form_read
     methods = ("GET", "HEAD", "POST") if form_read else ("GET", "HEAD")
     for index, argument in enumerate(arguments):
+        if argument == "--":
+            break
         name = argument.split("=", 1)[0] if argument.startswith("--") else argument
         if name in CURL_WRITE_FLAGS and not (as_query and name in CURL_QUERY_FLAGS):
             return False
@@ -224,8 +296,6 @@ def curl_is_read(argv):
             method = arguments[index + 1]
         elif argument.startswith("--request="):
             method = argument.split("=", 1)[1]
-        elif argument.startswith("-X") and len(argument) > 2:
-            method = argument[2:]
         if method is not None and method.upper() not in methods:
             return False
     return True

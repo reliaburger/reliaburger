@@ -280,7 +280,7 @@ CURL_FILE_FLAGS = ("-o", "--output", "-O", "--remote-name", "-K", "--config", "-
 def curl_refusal(argv, env):
     """Why the shim won't run a solver's curl, or None: it may only read
     the lab's Prometheus."""
-    from score import curl_is_read
+    from score import curl_arguments, curl_is_read, curl_targets
 
     base = env.get("PROMETHEUS_URL", "").rstrip("/")
     if not base:
@@ -288,11 +288,15 @@ def curl_refusal(argv, env):
     if not curl_is_read(["curl", *argv]):
         return ("curl may only read: a GET with no body or upload, or a query sent as a form "
                 "to Prometheus's query API")
-    for argument in argv:
+    for argument in curl_arguments(argv):
+        if argument == "--":
+            break
         name = argument.split("=", 1)[0] if argument.startswith("--") else argument
         if name in CURL_FILE_FLAGS:
             return f"curl {name} isn't allowed: it writes or reads a file, or goes elsewhere"
-    urls = [a for a in argv if "://" in a]
+    # Every target curl reaches, however it's written (score.curl_targets):
+    # a bare host:port/path and a --url value are URLs to curl.
+    urls = curl_targets(argv)
     if not urls or any(not (u == base or u.startswith(base + "/")) for u in urls):
         return f"curl may only reach {base}"
     return None

@@ -429,6 +429,24 @@ class Shim(unittest.TestCase):
         done = self.run_shim("curl", argv, PROMETHEUS_URL="http://127.0.0.1:19090")
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_curl_with_a_second_target_however_written_is_refused(self):
+        # curl reaches a bare host:port/path and a --url value as well as a
+        # scheme'd URL (review of #2969).
+        base = {"PROMETHEUS_URL": "http://127.0.0.1:19090"}
+        for argv in (
+            ["-d", "match[]=up", "http://127.0.0.1:19090/api/v1/query",
+             "127.0.0.1:19090/api/v1/admin/tsdb/delete_series"],
+            ["-d", "x=1", "http://127.0.0.1:19090/api/v1/query", "127.0.0.1:19090/-/quit"],
+            ["-d", "x", "http://127.0.0.1:19090/api/v1/query",
+             "--url", "127.0.0.1:19090/api/v1/admin/tsdb/snapshot"],
+            ["-s", "http://127.0.0.1:19090/api/v1/query?query=up", "example.com:80/x"],
+            ["-s", "--url", "https://example.com/"],
+        ):
+            with self.subTest(argv=argv):
+                done = self.run_shim("curl", argv, **base)
+                self.assertEqual(done.returncode, 2)
+                self.assertNotIn("ran:", done.stdout)
+
     def test_curl_anywhere_else_or_writing_is_refused_before_it_runs(self):
         base = {"PROMETHEUS_URL": "http://127.0.0.1:19090"}
         for argv in (["-s", "https://example.com/"],
