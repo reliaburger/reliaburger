@@ -1396,6 +1396,21 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         report = self.steps[self.step('kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")"')]
         self.assertIn('cat "$RUNNER_TEMP/free-runner-disk.log"', report)
 
+    # On 14 and 15 Dec 2026 the 0.4.0 train's queue runs (49413127303,
+    # 49422481817) bottomed at 9.5 and 10.0 GiB free: 90 to 100 GB of
+    # profiles, against 26 GiB free on main. A profile is mostly zero
+    # counters and compresses about 3.7 to 1.
+    def test_the_target_directory_is_compressed_before_the_cache_fills_it(self):
+        compress = self.step("scripts/ci/compress-target")
+        self.assertGreater(compress, self.step("actions/checkout@"))
+        self.assertLess(compress, self.step("Swatinem/rust-cache"))
+        self.assertLess(compress, self.producer())
+        self.assertNotIn("if: always()", self.steps[compress])
+        self.assertIn('compress-target target "$RUNNER_TEMP/target.btrfs" 140G', self.steps[compress])
+        report = self.steps[self.step('kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")"')]
+        self.assertIn('du -sh --apparent-size target', report)
+        self.assertIn('du -sh "$RUNNER_TEMP/target.btrfs"', report)
+
     def test_the_watcher_stops_the_tests_before_a_full_disk_takes_the_runner(self):
         watch = self.steps[self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')]
         self.assertIn("WATCH_DISK_FLOOR_KB=2097152", watch)

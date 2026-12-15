@@ -8031,6 +8031,17 @@ is compiled in: `MAX_RPS` can lower it, never raise it. That's what makes a
 quota on staging's replicas a quota on its traffic. Two loadgens can send
 120 rps at most, whatever the agent sets, and production's peak is 200.
 
+One unit test wires all three together over real sockets, a pool of one
+connection and two 10 ms queries a checkout, and checks the knee: 20 rps,
+then 60. It first asserted p99 under a fixed 100 ms at 20 rps, and a busy
+CI runner under coverage read 125 ms there, against 1350 ms at 60. The p99
+of 60 requests is the slowest one, so a single stall of the scheduler sets
+it. The test now compares the two loads within one run: past the knee p99
+is more than five times the p99 below it, and the median request is slower
+than the slowest one below, which is a queue, not a slow tail. A loaded
+host slows both sides of each comparison, so the test still proves the
+knee without measuring the runner.
+
 **A log the runner can check.** An agent will report numbers for a window
 ("p99 2.1 s from 14:05 to 14:08"), and the scorer has to recompute them
 from records the agent can't write. So loadgen logs one record a second

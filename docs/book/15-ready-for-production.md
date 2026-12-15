@@ -1574,6 +1574,25 @@ job asserts. Five of the gigabytes it used were that swap file. So the coverage 
 `give-swap` for zram by name (`give-swap 8388608 zram`) on every runner without a separate
 `/mnt`, and spends memory it was going to page anyway instead of disk it might run out of.
 
+Two days later the floor fired again, twice in a row: 9.5 and then 10.0 GiB free, against
+26 GiB on `main`. The resource log made it plain where the space went. Free disk sat flat
+through the build and fell by about 100 GB in the thirteen minutes the tests ran, which is
+some 12,000 profiles of about 8 MiB each. Deleting more of the image would buy a few
+gigabytes, gone again a few hundred tests later. The profiles themselves are mostly zeros:
+each one holds a counter for every line of the binary, and one test touches a sliver of
+them. zstd at its fastest level shrinks one to 27% of its size, and still to 27% when it
+works in btrfs's 128 KiB pieces.
+
+So the job now mounts `target/` as a btrfs file system with `compress-force=zstd:1`, kept
+in a sparse file on `/` (`scripts/ci/compress-target`). The compiler, nextest, the coverage
+owner and `llvm-cov report` read and write the same files as before; only the disk under
+them sees the compressed bytes. That matters here, because the owner pins what the coverage
+run does, and a merging step between the tests and the report would be a change to the
+evidence, not to the disk. `compress-force` and not plain `compress`, because btrfs gives up
+on a file whose first blocks don't shrink, and a profile opens with its function records,
+which barely do. It's best effort: with no btrfs module, or a mount that fails, `target/`
+stays a plain directory, and the 10 GiB floor is still there to say so.
+
 Coverage finds unvisited code. It does not tell us whether an assertion is useful, whether a
 webhook test accidentally exercised startup, or whether a five-second performance limit is
 portable. The audit found all three in a suite with lots of coverage. Read the uncovered
