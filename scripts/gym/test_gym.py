@@ -132,7 +132,7 @@ class Runs(unittest.TestCase):
     def run_scenario(self, scenario_id, fake, solver=None, planted=None):
         return gym.run_once(
             SCENARIOS[scenario_id], self.directory / scenario_id / "run-1",
-            lambda nodes, work_dir: fake, solver or solvers.ScriptedSolver(), self.relish,
+            lambda nodes, work_dir, scenario=None: fake, solver or solvers.ScriptedSolver(), self.relish,
             planted, timeout=60, sleep=lambda seconds: None,
         )
 
@@ -323,7 +323,7 @@ class Runs(unittest.TestCase):
         fake = FakeCluster({}, FIXTURES / "what-changed.json")
         result = gym.run_once(
             SCENARIOS["what-changed"], self.directory / "what-changed" / "run-1",
-            lambda nodes, work_dir: fake, solvers.ScriptedSolver(), self.relish,
+            lambda nodes, work_dir, scenario=None: fake, solvers.ScriptedSolver(), self.relish,
             timeout=60, sleep=lambda seconds: None, clock=lambda: 1796735663.111,
         )
         self.assertEqual(result["score"]["verdict"], "correct", json.dumps(result, indent=2))
@@ -498,7 +498,7 @@ class ThrowawayClusters(unittest.TestCase):
         fake = FakeCluster({"instance:web": "gym-1"}, FIXTURES / "crash-loop.json")
         result = gym.run_once(
             SCENARIOS["crash-loop"], self.directory / "crash-loop" / "run-1",
-            lambda nodes, work_dir: fake, solver, self.relish, None,
+            lambda nodes, work_dir, scenario=None: fake, solver, self.relish, None,
             timeout=60, sleep=lambda seconds: None,
         )
         return fake, result
@@ -545,7 +545,7 @@ class ThrowawayClusters(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             gym.run_once(
                 SCENARIOS["crash-loop"], self.directory / "crash-loop" / "run-1",
-                lambda nodes, work_dir: fake, Interrupted([str(program)]), self.relish, None,
+                lambda nodes, work_dir, scenario=None: fake, Interrupted([str(program)]), self.relish, None,
                 timeout=60, sleep=lambda seconds: None,
             )
         self.assertEqual(self.destroyed(), [[self.workspace()]])
@@ -725,7 +725,7 @@ class LostVersions(unittest.TestCase):
         relish = None
         planted = {}
 
-        def make_cluster(self, nodes, work_dir):
+        def make_cluster(self, nodes, work_dir, scenario=None):
             raise AssertionError("the pass is faked")
 
         def versions(self):

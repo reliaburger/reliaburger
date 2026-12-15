@@ -1,4 +1,5 @@
-//! App lifecycle routes: stop, delete, release and exec.
+//! App lifecycle routes: stop, delete, release, scale and exec, and the
+//! shared path that changes one app's stored spec without a manifest.
 
 use super::*;
 
@@ -276,39 +277,112 @@ pub(super) async fn scale_handler(
     {
         return resp;
     }
-    // Like `apply --wait`: a token revoked mid-scale ends the progress
-    // stream, not the scale (#2399, #2526).
-    let watch = watch.map(|extension| extension.0);
-    // Parsed after the checks above, so a caller who may not scale the app
-    // learns that, not what's wrong with their body.
-    let request: ScaleRequest = match serde_json::from_str(&body) {
+    let change = StoredSpecChange {
+        verb: "scale",
+        body_shape: "the body is {\"replicas\": N}, optionally with \"current_replicas\"",
+        standalone: "a standalone node keeps no desired state to scale; change `replicas` in \
+                     the app's file and run `relish apply`",
+        judge_as_workload: false,
+        build: |desired, app_id, request: ScaleRequest| {
+            scaled_config(desired, app_id, request.replicas, request.current_replicas)
+        },
+    };
+    let caller = SpecChangeCaller {
+        watch: watch.map(|extension| extension.0),
+        auth: auth.map(|extension| extension.0),
+        binder: binder.map(|extension| extension.0),
+        headers,
+    };
+    change_stored_spec(state, caller, app, namespace, query.force, body, change).await
+}
+
+/// A change to one app's stored spec that a route makes without a
+/// manifest: `relish scale` (#2176) and `relish set env` (#2858).
+pub(super) struct StoredSpecChange<R> {
+    /// The route's first segment after `/v1/`, which a follower forwards
+    /// to, and the word refusals use.
+    pub(super) verb: &'static str,
+    /// What the body should look like, for the 400 when it doesn't.
+    pub(super) body_shape: &'static str,
+    /// What a standalone node, which keeps no desired state, says instead.
+    pub(super) standalone: &'static str,
+    /// Judge the changed spec as a workload apply judges it: an app that
+    /// runs on the host needs `host-exec` as well as `deploy`
+    /// (`authorize_workload`). An env change decides what code runs (one
+    /// `LD_PRELOAD` does); a scale runs more of the same, so it doesn't.
+    pub(super) judge_as_workload: bool,
+    /// The one-app config to apply: the stored spec with the change made,
+    /// or why there's none. It runs on the leader, against its own state.
+    pub(super) build: BuildChangedConfig<R>,
+}
+
+/// Builds the one-app config a [`StoredSpecChange`] applies from the
+/// leader's desired state, the app and the parsed request body, or answers
+/// with the status and message of a refusal.
+pub(super) type BuildChangedConfig<R> = fn(
+    &crate::council::types::DesiredState,
+    &crate::meat::AppId,
+    R,
+) -> Result<Config, (StatusCode, String)>;
+
+/// Who asked for a [`StoredSpecChange`], and with what.
+pub(super) struct SpecChangeCaller {
+    pub(super) watch: Option<crate::sesame::auth::CredentialWatch>,
+    pub(super) auth: Option<crate::sesame::auth::AuthContext>,
+    pub(super) binder: Option<crate::pickle::binding::ImageBinder>,
+    pub(super) headers: HeaderMap,
+}
+
+/// Make `change` to an app's stored spec and apply the result through
+/// `cluster_apply`, the path `relish apply` takes: validation, policy,
+/// owners, agent leases, the audit record, the Raft write and the rollout
+/// are all the apply's. The route has already checked the caller's role,
+/// scope and `[permission]` action, in its own handler, where the
+/// route-matrix tests look for them; an app GitOps manages needs `force`.
+///
+/// The read and the write both happen on the leader, in this one request,
+/// so the change lands on the spec the leader holds and not on a copy the
+/// caller fetched earlier. A follower forwards the request whole.
+pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
+    state: ApiState,
+    caller: SpecChangeCaller,
+    app: String,
+    namespace: String,
+    force: bool,
+    body: String,
+    change: StoredSpecChange<R>,
+) -> Response {
+    let SpecChangeCaller {
+        watch,
+        auth,
+        binder,
+        headers,
+    } = caller;
+    // Parsed after the checks above, so a caller who may not change the
+    // app learns that, not what's wrong with their body.
+    let request: R = match serde_json::from_str(&body) {
         Ok(request) => request,
         Err(error) => {
-            return scale_refused(
+            return change_refused(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "the body is {{\"replicas\": N}}, optionally with \"current_replicas\": {error}"
-                ),
+                format!("{}: {error}", change.body_shape),
             );
         }
     };
     let Some(council) = state.council.clone() else {
-        return scale_refused(
-            StatusCode::BAD_REQUEST,
-            "a standalone node keeps no desired state to scale; change `replicas` in the \
-             app's file and run `relish apply`"
-                .to_string(),
-        );
+        return change_refused(StatusCode::BAD_REQUEST, change.standalone.to_string());
     };
+    // Like `apply --wait`: a token revoked mid-change ends the progress
+    // stream, not the change (#2399, #2526).
     if !crate::bun::leadership::leads(&council).await {
         let response = super::deploys::forward_streamed_to_leader(
             &state,
             &council,
             super::deploys::StreamedChange {
-                verb: "scale",
+                verb: change.verb,
                 app: &app,
                 namespace: &namespace,
-                force: query.force,
+                force,
                 body,
             },
             &headers,
@@ -322,24 +396,40 @@ pub(super) async fn scale_handler(
     }
     let app_id = crate::meat::AppId::new(&app, &namespace);
     if let Some(refusal) =
-        super::apply::owner_command_refusal(&council, auth.as_deref(), &app_id, "scale").await
+        super::apply::owner_command_refusal(&council, auth.as_ref(), &app_id, change.verb).await
     {
         return refusal;
     }
     if let Some(refusal) =
-        gitops_managed_refusal(&council, &app, &namespace, "scale", query.force).await
+        gitops_managed_refusal(&council, &app, &namespace, change.verb, force).await
     {
         return refusal;
     }
-    let config = match scaled_config(
-        &council.desired_state().await,
-        &app_id,
-        request.replicas,
-        request.current_replicas,
-    ) {
+    let config = match (change.build)(&council.desired_state().await, &app_id, request) {
         Ok(config) => config,
-        Err((status, message)) => return scale_refused(status, message),
+        Err((status, message)) => return change_refused(status, message),
     };
+    // The checks `apply_handler` makes before it calls `cluster_apply`,
+    // which doesn't make them itself: a `[redacted]` placeholder sent back
+    // as a value would overwrite the secret it stands for, and a host app's
+    // spec needs `host-exec`.
+    if let Err(error) = config.refuse_redaction_placeholders() {
+        return change_refused(StatusCode::BAD_REQUEST, error.to_string());
+    }
+    if change.judge_as_workload {
+        let permissions = super::permission_map(&state).await;
+        for (name, spec) in &config.app {
+            if let Err(response) = crate::sesame::auth::authorize_workload(
+                auth.as_ref(),
+                name,
+                spec.namespace.as_deref().unwrap_or("default"),
+                spec.needs_host_access(),
+                &permissions,
+            ) {
+                return response;
+            }
+        }
+    }
     let raw = toml::to_string(&config).unwrap_or_default();
     let response = cluster_apply(
         state.clone(),
@@ -349,8 +439,8 @@ pub(super) async fn scale_handler(
         None,
         headers,
         None,
-        binder.map(|extension| extension.0),
-        auth.map(|extension| extension.0),
+        binder,
+        auth,
     )
     .await;
     crate::sesame::auth::end_with_credential(
@@ -446,7 +536,7 @@ fn scaled_config(
     Ok(config)
 }
 
-fn scale_refused(status: StatusCode, message: String) -> Response {
+fn change_refused(status: StatusCode, message: String) -> Response {
     (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
@@ -676,6 +766,10 @@ pub(super) async fn stop_local(state: &ApiState, app: String, namespace: String)
 #[derive(Deserialize)]
 pub(super) struct ExecRequest {
     pub(super) command: Vec<String>,
+    /// The instance to run in; any running one of the app's on this node
+    /// when absent (#2682).
+    #[serde(default)]
+    pub(super) instance: Option<String>,
     /// How long the command may run, in seconds. Absent means the
     /// agent's cap; a larger value is held to it.
     #[serde(default)]
@@ -711,6 +805,7 @@ pub(super) async fn exec_handler(
     match ask_agent(&state.cmd_tx, |response| AgentCommand::Exec {
         app_name: app,
         namespace,
+        instance: body.instance,
         command: body.command,
         timeout: crate::bun::agent::exec_timeout(body.timeout_seconds),
         response,
@@ -720,22 +815,134 @@ pub(super) async fn exec_handler(
         // A command that ran answers 200 whatever its exit code: the code is
         // the command's answer, not the API's (D34).
         Ok(Ok(output)) => Json(output).into_response(),
-        Ok(Err(error)) => {
-            let status = match error {
-                crate::bun::BunError::AppNotFound { .. }
-                | crate::bun::BunError::InstanceNotFound { .. }
-                | crate::bun::BunError::Grill(crate::grill::GrillError::NotFound { .. }) => {
-                    StatusCode::NOT_FOUND
-                }
-                crate::bun::BunError::ExecTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (
-                status,
-                Json(serde_json::json!({ "error": error.to_string() })),
-            )
-                .into_response()
-        }
+        Ok(Err(error)) => exec_error_response(&state, &error).await,
         Err(response) => response,
+    }
+}
+
+/// The answer to an exec, one-shot or streaming, that couldn't run.
+pub(super) async fn exec_error_response(
+    state: &ApiState,
+    error: &crate::bun::BunError,
+) -> Response {
+    if let crate::bun::BunError::NotRunningHere {
+        app_name,
+        namespace,
+        instance,
+    } = error
+    {
+        let message = not_running_here(state, app_name, namespace, instance.as_deref()).await;
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response();
+    }
+    let status = match error {
+        crate::bun::BunError::AppNotFound { .. }
+        | crate::bun::BunError::InstanceNotFound { .. }
+        | crate::bun::BunError::Grill(crate::grill::GrillError::NotFound { .. }) => {
+            StatusCode::NOT_FOUND
+        }
+        crate::bun::BunError::ExecTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": error.to_string() })),
+    )
+        .into_response()
+}
+
+/// The 404 for an exec this node has no running instance for (#2764). An
+/// exec runs only in the answering node's own instances, so the message
+/// names this node, and then what the node's copy of the desired state
+/// says about where the app is placed: no extra round trip. When that copy
+/// places the app nowhere, it says only the first part.
+async fn not_running_here(
+    state: &ApiState,
+    app_name: &str,
+    namespace: &str,
+    instance: Option<&str>,
+) -> String {
+    let node = (state.node_name.is_some() || state.council.is_some())
+        .then(|| super::local_node_name(state));
+    let mut message =
+        crate::bun::no_running_instance(app_name, namespace, instance, node.as_deref());
+    let Some(council) = state.council.as_ref() else {
+        return message;
+    };
+    let app_id = crate::meat::AppId::new(app_name, namespace);
+    let (placed, stopped): (Vec<(String, u32)>, bool) = council
+        .read_desired(|desired| {
+            let placed = desired
+                .scheduling
+                .get(&app_id)
+                .map(|placements| {
+                    placements
+                        .iter()
+                        .map(|placement| (placement.node_id.0.clone(), placement.ordinal))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (placed, desired.stopped_apps.contains(&app_id))
+        })
+        .await;
+    message.push_str(&placement_hint(
+        &placed,
+        stopped,
+        app_name,
+        namespace,
+        instance,
+        node.as_deref(),
+    ));
+    message
+}
+
+/// Where the desired state places the app, as a clause for the end of the
+/// exec 404: the other nodes it's placed on, or that it's placed here but
+/// isn't running. A named instance narrows it to the node its ordinal is
+/// placed on, when one is. A stopped app is placed nowhere on purpose, and
+/// says so. Empty when nothing is placed.
+fn placement_hint(
+    placed: &[(String, u32)],
+    stopped: bool,
+    app_name: &str,
+    namespace: &str,
+    instance: Option<&str>,
+    this_node: Option<&str>,
+) -> String {
+    let named = instance.and_then(|wanted| {
+        placed
+            .iter()
+            .find(|(_, ordinal)| wanted == format!("{namespace}__{app_name}-{ordinal}"))
+    });
+    let mut nodes: Vec<&str> = match named {
+        Some((node, _)) => vec![node.as_str()],
+        None => placed.iter().map(|(node, _)| node.as_str()).collect(),
+    };
+    nodes.sort_unstable();
+    nodes.dedup();
+    let here = this_node.is_some_and(|this| nodes.contains(&this));
+    nodes.retain(|node| Some(*node) != this_node);
+    match nodes.as_slice() {
+        [] if here => {
+            "; it's placed on this node but isn't running (relish status shows why)".to_string()
+        }
+        [] if stopped => "; it's stopped (relish apply starts it again)".to_string(),
+        [] => String::new(),
+        others => format!(
+            "; it's placed on {} (relish exec finds the node for you)",
+            join_names(others)
+        ),
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }

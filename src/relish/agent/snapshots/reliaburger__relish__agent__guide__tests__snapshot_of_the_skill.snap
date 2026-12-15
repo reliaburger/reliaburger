@@ -4,7 +4,7 @@ expression: "artefact(paths::SKILL)"
 ---
 ---
 name: reliaburger
-description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`."
+description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is an orchestrator. Its CLI is `relish`. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause."
 license: Apache-2.0
 ---
 
@@ -19,6 +19,6 @@ license: Apache-2.0
 | Command | What it does |
 |---|---|
 | `relish agent guide` | This chapter, as Markdown sections. |
-| `relish agent source grep` | Search it \| quickly. |
+| `relish agent source grep` | The source. |
 
-`relish agent guide` prints the whole chapter this skill is made from, as the installed `relish` has it, and `relish agent schema` the shape of every answer.
+`relish agent guide --section COMMAND` explains one, and `relish agent schema COMMAND` gives the shape of its answer.

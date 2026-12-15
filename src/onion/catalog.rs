@@ -45,6 +45,24 @@ pub struct CatalogBackend {
     pub healthy: bool,
 }
 
+impl CatalogBackend {
+    /// The order a service's backends are kept in: node, host port, node
+    /// IP, then instance and health. Reports arrive in `HashMap` order, so
+    /// without one order an unchanged catalogue compared unequal and was
+    /// republished on most ticks (#2636).
+    fn sort_key(&self) -> (&str, u16, Ipv4Addr, Option<&str>, bool) {
+        (
+            &self.node_id,
+            self.host_port,
+            self.node_ip,
+            self.execution
+                .as_ref()
+                .map(|execution| execution.instance_id.0.as_str()),
+            self.healthy,
+        )
+    }
+}
+
 /// A service's cluster-wide entry: its VIP, declared port, and every
 /// backend across the cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +73,8 @@ pub struct CatalogService {
     pub vip: VirtualIP,
     /// Declared container port.
     pub port: u16,
-    /// Every backend of this service, on any node.
+    /// Every backend of this service, on any node, ordered by node and
+    /// then host port, so the same backends always compare equal.
     pub backends: Vec<CatalogBackend>,
     /// The service's `allow_from`, from its spec. Each caller's node
     /// enforces it in the connect hook, so it travels with the catalogue to
@@ -171,7 +190,8 @@ impl EndpointCatalog {
             .collect();
         allocated.extend(reserved);
         let mut catalogue = Self::new();
-        for (qualified, (id, port, backends)) in inputs {
+        for (qualified, (id, port, mut backends)) in inputs {
+            backends.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
             let vip = match self.services.get(&qualified) {
                 Some(original) => original.vip,
                 None => allocate_vip(&id, &allocated)?,
@@ -314,6 +334,40 @@ mod tests {
             .unwrap();
         pair.sort_by_key(ServiceId::qualified);
         (pair[0].clone(), pair[1].clone())
+    }
+
+    /// #2636: a catalogue's backends are in one order whatever order they
+    /// were handed over in, so the same backends always make an equal
+    /// catalogue and an empty change set.
+    #[test]
+    fn the_same_backends_in_any_order_build_an_equal_catalogue() {
+        let api = ServiceId::new("default", "api");
+        let backends = vec![
+            backend("b", [10, 0, 0, 2], 30002, true),
+            backend("a", [10, 0, 0, 1], 30005, false),
+            backend("a", [10, 0, 0, 1], 30001, true),
+            backend("c", [10, 0, 0, 3], 30003, true),
+        ];
+        let mut reversed = backends.clone();
+        reversed.reverse();
+
+        let first = EndpointCatalog::rebuild([(api.clone(), 80, backends)]).unwrap();
+        let second = first.reconcile([(api.clone(), 80, reversed)]).unwrap();
+
+        assert_eq!(first, second);
+        assert!(first.changes_to(&second).is_empty());
+        let ports: Vec<u16> = first
+            .resolve(&api)
+            .unwrap()
+            .backends
+            .iter()
+            .map(|b| b.host_port)
+            .collect();
+        assert_eq!(
+            ports,
+            [30001, 30005, 30002, 30003],
+            "by node, then host port"
+        );
     }
 
     /// #2438: the changes between two catalogues name only what moved, and

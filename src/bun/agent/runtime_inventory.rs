@@ -13,6 +13,15 @@ pub(super) const RUNTIME_INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
 /// a slow runtime cannot stall reports or command handling.
 pub(super) const LOOP_RUNTIME_INVENTORY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// What a bounded read of the runtime's launch inventory found.
+pub(super) enum InventoryRead {
+    /// The runtime answered. `None` means it cannot enumerate its launches.
+    Answered(Option<Vec<RuntimeLaunch>>),
+    /// The read didn't finish by its deadline. The inventory is unknown,
+    /// not wrong: a caller that can wait asks again later (#2710).
+    TimedOut,
+}
+
 impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Read the runtime's launch inventory, waiting at most `patience`, and
     /// inside a turn no later than the turn's deadline: a caller on the
@@ -25,6 +34,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         patience: Duration,
         refuse: impl FnOnce(String) -> BunError,
     ) -> Result<Option<Vec<RuntimeLaunch>>, BunError> {
+        match self.read_runtime_inventory(patience).await? {
+            InventoryRead::Answered(launches) => Ok(launches),
+            InventoryRead::TimedOut => Err(refuse("runtime inventory timed out".into())),
+        }
+    }
+
+    /// Like [`Self::runtime_inventory`], but a timeout is an answer of its
+    /// own, for a caller that treats it differently from a refusal.
+    pub(super) async fn read_runtime_inventory(
+        &self,
+        patience: Duration,
+    ) -> Result<InventoryRead, BunError> {
         let deadline = (tokio::time::Instant::now() + patience).min(self.turn_deadline());
         let started = std::time::Instant::now();
         #[cfg(test)]
@@ -38,8 +59,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             started.elapsed(),
         );
         match read {
-            Ok(launches) => Ok(launches?),
-            Err(_) => Err(refuse("runtime inventory timed out".into())),
+            Ok(launches) => Ok(InventoryRead::Answered(launches?)),
+            Err(_) => Ok(InventoryRead::TimedOut),
         }
     }
 

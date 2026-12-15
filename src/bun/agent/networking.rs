@@ -556,6 +556,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 phase: PolicyPhase::Owned,
                 cgroup_id,
                 source_namespace: Some(source_namespace),
+                // Its sidecars' cgroups are recorded once they exist, before
+                // their entries are written (#2693).
+                sidecar_cgroups: std::collections::BTreeSet::new(),
                 allow: allow.clone(),
                 resolved,
                 original_spec: original_spec.clone(),
@@ -673,42 +676,53 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     reason: error.to_string(),
                 })?;
         }
-        if binding.boot_id == boot_id
-            && binding.source_namespace.is_some()
-            && !self.egress_bindings.iter().any(|(id, owner)| {
-                id != instance_id
-                    && owner.phase == PolicyPhase::Owned
-                    && owner.cgroup_id == binding.cgroup_id
-            })
-        {
-            let handle = self
-                .onion_ebpf
-                .clone()
-                .ok_or_else(|| BunError::RetirementState {
-                    instance_id: instance_id.clone(),
-                    reason: "kernel source policy is unavailable".into(),
-                })?;
-            self.firewall_writes.namespaces.forget(&binding.cgroup_id);
-            self.firewall_writes
-                .firewall
-                .forget_where(|key| key.src_cgroup_id == binding.cgroup_id);
-            crate::sesame::firewall::delete_cgroup_firewall_state(
-                &mut handle.lock().await.bpf,
-                binding.cgroup_id,
-            )
-            .map_err(|error| BunError::RetirementState {
-                instance_id: instance_id.clone(),
-                reason: error.to_string(),
-            })?;
-            self.cgroup_ns_bpf_keys.remove(&binding.cgroup_id);
-            self.firewall_bpf_keys
-                .retain(|key| key.src_cgroup_id != binding.cgroup_id);
+        if binding.boot_id == boot_id && binding.source_namespace.is_some() {
+            // The instance's own cgroup and its sidecars' (#2693), except
+            // what a co-tenant still owns: during a rollout the old and new
+            // instances may share a cgroup.
+            let shared: std::collections::HashSet<u64> = self
+                .egress_bindings
+                .iter()
+                .filter(|(id, owner)| *id != instance_id && owner.phase == PolicyPhase::Owned)
+                .flat_map(|(_, owner)| owner.source_cgroups())
+                .collect();
+            let retiring: Vec<u64> = binding
+                .source_cgroups()
+                .filter(|cgroup| !shared.contains(cgroup))
+                .collect();
+            if !retiring.is_empty() {
+                let handle = self
+                    .onion_ebpf
+                    .clone()
+                    .ok_or_else(|| BunError::RetirementState {
+                        instance_id: instance_id.clone(),
+                        reason: "kernel source policy is unavailable".into(),
+                    })?;
+                for cgroup in retiring {
+                    self.firewall_writes.namespaces.forget(&cgroup);
+                    self.firewall_writes
+                        .firewall
+                        .forget_where(|key| key.src_cgroup_id == cgroup);
+                    crate::sesame::firewall::delete_cgroup_firewall_state(
+                        &mut handle.lock().await.bpf,
+                        cgroup,
+                    )
+                    .map_err(|error| BunError::RetirementState {
+                        instance_id: instance_id.clone(),
+                        reason: error.to_string(),
+                    })?;
+                    self.cgroup_ns_bpf_keys.remove(&cgroup);
+                    self.firewall_bpf_keys
+                        .retain(|key| key.src_cgroup_id != cgroup);
+                }
+            }
         }
         // The caller has retired the previous workload. A different boot proves the
         // old kernel maps are gone; never delete a recycled current-boot key.
         let mut confirmed = binding;
         confirmed.phase = PolicyPhase::Retired;
         confirmed.resolved.clear();
+        confirmed.sidecar_cgroups.clear();
         let deadline = self.turn_deadline();
         let landing = self
             .checkpoint_egress_owner(instance_id, Some(confirmed.clone()), Some(deadline))

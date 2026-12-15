@@ -24,6 +24,13 @@ fn record(index: u32) -> TaskRecord {
     }
 }
 fn node(root: &Path, delay: Duration, concurrency: u32) -> TaskArrayNode {
+    node_with(
+        root,
+        FakeRunner::new(delay, |_| AttemptOutcome::Exited { code: 0 }),
+        concurrency,
+    )
+}
+fn node_with(root: &Path, runner: FakeRunner, concurrency: u32) -> TaskArrayNode {
     TaskArrayNode::new(
         TaskArrayNodeConfig {
             audit_dir: None,
@@ -39,9 +46,7 @@ fn node(root: &Path, delay: Duration, concurrency: u32) -> TaskArrayNode {
                 max_records: 4096,
             },
         },
-        NodeRunner::Fake(FakeRunner::new(delay, |_| AttemptOutcome::Exited {
-            code: 0,
-        })),
+        NodeRunner::Fake(runner),
     )
 }
 fn assignment(id: u64, count: u32, attempt: u64) -> ArrayAssignment {
@@ -77,7 +82,7 @@ async fn until_finished(
     node: &TaskArrayNode,
     req: &NodeSyncRequest,
 ) -> reliaburger::bun::task_array_node::ArrayProgress {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let progress = node.sync(req).await.unwrap().arrays.remove(0);
         if !progress.finished.is_empty() {
@@ -120,12 +125,25 @@ async fn arrays_share_the_node_capacity() {
     let root = tempfile::tempdir().unwrap();
     let node = node(root.path(), Duration::from_secs(1), 2);
     let req = request(vec![assignment(1, 10, 1), assignment(2, 10, 1)]);
-    node.sync(&req).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let progress = node.sync(&req).await.unwrap();
-    let running: u64 = progress.arrays.iter().map(|a| a.counters.running).sum();
-    eprintln!("node configured for 2 slots, two arrays have {running} running attempts");
-    assert_eq!(running, 2);
+    // Poll until both slots fill, and check every sample on the way: a
+    // third attempt running at any point breaks the shared limit (#2801).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let progress = node.sync(&req).await.unwrap();
+        let running: u64 = progress.arrays.iter().map(|a| a.counters.running).sum();
+        assert!(
+            running <= 2,
+            "node configured for 2 slots, two arrays have {running} running attempts"
+        );
+        if running == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the two arrays never filled the node's 2 slots"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let stopped = request(
         req.arrays
             .into_iter()
@@ -140,19 +158,35 @@ async fn arrays_share_the_node_capacity() {
 #[tokio::test]
 async fn completed_tasks_are_durable_before_the_chunk_finishes() {
     let root = tempfile::tempdir().unwrap();
-    let node = node(root.path(), Duration::from_millis(10), 1);
+    // Three of the hundred tasks may finish and the rest wait at the gate,
+    // so the chunk can't finish first however slow the host is (#2801).
+    let gate = Arc::new(tokio::sync::Semaphore::new(3));
+    let runner = FakeRunner::new(Duration::ZERO, |_| AttemptOutcome::Exited { code: 0 })
+        .with_gate(gate.clone());
+    let node = node_with(root.path(), runner, 1);
     let req = request(vec![assignment(1, 100, 1)]);
-    node.sync(&req).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let progress = node.sync(&req).await.unwrap().arrays.remove(0);
-    let replay = task_ledger::replay(&node.array_dir(1).join("ledger")).unwrap();
+    let ledger = node.array_dir(1).join("ledger");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (progress, durable) = loop {
+        let progress = node.sync(&req).await.unwrap().arrays.remove(0);
+        let durable = task_ledger::replay(&ledger).map_or(0, |replay| replay.records.len());
+        if progress.counters.succeeded > 0 && durable > 0 {
+            break (progress, durable);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "completed {}, durable {durable}: nothing reached the ledger",
+            progress.counters.succeeded
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     eprintln!(
-        "completed {}, durable {} (150ms after start, 10ms commit interval)",
-        progress.counters.succeeded,
-        replay.records.len()
+        "completed {}, durable {durable} (10ms commit interval)",
+        progress.counters.succeeded
     );
-    assert!(progress.counters.succeeded > 0 && progress.counters.succeeded < 100);
-    assert!(!replay.records.is_empty());
+    assert!(progress.counters.succeeded <= 3);
+    assert!(progress.finished.is_empty(), "the chunk finished");
+    gate.close();
     let mut stopped = req;
     stopped.arrays[0].stopping = true;
     until_finished(&node, &stopped).await;

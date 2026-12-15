@@ -2276,7 +2276,7 @@ for instance in self.supervisor.list_instances() {
     let key = (instance.namespace.clone(), instance.app_name.clone());
     if sidecars::runs_beside(instance.state) {
         for sidecar in self.sidecars.running_beside(&instance.id) {
-            sidecar_ids.push((key.clone(), sidecar));
+            sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
         }
     }
     pairs.push((key, instance.id.clone(), instance.is_being_created()));
@@ -2289,6 +2289,186 @@ less. A sidecar whose cgroup isn't there yet, because it's still being
 created or has just been restarted, keeps the sync stale, so the next tick
 tries again; and a finished sidecar restart marks it stale too, because its
 new cgroup has a new id.
+
+That "no owner to retire" didn't stay true. Later releases made Bun's kernel
+policy durable: the eBPF maps are pinned in bpffs, so they outlive the Bun
+that wrote them, and every instance's namespace identity has an owner in
+`egress-owners.checkpoint`, written before the kernel entry is. A restarted
+Bun reads that checkpoint, lists `cgroup_namespace_map` and `firewall_map`,
+and refuses to start if the kernel holds a source entry no owner accounts
+for. It can't just delete one, because a cgroup the map doesn't know is a
+cgroup the hook lets go anywhere: deleting the wrong entry opens a hole,
+and refusing keeps it shut.
+
+The sidecar's entry had no owner. The reconcile wrote it straight from the
+runtime's answer, and the checkpoint only recorded each instance's own
+cgroup. Nothing noticed until a soak of the 0.4.0 train killed Bun with
+`SIGKILL` on a node running an app with a sidecar (#2693). Every start after
+that failed with
+
+```
+Error: cannot restore workload ownership: kernel source entries have no original ownership
+```
+
+and systemd restarted it 120 times in five minutes. The node's map held 13
+entries and the checkpoint 11 owners. One extra was
+`default/soak-kitchen/2-sidecar-helper`. The other was
+`/reliaburger/default`, the namespace's own cgroup, which a job's delegated
+runtime binds while it runs; that one has its own journal,
+`batch-namespaces.json`, and adoption already counted it. A graceful restart
+and `relish upgrade` hit the same wall, because neither touches the pinned
+maps: shutdown stops the workloads and leaves the policy, and an upgrade
+`execv`s the new binary over the same data directory.
+
+So the owner answers for its sidecars now. `EgressBinding` grew a field:
+
+```rust
+pub sidecar_cgroups: BTreeSet<u64>,
+```
+
+A `BTreeSet` rather than a `HashSet` because it serialises in order, so the
+same owners always write the same bytes. The rule for what goes in it is one
+small function:
+
+```rust
+pub(super) fn sidecar_cgroups_to_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+) -> BTreeSet<u64> {
+    recorded
+        .iter()
+        .copied()
+        .filter(|cgroup| published.contains(cgroup))
+        .chain(live.iter().copied())
+        .collect()
+}
+```
+
+Every live sidecar cgroup, plus every one recorded before whose entry the
+kernel may still hold. `reconcile_namespace_firewall` hands the live ones to
+`record_sidecar_sources`, which checkpoints the owner whenever that set
+changes and binds a sidecar's cgroup only once the checkpoint that names it
+has landed. A write still in flight at the turn's deadline leaves the
+sidecar unbound and the sync stale, and the next tick looks again, the same
+way an instance's start waits for its own owner (#1263). A sidecar that
+restarts gets a new cgroup, so for one sync the record holds both: the new
+one is written, the reconcile deletes the old one's entry, and the next sync
+drops it from the record. Whenever Bun dies, the record is a superset of
+what the kernel holds.
+
+Adoption counts the sidecars through `owned_sources`, and the check itself
+moved into `account_kernel_sources` so a portable test can drive it with
+node 3's numbers. Retirement goes the other way: `clear_egress` deletes the
+kernel state of the instance's cgroup and each of its sidecars', skipping
+any a co-tenant still owns, then records the owner `Retired` with an empty
+sidecar set. Retirement kills the sidecars before it clears the policy, so
+none runs unbound.
+
+The checkpoint's format changed, so its schema went from 2 to 3 and
+`CURRENT.state` in `src/compatibility.rs` from 78 to 79. A node with a
+schema 2 checkpoint refuses it; before 1.0 there's no migration, and the
+node starts from a fresh cluster.
+
+Three portable tests in `src/bun/egress_owners.rs` cover the accounting:
+`a_sidecars_kernel_source_is_accounted_for_by_its_instances_owner` builds
+node 3's owner, sidecar and namespace root, and shows the same map refused
+when the sidecar isn't recorded; `a_relaunched_sidecars_old_cgroup_stays_recorded_until_its_entry_is_gone`
+walks a restart; and a checkpoint round trip refuses a sidecar cgroup on an
+owner with no namespace. `a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries`,
+in `tests/ebpf.rs`, does it for real under `make test-linux`: it deploys an
+app with a sidecar, waits for the sidecar's entry, checks the checkpoint
+names it, aborts the agent with the maps still loaded, adopts with a fresh
+one, retires the app and checks the entry is gone.
+
+The same soak turned up a cost hiding in that loop. Notice what
+`reconcile_namespace_firewall` does for an instance: if the instance's egress
+owner is recorded, it takes the cgroup id from there and moves on. A sidecar
+has no owner of its own, so the loop asked the runtime every time, and on
+runc that question is `runc state`, run through the journalled command
+supervisor, which fsyncs `mutations/commands` before it runs anything. The
+sync runs every few seconds, and more often while anything changes. So
+every running sidecar cost a journal write and an fsync per sync, on a
+loop with a 500 ms turn budget (#2727). On the soak's three nodes it hit
+the full firewall-sync limit 320 times in an hour and a half:
+
+```
+sesame: source identity for sidecar default__soak-kitchen-1__sidecar-helper did not arrive within the turn; the next tick retries
+bun: agent loop turn took 500 ms in follow_up (consumer_sync/journal): ... firewall sync 491 ms
+```
+
+It never failed a run, because each turn stayed inside its budget, just. But
+it spent almost all of it, and the fsyncs were what a slower turn queued
+behind.
+
+A sidecar's cgroup doesn't change while it runs. It changes when the
+sidecar does: a restart, alone or with its app, creates a new container in
+a new cgroup. So the loop remembers it. `SidecarRun`, the agent's record of
+one sidecar, gained a field:
+
+```rust
+cgroup: Option<u64>,
+```
+
+and the sync goes through one method:
+
+```rust
+pub(super) async fn sidecar_cgroup(
+    &mut self,
+    sidecar: &InstanceId,
+) -> Result<Option<u64>, crate::grill::GrillError> {
+    if let Some(cgroup) = self.sidecars.cgroup_of(sidecar) {
+        return Ok(Some(cgroup));
+    }
+    let cgroup = self.supervisor.grill().workload_cgroup(sidecar).await?;
+    if let Some(cgroup) = cgroup {
+        self.sidecars.remember_cgroup(sidecar, cgroup);
+    }
+    Ok(cgroup)
+}
+```
+
+The first sync after a sidecar starts asks runc once; every later one reads
+the field. `None` isn't remembered, because it means the runtime has no
+cgroup yet, and the next sync should ask again.
+
+The hard part of any cache is forgetting at the right moment, and here the
+wrong moment matters. A stale id would bind the dead cgroup and leave the
+new one with no namespace entry, and a cgroup the connect hook doesn't know
+goes anywhere. So every place that changes a sidecar's runtime clears the
+field: `mark_exited` when the state sweep sees it exit, `begin_relaunch` and
+`finish_relaunch` around a restart alone, `started_with` when its app
+restarts with it, `cancel_relaunches` when its app stops or crashes, and
+`park` when the node gate refuses it. A new registration starts with
+nothing, and so does a restarted Bun, which reads each adopted sidecar's
+cgroup once on its first sync. `remember_cgroup` also refuses to store
+anything for a sidecar that's down, restarting or parked, so an answer can't
+outlive the runtime it described. The await in `sidecar_cgroup` holds
+`&mut self`, so nothing else on the loop can change the sidecar while runc
+answers. That's the borrow checker doing the locking for us: no other code
+can touch `self.sidecars` until the method returns.
+
+Nothing in the ownership from #2693 changes. The live set handed to
+`record_sidecar_sources` is the same set of ids it was before, just read
+from memory. A restarted sidecar's old cgroup leaves the live set when it
+exits, stays in the record until its entry is deleted, and the new one is
+recorded before its entry is written.
+
+The tests count runtime calls. `MockGrill` now counts its
+`workload_cgroup` reads per instance, and five portable tests in
+`src/bun/agent/tests/sidecars.rs` drive `sidecar_cgroup` on a deployed app:
+three syncs read a running sidecar's cgroup once; a sidecar with no cgroup
+yet is asked again; a sidecar restarted alone, and one restarted with its
+app, each get their new cgroup read exactly once more; and an adopted
+sidecar is read once after a Bun restart. A unit test on `Sidecars` walks
+every lifecycle change and checks each one forgets. Under `make test-linux`,
+`a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts` in
+`tests/ebpf.rs` runs the real sync on every tick: after the sidecar's entry
+lands, four seconds of ticks read nothing. Then the sidecar crashes and
+comes back in a new cgroup at the same path, and the test waits for the new
+id to replace the old one in `cgroup_namespace_map` and in the checkpoint,
+and checks the next ticks read nothing again. Before the fix it counted one
+read per tick.
 
 The requests, meanwhile, are simple arithmetic in `app_requests`, the one
 function placement, quotas and a node's own admission all call:
@@ -3638,7 +3818,7 @@ which image, how much memory. The first contract had no read for that
 
 The spec is also where secrets live, and the answer goes to any token whose
 scope covers the app. So the view redacts on the way out, the same way for
-everyone: every env value, plain or encrypted, in the app and in each init
+everyone: every secret-looking env value in the app and in each init
 container and sidecar; every inline config file; and anything the
 redaction rules recognise in a command, argument or script. A
 `PROVIDER[...]` reference stays, because it names where a secret lives, not
@@ -3646,15 +3826,19 @@ the secret. We considered showing plain values to admins and decided
 against it: one rule is easier to trust than a rule per role, and an admin
 who wants the values has the manifest.
 
-`EnvValue` makes the env rule short:
+At first "secret-looking" meant every env value, plain or encrypted. The
+agent benchmark showed that hid the `POOL_SIZE` an operator needs, so since
+#2857 a plain value is shown unless its name or its shape says secret
+(chapter 19 has the rule, and the `[security] spec_redaction = "all"`
+setting that restores the old one). The env loop asks one function and
+writes through the map:
 
 ```rust
 for (key, value) in env.iter_mut() {
-    if matches!(value, EnvValue::Provider(_)) {
-        continue;
+    if let Some(reason) = why_secret(key, value, mode) {
+        *value = EnvValue::Plain(REDACTED.to_string());
+        redactions.hide(format!("{prefix}.{key}"), reason);
     }
-    *value = EnvValue::Plain(REDACTED.to_string());
-    redacted.push(format!("{prefix}.{key}"));
 }
 ```
 
@@ -3671,9 +3855,9 @@ pass such secrets through env.
 `iter_mut` on a `BTreeMap` yields each key by shared reference and each
 value by mutable reference, so the loop rewrites values in place while the
 keys, which decide the map's order, stay untouchable. `*value = ...` writes
-through the reference, much as `*p = x` does in C. `matches!` is a `match`
-that answers `true` or `false`, for when you only need to know which
-variant you have.
+through the reference, much as `*p = x` does in C. `if let Some(reason) =
+...` runs its block only when the function found a reason, binding it for
+the block's use.
 
 A redacted view invites one mistake: a controller reads the spec, changes
 the image, and applies the whole thing back, writing the text `[redacted]`

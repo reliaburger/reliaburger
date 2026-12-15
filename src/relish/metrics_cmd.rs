@@ -5,6 +5,11 @@
 //! each: the latest value summed across instances for a gauge, the
 //! per-second rate for a counter, the mean observation for a histogram.
 //! With `--name` it shows one metric per instance, with a sparkline.
+//!
+//! Next to what the app exposes, the node's own per-instance series appear:
+//! CPU, memory and the CPU throttling counters, plus one derived line,
+//! [`series::CPU_THROTTLED_PERCENT`], computed here from two of those
+//! counters rather than stored.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -33,6 +38,9 @@ pub enum MetricType {
     Counter,
     /// `_bucket`, `_sum` and `_count` series; shown as the mean observation.
     Histogram,
+    /// One counter's rate as a percent of another's, derived at query time
+    /// (CPU throttling).
+    Ratio,
 }
 
 impl MetricType {
@@ -41,6 +49,7 @@ impl MetricType {
             MetricType::Gauge => "gauge",
             MetricType::Counter => "counter",
             MetricType::Histogram => "histogram",
+            MetricType::Ratio => "ratio",
         }
     }
 }
@@ -113,6 +122,40 @@ pub async fn metrics(
             _ => print_structured(&summaries, output),
         };
     };
+
+    if name == series::CPU_THROTTLED_PERCENT {
+        let throttled = client
+            .app_metrics_since(
+                app,
+                namespace,
+                Some(crate::mayo::collector::CPU_THROTTLED_PERIODS_METRIC),
+                start,
+                None,
+            )
+            .await?;
+        let periods = client
+            .app_metrics_since(
+                app,
+                namespace,
+                Some(crate::mayo::collector::CPU_PERIODS_METRIC),
+                start,
+                None,
+            )
+            .await?;
+        print_warnings(&throttled.warnings);
+        print_warnings(&periods.warnings);
+        let instances = throttled_instances(&throttled.data, &periods.data);
+        return match output {
+            OutputFormat::Human => {
+                print!(
+                    "{}",
+                    render_detail(namespace, app, name, since, MetricType::Ratio, &instances)
+                );
+                Ok(())
+            }
+            _ => print_structured(&instances, output),
+        };
+    }
 
     let result = client
         .app_metrics_since(app, namespace, Some(name), start, None)
@@ -267,8 +310,67 @@ pub fn summarise(rows: &[MetricsQueryRow]) -> Vec<MetricSummary> {
             value,
         });
     }
+    if let Some(throttled) = throttled_summary(&by_name) {
+        summaries.push(throttled);
+    }
     summaries.sort_by(|left, right| left.name.cmp(&right.name));
     summaries
+}
+
+/// The derived [`series::CPU_THROTTLED_PERCENT`] line: the app's throttled
+/// CFS periods as a percent of all its periods over the newest interval,
+/// added up across instances, or `None` without both counters.
+fn throttled_summary(by_name: &BTreeMap<&str, Vec<MetricsQueryRow>>) -> Option<MetricSummary> {
+    use crate::mayo::collector::{CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC};
+    let periods = series::per_instance(by_name.get(CPU_PERIODS_METRIC)?);
+    let throttled = series::per_instance(by_name.get(CPU_THROTTLED_PERIODS_METRIC)?);
+    let period_rate = sum_present(periods.iter().map(|s| last_rate(&s.points)));
+    let throttled_rate = sum_present(throttled.iter().map(|s| last_rate(&s.points)));
+    // No periods in the interval means nothing was throttled.
+    let value = throttled_rate.zip(period_rate).map(|(throttled, periods)| {
+        if periods > 0.0 {
+            throttled / periods * 100.0
+        } else {
+            0.0
+        }
+    });
+    Some(MetricSummary {
+        name: series::CPU_THROTTLED_PERCENT.to_string(),
+        kind: MetricType::Ratio,
+        series: periods.iter().map(|s| s.series_count).sum(),
+        instances: periods.len(),
+        value,
+    })
+}
+
+/// Per-instance lines for the throttled percent, from the throttled-period
+/// and period counters' rows.
+pub fn throttled_instances(
+    throttled_rows: &[MetricsQueryRow],
+    period_rows: &[MetricsQueryRow],
+) -> Vec<InstanceMetric> {
+    let throttled: BTreeMap<(String, Option<String>), InstanceSeries> =
+        series::per_instance(throttled_rows)
+            .into_iter()
+            .map(|s| (s.key(), s))
+            .collect();
+    series::per_instance(period_rows)
+        .into_iter()
+        .map(|periods| {
+            let percents = throttled
+                .get(&periods.key())
+                .map(|throttled| series::percent_rates(throttled, &periods))
+                .unwrap_or_default();
+            InstanceMetric {
+                latest: last_value(&percents),
+                rate: None,
+                trend: percents,
+                instance: periods.instance,
+                node: periods.node,
+                series: periods.series_count,
+            }
+        })
+        .collect()
 }
 
 /// Per-instance lines for a gauge or counter.
@@ -353,6 +455,11 @@ fn format_rate(rate: f64) -> String {
     }
 }
 
+/// A percentage, one decimal place.
+fn format_percent(value: f64) -> String {
+    format!("{value:.1}%")
+}
+
 /// A duration in seconds as µs, ms or s.
 fn format_seconds(seconds: f64) -> String {
     if seconds >= 1.0 {
@@ -382,6 +489,7 @@ fn format_summary_value(summary: &MetricSummary) -> String {
         MetricType::Gauge => format_number(value),
         MetricType::Counter => format!("{}/s", format_rate(value)),
         MetricType::Histogram => format!("mean {}", format_observation(&summary.name, value)),
+        MetricType::Ratio => format_percent(value),
     }
 }
 
@@ -436,11 +544,13 @@ pub fn render_detail(
     }
     let (latest_header, rate_header) = match kind {
         MetricType::Histogram => ("MEAN", "OBS/S"),
+        MetricType::Ratio => ("PERCENT", "RATE/S"),
         _ => ("LATEST", "RATE/S"),
     };
     let latest = |value: Option<f64>| match (value, kind) {
         (None, _) => "-".to_string(),
         (Some(value), MetricType::Histogram) => format_observation(name, value),
+        (Some(value), MetricType::Ratio) => format_percent(value),
         (Some(value), _) => format_number(value),
     };
     let rate = |value: Option<f64>| value.map_or_else(|| "-".to_string(), format_rate);
@@ -486,7 +596,8 @@ pub fn render_detail(
             sparkline(&values)
         );
     }
-    if instances.len() > 1 && kind != MetricType::Histogram {
+    // Means and percents don't add up across instances.
+    if instances.len() > 1 && !matches!(kind, MetricType::Histogram | MetricType::Ratio) {
         let _ = writeln!(
             output,
             "{:<instance_width$}  {:<node_width$}  {:>6}  {:>9}  {:>8}",
@@ -676,6 +787,85 @@ mod tests {
         let detail = instance_metrics(MetricType::Counter, &rows);
         let nodes: Vec<_> = detail.iter().map(|line| line.node.as_deref()).collect();
         assert_eq!(nodes, [Some("n1"), Some("n2"), Some("n3")]);
+    }
+
+    /// The collector's CFS counters for two instances over two ticks: web-0
+    /// throttled in 30 of 100 periods, web-1 in 10 of 100.
+    fn throttling_rows() -> Vec<MetricsQueryRow> {
+        let mut rows = Vec::new();
+        for (instance, throttled) in [("default__web-0", 30.0), ("default__web-1", 10.0)] {
+            for (at, step) in [(100, 0.0), (110, 1.0)] {
+                rows.push(row(
+                    at,
+                    "process_cpu_periods_total",
+                    instance,
+                    "",
+                    500.0 + 100.0 * step,
+                ));
+                rows.push(row(
+                    at,
+                    "process_cpu_throttled_periods_total",
+                    instance,
+                    "",
+                    50.0 + throttled * step,
+                ));
+                rows.push(row(
+                    at,
+                    "process_cpu_throttled_seconds_total",
+                    instance,
+                    "",
+                    2.0 + 0.5 * step,
+                ));
+            }
+        }
+        rows
+    }
+
+    /// #2847: the overview lists the stored counters and one derived line,
+    /// the share of all the app's periods that were throttled.
+    #[test]
+    fn the_overview_derives_the_throttled_percent_from_the_period_counters() {
+        let summaries = summarise(&throttling_rows());
+        let throttled = summaries
+            .iter()
+            .find(|s| s.name == series::CPU_THROTTLED_PERCENT)
+            .unwrap();
+        assert_eq!(throttled.kind, MetricType::Ratio);
+        assert_eq!(throttled.instances, 2);
+        assert_eq!(throttled.value, Some(20.0));
+        let seconds = summaries
+            .iter()
+            .find(|s| s.name == "process_cpu_throttled_seconds_total")
+            .unwrap();
+        assert_eq!(seconds.kind, MetricType::Counter);
+        // Each instance throttled half a second over ten: 0.05 s/s.
+        assert_eq!(seconds.value, Some(0.1));
+        insta::assert_snapshot!(render_overview("default", "web", "15m", &summaries));
+    }
+
+    #[test]
+    fn the_throttled_percent_by_name_shows_each_instance() {
+        let rows = throttling_rows();
+        let pick = |name: &str| -> Vec<MetricsQueryRow> {
+            rows.iter()
+                .filter(|row| row.metric_name == name)
+                .cloned()
+                .collect()
+        };
+        let instances = throttled_instances(
+            &pick("process_cpu_throttled_periods_total"),
+            &pick("process_cpu_periods_total"),
+        );
+        let latest: Vec<Option<f64>> = instances.iter().map(|i| i.latest).collect();
+        assert_eq!(latest, [Some(30.0), Some(10.0)]);
+        insta::assert_snapshot!(render_detail(
+            "default",
+            "web",
+            series::CPU_THROTTLED_PERCENT,
+            "15m",
+            MetricType::Ratio,
+            &instances
+        ));
     }
 
     #[test]

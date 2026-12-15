@@ -109,7 +109,9 @@ async fn scheduler_repairs_a_catalogue_replaced_after_its_last_publication() {
         shutdown.clone(),
     );
     let service = ServiceId::new("default", "api");
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
+    // A hang guard only (#2801): the repair takes a scheduler tick or two,
+    // and the quiet check below runs outside this bound.
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if council
                 .desired_state()
@@ -150,17 +152,25 @@ async fn scheduler_repairs_a_catalogue_replaced_after_its_last_publication() {
             }
             metrics.changed().await.unwrap();
         }
-        // Unchanged committed state must not produce a Raft write every tick.
-        let settled = metrics.borrow().last_applied;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!(metrics.borrow().last_applied, settled);
     })
     .await;
+    // Unchanged committed state must not produce a Raft write every tick.
+    // The quiet period runs outside the bound above, so a slow repair
+    // can't eat into it.
+    let quiet = match result {
+        Ok(()) => {
+            let settled = metrics.borrow().last_applied;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Some((settled, metrics.borrow().last_applied))
+        }
+        Err(_) => None,
+    };
     shutdown.cancel();
     council.shutdown().await.unwrap();
-    assert!(
-        result.is_ok(),
-        "scheduler trusted an obsolete publication cache"
+    let (settled, after) = quiet.expect("scheduler trusted an obsolete publication cache");
+    assert_eq!(
+        after, settled,
+        "unchanged committed state was written again"
     );
 }
 

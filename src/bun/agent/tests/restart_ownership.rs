@@ -10,6 +10,7 @@
 use super::commands::AgentCommand;
 use super::loop_harness::{calls_of, crash, replicated};
 use super::*;
+use crate::bun::loop_meter::LoopBranch;
 use crate::grill::mock::MockCall;
 
 const WEB_0: &str = "default__web-0";
@@ -122,21 +123,32 @@ async fn a_retirement_waits_for_a_restart_in_flight_and_then_wins() {
 
 /// Ticks keep coming while a restart's kill is slow. None of them may start
 /// a second restart of the same instance.
+///
+/// The kill is held at a barrier, and the stop confirmation outlasts any
+/// wait here, so the test waits for ticks to happen, not for time to pass
+/// (#2801): a retry after a confirmation timeout would be legitimate, and a
+/// loaded host used to reach the old 2 s one before its second tick.
 #[tokio::test]
 async fn a_slow_restart_is_never_started_twice() {
     let (mut agent, _tx, shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 1)).await);
+    agent.set_stop_confirmation_timeout(std::time::Duration::from_secs(300));
+    let meter = agent.loop_meter();
     grill.block_kills();
     let kills_before = calls_of(&grill, "kill");
     let task = tokio::spawn(async move { agent.run().await });
     crash(&grill);
-    tokio::time::timeout(std::time::Duration::from_secs(10), grill.wait_for_kills(1))
+    tokio::time::timeout(std::time::Duration::from_secs(30), grill.wait_for_kills(1))
         .await
         .expect("the crashed replica's restart never reached its kill");
-    // At least one more tick, inside the 2 s stop-confirmation timeout the
-    // test agent gives the kill (past it, the step fails and a retry is
-    // legitimate).
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let ticks = meter.finished_turns(LoopBranch::HealthTick);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while meter.finished_turns(LoopBranch::HealthTick) < ticks + 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no health tick ran while the kill was held");
     assert_eq!(
         calls_of(&grill, "kill") - kills_before,
         1,
@@ -221,7 +233,9 @@ async fn a_state_read_from_before_a_restart_leaves_the_replacement_alone() {
 /// The sweep reads in parallel, under one deadline: ten slow reads take
 /// about two batches, not ten reads one after another, and a read that
 /// hangs past the deadline comes back unknown instead of holding the sweep.
-#[tokio::test]
+/// The clock is paused, so the bounds measure the sweep's waits, not the
+/// host's load (#2801).
+#[tokio::test(start_paused = true)]
 async fn a_state_sweep_reads_in_parallel_under_one_deadline() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 10)).await);
@@ -229,7 +243,7 @@ async fn a_state_sweep_reads_in_parallel_under_one_deadline() {
     assert_eq!(reads.len(), 10);
 
     grill.set_call_delay(MockCall::State, Some(std::time::Duration::from_millis(200)));
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let sweep = state_sweep::sweep_states(
         grill.clone(),
         reads.clone(),
@@ -245,7 +259,7 @@ async fn a_state_sweep_reads_in_parallel_under_one_deadline() {
     );
 
     grill.set_call_delay(MockCall::State, Some(std::time::Duration::from_secs(30)));
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let sweep =
         state_sweep::sweep_states(grill.clone(), reads, state_sweep::UnfinishedReads::new()).await;
     assert!(started.elapsed() < state_sweep::STATE_SWEEP_DEADLINE * 2);
@@ -456,4 +470,253 @@ async fn a_never_healthy_instance_is_stopped_before_it_is_failed() {
         ContainerState::Failed
     );
     assert_eq!(recorded_rules(&*events.read().await).len(), 1);
+}
+
+/// #2756: a replica whose workload identity the leader couldn't sign (the
+/// leader was restarting in an upgrade walk) runs an app that waits for its
+/// certificate before it serves its health check. When the startup grace
+/// runs out it is stopped and restarted under its restart policy, not
+/// marked Failed: the identity, not the probe, is what's missing. It used
+/// to go Failed with 0 restarts, and nothing revisited it, so its app ran
+/// one replica short for good.
+#[tokio::test]
+async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() {
+    // The leader hangs up on every CSR.
+    let mut agent = super::follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    let grill = agent.supervisor.grill().clone();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, super::config_with_health()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = InstanceId(WEB_0.into());
+    let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .identity
+            .is_none()
+    );
+
+    while agent.supervisor.get_instance(&id).unwrap().state == ContainerState::HealthWait {
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(crate::bun::health::HealthStatus::ConnectionRefused),
+            )
+            .await;
+    }
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Stopping
+    );
+
+    let before = grill.calls().len();
+    agent.drive_pending_restarts_to_completion().await;
+    assert!(
+        calls_on(&grill, &id, before).contains(&"kill".to_string()),
+        "the never-healthy process was left running"
+    );
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_ne!(
+        instance.state,
+        ContainerState::Failed,
+        "a replica without its identity was given up"
+    );
+    assert_eq!(instance.restart_count, 1, "the replica wasn't restarted");
+    assert_eq!(
+        recorded_rules(&*events.read().await),
+        vec!["restart.identity_missing".to_string()]
+    );
+    // The probe evidence tells a signer outage from a wrong probe.
+    let recorded = events.read().await.recent(1, None, None);
+    let details = &recorded[0].details;
+    assert_eq!(
+        details["consecutive_failures"],
+        crate::bun::health::STARTUP_FAILURE_LIMIT.to_string()
+    );
+    assert!(details["probe"].contains("/healthz"), "{details:?}");
+    assert!(details.contains_key("interval_seconds"), "{details:?}");
+    assert_eq!(details["attempt"], "1");
+    assert_eq!(
+        instance.state,
+        ContainerState::HealthWait,
+        "the restarted replica waits for its own first healthy probe"
+    );
+
+    // The leader is back. In the rehearsal only a Bun restart cleared the
+    // Failed replica; here the same agent recovers it: the retry tick asks
+    // for the identity while the replica waits, the leader signs, and the
+    // app's first healthy probe makes it Running.
+    agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
+    agent.check_identity_rotation(None);
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "the restarted replica's identity wasn't retried"
+    );
+    agent.abandon_identity_signings();
+    land_signed_identity(&mut agent, volumes.path(), &id).await;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .identity
+            .is_some()
+    );
+
+    let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
+    for _ in 0..10 {
+        if agent.supervisor.get_instance(&id).unwrap().state != ContainerState::HealthWait {
+            break;
+        }
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(crate::bun::health::HealthStatus::Healthy),
+            )
+            .await;
+    }
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Running,
+        "the replica didn't recover without a Bun restart"
+    );
+}
+
+/// A replica that had its identity and still never passed its startup
+/// probe is failed as before: its probe, not the signer, is at fault.
+#[tokio::test]
+async fn a_replica_never_healthy_with_its_identity_is_still_failed() {
+    let mut agent = super::follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, super::config_with_health()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = InstanceId(WEB_0.into());
+    let identity = super::write_test_identity(volumes.path(), &id.0);
+    agent.supervisor.get_instance_mut(&id).unwrap().identity = Some(identity);
+    let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
+
+    while agent.supervisor.get_instance(&id).unwrap().state == ContainerState::HealthWait {
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(crate::bun::health::HealthStatus::ConnectionRefused),
+            )
+            .await;
+    }
+    agent.drive_pending_restarts_to_completion().await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Failed);
+    assert_eq!(instance.restart_count, 0);
+}
+
+/// Have the leader's signature for `id`'s identity land, as a signing task
+/// that finished, and write it to the instance's mount.
+async fn land_signed_identity(
+    agent: &mut BunAgent<MockGrill>,
+    volumes: &std::path::Path,
+    id: &InstanceId,
+) {
+    let issued = super::write_test_identity(volumes, "scratch");
+    let result = super::identity_signing::SignedIdentity::for_test(
+        issued.spiffe_uri.clone(),
+        issued.private_key_der.clone(),
+        Ok(crate::cluster::workload_identity::SignedWorkload {
+            cert_der: issued.certificate_der.clone(),
+            workload_ca_cert_der: vec![1],
+            root_ca_cert_der: vec![2],
+            ca_bundle_der: vec![vec![1], vec![2]],
+            jwt_token: Some("jwt".into()),
+            api_jwt_token: Some("api-jwt".into()),
+        }),
+    );
+    let task = agent
+        .identity_signing_tasks
+        .spawn(async move { result })
+        .id();
+    agent.identity_signings.insert(
+        task,
+        super::identity_signing::IdentitySigning::for_test(id.clone()),
+    );
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+}
+
+/// Feed `count` probe results of `status` to `id`.
+async fn probe(
+    agent: &mut BunAgent<MockGrill>,
+    id: &InstanceId,
+    status: crate::bun::health::HealthStatus,
+    count: u32,
+) {
+    let created_at = agent.supervisor.get_instance(id).unwrap().created_at;
+    for _ in 0..count {
+        agent
+            .complete_health_probe(id.clone(), created_at, Ok(status))
+            .await;
+    }
+}
+
+/// #2756 review: the identity lands just before the startup grace runs
+/// out (the leader came back late), and the app needs a few more seconds
+/// to open its health port, so the next probes are still refused. The
+/// instance has its identity by then, so it used to count those probes
+/// against the old grace and go Failed, the end state #2756 was about. An
+/// identity that first lands on an instance still waiting for its first
+/// healthy probe gives it a fresh grace.
+#[tokio::test]
+async fn an_identity_landing_late_in_the_grace_gives_a_fresh_grace() {
+    use crate::bun::health::HealthStatus;
+    let mut agent = super::follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, super::config_with_health()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = InstanceId(WEB_0.into());
+    let limit = crate::bun::health::STARTUP_FAILURE_LIMIT;
+
+    probe(&mut agent, &id, HealthStatus::ConnectionRefused, limit - 2).await;
+    land_signed_identity(&mut agent, volumes.path(), &id).await;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .identity
+            .is_some()
+    );
+
+    // The app is still opening its port.
+    probe(&mut agent, &id, HealthStatus::ConnectionRefused, 3).await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait,
+        "a late identity's first refused probes used up the old grace"
+    );
+
+    probe(&mut agent, &id, HealthStatus::Healthy, 3).await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Running,
+        "the replica whose identity landed late was given up"
+    );
 }

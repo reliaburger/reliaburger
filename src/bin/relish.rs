@@ -518,8 +518,9 @@ struct FaultNodePressureArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -544,8 +545,9 @@ struct FaultNodeKillArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -567,8 +569,9 @@ struct FaultNodeDrainArgs {
     /// Allow targeting the cluster leader.
     #[arg(long)]
     include_leader: bool,
-    /// A human reason recorded alongside the fault.
-    #[arg(long)]
+    /// Why you're injecting the fault, shown by `relish fault list` and kept
+    /// in the audit record (at most 256 characters).
+    #[arg(long, value_parser = reliaburger::relish::fault::parse_reason)]
     reason: Option<String>,
     /// Override the node-percentage safety rail.
     #[arg(long)]
@@ -708,10 +711,11 @@ enum Command {
     /// in memory; its migration report goes to stderr.
     #[command(group(clap::ArgGroup::new("manifest").required(true)))]
     Apply {
-        /// Manifest path or https:// URL.
+        /// Manifest path, https:// URL, or `-` for standard input.
         #[arg(group = "manifest", value_name = "PATH_OR_URL")]
         path: Option<String>,
-        /// Manifest path or https:// URL (the kubectl spelling).
+        /// Manifest path, https:// URL, or `-` for standard input (the
+        /// kubectl spelling).
         #[arg(
             short = 'f',
             long = "file",
@@ -751,6 +755,10 @@ enum Command {
         /// without it.
         #[arg(long)]
         check: bool,
+        /// Count only this namespace's apps, as `relish apps --namespace`
+        /// lists them.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
     /// List apps with their state, problems first; with NAME, that app's
     /// instances.
@@ -758,7 +766,7 @@ enum Command {
         /// List this app's instances instead.
         name: Option<String>,
         /// Only apps in this namespace.
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         namespace: Option<String>,
         /// Only apps that aren't running and ready.
         #[arg(long)]
@@ -769,6 +777,11 @@ enum Command {
         /// List every instance of every app, one row each.
         #[arg(long, conflicts_with = "name")]
         instances: bool,
+        /// Show NAME's spec as the cluster runs it, instead of its
+        /// instances: plain configuration values are shown; secret values
+        /// (by name or shape) read `[redacted]`. A read-only token may.
+        #[arg(long, requires = "name", conflicts_with_all = ["unhealthy", "node"])]
+        spec: bool,
     },
     /// Stream logs from an app or job.
     Logs(Box<LogsOptions>),
@@ -795,7 +808,7 @@ enum Command {
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU and memory.
+    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///
@@ -803,18 +816,83 @@ enum Command {
     /// a counter's rate, a histogram's mean. With --name, one line per
     /// instance with a sparkline.
     Metrics(Box<MetricsOptions>),
-    /// Run a command once inside a running instance and exit with its exit
-    /// code. Not interactive: no stdin and no terminal.
+    /// Run a command inside a running instance, streaming its output, and
+    /// exit with its exit code. `-it` gives it your terminal:
+    /// `relish exec -it web -- sh` is a shell.
+    ///
+    /// For example, `relish exec web -- ls -l /data` lists a directory in
+    /// an instance of web. relish's own flags go before the app name;
+    /// after it, `--` starts the command, and everything from there on is
+    /// the command's. Leave `--` out and the command still starts at its
+    /// first word, but relish reads a flag before that word as its own.
+    ///
+    /// Without --instance, relish picks a running instance on the node
+    /// you're connected to, or else on the lowest-named node that runs
+    /// one, so the app can be on any node. It takes a Deployer token, with
+    /// `exec` permission on the app if the token has a permission block.
+    ///
+    /// relish exits with the command's own exit code, 130 when Ctrl-C ends
+    /// a session without -t, and 1 when it can't run the command at all,
+    /// with an `error:` line. A command that isn't there also exits 1.
+    ///
+    /// With `-o json` the command runs once, without stdin or a terminal,
+    /// for at most five minutes, and its output (up to 1 MiB) comes back
+    /// when it exits, in the agent envelope: `ok` is true when it ran,
+    /// whatever its exit code, and false, with `error.code` and an exit of
+    /// 2 to 5, when relish couldn't run it. `-i` and `-t` don't go with
+    /// `-o json`. `relish manual deploy-an-app` has the rest.
+    ///
+    /// To read an app's configuration without exec, use
+    /// `relish apps NAME --spec` or `relish agent spec NAME`.
     Exec {
+        /// Send your stdin to the command.
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// Give the command a terminal; your own goes into raw mode, so
+        /// Ctrl-C and Ctrl-D reach the command. Needs stdin to be a terminal.
+        #[arg(short = 't', long)]
+        tty: bool,
+        /// Run in this instance instead of any running one: its full id
+        /// (`default__web-1`, as `relish apps APP` lists them), `web-1`, or
+        /// just `1`.
+        #[arg(long)]
+        instance: Option<String>,
         /// App name.
         app: String,
         /// Namespace the app lives in (as derived by `compile` from its
         /// directory). Defaults to "default".
         #[arg(long, default_value = "default")]
         namespace: String,
-        /// Command to run.
-        #[arg(trailing_var_arg = true)]
+        /// The command to run and its arguments, after `--`.
+        #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
+    },
+    /// Forward a local port to a port of one running instance, tunnelled
+    /// over the API connection. TCP only; it runs until Ctrl-C, or until
+    /// the instance stops or is replaced.
+    ///
+    /// For example, `relish port-forward shop/api 8080:80` makes
+    /// localhost:8080 reach port 80 of an api instance in namespace shop.
+    /// It takes a Deployer token with `exec` permission on the app. A host
+    /// app (`exec` or `script`) forwards only its own `port`, so an app
+    /// that declares none can't be forwarded. `relish manual networking`
+    /// has the rest.
+    #[command(name = "port-forward")]
+    PortForward {
+        /// `<namespace>/<app>[:instance]`. The instance is its id, its id
+        /// without the namespace (`web-1`) or its ordinal (`1`); without one,
+        /// the lowest-named running instance. Without a namespace, relish
+        /// looks in --namespace, which is `default` unless you set it.
+        target: String,
+        /// `<local>:<remote>`, `<port>` for the same port on both ends, or
+        /// `:<remote>` for any free local port.
+        ports: String,
+        /// Namespace for a target that doesn't name one.
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Local address to listen on.
+        #[arg(long, default_value = "127.0.0.1")]
+        address: std::net::IpAddr,
     },
     /// Show every instance of an app across the cluster, with its node.
     Inspect {
@@ -857,6 +935,11 @@ enum Command {
         /// it, someone else's lease refuses the change, naming them.
         #[arg(long)]
         break_lease: bool,
+    },
+    /// Change one of an app's settings without a manifest, as a deploy.
+    Set {
+        #[command(subcommand)]
+        action: SetAction,
     },
     /// Remove an app from the cluster; each node then stops its instances.
     Delete {
@@ -1014,10 +1097,18 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Convert Kubernetes YAML manifests to Reliaburger TOML.
+    /// Convert Kubernetes YAML manifests or a Compose file to Reliaburger TOML.
+    ///
+    /// The TOML goes to stdout and the report (what converted, what it
+    /// approximated, what it dropped) to stderr: `relish import -f
+    /// compose.yaml > stack.toml`, read the report, then `relish apply
+    /// stack.toml`. `relish apply` doesn't read a Compose file itself.
+    ///
+    /// To move a Reliaburger cluster's configuration to another cluster, see
+    /// `relish cluster export` instead.
     #[cfg(feature = "kubernetes")]
     Import {
-        /// Kubernetes YAML files to import.
+        /// Kubernetes YAML files, or one Compose file, to import.
         #[arg(short = 'f', long = "file", required = true)]
         files: Vec<PathBuf>,
         /// Exit non-zero if anything is approximated or dropped.
@@ -1153,7 +1244,8 @@ enum Command {
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Create a cluster of bare-metal appliances (`relish manual appliance`).
+    /// Create a cluster of bare-metal appliances (`relish manual appliance`),
+    /// or export a cluster's configuration and import it into another.
     Cluster {
         #[command(subcommand)]
         action: ClusterAction,
@@ -1620,6 +1712,40 @@ enum ClusterAction {
         /// Each machine as MAC@IP, node 1 first.
         #[arg(required = true, value_parser = parse_machine)]
         machines: Vec<(String, std::net::IpAddr)>,
+    },
+    /// Write the cluster's apps, scheduled jobs, namespaces, permissions
+    /// and policies as `relish apply` TOML, to carry them to a fresh
+    /// cluster. Changes nothing on the cluster, and says what it left out.
+    ///
+    /// It needs an Admin token for the whole cluster, and a cluster: a
+    /// standalone node has nothing to export. To carry secrets, make a key
+    /// once with `relish secret keygen --out export.key` and pass the
+    /// public key it prints: `relish cluster export prod-export --seal-to
+    /// age1…`. Then, against the new cluster, run `relish cluster import
+    /// prod-export --key export.key`. `relish manual operations` has the
+    /// whole walk.
+    Export {
+        /// Directory to write; it must be empty or not exist yet.
+        directory: PathBuf,
+        /// Seal secrets to this age public key (from `relish secret
+        /// keygen`); without it, secrets are left out.
+        #[arg(long, value_name = "PUBLIC_KEY")]
+        seal_to: Option<String>,
+    },
+    /// Apply a `relish cluster export` directory to this cluster.
+    ///
+    /// It applies to whichever cluster this relish talks to, so check
+    /// `relish status` names the new one first. It takes a token that may
+    /// apply everything in the export (an Admin token on a new cluster).
+    /// `--key` opens sealed secrets and seals each to the new cluster's key;
+    /// a missing or wrong key is refused before anything is applied.
+    /// Running it again is safe, though apps with secrets roll again.
+    Import {
+        /// The directory `relish cluster export` wrote.
+        directory: PathBuf,
+        /// The private key the export's secrets are sealed to.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
     },
 }
 
@@ -2148,6 +2274,42 @@ enum PolicyRoleArg {
 }
 
 #[derive(Subcommand)]
+enum SetAction {
+    /// Set or unset an app's environment variables. It's a deploy like any
+    /// other: the cluster changes the app's stored spec and rolls it out,
+    /// and `relish history` and the audit log show it. It lasts until the
+    /// app's file is applied again, which puts back the file's env. Output
+    /// names the keys, never their values.
+    Env {
+        /// App name.
+        app: String,
+        /// Keys to add or change, as KEY=VALUE. A value of `ENC[AGE:...]`
+        /// (from `relish secret encrypt`) stays encrypted. A plain value
+        /// shows in the process list and shell history, so encrypt secrets.
+        #[arg(
+            value_name = "KEY=VALUE",
+            value_parser = commands::parse_env_assignment,
+            required_unless_present = "unset"
+        )]
+        assignments: Vec<(String, String)>,
+        /// A key to remove; repeat it for more.
+        #[arg(long, value_name = "KEY")]
+        unset: Vec<String>,
+        /// Namespace the app lives in. Defaults to "default".
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        /// Change an app GitOps manages. The next sync puts back the
+        /// repository's env.
+        #[arg(long)]
+        force: bool,
+        /// Break any agent lease on the app in your way (audited); without
+        /// it, someone else's lease refuses the change, naming them.
+        #[arg(long)]
+        break_lease: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SecretAction {
     /// Print the cluster's age public key (for `relish secret encrypt`).
     ///
@@ -2179,6 +2341,15 @@ enum SecretAction {
         /// Read the value from this file instead.
         #[arg(long, conflicts_with = "value")]
         value_file: Option<PathBuf>,
+    },
+    /// Write a new age key pair for `relish cluster export --seal-to`.
+    ///
+    /// The private key goes to the file, readable by you only; the public
+    /// key is printed. `age-keygen` writes the same format.
+    Keygen {
+        /// File for the private key; it must not exist yet.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Rotate the secret encryption key (start or finalise).
     ///
@@ -2593,21 +2764,26 @@ enum FaultAction {
     NodePressure(Box<FaultNodePressureArgs>),
     /// List all active faults.
     List,
-    /// Clear faults — all, by numeric id, or by service name.
+    /// Clear faults: every one your token may clear, one by id (on every
+    /// node it's on), or a service's. Says what it cleared.
     Clear {
-        /// Fault id or service name to clear (omit to clear all).
+        /// Fault id or service name to clear. Omit it to clear every
+        /// fault your token may clear: all of them unscoped, only its own
+        /// scoped. Node faults are cleared only by id.
         target: Option<String>,
-        /// Namespace of the service to clear. Omit to clear the service in
-        /// every namespace (needs an unscoped token); name a namespace to
-        /// clear only that tenant's faults.
-        #[arg(long, requires = "target")]
+        /// Namespace to clear in. With a service, omit it to clear the
+        /// service in every namespace (needs an unscoped token). With no
+        /// target, it clears only that namespace's faults.
+        #[arg(short = 'n', long)]
         namespace: Option<String>,
-        /// Node which owns a node-level fault id.
-        #[arg(long, requires = "target")]
+        /// Clear only on this node. With a fault id, the node holding it,
+        /// when the same id is on two nodes.
+        #[arg(long)]
         node: Option<String>,
-        /// Confirm that reversing a node-level fault is intentional.
-        #[arg(long, requires = "node")]
-        acknowledge: bool,
+        /// Confirm the clear. A clear never prompts, so this is accepted
+        /// and changes nothing; `--acknowledge` is the same flag.
+        #[arg(long, short = 'y', visible_alias = "acknowledge")]
+        yes: bool,
     },
     /// Run a scripted chaos scenario from a TOML file.
     #[command(visible_alias = "run")]
@@ -2692,11 +2868,16 @@ async fn main() -> ExitCode {
             Ok(source) if rerun_jobs => commands::rerun_jobs(&source, cli.output).await,
             Ok(source) => commands::apply(&source, cli.output, dry_run, break_lease).await,
         },
-        Command::Status { quick, check } => {
+        Command::Status {
+            quick,
+            check,
+            ref namespace,
+        } => {
             use reliaburger::relish::status_cmd;
             let outcome = status_cmd::run(status_cmd::StatusArgs {
                 quick,
                 check,
+                namespace: namespace.clone(),
                 output: cli.output,
             })
             .await;
@@ -2716,6 +2897,7 @@ async fn main() -> ExitCode {
             unhealthy,
             ref node,
             instances,
+            spec,
         } => {
             reliaburger::relish::apps_cmd::run(
                 reliaburger::relish::apps_cmd::AppsArgs {
@@ -2724,6 +2906,7 @@ async fn main() -> ExitCode {
                     unhealthy,
                     node: node.clone(),
                     instances,
+                    spec,
                 },
                 cli.output,
             )
@@ -2789,10 +2972,35 @@ async fn main() -> ExitCode {
             .await
         }
         Command::Exec {
+            interactive,
+            tty,
+            ref instance,
             ref app,
             ref command,
             ref namespace,
-        } => return finish_outcome(commands::exec(app, command, namespace, cli.output).await),
+        } => {
+            let options = commands::ExecOptions {
+                stdin: interactive,
+                tty,
+                instance: instance.clone(),
+            };
+            return finish_outcome(
+                commands::exec(app, command, namespace, &options, cli.output).await,
+            );
+        }
+        Command::PortForward {
+            ref target,
+            ref ports,
+            ref namespace,
+            address,
+        } => {
+            return finish_outcome(
+                reliaburger::relish::port_forward::port_forward(
+                    target, ports, address, namespace, cli.output,
+                )
+                .await,
+            );
+        }
         Command::Inspect { ref name } => commands::inspect(name, cli.output).await,
         Command::Stop {
             ref app,
@@ -2817,6 +3025,26 @@ async fn main() -> ExitCode {
                 cli.output,
             )
             .await
+        }
+        Command::Set {
+            action:
+                SetAction::Env {
+                    ref app,
+                    ref assignments,
+                    ref unset,
+                    ref namespace,
+                    force,
+                    break_lease,
+                },
+        } => {
+            let change = commands::EnvChange {
+                app: app.clone(),
+                namespace: namespace.clone(),
+                set: assignments.clone(),
+                unset: unset.clone(),
+                force,
+            };
+            commands::set_env(&change, break_lease, cli.output).await
         }
         Command::Delete {
             ref app,
@@ -3219,13 +3447,13 @@ async fn main() -> ExitCode {
                 target,
                 namespace,
                 node,
-                acknowledge,
+                yes,
             } => {
                 reliaburger::relish::fault::clear(
                     target.clone(),
                     namespace.as_deref(),
                     node.as_deref(),
-                    *acknowledge,
+                    *yes,
                     cli.output,
                 )
                 .await
@@ -3272,7 +3500,9 @@ async fn main() -> ExitCode {
         } => commands::diff(path_a, path_b.as_deref(), cli.output),
         Command::Fmt { ref path, check } => commands::fmt(path, check, cli.output),
         #[cfg(feature = "kubernetes")]
-        Command::Import { ref files, strict } => commands::import_k8s(files, strict, cli.output),
+        Command::Import { ref files, strict } => {
+            commands::import_manifests(files, strict, cli.output)
+        }
         #[cfg(feature = "kubernetes")]
         Command::Export { ref file, strict } => commands::export_k8s(file, strict, cli.output),
         Command::Images { action: None } => commands::images(cli.output).await,
@@ -3397,6 +3627,9 @@ async fn main() -> ExitCode {
                 finalize,
                 namespace,
             } => commands::secret_rotate(*finalize, namespace.as_deref(), cli.output).await,
+            SecretAction::Keygen { out } => reliaburger::relish::cluster_export::keygen(out)
+                .map_err(Into::into)
+                .and_then(|report| reliaburger::relish::output::print_output(&report, cli.output)),
         },
         Command::Gitops { action } => match &action {
             GitopsAction::Status => commands::gitops_status(cli.output).await,
@@ -3644,6 +3877,32 @@ async fn main() -> ExitCode {
                 cli.output,
             ),
         },
+        Command::Cluster {
+            action: ClusterAction::Export { directory, seal_to },
+        } => {
+            let client = reliaburger::relish::client::BunClient::default_local();
+            match reliaburger::relish::cluster_export::export(
+                &client,
+                &directory,
+                seal_to.as_deref(),
+            )
+            .await
+            {
+                Ok(report) => reliaburger::relish::output::print_output(&report, cli.output),
+                Err(error) => Err(error),
+            }
+        }
+        Command::Cluster {
+            action: ClusterAction::Import { directory, key },
+        } => {
+            let client = reliaburger::relish::client::BunClient::default_local();
+            match reliaburger::relish::cluster_export::import(&client, &directory, key.as_deref())
+                .await
+            {
+                Ok(report) => reliaburger::relish::output::print_output(&report, cli.output),
+                Err(error) => Err(error),
+            }
+        }
         Command::Image { action } => match action {
             ImageAction::Download {
                 arches,
@@ -4414,8 +4673,10 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::LogsExport { .. }
         | Command::LogsSearch { .. }
         | Command::Exec { .. }
+        | Command::PortForward { .. }
         | Command::Stop { .. }
         | Command::Scale { .. }
+        | Command::Set { .. }
         | Command::Delete { .. }
         | Command::Release { .. }
         | Command::Init(_)
@@ -4568,8 +4829,12 @@ mod tests {
         "proposal",
         "undo",
         "exec",
+        // Changes nothing, but opens a way into an instance with exec's
+        // authority, so an unknown command must never be answered with it.
+        "port-forward",
         "stop",
         "scale",
+        "set",
         "delete",
         "release",
         "init",
@@ -4613,8 +4878,9 @@ mod tests {
         "os",
     ];
 
-    /// `deploys` is closest to `deploy`, a write. (`apps` was, before it became
-    /// a command of its own, #1093.)
+    /// `deploys` is closest to `deploy`, a write, and `depoly` to `deploy`
+    /// too. (`apps` was, before it became a command of its own, #1093.)
+    /// `deploys` now gets the read-only command for what it meant (#2828).
     #[test]
     fn a_word_closest_to_a_write_never_suggests_a_mutating_command() {
         for line in ["deploys", "deploys show", "-o json deploys"] {
@@ -4622,11 +4888,54 @@ mod tests {
             for mutating in MUTATING {
                 assert!(!text.contains(&format!("'{mutating}'")), "{line}: {text}");
             }
+            assert!(text.contains("`relish timeline`"), "{line}: {text}");
+            assert_eq!(
+                lead.as_deref(),
+                Some("did you mean relish timeline (what changed, deploys included)?")
+            );
+        }
+        let (text, lead) = answer_unknown("depoly");
+        assert!(!text.contains("'deploy'"), "{text}");
+        assert_eq!(lead.as_deref(), Some("start with relish status;"));
+    }
+
+    /// The commands a small model invented in the agent benchmark (#1679)
+    /// each get the exact command that does what it meant (#2828). clap
+    /// sent `faults` to `audit` and `versions` to `verify`.
+    #[test]
+    fn a_guessed_command_gets_the_exact_command() {
+        for (line, run) in [
+            (
+                "get app reports -n default -o yaml",
+                "relish agent spec reports",
+            ),
+            ("get app web", "relish agent spec web"),
+            ("app show billing", "relish apps billing"),
+            ("node gym-1", "relish nodes"),
+            ("versions", "relish nodes"),
+            ("faults", "relish fault list"),
+            (
+                "explain --placement ledger",
+                "relish agent explain --placement ledger",
+            ),
+            ("explain node-dead", "relish agent explain node-dead"),
+            ("agent apps", "relish apps -o json"),
+            ("agent apps web", "relish apps web -o json"),
+            ("agent nodes", "relish nodes -o json"),
+            ("agent status", "relish agent context"),
+            ("agent deploys web", "relish agent timeline --app web"),
+        ] {
+            let (text, lead) = answer_unknown(line);
+            let lead = lead.unwrap_or_else(|| panic!("{line}: {text}"));
             assert!(
-                text.contains("`relish status` is the place to start"),
+                lead.starts_with(&format!("did you mean {run} (")),
+                "{line}: {lead}"
+            );
+            assert!(text.contains(&format!("`{run}`")), "{line}: {text}");
+            assert!(
+                !text.contains("'audit'") && !text.contains("'verify'"),
                 "{line}: {text}"
             );
-            assert_eq!(lead.as_deref(), Some("start with relish status;"));
         }
     }
 
@@ -4654,7 +4963,10 @@ mod tests {
     fn an_unknown_agent_command_gets_a_usage_envelope_with_a_read_only_hint() {
         use reliaburger::relish::agent::usage_failure;
         for (line, lead) in [
-            ("agent apps", "start with relish agent context;"),
+            (
+                "agent apps",
+                "did you mean relish apps -o json (every app)?",
+            ),
             ("agent contxt", "did you mean relish agent context?"),
             ("-o json agent contxt", "did you mean relish agent context?"),
             ("agent reprt", "start with relish agent context;"),
@@ -5952,8 +6264,32 @@ mod tests {
             cli.command,
             Command::Status {
                 quick: false,
-                check: false
+                check: false,
+                namespace: None,
             }
+        ));
+    }
+
+    /// #2878: `status` takes `-n/--namespace`, as `apps` does.
+    #[test]
+    fn status_and_apps_take_a_namespace_with_n() {
+        for args in [
+            &["relish", "status", "-n", "shop"][..],
+            &["relish", "status", "--namespace", "shop"],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(
+                matches!(
+                    cli.command,
+                    Command::Status { namespace: Some(ref namespace), .. } if namespace == "shop"
+                ),
+                "{args:?}"
+            );
+        }
+        let cli = parse(&["relish", "apps", "-n", "shop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Apps { namespace: Some(ref namespace), .. } if namespace == "shop"
         ));
     }
 
@@ -6005,6 +6341,73 @@ mod tests {
         assert!(parse(&["relish", "scale", "web"]).is_err());
     }
 
+    /// #2858: `relish set env` takes KEY=VALUE pairs, `--unset` keys, or
+    /// both, and refuses a command that names neither or a pair with no
+    /// `=`.
+    #[test]
+    fn set_env_takes_pairs_and_unsets() {
+        let cli = parse(&[
+            "relish",
+            "set",
+            "env",
+            "web",
+            "POOL_SIZE=12",
+            "URL=a=b",
+            "--unset",
+            "DEBUG",
+            "--namespace",
+            "shop",
+        ])
+        .unwrap();
+        let Command::Set {
+            action:
+                SetAction::Env {
+                    app,
+                    assignments,
+                    unset,
+                    namespace,
+                    force: false,
+                    break_lease: false,
+                },
+        } = cli.command
+        else {
+            panic!("not set env");
+        };
+        assert_eq!(app, "web");
+        assert_eq!(namespace, "shop");
+        assert_eq!(
+            assignments,
+            [
+                ("POOL_SIZE".to_string(), "12".to_string()),
+                ("URL".to_string(), "a=b".to_string())
+            ]
+        );
+        assert_eq!(unset, ["DEBUG"]);
+        assert!(parse(&["relish", "set", "env", "web", "--unset", "DEBUG"]).is_ok());
+        assert!(parse(&["relish", "set", "env", "web"]).is_err());
+        assert!(parse(&["relish", "set", "env", "web", "POOL_SIZE"]).is_err());
+        let cli = parse(&[
+            "relish",
+            "set",
+            "env",
+            "web",
+            "A=1",
+            "--force",
+            "--break-lease",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set {
+                action: SetAction::Env {
+                    force: true,
+                    break_lease: true,
+                    ..
+                }
+            }
+        ));
+    }
+
     /// #693: `--force` deletes or rolls back an app that GitOps manages.
     #[test]
     fn delete_and_rollback_take_force() {
@@ -6042,6 +6445,60 @@ mod tests {
         );
         let cli = parse(&["relish", "exec", "web", "--namespace", "team-a", "sh"]).unwrap();
         assert!(matches!(cli.command, Command::Exec { namespace, .. } if namespace == "team-a"));
+    }
+
+    #[test]
+    fn exec_flags_parse_like_docker() {
+        let cli = parse(&["relish", "exec", "-it", "web", "--", "sh"]).unwrap();
+        match cli.command {
+            Command::Exec {
+                interactive,
+                tty,
+                instance,
+                app,
+                command,
+                ..
+            } => {
+                assert!(interactive && tty);
+                assert_eq!(instance, None);
+                assert_eq!(app, "web");
+                assert_eq!(command, vec!["sh"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
+        let cli = parse(&[
+            "relish",
+            "exec",
+            "-i",
+            "--instance",
+            "default__web-1",
+            "web",
+            "cat",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Exec {
+                interactive,
+                tty,
+                instance,
+                command,
+                ..
+            } => {
+                assert!(interactive && !tty);
+                assert_eq!(instance.as_deref(), Some("default__web-1"));
+                assert_eq!(command, vec!["cat"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
+        // A flag after the app belongs to the command, as with `docker exec`.
+        let cli = parse(&["relish", "exec", "web", "ls", "-t"]).unwrap();
+        match cli.command {
+            Command::Exec { tty, command, .. } => {
+                assert!(!tty);
+                assert_eq!(command, vec!["ls", "-t"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
     }
 
     #[test]
@@ -6869,6 +7326,9 @@ mod tests {
                             args.push("1".to_string());
                         }
                     }
+                    // A `KEY=VALUE` positional (`relish set env`) needs
+                    // the `=`.
+                    Some(name) if name.contains('=') => args.push("A=1".to_string()),
                     _ => args.push("1".to_string()),
                 }
             }
@@ -7638,12 +8098,72 @@ mod tests {
     }
 
     #[test]
+    fn parse_fault_clear_a_whole_namespace() {
+        let cli = parse(&["relish", "fault", "clear", "--namespace", "team-a"]).unwrap();
+        match cli.command {
+            Command::Fault {
+                action:
+                    FaultAction::Clear {
+                        target, namespace, ..
+                    },
+            } => {
+                assert!(target.is_none());
+                assert_eq!(namespace.as_deref(), Some("team-a"));
+            }
+            _ => panic!("expected Fault Clear"),
+        }
+    }
+
+    #[test]
     fn parse_fault_clear_by_id() {
         let cli = parse(&["relish", "fault", "clear", "42"]).unwrap();
         match cli.command {
             Command::Fault {
                 action: FaultAction::Clear { target, .. },
             } => assert_eq!(target.as_deref(), Some("42")),
+            _ => panic!("expected Fault Clear"),
+        }
+    }
+
+    /// #2877: a clear with no target needs nothing else. `--node` narrows it
+    /// on its own, and the one confirmation is `--yes` (`--acknowledge`
+    /// is the same flag), never required.
+    #[test]
+    fn parse_fault_clear_needs_no_target_node_or_confirmation() {
+        for args in [
+            &["relish", "fault", "clear"][..],
+            &["relish", "fault", "clear", "--yes"],
+            &["relish", "fault", "clear", "-y"],
+            &["relish", "fault", "clear", "--acknowledge"],
+            &["relish", "fault", "clear", "--node", "node-2"],
+            &[
+                "relish", "-o", "json", "fault", "clear", "-n", "shop", "--yes",
+            ],
+            &["relish", "fault", "clear", "web", "--node", "node-2"],
+        ] {
+            let cli = parse(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            assert!(
+                matches!(
+                    cli.command,
+                    Command::Fault {
+                        action: FaultAction::Clear { .. }
+                    }
+                ),
+                "{args:?}"
+            );
+        }
+        let cli = parse(&["relish", "fault", "clear", "--node", "node-2", "--yes"]).unwrap();
+        match cli.command {
+            Command::Fault {
+                action:
+                    FaultAction::Clear {
+                        target, node, yes, ..
+                    },
+            } => {
+                assert!(target.is_none());
+                assert_eq!(node.as_deref(), Some("node-2"));
+                assert!(yes);
+            }
             _ => panic!("expected Fault Clear"),
         }
     }

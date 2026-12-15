@@ -1,0 +1,52 @@
+---
+source: src/relish/compose_import.rs
+expression: "render(&import(&fixture(\"long-syntax.yaml\")))"
+---
+[app.agent]
+image = "ghcr.io/example/node-agent:1"
+replicas = "*"
+
+[app.app]
+image = "registry.example.com/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+command = [
+    "/docker-entrypoint.sh",
+    "--config",
+    "/etc/app/app config.yaml",
+]
+working_dir = "/srv/app"
+run_as_user = 1000
+run_as_group = 1000
+replicas = 3
+port = 8443
+stop_signal = "SIGINT"
+stop_grace = "90s"
+
+[[app.app.volumes]]
+path = "/var/lib/app"
+
+[[app.app.volumes]]
+path = "/etc/app/certs"
+source = "/srv/stack/certs"
+
+[[app.app.volumes]]
+path = "/var/cache/app"
+
+# --- report ---
+Converted:
+  + service/app → [app.app]
+  + service/agent → [app.agent]
+
+Approximated (review recommended):
+  ~ volume/appdata — driver_opts is not imported: a Reliaburger volume is a directory the node manages, so each app that mounts it starts with an empty one
+  ~ service/app — volume ./certs:/etc/app/certs is read-only in Compose; Reliaburger mounts it read-write
+  ~ service/app — volume ./certs:/etc/app/certs mounts the host directory /srv/stack/certs: it must exist on every node that may run the app, and each node must allow it in [storage] allowed_host_paths
+  ~ service/app — ports 443:8443: the host port 443 is not published; inside the cluster call it app:8443, and from outside add [app.app.ingress] for HTTP
+  ~ service/agent — restart on-failure:3: Reliaburger restarts an app's instances whenever they exit; a one-shot task belongs in a [job.agent]
+  ~ service/agent — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.agent] port if anything connects to it
+
+Dropped (no Reliaburger equivalent):
+  - service/app volumes: tmpfs /tmp: Reliaburger has no tmpfs mounts, so the path is part of the container's own filesystem
+  - service/app deploy.resources: set cpu and memory on [app.app] by hand, such as memory = "256Mi-512Mi"
+  - service/app deploy.update_config: rolling deploys are set in [app.app.deploy]
+  - service/app ports 9090: an app has one port
+  - service/agent user nobody: Reliaburger takes numeric ids (run_as_user, run_as_group), not names

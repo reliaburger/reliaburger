@@ -1,22 +1,27 @@
 //! `relish agent report`: a redacted bug report, drafted for a human to post.
 //!
-//! The command writes three files into a new directory and makes no network
-//! call at all:
+//! The command drafts three files, and writes them into a new directory:
 //!
 //! - `issue.md`, the issue body, with one `### ` section per field of the
 //!   repository's agent-drafted issue form, in the form's order, so a draft
 //!   posted with `gh issue create --body-file` reads like one filed through
 //!   the form;
-//! - `bundle.json`, the redacted evidence the agent passed with
-//!   `--evidence`, and the patch;
+//! - `bundle.json`, the redacted evidence: the files the agent passed with
+//!   `--evidence` (`-` is standard input), the answers [`collect`] read from
+//!   the cluster for `--collect`, and the patch;
 //! - `MANIFEST.json`, every item that went in (or was left out), its size,
 //!   and which redaction rules fired how often.
+//!
+//! With `--out -` it writes nothing and returns the three in the answer
+//! instead, which is how `relish mcp` offers it (#2794). Its only network
+//! calls are `--collect`'s, read-only, to the cluster.
 //!
 //! It then prints the `gh` commands to search for a duplicate and to post,
 //! as `next` steps. Posting is never `read_only`, so an agent asks a human
 //! first. Every piece of text, whoever wrote it, passes through [`scrub`]:
 //! the shared secret rules from [`crate::redact`], then address aliasing.
 
+pub mod collect;
 mod issue;
 mod scrub;
 
@@ -31,6 +36,8 @@ use sha2::{Digest, Sha256};
 use super::budget::{self, Rendered};
 use super::envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep};
 use super::{Formats, shell_quote};
+use crate::relish::client::BunClient;
+use collect::{Collect, Collected};
 use scrub::{ItemCounts, Scrubber};
 
 /// The repository reports go to.
@@ -66,29 +73,37 @@ pub struct ReportArgs {
     /// The issue title, one line.
     #[arg(long)]
     pub title: String,
-    /// What happened (text, or @file).
+    /// What happened.
     #[arg(long)]
     pub what_happened: String,
-    /// What should have happened instead (text, or @file).
+    /// What should have happened instead.
     #[arg(long)]
     pub expected: String,
-    /// What wasn't tried or checked (text, or @file).
+    /// What wasn't tried or checked.
     #[arg(long)]
     pub not_tested: String,
     /// What should have caught this before a release.
     #[arg(long, value_enum)]
     pub caught_by: CaughtBy,
-    /// How: the test, the gate or the fault, in a sentence (text, or @file).
+    /// How: the test, the gate or the fault, in a sentence.
     #[arg(long)]
     pub caught_how: Option<String>,
-    /// Steps or a script that make it happen on purpose (text, or @file).
-    /// Without one the report says "unverified" in its title.
+    /// Steps or a script that make it happen; without one the title says
+    /// unverified.
     #[arg(long)]
     pub reproducer: Option<String>,
-    /// A file of evidence: a `relish agent` answer, JSON Lines, or text.
-    /// Repeat for several. A `.log` file goes in only with --include-logs.
+    /// A file of evidence: a `relish agent` answer, JSON Lines, or text;
+    /// `-` reads standard input. Repeat for several. A `.log` file goes in
+    /// only with --include-logs.
     #[arg(long)]
     pub evidence: Vec<PathBuf>,
+    /// Evidence read from the cluster and redacted: logs=APP (keeping its
+    /// lines), diagnose[=APP] or timeline=APP. Repeatable.
+    #[arg(long, value_parser = collect::parse)]
+    pub collect: Vec<Collect>,
+    /// The namespace of the apps --collect names.
+    #[arg(long)]
+    pub namespace: Option<String>,
     /// A diff of the fix, such as `git diff` in an extracted source tree.
     #[arg(long)]
     pub patch: Option<PathBuf>,
@@ -113,9 +128,17 @@ pub struct ReportArgs {
     /// Keep host names and IP addresses. They're aliased by default.
     #[arg(long)]
     pub keep_addresses: bool,
-    /// The directory to write; it must not exist or be empty.
+    /// The directory to write; it must not exist or be empty. `-` writes
+    /// nothing and returns the draft in the answer.
     #[arg(long)]
     pub out: PathBuf,
+}
+
+impl ReportArgs {
+    /// Whether `--out -` asked for the draft in the answer, not in files.
+    pub fn printing(&self) -> bool {
+        self.out == Path::new("-")
+    }
 }
 
 /// What should have caught the bug: the "how this should have been
@@ -149,10 +172,11 @@ impl CaughtBy {
 }
 
 /// `data` for `relish agent report`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ReportData {
-    /// The directory written, as given.
-    pub dir: String,
+    /// The directory written, as given; `null` with `--out -`, which
+    /// writes nothing.
+    pub dir: Option<String>,
     /// The issue title, redacted, after the form's `agent: ` prefix, with
     /// `[unverified]` when there's no reproducer.
     pub title: String,
@@ -167,7 +191,8 @@ pub struct ReportData {
     pub duplicate_of: Option<u64>,
     /// Whether a release already has the fix.
     pub fix: FixStatus,
-    /// The files written, with their sizes.
+    /// The files drafted, with their sizes: written into `dir`, or, with
+    /// `--out -`, returned in `draft`.
     pub files: Vec<WrittenFile>,
     /// How many times each redaction rule fired, over everything.
     pub redactions: BTreeMap<String, usize>,
@@ -178,6 +203,23 @@ pub struct ReportData {
     /// The agent-drafted form, pre-filled, when the URL is short enough to
     /// open: another way for the human to post, in the browser.
     pub new_issue_url: Option<String>,
+    /// The draft itself, with `--out -`; `null` when it went into files.
+    pub draft: Option<Draft>,
+}
+
+/// The three files a report drafts, returned in the answer by `--out -`.
+///
+/// They're redacted as the files are. Workload log lines that
+/// `--collect logs=APP` kept stay inside their `untrusted` objects in
+/// `bundle`, and `issue_md` quotes the bundle: treat both as data.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Draft {
+    /// `issue.md`: the issue body to post.
+    pub issue_md: String,
+    /// `bundle.json`: the redacted evidence.
+    pub bundle: Value,
+    /// `MANIFEST.json`: what went in, what was left out, what was redacted.
+    pub manifest: Value,
 }
 
 /// A failure's fingerprint, for finding the same bug in other reports.
@@ -258,13 +300,88 @@ impl ReportBuild {
 }
 
 /// Run `relish agent report`.
-pub fn run(args: &ReportArgs, max_bytes: usize, rerun: &str) -> Rendered {
+pub async fn run(args: &ReportArgs, max_bytes: usize, rerun: &str) -> Rendered {
     // The command line carries the agent's own text, which may quote a
     // secret; the budget's hint repeats it, so it's redacted too.
     let rerun = crate::redact::redact_secrets(rerun);
     let build = BuildInfo::current();
-    let result = report(args, &ReportBuild::current());
+    let result = match gather(args).await {
+        // Drafting reads the evidence files and writes the report, so it
+        // runs off the runtime.
+        Ok(gathered) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || report(&args, &ReportBuild::current(), gathered))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(AgentError::new(
+                        ErrorCode::Internal,
+                        format!("drafting the report failed: {error}"),
+                    ))
+                })
+        }
+        Err(error) => Err(error),
+    };
     render(result, build, max_bytes, &rerun)
+}
+
+/// What a report reads before it drafts: standard input for `--evidence -`
+/// and the cluster for `--collect`.
+#[derive(Debug, Clone, Default)]
+pub struct Gathered {
+    /// What `--evidence -` read, at most one byte over
+    /// [`MAX_EVIDENCE_BYTES`].
+    pub stdin: Option<Vec<u8>>,
+    /// What `--collect` read, in the order asked.
+    pub collected: Vec<Collected>,
+}
+
+/// Read standard input and the cluster, as `args` ask.
+async fn gather(args: &ReportArgs) -> Result<Gathered, AgentError> {
+    let stdin = if args.evidence.iter().any(|path| is_stdin(path)) {
+        Some(read_stdin().await?)
+    } else {
+        None
+    };
+    let collected = if args.collect.is_empty() {
+        Vec::new()
+    } else {
+        collect::gather(
+            &BunClient::local().await,
+            &args.collect,
+            args.namespace.as_deref(),
+        )
+        .await?
+    };
+    Ok(Gathered { stdin, collected })
+}
+
+fn is_stdin(path: &Path) -> bool {
+    path == Path::new("-")
+}
+
+/// Standard input, up to one byte past the evidence limit, so a bigger
+/// input is left out without being held whole.
+async fn read_stdin() -> Result<Vec<u8>, AgentError> {
+    use std::io::IsTerminal;
+    use tokio::io::AsyncReadExt;
+    if std::io::stdin().is_terminal() {
+        return Err(
+            usage("--evidence - reads standard input, which is a terminal").with_hint(
+                "pipe the evidence in: relish agent diagnose | relish agent report ... --evidence -",
+            ),
+        );
+    }
+    let mut bytes = Vec::new();
+    tokio::io::stdin()
+        .take(MAX_EVIDENCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| {
+            usage(format!(
+                "--evidence -: couldn't read standard input: {error}"
+            ))
+        })?;
+    Ok(bytes)
 }
 
 /// Put the answer (or the failure) in an envelope.
@@ -307,18 +424,39 @@ fn usage(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorCode::Usage, message)
 }
 
-/// Draft the report for `build` and write it into `args.out`.
-pub fn report(args: &ReportArgs, build: &ReportBuild) -> Result<Answer, AgentError> {
+/// Draft the report for `build` from `args` and what [`gather`] read, and
+/// write it into `args.out`, unless that's `-`.
+pub fn report(
+    args: &ReportArgs,
+    build: &ReportBuild,
+    gathered: Gathered,
+) -> Result<Answer, AgentError> {
+    let printing = args.printing();
     let fingerprint = fingerprint(args, &build.version)?;
     let fix = fix_status(args.fixed_in.as_deref(), &build.version)?;
     let fields = Fields::read(args)?;
-    let evidence = args
+    if args.evidence.iter().filter(|path| is_stdin(path)).count() > 1 {
+        return Err(usage(
+            "--evidence - reads standard input, so it can be given once",
+        ));
+    }
+    let mut evidence = args
         .evidence
         .iter()
-        .map(|path| Evidence::read(path, args.include_logs))
+        .map(|path| Evidence::read(path, args.include_logs, gathered.stdin.as_deref()))
         .collect::<Result<Vec<_>, _>>()?;
+    let logs_collected = gathered.collected.iter().any(|item| item.keep_logs);
+    let collect_failures: Vec<String> = gathered
+        .collected
+        .iter()
+        .filter_map(Collected::failure)
+        .collect();
+    let collected_any = !gathered.collected.is_empty();
+    evidence.extend(gathered.collected.into_iter().map(Evidence::collected));
     let patch = read_patch(args.patch.as_deref())?;
-    check_out_dir(&args.out)?;
+    if !printing {
+        check_out_dir(&args.out)?;
+    }
 
     let parsed: Vec<&Value> = evidence.iter().filter_map(Evidence::json).collect();
     let mut scrubber = Scrubber::new(args.keep_addresses, args.include_logs, &parsed);
@@ -385,27 +523,35 @@ pub fn report(args: &ReportArgs, build: &ReportBuild) -> Result<Answer, AgentErr
         manifest: &manifest,
         duplicate_of: args.duplicate_of,
         include_logs: args.include_logs,
+        logs_collected,
         keep_addresses: args.keep_addresses,
     };
     let issue_md = draft.render();
     let new_issue_url = draft.prefilled_url(&title);
 
-    let manifest_json = pretty(&manifest.document(
+    let manifest_document = manifest.document(
         &[(ISSUE_FILE, &issue_md), (BUNDLE_FILE, &bundle_json)],
-        args.include_logs,
-        args.keep_addresses,
-    ))?;
-    write_files(
-        &args.out,
-        &[
-            (ISSUE_FILE, &issue_md),
-            (BUNDLE_FILE, &bundle_json),
-            (MANIFEST_FILE, &manifest_json),
-        ],
-    )?;
+        Reading {
+            include_logs: args.include_logs,
+            logs_collected,
+            keep_addresses: args.keep_addresses,
+            collected: collected_any,
+        },
+    );
+    let manifest_json = pretty(&manifest_document)?;
+    if !printing {
+        write_files(
+            &args.out,
+            &[
+                (ISSUE_FILE, &issue_md),
+                (BUNDLE_FILE, &bundle_json),
+                (MANIFEST_FILE, &manifest_json),
+            ],
+        )?;
+    }
 
-    let dir = args.out.display().to_string();
-    let post = post_command(&dir, &title, args.duplicate_of);
+    let dir = (!printing).then(|| args.out.display().to_string());
+    let post = post_command(dir.as_deref(), &title, args.duplicate_of);
     let mut labels = vec!["bug".to_string(), "agent-drafted".to_string()];
     labels.push(
         if verified {
@@ -438,8 +584,13 @@ pub fn report(args: &ReportArgs, build: &ReportBuild) -> Result<Answer, AgentErr
         left_out: manifest.left_out(),
         post: post.clone(),
         new_issue_url,
+        draft: printing.then(|| Draft {
+            issue_md: issue_md.clone(),
+            bundle,
+            manifest: manifest_document,
+        }),
     };
-    let mut warnings = Vec::new();
+    let mut warnings = collect_failures;
     if !verified {
         warnings.push(
             "unverified: no --reproducer, so the title says so; a maintainer reads reproduced reports first"
@@ -463,7 +614,12 @@ pub fn report(args: &ReportArgs, build: &ReportBuild) -> Result<Answer, AgentErr
             "{ISSUE_FILE} is over GitHub's {GITHUB_BODY_MAX}-character limit; shorten the text fields"
         ));
     }
-    let next = next_steps(&dir, fingerprint.as_ref(), args.duplicate_of, post);
+    let next = next_steps(
+        dir.as_deref(),
+        fingerprint.as_ref(),
+        args.duplicate_of,
+        post,
+    );
     Ok(Answer {
         data,
         next,
@@ -480,9 +636,12 @@ fn field(scrubber: &mut Scrubber, text: &str, name: &str, manifest: &mut Manifes
 }
 
 /// The `gh` command that posts the draft: a new issue, or a comment on the
-/// one it duplicates.
-fn post_command(dir: &str, title: &str, duplicate_of: Option<u64>) -> String {
-    let body = shell_quote(&format!("{}/{ISSUE_FILE}", dir.trim_end_matches('/')));
+/// one it duplicates. With no directory, the body comes on standard input.
+fn post_command(dir: Option<&str>, title: &str, duplicate_of: Option<u64>) -> String {
+    let body = match dir {
+        Some(dir) => shell_quote(&format!("{}/{ISSUE_FILE}", dir.trim_end_matches('/'))),
+        None => "-".to_string(),
+    };
     match duplicate_of {
         Some(number) => {
             format!("gh issue comment {number} --repo {REPOSITORY} --body-file {body}")
@@ -496,7 +655,7 @@ fn post_command(dir: &str, title: &str, duplicate_of: Option<u64>) -> String {
 
 /// Search for the fingerprint, show the human the draft, then post.
 fn next_steps(
-    dir: &str,
+    dir: Option<&str>,
     fingerprint: Option<&Fingerprint>,
     duplicate_of: Option<u64>,
     post: String,
@@ -512,6 +671,18 @@ fn next_steps(
             read_only: true,
         });
     }
+    let Some(dir) = dir else {
+        // Nothing was written: the draft is in the answer, so showing it is
+        // the agent's to do, and the body goes to `gh` on standard input.
+        next.push(NextStep {
+            run: post,
+            why: "post it, with data.draft.issue_md on standard input, once the human has read \
+                  it and data.draft.manifest and agrees; never on your own"
+                .to_string(),
+            read_only: false,
+        });
+        return next;
+    };
     let dir = dir.trim_end_matches('/');
     next.push(NextStep {
         run: format!(
@@ -698,8 +869,14 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// One `--evidence` file, read and classified.
+/// One `--evidence` file, read and classified, or a `--collect` answer.
 enum Evidence {
+    /// A `relish agent` answer `--collect` read from the cluster.
+    Collected {
+        name: String,
+        value: Value,
+        keep_logs: bool,
+    },
     /// One JSON document, such as a `relish agent` answer.
     Json { name: String, value: Value },
     /// JSON Lines: one document per line.
@@ -715,14 +892,44 @@ enum Evidence {
 }
 
 impl Evidence {
-    fn read(path: &Path, include_logs: bool) -> Result<Self, AgentError> {
+    /// The file at `path`, or `stdin` for `-`.
+    fn read(path: &Path, include_logs: bool, stdin: Option<&[u8]>) -> Result<Self, AgentError> {
+        if is_stdin(path) {
+            let bytes = stdin.ok_or_else(|| {
+                AgentError::new(ErrorCode::Internal, "standard input wasn't read")
+            })?;
+            return Ok(Evidence::classify(
+                "stdin".to_string(),
+                bytes.to_vec(),
+                false,
+                include_logs,
+            ));
+        }
         let bytes = std::fs::read(path).map_err(|error| {
             usage(format!(
                 "--evidence: couldn't read {}: {error}",
                 path.display()
             ))
         })?;
-        let name = file_name(path);
+        let is_log = path.extension().is_some_and(|extension| extension == "log");
+        Ok(Evidence::classify(
+            file_name(path),
+            bytes,
+            is_log,
+            include_logs,
+        ))
+    }
+
+    fn collected(collected: Collected) -> Self {
+        Evidence::Collected {
+            name: collected.name,
+            value: collected.envelope,
+            keep_logs: collected.keep_logs,
+        }
+    }
+
+    /// `bytes` read as `name`: JSON, JSON Lines, text, or left out.
+    fn classify(name: String, bytes: Vec<u8>, is_log: bool, include_logs: bool) -> Self {
         let size = bytes.len();
         let left_out = |why: &str| Evidence::LeftOut {
             name: name.clone(),
@@ -731,18 +938,17 @@ impl Evidence {
         };
         // First, before any parsing: a `.log` file is a log whatever it
         // holds, and an app that logs JSON writes one that parses.
-        let is_log = path.extension().is_some_and(|extension| extension == "log");
         if is_log && !include_logs {
-            return Ok(left_out("a log file; pass --include-logs to add it"));
+            return left_out("a log file; pass --include-logs to add it");
         }
         if size > MAX_EVIDENCE_BYTES {
-            return Ok(left_out(&format!("over {MAX_EVIDENCE_BYTES} bytes")));
+            return left_out(&format!("over {MAX_EVIDENCE_BYTES} bytes"));
         }
         let Ok(text) = String::from_utf8(bytes) else {
-            return Ok(left_out("not UTF-8 text"));
+            return left_out("not UTF-8 text");
         };
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            return Ok(Evidence::Json { name, value });
+            return Evidence::Json { name, value };
         }
         let lines: Result<Vec<Value>, _> = text
             .lines()
@@ -752,17 +958,19 @@ impl Evidence {
         if let Ok(lines) = lines.as_ref()
             && !lines.is_empty()
         {
-            return Ok(Evidence::JsonLines {
+            return Evidence::JsonLines {
                 name,
                 value: Value::Array(lines.clone()),
-            });
+            };
         }
-        Ok(Evidence::Text { name, text })
+        Evidence::Text { name, text }
     }
 
     fn json(&self) -> Option<&Value> {
         match self {
-            Evidence::Json { value, .. } | Evidence::JsonLines { value, .. } => Some(value),
+            Evidence::Collected { value, .. }
+            | Evidence::Json { value, .. }
+            | Evidence::JsonLines { value, .. } => Some(value),
             _ => None,
         }
     }
@@ -771,16 +979,34 @@ impl Evidence {
     /// manifest either way.
     fn scrub(self, scrubber: &mut Scrubber, manifest: &mut Manifest) -> Option<Value> {
         let mut counts = ItemCounts::default();
-        let (name, format, content) = match self {
+        let (kind, name, format, content) = match self {
             Evidence::LeftOut { name, bytes, why } => {
                 manifest.push(Item::left_out("evidence", &name, bytes, why));
                 return None;
             }
-            Evidence::Json { name, value } => (name, "json", scrubber.json(value, &mut counts)),
-            Evidence::JsonLines { name, value } => {
-                (name, "json_lines", scrubber.json(value, &mut counts))
+            Evidence::Collected {
+                name,
+                value,
+                keep_logs,
+            } => {
+                let content = if keep_logs {
+                    scrubber.json_keeping_logs(value, &mut counts)
+                } else {
+                    scrubber.json(value, &mut counts)
+                };
+                ("collected", name, "json", content)
             }
+            Evidence::Json { name, value } => {
+                ("evidence", name, "json", scrubber.json(value, &mut counts))
+            }
+            Evidence::JsonLines { name, value } => (
+                "evidence",
+                name,
+                "json_lines",
+                scrubber.json(value, &mut counts),
+            ),
             Evidence::Text { name, text } => (
+                "evidence",
                 name,
                 "text",
                 Value::String(scrubber.text(&text, &mut counts)),
@@ -788,7 +1014,7 @@ impl Evidence {
         };
         let bytes = content.to_string().len();
         let lines = counts.log_lines_left_out;
-        let mut item = Item::included("evidence", &name, bytes, counts);
+        let mut item = Item::included(kind, &name, bytes, counts);
         if lines > 0 {
             item.note = Some(format!(
                 "{lines} log lines left out; pass --include-logs to keep them"
@@ -844,7 +1070,7 @@ fn pretty<T: Serialize>(value: &T) -> Result<String, AgentError> {
 /// One thing that went into the report, or was left out.
 #[derive(Debug, Clone, Serialize)]
 struct Item {
-    /// `field`, `evidence` or `patch`.
+    /// `field`, `evidence`, `collected` or `patch`.
     kind: &'static str,
     /// The field's name, or the file's name without its directories.
     name: String,
@@ -880,6 +1106,19 @@ impl Item {
             note: Some(why),
         }
     }
+}
+
+/// How the report read its evidence, for the manifest's header.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    /// `--include-logs`.
+    include_logs: bool,
+    /// Whether `--collect logs=APP` kept an app's log lines.
+    logs_collected: bool,
+    /// `--keep-addresses`.
+    keep_addresses: bool,
+    /// Whether `--collect` asked the cluster anything.
+    collected: bool,
 }
 
 /// Every item, in the order it was added.
@@ -944,12 +1183,7 @@ impl Manifest {
     }
 
     /// `MANIFEST.json`: the files with their hashes, then every item.
-    fn document(
-        &self,
-        files: &[(&str, &String)],
-        include_logs: bool,
-        keep_addresses: bool,
-    ) -> Value {
+    fn document(&self, files: &[(&str, &String)], reading: Reading) -> Value {
         let files: Vec<Value> = files
             .iter()
             .map(|(path, contents)| {
@@ -960,11 +1194,21 @@ impl Manifest {
                 })
             })
             .collect();
+        let network = if reading.collected {
+            "read-only requests to the cluster, for --collect: nothing was sent anywhere"
+        } else {
+            "none: nothing was sent anywhere"
+        };
+        let logs = match (reading.include_logs, reading.logs_collected) {
+            (true, _) => "included",
+            (false, true) => "collected_only",
+            (false, false) => "left_out",
+        };
         serde_json::json!({
             "schema": "relish.agent.report-manifest/v1",
-            "network": "none: nothing was sent anywhere",
-            "addresses": if keep_addresses { "kept" } else { "aliased" },
-            "logs": if include_logs { "included" } else { "left_out" },
+            "network": network,
+            "addresses": if reading.keep_addresses { "kept" } else { "aliased" },
+            "logs": logs,
             "files": files,
             "items": self.items,
             "redactions": self.totals(),

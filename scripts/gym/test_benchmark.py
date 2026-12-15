@@ -76,7 +76,7 @@ def bench_on_fakes(platform, scenario_ids, out, solver=None, audit=(), **extra):
     return gym.bench(
         platform=platform, set_name="shared", scenarios=scenarios,
         solver=solver or agent_solver(), solver_spec=f"command:{AGENT}", out=Path(out), runs=1,
-        make_cluster=lambda nodes, work_dir: next(clusters), relish=relish, tools=tools,
+        make_cluster=lambda nodes, work_dir, scenario=None: next(clusters), relish=relish, tools=tools,
         timeout=60, sleep=lambda seconds: None,
         versions={"k3s": "v1.37.2+k3s1"} if platform == "k8s" else {"relish": "relish 0.0.0-test"},
         **extra,
@@ -420,7 +420,7 @@ class Bench(unittest.TestCase):
             platform="k8s", set_name="shared",
             scenarios=benchmark.scenario_set("shared", "k8s", ["crash-loop"]),
             solver=agent_solver(), solver_spec="command:agent", out=self.directory / "lab", runs=1,
-            make_cluster=lambda nodes, work_dir: fake, relish=None,
+            make_cluster=lambda nodes, work_dir, scenario=None: fake, relish=None,
             tools={"kubectl": str(kubectl)}, timeout=60, versions={}, sleep=lambda seconds: None,
         )
         self.assertEqual(problems, [])
@@ -557,7 +557,7 @@ class Bench(unittest.TestCase):
         document, problems = gym.bench(
             platform="reliaburger", set_name="shared", scenarios=scenarios, solver=agent_solver(),
             solver_spec="command:agent", out=out, runs=1,
-            make_cluster=lambda nodes, work_dir: FakeCluster({}, FIXTURES / "crash-loop.json",
+            make_cluster=lambda nodes, work_dir, scenario=None: FakeCluster({}, FIXTURES / "crash-loop.json",
                                                              fail_setup=True),
             relish=fake_relish(self.directory), tools=None, timeout=60, versions={},
             sleep=lambda seconds: None,
@@ -621,7 +621,7 @@ class Provenance(unittest.TestCase):
         document, problems = gym.bench(
             platform="reliaburger", set_name="shared", scenarios=scenarios,
             solver=agent_solver(), solver_spec="command:agent", out=Path(tempfile.mkdtemp()) / "p",
-            runs=1, make_cluster=lambda nodes, work_dir: FakeCluster(
+            runs=1, make_cluster=lambda nodes, work_dir, scenario=None: FakeCluster(
                 FACTS["crash-loop"], FIXTURES / "crash-loop.json"),
             relish=fake_relish(Path(tempfile.mkdtemp())), tools=None, timeout=60, versions={},
             sleep=lambda seconds: None, binaries=binaries)
@@ -759,7 +759,7 @@ class TurnsAndTimings(unittest.TestCase):
         scenarios = benchmark.scenario_set("shared", "reliaburger", ["crash-loop"])
         fake = FakeCluster(FACTS["crash-loop"], FIXTURES / "crash-loop.json")
         result = gym.run_once(scenarios[0], self.directory / "crash-loop" / "run-1",
-                              lambda nodes, work_dir: fake, agent_solver(),
+                              lambda nodes, work_dir, scenario=None: fake, agent_solver(),
                               fake_relish(self.directory), None, timeout=60,
                               sleep=lambda seconds: None)
         # After the cluster was set up, so the timeline is the solver's alone.

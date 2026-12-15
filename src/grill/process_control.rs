@@ -262,6 +262,7 @@ impl ProcessControl {
                     spec,
                 },
                 gate: None,
+                stdio: None,
             };
             match std::fs::symlink_metadata(&directory) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -734,6 +735,78 @@ impl ProcessControl {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process exec timed out"))?
     }
 
+    /// Start a streaming exec of `command` through the durable owner, with
+    /// the stdio `request` asks for (#710).
+    ///
+    /// The owner, not Bun, holds the command, so it answers for it even if
+    /// Bun goes away. The returned session holds the owner socket; dropping
+    /// it closes the socket, and the owner kills the command.
+    pub(crate) async fn attach(
+        &self,
+        id: &InstanceId,
+        command: &[String],
+        request: &super::exec_stream::AttachRequest,
+    ) -> io::Result<super::exec_stream::ExecSession> {
+        let record = self.record(id).await?;
+        if !matches!(record.phase, OwnerPhase::Running { .. }) {
+            return Err(io::Error::other("instance is not running"));
+        }
+        let path = process_owner::socket_path(&record);
+        let request_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "nonce": record.nonce,
+                "action": "attach",
+                "command": command,
+                "tty": request.terminal.is_some(),
+            })
+        );
+        if request_line.len() > process_owner::exec::REQUEST_LIMIT {
+            return Err(io::Error::other("exec request exceeds size limit"));
+        }
+        // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
+        let (local, child) = super::exec_stream::command_stdio(request)?;
+        let socket = tokio::time::timeout(
+            OWNER_ATTACH_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                // `child` drops when this returns: once the owner has its
+                // copies, Bun must hold none.
+                send_attach_request(&path, &request_line, child)
+            }),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process attach timed out"))?
+        .map_err(io::Error::other)??;
+        let mut reader = tokio::io::BufReader::new(socket);
+        let started = tokio::time::timeout(OWNER_ATTACH_TIMEOUT, read_owner_line(&mut reader))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process attach timed out"))??;
+        if let Some(error) = started.get("error") {
+            return Err(io::Error::other(format!("process exec refused: {error}")));
+        }
+        if started.get("started") != Some(&serde_json::Value::Bool(true)) {
+            return Err(io::Error::other("invalid process attach answer"));
+        }
+        // The owner's second line is the command's exit. The reader holds the
+        // socket, so dropping this future (the session ending) closes it.
+        let exit = async move {
+            let answer = read_owner_line(&mut reader).await?;
+            if let Some(error) = answer.get("error") {
+                return Err(io::Error::other(format!("process exec failed: {error}")));
+            }
+            match answer.get("exit_code") {
+                Some(serde_json::Value::Null) => Ok(super::exec_stream::ExecExit { code: None }),
+                Some(code) => code
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok())
+                    .map(|code| super::exec_stream::ExecExit { code: Some(code) })
+                    .ok_or_else(|| io::Error::other("invalid process exec exit code")),
+                None => Err(io::Error::other("invalid process exec answer")),
+            }
+        };
+        Ok(super::exec_stream::spawn_fd_session(local, exit))
+    }
+
     pub(crate) fn log_stem(&self, id: &InstanceId) -> io::Result<PathBuf> {
         Ok(self.directory(id)?.join("output"))
     }
@@ -915,6 +988,67 @@ fn dropped_connection(error: &io::Error) -> bool {
 /// owner can't have started a command it never read, so sending again is
 /// safe. A failure after the request is sent is never retried: by then the
 /// command may be running.
+/// How long starting a streaming exec may take: connecting to the owner,
+/// handing it the stdio and hearing that it launched the command.
+pub(crate) const OWNER_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest line an owner answers a streaming exec with.
+const OWNER_ATTACH_ANSWER_LIMIT: u64 = 4096;
+
+/// Read one JSON line from an owner, at most [`OWNER_ATTACH_ANSWER_LIMIT`]
+/// bytes.
+async fn read_owner_line(
+    reader: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+) -> io::Result<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut bytes = Vec::new();
+    (&mut *reader)
+        .take(OWNER_ATTACH_ANSWER_LIMIT)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(io::Error::other("the process owner closed the exec early"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::from)
+}
+
+/// Connect to the owner at `path` and send it `request`, with the
+/// command's stdio as SCM_RIGHTS beside it. Blocking: run it off the
+/// runtime. Returns the connected socket, non-blocking, for Tokio.
+fn send_attach_request(
+    path: &Path,
+    request: &str,
+    stdio: super::exec_stream::ChildStdio,
+) -> io::Result<tokio::net::UnixStream> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let mut attempt = 1;
+    let mut socket = loop {
+        match connect_owner(path) {
+            Err(error) if dropped_connection(&error) && attempt < OWNER_REQUEST_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            connected => break connected?,
+        }
+    };
+    let descriptors = stdio.each_ref().map(|fd| fd.as_raw_fd());
+    let bytes = request.as_bytes();
+    let sent = sendmsg::<()>(
+        socket.as_raw_fd(),
+        &[io::IoSlice::new(bytes)],
+        &[ControlMessage::ScmRights(&descriptors)],
+        MsgFlags::empty(),
+        None,
+    )
+    .map_err(io::Error::from)?;
+    // The descriptors went with the first byte; the rest is plain bytes.
+    socket.write_all(&bytes[sent..])?;
+    socket.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(socket)
+}
+
 async fn deliver_exec_request(path: &Path, request: &str) -> io::Result<tokio::net::UnixStream> {
     deliver_exec_request_observed(path, request, |_| {}).await
 }

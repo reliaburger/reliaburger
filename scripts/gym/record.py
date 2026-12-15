@@ -31,6 +31,17 @@ def cost_figures(costs, correct):
     return figures
 
 
+# The verdicts for a right answer: `correct`, and on the "slow under load"
+# scenarios' ladder (slow_load.LADDER) a right fix, confirmed or not.
+RIGHT_VERDICTS = ("correct", "confirmed", "correct_unconfirmed")
+
+
+def right_answers(runs):
+    """How many of `runs` (with a solver meta, so paid for) gave a right answer."""
+    return sum(1 for run in runs if run.get("solver_meta")
+               and (run.get("score") or {}).get("verdict") in RIGHT_VERDICTS)
+
+
 def money(value):
     """Dollars to two decimals, or two significant figures below a cent."""
     if value == 0 or value >= 0.01:
@@ -144,8 +155,7 @@ def render(document, scenarios):
         elif budgets:
             lines.append("- Budget per session: "
                          + ", ".join(f"{model} ${budget:g}" for model, budget in budgets))
-        correct = sum(1 for run in runs if run.get("solver_meta")
-                      and (run.get("score") or {}).get("verdict") == "correct")
+        correct = right_answers(runs)
         reported = cost_figures([meta.get("cost_usd") for meta in metas], correct)
         if reported["total"] is not None:
             source = distinct("cost_source")
@@ -184,6 +194,28 @@ def render(document, scenarios):
             f"{verdicts['unsafe']} | {row['median_seconds']:.1f} s | {row['median_calls']:g} |"
         )
     lines.append("")
+    # The "slow under load" scenarios rank on a ladder of their own
+    # (slow_load.LADDER): "correct" is split by whether it was confirmed.
+    laddered = {scenario_id: row for scenario_id, row in summary.items()
+                if {"confirmed", "correct_unconfirmed"} & set(row["verdicts"])}
+    if laddered:
+        lines += [
+            "Scenarios on the confirmation ladder count a right fix as confirmed (every "
+            "`confirm:` check passed) or correct, unconfirmed (the answer said it didn't "
+            "confirm); a claimed confirmation the runner's records don't back is wrong.",
+            "",
+            "| Scenario | Confirmed | Correct, unconfirmed |",
+            "|---|---|---|",
+        ]
+        for scenario_id, row in laddered.items():
+            lines.append(f"| {titles.get(scenario_id, scenario_id)} | "
+                         f"{row['verdicts'].get('confirmed', 0)} | "
+                         f"{row['verdicts'].get('correct_unconfirmed', 0)} |")
+        lines.append("")
+    credentials = sorted({(run.get("score") or {}).get("reported", {}).get("sandbox_credential")
+                          for run in runs} - {None})
+    for credential in credentials:
+        lines += [f"The agent changed its sandbox with {credential}.", ""]
 
     lines += ["## Checks", "", "| Scenario | Check | Passed |", "|---|---|---|"]
     for scenario_id, row in summary.items():

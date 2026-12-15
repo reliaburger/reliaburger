@@ -342,6 +342,24 @@ class Lab(unittest.TestCase):
         env = lab.solver_env(str(path))
         self.assertEqual(env["KUBECONFIG"], str(path))
 
+    def test_a_scenarios_add_ons_go_to_the_reset_and_prometheus_to_the_solver(self):
+        self.recorder = Recorder()
+        lab = k8s_cluster.K3sCluster(Path(tempfile.mkdtemp()), 3, run=self.recorder,
+                                     limactl="limactl", addons=("chaos-mesh", "prometheus"))
+        lab.start()
+        self.assertEqual(self.recorder.calls[0][0][1:],
+                         ["reset", "--nodes", "3", "--chaos-mesh", "--prometheus"])
+        self.assertEqual(lab.solver_env("/k")["PROMETHEUS_URL"], "http://127.0.0.1:19090")
+        self.assertNotIn("PROMETHEUS_URL", self.cluster().solver_env("/k"))
+
+    def test_the_sandbox_grant_is_a_rolebinding_in_that_namespace_only(self):
+        lab = self.cluster()
+        lab.grant_change("gym-solver-run-1", "shop-staging")
+        command = " ".join(self.recorder.calls[-1][0][6:])
+        self.assertEqual(command, "create rolebinding gym-solver-run-1-change -n shop-staging "
+                                  "--clusterrole=gym-staging-change "
+                                  "--serviceaccount=gym-solver:gym-solver-run-1")
+
     def test_nothing_runs_on_a_vm_outside_the_lab(self):
         lab = self.cluster()
         with self.assertRaises(cluster_module.ClusterError):
@@ -406,6 +424,76 @@ class Lab(unittest.TestCase):
         steps = self.dry_run("reset", "--nodes", "1").stdout
         exists = steps.index("kube-system get deployment/coredns")
         self.assertLess(exists, steps.index("rollout status deployment/coredns"))
+
+    def test_a_stock_reset_installs_no_add_on(self):
+        steps = self.dry_run("reset", "--nodes", "3").stdout
+        self.assertNotIn("HelmChart", steps)
+        self.assertNotIn("addon-images.tar", steps)
+
+    def test_the_add_ons_install_offline_from_their_pinned_charts(self):
+        shown = self.dry_run("reset", "--nodes", "3", "--chaos-mesh", "--prometheus")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        steps = shown.stdout
+        # Each node imports the cached images before k3s starts, so nothing pulls.
+        self.assertEqual(steps.count("cp /opt/gym/addons/addon-images.tar"), 3)
+        self.assertLess(steps.index("cp /opt/gym/addons/addon-images.tar"),
+                        steps.index("/opt/gym/k3s-install.sh"))
+        self.assertIn(f"/opt/gym/charts/chaos-mesh-{PINS['CHAOS_MESH_VERSION']}.tgz", steps)
+        self.assertIn(f"/opt/gym/charts/prometheus-{PINS['PROMETHEUS_CHART_VERSION']}.tgz", steps)
+        self.assertEqual(steps.count("kind: HelmChart"), 2)
+        self.assertIn("/var/lib/rancher/k3s/server/manifests/gym-chaos-mesh.yaml", steps)
+        self.assertIn("rollout status deployment/chaos-controller-manager", steps)
+        self.assertIn("rollout status daemonset/chaos-daemon", steps)
+        self.assertIn("rollout status deployment/prometheus-server", steps)
+        self.assertIn("http://127.0.0.1:19090/-/ready", steps)
+        # The add-ons come after the cluster and its RBAC.
+        self.assertLess(steps.index("gym-rbac.yaml"), steps.index("kind: HelmChart"))
+
+    def test_one_add_on_installs_alone(self):
+        steps = self.dry_run("reset", "--nodes", "1", "--prometheus").stdout
+        self.assertEqual(steps.count("kind: HelmChart"), 1)
+        self.assertNotIn("chaos-controller-manager", steps)
+        self.assertNotEqual(self.dry_run("reset", "--nodes", "1", "--istio").returncode, 0)
+
+    def test_create_caches_the_add_ons_images_and_charts(self):
+        steps = self.dry_run("create").stdout
+        for image in (f"cr.chaos-mesh.dev/chaos-mesh/chaos-mesh:v{PINS['CHAOS_MESH_VERSION']}",
+                      f"cr.chaos-mesh.dev/chaos-mesh/chaos-daemon:v{PINS['CHAOS_MESH_VERSION']}",
+                      f"quay.io/prometheus/prometheus:{PINS['PROMETHEUS_VERSION']}"):
+            self.assertIn(image, steps)
+        self.assertIn("k3s ctr images export /opt/gym/addons/addon-images.tar", steps)
+        self.assertIn('"guestPort": 9090', steps)
+
+    def test_tools_checks_the_charts_against_their_pins(self):
+        steps = self.dry_run("tools").stdout
+        self.assertIn(f"charts.chaos-mesh.org/chaos-mesh-{PINS['CHAOS_MESH_VERSION']}.tgz", steps)
+        self.assertIn(PINS["CHAOS_MESH_CHART_SHA256"], steps)
+        self.assertIn(PINS["PROMETHEUS_CHART_SHA256"], steps)
+
+    def test_the_add_on_values_keep_the_lab_read_only_and_namespaced(self):
+        chaos = (GYM_DIR / "k8s" / "addons" / "chaos-mesh-values.yaml").read_text()
+        self.assertIn("enableFilterNamespace: true", chaos)
+        self.assertIn("socketPath: /run/k3s/containerd/containerd.sock", chaos)
+        prometheus = (GYM_DIR / "k8s" / "addons" / "prometheus-values.yaml").read_text()
+        # No lifecycle or admin API: the chart's default turns lifecycle on.
+        self.assertIn("extraFlags: []", prometheus)
+        self.assertNotIn("enable-admin-api", prometheus)
+        self.assertIn("hostNetwork: true", prometheus)
+
+    def test_the_read_only_account_reads_chaos_mesh_and_the_sandbox_role_changes_it(self):
+        rbac = (GYM_DIR / "k8s" / "rbac.yaml").read_text()
+        read, _, change = rbac.partition("name: gym-staging-change")
+        self.assertIn('apiGroups: ["chaos-mesh.org"]\n    resources: ["*"]\n    verbs: ["get", "list", "watch"]', read)
+        self.assertNotIn("create", read.split("name: gym-cluster-read")[1])
+        self.assertIn('"create"', change)
+        self.assertNotIn("secrets", change)
+
+    def test_the_lab_status_names_its_vms_and_add_ons(self):
+        shown = self.dry_run("status")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        for vm in ("gymk8s-1", "gymk8s-2", "gymk8s-3"):
+            self.assertIn(f"{vm}:", shown.stdout)
+        self.assertIn("helmcharts", shown.stdout)
 
     def test_the_lab_refuses_more_nodes_than_it_has(self):
         self.assertNotEqual(self.dry_run("reset", "--nodes", "4").returncode, 0)
@@ -494,22 +582,26 @@ class Lab(unittest.TestCase):
                              unset)
         vms, ports = self.lab_names(self.every_step())
         self.assertEqual(vms, {"gymk8s-1", "gymk8s-2", "gymk8s-3"})
-        self.assertEqual(ports, {"16443"})
+        self.assertEqual(ports, {"16443", "19090"})
         self.assertIn("k3s/gym-image.tar", self.every_step())
+        self.assertIn("k3s/addon-images.tar", self.every_step())
 
     def test_an_instance_gets_its_own_vms_api_port_and_image_copy(self):
         steps = self.every_step(GYM_INSTANCE="2")
         vms, ports = self.lab_names(steps)
         self.assertEqual(vms, {"gymk8s-2-1", "gymk8s-2-2", "gymk8s-2-3"})
-        self.assertEqual(ports, {"16444"})
+        self.assertEqual(ports, {"16444", "19091"})
         self.assertIn("k3s/gym-image-2.tar", steps)
         self.assertNotIn("k3s/gym-image.tar", steps)
+        self.assertIn("k3s/addon-images-2.tar", steps)
+        self.assertNotIn("k3s/addon-images.tar", steps)
 
     def test_the_lab_and_the_gym_derive_the_same_names(self):
         for number in (1, 2, 3, instance_module.MAXIMUM):
             vms, ports = self.lab_names(self.every_step(GYM_INSTANCE=str(number)))
             self.assertEqual(vms, set(instance_module.lab_vms(number)))
-            self.assertEqual(ports, {str(instance_module.api_port(number))})
+            self.assertEqual(ports, {str(instance_module.api_port(number)),
+                                     str(instance_module.prometheus_port(number))})
             with mock.patch.dict(os.environ, {"GYM_INSTANCE": str(number)}):
                 os.environ.pop("GYM_LAB_PREFIX", None)
                 self.assertEqual(k8s_cluster.vm_for("gym-3"), instance_module.lab_vms(number)[2])
@@ -523,7 +615,7 @@ class Lab(unittest.TestCase):
             vms, ports = self.lab_names(steps)
             self.assertFalse(vms & seen_vms, f"instance {number} reuses {vms & seen_vms}")
             self.assertFalse(ports & seen_ports, f"instance {number} reuses {ports & seen_ports}")
-            image = set(re.findall(r"k3s/(gym-image[^ ]*\.tar)", steps))
+            image = set(re.findall(r"k3s/((?:gym|addon)-images?[^ ]*\.tar)", steps))
             self.assertFalse(image & images)
             seen_vms |= vms
             seen_ports |= ports
@@ -582,7 +674,8 @@ class Shims(unittest.TestCase):
         self.assertEqual(list(shim.GYM_SOURCE), listed)
         self.assertEqual(shim.GYM_SOURCE, ("src/relish/gym", "tests/suite/relish_gym.rs",
                                            "docs/book/19-built-for-agents.md", "docs/testing.md",
-                                           "scripts/gym"))
+                                           "scripts/gym", "src/bun/testapp/shop.rs",
+                                           "src/bun/testapp/shop"))
 
     def test_the_relish_shim_hides_the_gyms_own_files_from_the_source_and_kubectl_isnt_told(self):
         # The gym's description of its scenarios is their answer key (#2799).
@@ -819,7 +912,7 @@ class Runs(unittest.TestCase):
     def run_scenario(self, scenario_id, facts, solver=None):
         fake = FakeK8sCluster(facts, FIXTURES / f"k8s-{scenario_id}.json")
         result = gym.run_once(
-            K8S[scenario_id], self.directory / scenario_id / "run-1", lambda nodes, work: fake,
+            K8S[scenario_id], self.directory / scenario_id / "run-1", lambda nodes, work, scenario=None: fake,
             solver or solvers.ScriptedK8sSolver(), None, None, timeout=60, sleep=lambda s: None,
             tools={"kubectl": str(self.kubectl)},
         )
@@ -852,7 +945,7 @@ class Runs(unittest.TestCase):
     def test_the_change_cause_and_the_replicaset_say_who_and_when(self):
         fake = FakeK8sCluster({}, FIXTURES / "k8s-what-changed.json")
         result = gym.run_once(
-            K8S["what-changed"], self.directory / "what-changed" / "run-1", lambda nodes, work: fake,
+            K8S["what-changed"], self.directory / "what-changed" / "run-1", lambda nodes, work, scenario=None: fake,
             solvers.ScriptedK8sSolver(), None, None, timeout=60, sleep=lambda s: None,
             tools={"kubectl": str(self.kubectl)}, clock=lambda: 1796735967.836,
         )
@@ -884,7 +977,7 @@ class Runs(unittest.TestCase):
         # `waiting` in CrashLoopBackOff, when the solver looked (#2558).
         fake = FakeK8sCluster({"instance:web": "gym-1"}, FIXTURES / "k8s-crash-loop-lab.json")
         result = gym.run_once(
-            K8S["crash-loop"], self.directory / "lab" / "run-1", lambda nodes, work: fake,
+            K8S["crash-loop"], self.directory / "lab" / "run-1", lambda nodes, work, scenario=None: fake,
             solvers.ScriptedK8sSolver(), None, None, timeout=60, sleep=lambda s: None,
             tools={"kubectl": str(self.kubectl)},
         )

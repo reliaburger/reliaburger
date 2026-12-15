@@ -954,6 +954,23 @@ runc init was OOM-killed before the workload started: it runs inside the contain
 
 We match runc's text, which is fragile in principle: a future runc could reword it. The cost of that is small, though. If the match misses, we're back to the old generic failure, not a wrong answer. The pure function is tested on its own with runc's real message, and it works on any platform, like the cgroup helpers above.
 
+An OOM-killed init wasn't the only way `runc run` could fail and leave Bun none the wiser. A soak during 0.4.0 deployed podinfo with `args = ["--port=9898"]` and no `command`. An app's `args` replace the image's `Cmd`, and podinfo has no `Entrypoint`: its program, `./podinfo`, lives in `Cmd`. So runc was asked to run a program called `--port=9898`. It refused, with `runc run failed: unable to start container process: exec: "--port=9898": executable file not found in $PATH`, and exited 1.
+
+`owned_start` only looked for the OOM text, so anything else counted as a start. That's the right call for a workload that ran and then exited: `runc run` passes on the workload's own exit code, and a crash is the supervisor's to handle. Here, though, nothing had run. The start "succeeded" with no process behind it. A moment later Bun tried to write the instance's adoption record, which needs a pid, and the deploy failed with `runtime did not expose a process identity for durable replacement adoption` ([#2689](https://github.com/reliaburger/reliaburger/issues/2689)). Every word of that is true, and none of it helps. It even sent us looking at rolling deploys, which this brand-new app had no business using. It only rolled because its first, fresh attempt had failed the same way and left an instance behind for the retry to replace.
+
+The difference between the two exits is in the text. runc prefixes its own failures with `runc run failed:`; a workload's exit carries no such line. `runc_run_failure` in `src/grill/oci.rs` looks for it and sorts what it finds:
+
+```rust
+pub enum RuncRunFailure {
+    Refused(LaunchProblem),
+    Failed(String),
+}
+```
+
+`Refused` is runc saying `exec: "PROGRAM": executable file not found` (or `no such file or directory`, `permission denied`). It carries the same `LaunchProblem` the process runtime has used since #881, so a container whose program is missing now fails the start with `binary not found: --port=9898`, which is the actual problem, and a fresh instance shows that reason in `relish apps`, as a missing host binary does. `Failed` is any other runc error, passed on in runc's own words. The OOM check still runs first, since its explanation names the limit. A workload that exits on its own with no runc line still counts as started, and an integration test in `tests/owned_runc.rs` (`make test-linux`) holds that line, next to the one that asks runc to run `--port=9898`.
+
+The adoption record's own errors changed too. A missing pid almost always means the process had already exited, so they now say that, instead of sounding like a gap in adoption.
+
 Notice that none of these functions touch the filesystem. They compute values and return them. The actual writing to `/sys/fs/cgroup` happens elsewhere, when we're running on Linux with the right permissions. This separation is deliberate. These functions are pure: same input, same output, no side effects. That makes them testable on any platform: your CI server, your macOS laptop, anywhere. We test the computation now and test the filesystem operations in integration tests on Linux later.
 
 ### A ceiling on processes
@@ -1642,6 +1659,8 @@ pub(super) fn watches_exit(state: ContainerState) -> bool {
 `matches!` is a macro from the standard library that returns `true` when its first argument fits the pattern, here either of two variants. The planner uses it to choose which instances to read, and the loop uses it again when the answer comes back, because the instance may have moved on while the read was in flight. Keeping both checks in one function means they can't disagree.
 
 The other half is the grace itself. It now returns `Stopping`, not `Failed`, and `process_health_result` marks the instance `retry_pending` with the cause `RestartCause::NeverHealthy`. That's the same cleanup path a failed restart takes: the agent kills the process off the loop and confirms it's gone, then calls `maybe_restart`. There, a `Stopped` instance whose cause is `NeverHealthy` goes to `Failed` instead of `Pending`. It isn't restarted, because the same probe would fail the same way, and the agent records a `restart.never_healthy` decision with the probe and the failures in a row, so `relish agent explain` can say what happened.
+
+"The same probe would fail the same way" has one exception, and an upgrade walk found it ([#2756](https://github.com/reliaburger/reliaburger/issues/2756)). On a cluster, an app that waits for its workload certificate before it opens its health port can't pass a probe until the leader signs, and a leader in the middle of a restart doesn't. So when the grace runs out on an instance that still has no identity, the agent names the cause `RestartCause::IdentityMissing` instead, and the instance is restarted under its policy. Chapter 10 tells that story.
 
 Adding a variant to `RestartCause` had a cost we could see straight away: `retry_restart` matches on the cause to name the rule it records, and Rust's `match` must cover every variant, so the code stopped compiling until we said what a `NeverHealthy` restart means. It means nothing, since `maybe_restart` never restarts one, and the arm says so and returns. In C or Go a new enum value falls through a `switch` silently; here the compiler made us decide.
 
@@ -2723,6 +2742,72 @@ The field is a `BTreeMap<String, EnvValue>`, so a value can be a `PROVIDER[name:
 
 The state transition path for apps with init containers is: Pending → Preparing → Initialising → Starting → HealthWait → Running. Without init containers, it's: Pending → Preparing → Starting → HealthWait → Running. The state machine validates both paths because we added Preparing → Initialising and Initialising → Starting as valid transitions.
 
+#### Slow to answer, or lost?
+
+The wait loop in that first listing has a `?` on its state read, and so did its successor in `DeployWorker::drive_initialisers` until 0.4.0. On runc, a state read goes through the instance's process owner, which has 2 s to answer. On a busy host it sometimes doesn't, and the read comes back `GrillError::StateUnavailable`: the runtime can't say yet. `?` turned that one late answer into a failed deploy ([#2293](https://github.com/reliaburger/reliaburger/issues/2293)), while the init container ran on, perfectly healthy.
+
+The batch runner had the same cliff on its exit polls, and chapter 17 tells how we fixed it there (#2288). The fix moved to `src/bun/unanswered.rs` so the init wait could share it. `UnansweredReads` counts the reads the runtime didn't answer in a row and remembers when the first one came back. Any answer resets both. `missed` returns an `Err` with the reason only once the misses have lasted the patience and there have been at least three of them. The init wait, now `DeployWorker::wait_for_initialiser`, matches on each answer instead of using `?`:
+
+```rust
+let read = match self.grill.state(init_id).await {
+    Ok(ContainerState::Stopped) => self.grill.exit_code(init_id).await.map(Some),
+    Ok(_) => Ok(None),
+    Err(error) => Err(error),
+};
+pause = match read {
+    Ok(Some(Some(0))) => return Ok(InitEnd::Exited(None)),
+    Ok(Some(Some(code))) => {
+        return Ok(InitEnd::Exited(Some(format!("exited with code {code}"))));
+    }
+    Ok(Some(None)) => {
+        return Ok(InitEnd::Exited(Some(
+            "stopped without an exit code".to_string(),
+        )));
+    }
+    Ok(None) => {
+        unanswered.answered();
+        INIT_POLL_INTERVAL
+    }
+    Err(error @ crate::grill::GrillError::StateUnavailable { .. }) => {
+        if let Err(reason) = unanswered.missed(&error) {
+            return Ok(InitEnd::Lost(reason));
+        }
+        INIT_UNANSWERED_POLL_INTERVAL
+    }
+    Err(error) => return Err(error),
+};
+```
+
+`Ok(Some(Some(0)))` is a nested pattern: the read succeeded, the init had stopped, and its exit code was 0. Rust checks the arms top to bottom and refuses to compile a `match` that misses a case, so every shape of `Result<Option<Option<i32>>, _>` has to be handled here. Any error other than `StateUnavailable`, `NotFound` say, is an answer, and a bad one: it still fails the deploy at once. The `match` is also an expression: each arm that doesn't `return` yields the pause before the next read, 50 ms while the runtime answers and 250 ms after a miss, because a busy process owner isn't helped by being asked twenty times a second.
+
+The hard part was the number. How long should a lost init hold a deploy? An init may run for 300 s (`InitWait::timeout`), and a test in `tests/ebpf.rs` injects an init the runtime never answers about. When we first just asked again, that test waited the whole 300 s, because "not answering" looked the same as "still running". So the wait has a second, shorter bound, `InitWait::patience`: 60 s of unanswered reads in a row, the same as a batch attempt's. The longest owner stall we've seen is 27 s (#1902), so 60 s is a slow runtime with room to spare, and anything longer is lost. Whichever bound comes first fails the init, with a reason that names it:
+
+```text
+init container 0 failed for instance default__web-0: no state read answered for 60.1s (29 in a row); last: ...: process owner is busy
+init container 0 failed for instance default__web-0: did not finish within 300s
+```
+
+Both bounds live in `InitWait`, a small `Copy` struct the agent hands each deploy worker. `BunAgent::set_init_wait` replaces it, which is how the eBPF test keeps its never-answering init to a 1 s patience instead of a minute.
+
+The loop above sits in an `async` block, `observe`, which doesn't run until something polls it. The wait races it against two other futures:
+
+```rust
+let failure = tokio::select! {
+    biased;
+    () = cancelled => "deploy cancellation requested".to_string(),
+    () = tokio::time::sleep_until(deadline) => format!("did not finish within {timeout:?}"),
+    end = observe => match end {
+        Ok(InitEnd::Exited(outcome)) => return Ok(outcome),
+        Ok(InitEnd::Lost(reason)) => reason,
+        Err(error) => return Err(error.into()),
+    },
+};
+```
+
+The first version checked the deadline between reads, so a read that never came back held the deploy for as long as it hung. Racing `sleep_until(deadline)` against the loop makes 300 s a hard bound: when the deadline fires, `select!` drops `observe`, and with it the read in flight. `biased;` makes `select!` try the branches in the order written instead of at random, so a cancellation wins over a deadline that fires at the same moment. `cancelled` is the deploy's own cancellation (`relish cancel-deploy`), as the health wait has long had. Without it an operator's cancel waited out the init, up to five minutes. Every way the race ends short of an exit kills the init; retirement confirms the stop.
+
+Seven tests in `src/bun/agent/tests/mod.rs` pin the behaviour down with `MockGrill`. `an_init_state_read_the_runtime_did_not_answer_is_asked_again` leaves four state reads unanswered, then lets the init exit 0: the deploy must complete. Before the fix it failed on the first. `an_init_exit_code_read_the_runtime_did_not_answer_is_asked_again` does the same to the exit code read. `init_state_reads_unanswered_past_the_patience_fail_the_deploy` cuts the patience to 300 ms and never answers: the deploy must fail, saying for how long and why. `an_unanswering_runtime_is_asked_again_less_often` counts the reads in one second of misses: about five, where the 50 ms pause asked more than twenty. `an_init_container_past_its_deadline_fails_the_deploy` keeps the init running past a 400 ms deadline, and `an_init_state_read_that_hangs_past_the_deadline_fails_the_deploy` makes every state read take a minute: the deploy still fails at 400 ms. `cancelling_a_deploy_ends_its_init_container_wait` cancels a deploy whose init the runtime never answers about: the deploy must end cancelled within 2 s, with the init killed. An init that exits non-zero still fails at once, as `deploy_with_failing_init_container_fails` has always checked.
+
 ### Restart re-drive
 
 When a health check fails or a job exits with a non-zero code, the agent calls `maybe_restart()`. If the restart policy allows it, `maybe_restart` transitions the instance back to Pending, increments the restart counter, and applies exponential backoff. But that leaves the instance sitting in Pending. Something needs to drive it through startup again.
@@ -3228,6 +3313,8 @@ The underscores are just digit separators, like `2_000_000_000` in Python. We pi
 With the namespace comes Docker's default capability set: `CAP_CHOWN`, `CAP_SETUID`, `CAP_NET_BIND_SERVICE` and a handful more. Inside a user namespace a capability only acts on what the namespace owns, so these let an entrypoint manage its own files and processes without any say over the host's.
 
 Three details make it actually work. First, the files. Container root is host uid 2,000,000,000, and the unpacked image was owned by host root, which the namespace doesn't map at all. So the image store shifts ownership once, at unpack time: a file owned by uid 999 in the layer is owned by 2,000,000,999 on disk, and any directory the unpacker invents goes to container root. `chown` quietly clears set-uid bits, so we put the mode back afterwards (which is why Chapter 10 closes the unpacked tree to other local users). Every container on a node shares this one range (like Docker's `userns-remap`), which is what keeps the unpacked image cache shareable. Per-container ranges would need idmapped mounts for every rootfs, and we don't need that yet.
+
+Putting the mode back is where an image once reached the host. `chown` has a no-follow twin, `lchown`, but `chmod` doesn't, so the shift skipped `set_permissions` for symlink entries. It decided that from the tar header, and a *hard link* entry can make a symlink too. Hard-linking a symlink copies the link itself, text and all, and the text resolves from wherever the new name sits. An image with `d/a -> ../etc/shadow` points inside the rootfs, so the `tar` crate's check lets `h`, a hard link to `d/a`, through. At the top of the rootfs, though, `h`'s `../etc/shadow` climbs out of it to the host's file, and the shift then set that file's mode to whatever the layer asked for, setuid bits included. The shift now asks the disk with `symlink_metadata` rather than trusting the header, and `a_hard_linked_relative_symlink_cannot_change_a_host_files_mode` in `src/grill/image.rs` builds exactly that layer. Its neighbours try the other classic tricks, a symlink to a host directory followed by a file under it, `../` and absolute names, hard links to host files, a file or directory over a symlink, and check that the host side of the temporary directory is left alone. The `tar` crate already refuses all of those; the tests keep it that way.
 
 Second, `/sys`. The kernel only lets a user namespace mount a fresh `sysfs` if it also owns the network namespace, and ours was created by the node beforehand. Rootless mode already had the answer, a read-only bind of the host's `/sys`, so both paths share it now.
 

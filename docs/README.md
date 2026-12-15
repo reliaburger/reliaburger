@@ -5,8 +5,8 @@ laptop, see the [quickstart guide](quickstart.md). For the architectural vision,
 see the [whitepaper](whitepaper.md); for status and what's next, see the
 [roadmap](roadmap.md).
 
-0.3.5 was released on 4 December 2026. Its signed binaries, guest images and
-installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.5),
+0.3.6 was released on 12 December 2026. Its signed binaries, guest images and
+installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
 Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production
@@ -15,9 +15,11 @@ release follows the same [build, staging and promotion procedure](releasing.md#m
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
-The limits below are the ones 0.3.5 ships with; the [changelog](../CHANGELOG.md)
+The limits below are the ones 0.3.6 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
-what comes after it. The [feature status page](https://reliaburger.com/features)
+what comes after it: next is 0.4.0, "The front door", with ACME
+certificates for the ingress, an ingress address that fails over between
+bare-metal nodes, and TCP and exec health checks. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
 issues; its source is [features.toml](features.toml).
 
@@ -43,7 +45,7 @@ and trade-offs against other projects, with dated evidence and explicit release 
 
 ## What's in the binary
 
-This is what 0.3.5, the release the installer fetches, does. Each node runs
+This is what 0.3.6, the release the installer fetches, does. Each node runs
 one agent, `bun`; you drive the cluster with one CLI, `relish`. Scheduling,
 clustering, service discovery, ingress, PKI, secrets, an image registry,
 metrics, logs, GitOps, jobs and fault injection are compiled into that agent,
@@ -64,7 +66,9 @@ workload reads with `envFrom` is copied into its `env`; any other ConfigMap,
 and every Secret, only gets a warning, so those values move into `env` or
 `config_file` by hand.
 `relish import` writes the equivalent TOML if you'd rather keep that, and
-`--strict` fails a CI run on anything it couldn't convert exactly.
+`--strict` fails a CI run on anything it couldn't convert exactly. It
+reads a Docker Compose file too, naming every key it approximated or dropped
+([coming from Compose](manual/09_kubernetes.md#coming-from-compose)).
 
 **Clustering without etcd.** Nodes find each other and detect failure with SWIM
 gossip. A small Raft council, embedded in the agent, holds cluster state. It
@@ -108,6 +112,12 @@ the release gate doesn't exercise it).
 at a real address, unless an app or job's `allow_from` lets a named caller
 in, and egress allowlists hold apps and jobs to the hosts they list.
 
+**A way in for operators.** `relish exec` runs a command inside an instance,
+and `relish port-forward shop/api 8080:80` tunnels a local port to one
+instance's port over the API connection, with your token and exec's
+authorisation, audited, and with nothing published or left behind on the node
+([networking](manual/03_networking.md#reaching-one-instance-from-your-machine)).
+
 **An audit log.** Each node keeps a durable, bounded log of who applied,
 deleted, exec'd, upgraded or broke what, and from where. `relish audit` reads
 it.
@@ -129,7 +139,9 @@ killed or frozen instances, and drained or failed nodes. Every fault has a
 duration and cleans up after itself. Injection needs `--acknowledge`, a
 Deployer credential and an operator opt-in on each node, and it's refused when
 it would take out every replica or put the council's quorum at risk.
-`relish test --chaos` runs scripted recovery scenarios.
+`relish wtf` puts an active fault on the findings of the app it affects, so
+a drill isn't mistaken for an outage. `relish test --chaos` runs scripted
+recovery scenarios.
 
 **Deploys and GitOps.** Health-gated rolling deploys with automatic rollback,
 blue-green switches and autoscaling on metrics. Point the cluster at a Git
@@ -211,10 +223,17 @@ and 0.3.0 each change them again, so a 0.2.8 cluster starts afresh on 0.3.0;
 moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.3 keeps 0.3.2's (61/76), so a 0.3.2 cluster rolls onto it in place,
 0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4,
-and 0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5
+0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5,
+and 0.3.6 moves the state format to 79, so a 0.3.5 cluster starts afresh on 0.3.6
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
-recorded.
+recorded. To start afresh without re-applying everything by hand,
+`relish cluster export DIR --seal-to KEY` writes the old cluster's apps,
+scheduled jobs, namespaces, quotas, permissions, policies and sealed secrets
+as `relish apply` TOML, and says what it left out; `relish cluster import DIR
+--key FILE` applies them to the new cluster. A cluster can only export
+itself from 0.3.6 on, so this helps from 0.3.6 to the next bump
+([manual](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)).
 
 **Diagnostics built for incidents.** `relish wtf` correlates cluster health into
 a table of checks with what's wrong; `--short` prints only the problems and
@@ -243,6 +262,9 @@ TUI; `relish dashboard` opens the web UI through your authenticated CLI session.
 The TUI scales an app with `+` and `-` on its Instances tab, after asking, as
 `relish scale web --replicas 3` does from the shell. The count goes into the
 app's spec, so the next apply of its file puts back the file's count.
+`relish set env web POOL_SIZE=12` changes one env value the same way, as a
+rolling deploy in the history and the audit log, and `relish apply -f -`
+reads a manifest from a pipe.
 
 **The manual ships in the binary.** `relish manual` is a searchable reader with
 runnable examples, and `relish source` fuzzy-searches the exact source the
@@ -605,7 +627,7 @@ xcode-select --install
 
 ## Container runtimes (optional)
 
-For 0.3.5, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
+For 0.3.6, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
 
 ### runc (Linux)
 
@@ -644,7 +666,7 @@ or operator firewall rules when diagnosing direct-host connectivity.
 
 ### macOS containers: managed Linux VMs
 
-For 0.3.5, run containers through the [managed laptop quickstart](quickstart.md):
+For 0.3.6, run containers through the [managed laptop quickstart](quickstart.md):
 
 ```sh
 relish setup --quickstart --nodes 3
@@ -658,7 +680,7 @@ foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
 mutate the Apple daemon, and their recovery guarantees are not yet complete.
 The adapter and its manual development tests remain in the repository for future
-work; they are outside the 0.3.5 runtime profile.
+work; they are outside the 0.3.6 runtime profile.
 
 ### ProcessGrill (built-in fallback)
 
@@ -674,11 +696,13 @@ error. Lost owner processes remain uncertain and require operator investigation.
 Process `relish exec` commands use child owners too. Cancelling the runtime request or killing Bun
 closes its owner socket and triggers command retirement; application cleanup
 waits for those owners and their foreground children. Each application permits
-sixteen concurrent exec requests, with a five-minute deadline, 64 KiB request
-limit and 1 MiB combined stdout/stderr response limit. Commands inherit the host
+sixteen concurrent exec requests. A one-shot exec has a five-minute deadline,
+64 KiB request limit and 1 MiB combined stdout/stderr response limit. A
+streaming exec session hands the owner the command's terminal or pipes, has no
+deadline and ends when its socket closes. Commands inherit the host
 environment and run without container isolation.
 
-**0.3.5 contract: foreground workloads only.** The main process stays under Bun's
+**0.3.6 contract: foreground workloads only.** The main process stays under Bun's
 supervision and children must remain in its supervised process group. A service
 can run unattended and spawn workers; foreground does not mean an open terminal.
 Use the application's foreground/no-daemon option. A shell wrapper should `exec`
@@ -1122,35 +1146,46 @@ ending in the command to run next. It exits 0 when it got an answer;
 3 when it couldn't reach or authenticate to the cluster, 4 when it was
 refused and 5 for anything else, in every output format. `-o json` prints the agent
 envelope. The lists live in `relish apps` (one row per app, problems first;
-`relish apps NAME` or `--instances` for instances) and `relish nodes`
+`relish apps NAME` or `--instances` for instances, and `relish apps NAME
+--spec` for an app's spec with its secrets left out) and `relish nodes`
 (version, usage and allocation per node); both filter with `--unhealthy`.
 
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
-`version`, `schema`, `context` (the first call: `relish status`'s screen and
-summary, findings, unknowns, the soonest faults with who injected them,
-leases, proposals and the newest events), `diagnose` (`wtf`'s findings
-with their evidence and pointers into the manual and the source), `explain`
+`version`, `schema`, `context` (the first call: `relish status`'s screen,
+findings with their nodes and a crash loop's first error line, unknowns, the
+soonest faults with who injected them, leases, proposals, the newest events,
+and a `next` that names the command that usually finishes the job),
+`diagnose` (`wtf`'s findings
+with their evidence and pointers into the manual and the source; a finding
+that follows from another, such as an app pinned to a dead node, names it as
+its `cause`), `explain`
 (what a finding id means and the constants and code that decide it, or why the
 cluster restarted an instance, placed it or refused a deploy: the rule, the
-evidence and the code), `timeline` (what changed in a window, merged from
+evidence and the code; `--placement APP` answers for every replica, placed or
+not), `spec` (an app's declared and running spec, every env value and secret
+redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
 events, the audit log and deploys, also `relish timeline` for people), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary
-of what was left out), `manual` (`search` and `show` over this manual),
+of what was left out and what was redacted; IP addresses become aliases such
+as `ipv4-1`, or the node's name for a cluster node, as they do in `timeline`,
+`context` and `diagnose`), `manual` (`search` and `show` over this manual),
 `upgrade-check` (whether the cluster can take the latest release, with the
 reasons), `verify` (whether every node's `bun` and this `relish` are the
 published release, by SHA-256 and release signature, also as `relish verify`
 for people, with `--metadata` for air-gapped clusters), `patch` (build, test and try a fix on a throwaway cluster), `report`
 (a redacted bug report, with a fingerprint for finding duplicates, for a human
-to read and post; it never posts, and makes no network call), `lease` (`take`,
+to read and post; it never posts, `--collect logs=APP` and its siblings fetch
+and redact evidence from the cluster, `--evidence -` reads standard input, and
+`--out -` writes nothing and returns the draft), `lease` (`take`,
 `renew` and `release` a short lease on an app or a namespace before changing
 it; someone else's is `lease_held`, naming them; `relish lease` is the
 people's side, with `list` and `break`, and `context` lists every lease),
 `propose` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`,
-`cancel-deploy` or `clear-fault`, for a person to
+`cancel-deploy`, `set-env` or `clear-fault`, for a person to
 approve: an agent token, `relish token create --agent`, can't change anything
 directly; the cluster writes the summary, diff, blast radius (with the
 scheduler's forecast of where new instances go, and how many it can't
@@ -1173,11 +1208,13 @@ commands as MCP tools over stdio (`claude mcp add reliaburger -- relish mcp`),
 sending a read-only token it makes for itself when the context's is admin,
 derived from the same definitions, with `--toolsets`, `--no-logs` and
 `--namespace` to narrow them; commands that write, build or reach past the
-cluster API aren't tools. Its answers are 8 KiB unless a call asks for more,
+cluster API aren't tools, and `report` is one only as a draft that writes
+nothing. Its answers are 8 KiB unless a call asks for more,
 up to 128 KiB, so a small local model's window holds them; `--max-bytes`
 changes the default. A budget too small for the whole agent guide gets its
 outline, the contents and the sections to read first, and `relish agent
-guide --section` reads one section. `relish mcp --propose` adds the proposing and lease
+guide --section` reads one section, by its id or the name of a command it
+explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
 `--namespace`. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source
@@ -1643,7 +1680,7 @@ source = "/srv/import"              # host path: never chowned by Bun
 
 A managed volume is `chown`ed to the container process's host uid and gid (container uid `u` is host uid `2000000000 + u`) the first time it's mounted, and left alone after that, so an entrypoint that hands `/data` to a service user keeps it that way across restarts. If the image's `USER` (or `run_as_user`) changes, files the previous user owned move to the new one. A host-path directory stays as you made it: own it by the mapped uid (`sudo chown 2000000999:2000000999 /srv/import` for container uid 999) or make it world-writable, otherwise Bun logs a warning at start and the container can only read it. There is no `fs_group`; `relish import` drops Kubernetes `fsGroup` with a warning. A node mounts a host path only under a prefix in its `[storage] allowed_host_paths` (empty by default, so every host path is refused) and never its own storage or security directories; a token with a `[permission]` block also needs `host-exec` to deploy one.
 
-In a cluster the scheduler places every replica that fits. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move.
+In a cluster the scheduler places every replica that fits, spreading an app's replicas over the nodes first and, since 0.3.6, preferring the emptiest node; `[app.NAME.placement] strategy = "pack"` prefers the fullest instead. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move.
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 
@@ -1921,7 +1958,9 @@ that gossip reports dead is named rather than silently left out.
 
 `relish events` lists the cluster's recent events, merged from every node
 (`--app`, `--severity`, `--limit`). `relish exec <app> <cmd>` runs a command
-once, without stdin or a terminal, and exits with its exit code. `relish
+in an instance, streaming its output, and exits with its exit code; `relish
+exec -it <app> -- sh` is a shell with a terminal, and `--instance` picks the
+instance. With `-o json` it runs once, without stdin or a terminal. `relish
 resolve <name> --namespace <ns>` picks a service whose name exists in several
 namespaces. `-o json` works on every command except the nine interactive
 ones (`tui`, `dashboard`, `manual`, `source`, the guided `setup`, `dev
@@ -2019,7 +2058,7 @@ different name or namespace for the other kind.
 
 Release maintainers: see [the build, signing and publication procedure](releasing.md).
 
-Direct Apple Container is disabled for 0.3.5 while interrupted daemon-command
+Direct Apple Container is disabled for 0.3.6 while interrupted daemon-command
 recovery remains unfinished. Use the managed Linux/runc quickstart on macOS.
 
 Node chaos (kill, drain, pressure and council partitions) reserves one cluster-wide

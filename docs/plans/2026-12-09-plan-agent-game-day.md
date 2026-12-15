@@ -10,8 +10,11 @@ fault tools), both in
 the fix for [#2844](https://github.com/reliaburger/reliaburger/issues/2844)
 on `0-4-0/fix-2844`
 ([`106a9c866`](https://github.com/reliaburger/reliaburger/commit/106a9c866)).
-Nothing here is decided until the maintainer says so; the decisions are at
-the end.
+**Decided (maintainer, 15 December 2026):** the recommendations below are
+approved: decision 1 is (b), the fault-only grant, with decision 6's lease check.
+Decision 12 became 0.4.1 for both issues, which moved to the
+[0.4.1 milestone](https://github.com/reliaburger/reliaburger/milestone/7)
+the same day.
 
 ## The problem
 

@@ -75,7 +75,8 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "the scheduler filtered the nodes that can run the app, then picked the one \
                   running the fewest of its replicas and, among those, the highest score: \
-                  bin-packing 50, preferred labels 20, image already cached 15, uptime 5",
+                  fit 50 (the emptiest node under the default `spread` strategy, the fullest \
+                  under `pack`), preferred labels 20, image already cached 15, uptime 5",
         evidence: &[
             (
                 "<instance>",
@@ -162,6 +163,32 @@ pub const RULES: &[DecisionRule] = &[
         meaning: "the runtime couldn't start the instance on an earlier attempt, so the node \
                   cleaned up and tried again, within the restart budget and after the backoff",
         evidence: RESTART_EVIDENCE,
+    },
+    DecisionRule {
+        id: "restart.identity_missing",
+        kind: DecisionKind::Restart,
+        meaning: "the instance never passed its health check during its startup grace while \
+                  it still had no workload identity, so the node restarted it instead of \
+                  failing it: the app may wait for its certificate, which the leader hadn't \
+                  signed yet",
+        evidence: &[
+            ("instance", "the instance restarted"),
+            ("attempt", "which restart this is, counting from 1"),
+            (
+                "restart_limit",
+                "the app's restart budget, or `unlimited` for a long-running app",
+            ),
+            (
+                "backoff_seconds",
+                "how long the node waited before this restart",
+            ),
+            (
+                "consecutive_failures",
+                "the failed probes in a row when the startup grace ran out",
+            ),
+            ("probe", "the protocol, port and path probed"),
+            ("interval_seconds", "the time between probes"),
+        ],
     },
     DecisionRule {
         id: "restart.health_failed",

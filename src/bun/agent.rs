@@ -105,6 +105,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod port_forward;
 mod producer_release;
 mod records;
 mod resource_faults;
@@ -123,7 +124,9 @@ mod trace;
 mod volumes;
 
 use app_stop::{PendingStops, StopPurpose};
-pub use commands::{AgentCommand, ApplyEvent, FaultClearance, LogExecutionSelection};
+pub use commands::{
+    AgentCommand, ApplyEvent, AttachedSession, FaultClearance, LogExecutionSelection,
+};
 pub use consumer::ConsumerUpdate;
 use deploy_ops::{DeployOp, DeployOps, PreparedInstance, RollingInstance};
 use deploy_worker::DeployWorker;
@@ -145,8 +148,33 @@ use trace::MAX_CONCURRENT_TRACES;
 use trace::backend_addresses;
 
 /// Maximum time an init container may run before the deploy fails. Bounds the
-/// init wait so a hung init can't wedge the agent event loop indefinitely.
-const INIT_TIMEOUT_SECS: u64 = 300;
+/// init wait so a hung init can't hold its deploy indefinitely.
+const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long an init container's state reads may go unanswered in a row
+/// (`StateUnavailable`) before it counts as lost and the deploy fails
+/// (#2293). A disk stall has held a process owner for 27 s (#1902); this is
+/// twice that, with room to spare, as for a batch attempt's exit polls.
+const INIT_READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a deploy waits on each of its init containers.
+#[derive(Debug, Clone, Copy)]
+pub struct InitWait {
+    /// The most an init container may run before the deploy fails.
+    pub timeout: std::time::Duration,
+    /// How long its state reads may go unanswered in a row before it
+    /// counts as lost, within `timeout`.
+    pub patience: std::time::Duration,
+}
+
+impl Default for InitWait {
+    fn default() -> Self {
+        Self {
+            timeout: INIT_TIMEOUT,
+            patience: INIT_READ_PATIENCE,
+        }
+    }
+}
 
 /// Most bytes of an init container's captured stderr carried into its failure.
 /// Runc prints why it refused to start (an occupied cgroup, a missing binary)
@@ -154,7 +182,7 @@ const INIT_TIMEOUT_SECS: u64 = 300;
 const INIT_FAILURE_STDERR_BYTES: u64 = 400;
 
 /// How many event-loop ticks (~1s each) between attempts to provision an
-/// identity for a running instance that has none — frequent enough to heal
+/// identity for a started instance that has none — frequent enough to heal
 /// promptly, infrequent enough not to hammer an unreachable council.
 const IDENTITY_RETRY_TICKS: u32 = 30;
 
@@ -1013,9 +1041,12 @@ pub struct BunAgent<G: Grill> {
     /// Set while an upgrade is staged/executing: new deploys are refused,
     /// running workloads are untouched.
     draining: Arc<std::sync::atomic::AtomicBool>,
-    /// Ticks since the last attempt to provision identities for running
+    /// Ticks since the last attempt to provision identities for started
     /// instances that have none (see `IDENTITY_RETRY_TICKS`).
     identity_retry_ticks: u32,
+    /// When each instance whose `ca.pem` the council no longer gives may be
+    /// renewed for it (#2758).
+    bundle_renewals: identity::BundleRenewals,
     /// Sender cloned into each spawned deploy task so it can ask the loop to
     /// perform its authoritative `&mut self` steps (DEP4/codex-M3).
     deploy_ops_tx: mpsc::Sender<DeployOp>,
@@ -1038,6 +1069,9 @@ pub struct BunAgent<G: Grill> {
     /// How long an ordinary stop waits after SIGTERM before SIGKILL.
     /// `STOP_GRACE_SECS` unless a test shortens it with `set_stop_grace`.
     stop_grace: std::time::Duration,
+    /// How long a deploy waits on each init container, and on its runtime
+    /// to answer about one. [`InitWait::default`] unless a test shortens it.
+    init_wait: InitWait,
     /// How long node shutdown may spend stopping instances gracefully:
     /// `SHUTDOWN_STOP_BUDGET` unless a test shortens it.
     shutdown_budget: std::time::Duration,
@@ -1270,11 +1304,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             upgrade: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity_retry_ticks: 0,
+            bundle_renewals: identity::BundleRenewals::new(identity::BUNDLE_RENEWAL_SPREAD),
             deploy_ops_tx,
             deploy_ops_rx,
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1445,11 +1481,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             upgrade: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity_retry_ticks: 0,
+            bundle_renewals: identity::BundleRenewals::new(identity::BUNDLE_RENEWAL_SPREAD),
             deploy_ops_tx,
             deploy_ops_rx,
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1795,6 +1833,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.stop_grace = grace;
     }
 
+    /// Override how long a deploy waits on each init container and on the
+    /// runtime to answer about one. Production keeps [`InitWait::default`];
+    /// tests whose runtime never answers on purpose use a short patience.
+    pub fn set_init_wait(&mut self, wait: InitWait) {
+        self.init_wait = wait;
+    }
+
     /// Override how long node shutdown may spend stopping instances
     /// gracefully before it kills what still runs. Production keeps
     /// `SHUTDOWN_STOP_BUDGET`, as with `set_stop_grace`.
@@ -2103,7 +2148,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.reresolve_egress();
         self.sweep_kernel_networking().await;
-        self.check_identity_rotation();
+        let trust_bundle = self.workload_trust_bundle().await;
+        self.check_identity_rotation(trust_bundle.as_deref());
     }
 
     /// Receive a snapshot request from the cluster handle, or pend forever.

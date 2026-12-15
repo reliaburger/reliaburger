@@ -14,6 +14,12 @@ the port block up by PORT_STRIDE, names its VMs gymk8s-N-1 to -3, forwards
 its API server to 16443 + N - 1 and builds a planted `relish` in a target
 directory of its own. An explicit `--port-base`, `GYM_LAB_PREFIX` or
 `--plant-target-dir` still wins over the derived one.
+
+The k3s lab's Prometheus (reset --prometheus) is forwarded to 19090 + N - 1.
+The Reliaburger Linux lab (`rb-lab/lab.sh`) is named the same way: VMs
+gymrb-1 to -3 (gymrb-N-1 to -3), node 1's API on 17117 + N - 1, setup's
+tunnels from 26100 + 10 * (N - 1), and its state in
+$GYM_RB_HOME/instance-N; `GYM_RB_LAB_PREFIX` renames its VMs.
 """
 import os
 
@@ -26,6 +32,11 @@ PORT_BASE = 29400
 PORT_STRIDE = 100
 LAB_PREFIX = "gymk8s"
 API_PORT = 16443
+PROMETHEUS_PORT = 19090
+RB_LAB_PREFIX = "gymrb"
+RB_API_PORT = 17117
+RB_SETUP_PORT = 26100
+RB_SETUP_STRIDE = 10
 
 
 def parse(text):
@@ -61,6 +72,33 @@ def lab_vms(instance, prefix=None):
 def api_port(instance):
     """The host port the instance's k3s API server is forwarded to."""
     return API_PORT + instance - 1
+
+
+def prometheus_port(instance):
+    """The host port the instance's k3s Prometheus is forwarded to."""
+    return PROMETHEUS_PORT + instance - 1
+
+
+def rb_lab_prefix(instance):
+    """The prefix of the instance's Reliaburger lab VMs: gymrb, then gymrb-2 and on."""
+    return RB_LAB_PREFIX if instance == DEFAULT else f"{RB_LAB_PREFIX}-{instance}"
+
+
+def rb_lab_vms(instance, prefix=None):
+    """The instance's three Reliaburger lab VMs."""
+    prefix = prefix or rb_lab_prefix(instance)
+    return [f"{prefix}-{index}" for index in (1, 2, 3)]
+
+
+def rb_api_port(instance):
+    """The host port the instance's Reliaburger lab forwards node 1's API to."""
+    return RB_API_PORT + instance - 1
+
+
+def rb_setup_ports(instance):
+    """The first port `relish setup` tunnels through, and its ingress port."""
+    first = RB_SETUP_PORT + (instance - 1) * RB_SETUP_STRIDE
+    return first, first + 8
 
 
 def plant_target_dir(base, instance):

@@ -3589,6 +3589,114 @@
       ]
     },
     {
+      "id": "issue-2689-legacy-oci-owned_runc-a_program_runc_cannot_execute_fails_the_start_naming_it",
+      "issue": 2689,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_program_runc_cannot_execute_fails_the_start_naming_it",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_program_runc_cannot_execute_fails_the_start_naming_it",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2111-legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+      "issue": 2111,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_port_forward_reaches_a_port_inside_a_runc_instances_own_network",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2689-legacy-oci-owned_runc-a_workload_that_exits_on_its_own_still_started",
+      "issue": 2689,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-a_workload_that_exits_on_its_own_still_started",
+          "binary": "reliaburger::owned_runc",
+          "test": "a_workload_that_exits_on_its_own_still_started",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2881-legacy-oci-owned_runc-runc_exec_of_commands_that_exit_at_once_never_hangs",
+      "issue": 2881,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_runc-runc_exec_of_commands_that_exit_at_once_never_hangs",
+          "binary": "reliaburger::owned_runc",
+          "test": "runc_exec_of_commands_that_exit_at_once_never_hangs",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_runc.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2041-legacy-oci-owned_runc-runc_container_paused_by_smoker_takes_its_stop_signal_at_once",
       "issue": 2041,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
@@ -4206,6 +4314,32 @@
           ]
         },
         {
+          "id": "issue-2722-runc_a_spinning_container_reads_busy_through_its_cgroup",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_spinning_container_reads_busy_through_its_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/mayo/collector.rs",
+            "src/mayo/job_metrics.rs"
+          ]
+        },
+        {
+          "id": "issue-2847-runc_a_cpu_limited_container_counts_throttled_periods",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_cpu_limited_container_counts_throttled_periods",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs",
+            "src/mayo/collector.rs",
+            "src/mayo/job_metrics.rs"
+          ]
+        },
+        {
           "id": "issue-2392-runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_exec_output_past_the_limit_is_cut_and_the_first_mebibyte_returned",
@@ -4362,6 +4496,18 @@
           ],
           "sources": [
             "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-2726-resident_code_is_locked_once_it_has_run",
+          "binary": "reliaburger",
+          "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/resident_code.rs",
+            "src/bin/bun.rs"
           ]
         },
         {
@@ -5072,6 +5218,28 @@
           "id": "legacy-ci-reliaburger-ebpf-persistent_policy_refuses_wrong_map_layout_and_foreign_map_identity",
           "binary": "reliaburger::ebpf",
           "test": "persistent_policy_refuses_wrong_map_layout_and_foreign_map_identity",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+          "binary": "reliaburger::ebpf",
+          "test": "a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
+          "binary": "reliaburger::ebpf",
+          "test": "a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts",
           "requires": [
             "linux-root-storage"
           ],
@@ -6174,6 +6342,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "binary": "reliaburger::placement",
+          "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-partition_isolates_a_node_for_real",
           "binary": "reliaburger::placement",
           "test": "partition_isolates_a_node_for_real",
@@ -6196,9 +6375,31 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "binary": "reliaburger::placement",
+          "test": "wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-losing_the_leader_node_places_only_its_replica_on_the_survivors",
           "binary": "reliaburger::placement",
           "test": "losing_the_leader_node_places_only_its_replica_on_the_survivors",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-request_less_apps_spread_over_the_cluster",
+          "binary": "reliaburger::placement",
+          "test": "request_less_apps_spread_over_the_cluster",
           "requires": [
             "cluster-tests"
           ],
@@ -6364,6 +6565,17 @@
           "id": "legacy-ci-reliaburger-placement-rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale",
           "binary": "reliaburger::placement",
           "test": "rolling_back_through_a_node_that_never_ran_the_app_keeps_its_scale",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-set_env_through_a_follower_rolls_out_a_new_spec_into_history",
+          "binary": "reliaburger::placement",
+          "test": "set_env_through_a_follower_rolls_out_a_new_spec_into_history",
           "requires": [
             "cluster-tests"
           ],
@@ -7156,6 +7368,33 @@
       ]
     },
     {
+      "id": "issue-2879-runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+      "issue": 2879,
+      "promise": "A fresh-runc single-task run that the kernel OOM-kills reports its failure within its task timeout, whatever its log forwarder does.",
+      "supported_paths": [
+        "Rootful Linux owned containers with warmed digest-pinned images"
+      ],
+      "cases": [
+        {
+          "id": "fresh-runc-runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+          "binary": "reliaburger::owned_task_arrays",
+          "test": "runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/owned_task_arrays.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A single-task run's outcome never waits on a log follower or a log sink past a bounded drain."
+      ],
+      "boundaries": [
+        "This image-backed case requires the warmed-image Linux gate; the network-isolated OCI interruption driver cannot substitute."
+      ]
+    },
+    {
       "id": "issue-638-a_durable_cron_occurrence_keeps_its_run_identity_across_leadership_change",
       "issue": 638,
       "promise": "Cron occurrence IDs survive leader replacement without duplicate dispatch.",
@@ -7200,6 +7439,33 @@
           "id": "common-cron_in_one_namespace_fires_while_another_fills_the_bulk_cap",
           "binary": "reliaburger::cluster_task_arrays",
           "test": "cron_in_one_namespace_fires_while_another_fills_the_bulk_cap",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2754-a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+      "issue": 2754,
+      "promise": "A drained, unready, retired or cordoned node is granted no new job chunks, so a cron run due during a drain runs on another ready node.",
+      "supported_paths": [
+        "Cron occurrence on a real three-node council while one node's readiness is degraded, as relish fault node-drain degrades it."
+      ],
+      "refused_paths": [
+        "Chunks the drained node already holds are not taken back; it is only granted nothing new."
+      ],
+      "boundaries": [
+        "Real multi-node consensus and readiness reporting in the declared gate are required."
+      ],
+      "cases": [
+        {
+          "id": "common-a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
           "requires": [
             "cluster-tests"
           ],
@@ -8952,6 +9218,71 @@
       ]
     },
     {
+      "id": "issue-2714-blue-green-switch-keeps-a-healthy-backend",
+      "issue": 2714,
+      "promise": "A blue-green switch, and the rollback after it, keeps a healthy backend for the service in every node's service view and ingress route throughout, with both replicas pinned to one node.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with each new spec written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-2714-blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "binary": "reliaburger::cluster_failover",
+          "test": "blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "Blue does not begin retiring until the committed catalogue names every green backend healthy, or the 30 s patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery, so it never fences an execution; the order against the leader's fence is pinned by the agent tests in src/bun/agent/tests/cutover.rs, not by this case."
+      ]
+    },
+    {
+      "id": "issue-2748-rolling-retires-the-last-old-instance-once-routed",
+      "issue": 2748,
+      "promise": "A rolling update retires the last old instance on its node only once the committed catalogue names every healthy replacement it started, on this node and healthy, or the 30 s patience runs out, so the leader's fence never leaves the catalogue with no healthy backend.",
+      "supported_paths": [
+        "One agent rolling a real redeploy, with the catalogue modelled: the fence drops an old instance at its first release ask, and a replacement enters only through a report"
+      ],
+      "cases": [
+        {
+          "id": "issue-2748-a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        },
+        {
+          "id": "issue-2748-a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "binary": "reliaburger",
+          "test": "bun::agent::tests::cutover::a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/bun/agent/tests/cutover.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The last old instance does not begin its release before the catalogue routes to the replacements, unless the patience runs out."
+      ],
+      "boundaries": [
+        "The in-process cluster runs without durable discovery and never fences, so no cluster case covers the fence; earlier old instances retire without the wait, and the restoration of an aborted rollout does not wait."
+      ]
+    },
+    {
       "id": "issue-695-interrupted-snapshot-is-cleaned-up",
       "issue": 695,
       "promise": "A volume snapshot whose create was cut between the Btrfs subvolume and its metadata never leaks a hidden subvolume: the next start deletes it, and a metadata-less subvolume without an intent is reported, never silently skipped.",
@@ -9352,7 +9683,8 @@
       "supported_paths": [
         "With no free room on any node, the leader places the replica on the node with the most room after apps (placement.jobs_yield_to_apps).",
         "A node that refuses an app it could fit by draining job work claims the room: idle executors retire, busy ones retire after their command, and no new job work takes it; the refusal isn't reported, and the reconciler retries every 5 s.",
-        "The claim ends when the app is admitted or leaves, or lapses 60 s after the first refusal into a reported full refusal and a 5-minute cooldown."
+        "The claim ends when the app is admitted or leaves, or lapses 60 s after the first refusal into a reported full refusal and a 5-minute cooldown.",
+        "A rolling or blue-green replacement refused for room job work holds claims one replacement's request and waits for it, rolling back only once the claim lapses (#2699)."
       ],
       "refused_paths": [
         "Room other apps hold never yields: a node full of apps is still no room.",
@@ -9372,6 +9704,93 @@
           "sources": [
             "tests/cluster_task_arrays.rs",
             "tests/support/cluster.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-710-interactive-exec",
+      "issue": 710,
+      "promise": "relish exec streams a command's output, sends stdin, gives it a terminal of its own and passes its exit code; ending the session kills the command.",
+      "supported_paths": [
+        "runc exec under the launcher's process owner, with a terminal or with pipes",
+        "A session opened through another node's relay under the caller's own token"
+      ],
+      "refused_paths": [
+        "A command never outlives its session: a closed session stops it, terminal or not.",
+        "A caller who can't exec is refused before any session starts, through the relay too."
+      ],
+      "boundaries": [
+        "Resize reaches the container through runc's SIGWINCH handling; the busybox fixture's stty reads it."
+      ],
+      "cases": [
+        {
+          "id": "interactive-exec-runc_exec_with_tty_reports_a_terminal",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_with_tty_reports_a_terminal",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-runc_exec_resize_reaches_the_container",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_resize_reaches_the_container",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-runc_exec_pipes_stdin_and_passes_the_exit_code",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_pipes_stdin_and_passes_the_exit_code",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-closing_a_runc_session_kills_the_command",
+          "binary": "reliaburger::runc_exec",
+          "test": "closing_a_runc_session_kills_the_command",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-exec_attach_through_the_relay_reaches_another_node",
+          "binary": "reliaburger::placement",
+          "test": "exec_attach_through_the_relay_reaches_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/bun/api/exec_session.rs"
           ]
         }
       ]

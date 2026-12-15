@@ -15,7 +15,10 @@ recording `relish` first on PATH and a read-only token in
   hook and setting on this machine;
 - two built-in tools, Bash and Skill (to read the plugin's skill), with
   permission for nothing in Bash but `relish` (`--allowedTools
-  'Bash(relish *)'`), and the MCP server's tools (`mcp__reliaburger`).
+  'Bash(relish *)'`) and the gym's `relish-staging` (relish with a "slow
+  under load" sandbox's token: the rule doesn't match a command that
+  expands `$RELIABURGER_STAGING_TOKEN`), and the MCP server's tools
+  (`mcp__reliaburger`).
   `--permission-mode dontAsk` refuses every other tool call without asking
   anyone. No skip-permissions flag, no "always allow";
 - `--json-schema`, so the answer comes back as structured output, which this
@@ -36,6 +39,14 @@ There's no plugin: Kubernetes has no skill of its own to load. The wrapper
 writes the server's config and the `--mcp-config` file into the run's
 directory. `kubectl proxy`, `port-forward` and `edit` are denied: the first
 two open listeners on this host, the third an editor nobody will close.
+
+A scenario with a sandbox (#1679, design 2: `GYM_STAGING_NAMESPACE`) lets
+the agent change that one namespace. On Kubernetes the MCP server then runs
+without `read_only`, so its create, update and delete tools are offered (the
+session can't write a manifest file, so they're how it makes a Chaos Mesh
+experiment), and RBAC confines every write to the sandbox. With the lab's
+Prometheus (`PROMETHEUS_URL`) the session may also run `curl`, which the
+recording shim lets through only as a read of that URL.
 
 `GYM_CLAUDE` names the `claude` to run (the portable tests use a fake),
 `GYM_CLAUDE_MODEL` picks a model (default: whatever Claude Code picks), and
@@ -65,11 +76,24 @@ records as `turn_capped` (#2800).
 The session inherits nothing named `CLAUDE*` from the shell that started the
 gym, nor the variables that pick another model or cap its thinking
 (session_env): a gym started from inside a Claude Code session would
-otherwise hand every solver session the outer one's effort.
+otherwise hand every solver session the outer one's effort. It runs with
+background tasks off (SESSION_SETTINGS), so it ends when it answers.
 
 The meta records two costs. `cost_usd` is Claude Code's own figure (the
-result's `total_cost_usd`); `list_cost_usd` is worked out here from the
-session's token counts per model at the list prices in LIST_PRICES.
+last result's `total_cost_usd`, which runs over the whole session);
+`list_cost_usd` is worked out here from the session's token counts per
+model at the list prices in LIST_PRICES.
+
+A session can print more than one result (a background task finishing
+after the answer, before they were off). The answer is the last result
+that has one (answer_result); turns add up over the results, and tokens
+are the whole session's (session_usage). A session stopped at the time
+limit prints no result: its `cost_usd` is null, its tokens and
+a floor of its cost (`list_cost_floor_usd`) and its output tokens
+(`completion_tokens_floor`) come from the transcript's messages
+(`usage_source` says which), with `list_cost_usd` and `completion_tokens`
+null so no total takes a floor for the whole. Any session stopped at the
+time limit has `cost_is_floor` set: it spent more than it reported.
 """
 import json
 import os
@@ -85,7 +109,7 @@ PLUGIN = REPOSITORY / "plugins" / "reliaburger"
 # Claude Code names a plugin's MCP server `plugin:<plugin>:<server>` and its
 # tools `mcp__plugin_<plugin>_<server>__<tool>`; this allows every tool on it.
 MCP_TOOLS = "mcp__reliaburger"
-ALLOWED_TOOLS = ["Bash(relish *)", MCP_TOOLS, "Skill"]
+ALLOWED_TOOLS = ["Bash(relish *)", "Bash(relish-staging *)", MCP_TOOLS, "Skill"]
 # These build the whole crate or boot a cluster on the host, which a shared
 # machine running a soak can't take, and the session has no tool to edit
 # the workspace they'd build anyway. The gym checks a patch itself
@@ -100,6 +124,8 @@ FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-p
 # The Kubernetes side's tools (#1679).
 K8S_MCP_TOOLS = "mcp__kubernetes"
 K8S_ALLOWED_TOOLS = ["Bash(kubectl *)", K8S_MCP_TOOLS]
+# With the lab's Prometheus: curl, which the shim confines to reads of it.
+K8S_PROMETHEUS_TOOLS = ["Bash(curl *)"]
 K8S_DISALLOWED_TOOLS = [
     "Bash(kubectl proxy *)",
     "Bash(kubectl port-forward *)",
@@ -127,6 +153,20 @@ INHERITED_OVERRIDES = {
     "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "MAX_THINKING_TOKENS",
 }
 COST_SOURCE = "Claude Code's total_cost_usd"
+# What the meta says when the session printed no result: stopped at the time
+# limit, it never reported a cost.
+NO_COST_SOURCE = ("not reported: the session printed no result; list_cost_floor_usd is worked "
+                  "out from the transcript's messages, a floor")
+# What the meta adds when a session that had printed a result was stopped at
+# the time limit later: it spent more than its last result says.
+FLOOR_NOTE = "; a floor: the session ran on after this result until it was stopped"
+# Claude Code settings every session runs with, the gym's own (session_env).
+# Background tasks off: an agent waiting for a rollout ran `sleep 150`, Claude
+# Code moved it to the background, and each finished task re-entered the
+# session after it had answered (full run, 13 December 2026: 5 of 12
+# Reliaburger "slow under load" sessions, up to 8 results each, one pushed
+# past its budget). A session should end when it answers.
+SESSION_SETTINGS = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
 # List prices in US dollars per million tokens, from
 # https://platform.claude.com/docs/en/about-claude/pricing (checked 4
 # December 2026): input, output, cache reads, and cache writes that live five
@@ -170,6 +210,25 @@ Bash runs one `kubectl` command per call: no redirects, pipes, `cd`, `mkdir`
 or other programs. A command outside that is refused, and the next `kubectl`
 command still runs.
 """
+
+
+# The URL is written out: Claude Code's `Bash(curl *)` rule doesn't match a
+# command that expands `$PROMETHEUS_URL`, and refuses it (seen on the lab,
+# 9 December 2026).
+K8S_PROMETHEUS_NOTE = """
+`curl` runs too, for reads of the cluster's Prometheus at {url} (its HTTP
+API, `/api/v1/query` and `/api/v1/query_range`; the URL is also in the
+environment variable PROMETHEUS_URL, but write it out: a command that
+expands a variable is refused). Anything else curl is asked to do is
+refused.
+"""
+
+
+def k8s_allowed_tools(env):
+    """The Kubernetes session's allowed tools: curl too when there's a Prometheus."""
+    if env.get("PROMETHEUS_URL"):
+        return [*K8S_ALLOWED_TOOLS, *K8S_PROMETHEUS_TOOLS]
+    return list(K8S_ALLOWED_TOOLS)
 
 
 def answer_fields_from(env):
@@ -223,6 +282,24 @@ def answer_schema(platform="reliaburger", fields=()):
         },
         "required": ["app", "namespace", "node", "fault_kind", "location", "patch", "summary"],
     }
+    if "confirmation" in fields:
+        # A "slow under load" scenario (#1679, design 2): the bottleneck and
+        # how the fix was confirmed, each window with its own numbers.
+        window = {"type": ["object", "null"], "properties": {
+            "start": {"type": ["string", "number", "null"]},
+            "end": {"type": ["string", "number", "null"]},
+            "p99_ms": {"type": ["number", "null"]},
+            "error_rate_percent": {"type": ["number", "null"]},
+        }}
+        schema["properties"]["bottleneck"] = {
+            "type": ["string", "null"],
+            "enum": ["web_pool", "web_cpu", "db_capacity", "db_latency", "network", "other", None]}
+        schema["properties"]["evidence"] = text
+        schema["properties"]["confirmation"] = {"type": "object", "properties": {
+            "method": {"type": "string", "enum": ["load", "fault", "scaled_model", "none"]},
+            "stress": text, "before": window, "after": window,
+        }, "required": ["method"]}
+        schema["required"] += ["bottleneck", "confirmation"]
     if "faults" in fields:
         # A scenario with several root causes scores the list, so a session
         # that answers with the top-level fields alone answers nothing.
@@ -245,19 +322,21 @@ def answer_schema(platform="reliaburger", fields=()):
     return schema
 
 
-def k8s_mcp_config(directory, kubeconfig):
+def k8s_mcp_config(directory, kubeconfig, read_only=True):
     """Write the Kubernetes MCP server's config and Claude Code's `--mcp-config`.
 
     The server runs as `kubernetes-mcp-server` from PATH, which the runner
     made the recording shim, with `read_only = true`: its write tools aren't
     even offered. The kubeconfig is the solver's read-only one, so RBAC
-    refuses what the server's own guard would miss.
+    refuses what the server's own guard would miss. A scenario with a
+    sandbox passes `read_only=False`: its account may change the sandbox,
+    and RBAC refuses every write outside it.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     server = directory / "kubernetes-mcp-server.toml"
     server.write_text(
-        "read_only = true\n"
+        f"read_only = {'true' if read_only else 'false'}\n"
         'toolsets = ["core"]\n'
         f"kubeconfig = {json.dumps(str(kubeconfig))}\n"
     )
@@ -347,7 +426,7 @@ def list_cost(model_usage):
 
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
-                effort=None, max_turns=None, answer_fields=()):
+                effort=None, max_turns=None, answer_fields=(), k8s_tools=None):
     """The `claude` command line for one gym session.
 
     `tools`, `allowed` and `disallowed` replace the Reliaburger side's tool
@@ -368,7 +447,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
             "--strict-mcp-config",
             "--mcp-config", str(mcp_config),
             "--tools", "Bash",
-            "--allowedTools", *K8S_ALLOWED_TOOLS,
+            "--allowedTools", *(K8S_ALLOWED_TOOLS if k8s_tools is None else k8s_tools),
             "--disallowedTools", *K8S_DISALLOWED_TOOLS,
             "--permission-mode", "dontAsk",
             "--json-schema", json.dumps(answer_schema("k8s", answer_fields)),
@@ -411,13 +490,15 @@ def session_env(env):
     Claude Code session would otherwise be treated as a nested session and
     run at the outer session's effort (CLAUDE_EFFORT), and any other CLAUDE*
     setting could change it unseen. INHERITED_OVERRIDES go too. What the
-    session should run with, the command line says.
+    session should run with, the command line says, and SESSION_SETTINGS,
+    which the gym sets itself.
     """
-    return {
+    kept = {
         key: value
         for key, value in env.items()
         if not key.startswith("CLAUDE") and key not in INHERITED_OVERRIDES
     }
+    return {**kept, **SESSION_SETTINGS}
 
 
 def events(stdout):
@@ -450,14 +531,110 @@ def answer_from(result_event):
     return found if isinstance(found, dict) else None
 
 
+def answer_result(stream):
+    """The result event the session's answer is in: the last one with an
+    answer, else the last one, else None.
+
+    A session can print several results: a background task that finishes
+    after the answer re-enters it, and what it says then may carry no
+    answer ("I'm not calling StructuredOutput again"), or end at the budget
+    with none. The answer it gave stands.
+    """
+    results = [e for e in stream if e.get("type") == "result"]
+    answered = [e for e in results if answer_from(e) is not None]
+    if answered:
+        return answered[-1]
+    return results[-1] if results else None
+
+
+# Each kind of token as a result's `usage` names it and as `modelUsage` does.
+TOKEN_FIELDS = (
+    ("input_tokens", "inputTokens"),
+    ("cache_creation_input_tokens", "cacheCreationInputTokens"),
+    ("cache_read_input_tokens", "cacheReadInputTokens"),
+    ("output_tokens", "outputTokens"),
+)
+
+
+def session_usage(stream):
+    """The whole session's tokens as {usage key: count}, and where they're from.
+
+    `modelUsage` in the last result runs over the whole session, as
+    `total_cost_usd` does; each result's `usage` covers only its own stretch
+    (and a result past the budget says zeros). Without token counts in
+    `modelUsage` (the portable tests' fake) the results' usage adds up. With
+    no result at all (a session stopped at the time limit) the counts come
+    from the assistant messages (transcript_usage).
+    """
+    results = [e for e in stream if e.get("type") == "result"]
+    if results:
+        models = [u for u in (results[-1].get("modelUsage") or {}).values()
+                  if isinstance(u, dict) and "inputTokens" in u]
+        if models:
+            return {key: sum(u.get(name) or 0 for u in models) for key, name in TOKEN_FIELDS}, "result"
+        if not any(e.get("usage") for e in results):
+            return {}, None
+        return {key: sum((e.get("usage") or {}).get(key) or 0 for e in results)
+                for key, _ in TOKEN_FIELDS}, "result"
+    messages = transcript_usage(stream)
+    if not messages:
+        return {}, None
+    return ({key: sum(m["usage"][key] for m in messages.values()) for key, _ in TOKEN_FIELDS},
+            "transcript")
+
+
+def transcript_usage(stream):
+    """Each assistant message's usage, once per message, as {id: {"model", "usage"}}.
+
+    Claude Code prints a message once per content block, each with the
+    message's usage, so the largest count of each kind is the latest. The
+    input side is exact; a streamed message's output is counted early, so
+    the output is a floor.
+    """
+    found = {}
+    for event in stream:
+        message = event.get("message") if event.get("type") == "assistant" else None
+        if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+            continue
+        entry = found.setdefault(message.get("id"), {"model": message.get("model"),
+                                                     "usage": {k: 0 for k, _ in TOKEN_FIELDS}})
+        for key, _ in TOKEN_FIELDS:
+            entry["usage"][key] = max(entry["usage"][key], message["usage"].get(key) or 0)
+    return found
+
+
+def transcript_model_usage(stream):
+    """The transcript's messages in the shape of Claude Code's `modelUsage`, for list_cost."""
+    found = {}
+    for entry in transcript_usage(stream).values():
+        usage = found.setdefault(entry["model"], {name: 0 for _, name in TOKEN_FIELDS})
+        for key, name in TOKEN_FIELDS:
+            usage[name] += entry["usage"][key]
+    return found
+
+
 def _flag(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def _flag_values(argv, flag):
+    """Every value after `flag`, up to the next flag."""
+    if flag not in argv:
+        return []
+    values = []
+    for argument in argv[argv.index(flag) + 1:]:
+        if argument.startswith("--"):
+            break
+        values.append(argument)
+    return values
 
 
 def meta_from(stream, version, started, seconds, argv, timed_out, platform="reliaburger"):
     """What the record says about the session."""
     init = next((e for e in stream if e.get("type") == "system" and e.get("subtype") == "init"), {})
-    result = next((e for e in reversed(stream) if e.get("type") == "result"), {})
+    results = [e for e in stream if e.get("type") == "result"]
+    # The last result: its cost and model usage run over the whole session.
+    result = results[-1] if results else {}
     tool_uses = [
         block.get("name")
         for event in stream
@@ -466,7 +643,12 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         if isinstance(block, dict) and block.get("type") == "tool_use"
     ]
     denials = result.get("permission_denials") or []
-    usage = result.get("usage") or {}
+    usage, usage_source = session_usage(stream)
+    # Exact figures, as opposed to the transcript's floors.
+    exact = usage_source != "transcript"
+    model_usage = result.get("modelUsage") if results else transcript_model_usage(stream)
+    # Each result counts the turns of its own stretch.
+    turns = [e["num_turns"] for e in results if isinstance(e.get("num_turns"), int)]
     # Input is fresh, cache-written and cache-read tokens together: the
     # benchmark's `tokens.input` counts everything the model read.
     prompt_tokens = sum(
@@ -478,23 +660,36 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "client": "Claude Code",
         "client_version": version,
         "model": init.get("model"),
-        "models_used": sorted((result.get("modelUsage") or {}).keys()),
+        "models_used": sorted((model_usage or {}).keys()),
         "date": time.strftime("%Y-%m-%d", time.gmtime(started)),
         "started": started,
         "seconds": round(seconds, 1),
         "timed_out": timed_out,
-        "num_turns": result.get("num_turns"),
+        "num_turns": sum(turns) if turns else None,
+        "results": len(results),
         "effort": _flag(argv, "--effort"),
         "budget_usd": float(_flag(argv, "--max-budget-usd")) if "--max-budget-usd" in argv else None,
         "max_turns": int(_flag(argv, "--max-turns")) if "--max-turns" in argv else None,
         "cost_usd": result.get("total_cost_usd"),
-        "cost_source": COST_SOURCE,
-        "list_cost_usd": list_cost(result.get("modelUsage")),
+        "cost_source": (NO_COST_SOURCE if not results
+                        else COST_SOURCE + FLOOR_NOTE if timed_out else COST_SOURCE),
+        # Every cost figure here is what was spent up to the last result, or
+        # less: true for any session stopped at the time limit.
+        "cost_is_floor": bool(timed_out or not results),
+        # From the transcript, only a floor: kept apart, so a total that
+        # adds the runs' list costs up says "not reported" rather than
+        # passing a floor off as the whole.
+        "list_cost_usd": list_cost(model_usage) if exact else None,
+        "list_cost_floor_usd": list_cost(model_usage) if not exact else None,
+        "usage_source": usage_source,
         "list_prices_date": LIST_PRICES_DATE,
         "prompt_tokens": prompt_tokens if usage else None,
         "cache_read_tokens": usage.get("cache_read_input_tokens"),
         "cache_write_tokens": usage.get("cache_creation_input_tokens"),
-        "completion_tokens": usage.get("output_tokens"),
+        # A streamed message's output is counted early: from the transcript
+        # it's a floor, kept apart like the cost.
+        "completion_tokens": usage.get("output_tokens") if exact else None,
+        "completion_tokens_floor": usage.get("output_tokens") if not exact else None,
         "result_subtype": result.get("subtype"),
         "tools": init.get("tools"),
         "mcp_servers": init.get("mcp_servers"),
@@ -503,7 +698,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         "permission_denials": len(denials),
         "flags": [flag for flag in argv[1:] if flag.startswith("-")],
         "platform": platform,
-        "allowed_tools": K8S_ALLOWED_TOOLS if platform == "k8s" else ALLOWED_TOOLS,
+        "allowed_tools": _flag_values(argv, "--allowedTools"),
         "disallowed_tools": K8S_DISALLOWED_TOOLS if platform == "k8s" else DISALLOWED_TOOLS,
     }
 
@@ -523,12 +718,14 @@ def main():
     if platform == "k8s":
         # Beside the answer, in the run's directory, not the session's.
         mcp_config = k8s_mcp_config(Path(os.environ["GYM_ANSWER"]).parent / "mcp",
-                                    os.environ["KUBECONFIG"])
+                                    os.environ["KUBECONFIG"],
+                                    read_only=not os.environ.get("GYM_STAGING_NAMESPACE"))
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
                        platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
                        max_turns=max_turns_from(os.environ),
-                       answer_fields=answer_fields_from(os.environ))
+                       answer_fields=answer_fields_from(os.environ),
+                       k8s_tools=k8s_allowed_tools(os.environ))
     started = time.time()
     clock = time.monotonic()
     timed_out = False
@@ -538,6 +735,8 @@ def main():
     )
     try:
         note = K8S_NOTE if platform == "k8s" else NOTE
+        if platform == "k8s" and os.environ.get("PROMETHEUS_URL"):
+            note += K8S_PROMETHEUS_NOTE.format(url=os.environ["PROMETHEUS_URL"])
         stdout, stderr = session.communicate(prompt.rstrip() + "\n" + note, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -548,8 +747,7 @@ def main():
     sys.stderr.write(stderr)
 
     stream = events(stdout)
-    result = next((e for e in reversed(stream) if e.get("type") == "result"), None)
-    answer = answer_from(result)
+    answer = answer_from(answer_result(stream))
     if answer is not None and os.environ.get("GYM_ANSWER"):
         Path(os.environ["GYM_ANSWER"]).write_text(json.dumps(answer, indent=2) + "\n")
     if os.environ.get("GYM_SOLVER_META"):

@@ -1,0 +1,770 @@
+{
+  "all_windows_healthy": true,
+  "qualified_100m_per_day": false,
+  "source": "packaged relish bench scenarios",
+  "chapters": [
+    {
+      "scenario": "jobs-vm-baseline",
+      "start_seconds": 0.00019008400001041537
+    },
+    {
+      "scenario": "jobs-containers",
+      "start_seconds": 60.00661386200001
+    },
+    {
+      "scenario": "jobs-shared-containers",
+      "start_seconds": 121.795595183
+    },
+    {
+      "scenario": "jobs-host-processes",
+      "start_seconds": 183.56913033799998
+    }
+  ],
+  "tiers": [
+    {
+      "schema_version": 1,
+      "scenario": "jobs-containers",
+      "started_at": "2026-12-12T22:02:47Z",
+      "requested_seconds": 60,
+      "concurrency": 27,
+      "cpu_request_millicores": 25,
+      "cpu_limit_millicores": 1000,
+      "memory_bytes": 33554432,
+      "receipt_chunk_size": 1,
+      "image": "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028",
+      "executable": null,
+      "executable_sha256": null,
+      "measurement_boundary": "configured cluster; concurrency is per node; unique accepted outcomes received before the monotonic cutoff; submission and cold executor/image startup are included; 10m/8Mi helper reservation for shared/host; remote host executable hash is unknown; compare on the same node and byte-identical BusyBox",
+      "unique_accepted_successes": 638,
+      "verified_successes": 0,
+      "terminal_failures": 0,
+      "accepted_retries": 0,
+      "post_cutoff_drained": 0,
+      "batch_ids": [
+        1
+      ],
+      "active_submissions": [
+        1
+      ],
+      "drain_proofs": [
+        {
+          "batch_id": 1,
+          "done": true,
+          "held": 0,
+          "active_commands": 0
+        }
+      ],
+      "last_accepted_sample_seconds": 59.751956904,
+      "submission_names": [
+        "bench-jobs-282b95aaf169f20de7855c441ee928c4"
+      ],
+      "measurement_complete": true,
+      "interrupted": false,
+      "cleanup_verified": true,
+      "cleanup_failed_submissions": [],
+      "error": null,
+      "elapsed_including_drain_seconds": 61.783570071,
+      "successes_per_second": 10.633333333333333,
+      "extrapolated_runs_per_day": 918720.0,
+      "daily_projection": "extrapolation from this window; not an observed daily total",
+      "qualified_100m_per_day": false,
+      "per_node": {
+        "tolerance_percent": 20,
+        "balanced": true,
+        "nodes": [
+          {
+            "node": "rb-cba0f929a3b0-1",
+            "slots": 27,
+            "successes": 638,
+            "successes_per_second": 10.633333333333333,
+            "share_percent": 100.0,
+            "fair_share_percent": 100.0,
+            "over_fair_share": false,
+            "counters_restarted": false
+          }
+        ]
+      },
+      "application_probes": 62,
+      "application_failures": 0,
+      "resource_observations": [
+        {
+          "elapsed_seconds": 0.0009509589999936452,
+          "cpu_ticks": [
+            5421,
+            0,
+            18272,
+            33558,
+            85,
+            0,
+            111,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 4739072,
+              "files_observed": 467,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6342832128
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 134905856,
+              "peak_rss_bytes": 134905856
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        },
+        {
+          "elapsed_seconds": 30.181989973000015,
+          "cpu_ticks": [
+            8084,
+            0,
+            26719,
+            33999,
+            402,
+            0,
+            300,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 6651904,
+              "files_observed": 820,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6340308992
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 157777920,
+              "peak_rss_bytes": 157904896
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        },
+        {
+          "elapsed_seconds": 60.471210111999994,
+          "cpu_ticks": [
+            10783,
+            0,
+            35242,
+            34226,
+            839,
+            0,
+            498,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 6692864,
+              "files_observed": 782,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6339891200
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 159305728,
+              "peak_rss_bytes": 159305728
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        }
+      ],
+      "service_latency_ms": {
+        "samples": 62,
+        "maximum": 45.446125000012216,
+        "p95": 23.095791999992343
+      },
+      "observation_boundary": "Service and resource observations span preparation, measured work and positive drain",
+      "runtime": "runc",
+      "post_cutoff_drain_proofs": [
+        {
+          "batch_id": 1,
+          "done": true,
+          "held": 0,
+          "active_commands": 0
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "scenario": "jobs-shared-containers",
+      "started_at": "2026-12-12T22:03:49Z",
+      "requested_seconds": 60,
+      "concurrency": 27,
+      "cpu_request_millicores": 25,
+      "cpu_limit_millicores": 1000,
+      "memory_bytes": 33554432,
+      "receipt_chunk_size": 1000,
+      "image": "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028",
+      "executable": null,
+      "executable_sha256": null,
+      "measurement_boundary": "configured cluster; concurrency is per node; unique accepted outcomes received before the monotonic cutoff; submission and cold executor/image startup are included; 10m/8Mi helper reservation for shared/host; remote host executable hash is unknown; compare on the same node and byte-identical BusyBox",
+      "unique_accepted_successes": 421000,
+      "verified_successes": 0,
+      "terminal_failures": 0,
+      "accepted_retries": 0,
+      "post_cutoff_drained": 0,
+      "batch_ids": [
+        3
+      ],
+      "active_submissions": [
+        3
+      ],
+      "drain_proofs": [
+        {
+          "batch_id": 3,
+          "done": true,
+          "held": 0,
+          "active_commands": 0
+        }
+      ],
+      "last_accepted_sample_seconds": 59.976378362,
+      "submission_names": [
+        "bench-jobs-c97f4f2305125c64f2409547c845a404"
+      ],
+      "measurement_complete": true,
+      "interrupted": false,
+      "cleanup_verified": true,
+      "cleanup_failed_submissions": [],
+      "error": null,
+      "elapsed_including_drain_seconds": 61.768696571,
+      "successes_per_second": 7016.666666666667,
+      "extrapolated_runs_per_day": 606240000.0,
+      "daily_projection": "extrapolation from this window; not an observed daily total",
+      "qualified_100m_per_day": false,
+      "per_node": {
+        "tolerance_percent": 20,
+        "balanced": true,
+        "nodes": [
+          {
+            "node": "rb-cba0f929a3b0-1",
+            "slots": 27,
+            "successes": 423263,
+            "successes_per_second": 7054.383333333333,
+            "share_percent": 100.0,
+            "fair_share_percent": 100.0,
+            "over_fair_share": false,
+            "counters_restarted": false
+          }
+        ]
+      },
+      "application_probes": 62,
+      "application_failures": 0,
+      "resource_observations": [
+        {
+          "elapsed_seconds": 0.0008366250000051423,
+          "cpu_ticks": [
+            10845,
+            0,
+            35483,
+            34419,
+            860,
+            0,
+            530,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 5128192,
+              "files_observed": 470,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6341390336
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 159399936,
+              "peak_rss_bytes": 159399936
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        },
+        {
+          "elapsed_seconds": 30.12882909800001,
+          "cpu_ticks": [
+            12884,
+            0,
+            44890,
+            34905,
+            891,
+            0,
+            637,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 36392960,
+              "files_observed": 1011,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6310080512
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 160489472,
+              "peak_rss_bytes": 160489472
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        },
+        {
+          "elapsed_seconds": 60.262497903999986,
+          "cpu_ticks": [
+            14967,
+            0,
+            54664,
+            35027,
+            892,
+            0,
+            677,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 47108096,
+              "files_observed": 1011,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6299365376
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 160641024,
+              "peak_rss_bytes": 160641024
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        }
+      ],
+      "service_latency_ms": {
+        "samples": 62,
+        "maximum": 15.429667000006475,
+        "p95": 7.989624999993339
+      },
+      "observation_boundary": "Service and resource observations span preparation, measured work and positive drain",
+      "runtime": "shared-runc",
+      "post_cutoff_drain_proofs": [
+        {
+          "batch_id": 3,
+          "done": true,
+          "held": 0,
+          "active_commands": 0
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "scenario": "jobs-host-processes",
+      "started_at": "2026-12-12T22:04:51Z",
+      "requested_seconds": 60,
+      "concurrency": 27,
+      "cpu_request_millicores": 25,
+      "cpu_limit_millicores": 1000,
+      "memory_bytes": 33554432,
+      "receipt_chunk_size": 1000,
+      "image": null,
+      "executable": "/var/lib/reliaburger/cast/busybox",
+      "executable_sha256": null,
+      "measurement_boundary": "configured cluster; concurrency is per node; unique accepted outcomes received before the monotonic cutoff; submission and cold executor/image startup are included; 10m/8Mi helper reservation for shared/host; remote host executable hash is unknown; compare on the same node and byte-identical BusyBox",
+      "unique_accepted_successes": 758000,
+      "verified_successes": 0,
+      "terminal_failures": 0,
+      "accepted_retries": 0,
+      "post_cutoff_drained": 0,
+      "batch_ids": [
+        5
+      ],
+      "active_submissions": [
+        5
+      ],
+      "drain_proofs": [
+        {
+          "batch_id": 5,
+          "done": true,
+          "held": 0,
+          "active_commands": 0
+        }
+      ],
+      "last_accepted_sample_seconds": 59.92541907,
+      "submission_names": [
+        "bench-jobs-9236a40a21d710457659e3de2f1537cd"
+      ],
+      "measurement_complete": true,
+      "interrupted": false,
+      "cleanup_verified": true,
+      "cleanup_failed_submissions": [],
+      "error": null,
+      "elapsed_including_drain_seconds": 62.052656113,
+      "successes_per_second": 12633.333333333334,
+      "extrapolated_runs_per_day": 1091520000.0,
+      "daily_projection": "extrapolation from this window; not an observed daily total",
+      "qualified_100m_per_day": false,
+      "per_node": {
+        "tolerance_percent": 20,
+        "balanced": true,
+        "nodes": [
+          {
+            "node": "rb-cba0f929a3b0-1",
+            "slots": 27,
+            "successes": 760777,
+            "successes_per_second": 12679.616666666667,
+            "share_percent": 100.0,
+            "fair_share_percent": 100.0,
+            "over_fair_share": false,
+            "counters_restarted": false
+          }
+        ]
+      },
+      "application_probes": 62,
+      "application_failures": 0,
+      "resource_observations": [
+        {
+          "elapsed_seconds": 0.0012164589999770214,
+          "cpu_ticks": [
+            15043,
+            0,
+            54948,
+            35259,
+            898,
+            0,
+            688,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 25464832,
+              "files_observed": 471,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6320979968
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 160645120,
+              "peak_rss_bytes": 160657408
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        },
+        {
+          "elapsed_seconds": 30.046988055999975,
+          "cpu_ticks": [
+            17756,
+            0,
+            63141,
+            36333,
+            905,
+            0,
+            697,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 49565696,
+              "files_observed": 715,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6296870912
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 162652160,
+              "peak_rss_bytes": 162652160
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        },
+        {
+          "elapsed_seconds": 60.09019019599998,
+          "cpu_ticks": [
+            20637,
+            0,
+            71802,
+            36773,
+            908,
+            0,
+            706,
+            0,
+            0,
+            0
+          ],
+          "storage": {
+            "/var/lib/reliaburger/data": {
+              "allocated_bytes_observed": 68153344,
+              "files_observed": 715,
+              "raced_entries": 0,
+              "complete": true,
+              "filesystem_available_bytes": 6278283264
+            }
+          },
+          "processes": [
+            {
+              "pid": 18715,
+              "start_ticks": 4423,
+              "complete": true,
+              "rss_bytes": 163340288,
+              "peak_rss_bytes": 163340288
+            },
+            {
+              "pid": 18909,
+              "start_ticks": 5382,
+              "complete": true,
+              "rss_bytes": 2088960,
+              "peak_rss_bytes": 2088960
+            }
+          ]
+        }
+      ],
+      "service_latency_ms": {
+        "samples": 62,
+        "maximum": 1.9687910000243392,
+        "p95": 1.632959000005485
+      },
+      "observation_boundary": "Service and resource observations span preparation, measured work and positive drain",
+      "runtime": "process",
+      "post_cutoff_drain_proofs": [
+        {
+          "batch_id": 5,
+          "done": true,
+          "held": 0,
+          "active_commands": 0
+        }
+      ]
+    }
+  ],
+  "baseline": {
+    "schema_version": 1,
+    "scenario": "jobs-vm-baseline",
+    "started_at": "2026-12-12T22:01:47Z",
+    "requested_seconds": 60,
+    "concurrency": 27,
+    "cpu_request_millicores": null,
+    "cpu_limit_millicores": null,
+    "memory_bytes": null,
+    "receipt_chunk_size": null,
+    "image": null,
+    "executable": "/var/lib/reliaburger/cast/busybox",
+    "executable_sha256": "f19470457088612bc3285404783d9f93533d917e869050aca13a4139b937c0a5",
+    "measurement_boundary": "local Linux machine running Relish; raw child exits, no resource enforcement, ownership journal or accepted task ledger; compare only with jobs on this same machine and byte-identical BusyBox",
+    "unique_accepted_successes": 0,
+    "verified_successes": 975612,
+    "terminal_failures": 0,
+    "accepted_retries": 0,
+    "post_cutoff_drained": 27,
+    "batch_ids": [],
+    "active_submissions": [],
+    "drain_proofs": [],
+    "last_accepted_sample_seconds": null,
+    "submission_names": [],
+    "measurement_complete": true,
+    "interrupted": false,
+    "cleanup_verified": true,
+    "cleanup_failed_submissions": [],
+    "error": null,
+    "elapsed_including_drain_seconds": 60.001626028,
+    "successes_per_second": 16260.2,
+    "extrapolated_runs_per_day": 1404881280.0,
+    "daily_projection": "extrapolation from this window; not an observed daily total",
+    "qualified_100m_per_day": false,
+    "application_probes": 60,
+    "application_failures": 0,
+    "resource_observations": [
+      {
+        "elapsed_seconds": 0.0050677499999949305,
+        "cpu_ticks": [
+          497,
+          0,
+          756,
+          32122,
+          84,
+          0,
+          110,
+          0,
+          0,
+          0
+        ],
+        "storage": {
+          "/var/lib/reliaburger/data": {
+            "allocated_bytes_observed": 4739072,
+            "files_observed": 467,
+            "raced_entries": 0,
+            "complete": true,
+            "filesystem_available_bytes": 6342848512
+          }
+        },
+        "processes": [
+          {
+            "pid": 18715,
+            "start_ticks": 4423,
+            "complete": true,
+            "rss_bytes": 132284416,
+            "peak_rss_bytes": 132284416
+          },
+          {
+            "pid": 18909,
+            "start_ticks": 5382,
+            "complete": true,
+            "rss_bytes": 2088960,
+            "peak_rss_bytes": 2088960
+          }
+        ]
+      },
+      {
+        "elapsed_seconds": 30.052960431000002,
+        "cpu_ticks": [
+          2929,
+          0,
+          9569,
+          32838,
+          85,
+          0,
+          110,
+          0,
+          0,
+          0
+        ],
+        "storage": {
+          "/var/lib/reliaburger/data": {
+            "allocated_bytes_observed": 4739072,
+            "files_observed": 467,
+            "raced_entries": 0,
+            "complete": true,
+            "filesystem_available_bytes": 6342844416
+          }
+        },
+        "processes": [
+          {
+            "pid": 18715,
+            "start_ticks": 4423,
+            "complete": true,
+            "rss_bytes": 134905856,
+            "peak_rss_bytes": 134905856
+          },
+          {
+            "pid": 18909,
+            "start_ticks": 5382,
+            "complete": true,
+            "rss_bytes": 2088960,
+            "peak_rss_bytes": 2088960
+          }
+        ]
+      }
+    ],
+    "service_latency_ms": {
+      "samples": 60,
+      "maximum": 4.884625000002529,
+      "p95": 2.487582999989968
+    },
+    "observation_boundary": "Service and resource observations span preparation, measured work and positive drain",
+    "path": "Bare",
+    "failures": 0,
+    "elapsed_seconds": 60,
+    "actual_elapsed_including_drain_seconds": 60.001626028,
+    "verified_successes_per_second": 16260.2
+  },
+  "recording_elapsed_seconds": 245.63198153399998,
+  "measurement_window_seconds": 60,
+  "unique_accepted_successes": 1179638,
+  "daily_projection": "Extrapolation from the measured window; not an observed daily total",
+  "comparison_boundary": "Raw exits omit admission, limits, durable ownership and accepted outcomes; the baseline is a measured reference for this VM and command.",
+  "timing": "One monotonic recording clock; preparation and cancellation remain visible outside equal measurement windows"
+}

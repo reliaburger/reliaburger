@@ -1221,7 +1221,9 @@ pub const MAX_PAYLOAD_ENTRIES: u64 = 300;
 /// (150 ms) to complete. 4 MiB crosses a 1 Gbit/s link in about 35 ms, so a
 /// batch of large entries fits its deadline with room for encoding and the
 /// follower's fsync. Entries are stored as JSON, the encoding they travel
-/// in, so stored bytes are close to frame bytes.
+/// in, so stored bytes are close to frame bytes. On a slower link or CPU, a
+/// batch that misses the deadline asks openraft for half as many entries
+/// (#2783).
 pub const LOG_READ_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 /// The largest request, as JSON, a council write accepts (#2370).

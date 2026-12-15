@@ -1235,6 +1235,119 @@ async fn runc_fresh_named_job_task_is_bound_to_its_job_and_egress_before_it_runs
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A fresh-runc single-task run that the kernel OOM-kills reports its
+/// failure within its task timeout, ten times in a row, while a fresh-runc
+/// array task runs beside it (#2879). Its log forwarder used to wait on a
+/// follower whose claim the retirement had consumed, so the run stayed
+/// pending for up to ten minutes and a `forbid` schedule behind it stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, runc, pinned test image, ip and nft; run with make test-linux"]
+async fn runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout() {
+    use reliaburger::bun::task_executor::{
+        AttemptOutcome, RunIdentity, TaskInvocation, TaskRunner,
+    };
+    use reliaburger::bun::task_runtime::OwnedRunner;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    assert!(nix::unistd::geteuid().is_root());
+    let root_path = tempfile::Builder::new()
+        .prefix("rb-2879-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    let root = root_path.as_path();
+    let namespace = format!("rbtest-oom-{}", rand::random::<u32>());
+    let _cgroups = TestCgroups::namespace(&namespace);
+    let _runc_residue = runc_residue::RuncResidue::new(root);
+    eprintln!("OOM-killed singleton fixture: {}", root.display());
+    let image = reliaburger::testkit::pinned_images::PINNED_TEST_WORKLOAD_IMAGE;
+    let images = ImageStore::new(root.join("images"))
+        .with_owner_shift(reliaburger::grill::userns::HOST_ID_BASE)
+        .with_mirrors(reliaburger::testkit::pinned_images::local_test_mirrors().unwrap());
+    images.pull_and_unpack(image).await.unwrap();
+    let runtime = RuncGrill::new(
+        root.join("bundles"),
+        images,
+        false,
+        root.join("state"),
+        env!("CARGO_BIN_EXE_bun").into(),
+    )
+    .unwrap();
+    // A sink someone reads, as the agent's log store does, so every
+    // singleton gets a log forwarder.
+    let (sink, mut logs) = tokio::sync::mpsc::channel(256);
+    let reader = tokio::spawn(async move { while logs.recv().await.is_some() {} });
+    let runner = Arc::new(
+        OwnedRunner::with_slot_count(runtime.clone(), 4)
+            .with_log_sink(Some(sink), Default::default()),
+    );
+    let template = Arc::new(
+        toml::from_str::<reliaburger::config::job::JobSpec>(&format!(
+            "image='{image}'\nnamespace='{namespace}'\nruntime='runc'\ncpu='100m'\nmemory='32Mi'"
+        ))
+        .unwrap(),
+    );
+    let invocation = |command: &str, task_count: u32| TaskInvocation {
+        template: Some(template.clone()),
+        index: 0,
+        attempt: 1,
+        program: "/unused".into(),
+        args: vec!["/bin/sh".into(), "-c".into(), command.into()],
+        env: vec![],
+        run: Some(RunIdentity {
+            batch_id: u64::from(rand::random::<u32>()),
+            task_count,
+            job_name: Some("limit".into()),
+        }),
+    };
+    // A fresh-runc array task runs the whole time, as the soak's long run did.
+    let cancel = CancellationToken::new();
+    let array = {
+        let runner = runner.clone();
+        let task = invocation("sleep 300 & wait", 2);
+        let cancel = cancel.clone();
+        tokio::spawn(async move { runner.run(&task, Duration::from_secs(300), &cancel).await })
+    };
+    // The soak's memory-limit fixture: grow a string until the limit kills it.
+    let hog = "echo starting; awk 'BEGIN { s = \"x\"; while (1) s = s s }'";
+    let timeout = Duration::from_secs(15);
+    for round in 1..=10 {
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            timeout + Duration::from_secs(10),
+            runner.run(&invocation(hog, 1), timeout, &CancellationToken::new()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the OOM-killed singleton never reported"));
+        assert!(
+            matches!(
+                outcome.outcome,
+                AttemptOutcome::Exited { code: 137 } | AttemptOutcome::Signalled { signal: 9 }
+            ),
+            "round {round}: not OOM-killed: {outcome:?} {:?}",
+            String::from_utf8_lossy(&outcome.output.head)
+        );
+        assert!(
+            started.elapsed() < timeout,
+            "round {round}: took {:?}, past its {timeout:?} timeout",
+            started.elapsed()
+        );
+    }
+    assert!(!array.is_finished(), "the array task ended early");
+    cancel.cancel();
+    let retired = tokio::time::timeout(Duration::from_secs(30), array)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.outcome, AttemptOutcome::Cancelled, "{retired:?}");
+    for owner in runtime.launch_inventory().await.unwrap().unwrap() {
+        assert_retired(&runtime, &owner.instance_id).await;
+    }
+    drop(runner);
+    reader.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Common public admission retains encrypted templates, writable singleton roots
 /// and accepted hook gates on the actual owned container runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

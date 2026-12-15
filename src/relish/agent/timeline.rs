@@ -12,6 +12,10 @@
 //! newest 1,024 events per node, so a quiet stretch at the start of a long
 //! window may be a stretch the ring no longer covers, and the answer says
 //! so rather than show it as quiet.
+//!
+//! An event's message can quote an app, so the agent's answer replaces the
+//! IP addresses in it, as `relish agent logs` does (#2810); `relish
+//! timeline` shows a person the addresses as they are.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -23,6 +27,7 @@ use serde::Serialize;
 use super::budget::Rendered;
 use super::context::SectionState;
 use super::envelope::{AgentError, BuildInfo, CommandName, ErrorCode, NextStep};
+use super::redaction::{NodeAddresses, RedactionSummary, Redactor};
 use super::source::{Answer, render_answer};
 use super::untrusted::{Origin, Untrusted, take_author_text};
 use crate::bun::audit::{AuditFilter, AuditListing, AuditRecord};
@@ -344,6 +349,22 @@ pub struct TimelineData {
     pub entries: Vec<TimelineEntry>,
     /// Entries in the window beyond `--limit`, the oldest ones.
     pub omitted: usize,
+    /// What was redacted (#2810); null in `relish timeline`.
+    pub redactions: Option<RedactionSummary>,
+}
+
+/// Replace the IP addresses in `data`'s messages and author text, the same
+/// address with the same alias throughout, and say what was replaced
+/// (#2810). The agent's answer does this; a person's doesn't.
+pub fn redact_addresses(data: &mut TimelineData, nodes: NodeAddresses) {
+    let mut redactor = Redactor::new(nodes);
+    for entry in &mut data.entries {
+        entry.message.redact_addresses(&mut redactor);
+        if let Some(text) = &mut entry.author_text {
+            text.redact_addresses(&mut redactor);
+        }
+    }
+    data.redactions = Some(redactor.summary());
 }
 
 /// What the timeline reads, each source as it came back.
@@ -619,6 +640,7 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
             sources,
             entries,
             omitted,
+            redactions: None,
         },
         next,
         warnings: Vec::new(),
@@ -736,6 +758,17 @@ pub(crate) fn now() -> u64 {
 
 /// Run `relish agent timeline`.
 pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered {
+    run_with(args, &BunClient::local().await, max_bytes, rerun).await
+}
+
+/// [`run`] against `client`: `relish agent report --collect` and the tests
+/// pass their own.
+pub async fn run_with(
+    args: &TimelineArgs,
+    client: &BunClient,
+    max_bytes: usize,
+    rerun: &str,
+) -> Rendered {
     let window = match Window::from_args(args, now()) {
         Ok(window) => window,
         Err(error) => {
@@ -755,8 +788,7 @@ pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered
         namespace: args.namespace.as_deref(),
         limit: args.limit,
     };
-    let client = BunClient::local().await;
-    let inputs = collect(&client, &scope).await;
+    let (inputs, nodes) = tokio::join!(collect(client, &scope), NodeAddresses::fetch(client));
     // Nothing answered: that's a failure to reach the cluster, not an
     // empty timeline.
     if let (Err(error), Err(_)) = (&inputs.events, &inputs.audit) {
@@ -769,10 +801,12 @@ pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered
             rerun,
         );
     }
+    let mut answer = timeline(inputs, &scope);
+    redact_addresses(&mut answer.data, nodes);
     render_answer(
         CommandName::Timeline,
         BuildInfo::current(),
-        Ok(timeline(inputs, &scope)),
+        Ok(answer),
         &[],
         max_bytes,
         rerun,
@@ -982,6 +1016,7 @@ mod tests {
                     namespace: "default".to_string(),
                     history,
                     warnings: Vec::new(),
+                    spec_redaction: Default::default(),
                 })
             }),
         }
@@ -1018,6 +1053,52 @@ mod tests {
             &scope(Some("web"), DEFAULT_ENTRIES),
         );
         insta::assert_json_snapshot!(render(answer));
+    }
+
+    /// #2810: the agent's timeline replaces the addresses an event quoted,
+    /// the same address with the same alias in every entry; a person's
+    /// doesn't.
+    #[test]
+    fn the_agents_timeline_aliases_addresses_and_counts_them() {
+        let mut first = event(1, NOW - 900, "node-1", EventKind::Health);
+        first.message = "health check GET http://10.8.0.12:8080/ready refused".to_string();
+        let mut second = event(2, NOW - 600, "node-2", EventKind::Health);
+        second.message = "10.8.0.12 refused again; peer 10.0.0.2 is fine".to_string();
+        let human = timeline(
+            inputs(vec![first.clone(), second.clone()], Vec::new(), None),
+            &scope(None, DEFAULT_ENTRIES),
+        );
+        assert_eq!(human.data.redactions, None);
+        assert_eq!(
+            human.data.entries[0].message.lines(),
+            [second.message.as_str()]
+        );
+
+        let mut answer = timeline(
+            inputs(vec![first, second], Vec::new(), None),
+            &scope(None, DEFAULT_ENTRIES),
+        );
+        let nodes =
+            NodeAddresses::from_pairs([("node-2".to_string(), "10.0.0.2:9443".to_string())]);
+        redact_addresses(&mut answer.data, nodes);
+
+        let lines: Vec<&str> = answer
+            .data
+            .entries
+            .iter()
+            .flat_map(|entry| entry.message.lines())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ipv4-1 refused again; peer node-2 is fine",
+                "health check GET http://ipv4-1:8080/ready refused",
+            ]
+        );
+        let redactions = answer.data.redactions.unwrap();
+        assert_eq!(redactions.count("ipv4_address"), 2);
+        assert_eq!(redactions.count("node_address"), 1);
     }
 
     #[test]

@@ -112,7 +112,7 @@ impl ProducerReleaseClient {
 #[cfg(test)]
 pub(crate) use tests::{
     delayed_fixture as test_delayed_fixture, fixture as test_fixture,
-    scripted_fixture as test_scripted_fixture,
+    gated_fixture as test_gated_fixture, scripted_fixture as test_scripted_fixture,
 };
 
 #[cfg(test)]
@@ -138,6 +138,30 @@ mod tests {
                 let body = body.clone();
                 async move {
                     tokio::time::sleep(delay).await;
+                    (status, body).into_response()
+                }
+            }),
+        );
+        serve_fixture(app).await
+    }
+
+    /// A leader that holds every answer until `gate` reads `true`, so a test
+    /// can tell "waited for the leader" from "gave up first" by what happens,
+    /// not by how long it took.
+    pub(crate) async fn gated_fixture(
+        status: axum::http::StatusCode,
+        body: String,
+        gate: tokio::sync::watch::Receiver<bool>,
+    ) -> (ProducerReleaseClient, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/v1/discovery/retire",
+            post(move || {
+                let body = body.clone();
+                let mut gate = gate.clone();
+                async move {
+                    // A dropped sender opens the gate too: nothing can open
+                    // it any more, so holding would only hang the test.
+                    let _ = gate.wait_for(|open| *open).await;
                     (status, body).into_response()
                 }
             }),

@@ -318,6 +318,7 @@ mod tests {
 
     fn member(name: &str, state: &str, leader: bool) -> NodeStatus {
         NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: name.to_string(),
             address: format!("10.0.0.{}:7946", name.trim_start_matches("node-")),
             api_address: None,

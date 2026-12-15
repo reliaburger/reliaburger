@@ -20,7 +20,8 @@ human approval) is replaced by this design and closes with it, and
 [#1082](https://github.com/reliaburger/reliaburger/issues/1082) (agent tokens)
 ships its core here: `--agent`, read-only by default, a short default
 lifetime and `principal_kind` in audit. Its per-token read rate limit and
-session id stay in #1082 for 0.4.2.
+session id stay in #1082 for 0.4.3 (numbered 0.4.2 when this was
+written).
 
 Background: the [AI SRE research](2026-10-18-research-ai-sre.md), ideas 2 and
 5, and chapter 19, whose "What we chose not to build" said mutations would

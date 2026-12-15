@@ -599,18 +599,16 @@ pub(super) fn trace_dns_step(
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
-    /// Execute a command inside a running instance of an app.
-    ///
-    /// Finds the first running instance of the app in the given namespace
-    /// and delegates to `grill.exec()`. In Phase 1 (ProcessGrill), this
-    /// just spawns the command directly. Phase 3+ will add namespace entry.
-    /// Resolve the id of a running instance of `app_name` in `namespace`, or
-    /// `AppNotFound`. Cheap and synchronous, so it runs on the command loop
-    /// before the actual exec is spawned off it (H3).
+    /// A running instance of `namespace/app_name` on this node: the one
+    /// named `instance`, or any when it's `None` (#2682). Otherwise
+    /// `NotRunningHere`, which the API turns into a 404 naming this node
+    /// (#2764). Cheap and synchronous, so it runs on the command loop
+    /// before the exec itself is spawned off it (H3).
     pub(super) fn resolve_running_instance(
         &self,
         app_name: &str,
         namespace: &str,
+        instance: Option<&str>,
     ) -> Result<InstanceId, BunError> {
         self.supervisor
             .list_instances()
@@ -619,11 +617,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 i.app_name == app_name
                     && i.namespace == namespace
                     && i.state == ContainerState::Running
+                    && instance.is_none_or(|wanted| i.id.0 == wanted)
             })
             .map(|i| i.id.clone())
-            .ok_or_else(|| BunError::AppNotFound {
+            .ok_or_else(|| BunError::NotRunningHere {
                 app_name: app_name.to_string(),
                 namespace: namespace.to_string(),
+                instance: instance.map(str::to_string),
             })
     }
 

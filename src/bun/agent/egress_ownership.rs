@@ -115,15 +115,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .await
                     .map_err(|error| BunError::AdoptionState(error.to_string()))?
                     .map_err(|error| BunError::AdoptionState(error.to_string()))?;
-                let sources: std::collections::HashSet<_> = owners
-                    .values()
-                    .filter(|owner| {
-                        owner.phase == PolicyPhase::Owned
-                            && owner.boot_id == boot
-                            && owner.source_namespace.is_some()
-                    })
-                    .map(|owner| owner.cgroup_id)
-                    .collect();
+                // An owner answers for its sidecars' cgroups too (#2693).
+                let sources = crate::bun::egress_owners::owned_sources(&owners, boot);
                 let mut handle = handle.lock().await;
                 let namespaces =
                     crate::sesame::firewall::list_cgroup_namespace_keys(&mut handle.bpf)
@@ -142,20 +135,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         ));
                     }
                 }
-                let known_sources: std::collections::HashSet<_> = sources
-                    .iter()
-                    .copied()
-                    .chain(delegated_sources.keys().copied())
-                    .collect();
-                if !namespaces.is_subset(&known_sources)
-                    || rules
-                        .iter()
-                        .any(|key| !sources.contains(&key.src_cgroup_id))
-                {
-                    return Err(BunError::AdoptionState(
-                        "kernel source entries have no original ownership".into(),
-                    ));
-                }
+                crate::bun::egress_owners::account_kernel_sources(
+                    &sources,
+                    delegated_sources.keys().copied(),
+                    &namespaces,
+                    rules.iter().map(|key| key.src_cgroup_id),
+                )
+                .map_err(|error| BunError::AdoptionState(error.to_string()))?;
                 self.cgroup_ns_bpf_keys = sources;
                 self.firewall_bpf_keys = rules;
                 self.firewall_writes.clear();

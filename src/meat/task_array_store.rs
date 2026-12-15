@@ -1689,6 +1689,43 @@ impl TaskArrays {
             .iter()
             .map(|(id, record)| (id.as_str(), record))
     }
+    /// The operation identity for an apply of `config` that carries no
+    /// `Idempotency-Key` (#2637).
+    ///
+    /// A retried apply must name the deployment it retries, so it admits
+    /// nothing twice. The identity starts as a hash of the content. When a
+    /// retained deployment has the same content, the newest one's identity
+    /// is the answer, unless a later deployment of one of its apps or jobs
+    /// made it stale: then this apply is a new deployment (A, B, then A
+    /// again runs A again), named by a hash of the stale one's identity, so
+    /// a retry of it finds it.
+    pub fn deployment_identity(
+        &self,
+        config: &crate::config::Config,
+        declared_images: &BTreeMap<String, String>,
+    ) -> Result<String, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes))[..32].to_string();
+        let Some((id, latest)) = self
+            .deployments
+            .iter()
+            .filter(|(_, record)| {
+                *record.config == *config && record.declared_images == *declared_images
+            })
+            .max_by_key(|(_, record)| record.sequence)
+        else {
+            return Ok(digest(&serde_json::to_vec(&(config, declared_images))?));
+        };
+        let stale = self
+            .deployments
+            .values()
+            .any(|other| other.sequence > latest.sequence && other.shares_workload(latest));
+        Ok(if stale {
+            digest(id.as_bytes())
+        } else {
+            id.clone()
+        })
+    }
     /// Durable workload ownership, shared by apply, cron and direct run admission.
     pub fn deployment_owner(&self, name: &str, namespace: &str) -> Option<&str> {
         self.deployments()
@@ -1905,6 +1942,12 @@ impl TaskArrays {
                 }
                 // Leave room for this one's receipt once it settles.
                 self.trim_completed_deployments(MAX_COMPLETED_DEPLOYMENTS - 1);
+                let sequence = self
+                    .deployments
+                    .values()
+                    .map(|record| record.sequence)
+                    .max()
+                    .map_or(1, |latest| latest + 1);
                 let mut record = DeploymentRecord {
                     config: config.clone(),
                     declared_images: declared_images.clone(),
@@ -1916,6 +1959,7 @@ impl TaskArrays {
                     outcome: None,
                     finished_at: None,
                     submitted_at_epoch_secs: *now_epoch_secs,
+                    sequence,
                 };
                 // Ownership is recorded before prune can discard an earlier hook result.
                 self.deployments

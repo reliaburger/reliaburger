@@ -39,6 +39,11 @@ pub struct DashboardApp {
     pub instances_running: usize,
     pub instances_desired: usize,
     pub state: String,
+    /// Replicas placed on a suspect or dead node: they may still run, but
+    /// nobody can see them, which is why the state may read `unknown`
+    /// (#2835).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<crate::bun::summary::UnseenReplicas>,
 }
 
 /// A node row in the dashboard.
@@ -493,6 +498,7 @@ mod tests {
                     instances_running: 3,
                     instances_desired: 3,
                     state: "running".to_string(),
+                    unseen: Vec::new(),
                 },
                 DashboardApp {
                     name: "api".to_string(),
@@ -500,6 +506,7 @@ mod tests {
                     instances_running: 1,
                     instances_desired: 2,
                     state: "pending".to_string(),
+                    unseen: Vec::new(),
                 },
             ],
             ..Default::default()
@@ -571,6 +578,7 @@ mod tests {
                 instances_running: 1,
                 instances_desired: 1,
                 state: "running".to_string(),
+                unseen: Vec::new(),
             }],
             ..Default::default()
         };
