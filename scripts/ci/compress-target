@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Mount DIRECTORY as a btrfs file system that compresses everything written
+# to it, kept in a sparse IMAGE file of SIZE, so what lands there costs the
+# disk under IMAGE only its compressed size.
+#
+# The portable Linux job's coverage run writes one .profraw per test
+# process, each a copy of the whole binary's counters, almost all of them
+# zero: about 8 MiB a test and 90 to 100 GB in all on the 0.4.0 train, on a
+# runner with about 112 GB free once the image's unused SDKs are gone. Its
+# lowest free disk fell from 26 GiB on main to 9.5 and 10.0 GiB on the
+# train's queue runs, under the job's 10 GiB floor (14 and 15 Dec 2026,
+# runs 49413127303 and 49422481817). One profile compresses 3.7 to 1 with
+# zstd at level 1. Merging profiles in a shared pool would shrink them more,
+# but one truncated write loses the whole pool (docs/flakes.md), and these
+# files stay exactly what the coverage owner and the report read.
+#
+# Best effort: without btrfs, or when the mount fails, DIRECTORY stays a
+# plain directory, and the job's headroom floor still fails a run that
+# comes too close to a full disk. DIRECTORY must be empty or absent, so
+# nothing already in it is hidden under the mount.
+#
+# Usage: compress-target DIRECTORY IMAGE SIZE
+# SIZE is what truncate takes, for example 140G; the file is sparse.
+set -uo pipefail
+if [ $# -ne 3 ]; then
+    echo "usage: compress-target DIRECTORY IMAGE SIZE" >&2
+    exit 2
+fi
+directory=$1
+image=$2
+size=$3
+
+if [ -d "$directory" ] && [ -n "$(ls -A "$directory")" ]; then
+    echo "no compressed target: $directory isn't empty"
+    exit 0
+fi
+if ! command -v mkfs.btrfs > /dev/null; then
+    sudo apt-get install -y -qq btrfs-progs > /dev/null 2>&1 || true
+fi
+if ! command -v mkfs.btrfs > /dev/null; then
+    echo "no compressed target: no mkfs.btrfs"
+    exit 0
+fi
+if ! sudo modprobe btrfs 2> /dev/null; then
+    sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" > /dev/null 2>&1 || true
+    if ! sudo modprobe btrfs 2> /dev/null; then
+        echo "no compressed target: this kernel has no btrfs module"
+        exit 0
+    fi
+fi
+if ! truncate -s "$size" "$image" || ! mkfs.btrfs -q "$image"; then
+    rm -f "$image"
+    echo "no compressed target: couldn't make a btrfs image in $image"
+    exit 0
+fi
+mkdir -p "$directory"
+# compress-force: btrfs's own guess gives up on a file whose first blocks
+# don't shrink, and a profile starts with its data records. discard=async
+# hands blocks freed inside back to the disk under IMAGE.
+if ! sudo mount -o loop,compress-force=zstd:1,discard=async,noatime "$image" "$directory"; then
+    rm -f "$image"
+    echo "no compressed target: the mount failed"
+    exit 0
+fi
+sudo chown "$(id -u):$(id -g)" "$directory"
+echo "target: $directory is btrfs with zstd compression, in $image ($size, sparse)"
