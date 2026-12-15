@@ -118,7 +118,8 @@ pub struct AppView {
     pub exists: bool,
     /// Its owner, if any.
     pub owner: Option<String>,
-    /// How many of its instances are `running`, which means healthy.
+    /// How many of its instances are `ready`: running, and passing their
+    /// health check (#634; `runtime_state` keeps the runtime's own word).
     pub running: usize,
 }
 
@@ -385,7 +386,7 @@ impl Api {
                     .filter(|instance| {
                         instance.app_name == name
                             && instance.namespace == self.settings.namespace
-                            && instance.state == "running"
+                            && instance.state == "ready"
                     })
                     .count(),
             }

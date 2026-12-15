@@ -4904,6 +4904,18 @@ the owner table has a test at the level where it lives.
   applied and `db-a` deleted. A second test points the controller at another
   namespace and gets a 403.
 
+  A third, `the_example_controller_leaves_a_ready_active_app_alone`, came
+  later and the hard way. The controller counted an app's instances whose
+  `state` was `running`. In 0.4.0 the health lifecycle (#634, chapter 1)
+  moved that word to `runtime_state` and made `state` say `ready`, so the
+  count was always zero. A healthy `db-a` looked down to the controller,
+  which failed it over to `db-b` every `threshold` checks, then back. None of
+  the tests saw it, because each one either had nothing running or stopped
+  checking once the failover it expected had happened. The fix is one word,
+  `ready`. The new test serves a ready `db-a` for more checks than the
+  threshold and expects every one to wait. The exit test below now does the
+  same on three nodes before it kills one.
+
 ### The exit test
 
 ([#1126](https://github.com/reliaburger/reliaburger/issues/1126),

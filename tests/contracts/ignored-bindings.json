@@ -391,6 +391,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "lease_retirement_waits_for_paused_worker_across_leader_change",
     "binary": "reliaburger::cluster_failover",
     "test": "lease_retirement_waits_for_paused_worker_across_leader_change"

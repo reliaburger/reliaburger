@@ -493,7 +493,7 @@ state and how often each has restarted on its own:
 
 ```text
 NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
-node-1                   default__api-0       api             default      running    4211       0        2h
+node-1                   default__api-0       api             default      ready      4211       0        2h
                          + proxy              sidecar                      running    -          0        -
                          + logs               sidecar                      backoff    -          3        -
 ```

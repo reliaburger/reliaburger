@@ -13,7 +13,13 @@
 # soak-health-flip    an HTTP check on a file the harness removes and puts
 #                     back once a cycle, outside fault windows: the instance
 #                     must leave traffic everywhere and come back without a
-#                     restart. restart_after is longer than a flip.
+#                     restart. restart_after is longer than a flip. Its
+#                     route, flip.soak.localhost, answers /who with
+#                     `soak-health-flip ready`, except from the flipped
+#                     instance, which health.sh makes answer
+#                     `soak-health-flip flipped-CYCLE`: the host prober
+#                     through node 1's ingress counts any such answer as a
+#                     request served by a not-ready instance.
 #
 # The core applies this file at every generation; nothing in it changes
 # between them, so the applies don't restart anything. The memory requests
@@ -63,7 +69,7 @@ replicas = "*"
 port = 8091
 cpu = "5m-100m"
 memory = "2Mi-16Mi"
-command = ["/bin/sh", "-c", "trap 'exit 0' TERM; mkdir -p /srv/flip; echo ok > /srv/flip/health; httpd -f -p 8091 -h /srv/flip & wait $!"]
+command = ["/bin/sh", "-c", "trap 'exit 0' TERM; mkdir -p /srv/flip; echo 'soak-health-flip ready' > /srv/flip/who; echo ok > /srv/flip/health; httpd -f -p 8091 -h /srv/flip & wait $!"]
 
 [app.soak-health-flip.health]
 path = "/health"
@@ -72,3 +78,7 @@ timeout = 1
 threshold_unhealthy = 2
 threshold_healthy = 2
 restart_after = 600
+
+[app.soak-health-flip.ingress]
+host = "flip.soak.localhost"
+path = "/"
