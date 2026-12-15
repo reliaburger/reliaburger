@@ -28,7 +28,8 @@ went from 29 ms to 54 ms (p50 16 ms in both), on a host whose load reached
 
 - **Code:** branch `0-4-1/2605-rumour-queue` at
   `d71fef7c9c9f313648dee254aa5388e257e1dff6` ("Reporting: one long-lived
-  connection per worker to the leader", protocol 65), checked out detached
+  connection per worker to the leader", protocol 65 on that branch; 64 on
+  the 0.4.0 train, which shares the release's one bump), checked out detached
   in a worktree of its own, clean.
 - **Binary:** `cargo test --profile hollow --test hollow_nodes --no-run`,
   Rust 1.99.1, `CARGO_INCREMENTAL=0`, a fresh target directory of its own,

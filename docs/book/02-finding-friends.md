@@ -1934,7 +1934,7 @@ The four tests that drove it are in `src/reporting/transport.rs`: `reports_from_
 
 Did it work? We ran the 1,000-node hollow fleet with the old and new code on the same laptop, watching the leader's reporting port with `netstat` every couple of seconds ([the record](../qualification/2026-12-12-gossip-1000-rumour-queue.md#part-2-the-leaders-report-listener-13-december-2026)). Before, the port carried up to about 14,900 sockets in `TIME_WAIT`, one for every recent report, and on a busy host the listen queue sat at 128 of 128 in 30% of the samples while 24,512 reports failed. After, it held one established connection per node, 1,003 at most, about 400 in `TIME_WAIT` in steady state, and the deepest listen queue we saw was 6. No report failed in three of the four runs, two of them with the load average near 40. The fourth, at a load of 110, found the backoff bug above.
 
-The wire format of a frame didn't change, but what a connection means did: an older sender gets one report through per connection, and a newer sender talking to an older leader would see every reused connection closed under it. So this bumps `protocol` in `src/compatibility.rs`, and a cluster has to be on one version.
+The wire format of a frame didn't change, but what a connection means did: an older sender gets one report through per connection, and a newer sender talking to an older leader would see every reused connection closed under it. So it needs a `protocol` bump in `src/compatibility.rs`. It shares the one 0.4.0 already made (one bump per release), and a cluster has to be on one version.
 
 ### Parent assignment
 
