@@ -1126,6 +1126,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         };
     }
 
+    // Catch SIGUSR2 first, before anything slow: its default action ends the
+    // process, and an operator may send it as soon as Bun's pid exists
+    // (#2946). The points themselves start once the shutdown token does.
+    #[cfg(unix)]
+    let malloc_point_requests = reliaburger::bun::malloc_trim::listen_for_points();
+
     // Resolve the running version from the real executable path (not argv[0]):
     // in debug builds a `.version` sidecar next to the binary can override it,
     // which is how self-upgrade integration tests fake old/new versions.
@@ -1437,6 +1443,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     tokio::spawn(reliaburger::bun::malloc_trim::run_malloc_trim_loop(
         shutdown.clone(),
     ));
+    // `kill -USR2` asks for malloc_stats and a trim now (#2946). The
+    // handler went in at the top of run_agent; signals since then wait.
+    #[cfg(unix)]
+    if let Some(requests) = malloc_point_requests {
+        tokio::spawn(reliaburger::bun::malloc_trim::run_point_loop(
+            requests,
+            shutdown.clone(),
+            reliaburger::bun::malloc_trim::point_now,
+        ));
+    }
     let readiness = reliaburger::bun::readiness::ReadinessTracker::new();
     for name in ["agent", "api", "registry"] {
         readiness.register(name, true).await;
@@ -3567,6 +3583,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         token_lifetime: config.security.token_lifetime(),
         profile: config.resources.profile,
         spec_redaction: config.security.spec_redaction,
+        app_scrape_interval_secs: config.metrics.app_scrape_interval_secs,
     };
 
     // Enable workload-JWT bearer authentication when the cluster has an OIDC

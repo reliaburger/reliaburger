@@ -363,8 +363,8 @@ explains. So a steady load, one slow minute, a fast app and latency that
 merely grows in step with load raise nothing. A histogram whose name says
 neither `_seconds` nor `_milliseconds` isn't judged, since the 100 ms floor
 needs a unit. Its details list every band's p99, and its next step is
-`relish metrics web --by-load`. The check runs in `relish wtf`, not yet in
-`relish agent context`.
+`relish metrics web --by-load`. `relish agent context` and `relish agent
+diagnose` run the check too.
 
 ### A runc that loses exec exits
 
@@ -760,3 +760,32 @@ and each cause has its own fix:
   cluster even though the other nodes keep running.
 - A node's own logs are in its service manager's journal; on a laptop cluster,
   `relish local status` prints the VM names for `limactl shell`.
+
+## When Bun's memory looks high
+
+Bun allocates through the C library's `malloc`. On Linux, glibc keeps memory
+that Bun has freed, ready for its next allocation, so after a burst (a slow
+disk that queued writes, a big log query) `top` and `relish nodes` can show
+Bun's resident memory well above what it's using. Bun hands those pages back
+every ten minutes. To see the split at once, send Bun `SIGUSR2` on the node:
+
+```sh
+sudo kill -USR2 "$(systemctl show -p MainPID --value reliaburger.service)"
+journalctl -u reliaburger.service -n 30 -o cat
+```
+
+Bun writes glibc's `malloc_stats()` report to its journal, then gives every
+free page back and logs `bun: malloc point on SIGUSR2:` with how long the
+trim took. In the report, `in use bytes` is what Bun holds and `system bytes`
+is what malloc had from the kernel. Resident memory that falls after the
+signal was free memory, not a leak; `in use bytes` that keeps rising from one
+signal to the next is worth an issue. The trim locks each of malloc's arenas
+while it walks it, so Bun's threads wait to allocate for that long, usually
+a few milliseconds and rarely over 100 ms on a big heap. It's the same call
+Bun makes every ten minutes anyway. On macOS there's no glibc to ask, and
+Bun just says so.
+
+Bun catches `SIGUSR2` from the moment it starts, but a Bun from before
+0.4.0 doesn't, and the signal's default action ends the process. If you
+aren't sure which you're running, check first: the hex mask on the `SigCgt`
+line of `/proc/<pid>/status` must have bit 11 set (`0x800`).

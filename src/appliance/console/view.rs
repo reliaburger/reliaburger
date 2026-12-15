@@ -1021,6 +1021,7 @@ mod tests {
                 memory_bytes: Some(48 * 1024 * 1024),
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             },
             TopRow {
                 node: "node-1".into(),
@@ -1029,6 +1030,7 @@ mod tests {
                 memory_bytes: Some(700 * 1024 * 1024),
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             },
             TopRow {
                 node: "node-1".into(),
@@ -1037,6 +1039,7 @@ mod tests {
                 memory_bytes: None,
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             },
         ]
     }
@@ -1204,6 +1207,7 @@ mod tests {
                 memory_bytes: None,
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             });
         }
         let mut other = instance("web-0", "ready", 0);
@@ -1216,6 +1220,7 @@ mod tests {
             memory_bytes: None,
             cpu_throttled_percent: None,
             tasks: None,
+            latency: None,
         });
         rows
     }

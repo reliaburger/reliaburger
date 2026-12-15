@@ -7784,7 +7784,7 @@ async fn relish_top_releases_the_metrics_store_before_it_queries() {
     store.set_query_gate(Arc::clone(&gate));
     let mayo = Arc::new(RwLock::new(store));
     let reader = Arc::clone(&mayo);
-    let query = tokio::spawn(async move { super::status::latest_local_usage(&reader, 0).await });
+    let query = tokio::spawn(async move { super::status::local_top_samples(&reader, 0).await });
     gate.entered.notified().await;
     let write = tokio::time::timeout(std::time::Duration::from_millis(200), mayo.write()).await;
     assert!(
@@ -7792,7 +7792,11 @@ async fn relish_top_releases_the_metrics_store_before_it_queries() {
         "a write waited for relish top's query to finish"
     );
     drop(write);
-    gate.release.notify_one();
+    // `top` runs a few queries on its snapshot (#2849): let each one through.
+    while !query.is_finished() {
+        gate.release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     query.await.unwrap();
 }
 
@@ -11580,6 +11584,91 @@ async fn diagnostics_carry_each_instances_latency_minutes() {
             .sum::<f64>(),
         80.0
     );
+    shutdown.cancel();
+}
+
+/// #2849: `/v1/top` gives an instance of an app that exports a latency
+/// histogram its request rate beside p50 and p99, from the node's own
+/// store; before any buckets arrive, it has none.
+#[tokio::test]
+async fn top_rows_carry_each_instances_request_rate_and_latency() {
+    use crate::mayo::types::{MetricKey, Sample};
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mayo = Arc::new(RwLock::new(MayoStore::new(dir.path().to_path_buf())));
+    let app = router(
+        cmd_tx.clone(),
+        Some(Arc::clone(&mayo)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+    );
+    let config = crate::config::Config::parse("[app.web]\nimage = \"myapp:v1\"\n").unwrap();
+    let (events, mut events_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while events_rx.recv().await.is_some() {}
+
+    let web = |body: &[u8]| {
+        let rows: Vec<crate::bun::top::TopRow> = serde_json::from_slice(body).unwrap();
+        rows.into_iter()
+            .find(|row| row.instance.app_name == "web")
+            .expect("a row for web")
+    };
+    let (status, body) = get(app.clone(), "/v1/top").await;
+    assert_eq!(status, StatusCode::OK);
+    let before = web(&body);
+    assert_eq!(before.latency, None);
+
+    // 100 requests in each of the last two intervals, 90 of the first
+    // and all of the second under 100 ms: 10 requests a second.
+    let now = Sample::now(0.0).timestamp;
+    {
+        let mut store = mayo.write().await;
+        for (at, fast, all) in [
+            (now - 30, 0.0, 0.0),
+            (now - 20, 90.0, 100.0),
+            (now - 10, 190.0, 200.0),
+        ] {
+            for (le, value) in [("0.1", fast), ("+Inf", all)] {
+                let labels = std::collections::BTreeMap::from([
+                    ("app".to_string(), "default/web".to_string()),
+                    ("namespace".to_string(), "default".to_string()),
+                    ("instance".to_string(), before.instance.id.clone()),
+                    ("le".to_string(), le.to_string()),
+                ]);
+                let key = MetricKey::with_labels("http_request_duration_seconds_bucket", labels);
+                store.insert(&key, Sample::at(at, value));
+            }
+        }
+    }
+    let (_, body) = get(app, "/v1/top").await;
+    let latency = web(&body).latency.expect("latency once buckets arrive");
+    assert_eq!(latency.metric, "http_request_duration_seconds");
+    assert_eq!(latency.requests_per_second, 10.0);
+    assert!(latency.p50.is_some_and(|p50| p50 < 0.1), "{latency:?}");
     shutdown.cancel();
 }
 

@@ -370,7 +370,9 @@ relish agent context
 
 `data` has `relish status`'s screen (`status`: `verdict`, `lines` and the
 summary's `apps`), `wtf`'s findings in one line each (`critical`,
-`warnings`), the checks it couldn't make (`unknown`), the Smoker `faults`
+`warnings`), the checks it couldn't make (`unknown`), each app's request
+rate beside its p50 and p99 in the last complete minute (`latency`, the
+busiest ten), the Smoker `faults`
 (the `active` count and the ten that expire soonest, each with who injected
 it, when, for how long and why), `leases`, open `proposals` and the newest
 events (`timeline`, messages `untrusted`; `--events`, 10 by default, at
@@ -385,7 +387,7 @@ confirms.
 
 `status` and `apps` have a `source`: `complete`, `partial` (some nodes
 didn't answer; counts are lower bounds) or `missing` (`value` is `null`,
-`reason` says why); `faults`, `leases`, `proposals` and `timeline` a
+`reason` says why); `latency`, `faults`, `leases`, `proposals` and `timeline` a
 `state`: `known`, `partial` or `unknown`. Unknown never means zero. At most
 50 leases and 20 proposals; the budget trims the oldest events first.
 

@@ -273,8 +273,8 @@ pub async fn run_diagnose_with(
     max_bytes: usize,
     rerun: &str,
 ) -> Rendered {
-    let inputs = match wtf::collect(client, args.app.as_deref()).await {
-        Ok(inputs) => inputs,
+    let (inputs, latency) = match wtf::collect_with_latency(client, args.app.as_deref()).await {
+        Ok(collected) => collected,
         Err(error) => {
             return render_answer::<()>(
                 CommandName::Diagnose,
@@ -286,7 +286,9 @@ pub async fn run_diagnose_with(
             );
         }
     };
-    let report = wtf::diagnose(&inputs);
+    let mut report = wtf::diagnose(&inputs);
+    // #2849: the latency knee `relish wtf` and `relish agent context` see.
+    wtf::check_latency(&mut report, &inputs, &latency);
     let nodes = NodeAddresses::fetch(client).await;
     let (bundle, warnings) = load_bundle();
     let build = bundle

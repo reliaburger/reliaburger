@@ -2148,6 +2148,67 @@ pub fn check_latency(
     finish(report);
 }
 
+/// One app's latency over the last [`LATENCY_KNEE_WINDOW_SECONDS`]: its
+/// instances' latency histograms added up minute by minute, whole minutes
+/// only (#2849).
+#[derive(Debug)]
+pub struct AppLatency<'a> {
+    /// Application name.
+    pub app: &'a str,
+    /// Application namespace.
+    pub namespace: &'a str,
+    /// The histogram read, by its base name.
+    pub metric: &'a str,
+    /// The window's whole minutes, oldest first.
+    pub minutes: Vec<LoadMinute>,
+}
+
+/// Each app's latency from `observations`, the apps `inputs` asks about
+/// only, sorted by namespace and app. `relish wtf` judges these for a
+/// knee and `relish agent context` shows their newest minute.
+pub fn app_latencies<'a>(
+    inputs: &WtfInputs,
+    observations: &'a [LatencyObservation],
+) -> Vec<AppLatency<'a>> {
+    let mut apps: BTreeMap<(&str, &str), Vec<&LatencyObservation>> = BTreeMap::new();
+    for observation in observations
+        .iter()
+        .filter(|item| app_matches(inputs.app.as_deref(), &item.app))
+    {
+        apps.entry((observation.namespace.as_str(), observation.app.as_str()))
+            .or_default()
+            .push(observation);
+    }
+    let start = inputs
+        .collected_at
+        .saturating_sub(LATENCY_KNEE_WINDOW_SECONDS);
+    apps.into_iter()
+        .map(|((namespace, app), instances)| {
+            // Every instance of an app exports the same histogram; one
+            // that doesn't (mid-deploy) is left out rather than mixed in.
+            let metric = instances[0].metric.as_str();
+            let minutes = load::whole_minutes(
+                load::merge_minutes(
+                    instances
+                        .iter()
+                        .filter(|item| item.metric == metric)
+                        .flat_map(|item| {
+                            crate::bun::diagnostics::load_minutes(&item.bounds, &item.minutes)
+                        }),
+                ),
+                start,
+                inputs.collected_at,
+            );
+            AppLatency {
+                app,
+                namespace,
+                metric,
+                minutes,
+            }
+        })
+        .collect()
+}
+
 fn check_latency_knee(
     inputs: &WtfInputs,
     latency: &Evidence<Vec<LatencyObservation>>,
@@ -2156,41 +2217,20 @@ fn check_latency_knee(
     let Some(observations) = latency.value() else {
         return;
     };
-    let mut apps: BTreeMap<(&str, &str), Vec<&LatencyObservation>> = BTreeMap::new();
-    for observation in observations
-        .iter()
-        .filter(|item| app_matches(inputs.app.as_deref(), &item.app))
-    {
-        apps.entry((observation.app.as_str(), observation.namespace.as_str()))
-            .or_default()
-            .push(observation);
-    }
-    let start = inputs
-        .collected_at
-        .saturating_sub(LATENCY_KNEE_WINDOW_SECONDS);
     let window = crate::bun::summary::verdict::span(LATENCY_KNEE_WINDOW_SECONDS * 1000);
     let mut judged = 0;
     let mut found = false;
-    for ((app, namespace), instances) in apps {
-        // Every instance of an app exports the same histogram; one that
-        // doesn't (mid-deploy) is left out rather than mixed in.
-        let metric = instances[0].metric.as_str();
+    for AppLatency {
+        app,
+        namespace,
+        metric,
+        minutes,
+    } in app_latencies(inputs, observations)
+    {
         let Some(floor) = latency_floor(metric) else {
             continue;
         };
         judged += 1;
-        let minutes = load::whole_minutes(
-            load::merge_minutes(
-                instances
-                    .iter()
-                    .filter(|item| item.metric == metric)
-                    .flat_map(|item| {
-                        crate::bun::diagnostics::load_minutes(&item.bounds, &item.minutes)
-                    }),
-            ),
-            start,
-            inputs.collected_at,
-        );
         let Some(knee) = latency_knee(&minutes, floor) else {
             continue;
         };

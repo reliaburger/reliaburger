@@ -539,8 +539,11 @@ const MODEL_FACING_CEILING: usize = 10 * 1024;
 /// and reason, and causes their `fault` relation: about 1.3 KiB. Back to
 /// 96 KiB with `relish.agent/v2` (#2829): 101,258 bytes became 96,816 once
 /// the `untrusted` wrapper lost its per-item keys and `Origin` was described
-/// once instead of per variant.
-const TOOLS_LIST_CEILING: usize = 96 * 1024;
+/// once instead of per variant. Raised to 97 KiB for `context`'s `latency`
+/// section (#2849), request rate beside p50 and p99 per app: 98,465 bytes,
+/// most of it the schema of a `Section` of a new item type, with its
+/// descriptions already cut to a line each.
+const TOOLS_LIST_CEILING: usize = 97 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
