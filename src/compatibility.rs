@@ -458,6 +458,18 @@ pub struct Compatibility {
 /// summary's leader view. An older node can't read the entry or the
 /// snapshot; this bump already keeps it out of the cluster.
 ///
+/// Reporting connections (#2605): a worker keeps one connection open to the
+/// leader's report listener and sends every report over it, each frame
+/// acknowledged before the next. A frame is unchanged, but a listener from
+/// before serves one frame a connection, so a newer worker would see each
+/// reused connection closed under it; and a newer listener checks the CRL
+/// per frame, which an older one, trusting its handshake, doesn't. This
+/// bump already keeps an older node out of the cluster. An open connection
+/// rechecks only the CRL and its leaf certificate's expiry before each
+/// frame, not a CA rotation: a worker whose CA was rotated out keeps
+/// reporting over a connection it already holds until the listener closes
+/// it, at most `SERVER_CONNECTION_MAX_AGE` (60 s) after it opened.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

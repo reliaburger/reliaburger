@@ -1624,12 +1624,15 @@ woke up in the fleet process, per phase, so a starved fleet shows up as one.
 the fewest peers any sees alive and in any state, and how many hold every
 member but some as down. `gossip_activity` gives membership and directory
 publishes per node per second, and suspicions per second, for each phase
-(#1413).
+(#1413). `churn.detection` times each stopped node: when some hollow node
+first holds it suspect and dead, when half and all of them hold it down, and
+when the council stops listing it alive and lists it dead; it also sums the
+survivors' dissemination-queue counters over the detection (#2605).
 `--ports LOW-HIGH` moves the hollow nodes' port range away from another
 process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow
 is in the library or the release binary: it lives under `tests/`. Records are
-in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md), [1,000 nodes after the 0.3.5 fixes](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)).
+in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md), [1,000 nodes after the 0.3.5 fixes](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md), [where failure detection's time goes at 1,000](qualification/2026-12-12-gossip-1000-rumour-queue.md), [the fix on the Studio](qualification/2026-12-13-hollow-nodes-2605-studio.md), [and on the 0.4.0 train](qualification/2026-12-16-hollow-nodes-2605-studio.md)).
 
 ## An agent gym
 

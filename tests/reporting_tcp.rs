@@ -343,6 +343,90 @@ async fn idle_sockets_do_not_take_report_slots_from_mtls_peers() {
     );
 }
 
+/// A report connection now outlives its handshake (#2605), so the listener
+/// checks the CRL before each report: revoking a worker's certificate stops
+/// its next report on the connection it already has open, as a fresh
+/// handshake per report used to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_worker_stops_reports_on_its_open_connection() {
+    use reliaburger::reporting::ReportingTransport;
+    use reliaburger::reporting::types::{ReportingMessage, StateReport};
+
+    let hierarchy = ca::generate_ca_hierarchy("reporting-test", b"ikm").unwrap();
+    let agg_identity = identity(&hierarchy, "agg", 10);
+    let crl = CrlHandle::default();
+    let acceptor = tokio_rustls::TlsAcceptor::from(
+        reliaburger::sesame::mtls::build_mtls_server_config(&agg_identity, crl.clone()).unwrap(),
+    );
+    let shutdown = CancellationToken::new();
+    let receiver = TcpReportingTransport::bind_tls_with_node_gate(
+        local(0),
+        shutdown.clone(),
+        Some(acceptor),
+        None,
+        Default::default(),
+        Some(crl.clone()),
+    )
+    .await
+    .unwrap();
+    let (_, worker_connector) = tls_pair(&identity(&hierarchy, "w1", 11));
+    let sender = TcpReportingSender::new(Some(worker_connector), Default::default());
+    let report = |name: &str| {
+        ReportingMessage::Report(StateReport {
+            has_buildah: false,
+            node_id: NodeId::new(name),
+            timestamp: std::time::SystemTime::now(),
+            running_apps: vec![],
+            cached_specs: vec![],
+            rollouts: Vec::new(),
+            resource_usage: Default::default(),
+            event_log: vec![],
+            job_reservations: Default::default(),
+            capacity_refusals: Vec::new(),
+        })
+    };
+
+    for _ in 0..2 {
+        sender
+            .send(receiver.local_addr(), &report("w1"))
+            .await
+            .unwrap();
+        let (_, peer, _) = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, Some(NodeId::new("w1")));
+    }
+    assert_eq!(receiver.connections_accepted(), 1);
+
+    crl.update(reliaburger::sesame::types::Crl {
+        retired_nodes: Default::default(),
+        entries: vec![reliaburger::sesame::types::CrlEntry {
+            serial: SerialNumber(11),
+            issuer: reliaburger::sesame::types::CaRole::Node,
+            revoked_at: std::time::SystemTime::now(),
+            reason: "revoked in a test".into(),
+            expires_at: None,
+        }],
+        version: 1,
+        updated_at: std::time::SystemTime::now(),
+    });
+    assert!(
+        sender
+            .send(receiver.local_addr(), &report("w1"))
+            .await
+            .is_err(),
+        "a revoked worker's report was acknowledged"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), receiver.recv())
+            .await
+            .is_err(),
+        "a revoked worker's report reached the aggregator"
+    );
+    shutdown.cancel();
+}
+
 // ---------------------------------------------------------------------------
 // Reporting at fleet scale (#1411)
 // ---------------------------------------------------------------------------

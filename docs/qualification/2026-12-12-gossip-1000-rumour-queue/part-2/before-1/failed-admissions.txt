@@ -1,0 +1,7 @@
+11561 report admission at ADDR was not acknowledged: unexpected end of file
+10476 TCP connect to ADDR timed out
+1724 TCP connect to ADDR: Operation timed out (os error 60)
+ 432 TCP write to ADDR: Broken pipe (os error 32)
+ 198 report admission at ADDR was not acknowledged: Connection reset by peer (os error 54)
+ 121 TCP write to ADDR: Connection reset by peer (os error 54)
+  20 reporting is quiesced

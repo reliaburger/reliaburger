@@ -1,0 +1,14 @@
+before 2026-12-16T01:33:50Z
+ 1:33  up 41 days,  3:59, 4 users, load averages: 3.32 9.65 8.37
+ %CPU COMM
+100.0 /opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python
+ 99.8 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd
+ 99.7 /Users/miko/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+  1.2 /System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor
+  1.1 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.9 claude
+  0.9 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+  0.9 /usr/libexec/spotlightknowledged.updater
+  0.4 bash
+  0.3 /usr/libexec/replayd
+  0.3 /System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager
