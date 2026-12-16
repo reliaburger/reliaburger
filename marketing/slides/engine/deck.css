@@ -271,6 +271,11 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .split .L-scene .cards { grid-template-columns: minmax(0, .74fr) minmax(0, 1.4fr); margin-top: .2em; }
 .split .L-scene .card { padding: .6em .8em .3em; }
 .split .L-scene .card p:not(.label) { font-size: calc(.78em * var(--text)); line-height: 1.4; }
+/* Half a screen, more room for the picture: the cards stack in a column on the left, the picture fills the right */
+.split .L-scene .cards { grid-template-columns: minmax(0, 1fr); width: 33%; gap: .5em; margin-top: .5em; }
+.split .slide.L-scene .body > img.art { position: absolute; right: 0; top: auto; bottom: 1.2em; width: 66%; flex: none; min-height: 0; margin: 0; }
+/* The captain, half a screen: the third tag goes under the first two, and he grows into the room it leaves */
+.split .slide:has(.gravy.captain) .tags { max-width: 22em; }
 .split .L-statement h2 { font-size: 2.9em; }
 .split .L-statement .body > p:not(.kicker) { font-size: calc(1.2em * var(--text)); max-width: none; }
 .split .L-outro h2 { font-size: 2.7em; }
@@ -304,7 +309,8 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 
 /* Both shapes: room between blocks, no lone last words, readable labels */
 h2, h3 { text-wrap: balance; }
-p, li { text-wrap: pretty; }
+p { text-wrap: balance; } /* no word left alone on a line, no sentence opening at a line's end */
+li { text-wrap: pretty; }
 td { text-wrap: balance; }
 .tags + p, .qrs + p { margin-top: .9em; }
 .label-box + p, .label-box + ul { margin-top: .5em; }
@@ -360,7 +366,7 @@ td { text-wrap: balance; }
 .split .slide.has-gravy:has(.gravy.wide):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 11em; }
 
 .split .gravy.captain { bottom: -.3em; transform: none; }
-.split .gravy.captain img { height: 18em; }
+.split .gravy.captain img { height: 21.5em; }
 .split .slide:has(.gravy.captain) .body { padding-top: .5em; }
 .split .slide:has(.gravy.captain) .kicker { margin-bottom: .9em; }
 .split .slide:has(.gravy.captain) h2 { margin-bottom: .3em; }
@@ -496,6 +502,8 @@ ol li::before { content: none; }
   .slide, .slide.current { position: relative; display: flex; inset: auto; width: 13.333in; height: 7.45in; break-after: page; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .slide .body > *, .slide .gravy img { animation: none !important; opacity: 1 !important; }
   .bubble { opacity: 1; transform: none; }
+  .slide .gravy .layer .face { display: none; } /* the patty's flip side is for the show only */
+  .cmds, .card { box-shadow: none; } /* phones and Preview draw a soft shadow as a grey box */
   .progress, .toast, .back, .full, .notes { display: none; }
   .slide:last-of-type { break-after: auto; }
   .slide.dark { box-shadow: 0 .05in 0 var(--paper); } /* no white hairline under a dark page */

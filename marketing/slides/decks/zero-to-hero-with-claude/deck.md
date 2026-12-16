@@ -80,7 +80,7 @@ With AI and your Kubernetes scars, it takes **one prompt**. Then it's yours: eve
 ### A hot mess that demos well
 It runs. Nobody has tried to break it yet.
 
-^ Ours
+^ Reliaburger
 ### Made by a chef who has been burnt before
 On Kubernetes since day one. Fintech SRE. **$100K+ tokens** spent making and testing it.
 :::
@@ -133,11 +133,11 @@ On Kubernetes since day one. Fintech SRE. **$100K+ tokens** spent making and tes
 @kicker 05 / The demo
 @dark
 @gravy laptop: A laptop. Warm. I approve.
-@notes From here on it's hands on. This is the demo Marcos Novelli Harispe ran at LLMday Montevideo, step by step. Each slide has the commands on top and, under them, what they do in plain words. Type them yourself, or paste them to Claude and watch. You need an Apple-silicon Mac, or Linux with KVM, about 8 GiB of free memory and 15 GiB of disk. Close some Chrome tabs.
+@notes From here on it's hands on. We go step by step. Each slide has the commands on top and, under them, what they do in plain words. Type them yourself, or paste them to Claude and watch. You need an Apple-silicon Mac, or Linux with KVM, about 8 GiB of free memory and 15 GiB of disk. Close some Chrome tabs.
 
 ## Eleven steps. You, Claude and a burger.
 
-Marcos's demo from LLMday Montevideo, one command at a time. **Stuck for five minutes? Watch the screen and rejoin at the next step.**
+One command at a time. **Stuck for five minutes? Watch the screen and rejoin at the next step.**
 
 :::tags
 Apple-silicon Mac or Linux with KVM
