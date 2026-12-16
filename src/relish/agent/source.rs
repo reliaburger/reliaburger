@@ -66,7 +66,8 @@ pub enum SourceCommand {
     Grep(GrepArgs),
     /// Print up to 400 numbered lines of one file: `path` or `path:from-to`.
     Show {
-        /// A path, optionally with a line range: `src/relish/client.rs:340-400`.
+        /// A repository-relative path, optionally with a line range:
+        /// `src/relish/client.rs:340-400`.
         target: String,
     },
     /// Write the source into a new or empty directory, as a git repository

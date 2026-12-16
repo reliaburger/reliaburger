@@ -52,7 +52,7 @@ pub struct ListArgs {
     /// Only this namespace's faults.
     #[arg(long)]
     pub namespace: Option<String>,
-    /// Only faults on this node.
+    /// Only faults held on this node, or a node fault aimed at it.
     #[arg(long)]
     pub node: Option<String>,
 }
@@ -74,17 +74,20 @@ pub fn list_data(listing: ClusterFaultList, args: &ListArgs) -> Answer<FaultList
     let mut faults: Vec<FaultLine> = listing
         .faults
         .into_iter()
-        .map(crate::relish::wtf::fault_observation)
         .filter(|fault| {
             args.namespace
                 .as_deref()
                 .is_none_or(|namespace| fault.namespace.as_deref() == Some(namespace))
         })
+        // A node fault can be held by a node other than the one it acts
+        // on, so `--node` matches its target too.
         .filter(|fault| {
-            args.node
-                .as_deref()
-                .is_none_or(|node| fault.nodes.iter().any(|on| on == node))
+            args.node.as_deref().is_none_or(|node| {
+                fault.nodes.iter().any(|on| on == node)
+                    || fault.target_node.as_deref() == Some(node)
+            })
         })
+        .map(crate::relish::wtf::fault_observation)
         .map(|fault| FaultLine::of(&fault))
         .collect();
     faults.sort_by_key(|fault| (fault.remaining_seconds, fault.id));
@@ -277,6 +280,20 @@ mod tests {
             )),
             Vec::<u64>::new()
         );
+    }
+
+    /// A node fault held on one node and aimed at another shows under
+    /// either with `--node`.
+    #[test]
+    fn node_matches_a_node_faults_target_as_well_as_its_holder() {
+        let mut listing = listing();
+        let mut drain = node_kill(5, "node-4");
+        drain.nodes = vec!["node-1".to_string()];
+        drain.node = Some("node-1".to_string());
+        listing.faults.push(drain);
+        assert!(ids(&list_data(listing.clone(), &args("--node node-4"))).contains(&5));
+        assert!(ids(&list_data(listing.clone(), &args("--node node-1"))).contains(&5));
+        assert!(!ids(&list_data(listing, &args("--node node-2"))).contains(&5));
     }
 
     /// A node that didn't answer makes the list incomplete, and says which.

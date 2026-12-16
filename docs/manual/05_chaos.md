@@ -472,6 +472,7 @@ when the game day is over. Revoking doesn't clear its faults, which run
 until they expire, so clear them first:
 
 ```sh
+relish fault clear --namespace shop
 relish token revoke chaos-shop
 ```
 

@@ -425,8 +425,8 @@ pub struct GuideData {
 /// `relish agent guide`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub struct GuideArgs {
-    /// One section instead of the core: its id, its heading, or a command
-    /// it explains (`report`).
+    /// One section instead of the core: its id (`reading-the-cluster`), its
+    /// heading, or a command it explains (`report`).
     #[arg(long)]
     pub section: Option<String>,
 }

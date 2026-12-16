@@ -454,7 +454,8 @@ inside `untrusted`. `active` counts them all, even when the budget cuts the
 list. `complete` is `false` when a node didn't answer, and a warning names
 it. A token scoped to a namespace sees only that namespace's faults and
 never a node fault, so it can check that a game day left nothing behind.
-`--namespace` and `--node` narrow the list; neither is a permission. It
+`--namespace` narrows the list to one namespace, and `--node` to the faults
+held on a node or aimed at it; neither is a permission. It
 only reads: injecting and clearing are `relish fault`, for a person (see
 `chaos#letting-an-agent-run-a-game-day`).
 
@@ -1124,7 +1125,7 @@ Three flags narrow what it offers:
 | Flag | Meaning |
 |------|---------|
 | `--toolsets source,manual` | Only the tools whose command starts with one of these words |
-| `--no-logs` | No tool whose answer can carry text a workload wrote (log lines, event messages) |
+| `--no-logs` | No tool whose answer can carry text Reliaburger didn't write (log lines, event messages, fault reasons) |
 | `--namespace payments` | Fix the `namespace` argument of every tool that takes one |
 
 ```sh

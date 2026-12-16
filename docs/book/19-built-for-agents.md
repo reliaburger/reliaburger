@@ -11574,18 +11574,19 @@ can't do: the audit log records those faults as the token's, a person's.
 Every tool in the default set costs a model bytes on every turn, so a new
 one has to fit under `MODEL_FACING_CEILING`, 10 KiB. Before
 `fault_list`, the fifteen tools a model reads came to 10,207 bytes, 33
-under. `fault_list` adds 403: its name, its one-line description and three
+under. `fault_list` adds 437: its name, its one-line description and three
 arguments, `namespace`, `node` and `max_bytes`. The plan said what to do
 then: trim other descriptions first, and raise the ceiling only if a trim
 would hurt a tool.
 
-We trimmed six argument descriptions that said something the model already
+We trimmed four argument descriptions that said something the model already
 had elsewhere. `logs`'s `line_bytes` no longer says a cut line ends in
 `…[cut]`, which its output schema says. `explain`'s `rules` no longer says
-it reads only the binary, which the manual says. `guide`'s `section`, `source
-tree`'s `depth`, `source show`'s `target` and `manual show`'s `target` lost
-words, not meaning. That took the fifteen to 10,053 bytes, and with
-`fault_list` the list is 10,456, still 216 over. What's left to cut tells a
+it reads only the binary, which the manual says. `source tree`'s `depth` and
+`manual show`'s `target` lost words, not meaning. (Review put back two
+more we'd cut, `guide`'s example section id and `source show`'s
+"repository-relative", which a model does use.) That took the fifteen to
+10,097 bytes, and with `fault_list` the list is 10,534, still 294 over. What's left to cut tells a
 model how to call a tool: `timeline`'s hint to set `until` to the failure's
 time, `source grep`'s glob rules, `report`'s evidence kinds. Each of those
 was put there because a benchmark run got it wrong. So the ceiling went to
@@ -11593,7 +11594,7 @@ was put there because a benchmark run got it wrong. So the ceiling went to
 `tools/list` ceiling has always moved.
 
 That one moved too. The whole `tools/list` answer, output schemas included,
-went from about 98.5 KB to 103,259 bytes, so its ceiling is 101 KiB. Most of
+went from about 98.5 KB to 103,337 bytes, so its ceiling is 101 KiB. Most of
 the 4.3 KiB is the fault row and the `untrusted` wrapper, which every tool
 that can quote outside text carries in its output schema. A client reads
 that once per session; a model mostly doesn't. The test that holds the tool

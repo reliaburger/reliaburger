@@ -22,7 +22,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "integer"
         },
         "section": {
-          "description": "One section instead of the core: its id, its heading, or a command it explains (`report`)",
+          "description": "One section instead of the core: its id (`reading-the-cluster`), its heading, or a command it explains (`report`)",
           "type": "string"
         }
       },
@@ -415,7 +415,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "boolean"
         },
         "target": {
-          "description": "A path, optionally with a line range: `src/relish/client.rs:340-400`",
+          "description": "A repository-relative path, optionally with a line range: `src/relish/client.rs:340-400`",
           "type": "string"
         }
       },
@@ -1185,7 +1185,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "string"
         },
         "node": {
-          "description": "Only faults on this node",
+          "description": "Only faults held on this node, or a node fault aimed at it",
           "type": "string"
         }
       },

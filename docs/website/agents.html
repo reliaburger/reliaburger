@@ -441,7 +441,8 @@ inside <code>untrusted</code>. <code>active</code> counts them all, even when th
 list. <code>complete</code> is <code>false</code> when a node didn't answer, and a warning names
 it. A token scoped to a namespace sees only that namespace's faults and
 never a node fault, so it can check that a game day left nothing behind.
-<code>--namespace</code> and <code>--node</code> narrow the list; neither is a permission. It
+<code>--namespace</code> narrows the list to one namespace, and <code>--node</code> to the faults
+held on a node or aimed at it; neither is a permission. It
 only reads: injecting and clearing are <code>relish fault</code>, for a person (see
 <code>chaos#letting-an-agent-run-a-game-day</code>).</p>
 </section>
@@ -962,7 +963,7 @@ proposals are that person's, and a guardrail matching <code>author.kind == "agen
 <p>Three flags narrow what it offers:</p>
 <table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody>
 <tr><td><code>--toolsets source,manual</code></td><td>Only the tools whose command starts with one of these words</td></tr>
-<tr><td><code>--no-logs</code></td><td>No tool whose answer can carry text a workload wrote (log lines, event messages)</td></tr>
+<tr><td><code>--no-logs</code></td><td>No tool whose answer can carry text Reliaburger didn't write (log lines, event messages, fault reasons)</td></tr>
 <tr><td><code>--namespace payments</code></td><td>Fix the <code>namespace</code> argument of every tool that takes one</td></tr>
 </tbody></table>
 <pre><code class="language-sh">relish mcp --toolsets source,manual --no-logs

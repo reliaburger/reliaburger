@@ -444,7 +444,7 @@ fn every_real_tool_is_read_only_closed_world_and_not_excluded() {
     // it left nothing behind, and no tool here is one it could do without.
     assert!(
         tools.len() <= 16,
-        "MCP clients slow down past about 15 tools"
+        "MCP clients slow down past about 15 tools; 16 is the deliberate ceiling"
     );
 }
 
@@ -527,10 +527,10 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 /// 15 back under 10 KiB: `max_bytes` described once in the instructions,
 /// `schema` no longer a tool and shorter descriptions. A new tool or a
 /// longer description has to fit under this, or raise it deliberately.
-/// Raised to 10.5 KiB for `fault_list` (#2846), 403 bytes with its
+/// Raised to 10.5 KiB for `fault_list` (#2846), 437 bytes with its
 /// `namespace` and `node` filters: the list was 10,207 bytes without it,
-/// trimming six argument descriptions that repeated their output schema or
-/// the manual took it to 10,053, and the 10,456 with it needed cuts to
+/// trimming four argument descriptions that repeated their output schema
+/// or the manual took it to 10,097, and the 10,534 with it needed cuts to
 /// descriptions that tell a model how to call a tool.
 const MODEL_FACING_CEILING: usize = 10 * 1024 + 512;
 
@@ -550,7 +550,7 @@ const MODEL_FACING_CEILING: usize = 10 * 1024 + 512;
 /// section (#2849), request rate beside p50 and p99 per app: 98,465 bytes,
 /// most of it the schema of a `Section` of a new item type, with its
 /// descriptions already cut to a line each. Raised to 101 KiB for
-/// `fault_list` (#2846): 103,259 bytes, about 4.3 KiB of it the new tool's
+/// `fault_list` (#2846): 103,337 bytes, about 4.3 KiB of it the new tool's
 /// output schema, most of that the fault row and the `untrusted` wrapper
 /// every tool that quotes outside text carries.
 const TOOLS_LIST_CEILING: usize = 101 * 1024;
