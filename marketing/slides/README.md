@@ -57,6 +57,23 @@ type, stacked cards, one column), never the 16:9 slide shrunk.
   open the contact sheets and look at both shapes before shipping.
 - At half a screen the calorie table drops its fourth column ("In plain words").
 
+What fits without the type shrinking, measured at 1600x900 and 751x860:
+
+| Content | 16:9 | Half screen | With Gravy (16:9 / half) |
+|---|---|---|---|
+| Cards | 8 | 4 | 2 / 4 |
+| Table rows, 2-3 columns | 13 | 13 | fewer than 4 / 5 |
+| Table rows, 4 columns | 13 | 8 | fewer than 4 / fewer than 4 |
+| Listing lines | 22 | 20 | 16 / 8 |
+| Commands on a step slide | 7 | 8 | 7 / 3 |
+| Two-line bullets | 6 | 8 | 5 / 4 |
+| Words in a paste block | 150 | 150 | 60 / 30 |
+| QR codes | 4 | 3 | fewer than 2 / fewer than 2 |
+
+Leave Gravy off wide tables and QR codes when the type size matters. Scrappy
+stands beside four cards at most. `assets/burger-still.webp` has a white
+background, so keep it off `@dark` slides.
+
 ## A deck
 
 Slides are separated by a line holding only `---`. The text before the first
@@ -100,7 +117,7 @@ A slide starts with its options, one per line, then its content:
 
 Content is a small Markdown:
 
-- `# `, `## `, `### ` headings; paragraphs; `- ` lists; `**bold**`, `*italic*`,
+- `# `, `## `, `### ` headings; paragraphs; `- ` and `1. ` lists (one level); `**bold**`, `*italic*`,
   `` `code` `` and `[links](https://...)`.
 - A ` ```sh ` block is a terminal: every line is its own copy button, a line
   starting with `#` is a comment, and a line ending in `\` joins the next. Text

@@ -45,6 +45,10 @@ window.addEventListener("load", function () { setTimeout(function () {
     var foot = slide.querySelector(".bottom").getBoundingClientRect();
     var gravy = slide.querySelector(".gravy img"), g = gravy && gravy.getBoundingClientRect();
     var top = 0, down = 0, side = 0, left = 0, out = 0, small = 99, onGravy = false;
+    var bubble = slide.querySelector(".bubble"), says = bubble && bubble.getBoundingClientRect();
+    var found = {}, lines = [], onBubble = false;
+    var pictures = [].slice.call(body.querySelectorAll("img")).filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
+    var hits = function (a, b, by) { return Math.min(a.right, b.right) - Math.max(a.left, b.left) > by && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > by; };
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), node, range = document.createRange();
     var rects = [].slice.call(body.querySelectorAll("img, .card, .cmds, .qr, table, .label-box, .zero"))
       .filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
@@ -55,16 +59,37 @@ window.addEventListener("load", function () { setTimeout(function () {
       var own = node.parentNode.closest(".card, .cmds, .label-box, .zero, .qr");
       if (own) [].forEach.call(range.getClientRects(), function (r) {
         var o = own.getBoundingClientRect(); out = Math.max(out, r.right - o.right, r.bottom - o.bottom); });
-      rects = rects.concat([].slice.call(range.getClientRects()));
+      var drawn = [].slice.call(range.getClientRects()).filter(function (r) { return r.width > 1; }), from = node.parentNode;
+      rects = rects.concat(drawn);
+      var block = from.closest("p, li, h1, h2, h3, td, th, .cmd, .title, .head b, .head span, .tags span") || from;
+      drawn.forEach(function (r) { lines.push({ r: r, block: block, text: node.data.trim().slice(0, 24) }); });
+      // "$48.0" on one line and "0" on the next.
+      if (from.closest("td")) (node.data.match(/\S+/g) || []).forEach(function (word) {
+        if (word.length > 14 || /[-\/]/.test(word)) return;
+        var at = node.data.indexOf(word), tops = {};
+        range.setStart(node, at); range.setEnd(node, at + word.length);
+        [].forEach.call(range.getClientRects(), function (r) { tops[Math.round(r.top)] = 1; });
+        if (Object.keys(tops).length > 1) found["a word broken in two: " + word] = 1;
+      });
     }
+    lines.forEach(function (a, n) {
+      for (var m = n + 1; m < lines.length; m++) {
+        var b = lines[m];
+        if (a.block.contains(b.block) || b.block.contains(a.block)) continue;
+        if (Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left) > 3 &&
+            Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top) > 0.35 * Math.min(a.r.height, b.r.height)) found["text on text: " + a.text + " / " + b.text] = 1;
+      }
+      pictures.forEach(function (r) { if (hits(r, a.r, 4)) found["a picture on the words: " + a.text] = 1; });
+    });
     rects.forEach(function (r) {
       if (!r.width) return;
       left = Math.max(left, box.left - r.left);
       top = Math.max(top, box.top - r.top); down = Math.max(down, r.bottom - foot.top);
       side = Math.max(side, r.right - box.right);
       if (g && r.left < g.right - 8 && r.right > g.left + 8 && r.top < g.bottom - 8 && r.bottom > g.top + 8) onGravy = true;
+      if (says && says.width && hits(says, r, 8)) onBubble = true;
     });
-    var why = [];
+    var why = Object.keys(found);
     if (top > 2) why.push("over the top by " + Math.round(top) + "px");
     if (down > 2) why.push("over the bottom by " + Math.round(down) + "px");
     if (side > 2) why.push("cut off sideways by " + Math.round(side) + "px");
@@ -82,6 +107,7 @@ window.addEventListener("load", function () { setTimeout(function () {
     });
     [].forEach.call(slide.querySelectorAll("img"), function (p) { if (!p.naturalWidth) why.push("missing picture " + p.getAttribute("src")); });
     if (onGravy) why.push("Gravy stands on the content");
+    if (onBubble) why.push("the speech bubble covers the content");
     var size = parseFloat(body.style.fontSize || "1");
     if (size < 0.7) why.push("too full: the type had to shrink to " + Math.round(size * 100) + "%");
     if (why.length) bad.push([i + 1, why.join(", ")]);

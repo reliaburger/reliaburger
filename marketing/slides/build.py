@@ -23,14 +23,29 @@ OUT = SITE / "assets" / "media"
 CONTAINERS = {"cards", "cols", "zero", "qrs", "tags", "note", "label"}
 
 
+def breakable(code):
+    """Let a long path or address in `code` wrap after a slash, not mid-word."""
+    return re.sub(r"(?<=[^/\s][/@])(?=[\w&])", "<wbr>", code) if len(code) > 24 else code
+
+
+def with_fences(lines):
+    """(line, inside a ``` block) for every line: `---`, `+++` and `### ` mean nothing in code."""
+    inside = False
+    for line in lines:
+        fence = line.strip().startswith("```")
+        yield line, inside or fence
+        inside ^= fence
+
+
 def inline(text):
     """Escape a line and apply `code`, **bold**, *italic* and [links](url)."""
+    codes = []
     out = html.escape(text, quote=False)
-    out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"`([^`]+)`", lambda m: codes.append(m[1]) or f"\0{len(codes) - 1}\0", out)
     out = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", out)
     out = re.sub(r"(?<![*\w])\*([^*]+)\*(?![*\w])", r"<i>\1</i>", out)
-    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2" target="_blank" rel="noopener">\1</a>', out)
-    return out
+    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", lambda m: f'<a href="{m[2]}" target="_blank" rel="noopener">{m[1] if " " in m[1] else breakable(m[1])}</a>', out)
+    return re.sub("\0(\\d+)\0", lambda m: f"<code>{breakable(codes[int(m[1])])}</code>", out)
 
 
 def unbroken(line):
@@ -75,7 +90,7 @@ def commands(lines, kind, title):
 
 
 def table(lines):
-    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in lines]
+    rows = [[c.strip() for c in re.split(r"\|(?=(?:[^`]*`[^`]*`)*[^`]*$)", line.strip().strip("|"))] for line in lines]
     rows = [r for r in rows if not all(re.fullmatch(r":?-+:?", c) for c in r)]
     head, body = rows[0], rows[1:]
     out = ["<table><thead><tr>" + "".join(f"<th>{inline(c)}</th>" for c in head) + "</tr></thead><tbody>"]
@@ -131,6 +146,14 @@ def blocks(lines):
                 j += 1
             out.append("<ul>" + "".join(items) + "</ul>")
             i = j
+        elif re.match(r"\d+\. ", stripped):
+            j = i
+            items = []
+            while j < len(lines) and re.match(r"\d+\. ", lines[j].strip()):
+                items.append(f"<li>{inline(lines[j].strip().split(' ', 1)[1])}</li>")
+                j += 1
+            out.append(f'<ol start="{int(stripped.split(".")[0])}">' + "".join(items) + "</ol>")
+            i = j
         elif re.match(r"#{1,3} ", stripped):
             level = len(stripped.split(" ")[0])
             out.append(f"<h{level}>{inline(stripped[level + 1:])}</h{level}>")
@@ -146,7 +169,7 @@ def blocks(lines):
         else:
             j = i
             para = []
-            while j < len(lines) and lines[j].strip() and not re.match(r"(```|:::|\||- |#{1,3} |\^ |!\[)", lines[j].strip()):
+            while j < len(lines) and lines[j].strip() and not re.match(r"(```|:::|\||- |\d+\. |#{1,3} |\^ |!\[)", lines[j].strip()):
                 para.append(lines[j].strip())
                 j += 1
             if not para:
@@ -159,10 +182,10 @@ def blocks(lines):
 def split_on_h3(lines):
     """Cards and QR tiles start at each `### ` (a `^ label` line may sit above it)."""
     parts, cur = [], []
-    for k, line in enumerate(lines):
-        starts = line.strip().startswith("^ ") or (
+    for line, code in with_fences(lines):
+        starts = not code and (line.strip().startswith("^ ") or (
             line.strip().startswith("### ") and not (cur and all(not c.strip() or c.strip().startswith("^ ") for c in cur))
-        )
+        ))
         if starts and any(c.strip() for c in cur):
             parts.append(cur)
             cur = []
@@ -192,8 +215,8 @@ def container(name, arg, lines):
         return '<div class="tags">' + "".join(f"<span>{inline(l.strip())}</span>" for l in lines if l.strip()) + "</div>"
     if name == "cols":
         cols, cur, depth = [], [], 0
-        for line in lines:
-            mark = line.strip()
+        for line, code in with_fences(lines):
+            mark = "" if code else line.strip()
             depth += 1 if mark.startswith(":::") and mark != ":::" else -1 if mark == ":::" else 0
             if mark == "+++" and depth == 0:
                 cols.append(cur)
@@ -217,7 +240,7 @@ def slide(chunk, number, total, meta):
     opts, body = {}, []
     for line in chunk:
         m = re.match(r"@([\w-]+)\s*(.*)", line.strip())
-        if m and not body:
+        if m and not any(l.strip() for l in body):
             key, value = m.groups()
             opts[key] = (opts[key] + " " + value) if key == "notes" and key in opts else value
         else:
@@ -262,8 +285,8 @@ def slide(chunk, number, total, meta):
 def build(deck_dir):
     source = (deck_dir / "deck.md").read_text(encoding="utf-8")
     chunks, cur = [], []
-    for line in source.splitlines():
-        if line.strip() == "---":
+    for line, code in with_fences(source.splitlines()):
+        if line.strip() == "---" and not code:
             chunks.append(cur)
             cur = []
         else:

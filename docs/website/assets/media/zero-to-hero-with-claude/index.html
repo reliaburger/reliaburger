@@ -42,7 +42,7 @@ b, strong { font-weight: 650; }
 .back, .full { font: inherit; letter-spacing: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px; padding: .35em .7em; margin-right: 1.2em; cursor: pointer; }
 .full[hidden] { display: none; }
 .back:hover, .full:hover { color: var(--paper); background: var(--ink); border-color: var(--ink); }
-.body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; position: relative; padding: 1em 0 .4em; }
+.body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; position: relative; padding: 1em 0 .4em; overflow-wrap: break-word; }
 
 /* Type */
 .kicker { font: 500 .56em var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 1.3em; }
@@ -60,7 +60,7 @@ li::before { content: ""; position: absolute; left: 0; top: .62em; width: .5em; 
 .tags { display: flex; flex-wrap: wrap; gap: .6em; margin-top: 1.1em; }
 .tags span { font: 500 .52em var(--mono); letter-spacing: .08em; text-transform: uppercase; border: 1px solid var(--ink); border-radius: 2px; padding: .45em .7em; transition: background .15s, color .15s; }
 .tags span:hover { background: var(--ink); color: var(--paper); }
-img.art { display: block; mix-blend-mode: multiply; }
+img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height: 14em; object-fit: contain; align-self: flex-start; }
 
 /* Entrance: each block steps in, a touch of stop motion */
 @keyframes rise { from { opacity: 0; transform: translateY(.5em); } to { opacity: 1; transform: none; } }
@@ -73,7 +73,7 @@ img.art { display: block; mix-blend-mode: multiply; }
 
 /* Layout: title */
 .L-title .body { padding-right: 17em; }
-.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; transform: translateY(-52%); animation: none; transition: transform .5s cubic-bezier(.2, .7, .2, 1); }
+.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; max-height: none; transform: translateY(-52%); animation: none; transition: transform .5s cubic-bezier(.2, .7, .2, 1); }
 .slide.L-title .body > img.art:hover { transform: translateY(-55%) rotate(-3deg) scale(1.04); }
 .slide.dark img.art { mix-blend-mode: normal; }
 .L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 20em; }
@@ -126,7 +126,7 @@ img.art { display: block; mix-blend-mode: multiply; }
 /* Layout: calories, the nutrition label */
 .L-calories .body { justify-content: flex-start; padding-top: .9em; }
 .L-calories h2 { font-size: 1.5em; margin-bottom: .45em; }
-.L-calories .cols { grid-template-columns: minmax(0, 2.55fr) minmax(0, 1fr); gap: 1.4em; flex: 1; min-height: 0; }
+.L-calories .cols { grid-template-columns: minmax(0, 2.55fr) minmax(0, 1fr); gap: 1.4em; flex: 1 0 auto; }
 table { border-collapse: collapse; width: 100%; font-size: .6em; line-height: 1.3; }
 .label-box { border: 2px solid var(--ink); padding: .5em .7em .35em; background: var(--paper); }
 .label-box .head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: .5em solid var(--ink); padding-bottom: .25em; margin-bottom: .1em; }
@@ -229,7 +229,7 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .split .L-step.has-gravy .body > ul { max-width: none; }
 .split .L-step ul { font-size: .95em; }
 .split table { font-size: .68em; }
-.split .slide:not(.L-calories) td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; }
+.split .slide:not(.L-calories) td:nth-child(3) { white-space: normal; }
 .split .L-calories .cols { flex: none; gap: .9em; }
 .split .L-calories .cols > div:has(> .zero + .zero) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9em; }
 .split .zero + .zero { margin-top: 0; }
@@ -304,6 +304,33 @@ p, li { text-wrap: pretty; }
 
 /* deck.js measures every slide and shrinks the ones that are too full */
 .fitting .body, .fitting .body * { animation: none !important; transition: none !important; }
+.fitting .bubble { transform: none !important; transition: none !important; }
+
+/* Fuller slides. :where() keeps these as light as the plain rule, so the
+   half-screen and phone layouts still win. */
+.kicker { max-width: none; }
+/* Scrappy beside cards: the bubble goes over the robot's head, not on the cards */
+.slide:not(.L-step):has(.cards) .gravy.scrappy { flex-direction: column; align-items: flex-end; }
+.slide:not(.L-step):has(.cards) .gravy.scrappy .bubble { margin: 0 1.6em .5em 0; }
+.cards:where(:has(> .card:nth-child(6))) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cards:where(:has(> .card:nth-child(7))) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.cols .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.slide.dark .cmds { background: #0c0e0d; outline: 1px solid var(--line); }
+.cols + p { margin-top: .9em; }
+.qr > div { min-width: 0; }
+html:not(.split) .qrs:has(.qr:nth-child(3)) .qr { flex-direction: column; align-items: flex-start; }
+.qrs:has(.qr:nth-child(3)) .qr a { white-space: normal; }
+.split .qrs:has(.qr:nth-child(3)) { gap: .7em; }
+.split .qrs:has(.qr:nth-child(3)) .qr { padding: .5em .8em; }
+.split .qrs:has(.qr:nth-child(3)) .qr img { width: 5.8em; height: 5.8em; }
+.split .slide.has-gravy:has(.qr:nth-child(3)) .body { padding-bottom: 7em; }
+.split .slide.has-gravy:has(.qr:nth-child(3)) .gravy img { height: 6.6em; }
+.split .slide.has-gravy:has(.gravy.scrappy):has(.qr:nth-child(3)) .body { padding-bottom: 9.8em; }
+.split .slide.has-gravy:has(.qr:nth-child(3)) .gravy.scrappy img { height: 9.6em; }
+ol { margin: 0 0 .7em; padding: 0 0 0 1.4em; }
+ol li { padding-left: .2em; }
+ol li::marker { color: var(--accent); font-weight: 650; }
+ol li::before { content: none; }
 
 /* Phones held upright: the same slide, restacked, and it may scroll */
 /* template: plain (talks already given): the slides as they were, nothing moves in. */
@@ -315,7 +342,7 @@ p, li { text-wrap: pretty; }
   .top .section { display: none; }
   .body { justify-content: flex-start; padding-top: 1.2em; flex: none; }
   h1 { font-size: 2.2em; } h2, .L-statement h2, .L-outro h2 { font-size: 1.6em; }
-  .cards, .cols, .L-calories .cols, .qrs { grid-template-columns: 1fr; }
+  .cards, .cols, .L-calories .cols, .qrs { grid-template-columns: minmax(0, 1fr); }
   .L-title .body { padding-right: 0; }
   .slide.L-title .body > img.art, .slide.L-title .body > img.art:hover { position: static; transform: none; width: 9em; margin: .6em auto 0; }
   .L-title .body:has(> img.art[src*="scrappy"]), .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; }
@@ -325,6 +352,8 @@ p, li { text-wrap: pretty; }
   .cmds { min-width: 100%; }
   .cmd { font-size: .62em; }
   .cmd .hint { display: none; }
+  .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cmd .w { white-space: normal; }
   .pips { display: none; }
   table { font-size: .62em; }
   td:first-child, td:nth-child(3) { white-space: normal; }
@@ -380,7 +409,7 @@ p, li { text-wrap: pretty; }
 <section class="slide L-step has-gravy" aria-label="Slide 14 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 9 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i></span></p><h2>Connect a real AI</h2><div class="cmds"><button class="cmd" type="button" data-copy="claude mcp add reliaburger -- relish mcp"><span class="p">$</span><code>claude mcp add reliaburger <span class="w">--</span> relish mcp</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish fault partition lettuce --from counter --duration 2m --acknowledge"><span class="p">$</span><code>relish fault partition lettuce <span class="w">--from</span> counter <span class="w">--duration</span> 2m <span class="w">--acknowledge</span></code><span class="hint">copy</span></button></div><div class="cmds paste"><div class="title">Then ask Claude</div><button class="cmd" type="button" data-copy="The burger lost its lettuce. What happened?"><code>The burger lost its lettuce. What happened?</code><span class="hint">copy</span></button></div><p>Claude can <b>look at everything and change nothing</b>. It reads the cluster and explains.</p><figure class="gravy gravy "><img src="../_shared/gravy/bath.webp" alt="Gravy the capybara, bath"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">14 / 17</span></div><aside class="notes">Now a real AI. The first line plugs Reliaburger into Claude Code. Break the lettuce again with the command from step 7, then ask in plain English. Claude talks to relish, relish talks to the cluster, and the key it uses can only read. It finds the fault and tells you what happened.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 15 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 10 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i></span></p><h2>The manual is in the box</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish manual"><span class="p">$</span><code>relish manual</code><span class="hint">copy</span></button></div><p>The whole manual, <b>inside the tool</b>, for the exact version you're running. Works offline.</p><ul><li>Look for: search. Try "fault".</li></ul><figure class="gravy gravy "><img src="../_shared/gravy/lantern.webp" alt="Gravy the capybara, lantern"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">15 / 17</span></div><aside class="notes">The whole manual lives inside the tool, for exactly the version you are running, and it works offline. No googling at 3 am.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 16 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 11 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span></p><h2>Clean up the crumbs</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish local destroy --yes"><span class="p">$</span><code>relish local destroy <span class="w">--yes</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="claude mcp remove reliaburger"><span class="p">$</span><code>claude mcp remove reliaburger</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="rm -rf burger"><span class="p">$</span><code>rm <span class="w">-rf</span> burger</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish uninstall"><span class="p">$</span><code>relish uninstall</code><span class="hint">copy</span></button></div><p>Machines gone, Claude unplugged, relish removed. <b>Your laptop is back where it started.</b></p><figure class="gravy gravy "><img src="../_shared/gravy/nudge.webp" alt="Gravy the capybara, nudge"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">16 / 17</span></div><aside class="notes">Clean up the crumbs. Destroy removes the three machines, the second line unplugs Claude, and uninstall removes relish. Your laptop is back where it started.</aside></section>
-<section class="slide L-outro has-gravy" aria-label="Slide 17 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Your turn</span></div><div class="body"><p class="kicker">05 / Your turn</p><h2>Munch it. Break it. Tell us.</h2><div class="qrs"><div class="qr"><img  src="../_shared/assets/qr-feedback.png" alt="QR code for reliaburger.com/feedback"><div><h3>Feedback</h3><p>Two minutes. Read by Miko. <a href="https://reliaburger.com/feedback" target="_blank" rel="noopener">reliaburger.com/feedback</a></p></div></div><div class="qr"><img  src="../_shared/assets/qr-repo.png" alt="QR code for the Reliaburger repository on GitHub"><div><h3>Or send a pull request</h3><p>Small fixes, docs and tests go straight in. <a href="https://github.com/reliaburger/reliaburger" target="_blank" rel="noopener">github.com/reliaburger/reliaburger</a></p></div></div></div><figure class="gravy gravy wide"><img src="../_shared/gravy/asleep.webp" alt="Gravy the capybara, asleep"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">17 / 17</span></div><aside class="notes">That's it. Reliaburger is young, and that is the exciting part: right now you can shape where it goes. Scan the left code and tell us what broke, what is missing and what confused you. It takes two minutes and Miko reads every one. Or skip the form: the right code is the repository. Small fixes, docs and tests can go straight to a pull request. Thank you.</aside></section>
+<section class="slide L-outro has-gravy" aria-label="Slide 17 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Your turn</span></div><div class="body"><p class="kicker">05 / Your turn</p><h2>Munch it. Break it. Tell us.</h2><div class="qrs"><div class="qr"><img  src="../_shared/assets/qr-feedback.png" alt="QR code for reliaburger.com/feedback"><div><h3>Feedback</h3><p>Two minutes. Read by Miko. <a href="https://reliaburger.com/feedback" target="_blank" rel="noopener">reliaburger.com/feedback</a></p></div></div><div class="qr"><img  src="../_shared/assets/qr-repo.png" alt="QR code for the Reliaburger repository on GitHub"><div><h3>Or send a pull request</h3><p>Small fixes, docs and tests go straight in. <a href="https://github.com/reliaburger/reliaburger" target="_blank" rel="noopener">github.com/<wbr>reliaburger/<wbr>reliaburger</a></p></div></div></div><figure class="gravy gravy wide"><img src="../_shared/gravy/asleep.webp" alt="Gravy the capybara, asleep"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">17 / 17</span></div><aside class="notes">That's it. Reliaburger is young, and that is the exciting part: right now you can shape where it goes. Scan the left code and tell us what broke, what is missing and what confused you. It takes two minutes and Miko reads every one. Or skip the form: the right code is the repository. Small fixes, docs and tests can go straight to a pull request. Thank you.</aside></section>
 </main>
 <div class="progress"></div>
 <div class="toast" aria-hidden="true"></div>
@@ -529,13 +558,30 @@ p, li { text-wrap: pretty; }
 
   // A slide with too much on it gets smaller type instead of running off the
   // edge. Sizes are in em, so one measurement holds for every window of a shape.
+  // Gravy's picture and bubble count as taken: nothing may sit under them.
+  function underGravy(body) {
+    var taken = Array.prototype.map.call(body.querySelectorAll(".gravy img, .bubble"), function (el) { return el.getBoundingClientRect(); });
+    if (!taken.length) return false;
+    var range = document.createRange();
+    return Array.prototype.some.call(body.querySelectorAll("p, li, h1, h2, h3, .tags span, .card, .cmds, .qr, .zero, table, .label-box, img.art"), function (el) {
+      if (el.closest(".gravy")) return false;
+      range.selectNodeContents(el);
+      var rects = el.matches("p, li, h1, h2, h3") ? range.getClientRects() : [el.getBoundingClientRect()];
+      return Array.prototype.some.call(rects, function (r) {
+        return taken.some(function (g) { return r.left < g.right - 8 && r.right > g.left + 8 && r.top < g.bottom - 8 && r.bottom > g.top + 8; });
+      });
+    });
+  }
   function tooFull(body) {
+    if (underGravy(body)) return true;
     var room = body.getBoundingClientRect();
-    var foot = room.bottom - parseFloat(getComputedStyle(body).paddingBottom);
+    var pad = getComputedStyle(body);
+    var foot = room.bottom - parseFloat(pad.paddingBottom);
+    var head = room.top + parseFloat(pad.paddingTop) / 2;
     return Array.prototype.some.call(body.querySelectorAll("*"), function (el) {
       if (el.closest(".gravy, .hint")) return false;
       var r = el.getBoundingClientRect();
-      return r.width && (r.top < room.top - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
+      return r.width && (r.top < head - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
     });
   }
   function fit(some) {

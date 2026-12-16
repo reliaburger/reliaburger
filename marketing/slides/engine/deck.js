@@ -141,13 +141,30 @@
 
   // A slide with too much on it gets smaller type instead of running off the
   // edge. Sizes are in em, so one measurement holds for every window of a shape.
+  // Gravy's picture and bubble count as taken: nothing may sit under them.
+  function underGravy(body) {
+    var taken = Array.prototype.map.call(body.querySelectorAll(".gravy img, .bubble"), function (el) { return el.getBoundingClientRect(); });
+    if (!taken.length) return false;
+    var range = document.createRange();
+    return Array.prototype.some.call(body.querySelectorAll("p, li, h1, h2, h3, .tags span, .card, .cmds, .qr, .zero, table, .label-box, img.art"), function (el) {
+      if (el.closest(".gravy")) return false;
+      range.selectNodeContents(el);
+      var rects = el.matches("p, li, h1, h2, h3") ? range.getClientRects() : [el.getBoundingClientRect()];
+      return Array.prototype.some.call(rects, function (r) {
+        return taken.some(function (g) { return r.left < g.right - 8 && r.right > g.left + 8 && r.top < g.bottom - 8 && r.bottom > g.top + 8; });
+      });
+    });
+  }
   function tooFull(body) {
+    if (underGravy(body)) return true;
     var room = body.getBoundingClientRect();
-    var foot = room.bottom - parseFloat(getComputedStyle(body).paddingBottom);
+    var pad = getComputedStyle(body);
+    var foot = room.bottom - parseFloat(pad.paddingBottom);
+    var head = room.top + parseFloat(pad.paddingTop) / 2;
     return Array.prototype.some.call(body.querySelectorAll("*"), function (el) {
       if (el.closest(".gravy, .hint")) return false;
       var r = el.getBoundingClientRect();
-      return r.width && (r.top < room.top - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
+      return r.width && (r.top < head - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
     });
   }
   function fit(some) {
