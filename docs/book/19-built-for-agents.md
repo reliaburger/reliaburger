@@ -8018,8 +8018,29 @@ The run also found that V3 doesn't measure what it says. A higher
 on Reliaburger, and on k3s it failed only for the first minute of the peak,
 then settled at around 150 ms. One calibration step of 60 seconds hadn't
 been long enough to tell an onset from a knee. The peak test's record now
-carries the window's second half, `settled`, beside the whole, and the plan
-has the sweep the lab needs before V3 runs again.
+carries the window's second half, `settled`, beside the whole.
+
+"Near its limit" was the flaw. At 200 rps db used about 0.93 of its one
+core, so a db allowed more queries at once still had room. The fix was to
+make the CPU a real ceiling, not to change the scoring. A query now burns
+1.8 ms of CPU instead of 1.5, and waits 15.5 ms of simulated I/O instead
+of 16.5, so it holds its slot about as long as before and the knee stays
+at 170 rps on both labs. But the core alone now carries only about 182
+checkouts a second. We measured it with longer steps this time: two
+minutes for each rate in the sweep, five at the peak, and the verdict read
+from each window's second half. On both labs `MAX_ACTIVE` at 14, 16, 20 or
+24 pinned db at one core and failed the whole five minutes, never settling.
+db at two replicas held at about 200 to 250 ms.
+
+We tried 1.7 ms first. It also failed a raised `MAX_ACTIVE` at 200 rps,
+but held 180 and only just missed at 190. A ceiling 5% under the peak is
+one quiet afternoon away from letting the wrong fix through, so we took
+the 10% margin.
+
+The lab had one more surprise. On the freshly built k3s lab, `systemd-logind`
+spun at a whole CPU from boot on db's node, which has two. That's the kind
+of thing that makes two "identical" labs disagree, so `k8s/lab.sh reset`
+now checks every node for it and restarts it.
 
 ### A model on your own machine
 

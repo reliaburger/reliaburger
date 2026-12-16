@@ -367,6 +367,21 @@ install_addons() {
     [ -n "$DRY_RUN" ] || say "add-ons:${WANT_CHAOS_MESH:+ chaos-mesh $CHAOS_MESH_VERSION}${WANT_PROMETHEUS:+ prometheus $PROMETHEUS_VERSION} ready in $((SECONDS - started)) s"
 }
 
+# Restart systemd-logind on a VM if it's spinning. On a fresh lab (16
+# December 2026) it spun at a whole CPU from boot on one node, db's, which
+# took half of that 2-vCPU VM from whatever ran there. It samples logind's
+# CPU ticks over 2 s and restarts it past half a CPU, saying so; a quiet
+# logind is left alone.
+quiet_logind() {
+    on "$1" "spun=\$(pid=\$(pgrep -x systemd-logind | head -1); [ -n \"\$pid\" ] || exit 0; \
+        a=\$(awk '{print \$14 + \$15}' /proc/\$pid/stat); sleep 2; \
+        b=\$(awk '{print \$14 + \$15}' /proc/\$pid/stat); \
+        echo \$(( (b - a) * 100 / (2 * \$(getconf CLK_TCK)) ))); \
+        if [ \"\${spun:-0}\" -gt 50 ]; then \
+            echo \"lab: systemd-logind on $1 used \$spun% of a CPU; restarting it\" >&2; \
+            systemctl restart systemd-logind; fi"
+}
+
 command_reset_nodes() {
     local nodes=$1 i vm server_ip ip iface
     case "$nodes" in 1|2|3) ;; *) die "--nodes must be 1, 2 or 3" ;; esac
@@ -406,6 +421,7 @@ command_reset_nodes() {
     run "$LIMACTL" copy "$here/rbac.yaml" "$SERVER:/tmp/gym-rbac.yaml"
     on "$SERVER" "k3s kubectl apply -f /tmp/gym-rbac.yaml"
     [ -z "$WANT_ADDONS" ] || install_addons
+    for vm in "${VMS[@]}"; do quiet_logind "$vm"; done
     say "k3s $K3S_VERSION on $nodes node(s)"
 }
 
