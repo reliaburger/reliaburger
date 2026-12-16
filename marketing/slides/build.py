@@ -23,14 +23,36 @@ OUT = SITE / "assets" / "media"
 CONTAINERS = {"cards", "cols", "zero", "qrs", "tags", "note", "label"}
 
 
+def breakable(code):
+    """Let a long path or address in `code` wrap after a slash, not mid-word."""
+    return re.sub(r"(?<=[^/\s][/@])(?=[\w&])", "<wbr>", code) if len(code) > 24 else code
+
+
+def with_fences(lines):
+    """(line, inside a ``` block) for every line: `---`, `+++` and `### ` mean nothing in code."""
+    inside = False
+    for line in lines:
+        fence = line.strip().startswith("```")
+        yield line, inside or fence
+        inside ^= fence
+
+
 def inline(text):
     """Escape a line and apply `code`, **bold**, *italic* and [links](url)."""
+    codes = []
     out = html.escape(text, quote=False)
-    out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"`([^`]+)`", lambda m: codes.append(m[1]) or f"\0{len(codes) - 1}\0", out)
     out = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", out)
     out = re.sub(r"(?<![*\w])\*([^*]+)\*(?![*\w])", r"<i>\1</i>", out)
-    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2" target="_blank" rel="noopener">\1</a>', out)
-    return out
+    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", lambda m: f'<a href="{m[2]}" target="_blank" rel="noopener">{m[1] if " " in m[1] else breakable(m[1])}</a>', out)
+    return re.sub("\0(\\d+)\0", lambda m: f"<code>{breakable(codes[int(m[1])])}</code>", out)
+
+
+def unbroken(line):
+    """A command for the screen: a line may wrap between words, never inside a
+    flag (`--` on one line and `laptop` on the next reads as another command)."""
+    words = html.escape(line, quote=False).split(" ")
+    return " ".join(f'<span class="w">{w}</span>' if "-" in w and len(w) < 40 else w for w in words)
 
 
 def commands(lines, kind, title):
@@ -61,14 +83,14 @@ def commands(lines, kind, title):
             continue
         rows.append(
             f'<button class="cmd" type="button" data-copy="{html.escape(line.strip())}">'
-            f'<span class="p">$</span><code>{html.escape(line.strip(), quote=False)}</code>'
+            f'<span class="p">$</span><code>{unbroken(line.strip())}</code>'
             '<span class="hint">copy</span></button>'
         )
     return f'<div class="cmds">{"".join(rows)}</div>'
 
 
 def table(lines):
-    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in lines]
+    rows = [[c.strip() for c in re.split(r"\|(?=(?:[^`]*`[^`]*`)*[^`]*$)", line.strip().strip("|"))] for line in lines]
     rows = [r for r in rows if not all(re.fullmatch(r":?-+:?", c) for c in r)]
     head, body = rows[0], rows[1:]
     out = ["<table><thead><tr>" + "".join(f"<th>{inline(c)}</th>" for c in head) + "</tr></thead><tbody>"]
@@ -124,6 +146,14 @@ def blocks(lines):
                 j += 1
             out.append("<ul>" + "".join(items) + "</ul>")
             i = j
+        elif re.match(r"\d+\. ", stripped):
+            j = i
+            items = []
+            while j < len(lines) and re.match(r"\d+\. ", lines[j].strip()):
+                items.append(f"<li>{inline(lines[j].strip().split(' ', 1)[1])}</li>")
+                j += 1
+            out.append(f'<ol start="{int(stripped.split(".")[0])}">' + "".join(items) + "</ol>")
+            i = j
         elif re.match(r"#{1,3} ", stripped):
             level = len(stripped.split(" ")[0])
             out.append(f"<h{level}>{inline(stripped[level + 1:])}</h{level}>")
@@ -133,13 +163,13 @@ def blocks(lines):
             i += 1
         elif re.fullmatch(r"!\[[^\]]*\]\([^)]+\)", stripped):
             alt, src = re.fullmatch(r"!\[([^\]]*)\]\(([^)]+)\)", stripped).groups()
-            src = "../_shared/" + src if src.startswith("assets/") else src
+            src = "../_shared/" + src if src.startswith(("assets/", "gravy/", "scrappy/")) else src
             out.append(f'<img class="art" src="{html.escape(src)}" alt="{html.escape(alt)}">')
             i += 1
         else:
             j = i
             para = []
-            while j < len(lines) and lines[j].strip() and not re.match(r"(```|:::|\||- |#{1,3} |\^ |!\[)", lines[j].strip()):
+            while j < len(lines) and lines[j].strip() and not re.match(r"(```|:::|\||- |\d+\. |#{1,3} |\^ |!\[)", lines[j].strip()):
                 para.append(lines[j].strip())
                 j += 1
             if not para:
@@ -152,10 +182,10 @@ def blocks(lines):
 def split_on_h3(lines):
     """Cards and QR tiles start at each `### ` (a `^ label` line may sit above it)."""
     parts, cur = [], []
-    for k, line in enumerate(lines):
-        starts = line.strip().startswith("^ ") or (
+    for line, code in with_fences(lines):
+        starts = not code and (line.strip().startswith("^ ") or (
             line.strip().startswith("### ") and not (cur and all(not c.strip() or c.strip().startswith("^ ") for c in cur))
-        )
+        ))
         if starts and any(c.strip() for c in cur):
             parts.append(cur)
             cur = []
@@ -185,8 +215,8 @@ def container(name, arg, lines):
         return '<div class="tags">' + "".join(f"<span>{inline(l.strip())}</span>" for l in lines if l.strip()) + "</div>"
     if name == "cols":
         cols, cur, depth = [], [], 0
-        for line in lines:
-            mark = line.strip()
+        for line, code in with_fences(lines):
+            mark = "" if code else line.strip()
             depth += 1 if mark.startswith(":::") and mark != ":::" else -1 if mark == ":::" else 0
             if mark == "+++" and depth == 0:
                 cols.append(cur)
@@ -202,11 +232,15 @@ def container(name, arg, lines):
     return f'<div class="{name}">{blocks(lines)}</div>'
 
 
-def slide(chunk, number, total, meta, gravy_dir):
+# Who can stand at the foot of a slide: the option, its pictures' folder, its name.
+CAST = {"gravy": "Gravy the capybara", "scrappy": "Scrappy the robot"}
+
+
+def slide(chunk, number, total, meta):
     opts, body = {}, []
     for line in chunk:
         m = re.match(r"@([\w-]+)\s*(.*)", line.strip())
-        if m and not body:
+        if m and not any(l.strip() for l in body):
             key, value = m.groups()
             opts[key] = (opts[key] + " " + value) if key == "notes" and key in opts else value
         else:
@@ -222,17 +256,18 @@ def slide(chunk, number, total, meta, gravy_dir):
     elif opts.get("kicker"):
         kicker = f'<p class="kicker">{inline(opts["kicker"])}</p>'
     gravy = ""
-    if "gravy" in opts and meta.get("template", "capybara") != "plain":
-        pose, _, says = opts["gravy"].partition(":")
+    who = next((name for name in CAST if name in opts), None)
+    if who and meta.get("template", "capybara") != "plain":
+        pose, _, says = opts[who].partition(":")
         pose = pose.strip()
-        if not (gravy_dir / f"{pose}.webp").exists():
-            sys.exit(f"slide {number}: no Gravy pose called {pose!r} in {gravy_dir}")
+        if not (ROOT / who / f"{pose}.webp").exists():
+            sys.exit(f"slide {number}: no {who} pose called {pose!r} in {ROOT / who}")
         classes.append("has-gravy")
         chatter = says.strip() if meta.get("chatter") == "on" else ""
         bubble = f'<figcaption class="bubble">{inline(chatter)}</figcaption>' if chatter else ""
         gravy = (
-            f'<figure class="gravy {html.escape(opts.get("gravy-class", ""))}">{bubble}'
-            f'<img src="../_shared/gravy/{pose}.webp" alt="Gravy the capybara, {html.escape(pose.replace("-", " "))}"></figure>'
+            f'<figure class="gravy {who} {html.escape(opts.get("gravy-class", ""))}">{bubble}'
+            f'<img src="../_shared/{who}/{pose}.webp" alt="{CAST[who]}, {html.escape(pose.replace("-", " "))}"></figure>'
         )
     notes = f'<aside class="notes">{inline(opts["notes"])}</aside>' if opts.get("notes") else ""
     section = inline(opts.get("section", ""))
@@ -250,8 +285,8 @@ def slide(chunk, number, total, meta, gravy_dir):
 def build(deck_dir):
     source = (deck_dir / "deck.md").read_text(encoding="utf-8")
     chunks, cur = [], []
-    for line in source.splitlines():
-        if line.strip() == "---":
+    for line, code in with_fences(source.splitlines()):
+        if line.strip() == "---" and not code:
             chunks.append(cur)
             cur = []
         else:
@@ -259,7 +294,7 @@ def build(deck_dir):
     chunks.append(cur)
     meta = dict(re.match(r"([\w-]+):\s*(.*)", l).groups() for l in chunks[0] if re.match(r"[\w-]+:", l))
     slides = [c for c in chunks[1:] if any(l.strip() for l in c)]
-    body = "\n".join(slide(c, n + 1, len(slides), meta, ROOT / "gravy") for n, c in enumerate(slides))
+    body = "\n".join(slide(c, n + 1, len(slides), meta) for n, c in enumerate(slides))
     css = (ROOT / "engine" / "deck.css").read_text(encoding="utf-8")
     js = (ROOT / "engine" / "deck.js").read_text(encoding="utf-8")
     template = "plain" if meta.get("template") == "plain" else "capybara"
@@ -344,6 +379,8 @@ def timeline(decks):
                 links.append(f'<a class="pdf-link" href="{base}">SLIDES</a>')
             if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}.pdf').exists():
                 links.append(f'<a class="pdf-link" href="{base}{row["slug"]}.pdf">PDF</a>')
+            if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}-split.pdf').exists():
+                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}-split.pdf">HALF-SCREEN PDF</a>')
         if row["youtube"]:
             links.append(f'<a class="pdf-link" href="{html.escape(row["youtube"])}">VIDEO</a>')
         meta = " · ".join(html.escape(x) for x in (row["where"], row["who"]) if x)
@@ -406,7 +443,7 @@ def main():
             build(ROOT / "decks" / name)
         print(f"checked; scratch copy in {OUT}")
         return
-    for folder in ("gravy", "assets"):
+    for folder in ("gravy", "scrappy", "assets"):
         target = OUT / "_shared" / folder
         target.mkdir(parents=True, exist_ok=True)
         for picture in (ROOT / folder).iterdir():

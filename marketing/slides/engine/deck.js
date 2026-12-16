@@ -15,6 +15,7 @@
     current = Math.max(0, Math.min(slides.length - 1, n));
     slides.forEach(function (slide, i) {
       slide.classList.toggle("current", i === current);
+      slide.classList.toggle("enter", i === current); // blocks step in once, never again on a resize
       slide.setAttribute("aria-hidden", i === current ? "false" : "true");
     });
     progress.style.width = ((current + 1) / slides.length * 100) + "%";
@@ -107,18 +108,106 @@
   });
 
   // A swipe to the right goes back on a touch screen; a tap goes forward.
-  var startX = null;
-  deck.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; }, { passive: true });
+  var startX = null, startY = 0;
+  deck.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; startY = event.touches[0].clientY; }, { passive: true });
   deck.addEventListener("touchend", function (event) {
     if (startX === null) return;
     var dx = event.changedTouches[0].clientX - startX;
     startX = null;
-    if (dx > 70) back();
+    if (dx > 70 && dx > 2 * Math.abs(event.changedTouches[0].clientY - startY)) back();
   }, { passive: true });
 
   window.addEventListener("hashchange", function () {
     var n = parseInt(location.hash.slice(1), 10);
     if (n && n - 1 !== current) show(n - 1, true);
+  });
+
+  // Two shapes of every slide: 16:9, and half a Mac screen (the deck beside a
+  // terminal). The window decides, so Split View switches by itself and the
+  // slide number stays. ?view=split or ?view=wide holds one shape, for the PDFs.
+  var root = document.documentElement;
+  var forced = (/[?&]view=(split|wide)/.exec(location.search) || [])[1];
+  var half = window.matchMedia("(min-width: 481px) and (max-aspect-ratio: 131/100)");
+  var upright = window.matchMedia("(max-width: 480px) and (max-aspect-ratio: 1/1)");
+  var held = document.createElement("style");
+  document.head.appendChild(held);
+  function hold(view) {
+    var box = view === "split" ? [900, 1000, 24] : [1600, 900, 25.6];
+    forced = view;
+    held.textContent = !view ? "" : "@media screen{.deck.deck.deck{right:auto;bottom:auto;width:" + box[0] + "px;height:" + box[1] + "px;font-size:" + box[2] + "px}}" +
+      (view === "split" ? "@page{size:9in 10in}" : "");
+  }
+  if (forced) hold(forced);
+
+  // A slide with too much on it gets smaller type instead of running off the
+  // edge. Sizes are in em, so one measurement holds for every window of a shape.
+  // Gravy's picture and bubble count as taken: nothing may sit under them.
+  function underGravy(body) {
+    var taken = Array.prototype.map.call(body.querySelectorAll(".gravy img, .bubble"), function (el) { return el.getBoundingClientRect(); });
+    if (!taken.length) return false;
+    var range = document.createRange();
+    return Array.prototype.some.call(body.querySelectorAll("p, li, h1, h2, h3, .tags span, .card, .cmds, .qr, .zero, table, .label-box, img.art"), function (el) {
+      if (el.closest(".gravy")) return false;
+      range.selectNodeContents(el);
+      var rects = el.matches("p, li, h1, h2, h3") ? range.getClientRects() : [el.getBoundingClientRect()];
+      return Array.prototype.some.call(rects, function (r) {
+        return taken.some(function (g) { return r.left < g.right - 8 && r.right > g.left + 8 && r.top < g.bottom - 8 && r.bottom > g.top + 8; });
+      });
+    });
+  }
+  function tooFull(body) {
+    if (underGravy(body)) return true;
+    var room = body.getBoundingClientRect();
+    var pad = getComputedStyle(body);
+    var foot = room.bottom - parseFloat(pad.paddingBottom);
+    var head = room.top + parseFloat(pad.paddingTop) / 2;
+    return Array.prototype.some.call(body.querySelectorAll("*"), function (el) {
+      if (el.closest(".gravy, .hint")) return false;
+      var r = el.getBoundingClientRect();
+      return r.width && (r.top < head - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
+    });
+  }
+  function fit(some) {
+    var phone = !forced && upright.matches;
+    root.classList.add("fitting");
+    root.classList.toggle("split", forced ? forced === "split" : half.matches);
+    some.forEach(function (slide) {
+      var body = slide.querySelector(".body");
+      var size = 1;
+      body.style.fontSize = "";
+      if (phone) return; // a phone scrolls
+      slide.style.display = "flex";
+      while (size > 0.6 && tooFull(body)) {
+        size -= 0.04;
+        body.style.fontSize = size.toFixed(2) + "em";
+      }
+      slide.style.display = "";
+    });
+    void root.offsetHeight; // settle here, so no transition starts when the class goes
+    root.classList.remove("fitting");
+  }
+  // The slide on screen is refitted in the same frame as the new window size;
+  // the others follow when the divider stops.
+  function settle() { slides[current].classList.remove("enter"); }
+  var fitTimer;
+  window.addEventListener("resize", function () {
+    settle();
+    fit([slides[current]]);
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(function () { fit(slides); }, 120);
+  });
+  window.addEventListener("load", function () { settle(); fit(slides); });
+  fit(slides);
+
+  // Cmd+P always prints 16:9, one slide a page, whatever the window looks like.
+  var asked = forced;
+  window.addEventListener("beforeprint", function () {
+    if (asked) return;
+    clearTimeout(fitTimer); settle(); hold("wide"); fit(slides);
+  });
+  window.addEventListener("afterprint", function () {
+    if (asked) return;
+    hold(); fit(slides);
   });
 
   var first = parseInt(location.hash.slice(1), 10);
