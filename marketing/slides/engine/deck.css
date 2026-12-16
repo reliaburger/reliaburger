@@ -106,7 +106,7 @@ img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height:
 .steps .tail { color: var(--muted); }
 .pips { flex: 1; display: flex; gap: .4em; }
 .pips i { flex: 1; height: .62em; background: var(--line); border-radius: 2px; overflow: hidden; }
-.pips i.on::before { content: ""; display: block; height: 100%; background: var(--accent); }
+.pips i.on::before { content: ""; display: block; height: 100%; background: var(--c, var(--accent)); }
 @keyframes fill { from { scale: 0 1; } to { scale: 1 1; } }
 .swipe .slide.current .pips i.new::before { transform-origin: 0 50%; animation: fill .5s linear both; }
 .swipe.backward .slide.current .pips i.new::before { animation: none; }
@@ -424,7 +424,6 @@ ol li::before { content: none; }
 .layer.onion { margin-bottom: -6%; }
 .layer.mustard { width: 92%; margin-bottom: -17%; }
 .layer.tomato { margin-bottom: -8%; }
-.layer.tomato + .lettuce { margin-bottom: -11%; }
 .layer.lid { margin-bottom: -10%; }
 .waiting .tower { visibility: hidden; }
 .eaten .pips, .eaten .tail { display: none; }
