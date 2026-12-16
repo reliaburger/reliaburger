@@ -742,7 +742,9 @@ relish delete web                # remove the app from the cluster
 
 `relish exec` runs a command inside a running instance, where the app runs:
 in its container for an image app, as the app's own user and environment for
-a host app. Its output streams back as the command writes it, stdout to your
+a host app. A `not-ready` instance counts: it's withdrawn from traffic but
+kept up so you can get in and fix it. Without `--instance`, `relish exec`
+picks a `ready` instance when there is one. Its output streams back as the command writes it, stdout to your
 stdout and stderr to your stderr, and `relish` exits with the command's own
 exit code, so `relish exec web ls /ready` works in a shell `if`.
 

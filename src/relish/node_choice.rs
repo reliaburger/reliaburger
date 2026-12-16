@@ -29,13 +29,14 @@ pub(crate) struct ChosenNode {
     pub node: String,
     /// A client whose requests reach that node.
     pub client: BunClient,
-    /// The ids of its running instances that match, sorted.
+    /// The ids of its instances that match, ready ones first, each part
+    /// sorted.
     pub instances: Vec<String>,
 }
 
-/// The node to act on for a running instance of `namespace/app` that
-/// `wanted` accepts: the entry node when it runs one, and otherwise the
-/// lowest-named alive node that does. `None` when no reachable node runs
+/// The node to act on for an instance of `namespace/app` that `wanted`
+/// accepts: the entry node when it runs one, and otherwise the
+/// lowest-named alive node that does, preferring a node with a ready one. `None` when no reachable node runs
 /// one. Only listing the cluster's nodes failing is an error: a node that
 /// doesn't answer just can't be chosen.
 pub(crate) async fn choose_node(
@@ -44,28 +45,29 @@ pub(crate) async fn choose_node(
     namespace: &str,
     wanted: impl Fn(&InstanceStatus) -> bool,
 ) -> Result<Option<ChosenNode>, RelishError> {
+    // Ready instances first, then by id: an instance `wanted` accepts that
+    // isn't serving (exec takes a not-ready one, #3001) is chosen only when
+    // no ready one matches.
     let matching = |instances: Vec<InstanceStatus>| {
-        let mut ids: Vec<String> = instances
+        let mut found: Vec<(bool, String)> = instances
             .into_iter()
             .filter(|instance| {
-                instance.app_name == app
-                    && instance.namespace == namespace
-                    && instance.is_ready()
-                    && wanted(instance)
+                instance.app_name == app && instance.namespace == namespace && wanted(instance)
             })
-            .map(|instance| instance.id)
+            .map(|instance| (!instance.is_ready(), instance.id))
             .collect();
-        ids.sort();
-        ids
+        found.sort();
+        found
+    };
+    let chosen = |node: String, client: BunClient, found: Vec<(bool, String)>| ChosenNode {
+        node,
+        client,
+        instances: found.into_iter().map(|(_, id)| id).collect(),
     };
     if let Ok(Ok(local)) = tokio::time::timeout(DISCOVERY_TIMEOUT, entry.status()).await {
-        let instances = matching(local);
-        if !instances.is_empty() {
-            return Ok(Some(ChosenNode {
-                node: entry_name(entry).await,
-                client: entry.clone(),
-                instances,
-            }));
+        let found = matching(local);
+        if !found.is_empty() {
+            return Ok(Some(chosen(entry_name(entry).await, entry.clone(), found)));
         }
     }
     let nodes = tokio::time::timeout(DISCOVERY_TIMEOUT, entry.nodes())
@@ -90,14 +92,13 @@ pub(crate) async fn choose_node(
             let Ok(Ok(instances)) = result else {
                 return None;
             };
-            let instances = matching(instances);
-            (!instances.is_empty()).then_some(ChosenNode {
-                node,
-                client,
-                instances,
-            })
+            let found = matching(instances);
+            // A node with a ready match comes before one without.
+            let no_ready = found.first()?.0;
+            Some((no_ready, node, client, found))
         })
-        .min_by(|left, right| left.node.cmp(&right.node)))
+        .min_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)))
+        .map(|(_, node, client, found)| chosen(node, client, found)))
 }
 
 /// Where `relish exec` runs its command: one running instance of the app on
@@ -109,11 +110,13 @@ pub(crate) struct ExecTarget {
     /// A client whose requests reach that node.
     pub client: BunClient,
     /// The instance the command runs in: the one called `--instance`, or
-    /// the lowest id among the node's running ones.
+    /// the lowest id among the node's ready ones, or its not-ready ones
+    /// when none is ready.
     pub instance: String,
 }
 
-/// Where `relish exec` runs: a running instance of `namespace/app`, the one
+/// Where `relish exec` runs: an instance of `namespace/app` whose process is
+/// up, ready or not (#3001), the one
 /// `instance` names when that's given (its id, `web-0` or `0`), on the node
 /// [`choose_node`]'s rule picks.
 pub(crate) async fn exec_client(
@@ -124,9 +127,10 @@ pub(crate) async fn exec_client(
 ) -> Result<ExecTarget, RelishError> {
     // `--instance` takes port-forward's short names too: `web-0`, or `0`.
     let chosen = choose_node(entry, app, namespace, |candidate| {
-        instance.is_none_or(|wanted| {
-            crate::bun::port_forward::names_instance(&candidate.id, app, namespace, wanted)
-        })
+        candidate.has_live_process()
+            && instance.is_none_or(|wanted| {
+                crate::bun::port_forward::names_instance(&candidate.id, app, namespace, wanted)
+            })
     })
     .await?;
     chosen

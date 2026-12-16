@@ -10,6 +10,7 @@ use crate::grill::mock::{MockGrill, listening_port};
 #[cfg(target_os = "linux")]
 mod cgroup_faults;
 mod cutover;
+mod exec_target;
 mod fault_coverage;
 mod finalise_inventory;
 mod job_faults;
