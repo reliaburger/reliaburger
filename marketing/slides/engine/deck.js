@@ -55,7 +55,7 @@
     tower.getAnimations({ subtree: true }).forEach(function (a) { a.cancel(); });
     slide.classList.remove("waiting");
     slide.classList.add("eaten");
-    slide.querySelectorAll(".pips i").forEach(function (bit) { bit.style.visibility = ""; });
+    slide.querySelectorAll(".pips i").forEach(function (bit) { bit.getAnimations().forEach(function (a) { a.cancel(); }); });
     var patties = tower.querySelectorAll(".patty").length;
     slide.querySelector(".said").textContent = patties + " steps, " + patties + " patties";
   }
@@ -72,46 +72,64 @@
       var to = layers.map(function (layer) { return layer.getBoundingClientRect(); });
       var room = slide.getBoundingClientRect(), land = 0;
       slide.classList.remove("waiting");
-      bits.forEach(function (bit) { bit.style.visibility = "hidden"; });
       if (upright.matches) slide.scrollTo({ top: slide.scrollHeight, behavior: "smooth" }); // a phone: the burger is below
+      var hide = [{ opacity: 0 }, { opacity: 0 }];
       layers.forEach(function (layer, i) {
-        var end = to[i], wait = 260 + i * 105, bit = layer.getAttribute("data-bit");
+        var end = to[i], wait = 200 + i * 120, bit = layer.getAttribute("data-bit");
         if (bit === null) { // the buns drop from above
-          if (i) wait += 260;
+          if (i) wait += 420;
           var drop = room.top - end.bottom - 20;
           layer.animate([
             { transform: "translateY(" + drop + "px)", easing: "cubic-bezier(.5,0,.9,.6)" },
             { transform: "none", offset: 0.62 },
-            { transform: "scale(1.1,.72)", offset: 0.74 },
-            { transform: "scale(.97,1.08)", offset: 0.87 },
+            { transform: "scale(1.06,.8)", offset: 0.74 },
+            { transform: "scale(.98,1.05)", offset: 0.87 },
             { transform: "none" }
           ], { duration: 620, delay: i ? wait : 0, fill: "backwards" });
           land = wait + 390;
           return;
         }
+        // The segment stays in the bar, straight, until it is its turn.
+        bits[+bit].animate(hide, { duration: 1, delay: wait, fill: "forwards" });
+        layer.animate(hide, { duration: wait });
+        // Then a disc, not a stick: it never turns on its side. It flies level to
+        // a point right above the stack, flips once on the way (the round face
+        // shows), and falls straight down onto the pile.
         var start = from[+bit];
         var x = start.left + start.width / 2 - end.left - end.width / 2;
         var y = start.top + start.height / 2 - end.top - end.height / 2;
-        var thin = "scale(" + start.width / end.width + "," + start.height / end.height + ")";
-        var arc = Math.min(0, y) * 0.45 - room.height * 0.05;
-        layer.animate([
-          { transform: "translate(" + x + "px," + y + "px) " + thin, easing: "cubic-bezier(.4,0,.8,.7)" },
-          { transform: "translate(" + x * 0.45 + "px," + (y * 0.55 + arc * 0.5) + "px) rotate(" + (i % 2 ? 170 : -170) + "deg) scale(.8)", offset: 0.45, easing: "cubic-bezier(.3,.2,.7,1)" },
-          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg)", offset: 0.78 },
-          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg) scale(1.1,.7)", offset: 0.87 },
-          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg)" }
-        ], { duration: 760, delay: wait, fill: "backwards" });
-        layer.lastElementChild.animate([{ opacity: 1 }, { opacity: 1, offset: 0.12 }, { opacity: 0, offset: 0.42 }, { opacity: 0 }],
-          { duration: 760, delay: wait, fill: "backwards" });
+        var above = Math.max(room.top - end.top + end.width * 0.3, Math.min(y, 0) * 0.55 - end.width * 0.35);
+        var path = [], side = [], disc = [], cover = [];
+        var face = layer.querySelector(".face"), flat = end.height / end.width;
+        for (var k = 0; k <= 30; k++) {
+          var t = k / 30, fly = Math.min(1, t / 0.66), ease = fly * fly * (3 - 2 * fly);
+          var fall = Math.max(0, (t - 0.66) / 0.2), land1 = Math.max(0, (t - 0.86) / 0.14);
+          var px = x * (1 - ease), py = fall ? above * Math.max(0, 1 - fall * fall) : y + (above - y) * ease - Math.sin(Math.PI * fly) * end.width * 0.18;
+          var grow = Math.min(1, t / 0.2);
+          var sx = start.width / end.width * (1 - grow) + grow, sy = start.height / end.height * (1 - grow) + grow;
+          if (land1 > 0 && land1 < 1) { sy = 1 - Math.sin(Math.PI * land1) * 0.22; sx = 1 + Math.sin(Math.PI * land1) * 0.05; }
+          path.push({ offset: t, transform: "translate(" + px + "px," + py + "px) scale(" + sx + "," + sy + ")" });
+          var open = Math.sin(Math.PI * Math.max(0, Math.min(1, (t - 0.18) / 0.46))); // 0 edge on, 1 facing us
+          var seen = face && open > flat;
+          side.push({ offset: t, opacity: seen ? 0 : 1, easing: "step-end" });
+          disc.push({ offset: t, opacity: seen ? 1 : 0, easing: "step-end" });
+          cover.push({ offset: t, transform: "translateY(-50%) scaleY(" + Math.max(open, flat) + ")" });
+        }
+        var time = { duration: 900, delay: wait };
+        layer.animate(path, time);
+        layer.firstElementChild.animate(side, time);
+        if (face) { face.animate(disc, time); face.animate(cover, time); }
+        layer.lastElementChild.animate([{ opacity: 1 }, { opacity: 1, offset: 0.06 }, { opacity: 0, offset: 0.16 }, { opacity: 0 }], time);
       });
-      tower.animate([ // the bun lands: the whole thing sags and sways, and holds
-        { transform: "none" }, { transform: "scale(1.05,.9)", offset: 0.14 }, { transform: "scale(.98,1.03) rotate(2.4deg)", offset: 0.34 },
-        { transform: "rotate(-1.8deg)", offset: 0.58 }, { transform: "rotate(.8deg)", offset: 0.8 }, { transform: "none" }
-      ], { duration: 1100, delay: land });
+      // The bun lands: the burger squashes, and the arm gives a little.
+      tower.animate([{ transform: "none" }, { transform: "scale(1.04,.92)", offset: 0.25 }, { transform: "scale(.99,1.02)", offset: 0.6 }, { transform: "none" }],
+        { duration: 600, delay: land });
+      tower.parentNode.animate([{ translate: "0 0" }, { translate: "0 .7em", offset: 0.3 }, { translate: "0 -.15em", offset: 0.7 }, { translate: "0 0" }],
+        { duration: 700, delay: land, easing: "ease-out" });
       burgerTimer = setTimeout(function () {
         serve(slide);
-      }, land + 1150);
-    }, 1150); // the swipe is over and the capybara has stopped rocking
+      }, land + 750);
+    }, 1150); // the swipe is over and the arm has stopped rocking
   }
 
   function next() { if (current < slides.length - 1) show(current + 1); }

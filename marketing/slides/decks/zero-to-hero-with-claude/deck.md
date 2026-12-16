@@ -143,7 +143,7 @@ Claude reads the playbook, asks where, and builds **three small machines on your
 @layout step
 @section Hands on
 @step 2/11
-@gravy yawn: Downloads. My favourite part.
+@scrappy diva: By hand? I cannot watch.
 @notes Prefer to do it by hand, or Claude is busy? This is the same thing without the agent. The first line installs relish and builds the three machines. Verify then checks that every machine runs exactly the published release.
 
 ## Or do it by hand
@@ -315,8 +315,8 @@ Machines gone, Claude unplugged, relish removed. **Your laptop is back where it 
 @step feedback
 @section Your turn
 @kicker 05 / Your turn
-@gravy asleep: Calm capybara, calm cluster.
-@gravy-class wide
+@scrappy plate: Order up.
+@gravy-class plate
 @notes That's it. Reliaburger is young, and that is the exciting part: right now you can shape where it goes. Scan the left code and tell us what broke, what is missing and what confused you. It takes two minutes and Miko reads every one. Or skip the form: the right code is the repository. Small fixes, docs and tests can go straight to a pull request. Thank you.
 
 ## Munch it. Break it. Tell us.

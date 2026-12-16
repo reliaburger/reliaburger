@@ -115,7 +115,7 @@ A slide starts with its options, one per line, then its content:
 | `@section Hands on` | The label top right |
 | `@kicker 01 / What it is` | The small rust line above the heading |
 | `@step 3/11` | Instead of a kicker: "Step 3 of 11" and a segmented bar across the slide. The bar stands still; only the newest segment fills |
-| `@step feedback` | The last slide, with `@gravy`: the bar's last segment is the feedback. The segments then fly off and become a burger on the capybara's back, one patty per step, the feedback as lettuce |
+| `@step feedback` | The last slide, with `@gravy`: the bar's last segment is the feedback. The segments then fly off and become a burger, one patty per step, the feedback as lettuce. Use `@scrappy plate` with `@gravy-class plate`: an arm holds the plate in from off the screen. The codes in `:::qrs` get large there, so people can scan them from their seats |
 | `@dark` | Ink background |
 | `@gravy peek: Say "this computer".` | Gravy in that pose, with a speech bubble (the text is optional) |
 | `@scrappy serve: Order up.` | Scrappy the robot instead, same rules |
@@ -157,10 +157,13 @@ in plain words next to it, numbers only with a source in the notes.
 ## Gravy
 
 Slides swipe: left going forward, right going back, the heading first and the
-character last. Logo, bar and page number hold still, unless one of the two slides
-is dark: then the whole sheet moves. With reduced motion, in print and after a
+character last. Logo, bar and page number always hold still. When one of the two
+slides is dark the whole sheet moves behind them, and they change colour as its edge
+goes by. The segments stay in line until each one's turn; a patty flies level, shows
+its round face once on the way and drops straight onto the pile. With reduced motion, in print and after a
 resize nothing moves, and the burger just stands there. The burger's pieces are in
-`burger/` (`base`, `patty`, `cheese`, `lettuce`, `lid`), stacked by `.tower` in
+`burger/` (`base`, `patty`, `cheese`, `lettuce`, `lid`, and `patty-face` and `cheese-face`
+seen from above), stacked by `.tower` in
 `engine/deck.css`.
 
 The full-size originals of drawn pictures are in `originals/`. They are not copied to
@@ -170,7 +173,8 @@ Picture links carry a fingerprint (`build.webp?v=1a2b3c4d`), so a redrawn pictur
 shows at once instead of when the visitor's browser forgets the old one.
 
 Poses in `gravy/`: `asleep`, `back`, `bath`, `burger`, `captain` (the
-Kubernetes captain pats Gravy; with `@gravy-class captain`), `crates`, `crumbs`,
+Kubernetes captain laughing with Gravy in his arms; an anchor on the hat, never the
+Kubernetes logo; with `@gravy-class captain`), `crates`, `crumbs`,
 `lantern`, `laptop`, `lettuce` and `yawn` are drawn one at a time at full size.
 `box`, `curious`, `look-up`, `nudge`, `peek`, `side-eye`, `sniff` and `walk` are
 older, cut from two sheets (`gravy/sheets/`), and go soft at today's size:
@@ -194,7 +198,8 @@ backdrop, remove the background, trim the empty edges, save it as a webp about
 
 The explainer's robot, at work: `flip` (patties on the grill, for a title
 slide), `build` (putting the burger together), `hello`, `serve`, `inspect`,
-`ask`. When it cooks (`flip`, `build`) it wears a chef's hat. One figure a slide: Gravy or Scrappy, not both. A title picture is
+`ask`, `diva` (cannot bear to look, covers its eyes), `plate` (only an arm, holding a
+plate; the last slide). When it cooks (`flip`, `build`) it wears a chef's hat. One figure a slide: Gravy or Scrappy, not both. A title picture is
 `![Scrappy ...](scrappy/flip.webp)`.
 
 Scrappy has four arms, one wheel and a screen for a face; never menacing, sleek
