@@ -311,6 +311,7 @@ relish uninstall
 Machines gone, Claude unplugged, relish removed. **Your laptop is back where it started.**
 ---
 @layout outro
+@step feedback
 @section Your turn
 @kicker 05 / Your turn
 @gravy asleep: Calm capybara, calm cluster.

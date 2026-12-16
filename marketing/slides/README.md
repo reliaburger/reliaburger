@@ -27,7 +27,7 @@ python3 marketing/slides/tools/check_views.py --shots /tmp/shots   # before ship
 
 Python's standard library only. `decks/<name>/deck.md` becomes
 `docs/website/assets/media/<name>/index.html`, the pictures in `gravy/`,
-`scrappy/` and `assets/` are copied to `docs/website/assets/media/_shared/`, and
+`scrappy/`, `burger/` and `assets/` are copied to `docs/website/assets/media/_shared/`, and
 `docs/website/media/index.html` (reliaburger.com/media) is rewritten from the
 decks' headers plus `timeline.md`. The generated files are committed: the site
 has no build step. Decks sit under `assets/` because they aren't site pages (no
@@ -114,7 +114,8 @@ A slide starts with its options, one per line, then its content:
 | `@layout title` | `title`, `plain` (the default), `statement`, `calories`, `step`, `outro` |
 | `@section Hands on` | The label top right |
 | `@kicker 01 / What it is` | The small rust line above the heading |
-| `@step 3/11` | Instead of a kicker: "Step 3 of 11" with progress pips |
+| `@step 3/11` | Instead of a kicker: "Step 3 of 11" and a segmented bar across the slide. The bar stands still; only the newest segment fills |
+| `@step feedback` | The last slide, with `@gravy`: the bar's last segment is the feedback. The segments then fly off and become a burger on the capybara's back, one patty per step, the feedback as lettuce |
 | `@dark` | Ink background |
 | `@gravy peek: Say "this computer".` | Gravy in that pose, with a speech bubble (the text is optional) |
 | `@scrappy serve: Order up.` | Scrappy the robot instead, same rules |
@@ -154,6 +155,13 @@ House rules for a deck: few words, one idea a slide, every command explained
 in plain words next to it, numbers only with a source in the notes.
 
 ## Gravy
+
+Slides swipe: left going forward, right going back, the heading first and the
+character last. Logo, bar and page number hold still, unless one of the two slides
+is dark: then the whole sheet moves. With reduced motion, in print and after a
+resize nothing moves, and the burger just stands there. The burger's pieces are in
+`burger/` (`base`, `patty`, `cheese`, `lettuce`, `lid`), stacked by `.tower` in
+`engine/deck.css`.
 
 Poses in `gravy/`: `asleep`, `back`, `bath`, `burger`, `crates`, `crumbs`,
 `lantern`, `laptop`, `lettuce` and `yawn` are drawn one at a time at full size.
