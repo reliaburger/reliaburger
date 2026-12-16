@@ -163,10 +163,14 @@ resize nothing moves, and the burger just stands there. The burger's pieces are 
 `burger/` (`base`, `patty`, `cheese`, `lettuce`, `lid`), stacked by `.tower` in
 `engine/deck.css`.
 
+The full-size originals of drawn pictures are in `originals/`. They are not copied to
+the site: start from them when a picture is needed bigger or elsewhere.
+
 Picture links carry a fingerprint (`build.webp?v=1a2b3c4d`), so a redrawn picture
 shows at once instead of when the visitor's browser forgets the old one.
 
-Poses in `gravy/`: `asleep`, `back`, `bath`, `burger`, `crates`, `crumbs`,
+Poses in `gravy/`: `asleep`, `back`, `bath`, `burger`, `captain` (the
+Kubernetes captain pats Gravy; with `@gravy-class captain`), `crates`, `crumbs`,
 `lantern`, `laptop`, `lettuce` and `yawn` are drawn one at a time at full size.
 `box`, `curious`, `look-up`, `nudge`, `peek`, `side-eye`, `sniff` and `walk` are
 older, cut from two sheets (`gravy/sheets/`), and go soft at today's size:
