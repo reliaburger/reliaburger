@@ -110,7 +110,7 @@ Bring your Kubernetes YAML
 @section Hands on
 @kicker 04 / The demo
 @dark
-@gravy sniff: A laptop. Warm. I approve.
+@gravy laptop: A laptop. Warm. I approve.
 @notes From here on it's hands on. This is the demo Marcos Novelli Harispe ran at LLMday Montevideo, step by step. Each slide has the commands on top and, under them, what they do in plain words. Type them yourself, or paste them to Claude and watch. You need an Apple-silicon Mac, or Linux with KVM, about 8 GiB of free memory and 15 GiB of disk. Close some Chrome tabs.
 
 ## Eleven steps. You, Claude and a burger.
@@ -126,7 +126,6 @@ Apple-silicon Mac or Linux with KVM
 @layout step
 @section Hands on
 @step 1/11
-@scrappy hello: Say "this computer". I'm listening.
 @notes The zero in zero to hero. Open Claude Code and paste this one line. Claude reads the playbook on the website, asks where you want the cluster, and you answer: this computer. It builds three small Linux machines on your laptop. It spends nothing and changes nothing without asking.
 
 ## Ask Claude for a cluster
@@ -212,7 +211,6 @@ Open the address in a browser and **keep it open**. Each layer is its own small 
 @layout step
 @section Hands on
 @step 6/11
-@scrappy inspect: Every layer, every stop.
 @notes Let's look inside. Path is not a ping: it follows one request from the counter to the patty, stop by stop, with timings. Metrics shows the counter's vital signs. The dashboard shows all of it in a browser: the cluster, the apps, the nodes. All of this came in the one binary.
 
 ## Look inside
@@ -247,7 +245,6 @@ A fire drill: **cut one app off from another**. `wtf` is the "what's wrong?" but
 @layout step
 @section Hands on
 @step 8/11
-@scrappy ask: Swap the cheese?
 @notes This is the heart of the workshop. An AI agent gets its own key. With it, the agent can ask for a change but never make one. The proposal shows up as pending, in the terminal and in the dashboard. You approve it, the patty goes to two copies, and you can undo it. Every step lands in the audit log.
 
 ## An agent asks, you approve
@@ -266,7 +263,6 @@ The agent's key can **propose, never change**. You approve it. You can undo it.
 @layout step
 @section Hands on
 @step 9/11
-@gravy bath: Read-only. Like me.
 @notes Now a real AI. The first line plugs Reliaburger into Claude Code. Break the lettuce again with the command from step 7, then ask in plain English. Claude talks to relish, relish talks to the cluster, and the key it uses can only read. It finds the fault and tells you what happened.
 
 ## Connect a real AI
@@ -301,7 +297,6 @@ The whole manual, **inside the tool**, for the exact version you're running. Wor
 @layout step
 @section Hands on
 @step 11/11
-@gravy nudge: Tidy. I like tidy.
 @notes Clean up the crumbs. Destroy removes the three machines, the second line unplugs Claude, and uninstall removes relish. Your laptop is back where it started.
 
 ## Clean up the crumbs
