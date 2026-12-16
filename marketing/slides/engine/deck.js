@@ -162,7 +162,7 @@
     var foot = room.bottom - parseFloat(pad.paddingBottom);
     var head = room.top + parseFloat(pad.paddingTop) / 2;
     return Array.prototype.some.call(body.querySelectorAll("*"), function (el) {
-      if (el.closest(".gravy, .hint")) return false;
+      if (el.closest(".gravy, .hint") || (el.matches("img.art") && getComputedStyle(el).position === "absolute")) return false;
       var r = el.getBoundingClientRect();
       return r.width && (r.top < head - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
     });

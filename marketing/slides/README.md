@@ -8,7 +8,7 @@ one web page that looks like reliaburger.com: paper, ink, one rust accent, the
   too; `back` (bottom left), ← or a swipe right goes back.
 - **A click on a command copies it**, and the slide stays where it is.
 - **Things react when you point at them**: cards lift, table rows light up,
-  Gravy the capybara wobbles on twos, like the stop-motion film.
+  Gravy and Scrappy never move, on hover or otherwise.
 - `N` shows the speaker notes, `F` or the `full screen` button goes full screen, the address keeps the
   slide number (`#7`), and printing gives one slide a page.
 - **Every slide comes in two shapes**: 16:9, and a tall one for half a Mac
@@ -57,7 +57,13 @@ type, stacked cards, one column), never the 16:9 slide shrunk.
   open the contact sheets and look at both shapes before shipping.
 - At half a screen the calorie table drops its fourth column ("In plain words").
 
-What fits without the type shrinking, measured at 1600x900 and 751x860:
+Everything but the headings is drawn 20% larger than the first decks were, so it
+reads on a shared screen: one number, `--text` in `engine/deck.css` (phones stay
+at 1). When a slide is too full the engine shrinks its type, which quietly takes
+that 20% back, so keep slides lighter than the limits below: they were measured
+before the text grew.
+
+What fits without the type shrinking, at 1600x900 and 751x860:
 
 | Content | 16:9 | Half screen | With Gravy (16:9 / half) |
 |---|---|---|---|
@@ -149,26 +155,31 @@ in plain words next to it, numbers only with a source in the notes.
 
 ## Gravy
 
-Sixteen poses in `gravy/`, cut from two sheets (`gravy/sheets/`) generated
-from the explainer's character sheet
-(`marketing/explainer/characters/gravy 1.png`): `asleep`, `back`, `bath`,
-`box`, `burger`, `crates`, `curious`, `lantern`, `lettuce`, `look-up`, `nudge`,
-`peek`, `side-eye`, `sniff`, `walk`, `yawn`.
+Poses in `gravy/`: `asleep`, `back`, `bath`, `burger`, `crates`, `crumbs`,
+`lantern`, `laptop`, `lettuce` and `yawn` are drawn one at a time at full size.
+`box`, `curious`, `look-up`, `nudge`, `peek`, `side-eye`, `sniff` and `walk` are
+older, cut from two sheets (`gravy/sheets/`), and go soft at today's size:
+redraw one before using it. All come from the explainer's character sheet
+(`marketing/explainer/characters/gravy 1.png`).
+
+Use characters sparingly, on about two slides in three at most, and leave them
+off the fullest slides. The pose has to say something about its slide (the
+laptop and the burger on "You, Claude and a burger"), not just stand there.
 
 Gravy stays in character (see the explainer's bible): very still, perfectly
 content, no costume, no tricks. In a deck it comments on the boring commands;
 it never explains them.
 
-To add poses: generate a new sheet of eight from the same character sheet on a
-plain backdrop, remove the background, then
-`python3 tools/cut_gravy.py <sheet.png> name1,...,name8 gravy` (it needs
-Pillow) and look at every pose before using it.
+To add a pose: generate it alone, at 2K, from the character sheet on a plain
+backdrop, remove the background, trim the empty edges, save it as a webp about
+1000px tall, and look at its edge on a dark slide and a light one.
+(`tools/cut_gravy.py` cut the old sheets.)
 
 ## Scrappy
 
 The explainer's robot, at work: `flip` (patties on the grill, for a title
 slide), `build` (putting the burger together), `hello`, `serve`, `inspect`,
-`ask`. One figure a slide: Gravy or Scrappy, not both. A title picture is
+`ask`. When it cooks (`flip`, `build`) it wears a chef's hat. One figure a slide: Gravy or Scrappy, not both. A title picture is
 `![Scrappy ...](scrappy/flip.webp)`.
 
 Scrappy has four arms, one wheel and a screen for a face; never menacing, sleek

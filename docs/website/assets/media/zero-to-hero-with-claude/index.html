@@ -20,7 +20,9 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body { background: var(--paper); color: var(--ink); font-family: var(--sans); overflow: hidden; -webkit-font-smoothing: antialiased; }
-.deck { position: fixed; inset: 0; font-size: min(1.6vw, 2.85vh); line-height: 1.45; cursor: pointer; user-select: none; -webkit-user-select: none; }
+/* --text: how much larger everything but the headings is drawn. 1.2 since a
+   shared screen on a call made the old sizes hard to read. Phones stay at 1. */
+.deck { --text: 1.2; position: fixed; inset: 0; font-size: min(1.6vw, 2.85vh); line-height: 1.45; cursor: pointer; user-select: none; -webkit-user-select: none; }
 a { color: inherit; text-decoration: none; border-bottom: 1px solid var(--accent); }
 a:hover { color: var(--accent); }
 code { font-family: var(--mono); font-size: .88em; }
@@ -30,10 +32,10 @@ b, strong { font-weight: 650; }
 .slide { position: absolute; inset: 0; display: none; flex-direction: column; padding: 2.1em 4.4em 1.7em; background: var(--paper); color: var(--ink); overflow: hidden; }
 .slide.current { display: flex; }
 .slide.dark { --paper: #181b19; --ink: #fafbf9; --muted: #aab3ac; --line: #343b36; --tint: #232825; --accent: #f49463; }
-.top, .bottom { display: flex; align-items: center; justify-content: space-between; gap: 1em; font: 500 .5em var(--mono); letter-spacing: .07em; color: var(--muted); flex: none; }
+.top, .bottom { display: flex; align-items: center; justify-content: space-between; gap: 1em; font: 500 calc(.5em * var(--text)) var(--mono); letter-spacing: .07em; color: var(--muted); flex: none; }
 .top { padding-bottom: 1.5em; border-bottom: 1px solid var(--line); }
 .bottom { padding-top: 1.4em; }
-.wordmark { display: inline-flex; align-items: center; gap: .7em; font: 700 1.5em var(--mono); letter-spacing: -.06em; color: var(--ink); }
+.wordmark { display: inline-flex; align-items: center; gap: .7em; font: 700 calc(1.5em / var(--text)) var(--mono); letter-spacing: -.06em; color: var(--ink); }
 .mark { display: inline-grid; place-items: center; width: 1.7em; height: 1.7em; background: #181b19; color: var(--orange); border-radius: 3px; letter-spacing: -.08em; }
 .slide.dark .mark { background: #fafbf9; color: var(--accent); }
 .slide.dark .mark { color: #a83b15; }
@@ -45,20 +47,20 @@ b, strong { font-weight: 650; }
 .body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; position: relative; padding: 1em 0 .4em; overflow-wrap: break-word; }
 
 /* Type */
-.kicker { font: 500 .56em var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 1.3em; }
+.kicker { font: 500 calc(.56em * var(--text)) var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 1.3em; }
 h1 { font-size: 3.1em; line-height: 1.06; letter-spacing: -.055em; font-weight: 650; margin: 0 0 .35em; max-width: 13em; }
 h2 { font-size: 1.95em; line-height: 1.12; letter-spacing: -.04em; font-weight: 650; margin: 0 0 .55em; max-width: 20em; }
 h3 { font-size: 1em; line-height: 1.25; letter-spacing: -.02em; font-weight: 650; margin: 0 0 .35em; }
-p { margin: 0 0 .7em; max-width: 34em; }
+p { font-size: calc(1em * var(--text)); margin: 0 0 .7em; max-width: 34em; }
 .lede, .body > p:first-of-type:not(.kicker) { color: var(--muted); }
-h1 + p, h2 + p { font-size: 1.08em; line-height: 1.5; color: var(--muted); }
+h1 + p, h2 + p { font-size: calc(1.08em * var(--text)); line-height: 1.5; color: var(--muted); }
 ul { margin: 0 0 .7em; padding: 0; list-style: none; }
-li { position: relative; padding-left: 1.2em; margin: .32em 0; max-width: 34em; }
+li { position: relative; padding-left: 1.2em; margin: .32em 0; max-width: 34em; font-size: calc(1em * var(--text)); }
 li::before { content: ""; position: absolute; left: 0; top: .62em; width: .5em; height: 2px; background: var(--accent); }
 .body > ul:has(li:nth-child(11)) { columns: 2; column-gap: 2.4em; font-size: .86em; }
 .body > ul:has(li:nth-child(11)) li { break-inside: avoid; margin: 0 0 .5em; }
 .tags { display: flex; flex-wrap: wrap; gap: .6em; margin-top: 1.1em; }
-.tags span { font: 500 .52em var(--mono); letter-spacing: .08em; text-transform: uppercase; border: 1px solid var(--ink); border-radius: 2px; padding: .45em .7em; transition: background .15s, color .15s; }
+.tags span { font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .08em; text-transform: uppercase; border: 1px solid var(--ink); border-radius: 2px; padding: .45em .7em; transition: background .15s, color .15s; }
 .tags span:hover { background: var(--ink); color: var(--paper); }
 img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height: 14em; object-fit: contain; align-self: flex-start; }
 
@@ -73,30 +75,29 @@ img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height:
 
 /* Layout: title */
 .L-title .body { padding-right: 17em; }
-.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; max-height: none; transform: translateY(-52%); animation: none; transition: transform .5s cubic-bezier(.2, .7, .2, 1); }
-.slide.L-title .body > img.art:hover { transform: translateY(-55%) rotate(-3deg) scale(1.04); }
+.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; max-height: none; transform: translateY(-52%); animation: none; }
 .slide.dark img.art { mix-blend-mode: normal; }
-.L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 20em; }
-.slide.L-title .body > img.art[src*="scrappy"] { width: 18.5em; right: 0; mix-blend-mode: normal; }
+.L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 21.5em; }
+.slide.L-title .body > img.art[src*="scrappy"] { width: 19.6em; transform: translateY(-50%); right: 0; mix-blend-mode: normal; }
 
 /* Layout: statement, one big line and a short follow-up */
 .L-statement h2 { font-size: 2.7em; max-width: 15em; }
-.L-statement .body > p:not(.kicker) { font-size: 1.12em; max-width: 30em; }
+.L-statement .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); max-width: 30em; }
 
 /* Cards: hover lifts the card and pulls the accent rule in */
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 1em; margin: .5em 0 .8em; }
 .card { border: 1px solid var(--line); border-left: 3px solid var(--line); background: var(--paper); padding: 1em 1.1em .9em; transition: transform .18s, border-color .18s, background .18s, box-shadow .18s; }
 .card:hover { transform: translateY(-.25em); border-left-color: var(--accent); background: var(--tint); box-shadow: 0 .5em 1.2em -0.7em rgba(24, 27, 25, .35); }
-.card .label { font: 500 .52em var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 .7em; }
-.card p, .card li { font-size: .74em; line-height: 1.5; color: var(--muted); margin-bottom: .4em; }
+.card .label { font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 .7em; }
+.card p, .card li { font-size: calc(.74em * var(--text)); line-height: 1.5; color: var(--muted); margin-bottom: .4em; }
 .card h3 { font-size: 1.12em; }
 .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 2.2em; align-items: start; }
-.note { border-left: 3px solid var(--accent); padding: .1em 0 .1em 1em; font-size: .8em; color: var(--muted); max-width: 40em; }
+.note { border-left: 3px solid var(--accent); padding: .1em 0 .1em 1em; font-size: calc(.8em * var(--text)); color: var(--muted); max-width: 40em; }
 
 /* Commands: a terminal panel. Each line copies itself; the slide stays put. */
 .cmds { background: #181b19; color: #fafbf9; border-radius: 4px; padding: .55em; margin: .1em 0 .9em; max-width: 100%; align-self: flex-start; min-width: 60%; box-shadow: 0 .9em 2em -1.3em rgba(24, 27, 25, .6); }
-.cmds .title { font: 500 .46em var(--mono); letter-spacing: .1em; text-transform: uppercase; color: #8b948d; padding: .5em 1.1em .7em; }
-.cmd { display: flex; align-items: baseline; gap: .9em; width: 100%; text-align: left; background: none; border: 0; border-radius: 3px; color: inherit; padding: .5em .7em; cursor: copy; font: 500 .7em/1.45 var(--mono); transition: background .12s, transform .12s; }
+.cmds .title { font: 500 calc(.46em * var(--text)) var(--mono); letter-spacing: .1em; text-transform: uppercase; color: #8b948d; padding: .5em 1.1em .7em; }
+.cmd { display: flex; align-items: baseline; gap: .9em; width: 100%; text-align: left; background: none; border: 0; border-radius: 3px; color: inherit; padding: .5em .7em; cursor: copy; font: 500 calc(.7em * var(--text))/1.45 var(--mono); transition: background .12s, transform .12s; }
 .cmd:hover { background: #2a312c; transform: translateX(.2em); }
 .cmd .p { color: var(--orange); flex: none; }
 .cmd code { font: inherit; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -107,33 +108,33 @@ img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height:
 .cmd.copied .hint { color: #fff; }
 .cmd.comment { cursor: inherit; color: #8b948d; }
 .cmd.comment:hover { background: none; transform: none; }
-.paste .cmd { font-size: .86em; padding: .7em .8em; }
+.paste .cmd { font-size: calc(.86em * var(--text)); padding: .7em .8em; }
 .paste .cmd .p, .code .cmd .p { display: none; }
-.code .cmd { font-size: .56em; line-height: 1.5; padding: .5em .9em; }
+.code .cmd { font-size: calc(.56em * var(--text)); line-height: 1.5; padding: .5em .9em; }
 .code .cmd code { white-space: pre; overflow-wrap: normal; }
 .slide:has(.code) .body { justify-content: flex-start; }
 
 /* Layout: step, a demo step with its plain-words explanation */
 .L-step .body { justify-content: flex-start; padding-top: 1.3em; }
 .L-step h2 { font-size: 1.9em; margin-bottom: .5em; }
-.L-step .body > p:not(.kicker) { font-size: 1.02em; max-width: 34em; color: var(--ink); }
-.L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: calc(100% - 15em); }
+.L-step .body > p:not(.kicker) { font-size: calc(1.02em * var(--text)); max-width: 34em; color: var(--ink); }
+.L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: calc(100% - 13em); }
 .L-step ul { font-size: .86em; color: var(--muted); }
 .pips { display: inline-flex; gap: .35em; margin-left: 1.2em; vertical-align: middle; }
 .pips i { width: 1.1em; height: .32em; background: var(--line); border-radius: 1px; }
 .pips i.on { background: var(--accent); }
 
 /* Layout: calories, the nutrition label */
-.L-calories .body { justify-content: flex-start; padding-top: .9em; }
+.L-calories .body { justify-content: flex-start; padding-top: .5em; padding-bottom: 0; }
 .L-calories h2 { font-size: 1.5em; margin-bottom: .45em; }
-.L-calories .cols { grid-template-columns: minmax(0, 2.55fr) minmax(0, 1fr); gap: 1.4em; flex: 1 0 auto; }
-table { border-collapse: collapse; width: 100%; font-size: .6em; line-height: 1.3; }
+.L-calories .cols { grid-template-columns: minmax(0, 2.3fr) minmax(0, 1fr); gap: 1em; flex: 1 0 auto; }
+table { border-collapse: collapse; width: 100%; font-size: calc(.6em * var(--text)); line-height: 1.3; }
 .label-box { border: 2px solid var(--ink); padding: .5em .7em .35em; background: var(--paper); }
 .label-box .head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: .5em solid var(--ink); padding-bottom: .25em; margin-bottom: .1em; }
 .label-box .head b { font-size: 1.05em; letter-spacing: -.03em; }
-.label-box .head span { font: 500 .5em var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.label-box .head span { font: 500 calc(.5em * var(--text)) var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
 th { text-align: left; font: 500 .86em var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding: .55em .6em .45em; border-bottom: 2px solid var(--ink); }
-td { padding: .36em .6em; border-bottom: 1px solid var(--line); vertical-align: baseline; transition: background .12s, color .12s; }
+td { padding: .22em .6em; border-bottom: 1px solid var(--line); vertical-align: baseline; transition: background .12s, color .12s; }
 td:first-child { font-weight: 650; white-space: nowrap; }
 td:nth-child(3) { font-family: var(--mono); font-size: .93em; color: var(--accent); white-space: nowrap; }
 td:nth-child(2), td:nth-child(4) { color: var(--muted); }
@@ -141,10 +142,10 @@ tbody tr:hover td { background: var(--ink); color: var(--paper); }
 tbody tr:hover td:nth-child(3) { color: var(--orange); }
 tbody tr:last-child td { border-bottom: 0; }
 tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--ink); }
-.zero { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: .8em .9em; }
+.zero { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: .5em .8em .4em; }
 .zero h3 { font-size: .86em; }
-.zero p, .zero li { font-size: .62em; line-height: 1.45; color: var(--muted); }
-.zero li { margin: .22em 0; transition: color .12s, transform .12s; }
+.zero p, .zero li { font-size: calc(.62em * var(--text)); line-height: 1.3; color: var(--muted); }
+.zero li { margin: .12em 0; transition: color .12s, transform .12s; }
 .zero li:hover { color: var(--ink); transform: translateX(.2em); }
 .zero > p:first-child { font: 650 2.3em/1 var(--sans); letter-spacing: -.05em; color: var(--accent); margin: 0 0 .15em; }
 .zero + .zero { margin-top: .7em; }
@@ -155,36 +156,37 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 .qr:hover { transform: translateY(-.25em); border-left-color: var(--accent); background: var(--tint); }
 .qr img { width: 6.6em; height: 6.6em; image-rendering: pixelated; flex: none; background: #fff; }
 .qr h3 { font-size: .9em; }
-.qr p { font-size: .62em; color: var(--muted); margin: 0 0 .5em; }
-.qr a { font: 500 .56em var(--mono); letter-spacing: .02em; }
+.qr p { font-size: calc(.62em * var(--text)); color: var(--muted); margin: 0 0 .5em; }
+.qr a { font: 500 calc(.56em * var(--text)) var(--mono); letter-spacing: .02em; }
 .L-outro h2 { font-size: 2.5em; }
 
-/* Gravy. Sits at the foot of the slide; moves on twos when you hover. */
+/* Gravy. Sits at the foot of the slide and never moves. */
 .gravy { position: absolute; right: 0; bottom: -.3em; margin: 0; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; z-index: 2; animation: none !important; }
-.gravy img { height: 10.4em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
-.gravy.small img { height: 7.8em; }
-.gravy.wide img { height: 7.8em; }
-.gravy.scrappy img { height: 13em; }
-.gravy img { transition: transform .15s ease-out; }
-.gravy img:hover { transform: scale(1.04); }
-.bubble { pointer-events: auto; max-width: 15em; margin: 0 1.6em .55em 0; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: .9em .9em .2em .9em; padding: .5em .8em; font-size: .62em; line-height: 1.35; opacity: 0; transform: translateY(.4em) scale(.96); transform-origin: 100% 100%; transition: opacity .25s, transform .25s; }
+.gravy img { height: 12.5em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
+.gravy.small img { height: 9.4em; }
+.gravy.wide img { height: 9.4em; }
+.gravy.scrappy img { height: 15.6em; }
+.bubble { pointer-events: auto; max-width: 15em; margin: 0 1.6em .55em 0; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: .9em .9em .2em .9em; padding: .5em .8em; font-size: calc(.62em * var(--text)); line-height: 1.35; opacity: 0; transform: translateY(.4em) scale(.96); transform-origin: 100% 100%; transition: opacity .25s, transform .25s; }
 .slide.current .bubble { opacity: 1; transform: none; }
 .gravy:hover .bubble { border-color: var(--accent); color: var(--accent); transition-delay: 0s; }
 .slide:not(.L-step) .gravy { flex-direction: row; align-items: center; }
 .slide:not(.L-step) .gravy .bubble { margin: 0 .4em 2.2em 0; border-radius: .9em .9em .2em .9em; }
 .slide.has-gravy:not(.L-step):not(.L-calories) .body { padding-bottom: 5.2em; }
 /* Scrappy at work beside a stack of cards: the robot gets the right-hand side */
-.slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 20em; padding-bottom: 1em; }
-.slide:has(.gravy.scrappy) .cards { grid-template-columns: minmax(0, 1fr); gap: .7em; }
-.slide:has(.gravy.scrappy) .card { padding: .7em 1em .5em; }
+.slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 21em; padding-bottom: 1em; }
+.slide:has(.gravy.scrappy) .cards { grid-template-columns: minmax(0, 1fr); gap: .5em; margin: .2em 0 0; }
+.slide:has(.gravy.scrappy) .card { padding: .5em .9em .3em; }
+.slide:has(.gravy.scrappy) .card .label { margin-bottom: .35em; }
+.slide:has(.gravy.scrappy) .card h3 { margin-bottom: .15em; }
+.slide:has(.gravy.scrappy) .card p { line-height: 1.4; max-width: none; }
 .slide:has(.cards) .gravy.scrappy { bottom: 50%; transform: translateY(50%); }
-.slide:has(.cards) .gravy.scrappy img { height: 23em; }
+.slide:has(.cards) .gravy.scrappy img { height: 29em; }
 .gravy.left { right: auto; left: 0; align-items: flex-start; }
 .gravy.left .bubble { margin: 0 0 .55em 1.6em; border-radius: .9em .9em .9em .2em; }
 
 /* Deck furniture */
 .progress { position: fixed; left: 0; bottom: 0; height: 3px; background: var(--accent); width: 0; transition: width .3s; z-index: 5; }
-.toast { position: fixed; left: 50%; bottom: 2.2em; transform: translate(-50%, 1em); background: #181b19; color: #fafbf9; font: 500 .52em var(--mono); letter-spacing: .07em; text-transform: uppercase; padding: .7em 1em; border-radius: 3px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; z-index: 6; }
+.toast { position: fixed; left: 50%; bottom: 2.2em; transform: translate(-50%, 1em); background: #181b19; color: #fafbf9; font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .07em; text-transform: uppercase; padding: .7em 1em; border-radius: 3px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; z-index: 6; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .notes { display: none; }
 body.show-notes .slide.current .notes { display: block; position: fixed; left: 0; right: 0; bottom: 0; max-height: 34vh; overflow-y: auto; background: #111; color: #eee; font-size: .6em; line-height: 1.5; padding: 1em 4.4em 1.6em; border-top: 3px solid var(--orange); z-index: 7; cursor: auto; }
@@ -198,51 +200,51 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 /* A third of a screen is narrow and tall: wider type, more lines */
 @media (max-aspect-ratio: 3/4) { .split .deck { font-size: min(3.3vw, 2.4vh); } }
 .split .slide { padding: 1.7em 2.2em 1.3em; }
-.split .top, .split .bottom { font-size: .56em; }
+.split .top, .split .bottom { font-size: calc(.56em * var(--text)); }
 .split .bottom .foot { display: none; }
 .split .body { padding: 1.2em 0 .6em; }
-.split .kicker { font-size: .62em; }
+.split .kicker { font-size: calc(.62em * var(--text)); }
 .split h1 { font-size: 3.3em; max-width: none; }
 .split h2 { font-size: 2.05em; max-width: none; text-wrap: balance; }
 .split p, .split li, .split .note, .split .qrs { max-width: none; }
-.split .tags span { font-size: .6em; }
+.split .tags span { font-size: calc(.6em * var(--text)); }
 .split .cards, .split .cols, .split .L-calories .cols { grid-template-columns: minmax(0, 1fr); }
 .split .cards:has(.card:nth-child(4)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .split .cols { gap: 1.2em; }
-.split .card .label { font-size: .58em; }
-.split .card p:not(.label), .split .card li { font-size: .86em; }
-.split .note { font-size: .9em; }
-.split .body > ul:has(li:nth-child(11)) { columns: 1; }
+.split .card .label { font-size: calc(.58em * var(--text)); }
+.split .card p:not(.label), .split .card li { font-size: calc(.86em * var(--text)); }
+.split .note { font-size: calc(.9em * var(--text)); }
+.split .body > ul:has(li:nth-child(11)) { columns: 1; --text: 1; }
 .split .L-title .body { padding-right: 0; }
 .split .L-title .body > .tags { order: 1; }
 .split .slide.L-title .body > img.art { order: 2; position: static; align-self: center; width: 15em; margin-top: 2.4em; transform: none; }
-.split .slide.L-title .body > img.art:hover { transform: rotate(-3deg) scale(1.04); }
 .split .L-statement h2 { font-size: 2.9em; }
-.split .L-statement .body > p:not(.kicker) { font-size: 1.2em; max-width: none; }
+.split .L-statement .body > p:not(.kicker) { font-size: calc(1.2em * var(--text)); max-width: none; }
 .split .L-outro h2 { font-size: 2.7em; }
 .split .cmds { min-width: 100%; }
-.split .cmd { font-size: .76em; }
-.split .code .cmd { font-size: .64em; }
+.split .cmd { font-size: calc(.76em * var(--text)); }
+.split .code .cmd { font-size: calc(.64em * var(--text)); }
 .split .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
-.split .L-step h2 { font-size: 2.2em; }
-.split .L-step .body > p:not(.kicker) { font-size: 1.12em; max-width: none; }
+.split .L-step .body { padding-top: .6em; }
+.split .L-step h2 { font-size: 2.2em; margin-bottom: .4em; }
+.split .L-step .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); max-width: none; }
 .split .L-step.has-gravy .body > ul { max-width: none; }
 .split .L-step ul { font-size: .95em; }
-.split table { font-size: .68em; }
+.split table { font-size: calc(.68em * var(--text)); }
 .split .slide:not(.L-calories) td:nth-child(3) { white-space: normal; }
 .split .L-calories .cols { flex: none; gap: .9em; }
 .split .L-calories .cols > div:has(> .zero + .zero) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9em; }
 .split .zero + .zero { margin-top: 0; }
-.split .zero > p:not(:first-child), .split .zero li { font-size: .68em; }
+.split .zero > p:not(:first-child), .split .zero li { font-size: calc(.68em * var(--text)); }
 .split .qrs { grid-template-columns: minmax(0, 1fr); }
 .split .qr img { width: 8em; height: 8em; }
 .split .qr h3 { font-size: 1.15em; }
-.split .qr p { font-size: .8em; }
-.split .qr a { font-size: .68em; }
-.split .gravy img { height: 13em; }
-.split .gravy.small img { height: 10em; }
-.split .gravy.wide img { height: 9.6em; }
-.split .gravy.scrappy img { height: 16em; }
+.split .qr p { font-size: calc(.8em * var(--text)); }
+.split .qr a { font-size: calc(.68em * var(--text)); }
+.split .gravy img { height: 15.6em; }
+.split .gravy.small img { height: 12em; }
+.split .gravy.wide img { height: 11.5em; }
+.split .gravy.scrappy img { height: 19.2em; }
 .split .slide.has-gravy:not(.L-calories) .body { padding-bottom: 9.8em; }
 .split .slide.has-gravy:has(.cards) .body { padding-bottom: 7em; }
 .split .slide.has-gravy:has(.cards) .gravy img { height: 6.6em; }
@@ -250,26 +252,27 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 /* Both shapes: room between blocks, no lone last words, readable labels */
 h2, h3 { text-wrap: balance; }
 p, li { text-wrap: pretty; }
+td { text-wrap: balance; }
 .tags + p, .qrs + p { margin-top: .9em; }
 .label-box + p, .label-box + ul { margin-top: .5em; }
 .note p:last-child { margin-bottom: 0; }
-.cmds .title { font-size: .58em; }
-.qr a { display: block; width: fit-content; font-size: .9em; white-space: nowrap; }
+.cmds .title { font-size: calc(.58em * var(--text)); }
+.qr a { display: block; width: fit-content; font-size: calc(.9em * var(--text)); white-space: nowrap; }
 .qrs { max-width: none; }
 .cmds:has(> :nth-child(9)) .cmd { padding-block: .14em; }
 /* Half a screen, tuned for a video call: nothing below about 12px at 751 x 860 */
-.split .cmds .title { font-size: .62em; }
-.split .cmd { position: relative; font-size: .74em; }
-.split .paste .cmd { font-size: .8em; }
+.split .cmds .title { font-size: calc(.62em * var(--text)); }
+.split .cmd { position: relative; font-size: calc(.74em * var(--text)); }
+.split .paste .cmd { font-size: calc(.8em * var(--text)); }
 .split .cmd .hint { position: absolute; right: .6em; top: .6em; padding-left: .8em; background: inherit; }
-.split .label-box .head span { font-size: .62em; }
-.split table { font-size: .76em; }
-.split .code .cmd { font-size: .7em; }
+.split .label-box .head span { font-size: calc(.62em * var(--text)); }
+.split table { font-size: calc(.76em * var(--text)); }
+.split .code .cmd { font-size: calc(.7em * var(--text)); }
 .split .body:has(.code) .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7em; }
 .split .cards:has(.card:nth-child(4)) .card:last-child:nth-child(odd) { grid-column: 1 / -1; }
-.split .qr a { font-size: .9em; }
-.split .slide.has-gravy .card { padding: .7em 1em; }
-.split .slide.has-gravy .cards { gap: .7em; }
+.split .qr a { font-size: calc(.9em * var(--text)); }
+.split .slide.has-gravy .card { padding: .6em .9em .5em; }
+.split .slide.has-gravy .cards { gap: .5em; }
 .split .slide.has-gravy .card p:last-child { margin-bottom: 0; }
 .split .slide.has-gravy:has(.gravy.wide):not(.L-calories) .body { padding-bottom: 7.4em; }
 /* The calorie table: the plain-words column stays on the 16:9 slide and in the
@@ -279,8 +282,8 @@ p, li { text-wrap: pretty; }
 .split .L-calories h2 { font-size: 1.6em; margin-bottom: .35em; }
 .split .L-calories .cols, .split .L-calories .cols > div:has(> .zero + .zero) { gap: .6em; }
 .split .L-calories .label-box { padding: .35em .3em .1em; }
-.split .L-calories table { font-size: .74em; line-height: 1.25; }
-.split .L-calories td { padding: .3em .35em; }
+.split .L-calories table { font-size: calc(.74em * var(--text)); line-height: 1.25; }
+.split .L-calories td { padding: .17em .35em; }
 .split .L-calories :is(th, td):nth-child(4) { display: none; }
 .split .L-calories .zero { padding: .5em .7em .4em; }
 .split .L-calories .zero > p:first-child { float: left; font-size: 1.35em; margin: 0 .35em .1em 0; }
@@ -289,18 +292,19 @@ p, li { text-wrap: pretty; }
 .split .L-calories .zero p { margin: 0; }
 .split .L-calories .zero ul { margin: 0; }
 
-.split .L-calories .zero li { font-size: .7em; }
+.split .L-calories .zero li { font-size: calc(.66em * var(--text)); line-height: 1.25; margin: .06em 0; }
+.split .L-calories .cols > div:has(> .zero + .zero) { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
 .split h1 { font-size: 3em; }
 
 .split .L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 0; }
-.split .slide.L-title .body > img.art[src*="scrappy"] { width: 17em; margin-top: 1.4em; }
+.split .slide.L-title .body > img.art[src*="scrappy"] { width: 16.6em; margin-top: .9em; }
 .split .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; padding-bottom: 1em; }
-.split .slide:has(.gravy.scrappy) .cards { margin-right: 15.5em; }
+.split .slide:has(.gravy.scrappy) .cards { margin-right: 17.5em; }
 .split .slide:has(.cards) .gravy.scrappy { bottom: -.3em; transform: none; }
-.split .slide:has(.cards) .gravy.scrappy img { height: 21em; }
-.split .slide.has-gravy:not(.L-calories):not(:has(.cards)) .body { padding-bottom: 13.4em; }
-.split .slide.has-gravy:has(.gravy.scrappy):not(:has(.cards)) .body { padding-bottom: 16.4em; }
-.split .slide.has-gravy:has(.gravy.wide):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 10em; }
+.split .slide:has(.cards) .gravy.scrappy img { height: 27em; }
+/* The last lines may run beside the figure: deck.js sees to it that none runs under it */
+.split .slide.has-gravy:not(.L-calories):not(:has(.cards)) .body { padding-bottom: 8em; justify-content: flex-start; }
+.split .slide.has-gravy:has(.gravy.wide):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 11em; }
 
 /* deck.js measures every slide and shrinks the ones that are too full */
 .fitting .body, .fitting .body * { animation: none !important; transition: none !important; }
@@ -337,25 +341,25 @@ ol li::before { content: none; }
 .deck.plain .slide.current .body > * { animation: none; }
 
 @media screen and (max-width: 480px) and (max-aspect-ratio: 1/1) {
-  .deck { font-size: 4.6vw; }
+  .deck { font-size: 4.6vw; --text: 1; }
   .slide { padding: 1.2em 1.2em 1em; overflow-y: auto; }
   .top .section { display: none; }
   .body { justify-content: flex-start; padding-top: 1.2em; flex: none; }
   h1 { font-size: 2.2em; } h2, .L-statement h2, .L-outro h2 { font-size: 1.6em; }
   .cards, .cols, .L-calories .cols, .qrs { grid-template-columns: minmax(0, 1fr); }
   .L-title .body { padding-right: 0; }
-  .slide.L-title .body > img.art, .slide.L-title .body > img.art:hover { position: static; transform: none; width: 9em; margin: .6em auto 0; }
+  .slide.L-title .body > img.art { position: static; transform: none; width: 9em; margin: .6em auto 0; }
   .L-title .body:has(> img.art[src*="scrappy"]), .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; }
-  .slide.L-title .body > img.art[src*="scrappy"] { width: 15em; }
+  .slide.L-title .body > img.art[src*="scrappy"] { width: 15em; transform: none; }
   .slide:has(.cards) .gravy.scrappy { transform: none; }
   .L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: none; }
   .cmds { min-width: 100%; }
-  .cmd { font-size: .62em; }
+  .cmd { font-size: calc(.62em * var(--text)); }
   .cmd .hint { display: none; }
   .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .cmd .w { white-space: normal; }
   .pips { display: none; }
-  table { font-size: .62em; }
+  table { font-size: calc(.62em * var(--text)); }
   td:first-child, td:nth-child(3) { white-space: normal; }
   th:nth-child(4), td:nth-child(4) { display: none; }
   .gravy, .slide:not(.L-step) .gravy { position: static; flex-direction: column; align-items: center; margin: .8em 0 0; flex: none; }
@@ -367,10 +371,10 @@ ol li::before { content: none; }
   .bottom .foot { display: none; }
   .qr img { width: 5.4em; height: 5.4em; }
   .qrs { grid-template-columns: minmax(0, 1fr); } .qr > div { min-width: 0; } .qr h3 { overflow-wrap: anywhere; }
-  .qr a { font-size: .78em; }
+  .qr a { font-size: calc(.78em * var(--text)); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .slide.current.enter .body > *, .slide.current .gravy img, .gravy img:hover, .slide.current .gravy img:hover { animation: none; }
+  .slide.current.enter .body > *, .slide.current .gravy img { animation: none; }
 }
 @page { size: 13.333in 7.5in; margin: 0; }
 @media print {
@@ -397,18 +401,18 @@ ol li::before { content: none; }
 <section class="slide L-plain has-gravy" aria-label="Slide 2 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">What it is</span></div><div class="body"><p class="kicker">01 / What is Reliaburger</p><h2>The whole container platform in one binary.</h2><p>Built for AI agents to install, run, debug and improve. Open source, built in the open.</p><div class="cards"><div class="card"><p class="label">Builds it</p><h3>Miko, the chef</h3><p>10+ years of platform teams and pagers. Writes Reliaburger, with Claude and Codex in the kitchen.</p></div><div class="card"><p class="label">Gives the ideas</p><h3>Mark, the Chief Dietician</h3><p>Runs SREday, LLMday, PLATFORMday and Conf42. Not an engineer: makes the burger easy to digest.</p></div><div class="card"><p class="label">Tastes it</p><h3>You</h3><p>Run it, break it, tell us. Feedback has changed a release the next day.</p></div></div><figure class="gravy scrappy "><img src="../_shared/scrappy/build.webp" alt="Scrappy the robot, build"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">02 / 17</span></div><aside class="notes">Reliaburger runs your apps on a handful of machines and keeps them running. Everything a container platform needs is inside one program. Miko builds it, with Claude and Codex in the kitchen. Mark is the Chief Dietician: he is not an engineer, he brings the ideas and makes sure the burger is easy to digest. If Mark can explain it, anyone can follow it.</aside></section>
 <section class="slide L-statement dark has-gravy" aria-label="Slide 3 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Who it is for</span></div><div class="body"><p class="kicker">02 / Not a Kubernetes killer</p><h2>Not here to conquer Kubernetes.</h2><p>Nobody has to switch. This is for <b>rising stars and homelabs</b>: reliable container orchestration, without a PhD.</p><div class="tags"><span>A few machines</span><span>No platform team</span><span>Bring your Kubernetes YAML</span></div><figure class="gravy gravy "><img src="../_shared/gravy/back.webp" alt="Gravy the capybara, back"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">03 / 17</span></div><aside class="notes">Say this plainly: we are not here to conquer Kubernetes, and nobody is asked to switch. Kubernetes is magnificent for banquets. Reliaburger is for the rising stars and the homelabs: small teams, a few machines, no platform team, who still deserve container orchestration that stays up. If you need what only Kubernetes has, stay there. It reads Kubernetes YAML, so you can bring your recipes.</aside></section>
 <section class="slide L-calories" aria-label="Slide 4 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Side by side</span></div><div class="body"><p class="kicker">03 / The calorie table</p><h2>Same meal. A shorter list of ingredients.</h2><div class="cols"><div><div class="label-box"><div class="head"><b>Ingredients</b><span>Serving: one container platform</span></div><table><thead><tr><th>You need</th><th>Kubernetes shopping list</th><th>In the burger</th><th>In plain words</th></tr></thead><tbody><tr><td>A brain</td><td>API server, scheduler, controllers, etcd</td><td>Council + Meat</td><td>Decides what runs where, and remembers it</td></tr><tr><td>Hands on each machine</td><td>kubelet + a container runtime</td><td>bun, with Grill</td><td>Starts your apps and keeps them alive</td></tr><tr><td>Apps finding each other</td><td>A network plugin + kube-proxy</td><td>Onion</td><td>An address book, by name</td></tr><tr><td>A front door</td><td>An ingress controller</td><td>Wrapper</td><td>Lets visitors in, to a healthy copy</td></tr><tr><td>Keys and badges</td><td>cert-manager, a secrets tool</td><td>Sesame</td><td>Certificates, secrets, who is allowed in</td></tr><tr><td>A pantry for images</td><td>Harbor</td><td>Pickle</td><td>A registry on every machine</td></tr><tr><td>Vital signs</td><td>Prometheus + Grafana</td><td>Mayo</td><td>Metrics and charts</td></tr><tr><td>A diary</td><td>Loki</td><td>Ketchup</td><td>Every app's logs, searchable</td></tr><tr><td>Deploys from Git</td><td>Argo CD or Flux</td><td>Lettuce</td><td>The cluster follows your repo</td></tr><tr><td>House rules</td><td>Gatekeeper or Kyverno</td><td>relish policy</td><td>Bad deploys stop at the door</td></tr><tr><td>Fire drills</td><td>Chaos Mesh or Litmus</td><td>Smoker</td><td>Break it on purpose, safely</td></tr><tr><td>A window</td><td>Lens or a dashboard</td><td>Brioche</td><td>Web dashboard and terminal UI</td></tr><tr class="total"><td>To install and keep in step</td><td>A dozen projects</td><td>One binary</td><td>Tested together, shipped together</td></tr></tbody></table></div></div><div><div class="zero"><p>0 g</p><h3>Left out on purpose</h3><ul><li>CRDs and operators: templates and house rules instead</li><li>Helm charts: typed templates instead</li><li>Sidecars for mTLS: it's built in</li><li>A boss machine to guard: every machine is equal</li><li>Network storage: a volume stays with its machine</li></ul></div><div class="zero"><h3>Why less is good</h3><ul><li>Fewer things to upgrade, secure and debug at 3 am</li><li>Small enough for one person, or one agent, to understand</li><li>Need the missing parts? Stay on Kubernetes. Honestly.</li></ul></div></div></div></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">04 / 17</span></div><aside class="notes">Read the table left to right: what every platform needs, what you would go shopping for on Kubernetes, and the part of the burger that already does it. The food names are the real names of the parts. Hover a row to read it out. On the right: what is left out on purpose, and why a shorter list is the point. Fewer parts means fewer upgrades, fewer 3 am surprises and something one person can actually understand.</aside></section>
-<section class="slide L-statement dark has-gravy" aria-label="Slide 5 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">04 / The demo</p><h2>Eleven steps. You, Claude and a burger.</h2><p>Marcos's demo from LLMday Montevideo, one command at a time.</p><div class="tags"><span>Apple-silicon Mac or Linux with KVM</span><span>8 GiB free memory</span><span>15 GiB free disk</span></div><figure class="gravy gravy "><img src="../_shared/gravy/sniff.webp" alt="Gravy the capybara, sniff"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">05 / 17</span></div><aside class="notes">From here on it's hands on. This is the demo Marcos Novelli Harispe ran at LLMday Montevideo, step by step. Each slide has the commands on top and, under them, what they do in plain words. Type them yourself, or paste them to Claude and watch. You need an Apple-silicon Mac, or Linux with KVM, about 8 GiB of free memory and 15 GiB of disk. Close some Chrome tabs.</aside></section>
-<section class="slide L-step has-gravy" aria-label="Slide 6 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 1 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Ask Claude for a cluster</h2><div class="cmds paste"><div class="title">Paste into Claude Code</div><button class="cmd" type="button" data-copy="Set up a Reliaburger cluster for me. Start at https://reliaburger.com/agents."><code>Set up a Reliaburger cluster for me. Start at https://reliaburger.com/agents.</code><span class="hint">copy</span></button></div><p>Claude reads the playbook, asks where, and builds <b>three small machines on your laptop</b>. You only make the decisions that are yours.</p><ul><li>Look for: a question first. It asks before it does anything.</li><li>Takes a few minutes, mostly downloads.</li></ul><figure class="gravy scrappy "><img src="../_shared/scrappy/hello.webp" alt="Scrappy the robot, hello"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">06 / 17</span></div><aside class="notes">The zero in zero to hero. Open Claude Code and paste this one line. Claude reads the playbook on the website, asks where you want the cluster, and you answer: this computer. It builds three small Linux machines on your laptop. It spends nothing and changes nothing without asking.</aside></section>
+<section class="slide L-statement dark has-gravy" aria-label="Slide 5 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">04 / The demo</p><h2>Eleven steps. You, Claude and a burger.</h2><p>Marcos's demo from LLMday Montevideo, one command at a time.</p><div class="tags"><span>Apple-silicon Mac or Linux with KVM</span><span>8 GiB free memory</span><span>15 GiB free disk</span></div><figure class="gravy gravy "><img src="../_shared/gravy/laptop.webp" alt="Gravy the capybara, laptop"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">05 / 17</span></div><aside class="notes">From here on it's hands on. This is the demo Marcos Novelli Harispe ran at LLMday Montevideo, step by step. Each slide has the commands on top and, under them, what they do in plain words. Type them yourself, or paste them to Claude and watch. You need an Apple-silicon Mac, or Linux with KVM, about 8 GiB of free memory and 15 GiB of disk. Close some Chrome tabs.</aside></section>
+<section class="slide L-step" aria-label="Slide 6 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 1 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Ask Claude for a cluster</h2><div class="cmds paste"><div class="title">Paste into Claude Code</div><button class="cmd" type="button" data-copy="Set up a Reliaburger cluster for me. Start at https://reliaburger.com/agents."><code>Set up a Reliaburger cluster for me. Start at https://reliaburger.com/agents.</code><span class="hint">copy</span></button></div><p>Claude reads the playbook, asks where, and builds <b>three small machines on your laptop</b>. You only make the decisions that are yours.</p><ul><li>Look for: a question first. It asks before it does anything.</li><li>Takes a few minutes, mostly downloads.</li></ul></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">06 / 17</span></div><aside class="notes">The zero in zero to hero. Open Claude Code and paste this one line. Claude reads the playbook on the website, asks where you want the cluster, and you answer: this computer. It builds three small Linux machines on your laptop. It spends nothing and changes nothing without asking.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 7 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 2 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Or do it by hand</h2><div class="cmds"><button class="cmd" type="button" data-copy="curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop"><span class="p">$</span><code>curl <span class="w">-fsSL</span> https://reliaburger.com/install.sh | sh <span class="w">-s</span> <span class="w">--</span> <span class="w">--laptop</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish verify"><span class="p">$</span><code>relish verify</code><span class="hint">copy</span></button></div><p>One line installs it and builds the cluster. <code>verify</code> checks every machine runs the <b>real, signed release</b>.</p><ul><li>Look for: three nodes, all verified.</li></ul><figure class="gravy gravy "><img src="../_shared/gravy/yawn.webp" alt="Gravy the capybara, yawn"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">07 / 17</span></div><aside class="notes">Prefer to do it by hand, or Claude is busy? This is the same thing without the agent. The first line installs relish and builds the three machines. Verify then checks that every machine runs exactly the published release.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 8 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 3 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Meet the kitchen</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish nodes"><span class="p">$</span><code>relish nodes</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish council status"><span class="p">$</span><code>relish council status</code><span class="hint">copy</span></button></div><p>Three machines, all equal. They keep track of each other like <b>office gossip</b>: "I'm alive", passed from neighbour to neighbour.</p><ul><li>Look for: three nodes alive, one leader.</li></ul><figure class="gravy gravy "><img src="../_shared/gravy/crates.webp" alt="Gravy the capybara, crates"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">08 / 17</span></div><aside class="notes">Meet the kitchen. Nodes lists the three machines with their CPU, memory and disk. Council status shows them agreeing on who is in charge. They keep track of each other by gossip, and it works like gossip in an office: one tells its neighbours "I'm alive", they tell theirs, and in a moment everyone knows.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 9 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 4 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Ship the burger</h2><div class="cmds"><button class="cmd" type="button" data-copy="curl -fsSL https://reliaburger.com/demo/burger.tar.gz | tar xz"><span class="p">$</span><code>curl <span class="w">-fsSL</span> https://reliaburger.com/demo/burger.tar.gz | tar xz</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish build burger/burger.toml"><span class="p">$</span><code>relish build burger/burger.toml</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish apply burger/burger.toml"><span class="p">$</span><code>relish apply burger/burger.toml</code><span class="hint">copy</span></button></div><p><code>build</code> bakes your code into a package, inside the cluster. <code>apply</code> means <b>"here's my recipe, cook it"</b>.</p><ul><li>Look for: <code>apply</code> listing eight apps, one per layer.</li></ul><figure class="gravy scrappy "><img src="../_shared/scrappy/serve.webp" alt="Scrappy the robot, serve"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">09 / 17</span></div><aside class="notes">Now we ship an app. We download a tiny demo. Build bakes it into a package inside the cluster, no Docker Desktop needed. Apply means: here is my recipe, cook it. Eight little apps start, one for each layer of the burger.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 10 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 5 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Taste it</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish status"><span class="p">$</span><code>relish status</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="curl http://burger.localhost:18080"><span class="p">$</span><code>curl http://burger.localhost:18080</code><span class="hint">copy</span></button></div><p>Open the address in a browser and <b>keep it open</b>. Each layer is its own small app, and says which machine served it.</p><ul><li>Look for: a burger, redrawn every second.</li></ul><figure class="gravy gravy "><img src="../_shared/gravy/burger.webp" alt="Gravy the capybara, burger"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">10 / 17</span></div><aside class="notes">Open the address in a browser and leave it open. Every layer of the burger is its own little app, and each line says which machine served it. It redraws every second, and we are about to mess with it.</aside></section>
-<section class="slide L-step has-gravy" aria-label="Slide 11 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 6 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Look inside</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish path counter --to patty"><span class="p">$</span><code>relish path counter <span class="w">--to</span> patty</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish metrics counter"><span class="p">$</span><code>relish metrics counter</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish dashboard"><span class="p">$</span><code>relish dashboard</code><span class="hint">copy</span></button></div><p><code>path</code> is a <b>parcel tracker</b> for one request. <code>metrics</code> is the vital signs. The dashboard is everything, in a browser.</p><ul><li>Look for: every stop between two apps, with timings.</li></ul><figure class="gravy scrappy "><img src="../_shared/scrappy/inspect.webp" alt="Scrappy the robot, inspect"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">11 / 17</span></div><aside class="notes">Let's look inside. Path is not a ping: it follows one request from the counter to the patty, stop by stop, with timings. Metrics shows the counter's vital signs. The dashboard shows all of it in a browser: the cluster, the apps, the nodes. All of this came in the one binary.</aside></section>
+<section class="slide L-step" aria-label="Slide 11 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 6 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Look inside</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish path counter --to patty"><span class="p">$</span><code>relish path counter <span class="w">--to</span> patty</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish metrics counter"><span class="p">$</span><code>relish metrics counter</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish dashboard"><span class="p">$</span><code>relish dashboard</code><span class="hint">copy</span></button></div><p><code>path</code> is a <b>parcel tracker</b> for one request. <code>metrics</code> is the vital signs. The dashboard is everything, in a browser.</p><ul><li>Look for: every stop between two apps, with timings.</li></ul></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">11 / 17</span></div><aside class="notes">Let's look inside. Path is not a ping: it follows one request from the counter to the patty, stop by stop, with timings. Metrics shows the counter's vital signs. The dashboard shows all of it in a browser: the cluster, the apps, the nodes. All of this came in the one binary.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 12 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 7 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>Steal the lettuce</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish fault partition lettuce --from counter --duration 2m --acknowledge"><span class="p">$</span><code>relish fault partition lettuce <span class="w">--from</span> counter <span class="w">--duration</span> 2m <span class="w">--acknowledge</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish wtf"><span class="p">$</span><code>relish wtf</code><span class="hint">copy</span></button></div><p>A fire drill: <b>cut one app off from another</b>. <code>wtf</code> is the "what's wrong?" button. The fault lifts itself.</p><ul><li>Look for: a gap where the lettuce was, and <code>wtf</code> naming it.</li></ul><figure class="gravy gravy "><img src="../_shared/gravy/lettuce.webp" alt="Gravy the capybara, lettuce"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">12 / 17</span></div><aside class="notes">Time to play villain. We cut the lettuce off from the counter. There is a gap in the burger, and nothing else notices. Then the best command name in the industry: one screen with what is wrong and what to do. The fault lifts itself when its time is up.</aside></section>
-<section class="slide L-step has-gravy" aria-label="Slide 13 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 8 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>An agent asks, you approve</h2><div class="cmds"><button class="cmd" type="button" data-copy="AGENT=$(relish token create --name burger-agent --agent --role deployer --namespaces default --ttl 1h)"><span class="p">$</span><code>AGENT=$(relish token create <span class="w">--name</span> <span class="w">burger-agent</span> <span class="w">--agent</span> <span class="w">--role</span> deployer <span class="w">--namespaces</span> default <span class="w">--ttl</span> 1h)</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish agent propose scale patty --replicas 2 --reason &quot;a double is plenty&quot; --token &quot;$AGENT&quot;"><span class="p">$</span><code>relish agent propose scale patty <span class="w">--replicas</span> 2 <span class="w">--reason</span> "a double is plenty" <span class="w">--token</span> "$AGENT"</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish proposal approve 1 --yes"><span class="p">$</span><code>relish proposal approve 1 <span class="w">--yes</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish undo 1 --yes"><span class="p">$</span><code>relish undo 1 <span class="w">--yes</span></code><span class="hint">copy</span></button></div><p>The agent's key can <b>propose, never change</b>. You approve it. You can undo it.</p><ul><li>Look for: nothing moves until you say yes.</li></ul><figure class="gravy scrappy "><img src="../_shared/scrappy/ask.webp" alt="Scrappy the robot, ask"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">13 / 17</span></div><aside class="notes">This is the heart of the workshop. An AI agent gets its own key. With it, the agent can ask for a change but never make one. The proposal shows up as pending, in the terminal and in the dashboard. You approve it, the patty goes to two copies, and you can undo it. Every step lands in the audit log.</aside></section>
-<section class="slide L-step has-gravy" aria-label="Slide 14 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 9 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i></span></p><h2>Connect a real AI</h2><div class="cmds"><button class="cmd" type="button" data-copy="claude mcp add reliaburger -- relish mcp"><span class="p">$</span><code>claude mcp add reliaburger <span class="w">--</span> relish mcp</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish fault partition lettuce --from counter --duration 2m --acknowledge"><span class="p">$</span><code>relish fault partition lettuce <span class="w">--from</span> counter <span class="w">--duration</span> 2m <span class="w">--acknowledge</span></code><span class="hint">copy</span></button></div><div class="cmds paste"><div class="title">Then ask Claude</div><button class="cmd" type="button" data-copy="The burger lost its lettuce. What happened?"><code>The burger lost its lettuce. What happened?</code><span class="hint">copy</span></button></div><p>Claude can <b>look at everything and change nothing</b>. It reads the cluster and explains.</p><figure class="gravy gravy "><img src="../_shared/gravy/bath.webp" alt="Gravy the capybara, bath"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">14 / 17</span></div><aside class="notes">Now a real AI. The first line plugs Reliaburger into Claude Code. Break the lettuce again with the command from step 7, then ask in plain English. Claude talks to relish, relish talks to the cluster, and the key it uses can only read. It finds the fault and tells you what happened.</aside></section>
+<section class="slide L-step" aria-label="Slide 13 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 8 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i></span></p><h2>An agent asks, you approve</h2><div class="cmds"><button class="cmd" type="button" data-copy="AGENT=$(relish token create --name burger-agent --agent --role deployer --namespaces default --ttl 1h)"><span class="p">$</span><code>AGENT=$(relish token create <span class="w">--name</span> <span class="w">burger-agent</span> <span class="w">--agent</span> <span class="w">--role</span> deployer <span class="w">--namespaces</span> default <span class="w">--ttl</span> 1h)</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish agent propose scale patty --replicas 2 --reason &quot;a double is plenty&quot; --token &quot;$AGENT&quot;"><span class="p">$</span><code>relish agent propose scale patty <span class="w">--replicas</span> 2 <span class="w">--reason</span> "a double is plenty" <span class="w">--token</span> "$AGENT"</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish proposal approve 1 --yes"><span class="p">$</span><code>relish proposal approve 1 <span class="w">--yes</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish undo 1 --yes"><span class="p">$</span><code>relish undo 1 <span class="w">--yes</span></code><span class="hint">copy</span></button></div><p>The agent's key can <b>propose, never change</b>. You approve it. You can undo it.</p><ul><li>Look for: nothing moves until you say yes.</li></ul></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">13 / 17</span></div><aside class="notes">This is the heart of the workshop. An AI agent gets its own key. With it, the agent can ask for a change but never make one. The proposal shows up as pending, in the terminal and in the dashboard. You approve it, the patty goes to two copies, and you can undo it. Every step lands in the audit log.</aside></section>
+<section class="slide L-step" aria-label="Slide 14 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 9 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i></span></p><h2>Connect a real AI</h2><div class="cmds"><button class="cmd" type="button" data-copy="claude mcp add reliaburger -- relish mcp"><span class="p">$</span><code>claude mcp add reliaburger <span class="w">--</span> relish mcp</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish fault partition lettuce --from counter --duration 2m --acknowledge"><span class="p">$</span><code>relish fault partition lettuce <span class="w">--from</span> counter <span class="w">--duration</span> 2m <span class="w">--acknowledge</span></code><span class="hint">copy</span></button></div><div class="cmds paste"><div class="title">Then ask Claude</div><button class="cmd" type="button" data-copy="The burger lost its lettuce. What happened?"><code>The burger lost its lettuce. What happened?</code><span class="hint">copy</span></button></div><p>Claude can <b>look at everything and change nothing</b>. It reads the cluster and explains.</p></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">14 / 17</span></div><aside class="notes">Now a real AI. The first line plugs Reliaburger into Claude Code. Break the lettuce again with the command from step 7, then ask in plain English. Claude talks to relish, relish talks to the cluster, and the key it uses can only read. It finds the fault and tells you what happened.</aside></section>
 <section class="slide L-step has-gravy" aria-label="Slide 15 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 10 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i></span></p><h2>The manual is in the box</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish manual"><span class="p">$</span><code>relish manual</code><span class="hint">copy</span></button></div><p>The whole manual, <b>inside the tool</b>, for the exact version you're running. Works offline.</p><ul><li>Look for: search. Try "fault".</li></ul><figure class="gravy gravy "><img src="../_shared/gravy/lantern.webp" alt="Gravy the capybara, lantern"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">15 / 17</span></div><aside class="notes">The whole manual lives inside the tool, for exactly the version you are running, and it works offline. No googling at 3 am.</aside></section>
-<section class="slide L-step has-gravy" aria-label="Slide 16 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 11 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span></p><h2>Clean up the crumbs</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish local destroy --yes"><span class="p">$</span><code>relish local destroy <span class="w">--yes</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="claude mcp remove reliaburger"><span class="p">$</span><code>claude mcp remove reliaburger</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="rm -rf burger"><span class="p">$</span><code>rm <span class="w">-rf</span> burger</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish uninstall"><span class="p">$</span><code>relish uninstall</code><span class="hint">copy</span></button></div><p>Machines gone, Claude unplugged, relish removed. <b>Your laptop is back where it started.</b></p><figure class="gravy gravy "><img src="../_shared/gravy/nudge.webp" alt="Gravy the capybara, nudge"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">16 / 17</span></div><aside class="notes">Clean up the crumbs. Destroy removes the three machines, the second line unplugs Claude, and uninstall removes relish. Your laptop is back where it started.</aside></section>
+<section class="slide L-step" aria-label="Slide 16 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Hands on</span></div><div class="body"><p class="kicker">Step 11 of 11<span class="pips" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span></p><h2>Clean up the crumbs</h2><div class="cmds"><button class="cmd" type="button" data-copy="relish local destroy --yes"><span class="p">$</span><code>relish local destroy <span class="w">--yes</span></code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="claude mcp remove reliaburger"><span class="p">$</span><code>claude mcp remove reliaburger</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="rm -rf burger"><span class="p">$</span><code>rm <span class="w">-rf</span> burger</code><span class="hint">copy</span></button><button class="cmd" type="button" data-copy="relish uninstall"><span class="p">$</span><code>relish uninstall</code><span class="hint">copy</span></button></div><p>Machines gone, Claude unplugged, relish removed. <b>Your laptop is back where it started.</b></p></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">16 / 17</span></div><aside class="notes">Clean up the crumbs. Destroy removes the three machines, the second line unplugs Claude, and uninstall removes relish. Your laptop is back where it started.</aside></section>
 <section class="slide L-outro has-gravy" aria-label="Slide 17 of 17"><div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span><span class="section">Your turn</span></div><div class="body"><p class="kicker">05 / Your turn</p><h2>Munch it. Break it. Tell us.</h2><div class="qrs"><div class="qr"><img  src="../_shared/assets/qr-feedback.png" alt="QR code for reliaburger.com/feedback"><div><h3>Feedback</h3><p>Two minutes. Read by Miko. <a href="https://reliaburger.com/feedback" target="_blank" rel="noopener">reliaburger.com/feedback</a></p></div></div><div class="qr"><img  src="../_shared/assets/qr-repo.png" alt="QR code for the Reliaburger repository on GitHub"><div><h3>Or send a pull request</h3><p>Small fixes, docs and tests go straight in. <a href="https://github.com/reliaburger/reliaburger" target="_blank" rel="noopener">github.com/<wbr>reliaburger/<wbr>reliaburger</a></p></div></div></div><figure class="gravy gravy wide"><img src="../_shared/gravy/asleep.webp" alt="Gravy the capybara, asleep"></figure></div><div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button><span class="foot">reliaburger.com · Zero to hero with Claude · 0.3.6 prototype</span></span><span class="num">17 / 17</span></div><aside class="notes">That's it. Reliaburger is young, and that is the exciting part: right now you can shape where it goes. Scan the left code and tell us what broke, what is missing and what confused you. It takes two minutes and Miko reads every one. Or skip the form: the right code is the repository. Small fixes, docs and tests can go straight to a pull request. Thank you.</aside></section>
 </main>
 <div class="progress"></div>
@@ -579,7 +583,7 @@ ol li::before { content: none; }
     var foot = room.bottom - parseFloat(pad.paddingBottom);
     var head = room.top + parseFloat(pad.paddingTop) / 2;
     return Array.prototype.some.call(body.querySelectorAll("*"), function (el) {
-      if (el.closest(".gravy, .hint")) return false;
+      if (el.closest(".gravy, .hint") || (el.matches("img.art") && getComputedStyle(el).position === "absolute")) return false;
       var r = el.getBoundingClientRect();
       return r.width && (r.top < head - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
     });
