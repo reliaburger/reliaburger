@@ -254,7 +254,7 @@ def steps_bar(value, meta):
     done = of + 1 if value == "feedback" else int(value.partition("/")[0])
     said = "Feedback" if value == "feedback" else f"Step {done} of {of}"
     bits = "".join(
-        f'<i class="{"on" if n < done else ""}{" new" if n == done - 1 else ""}"></i>' for n in range(of + ends))
+        f'<i class="{"on" if n < done else ""}{" new" if n == done - 1 else ""}"{shade(n, of) if ends else ""}></i>' for n in range(of + ends))
     tail = '<span class="tail" aria-hidden="true">+ feedback</span>' if ends and value != "feedback" else ""
     return f'<p class="steps"><span class="said">{said}</span><span class="pips" aria-hidden="true">{bits}</span>{tail}</p>'
 
@@ -272,15 +272,26 @@ def stamped(page):
 RECIPE = ["relish", "patty", "cheddar", "bacon", "lettuce", "sauce", "pickles", "onion", "patty", "mustard", "tomato"]
 
 
+# What colour a step's segment of the bar is: its ingredient's.
+COLOURS = {"relish": "#8a9a2b", "patty": "#5e3b2c", "cheddar": "#f2a81d", "bacon": "#b5452f", "lettuce": "#8cc152", "sauce": "#c0392b",
+           "pickles": "#6f8f2f", "onion": "#9b4f96", "mustard": "#e2b714", "tomato": "#e2452f", "lid": "#d9a55b"}
+
+
+def shade(n, steps):
+    """Step n's ingredient colour; the segment after the last step is the top bun."""
+    return f' style="--c:{COLOURS["lid" if n >= steps else RECIPE[n % len(RECIPE)]]}"'
+
+
 def tower(steps):
-    """The last slide of a demo: every step becomes an ingredient, feedback the last lettuce."""
+    """The last slide of a demo: every step becomes an ingredient, feedback the top bun."""
     def layer(kind, bit=""):
         name = kind.replace("filling ", "")
         face = f'<img class="face" src="../_shared/burger/{name}-face.webp" alt="">' if name == "patty" else ""
-        return f'<span class="layer {kind}"{bit}><img src="../_shared/burger/{name}.webp" alt="">{face}<i></i></span>'
+        tint = f' style="background:{COLOURS[name]}"' if name in COLOURS and bit else ""
+        return f'<span class="layer {kind}"{bit}><img src="../_shared/burger/{name}.webp" alt="">{face}<i{tint}></i></span>'
     filling = "".join(layer(f"filling {RECIPE[n % len(RECIPE)]}", f' data-bit="{n}"') for n in range(steps))
     return (f'<div class="tower" role="img" aria-label="A Reliaburger with {steps} layers, one for every step">'
-            f'{layer("base")}{filling}{layer("lettuce", f""" data-bit="{steps}" """.rstrip())}{layer("lid")}</div>')
+            f'{layer("base")}{filling}{layer("lid", f""" data-bit="{steps}" """.rstrip())}</div>')
 
 
 def slide(chunk, number, total, meta):
