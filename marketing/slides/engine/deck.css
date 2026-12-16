@@ -323,7 +323,7 @@ p, li { text-wrap: pretty; }
   .gravy, .slide:not(.L-step) .gravy { position: static; flex-direction: column; align-items: center; margin: .8em 0 0; flex: none; }
   .slide.has-gravy:not(.L-step):not(.L-calories) .body { padding-bottom: 0; }
   .slide:not(.L-step) .gravy .bubble { margin: 0 0 .5em; }
-  .gravy img, .gravy.small img, .gravy.wide img { height: 5.2em; }
+  .gravy img, .gravy.small img, .gravy.wide img { height: 7.4em; }
   .bubble { margin: 0 0 .5em; max-width: none; border-radius: .9em; }
   .bottom { margin-top: auto; }
   .bottom .foot { display: none; }
