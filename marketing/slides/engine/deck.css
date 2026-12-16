@@ -398,20 +398,28 @@ ol li { padding-left: .2em; }
 ol li::marker { color: var(--accent); font-weight: 650; }
 ol li::before { content: none; }
 
-/* The last slide of a demo: the step bar turns into a burger with one patty a
+/* The last slide of a demo: the step bar turns into a burger with one layer a
    step, on a plate the robot holds in from off the screen. deck.js flies the
    segments over; without motion (PDFs, reduced motion) the burger just stands. */
-.tower { position: absolute; left: 31%; bottom: 50%; width: 36%; margin-left: -18%; display: flex; flex-direction: column-reverse; align-items: center; transform-origin: 50% 100%; }
+.tower { position: absolute; left: 31%; bottom: 50%; width: 41%; margin-left: -20.5%; display: flex; flex-direction: column-reverse; align-items: center; transform-origin: 50% 100%; }
 .layer { position: relative; display: block; flex: none; width: 100%; }
 .slide .gravy .layer img { display: block; width: 100%; height: auto; filter: none; }
 .slide .gravy .layer .face { position: absolute; left: 0; top: 50%; transform: translateY(-50%) scaleY(.18); opacity: 0; }
 .layer i { position: absolute; inset: 0; background: var(--accent); border-radius: 2px; opacity: 0; }
-.layer.patty { margin-bottom: -2.5%; }
-.layer.base + .patty { margin-bottom: -5%; }
-.layer.patty:nth-child(4n) img:first-child { scale: -1 1; }
-.layer.lettuce { width: 108%; margin-bottom: -17%; }
+/* how far each ingredient sinks into the one under it */
+.layer.relish { width: 97%; margin-bottom: -12%; }
+.layer.patty { margin-bottom: -5%; }
+.layer.cheddar { width: 106%; margin-bottom: -25%; }
+.layer.bacon { width: 104%; margin-bottom: -9%; }
+.layer.lettuce { width: 108%; margin-bottom: -15%; }
 .slide .gravy .layer.lettuce img { height: 2em; }
-.layer.lid { margin-bottom: -15%; }
+.layer.sauce { width: 94%; margin-bottom: -12%; }
+.layer.pickles { margin-bottom: -8%; }
+.layer.onion { margin-bottom: -6%; }
+.layer.mustard { width: 92%; margin-bottom: -17%; }
+.layer.tomato { margin-bottom: -8%; }
+.layer.tomato + .lettuce { margin-bottom: -11%; }
+.layer.lid { margin-bottom: -10%; }
 .waiting .tower { visibility: hidden; }
 .eaten .pips, .eaten .tail { display: none; }
 .slide .gravy.plate { right: -5.7em; bottom: -.8em; width: 25.5em; }
