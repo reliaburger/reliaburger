@@ -1054,7 +1054,11 @@ reconcile asks again after programming what each failed caller is, as a
 drops a `Gone` caller, treats an `Attempt` without its namespace or `eth0` as
 `Pending`, and leaves an app instance's failures as they were. Here the text
 match on `tc`'s stderr is the only signal we have, but it's contained in one
-function, and only an attempt's failure can be softened by it.
+function, and only an attempt's failure can be softened by it. The 0.4.0
+gate's V02 soak found a second wording for the same race (#3002): when the
+attempt's veth goes while `tc` is talking to the kernel, `tc` says
+`RTNETLINK answers: No such device`, without naming a device. An attempt
+with that answer waits for the next tick too; an app instance still refuses.
 
 The first soak on the Mac Studio found the same race one step earlier
 (#1587). `run_in_instance_netns` checks that the namespace exists, then runs

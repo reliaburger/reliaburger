@@ -241,7 +241,7 @@ fn spawn_fake_agent(
                     let found = instances.iter().find(|candidate| {
                         candidate.app_name == app_name
                             && candidate.namespace == namespace
-                            && candidate.state == "ready"
+                            && candidate.has_live_process()
                             && wanted.as_deref().is_none_or(|id| candidate.id == id)
                     });
                     let _ = response.send(match found {
@@ -2100,6 +2100,106 @@ async fn exec_finds_an_instance_by_its_short_name_on_another_node() {
         ),
         "{:?}",
         missing.err()
+    );
+}
+
+/// #3001: a not-ready instance is kept up, withdrawn from traffic, so an
+/// operator can get in and fix it (#634). `relish exec` must find it: on
+/// the node it's connected to, and from a node that runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_reaches_a_not_ready_instance() {
+    let cluster = start_cluster(vec![
+        (
+            "node-1",
+            vec![instance("default__web-0", "web", "not-ready")],
+        ),
+        ("node-2", vec![]),
+    ])
+    .await;
+    for entry in [0, 1] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, entry),
+            "web",
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.node, "node-1", "entry node-{}", entry + 1);
+        assert_eq!(
+            target.instance,
+            "default__web-0",
+            "entry node-{}",
+            entry + 1
+        );
+        let output = target
+            .client
+            .exec_in(
+                "web",
+                "default",
+                &["true".to_string()],
+                Some(&target.instance),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.output, "node-1 default__web-0");
+    }
+}
+
+/// With no `--instance`, `relish exec` lands where the app is serving: a
+/// ready instance before a not-ready one, on the node and across nodes.
+/// An instance with no process to run in is never chosen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_prefers_a_ready_instance_and_never_picks_a_stopped_one() {
+    let cluster = start_cluster(vec![
+        (
+            "node-1",
+            vec![
+                instance("default__web-0", "web", "not-ready"),
+                instance("default__web-1", "web", "ready"),
+                instance("default__api-0", "api", "stopped"),
+            ],
+        ),
+        (
+            "node-2",
+            vec![instance("default__web-2", "web", "not-ready")],
+        ),
+        ("node-3", vec![instance("default__web-3", "web", "ready")]),
+        ("node-4", vec![]),
+    ])
+    .await;
+    let target = async |entry: usize| {
+        crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, entry),
+            "web",
+            "default",
+            None,
+        )
+        .await
+    };
+    let on_node_1 = target(0).await.unwrap();
+    assert_eq!(on_node_1.instance, "default__web-1");
+    // node-2 runs only a not-ready one, and is where relish is connected:
+    // that's the node the operator pointed at.
+    let on_node_2 = target(1).await.unwrap();
+    assert_eq!(on_node_2.instance, "default__web-2");
+    // From a node with none, the lowest-named node with a ready instance.
+    let elsewhere = target(3).await.unwrap();
+    assert_eq!(
+        (elsewhere.node.as_str(), elsewhere.instance.as_str()),
+        ("node-1", "default__web-1")
+    );
+    let stopped =
+        crate::relish::node_choice::exec_client(&operator_at(&cluster, 0), "api", "default", None)
+            .await;
+    assert!(
+        matches!(
+            &stopped,
+            Err(crate::relish::RelishError::ApiError { status: 404, .. })
+        ),
+        "{:?}",
+        stopped.err()
     );
 }
 

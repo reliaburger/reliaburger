@@ -114,6 +114,22 @@ impl InstanceStatus {
     pub fn is_ready(&self) -> bool {
         self.state == crate::bun::health::HealthPhase::Ready.word()
     }
+
+    /// Whether the instance's process is up, ready or not: what `relish
+    /// exec` can run in (#3001). A not-ready instance stays up, withdrawn
+    /// from traffic, so an operator can get in and fix it (#634).
+    /// `starting` is also the word for a process still being launched,
+    /// which the node then refuses; that window is brief.
+    pub fn has_live_process(&self) -> bool {
+        use crate::bun::health::HealthPhase;
+        [
+            HealthPhase::Starting,
+            HealthPhase::Ready,
+            HealthPhase::NotReady,
+        ]
+        .iter()
+        .any(|phase| self.state == phase.word())
+    }
 }
 
 /// One sidecar beside an instance, as `relish apps` lists it.
