@@ -405,6 +405,30 @@ fn a_delay_still_being_programmed_is_accepted_and_only_a_real_failure_refuses() 
     assert_eq!(delay_injection_outcome(&callers, &elsewhere), Ok(()));
 }
 
+/// The V02 soak's executor attempt retired while `tc` ran, and `tc` said
+/// `RTNETLINK answers: No such device`: the attempt's veth was deleted
+/// mid-program, the same race as `Cannot find device` (#1291, #1587). For
+/// an attempt that waits for the next tick; an app instance still refuses.
+#[test]
+fn an_attempt_whose_device_vanishes_mid_tc_waits_but_an_instance_refuses() {
+    use super::super::faults::{CallerNow, DelayFailure, delay_program_failure};
+    use crate::smoker::network::NetnsCommandError;
+    let no_such_device = NetnsCommandError::Failed {
+        instance: "default__executor-4a941173577e1f8ab33007e9028c37c2-6".to_string(),
+        program: "tc".to_string(),
+        stderr: "RTNETLINK answers: No such device\nWe have an error talking to the kernel"
+            .to_string(),
+    };
+    assert!(matches!(
+        delay_program_failure(CallerNow::Attempt, &no_such_device),
+        Some(DelayFailure::Pending(_))
+    ));
+    assert!(matches!(
+        delay_program_failure(CallerNow::Instance, &no_such_device),
+        Some(DelayFailure::Failed(_))
+    ));
+}
+
 /// A runc job attempt is a delay caller too (#704), and thousands of them
 /// start and finish an hour. One that finished while `tc` ran took its
 /// `eth0` with it, and that refused the operator's whole delay (#1291).
