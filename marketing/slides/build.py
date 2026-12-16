@@ -260,15 +260,19 @@ def stamped(page):
     return re.sub(r"\.\./_shared/([\w./-]+)", stamp, page)
 
 
+# The Reliaburger on the website's front page, from the bottom bun up.
+RECIPE = ["relish", "patty", "cheddar", "bacon", "lettuce", "sauce", "pickles", "onion", "patty", "mustard", "tomato"]
+
+
 def tower(steps):
-    """The last slide of a demo: every step becomes a patty, feedback the lettuce."""
+    """The last slide of a demo: every step becomes an ingredient, feedback the last lettuce."""
     def layer(kind, bit=""):
-        name = kind.split()[-1]
-        face = f'<img class="face" src="../_shared/burger/{name}-face.webp" alt="">' if "patty" in kind else ""
+        name = kind.replace("filling ", "")
+        face = f'<img class="face" src="../_shared/burger/{name}-face.webp" alt="">' if name == "patty" else ""
         return f'<span class="layer {kind}"{bit}><img src="../_shared/burger/{name}.webp" alt="">{face}<i></i></span>'
-    patties = "".join(layer("patty cheese" if n % 3 == 2 else "patty", f' data-bit="{n}"') for n in range(steps))
-    return (f'<div class="tower" style="--patties:{steps}" role="img" aria-label="A burger with {steps} patties, one for every step">'
-            f'{layer("base")}{patties}{layer("lettuce", f""" data-bit="{steps}" """.rstrip())}{layer("lid")}</div>')
+    filling = "".join(layer(f"filling {RECIPE[n % len(RECIPE)]}", f' data-bit="{n}"') for n in range(steps))
+    return (f'<div class="tower" role="img" aria-label="A Reliaburger with {steps} layers, one for every step">'
+            f'{layer("base")}{filling}{layer("lettuce", f""" data-bit="{steps}" """.rstrip())}{layer("lid")}</div>')
 
 
 def slide(chunk, number, total, meta):

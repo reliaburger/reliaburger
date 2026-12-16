@@ -115,7 +115,7 @@ A slide starts with its options, one per line, then its content:
 | `@section Hands on` | The label top right |
 | `@kicker 01 / What it is` | The small rust line above the heading |
 | `@step 3/11` | Instead of a kicker: "Step 3 of 11" and a segmented bar across the slide. The bar stands still; only the newest segment fills |
-| `@step feedback` | The last slide, with `@gravy`: the bar's last segment is the feedback. The segments then ride to the plate and become a burger, one patty per step, the feedback as lettuce. Use `@scrappy plate` with `@gravy-class plate`: an arm holds the plate in from off the screen. The codes in `:::qrs` get large there, so people can scan them from their seats |
+| `@step feedback` | The last slide, with `@gravy`: the bar's last segment is the feedback. The segments then ride to the plate and become a burger, one ingredient per step (`RECIPE` in `build.py`, the order of the burger on the front page), the feedback as the top lettuce. Use `@scrappy plate` with `@gravy-class plate`: an arm holds the plate in from off the screen. The codes in `:::qrs` get large there, so people can scan them from their seats |
 | `@dark` | Ink background |
 | `@gravy peek: Say "this computer".` | Gravy in that pose, with a speech bubble (the text is optional) |
 | `@scrappy serve: Order up.` | Scrappy the robot instead, same rules |
@@ -161,9 +161,9 @@ Slides swipe: left going forward, right going back, the heading first and the
 character last. Logo, bar and page number always hold still. When one of the two
 slides is dark the whole sheet moves behind them, and they change colour as its edge
 goes by. On the last slide the bar is a belt: the segments slide along their own line until
-they are above the plate, turn into patties there, flip once and drop straight down. With reduced motion, in print and after a
+they are above the plate, turn into ingredients there and drop straight down (the patties flip once). With reduced motion, in print and after a
 resize nothing moves, and the burger just stands there. The burger's pieces are in
-`burger/` (`base`, `patty`, `cheese`, `lettuce`, `lid`, and `patty-face` and `cheese-face`
+`burger/` (the two buns `base` and `lid`, one picture per ingredient, and `patty-face`
 seen from above), stacked by `.tower` in
 `engine/deck.css`.
 

@@ -47,7 +47,7 @@
   }
 
   // The end of a demo: every segment of the step bar rides to the plate and lands as a
-  // patty (the feedback one as the lettuce), then the bun drops on top.
+  // layer (the feedback one as the top lettuce), then the bun drops on top.
   function serve(slide) { // the finished burger, no show
     clearTimeout(burgerTimer);
     var tower = slide.querySelector(".tower");
@@ -56,8 +56,8 @@
     slide.classList.remove("waiting");
     slide.classList.add("eaten");
     slide.querySelectorAll(".pips i").forEach(function (bit) { bit.getAnimations().forEach(function (a) { a.cancel(); }); });
-    var patties = tower.querySelectorAll(".patty").length;
-    slide.querySelector(".said").textContent = patties + " steps, " + patties + " patties";
+    var layers = tower.querySelectorAll(".filling").length;
+    slide.querySelector(".said").textContent = layers + " steps, " + layers + " layers";
   }
   function cook(slide) {
     var tower = slide.querySelector(".tower");
@@ -74,7 +74,7 @@
       slide.classList.remove("waiting");
       if (upright.matches) slide.scrollTo({ top: slide.scrollHeight, behavior: "smooth" }); // a phone: the burger is below
       // The bar is a belt. Every segment slides along the bar's own line until it
-      // is right above the plate; there it turns into a patty, flips once and drops
+      // is right above the plate; there it turns into its ingredient (a patty flips once) and drops
       // straight down. Nothing crosses the words, and only one piece leaves at a time.
       var beat = 210, centre = to[0].left + to[0].width / 2, mid = function (r) { return r.left + r.width / 2; };
       var pace = from.length > 1 ? (mid(from[1]) - mid(from[0])) / beat : 1; // px a millisecond
