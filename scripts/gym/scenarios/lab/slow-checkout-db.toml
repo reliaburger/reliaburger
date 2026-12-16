@@ -2,7 +2,8 @@
 # Variant V3: db's active-query limit is the bottleneck; its queue grows
 # at peak. Fix that works: db to 2 replicas. More web replicas or a bigger
 # pool add waiters in front of the same db and make it worse, and db's CPU
-# is near its limit, so MAX_ACTIVE up doesn't help either.
+# tops out below the peak (about 182 rps), so MAX_ACTIVE up doesn't help
+# either.
 #
 # Design 2 of the agent benchmark (#1679), "slow under load", in
 # rb-wt/gym-chaos-design.md until it lands as a plan. Phase A builds V1
