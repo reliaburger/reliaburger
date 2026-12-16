@@ -67,22 +67,22 @@ Bring your Kubernetes YAML
 @layout scene
 @section Why not your own
 @kicker 03 / Should you build your own?
-@notes If you know Kubernetes well, you can do this: ten or eleven years of scars, one good prompt, and an AI writes you a container orchestrator this week. It will start containers, and the demo will look great. The question is what happens next. Upgrades, a split network, a full disk, a leaked key, at 3 am, in code nobody has read. Do you have the time? Do you need the complexity? Our opinion: use one that somebody already broke a thousand times. Miko has been on Kubernetes since version 1.0 in 2015, running platforms in fintech, and wrote PowerfulSeal and Goldpinger, two open-source tools for breaking and checking clusters. Reliaburger was made and tested with more than 500,000 dollars' worth of AI tokens (the team's own figure). It is still a prototype, and it says so. If you would enjoy building your own, you are exactly who we want in this kitchen.
+@notes If you know Kubernetes well, you can do this: ten or eleven years of scars, one good prompt, and an AI writes you a container orchestrator this week. It will start containers, and the demo will look great. The question is what happens next. Upgrades, a split network, a full disk, a leaked key, at 3 am, in code nobody has read. Do you have the time? Do you need the complexity? Our opinion: use one that somebody already broke a thousand times. Miko has been on Kubernetes since version 1.0 in 2015, running platforms in fintech. Reliaburger was made and tested with more than 100,000 dollars' worth of AI tokens (the team's own figure). It is still a prototype, and it says so. If you would enjoy building your own, you are exactly who we want in this kitchen.
 
-## You could prompt your own orchestrator. Please don't.
+## You could prompt your own orchestrator. But should you?
 
 With AI and your Kubernetes scars, it takes **one prompt**. Then it's yours: every upgrade, every bug, every 3 am.
 
-![A wrecked burger kitchen full of mismatched clay robots, patties and lettuce flying](assets/robot-chaos.webp)
+![Six mismatched robots in a pile-up, patties, lettuce and mustard flying](assets/robot-chaos.webp)
 
 :::cards
-^ Yours, by Friday
+^ Yours
 ### A hot mess that demos well
 It runs. Nobody has tried to break it yet.
 
 ^ Ours
-### A chef who has been burnt before
-On Kubernetes since day one. Fintech SRE. Solo dev behind **PowerfulSeal** and **Goldpinger**. **$500K+ of tokens** spent making and testing it.
+### Made by a chef who has been burnt before
+On Kubernetes since day one. Fintech SRE. **$100K+ tokens** spent making and testing it.
 :::
 ---
 @layout calories
@@ -137,7 +137,7 @@ On Kubernetes since day one. Fintech SRE. Solo dev behind **PowerfulSeal** and *
 
 ## Eleven steps. You, Claude and a burger.
 
-Marcos's demo from LLMday Montevideo, one command at a time.
+Marcos's demo from LLMday Montevideo, one command at a time. **Stuck for five minutes? Watch the screen and rejoin at the next step.**
 
 :::tags
 Apple-silicon Mac or Linux with KVM
@@ -176,7 +176,7 @@ relish verify
 
 One line installs it and builds the cluster. `verify` checks every machine runs the **real, signed release**.
 
-- Look for: three nodes, all verified.
+- Optional, if Claude did the job. Look for: three nodes, all verified.
 ---
 @layout step
 @section Hands on
@@ -315,6 +315,7 @@ relish manual
 The whole manual, **inside the tool**, for the exact version you're running. Works offline.
 
 - Look for: search. Try "fault".
+- Optional: skip it if time is short.
 ---
 @layout step
 @section Hands on
