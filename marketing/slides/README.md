@@ -155,6 +155,17 @@ QR page.
 House rules for a deck: few words, one idea a slide, every command explained
 in plain words next to it, numbers only with a source in the notes.
 
+## Text rules
+
+- No word alone on a line, and no sentence that opens at the end of a line. The
+  engine balances headings and paragraphs by itself (`text-wrap: balance`); if a
+  line still breaks badly, reword it rather than forcing a break.
+- A deck that is reused says nothing that belongs to one past event: no "the
+  demo from <conference>", no speaker of an earlier edition. The deck's own
+  header (title, footer, event) is the only place an event is named.
+- PDFs carry no soft shadows and no pieces that exist only for an animation:
+  phones and Preview draw the first as grey boxes and show the second.
+
 ## Gravy
 
 Slides swipe: left going forward, right going back, the heading first and the
