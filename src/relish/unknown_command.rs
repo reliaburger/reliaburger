@@ -59,6 +59,7 @@ pub const READ_ONLY_AGENT_COMMANDS: &[&str] = &[
     "context",
     "diagnose",
     "explain",
+    "fault",
     "guide",
     "help",
     "logs",

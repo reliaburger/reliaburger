@@ -77,6 +77,10 @@ pub enum CommandName {
     Explain,
     /// `relish agent timeline`.
     Timeline,
+    /// `relish agent fault list`.
+    #[serde(rename = "fault list")]
+    #[value(name = "fault-list")]
+    FaultList,
     /// `relish agent upgrade-check`.
     #[serde(rename = "upgrade-check")]
     UpgradeCheck,
@@ -194,6 +198,7 @@ impl CommandName {
             CommandName::Diagnose => "diagnose",
             CommandName::Explain => "explain",
             CommandName::Timeline => "timeline",
+            CommandName::FaultList => "fault list",
             CommandName::UpgradeCheck => "upgrade-check",
             CommandName::Verify => "verify",
             CommandName::Report => "report",
@@ -243,6 +248,7 @@ impl CommandName {
         CommandName::Diagnose,
         CommandName::Explain,
         CommandName::Timeline,
+        CommandName::FaultList,
         CommandName::UpgradeCheck,
         CommandName::Verify,
         CommandName::Report,

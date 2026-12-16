@@ -429,6 +429,52 @@ names the steps that failed, so a script or CI job can tell.
 Start small: one fault, one app, a hypothesis about what should happen. If
 the system surprises you, that's the experiment working.
 
+## Letting an agent run a game day
+
+An agent token can't inject a fault. It proposes changes, and a person
+approves them (see `working-with-an-ai-agent`). So for now an agent runs a
+game day on a token of yours made for nothing but chaos, and runs `relish
+fault` in a shell where you approve each command. Make it a Deployer, scope
+it to one namespace, and let it live a day:
+
+```sh
+relish token create --name chaos-shop --role deployer --namespaces shop --ttl-days 1
+```
+
+Then narrow it with a `[permission]` block (see `security`) to faults, logs
+and metrics, and apply the block with an admin token:
+
+```toml
+[namespace.shop]
+
+[permission.chaos-shop]
+actions = ["fault", "logs", "metrics"]
+apps = ["*"]
+namespaces = ["shop"]
+```
+
+That token can inject and clear workload faults on `shop`'s apps, and read
+their logs and metrics. Nothing else. It can't deploy, scale or exec, it
+can't touch another namespace, and node faults need Admin. Every rail above
+still holds: `--acknowledge`, the replica minimum, the `[testing]` grant and
+the expiry.
+
+At the end the agent checks it left nothing behind. `relish fault list`
+with that token shows only `shop`'s faults, on every node, and so does
+`relish agent fault list`, or the `fault_list` tool of `relish mcp`, with a
+read-only token scoped to `shop`. `relish fault clear --namespace shop`
+clears whatever's left.
+
+One thing to know before you hand it over: the faults are recorded under
+`chaos-shop`, which is a person's token. The audit log can't tell the
+agent's injections from yours. Keep the token short-lived, and revoke it
+when the game day is over. Revoking doesn't clear its faults, which run
+until they expire, so clear them first:
+
+```sh
+relish token revoke chaos-shop
+```
+
 ## Testing your agent on your cluster
 
 Before you let an AI agent near a cluster, you'll want to know two things:

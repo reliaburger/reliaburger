@@ -270,14 +270,16 @@ pub struct FaultLine {
     pub kind: String,
     /// What it targets, and the nodes it's on.
     pub target: String,
-    /// Every node the fault is on. One injection is one line however many
-    /// nodes hold a copy, and `relish fault clear ID` clears them all
+    /// Every node the fault is on; `relish fault clear ID` clears them all
     /// (#2876).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
     /// The target app's namespace; left out for a node fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// The one caller a delay or partition is limited to (`--from`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// Who injected it.
     pub injected_by: String,
     /// When it started, in Unix seconds.
@@ -345,23 +347,31 @@ impl FaultList {
             items: soonest
                 .into_iter()
                 .take(FAULTS_MAX)
-                .map(|fault| FaultLine {
-                    id: fault.id,
-                    kind: fault.fault_type.clone(),
-                    target: fault.target.clone(),
-                    nodes: fault.nodes.clone(),
-                    namespace: fault.namespace.clone(),
-                    injected_by: fault.injected_by.clone(),
-                    started_at: fault.started_at,
-                    duration_seconds: fault.duration_seconds,
-                    remaining_seconds: fault.remaining_seconds,
-                    reason: fault
-                        .reason
-                        .as_deref()
-                        .filter(|reason| !reason.is_empty())
-                        .map(|reason| Untrusted::new(Origin::FaultReason, [reason])),
-                })
+                .map(FaultLine::of)
                 .collect(),
+        }
+    }
+}
+
+impl FaultLine {
+    /// The line for one observed injection.
+    pub(crate) fn of(fault: &FaultObservation) -> Self {
+        FaultLine {
+            id: fault.id,
+            kind: fault.fault_type.clone(),
+            target: fault.target.clone(),
+            nodes: fault.nodes.clone(),
+            namespace: fault.namespace.clone(),
+            from: fault.source_app.clone(),
+            injected_by: fault.injected_by.clone(),
+            started_at: fault.started_at,
+            duration_seconds: fault.duration_seconds,
+            remaining_seconds: fault.remaining_seconds,
+            reason: fault
+                .reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| Untrusted::new(Origin::FaultReason, [reason])),
         }
     }
 }

@@ -24,6 +24,7 @@
         "diagnose",
         "explain",
         "timeline",
+        "fault_list",
         "report"
       ],
       "transport": "stdio"

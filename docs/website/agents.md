@@ -287,6 +287,7 @@ with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 | `relish agent diagnose` | Every finding with its evidence, read-only next steps, and pointers into the manual and the source |
 | `relish agent explain` | What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal |
 | `relish agent timeline` | What changed in a window: events, audit and deploys, newest first |
+| `relish agent fault list` | Every active fault you may see, on every node, soonest to expire first |
 | `relish agent upgrade-check` | Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown` |
 | `relish agent verify` | Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown` |
 | `relish agent report` | Draft a redacted bug report for a human to post. Never posts |
@@ -332,7 +333,7 @@ The rest of this chapter comes a section at a time, from `relish agent guide
 --section ID` or the name of a command it explains. Each line below is a
 section, with the commands it covers:
 
-- [Reading the cluster](#reading-the-cluster): `spec`, `context`, `diagnose`, `explain`, `timeline`
+- [Reading the cluster](#reading-the-cluster): `spec`, `context`, `diagnose`, `explain`, `timeline`, `fault`
 - [Taking turns: leases](#taking-turns-leases): `lease`
 - [Proposing a change](#proposing-a-change): `propose`, `proposals`, `withdraw`, `undo`
 - [Reading an app's logs](#reading-an-apps-logs): `logs`
@@ -432,6 +433,24 @@ relish agent spec payments --namespace shop
 
 Plain values show; secret ones (by name or shape) read `[redacted]`,
 listed in `data.redacted`.
+
+`fault list` is every Smoker fault you may see, on every node, soonest to
+expire first. `context` shows only ten of them:
+
+```sh
+relish agent fault list --namespace shop
+```
+
+Each fault has its `id`, `kind`, `target`, `nodes`, `namespace`, `from`
+(the one caller a delay or partition is limited to), `injected_by`,
+`started_at`, `duration_seconds`, `remaining_seconds`, and its `reason`
+inside `untrusted`. `active` counts them all, even when the budget cuts the
+list. `complete` is `false` when a node didn't answer, and a warning names
+it. A token scoped to a namespace sees only that namespace's faults and
+never a node fault, so it can check that a game day left nothing behind.
+`--namespace` and `--node` narrow the list; neither is a permission. It
+only reads: injecting and clearing are `relish fault`, for a person (see
+`chaos#letting-an-agent-run-a-game-day`).
 
 ## Taking turns: leases
 
@@ -1049,9 +1068,9 @@ never sees the new secret. Revoke it, and the next call makes another.
 
 Every `relish agent` command that only reads becomes a tool, named after it
 with `_` between the words: `version`, `source_version`, `source_grep`,
-`manual_search`, `logs`, `spec` and so on. A tool's arguments are the
-command's flags and positionals, by their long names with `_` (`max_bytes`,
-`ignore_case`), and its answer is the command's envelope, as text and as
+`manual_search`, `logs`, `spec`, `fault_list` and so on. A tool's arguments
+are the command's flags and positionals, by their long names with `_`
+(`max_bytes`, `ignore_case`), and its answer is the command's envelope, as text and as
 `structuredContent`. A failure comes back marked `isError`, with the envelope
 saying why. Each tool's output schema is the command's `relish agent schema`.
 To see the list without a client:

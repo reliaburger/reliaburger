@@ -425,9 +425,8 @@ pub struct GuideData {
 /// `relish agent guide`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub struct GuideArgs {
-    /// One section instead of the core: its id from the core's index
-    /// (`reading-the-cluster`), its heading, or a command it explains
-    /// (`report`).
+    /// One section instead of the core: its id, its heading, or a command
+    /// it explains (`report`).
     #[arg(long)]
     pub section: Option<String>,
 }
@@ -562,6 +561,7 @@ pub const COMMAND_SECTIONS: &[(&str, &str)] = &[
     ("diagnose", "reading-the-cluster"),
     ("explain", "reading-the-cluster"),
     ("timeline", "reading-the-cluster"),
+    ("fault", "reading-the-cluster"),
     ("upgrade-check", "before-an-upgrade"),
     ("verify", "is-this-the-release"),
     ("report", "drafting-a-bug-report"),

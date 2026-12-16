@@ -308,6 +308,7 @@ with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.</p
 <tr><td><code>relish agent diagnose</code></td><td>Every finding with its evidence, read-only next steps, and pointers into the manual and the source</td></tr>
 <tr><td><code>relish agent explain</code></td><td>What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal</td></tr>
 <tr><td><code>relish agent timeline</code></td><td>What changed in a window: events, audit and deploys, newest first</td></tr>
+<tr><td><code>relish agent fault list</code></td><td>Every active fault you may see, on every node, soonest to expire first</td></tr>
 <tr><td><code>relish agent upgrade-check</code></td><td>Whether the cluster can take the latest release: <code>ready</code>, <code>up_to_date</code>, <code>needs_fresh_cluster</code>, <code>blocked</code> or <code>unknown</code></td></tr>
 <tr><td><code>relish agent verify</code></td><td>Whether the cluster runs the published release, byte for byte: <code>verified</code>, <code>mismatch</code> or <code>unknown</code></td></tr>
 <tr><td><code>relish agent report</code></td><td>Draft a redacted bug report for a human to post. Never posts</td></tr>
@@ -346,7 +347,7 @@ command you need; each fits on its own:</p>
 <p>The rest of this chapter comes a section at a time, from <code>relish agent guide --section ID</code> or the name of a command it explains. Each line below is a
 section, with the commands it covers:</p>
 <ul>
-<li><a href="#reading-the-cluster">Reading the cluster</a>: <code>spec</code>, <code>context</code>, <code>diagnose</code>, <code>explain</code>, <code>timeline</code></li>
+<li><a href="#reading-the-cluster">Reading the cluster</a>: <code>spec</code>, <code>context</code>, <code>diagnose</code>, <code>explain</code>, <code>timeline</code>, <code>fault</code></li>
 <li><a href="#taking-turns-leases">Taking turns: leases</a>: <code>lease</code></li>
 <li><a href="#proposing-a-change">Proposing a change</a>: <code>propose</code>, <code>proposals</code>, <code>withdraw</code>, <code>undo</code></li>
 <li><a href="#reading-an-apps-logs">Reading an app's logs</a>: <code>logs</code></li>
@@ -429,6 +430,20 @@ read-only token too:</p>
 </code></pre>
 <p>Plain values show; secret ones (by name or shape) read <code>[redacted]</code>,
 listed in <code>data.redacted</code>.</p>
+<p><code>fault list</code> is every Smoker fault you may see, on every node, soonest to
+expire first. <code>context</code> shows only ten of them:</p>
+<pre><code class="language-sh">relish agent fault list --namespace shop
+</code></pre>
+<p>Each fault has its <code>id</code>, <code>kind</code>, <code>target</code>, <code>nodes</code>, <code>namespace</code>, <code>from</code>
+(the one caller a delay or partition is limited to), <code>injected_by</code>,
+<code>started_at</code>, <code>duration_seconds</code>, <code>remaining_seconds</code>, and its <code>reason</code>
+inside <code>untrusted</code>. <code>active</code> counts them all, even when the budget cuts the
+list. <code>complete</code> is <code>false</code> when a node didn't answer, and a warning names
+it. A token scoped to a namespace sees only that namespace's faults and
+never a node fault, so it can check that a game day left nothing behind.
+<code>--namespace</code> and <code>--node</code> narrow the list; neither is a permission. It
+only reads: injecting and clearing are <code>relish fault</code>, for a person (see
+<code>chaos#letting-an-agent-run-a-game-day</code>).</p>
 </section>
 <section class="agents-section" id="taking-turns-leases">
 <h2>Taking turns: leases <a class="permalink" href="#taking-turns-leases" aria-label="Link to this section">#</a></h2>
@@ -908,9 +923,9 @@ that a <code>relish-mcp-</code> token is about to expire. Don't rotate one: <cod
 never sees the new secret. Revoke it, and the next call makes another.</p>
 <p>Every <code>relish agent</code> command that only reads becomes a tool, named after it
 with <code>_</code> between the words: <code>version</code>, <code>source_version</code>, <code>source_grep</code>,
-<code>manual_search</code>, <code>logs</code>, <code>spec</code> and so on. A tool's arguments are the
-command's flags and positionals, by their long names with <code>_</code> (<code>max_bytes</code>,
-<code>ignore_case</code>), and its answer is the command's envelope, as text and as
+<code>manual_search</code>, <code>logs</code>, <code>spec</code>, <code>fault_list</code> and so on. A tool's arguments
+are the command's flags and positionals, by their long names with <code>_</code>
+(<code>max_bytes</code>, <code>ignore_case</code>), and its answer is the command's envelope, as text and as
 <code>structuredContent</code>. A failure comes back marked <code>isError</code>, with the envelope
 saying why. Each tool's output schema is the command's <code>relish agent schema</code>.
 To see the list without a client:</p>
