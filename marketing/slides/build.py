@@ -210,7 +210,8 @@ def container(name, arg, lines):
             image = next((l for l in part if l.strip().startswith("![")), None)
             rest = [l for l in part if l is not image]
             picture = blocks([image]).replace('class="art"', "") if image else ""
-            tiles.append(f'<div class="qr">{picture}<div>{blocks(rest)}</div></div>')
+            words = re.sub(r"(>[^<> ]+?/)(?=[^<> ]+</a>)", r"\1<wbr>", blocks(rest))  # long links break at the slash
+            tiles.append(f'<div class="qr">{picture}<div>{words}</div></div>')
         return '<div class="qrs">' + "".join(tiles) + "</div>"
     if name == "tags":
         return '<div class="tags">' + "".join(f"<span>{inline(l.strip())}</span>" for l in lines if l.strip()) + "</div>"
@@ -262,7 +263,9 @@ def stamped(page):
 def tower(steps):
     """The last slide of a demo: every step becomes a patty, feedback the lettuce."""
     def layer(kind, bit=""):
-        return f'<span class="layer {kind}"{bit}><img src="../_shared/burger/{kind.split()[-1]}.webp" alt=""><i></i></span>'
+        name = kind.split()[-1]
+        face = f'<img class="face" src="../_shared/burger/{name}-face.webp" alt="">' if "patty" in kind else ""
+        return f'<span class="layer {kind}"{bit}><img src="../_shared/burger/{name}.webp" alt="">{face}<i></i></span>'
     patties = "".join(layer("patty cheese" if n % 3 == 2 else "patty", f' data-bit="{n}"') for n in range(steps))
     return (f'<div class="tower" style="--patties:{steps}" role="img" aria-label="A burger with {steps} patties, one for every step">'
             f'{layer("base")}{patties}{layer("lettuce", f""" data-bit="{steps}" """.rstrip())}{layer("lid")}</div>')
