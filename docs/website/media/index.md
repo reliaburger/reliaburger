@@ -88,7 +88,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      Design talk · Miko Pawlikowski · 8 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-11-10-scrutiny-not-popularity/) [PDF - LAPTOP](https://reliaburger.com/assets/media/2026-11-10-scrutiny-not-popularity/2026-11-10-scrutiny-not-popularity.pdf) [PDF - PHONE](https://reliaburger.com/assets/media/2026-11-10-scrutiny-not-popularity/2026-11-10-scrutiny-not-popularity-split.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-11-10-scrutiny-not-popularity/2026-11-10-scrutiny-not-popularity.pdf)
 
 14.  7 November 2026
 
@@ -168,7 +168,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      SREday Warsaw · Anna Andriushchenko & Petras Bazdaras · 15 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-10-22-sreday-warsaw/) [PDF - LAPTOP](https://reliaburger.com/assets/media/2026-10-22-sreday-warsaw/2026-10-22-sreday-warsaw.pdf) [PDF - PHONE](https://reliaburger.com/assets/media/2026-10-22-sreday-warsaw/2026-10-22-sreday-warsaw-split.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-10-22-sreday-warsaw/2026-10-22-sreday-warsaw.pdf)
 
 26.  21 October 2026
 
@@ -202,7 +202,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      SREday London · Miko Pawlikowski · 38 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-09-24-sreday-london-keynote/) [PDF - LAPTOP](https://reliaburger.com/assets/media/2026-09-24-sreday-london-keynote/2026-09-24-sreday-london-keynote.pdf) [PDF - PHONE](https://reliaburger.com/assets/media/2026-09-24-sreday-london-keynote/2026-09-24-sreday-london-keynote-split.pdf) [VIDEO](https://youtu.be/Xyrp7GnXEWo)
+     [SLIDES](https://reliaburger.com/assets/media/2026-09-24-sreday-london-keynote/2026-09-24-sreday-london-keynote.pdf) [VIDEO](https://youtu.be/Xyrp7GnXEWo)
 
 ## Use them
 
