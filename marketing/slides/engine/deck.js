@@ -75,18 +75,15 @@
       if (upright.matches) slide.scrollTo({ top: slide.scrollHeight, behavior: "smooth" }); // a phone: the burger is below
       // The bar is a belt. Every segment slides along the bar's own line until it
       // is right above the plate; there it turns into its ingredient (a patty flips once) and drops
-      // straight down. Nothing crosses the words, and only one piece leaves at a time.
+      // straight down. Nothing crosses the words, and only one piece leaves at a time: the
+      // nearest to the plate first, whichever side it is on. No piece stays behind while
+      // pieces further from the plate fall.
       var beat = 210, centre = to[0].left + to[0].width / 2, mid = function (r) { return r.left + r.width / 2; };
       var pace = from.length > 1 ? (mid(from[1]) - mid(from[0])) / beat : 1; // px a millisecond
-      var last = from.length - 1, right = [], left = [];
-      for (var n = 0; n < last; n++) (mid(from[n]) > centre ? right : left).push(n);
-      var queue = right.concat(left.reverse()); // nearest first, from the right, then the belt from the left
-      var start = 420, gone = {}, clock = start;
       var off = function (n) { return Math.abs(mid(from[n]) - centre) / pace; };
-      right.forEach(function (n) { gone[n] = start + off(n); clock = gone[n]; });
-      var belt = right.length ? Math.max(start, clock + beat - off(left[0])) : start;
-      left.forEach(function (n) { gone[n] = belt + off(n); clock = gone[n]; });
-      gone[last] = clock + beat; // the feedback comes last, as the lettuce
+      var queue = from.map(function (box, n) { return n; }).sort(function (a, b) { return off(a) - off(b); }); // nearest the plate first, from either side
+      var start = 420, gone = {}, clock = start - beat;
+      queue.forEach(function (n) { gone[n] = clock = Math.max(start + off(n), clock + beat); });
       from.forEach(function (box, n) {
         var bit = bits[n], way = off(n), wait = gone[n] - way;
         bit.animate([{ transform: "none" }, { transform: "translateX(" + (centre - mid(box)) + "px)" }], { duration: Math.max(1, way), delay: wait, fill: "forwards" });
@@ -95,7 +92,7 @@
       layers.forEach(function (layer, i) {
         var end = to[i], bit = layer.getAttribute("data-bit");
         if (bit === null) { // the buns drop from above
-          var wait = i ? gone[last] + 420 : 0;
+          var wait = i ? clock + 420 : 0;
           layer.animate([
             { transform: "translateY(" + (room.top - end.bottom - 40) + "px)", easing: "cubic-bezier(.5,0,.9,.6)" },
             { transform: "none", offset: 0.62 },
@@ -106,7 +103,7 @@
           land = wait + 390;
           return;
         }
-        var n = +bit === last ? last : queue[+bit], box = from[n], at = gone[n];
+        var n = queue[+bit], box = from[n], at = gone[n];
         var drop = box.top + box.height / 2 - end.top - end.height / 2;
         var deep = box.top + box.height / 2 - to[0].top; // from the bar to the plate: the longest drop
         // The higher the pile, the shorter the drop and the smaller the flip.
