@@ -1176,7 +1176,9 @@ cluster restarted an instance, placed it or refused a deploy: the rule, the
 evidence and the code; `--placement APP` answers for every replica, placed or
 not), `spec` (an app's declared and running spec, every env value and secret
 redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
-events, the audit log and deploys, also `relish timeline` for people), `source`
+events, the audit log and deploys, also `relish timeline` for people), `fault list`
+(every Smoker fault the token may see, on every node, soonest to expire first,
+so an agent can check a game day left nothing behind), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary

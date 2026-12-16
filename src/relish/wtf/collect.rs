@@ -881,35 +881,40 @@ fn collect_faults(
     // One observation per injection, however many nodes hold a copy (#2876).
     builder.values = crate::smoker::types::group_injections(held)
         .into_iter()
-        .map(|fault| {
-            // A node fault has no service. A routed workload fault names
-            // its owner in `target_node`, but targets its service.
-            let node_fault = fault.target_service.is_empty();
-            let target = match &fault.target_node {
-                Some(target) if node_fault => format!("node {target}"),
-                _ => fault.target_service.clone(),
-            };
-            let target_app = (!node_fault).then(|| fault.target_service.clone());
-            FaultObservation {
-                id: fault.id,
-                fault_type: fault.fault_type.clone(),
-                target: format!("{target} (on {})", fault.nodes.join(", ")),
-                source_app: target_app
-                    .as_ref()
-                    .and_then(|_| source_app_of(&fault.fault_type)),
-                target_app,
-                namespace: fault.namespace.clone(),
-                injected_by: fault.injected_by.clone(),
-                remaining_seconds: fault.remaining_secs,
-                started_at: fault.started_at_unix_secs,
-                duration_seconds: fault.duration_secs,
-                reason: fault.reason.clone(),
-                node: fault.node.clone(),
-                nodes: fault.nodes.clone(),
-            }
-        })
+        .map(fault_observation)
         .collect();
     builder.finish(observed_at)
+}
+
+/// One injection, as `wtf` and `relish agent` describe it: its target with
+/// the nodes it's on, and the caller a network fault is limited to.
+/// `fault` is a row of a cluster-wide listing, one per injection (#2876).
+pub(crate) fn fault_observation(fault: crate::smoker::types::FaultSummary) -> FaultObservation {
+    // A node fault has no service. A routed workload fault names its owner
+    // in `target_node`, but targets its service.
+    let node_fault = fault.target_service.is_empty();
+    let target = match &fault.target_node {
+        Some(target) if node_fault => format!("node {target}"),
+        _ => fault.target_service.clone(),
+    };
+    let target_app = (!node_fault).then(|| fault.target_service.clone());
+    FaultObservation {
+        id: fault.id,
+        target: format!("{target} (on {})", fault.nodes.join(", ")),
+        source_app: target_app
+            .as_ref()
+            .and_then(|_| source_app_of(&fault.fault_type)),
+        fault_type: fault.fault_type,
+        target_app,
+        namespace: fault.namespace,
+        injected_by: fault.injected_by,
+        remaining_seconds: fault.remaining_secs,
+        started_at: fault.started_at_unix_secs,
+        duration_seconds: fault.duration_secs,
+        reason: fault.reason,
+        node: fault.node,
+        nodes: fault.nodes,
+    }
 }
 
 /// The caller a delay or partition is limited to (`--from`), read from

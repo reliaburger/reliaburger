@@ -812,6 +812,17 @@ it removed and their count. An unscoped token with no namespace still takes
 the old road, clearing every workload fault and recording
 `fault.cleared-all-workload`, so an operator's habits don't change.
 
+The same filter answers an agent. `relish agent fault list`, and the
+`fault_list` tool `relish mcp` derives from it, ask for the cluster-wide
+list and get exactly what the token may see, so an agent with a read-only
+token scoped to `payments` can do the team's last check for it. It can't do
+the rest of the game day yet: an agent token never injects, and the grant
+that would let it is planned for 0.4.1 (#2845). Until then the manual's
+recipe (`chaos#letting-an-agent-run-a-game-day`) is a person's Deployer
+token scoped to the namespace and narrowed by a `[permission]` block to
+`fault`, `logs` and `metrics`, with a person approving each command the
+agent runs. Chapter 19 has the command.
+
 ### One injection, one id
 
 The agent benchmark (#1679) found the next hole. Its "slow under load"

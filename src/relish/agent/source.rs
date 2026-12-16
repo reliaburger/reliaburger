@@ -57,8 +57,8 @@ pub enum SourceCommand {
     Tree {
         /// Only paths under this one, e.g. `src/relish`.
         prefix: Option<String>,
-        /// Roll up paths deeper than this many levels below the prefix, one
-        /// entry per directory.
+        /// Roll up paths deeper than this below the prefix, one entry per
+        /// directory.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         depth: Option<u32>,
     },
@@ -66,7 +66,7 @@ pub enum SourceCommand {
     Grep(GrepArgs),
     /// Print up to 400 numbered lines of one file: `path` or `path:from-to`.
     Show {
-        /// A repository-relative path, optionally with a line range, e.g.
+        /// A repository-relative path, optionally with a line range:
         /// `src/relish/client.rs:340-400`.
         target: String,
     },

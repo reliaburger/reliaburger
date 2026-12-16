@@ -20,6 +20,7 @@ pub mod budget;
 pub mod context;
 pub mod diagnose;
 pub mod envelope;
+pub mod fault;
 pub mod fit;
 pub mod guide;
 pub mod lease;
@@ -106,6 +107,8 @@ pub enum AgentCommand {
     Explain(why::ExplainArgs),
     /// What changed in a window: events, audit and deploys, newest first
     Timeline(timeline::TimelineArgs),
+    /// Every active fault you may see, on every node, soonest to expire first.
+    Fault(fault::FaultOptions),
     /// Whether the cluster can take the latest release: `ready`,
     /// `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`.
     UpgradeCheck(upgrade_check::UpgradeCheckArgs),
@@ -187,6 +190,7 @@ impl AgentCommand {
             | AgentCommand::Diagnose(_)
             | AgentCommand::Explain(_)
             | AgentCommand::Timeline(_)
+            | AgentCommand::Fault(_)
             | AgentCommand::UpgradeCheck(_)
             | AgentCommand::Verify(_)
             | AgentCommand::Report(_)
@@ -222,6 +226,7 @@ impl AgentCommand {
             AgentCommand::Diagnose(_) => CommandName::Diagnose,
             AgentCommand::Explain(_) => CommandName::Explain,
             AgentCommand::Timeline(_) => CommandName::Timeline,
+            AgentCommand::Fault(options) => options.command.name(),
             AgentCommand::UpgradeCheck(_) => CommandName::UpgradeCheck,
             AgentCommand::Verify(_) => CommandName::Verify,
             AgentCommand::Report(_) => CommandName::Report,
@@ -281,6 +286,7 @@ pub async fn run(options: &AgentOptions, rerun: &str) -> Rendered {
         AgentCommand::Diagnose(args) => diagnose::run_diagnose(args, max_bytes, rerun).await,
         AgentCommand::Explain(args) => why::run(args, max_bytes, rerun).await,
         AgentCommand::Timeline(args) => timeline::run(args, max_bytes, rerun).await,
+        AgentCommand::Fault(options) => fault::run(options, max_bytes, rerun).await,
         AgentCommand::UpgradeCheck(args) => upgrade_check::run(args, max_bytes, rerun).await,
         AgentCommand::Verify(args) => verify::run(args, max_bytes, rerun).await,
         AgentCommand::Report(args) => report::run(args, max_bytes, rerun).await,
@@ -389,6 +395,7 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::Diagnose => Some(schema_of::<diagnose::DiagnoseData>()),
         CommandName::Explain => Some(schema_of::<diagnose::ExplainData>()),
         CommandName::Timeline => Some(schema_of::<timeline::TimelineData>()),
+        CommandName::FaultList => Some(schema_of::<fault::FaultListData>()),
         CommandName::UpgradeCheck => Some(schema_of::<upgrade_check::UpgradeCheckData>()),
         CommandName::Verify => Some(schema_of::<verify::VerifyData>()),
         CommandName::Report => Some(schema_of::<report::ReportData>()),
@@ -461,8 +468,8 @@ pub fn invoked(args: &[String]) -> bool {
 }
 
 /// The command `args` named after `agent`, or [`CommandName::Agent`] when
-/// they named none it knows. `source`, `manual` and `patch` take the word
-/// after them too, as in `source grep`.
+/// they named none it knows. `source`, `manual`, `patch` and `fault` take
+/// the word after them too, as in `source grep`.
 pub fn command_named(args: &[String]) -> CommandName {
     let mut words = args
         .iter()
@@ -470,7 +477,7 @@ pub fn command_named(args: &[String]) -> CommandName {
         .skip(1)
         .filter(|arg| !arg.starts_with('-'));
     let name = match words.next().map(String::as_str) {
-        Some(family @ ("source" | "manual" | "patch")) => match words.next() {
+        Some(family @ ("source" | "manual" | "patch" | "fault")) => match words.next() {
             Some(word) => format!("{family}-{word}"),
             None => return CommandName::Agent,
         },
@@ -731,15 +738,16 @@ mod tests {
         // leases and proposals met on the train, and 192 KiB when #2837's
         // `spec` met the train's `exec` and the fault findings (#2843).
         // `relish.agent/v2` (#2829) took it from 198,769 bytes to 186,635,
-        // back under 192 KiB.
+        // back under 192 KiB. `fault list` (#2846) took it to 198,710
+        // bytes, so the bounded call is 200 KiB.
         let rendered = run(
-            &parse("agent schema --max-bytes 196608").unwrap(),
+            &parse("agent schema --max-bytes 204800").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 192 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 200 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()
@@ -765,6 +773,7 @@ mod tests {
                 "diagnose",
                 "explain",
                 "timeline",
+                "fault list",
                 "upgrade-check",
                 "verify",
                 "report",

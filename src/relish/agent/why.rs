@@ -62,8 +62,7 @@ pub struct ExplainArgs {
     /// Why deploys of this app were refused.
     #[arg(long, value_name = "APP", conflicts_with = "rules")]
     pub refusal: Option<String>,
-    /// Every decision rule: meaning, evidence and where it's decided. Reads
-    /// only this binary.
+    /// Every decision rule: meaning, evidence and where it's decided.
     #[arg(long)]
     pub rules: bool,
     /// The namespace of the instance or app.

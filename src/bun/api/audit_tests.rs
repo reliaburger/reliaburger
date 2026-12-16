@@ -526,6 +526,75 @@ async fn a_scoped_token_lists_only_its_own_faults_across_the_cluster() {
     shutdown.cancel();
 }
 
+/// `relish agent fault list`, the `fault_list` MCP tool, run with an
+/// agent's read-only token scoped to `team-a`, sees `team-a`'s faults and
+/// not `team-b`'s (#2846). The filter is the API's (#2844); this holds the
+/// agent command to it over real HTTP.
+#[tokio::test]
+async fn the_agent_fault_list_shows_a_scoped_agent_only_its_namespaces_faults() {
+    let (mut agent, agent_key) = named_user_token("holmes", ApiRole::ReadOnly);
+    agent.kind = crate::sesame::types::TokenKind::Agent;
+    agent.scope.namespaces = Some(vec!["team-a".into()]);
+    let (admin, admin_key) = named_user_token("root", ApiRole::Admin);
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![admin, agent],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        None,
+    )
+    .await;
+    for (service, namespace) in [("web", "team-a"), ("api", "team-a"), ("web", "team-b")] {
+        let body = dns_fault_in(service, namespace);
+        let (status, reply) = call(&app, "POST", "/v1/fault", &admin_key, &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { serving.cancelled().await })
+        .await
+        .ok();
+    });
+    let client = crate::relish::client::BunClient::new(&url).with_token(&agent_key);
+    let build = crate::relish::agent::BuildInfo {
+        version: "0.4.0".to_string(),
+        commit: None,
+        dirty: None,
+        source_digest: None,
+    };
+    let rendered = crate::relish::agent::fault::run_with(
+        &Default::default(),
+        &client,
+        build,
+        crate::relish::agent::DEFAULT_MAX_BYTES,
+        "relish agent fault list",
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&rendered.json).unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    let mut targets: Vec<String> = value["data"]["faults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fault| {
+            let target = fault["target"].as_str().unwrap();
+            let service = target.split(" (on ").next().unwrap();
+            format!("{service}@{}", fault["namespace"].as_str().unwrap())
+        })
+        .collect();
+    targets.sort();
+    assert_eq!(targets, ["api@team-a", "web@team-a"], "{value}");
+    assert_eq!(value["data"]["active"], 2);
+    shutdown.cancel();
+}
+
 /// A scoped clear that names no service reverses every fault in the
 /// token's scope, leaves the other tenant's alone, and is audited with the
 /// ids it cleared.

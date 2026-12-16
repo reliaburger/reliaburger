@@ -11479,6 +11479,144 @@ behind them (where the token comes from, and the cluster's word on it) go
 into `answer` as a small `Copy` struct, so the tests can hand in any
 combination without a cluster.
 
+## Every fault, for a game day
+
+The benchmark's chaos scenarios (#1679) have an agent run a game day: slow
+an app down, watch what happens, and leave nothing behind. That last part
+is a read, and the agent had nowhere to read it. `context` lists the ten
+faults that expire soonest, which is right for "why is this slow?" and
+wrong for "did I clean up?". `relish fault list` has them all, but it isn't
+a `relish agent` command, so it has no envelope, no budget and no tool.
+
+`relish agent fault list` is that command (#2846). It reads `GET
+/v1/fault?cluster=true`, the list `relish fault list` prints, so it needs
+nothing new from the nodes. The node that answers filters the list to the
+token's scope (#2844, chapter 8), so an agent with a read-only token scoped
+to `shop` sees `shop`'s faults and never a node fault. `--namespace` and
+`--node` narrow the answer further, after the cluster has filtered it.
+They're conveniences, not permissions, and the module's own comment says
+so, because the next person to read it will wonder.
+
+It became a tool without a line in `relish mcp`. The tool list is derived
+from the `relish agent` command tree (see "Tools for any agent" above), so a
+new read-only leaf with a `data` schema is a tool the moment it merges, and
+the `tools/list` snapshot is where a reviewer sees `fault_list` arrive. Its
+answer carries a fault's `reason`, someone's own words, inside `untrusted`,
+so `--no-logs` drops the tool along with `logs`: the rule is "can this
+answer carry text we didn't write?", and here it can.
+
+There was already a fault row for agents, `context`'s `FaultLine`, and the
+list reuses it rather than growing a second one that would drift. Two
+helpers moved to make that work. The code that turns a node's fault into
+`wtf`'s `FaultObservation` was a closure inside `collect_faults`; it's a
+function now, `fault_observation`, which both callers share. And the
+closure that turned an observation into a `FaultLine` became a method on
+the struct:
+
+```rust
+impl FaultLine {
+    /// The line for one observed injection.
+    pub(crate) fn of(fault: &FaultObservation) -> Self {
+        FaultLine {
+            id: fault.id,
+            kind: fault.fault_type.clone(),
+            from: fault.source_app.clone(),
+            // ...
+        }
+    }
+}
+```
+
+An `impl` block attaches functions to a type the way a Go method set does,
+and a function in it with no `self` parameter is an associated function,
+called as `FaultLine::of(&fault)`, like a static method in Java. That also
+means it can be passed by name: `.map(FaultLine::of)` reads better than a
+closure that only forwards its argument. `pub(crate)` makes it visible to
+the whole crate and nothing outside it, which is the right size for a
+helper two modules share. The row gained `from`, the one caller a delay or
+partition is limited to, so `context` shows it too.
+
+The command has one subcommand today, and `run` takes it apart like this:
+
+```rust
+let FaultCommand::List(args) = &options.command;
+```
+
+That's a `let` with a pattern, and it compiles only because the pattern
+can't fail: `FaultCommand` has exactly one variant. Add `inject` and the
+compiler refuses this line until it's a `match` that handles both, which
+is the reminder we want when 0.4.1 adds one.
+
+What goes in the answer is the whole list, soonest to expire first, held
+to the budget like every answer. `active` counts every match before the
+budget cuts anything, so a cut list still says how many there are. A node
+that didn't answer makes `complete` false and adds a warning naming it,
+because "no faults" from a cluster with a node missing is exactly the
+wrong thing for an agent checking its own cleanup to believe.
+
+Two things the plan listed aren't there. A fault doesn't say whether a
+person or an agent injected it: no agent can inject yet, the fault record
+doesn't store a token's kind, and a field that always said `person` would
+be a promise the code can't keep yet. It arrives with the grant. And
+there's no inject or clear tool. Those need the agent fault grant, its
+rails and `relish mcp --chaos`, all planned for 0.4.1, because a fault
+changes a workload, which `--propose` promises its tools never do.
+
+Until then the manual has a recipe for an agent's game day, from the
+benchmark's design: a person's token made only for chaos. It's a Deployer
+scoped to one namespace, with a `[permission]` block granting `fault`,
+`logs` and `metrics`, and the agent runs `relish fault` in a shell where a
+person approves each command. It works today, and it says plainly what it
+can't do: the audit log records those faults as the token's, a person's.
+
+### The bytes
+
+Every tool in the default set costs a model bytes on every turn, so a new
+one has to fit under `MODEL_FACING_CEILING`, 10 KiB. Before
+`fault_list`, the fifteen tools a model reads came to 10,207 bytes, 33
+under. `fault_list` adds 437: its name, its one-line description and three
+arguments, `namespace`, `node` and `max_bytes`. The plan said what to do
+then: trim other descriptions first, and raise the ceiling only if a trim
+would hurt a tool.
+
+We trimmed four argument descriptions that said something the model already
+had elsewhere. `logs`'s `line_bytes` no longer says a cut line ends in
+`…[cut]`, which its output schema says. `explain`'s `rules` no longer says
+it reads only the binary, which the manual says. `source tree`'s `depth` and
+`manual show`'s `target` lost words, not meaning. (Review put back two
+more we'd cut, `guide`'s example section id and `source show`'s
+"repository-relative", which a model does use.) That took the fifteen to
+10,097 bytes, and with `fault_list` the list is 10,534, still 294 over. What's left to cut tells a
+model how to call a tool: `timeline`'s hint to set `until` to the failure's
+time, `source grep`'s glob rules, `report`'s evidence kinds. Each of those
+was put there because a benchmark run got it wrong. So the ceiling went to
+10.5 KiB, with the measurements in the comment above it, the way the
+`tools/list` ceiling has always moved.
+
+That one moved too. The whole `tools/list` answer, output schemas included,
+went from about 98.5 KB to 103,337 bytes, so its ceiling is 101 KiB. Most of
+the 4.3 KiB is the fault row and the `untrusted` wrapper, which every tool
+that can quote outside text carries in its output schema. A client reads
+that once per session; a model mostly doesn't. The test that holds the tool
+count to fifteen, because MCP clients slow down past about that many, now
+says sixteen and why. Whole, `relish agent schema` grew to 198,710 bytes,
+so its test's bounded call is 200 KiB.
+
+### The tests
+
+`src/relish/agent/fault.rs` checks the list with a fixture of four faults
+across three nodes and two namespaces: soonest first, the filters on their
+own and together, a node fault left out of a namespace's list, a reason
+wrapped as `fault_reason`, a node that didn't answer, and a list of 200
+cut to the budget with `active` still 200. The test that matters most lives
+on the other side, in `src/bun/api/audit_tests.rs`, for the reason the
+`relish mcp` token bug above taught: it serves the real router on a
+loopback port, injects faults into two namespaces with an admin token, and
+runs the agent command with an agent's read-only token scoped to one of
+them. It sees that namespace's two faults and not the third. The MCP tests
+check that `fault_list` is in the default set, read-only, dropped by
+`--no-logs`, and that the tool list still fits its ceilings.
+
 ## Deciding in the browser
 
 `relish proposal approve 17` works, but the person being asked is often

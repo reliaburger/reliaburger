@@ -11,8 +11,8 @@ mod diagnose;
 pub mod findings;
 mod model;
 
-pub(crate) use collect::node_client;
 pub use collect::{collect, collect_with_latency};
+pub(crate) use collect::{fault_observation, node_client};
 pub use diagnose::{AppLatency, app_latencies, check_environment, check_latency, diagnose};
 pub use model::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation, CauseRelation,

@@ -439,10 +439,12 @@ fn every_real_tool_is_read_only_closed_world_and_not_excluded() {
         );
         assert_eq!(annotations.open_world_hint, Some(false), "{}", spec.command);
     }
-    // `report` (#2794) is the fifteenth.
+    // `report` (#2794) is the fifteenth, and `fault_list` (#2846) the
+    // sixteenth: an agent running a game day needs the whole list to check
+    // it left nothing behind, and no tool here is one it could do without.
     assert!(
-        tools.len() <= 15,
-        "MCP clients slow down past about 15 tools"
+        tools.len() <= 16,
+        "MCP clients slow down past about 15 tools; 16 is the deliberate ceiling"
     );
 }
 
@@ -525,7 +527,12 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 /// 15 back under 10 KiB: `max_bytes` described once in the instructions,
 /// `schema` no longer a tool and shorter descriptions. A new tool or a
 /// longer description has to fit under this, or raise it deliberately.
-const MODEL_FACING_CEILING: usize = 10 * 1024;
+/// Raised to 10.5 KiB for `fault_list` (#2846), 437 bytes with its
+/// `namespace` and `node` filters: the list was 10,207 bytes without it,
+/// trimming four argument descriptions that repeated their output schema
+/// or the manual took it to 10,097, and the 10,534 with it needed cuts to
+/// descriptions that tell a model how to call a tool.
+const MODEL_FACING_CEILING: usize = 10 * 1024 + 512;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
@@ -542,8 +549,11 @@ const MODEL_FACING_CEILING: usize = 10 * 1024;
 /// once instead of per variant. Raised to 97 KiB for `context`'s `latency`
 /// section (#2849), request rate beside p50 and p99 per app: 98,465 bytes,
 /// most of it the schema of a `Section` of a new item type, with its
-/// descriptions already cut to a line each.
-const TOOLS_LIST_CEILING: usize = 97 * 1024;
+/// descriptions already cut to a line each. Raised to 101 KiB for
+/// `fault_list` (#2846): 103,337 bytes, about 4.3 KiB of it the new tool's
+/// output schema, most of that the fault row and the `untrusted` wrapper
+/// every tool that quotes outside text carries.
+const TOOLS_LIST_CEILING: usize = 101 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
@@ -658,6 +668,52 @@ fn the_spec_tool_is_offered_read_only() {
     assert!(
         !names(&tools).contains(&"schema".to_string()),
         "tools/list already holds every schema"
+    );
+}
+
+/// #2846: an agent running a game day reads every fault it may see, so it
+/// can check it left nothing behind. The tool only reads; a fault's reason
+/// is someone's own words, so `--no-logs` drops it, and `--namespace` pins
+/// its namespace like every other tool's.
+#[test]
+fn the_fault_list_tool_is_offered_read_only() {
+    let tools = real_tools();
+    let fault_list = find(&tools, "fault_list");
+    assert_eq!(fault_list.command, "fault list");
+    assert_eq!(fault_list.toolset, "fault");
+    let annotations = fault_list.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert_eq!(annotations.destructive_hint, Some(false));
+    assert!(fault_list.returns_workload_text);
+    let schema = Value::Object((*fault_list.tool.input_schema).clone());
+    let properties = schema["properties"].as_object().unwrap();
+    let mut arguments: Vec<&str> = properties.keys().map(String::as_str).collect();
+    arguments.sort();
+    assert_eq!(arguments, ["max_bytes", "namespace", "node"]);
+    assert!(schema.get("required").is_none(), "{schema}");
+
+    let no_logs = Server::new(&Selection {
+        no_logs: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    assert!(
+        !no_logs.tools().iter().any(|tool| tool.name == "fault_list"),
+        "a fault's reason is text we didn't write"
+    );
+    let pinned = Server::new(&Selection {
+        namespace: Some("shop".to_string()),
+        ..Selection::default()
+    })
+    .unwrap();
+    let tool = pinned
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name == "fault_list")
+        .unwrap();
+    assert!(
+        tool.input_schema["properties"].get("namespace").is_none(),
+        "--namespace fixes it"
     );
 }
 
