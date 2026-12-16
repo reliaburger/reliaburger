@@ -205,6 +205,10 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 .gravy.small img { height: 9.4em; }
 .gravy.wide img { height: 9.4em; }
 .gravy.scrappy img { height: 15.6em; }
+/* The Kubernetes captain pats Gravy: a big picture, the words beside it */
+.gravy.captain { bottom: 50%; transform: translateY(50%); }
+.gravy.captain img { height: 25em; }
+.slide.has-gravy:has(.gravy.captain) .body { padding-right: 28em; }
 .bubble { pointer-events: auto; max-width: 15em; margin: 0 1.6em .55em 0; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: .9em .9em .2em .9em; padding: .5em .8em; font-size: calc(.62em * var(--text)); line-height: 1.35; opacity: 0; transform: translateY(.4em) scale(.96); transform-origin: 100% 100%; transition: opacity .25s, transform .25s; }
 .slide.current .bubble { opacity: 1; transform: none; }
 .gravy:hover .bubble { border-color: var(--accent); color: var(--accent); transition-delay: 0s; }
@@ -345,6 +349,15 @@ td { text-wrap: balance; }
 .split .slide.has-gravy:not(.L-calories):not(:has(.cards)) .body { padding-bottom: 8em; justify-content: flex-start; }
 .split .slide.has-gravy:has(.gravy.wide):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 11em; }
 
+.split .gravy.captain { bottom: -.3em; transform: none; }
+.split .gravy.captain img { height: 18em; }
+.split .slide:has(.gravy.captain) .body { padding-top: .5em; }
+.split .slide:has(.gravy.captain) .kicker { margin-bottom: .9em; }
+.split .slide:has(.gravy.captain) h2 { margin-bottom: .3em; }
+.split .slide:has(.gravy.captain) .tags { margin-top: .6em; }
+.split .slide.L-statement:has(.gravy.captain) .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); }
+.split .slide.has-gravy:has(.gravy.captain):not(.L-calories):not(:has(.cards)) .body { padding-right: 0; padding-bottom: 1em; }
+
 /* deck.js measures every slide and shrinks the ones that are too full */
 .fitting .body, .fitting .body * { animation: none !important; transition: none !important; }
 .fitting .bubble { transform: none !important; transition: none !important; }
@@ -434,6 +447,9 @@ ol li::before { content: none; }
   .gravy img, .gravy.small img, .gravy.wide img { height: 7.4em; }
   .slide:not(.L-step) .gravy:has(.tower) { position: relative; align-self: center; margin-top: 15.2em; }
   .tower { width: 6.4em; margin-left: -3.2em; }
+  .slide.has-gravy:has(.gravy.captain) .body { padding-right: 0; }
+  .slide:not(.L-step) .gravy.captain { transform: none; }
+  .gravy.captain img { height: 17em; }
   .bubble { margin: 0 0 .5em; max-width: none; border-radius: .9em; }
   .bottom { margin-top: auto; }
   .bottom .foot { display: none; }
