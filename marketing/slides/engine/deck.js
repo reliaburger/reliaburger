@@ -11,17 +11,109 @@
   var current = 0;
   var toastTimer;
 
+  // Slides swipe: forward, the old one leaves to the left and the new one comes
+  // from the right; back is the mirror image. A second click in the middle of
+  // it finishes the first at once. The movement itself is in deck.css.
+  var still = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var swipeTimer, burgerTimer;
+  function settle() {
+    clearTimeout(swipeTimer);
+    deck.classList.remove("swipe", "sheet", "backward");
+    slides.forEach(function (slide) { slide.classList.remove("leaving"); });
+  }
   function show(n, keepHash) {
+    var before = current;
+    settle(); serve(slides[before]);
     current = Math.max(0, Math.min(slides.length - 1, n));
+    var moves = current !== before && !still.matches;
+    var old = slides[before], fresh = slides[current];
     slides.forEach(function (slide, i) {
       slide.classList.toggle("current", i === current);
-      slide.classList.toggle("enter", i === current); // blocks step in once, never again on a resize
       slide.setAttribute("aria-hidden", i === current ? "false" : "true");
     });
+    if (moves) {
+      deck.style.setProperty("--way", current > before ? 1 : -1);
+      void deck.offsetWidth; // so the same animation can run twice in a row
+      old.classList.add("leaving");
+      deck.classList.toggle("backward", current < before);
+      deck.classList.toggle("sheet", old.classList.contains("dark") !== fresh.classList.contains("dark"));
+      deck.classList.add("swipe");
+      if (current > before) cook(fresh);
+      swipeTimer = setTimeout(settle, 1100);
+    }
     progress.style.width = ((current + 1) / slides.length * 100) + "%";
     slides[current].scrollTop = 0;
     if (!keepHash) history.replaceState(null, "", "#" + (current + 1));
   }
+
+  // The end of a demo: every segment of the step bar flies off and lands as a
+  // patty (the feedback one as the lettuce), then the bun drops on top.
+  function serve(slide) { // the finished burger, no show
+    clearTimeout(burgerTimer);
+    var tower = slide.querySelector(".tower");
+    if (!tower) return;
+    tower.getAnimations({ subtree: true }).forEach(function (a) { a.cancel(); });
+    slide.classList.remove("waiting");
+    slide.classList.add("eaten");
+    slide.querySelectorAll(".pips i").forEach(function (bit) { bit.style.visibility = ""; });
+    var patties = tower.querySelectorAll(".patty").length;
+    slide.querySelector(".said").textContent = patties + " steps, " + patties + " patties";
+  }
+  function cook(slide) {
+    var tower = slide.querySelector(".tower");
+    if (!tower || !tower.animate) return;
+    slide.classList.remove("eaten");
+    slide.classList.add("waiting");
+    slide.querySelector(".said").textContent = "Feedback";
+    burgerTimer = setTimeout(function () {
+      var bits = slide.querySelectorAll(".pips i");
+      var from = Array.prototype.map.call(bits, function (bit) { return bit.getBoundingClientRect(); });
+      var layers = Array.prototype.slice.call(tower.children);
+      var to = layers.map(function (layer) { return layer.getBoundingClientRect(); });
+      var room = slide.getBoundingClientRect(), land = 0;
+      slide.classList.remove("waiting");
+      bits.forEach(function (bit) { bit.style.visibility = "hidden"; });
+      if (upright.matches) slide.scrollTo({ top: slide.scrollHeight, behavior: "smooth" }); // a phone: the burger is below
+      layers.forEach(function (layer, i) {
+        var end = to[i], wait = 260 + i * 105, bit = layer.getAttribute("data-bit");
+        if (bit === null) { // the buns drop from above
+          if (i) wait += 260;
+          var drop = room.top - end.bottom - 20;
+          layer.animate([
+            { transform: "translateY(" + drop + "px)", easing: "cubic-bezier(.5,0,.9,.6)" },
+            { transform: "none", offset: 0.62 },
+            { transform: "scale(1.1,.72)", offset: 0.74 },
+            { transform: "scale(.97,1.08)", offset: 0.87 },
+            { transform: "none" }
+          ], { duration: 620, delay: i ? wait : 0, fill: "backwards" });
+          land = wait + 390;
+          return;
+        }
+        var start = from[+bit];
+        var x = start.left + start.width / 2 - end.left - end.width / 2;
+        var y = start.top + start.height / 2 - end.top - end.height / 2;
+        var thin = "scale(" + start.width / end.width + "," + start.height / end.height + ")";
+        var arc = Math.min(0, y) * 0.45 - room.height * 0.05;
+        layer.animate([
+          { transform: "translate(" + x + "px," + y + "px) " + thin, easing: "cubic-bezier(.4,0,.8,.7)" },
+          { transform: "translate(" + x * 0.45 + "px," + (y * 0.55 + arc * 0.5) + "px) rotate(" + (i % 2 ? 170 : -170) + "deg) scale(.8)", offset: 0.45, easing: "cubic-bezier(.3,.2,.7,1)" },
+          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg)", offset: 0.78 },
+          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg) scale(1.1,.7)", offset: 0.87 },
+          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg)" }
+        ], { duration: 760, delay: wait, fill: "backwards" });
+        layer.lastElementChild.animate([{ opacity: 1 }, { opacity: 1, offset: 0.12 }, { opacity: 0, offset: 0.42 }, { opacity: 0 }],
+          { duration: 760, delay: wait, fill: "backwards" });
+      });
+      tower.animate([ // the bun lands: the whole thing sags and sways, and holds
+        { transform: "none" }, { transform: "scale(1.05,.9)", offset: 0.14 }, { transform: "scale(.98,1.03) rotate(2.4deg)", offset: 0.34 },
+        { transform: "rotate(-1.8deg)", offset: 0.58 }, { transform: "rotate(.8deg)", offset: 0.8 }, { transform: "none" }
+      ], { duration: 1100, delay: land });
+      burgerTimer = setTimeout(function () {
+        serve(slide);
+      }, land + 1150);
+    }, 1150); // the swipe is over and the capybara has stopped rocking
+  }
+
   function next() { if (current < slides.length - 1) show(current + 1); }
   function back() { if (current > 0) show(current - 1); }
 
@@ -107,14 +199,14 @@
     }
   });
 
-  // A swipe to the right goes back on a touch screen; a tap goes forward.
+  // A swipe moves either way on a touch screen; a tap goes forward.
   var startX = null, startY = 0;
   deck.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; startY = event.touches[0].clientY; }, { passive: true });
   deck.addEventListener("touchend", function (event) {
     if (startX === null) return;
     var dx = event.changedTouches[0].clientX - startX;
     startX = null;
-    if (dx > 70 && dx > 2 * Math.abs(event.changedTouches[0].clientY - startY)) back();
+    if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(event.changedTouches[0].clientY - startY)) (dx > 0 ? back : next)();
   }, { passive: true });
 
   window.addEventListener("hashchange", function () {
@@ -188,10 +280,9 @@
   }
   // The slide on screen is refitted in the same frame as the new window size;
   // the others follow when the divider stops.
-  function settle() { slides[current].classList.remove("enter"); }
   var fitTimer;
   window.addEventListener("resize", function () {
-    settle();
+    settle(); serve(slides[current]); // a new size ends any show: the burger just stands
     fit([slides[current]]);
     clearTimeout(fitTimer);
     fitTimer = setTimeout(function () { fit(slides); }, 120);
@@ -203,7 +294,7 @@
   var asked = forced;
   window.addEventListener("beforeprint", function () {
     if (asked) return;
-    clearTimeout(fitTimer); settle(); hold("wide"); fit(slides);
+    clearTimeout(fitTimer); settle(); serve(slides[current]); hold("wide"); fit(slides);
   });
   window.addEventListener("afterprint", function () {
     if (asked) return;
@@ -211,5 +302,7 @@
   });
 
   var first = parseInt(location.hash.slice(1), 10);
-  show(first ? first - 1 : 0, true);
+  slides.forEach(serve);
+  current = Math.max(0, Math.min(slides.length - 1, first ? first - 1 : 0));
+  show(current, true);
 })();

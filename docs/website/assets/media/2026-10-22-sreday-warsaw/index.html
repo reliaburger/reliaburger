@@ -64,18 +64,59 @@ li::before { content: ""; position: absolute; left: 0; top: .62em; width: .5em; 
 .tags span:hover { background: var(--ink); color: var(--paper); }
 img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height: 14em; object-fit: contain; align-self: flex-start; }
 
-/* Entrance: each block steps in, a touch of stop motion */
-@keyframes rise { from { opacity: 0; transform: translateY(.5em); } to { opacity: 1; transform: none; } }
-.slide.current.enter .body > * { animation: rise .42s cubic-bezier(.2, .7, .2, 1) both; }
-.slide.current .body > *:nth-child(2) { animation-delay: .06s; }
-.slide.current .body > *:nth-child(3) { animation-delay: .12s; }
-.slide.current .body > *:nth-child(4) { animation-delay: .18s; }
-.slide.current .body > *:nth-child(5) { animation-delay: .24s; }
-.slide.current .body > *:nth-child(n+6) { animation-delay: .3s; }
+/* Swipe: the old slide leaves on one side while the new one comes from the
+   other, like plates on a conveyor. Nothing fades. The blocks start one after
+   the other, and the character skids in last and rocks to a stop. Between two
+   slides of one colour only the words travel: the logo, the step bar and the
+   page number hold still. Into or out of a dark slide the whole sheet goes.
+   deck.js sets --way (1 forward, -1 back) and takes the classes off again.
+   translate and rotate, not transform: some blocks use transform to stand. */
+@keyframes come { from { translate: calc(var(--way) * 100vw) 0; } 72% { translate: calc(var(--way) * -.7em) 0; } to { translate: 0 0; } }
+@keyframes go { to { translate: calc(var(--way) * -100vw) 0; } }
+@keyframes skid {
+  from { translate: calc(var(--way) * 100vw) 0; rotate: 0deg; }
+  52% { translate: calc(var(--way) * -.5em) 0; rotate: calc(var(--way) * -8deg); }
+  72% { translate: 0 0; rotate: calc(var(--way) * 4deg); }
+  87% { rotate: calc(var(--way) * -1.5deg); }
+  to { translate: 0 0; rotate: 0deg; }
+}
+@keyframes sheet-in { from { translate: calc(var(--way) * 100%) 0; } to { translate: 0 0; } }
+@keyframes sheet-out { to { translate: calc(var(--way) * -100%) 0; } }
+@keyframes trail { from { translate: calc(var(--way) * 14em) 0; } 72% { translate: calc(var(--way) * -.7em) 0; } to { translate: 0 0; } }
+.slide.leaving { display: flex; pointer-events: none; }
+.swipe .slide.current { z-index: 1; }
+.swipe .slide .body > * { --late: 0; animation-delay: calc(var(--late) * 38ms); animation-fill-mode: both; animation-duration: .58s; animation-timing-function: cubic-bezier(.6, 0, .16, 1); }
+.swipe .slide .body > *:nth-child(2) { --late: 1; }
+.swipe .slide .body > *:nth-child(3) { --late: 2; }
+.swipe .slide .body > *:nth-child(4) { --late: 3; }
+.swipe .slide .body > *:nth-child(n+5) { --late: 4; }
+.swipe:not(.sheet) .slide.current { background: transparent; }
+.swipe:not(.sheet) .slide.leaving > :is(.top, .steps, .bottom) { visibility: hidden; }
+.swipe .slide.leaving .body > * { animation-name: go; }
+.swipe .slide.current .body > * { animation-name: come; }
+.swipe .slide.leaving .body > :is(.gravy, img.art) { --late: 0; animation-duration: .42s; } /* out before the new words are in */
+.swipe.sheet .slide.leaving { animation: sheet-out .58s cubic-bezier(.6, 0, .16, 1) both; }
+.swipe.sheet .slide.current { animation: sheet-in .58s cubic-bezier(.6, 0, .16, 1) both; }
+.swipe.sheet .slide.leaving .body > * { animation-name: none; }
+.swipe.sheet .slide.current .body > * { animation-name: trail; }
+.swipe .slide.current .body > :is(.gravy, img.art) { transform-origin: 50% 100%; animation: skid .95s cubic-bezier(.5, 0, .2, 1) .1s both; }
+/* template: plain (talks already given): the slide goes by in one piece */
+.plain.swipe .slide .body > * { --late: 0; }
+
+/* The steps of a demo: one segment each, filling up. It never moves. */
+.steps { flex: none; display: flex; align-items: center; gap: 1.4em; max-width: none; margin: 0; padding-top: 1.5em; font: 500 calc(.56em * var(--text)) var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); }
+.steps .said { min-width: 8.6em; }
+.steps .tail { color: var(--muted); }
+.pips { flex: 1; display: flex; gap: .4em; }
+.pips i { flex: 1; height: .62em; background: var(--line); border-radius: 2px; overflow: hidden; }
+.pips i.on::before { content: ""; display: block; height: 100%; background: var(--accent); }
+@keyframes fill { from { scale: 0 1; } to { scale: 1 1; } }
+.swipe .slide.current .pips i.new::before { transform-origin: 0 50%; animation: fill .5s linear both; }
+.swipe.backward .slide.current .pips i.new::before { animation: none; }
 
 /* Layout: title */
 .L-title .body { padding-right: 17em; }
-.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; max-height: none; transform: translateY(-52%); animation: none; }
+.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; max-height: none; transform: translateY(-52%); }
 .slide.dark img.art { mix-blend-mode: normal; }
 .L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 21.5em; }
 .slide.L-title .body > img.art[src*="scrappy"] { width: 19.6em; transform: translateY(-50%); right: 0; mix-blend-mode: normal; }
@@ -116,13 +157,11 @@ img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height:
 
 /* Layout: step, a demo step with its plain-words explanation */
 .L-step .body { justify-content: flex-start; padding-top: 1.3em; }
+.steps + .body { padding-top: .9em; }
 .L-step h2 { font-size: 1.9em; margin-bottom: .5em; }
 .L-step .body > p:not(.kicker) { font-size: calc(1.02em * var(--text)); max-width: 34em; color: var(--ink); }
 .L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: calc(100% - 13em); }
 .L-step ul { font-size: .86em; color: var(--muted); }
-.pips { display: inline-flex; gap: .35em; margin-left: 1.2em; vertical-align: middle; }
-.pips i { width: 1.1em; height: .32em; background: var(--line); border-radius: 1px; }
-.pips i.on { background: var(--accent); }
 
 /* Layout: calories, the nutrition label */
 .L-calories .body { justify-content: flex-start; padding-top: .5em; padding-bottom: 0; }
@@ -161,7 +200,7 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 .L-outro h2 { font-size: 2.5em; }
 
 /* Gravy. Sits at the foot of the slide and never moves. */
-.gravy { position: absolute; right: 0; bottom: -.3em; margin: 0; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; z-index: 2; animation: none !important; }
+.gravy { position: absolute; right: 0; bottom: -.3em; margin: 0; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; z-index: 2; }
 .gravy img { height: 12.5em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
 .gravy.small img { height: 9.4em; }
 .gravy.wide img { height: 9.4em; }
@@ -336,9 +375,34 @@ ol li { padding-left: .2em; }
 ol li::marker { color: var(--accent); font-weight: 650; }
 ol li::before { content: none; }
 
+/* The last slide of a demo: the step bar turns into a burger with one patty a
+   step, on the back of a capybara who sleeps through it. deck.js flies the
+   segments over; without motion (PDFs, reduced motion) the burger just stands. */
+.tower { position: absolute; left: 59%; bottom: 88%; width: 8.4em; margin-left: -4.2em; display: flex; flex-direction: column-reverse; align-items: center; transform-origin: 50% 100%; }
+.layer { position: relative; display: block; flex: none; width: 100%; }
+.slide .gravy .layer img { display: block; width: 100%; height: auto; filter: none; }
+.layer i { position: absolute; inset: 0; background: var(--accent); opacity: 0; }
+.layer.patty { margin-bottom: -6%; }
+.layer.base + .patty { margin-bottom: -8%; }
+.layer.patty:nth-child(3n) { translate: 1.6% 0; rotate: .8deg; }
+.layer.patty:nth-child(3n+1) { translate: -1.8% 0; rotate: -.7deg; }
+.layer.patty:nth-child(4n) img { scale: -1 1; }
+.layer.lettuce { width: 108%; margin-bottom: -17%; }
+.slide .gravy .layer.lettuce img { height: 2em; }
+.layer.lid { margin-bottom: -15%; }
+.gravy:has(.tower) > img { scale: -1 1; } /* asleep, but facing the words */
+.waiting .tower { visibility: hidden; }
+.eaten .pips, .eaten .tail { display: none; }
+.slide:has(.tower) .qrs { grid-template-columns: minmax(0, 1fr); max-width: 29em; }
+.slide.has-gravy:has(.tower):not(.L-step):not(.L-calories) .body { padding-bottom: .4em; }
+.split .slide:has(.tower) .qrs { max-width: 20.5em; gap: .7em; }
+.split .slide:has(.tower) .qr { padding: .6em .7em; gap: .8em; }
+.split .slide:has(.tower) .qr img { width: 7em; height: 7em; }
+.split .slide:has(.tower) .qr a { font-size: calc(.6em * var(--text)); white-space: normal; }
+.split .slide:has(.tower) .qr p { font-size: calc(.72em * var(--text)); }
+.split .slide.has-gravy:has(.tower):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 1em; }
+
 /* Phones held upright: the same slide, restacked, and it may scroll */
-/* template: plain (talks already given): the slides as they were, nothing moves in. */
-.deck.plain .slide.current .body > * { animation: none; }
 
 @media screen and (max-width: 480px) and (max-aspect-ratio: 1/1) {
   .deck { font-size: 4.6vw; --text: 1; }
@@ -358,7 +422,9 @@ ol li::before { content: none; }
   .cmd .hint { display: none; }
   .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .cmd .w { white-space: normal; }
-  .pips { display: none; }
+  .slide { overflow-x: hidden; }
+  .steps { flex-wrap: wrap; gap: .6em 0; padding-top: 1.2em; }
+  .steps .said { flex: 1; } .steps .pips { order: 3; flex: 0 0 100%; }
   table { font-size: calc(.62em * var(--text)); }
   td:first-child, td:nth-child(3) { white-space: normal; }
   th:nth-child(4), td:nth-child(4) { display: none; }
@@ -366,6 +432,8 @@ ol li::before { content: none; }
   .slide.has-gravy:not(.L-step):not(.L-calories) .body { padding-bottom: 0; }
   .slide:not(.L-step) .gravy .bubble { margin: 0 0 .5em; }
   .gravy img, .gravy.small img, .gravy.wide img { height: 7.4em; }
+  .slide:not(.L-step) .gravy:has(.tower) { position: relative; align-self: center; margin-top: 15.2em; }
+  .tower { width: 6.4em; margin-left: -3.2em; }
   .bubble { margin: 0 0 .5em; max-width: none; border-radius: .9em; }
   .bottom { margin-top: auto; }
   .bottom .foot { display: none; }
@@ -373,9 +441,7 @@ ol li::before { content: none; }
   .qrs { grid-template-columns: minmax(0, 1fr); } .qr > div { min-width: 0; } .qr h3 { overflow-wrap: anywhere; }
   .qr a { font-size: calc(.78em * var(--text)); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .slide.current.enter .body > *, .slide.current .gravy img { animation: none; }
-}
+/* People who ask for less motion get none: deck.js changes the slide at once */
 @page { size: 13.333in 7.5in; margin: 0; }
 @media print {
   html, body { height: auto; overflow: visible; }
@@ -430,17 +496,109 @@ ol li::before { content: none; }
   var current = 0;
   var toastTimer;
 
+  // Slides swipe: forward, the old one leaves to the left and the new one comes
+  // from the right; back is the mirror image. A second click in the middle of
+  // it finishes the first at once. The movement itself is in deck.css.
+  var still = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var swipeTimer, burgerTimer;
+  function settle() {
+    clearTimeout(swipeTimer);
+    deck.classList.remove("swipe", "sheet", "backward");
+    slides.forEach(function (slide) { slide.classList.remove("leaving"); });
+  }
   function show(n, keepHash) {
+    var before = current;
+    settle(); serve(slides[before]);
     current = Math.max(0, Math.min(slides.length - 1, n));
+    var moves = current !== before && !still.matches;
+    var old = slides[before], fresh = slides[current];
     slides.forEach(function (slide, i) {
       slide.classList.toggle("current", i === current);
-      slide.classList.toggle("enter", i === current); // blocks step in once, never again on a resize
       slide.setAttribute("aria-hidden", i === current ? "false" : "true");
     });
+    if (moves) {
+      deck.style.setProperty("--way", current > before ? 1 : -1);
+      void deck.offsetWidth; // so the same animation can run twice in a row
+      old.classList.add("leaving");
+      deck.classList.toggle("backward", current < before);
+      deck.classList.toggle("sheet", old.classList.contains("dark") !== fresh.classList.contains("dark"));
+      deck.classList.add("swipe");
+      if (current > before) cook(fresh);
+      swipeTimer = setTimeout(settle, 1100);
+    }
     progress.style.width = ((current + 1) / slides.length * 100) + "%";
     slides[current].scrollTop = 0;
     if (!keepHash) history.replaceState(null, "", "#" + (current + 1));
   }
+
+  // The end of a demo: every segment of the step bar flies off and lands as a
+  // patty (the feedback one as the lettuce), then the bun drops on top.
+  function serve(slide) { // the finished burger, no show
+    clearTimeout(burgerTimer);
+    var tower = slide.querySelector(".tower");
+    if (!tower) return;
+    tower.getAnimations({ subtree: true }).forEach(function (a) { a.cancel(); });
+    slide.classList.remove("waiting");
+    slide.classList.add("eaten");
+    slide.querySelectorAll(".pips i").forEach(function (bit) { bit.style.visibility = ""; });
+    var patties = tower.querySelectorAll(".patty").length;
+    slide.querySelector(".said").textContent = patties + " steps, " + patties + " patties";
+  }
+  function cook(slide) {
+    var tower = slide.querySelector(".tower");
+    if (!tower || !tower.animate) return;
+    slide.classList.remove("eaten");
+    slide.classList.add("waiting");
+    slide.querySelector(".said").textContent = "Feedback";
+    burgerTimer = setTimeout(function () {
+      var bits = slide.querySelectorAll(".pips i");
+      var from = Array.prototype.map.call(bits, function (bit) { return bit.getBoundingClientRect(); });
+      var layers = Array.prototype.slice.call(tower.children);
+      var to = layers.map(function (layer) { return layer.getBoundingClientRect(); });
+      var room = slide.getBoundingClientRect(), land = 0;
+      slide.classList.remove("waiting");
+      bits.forEach(function (bit) { bit.style.visibility = "hidden"; });
+      if (upright.matches) slide.scrollTo({ top: slide.scrollHeight, behavior: "smooth" }); // a phone: the burger is below
+      layers.forEach(function (layer, i) {
+        var end = to[i], wait = 260 + i * 105, bit = layer.getAttribute("data-bit");
+        if (bit === null) { // the buns drop from above
+          if (i) wait += 260;
+          var drop = room.top - end.bottom - 20;
+          layer.animate([
+            { transform: "translateY(" + drop + "px)", easing: "cubic-bezier(.5,0,.9,.6)" },
+            { transform: "none", offset: 0.62 },
+            { transform: "scale(1.1,.72)", offset: 0.74 },
+            { transform: "scale(.97,1.08)", offset: 0.87 },
+            { transform: "none" }
+          ], { duration: 620, delay: i ? wait : 0, fill: "backwards" });
+          land = wait + 390;
+          return;
+        }
+        var start = from[+bit];
+        var x = start.left + start.width / 2 - end.left - end.width / 2;
+        var y = start.top + start.height / 2 - end.top - end.height / 2;
+        var thin = "scale(" + start.width / end.width + "," + start.height / end.height + ")";
+        var arc = Math.min(0, y) * 0.45 - room.height * 0.05;
+        layer.animate([
+          { transform: "translate(" + x + "px," + y + "px) " + thin, easing: "cubic-bezier(.4,0,.8,.7)" },
+          { transform: "translate(" + x * 0.45 + "px," + (y * 0.55 + arc * 0.5) + "px) rotate(" + (i % 2 ? 170 : -170) + "deg) scale(.8)", offset: 0.45, easing: "cubic-bezier(.3,.2,.7,1)" },
+          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg)", offset: 0.78 },
+          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg) scale(1.1,.7)", offset: 0.87 },
+          { transform: "rotate(" + (i % 2 ? 360 : -360) + "deg)" }
+        ], { duration: 760, delay: wait, fill: "backwards" });
+        layer.lastElementChild.animate([{ opacity: 1 }, { opacity: 1, offset: 0.12 }, { opacity: 0, offset: 0.42 }, { opacity: 0 }],
+          { duration: 760, delay: wait, fill: "backwards" });
+      });
+      tower.animate([ // the bun lands: the whole thing sags and sways, and holds
+        { transform: "none" }, { transform: "scale(1.05,.9)", offset: 0.14 }, { transform: "scale(.98,1.03) rotate(2.4deg)", offset: 0.34 },
+        { transform: "rotate(-1.8deg)", offset: 0.58 }, { transform: "rotate(.8deg)", offset: 0.8 }, { transform: "none" }
+      ], { duration: 1100, delay: land });
+      burgerTimer = setTimeout(function () {
+        serve(slide);
+      }, land + 1150);
+    }, 1150); // the swipe is over and the capybara has stopped rocking
+  }
+
   function next() { if (current < slides.length - 1) show(current + 1); }
   function back() { if (current > 0) show(current - 1); }
 
@@ -526,14 +684,14 @@ ol li::before { content: none; }
     }
   });
 
-  // A swipe to the right goes back on a touch screen; a tap goes forward.
+  // A swipe moves either way on a touch screen; a tap goes forward.
   var startX = null, startY = 0;
   deck.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; startY = event.touches[0].clientY; }, { passive: true });
   deck.addEventListener("touchend", function (event) {
     if (startX === null) return;
     var dx = event.changedTouches[0].clientX - startX;
     startX = null;
-    if (dx > 70 && dx > 2 * Math.abs(event.changedTouches[0].clientY - startY)) back();
+    if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(event.changedTouches[0].clientY - startY)) (dx > 0 ? back : next)();
   }, { passive: true });
 
   window.addEventListener("hashchange", function () {
@@ -607,10 +765,9 @@ ol li::before { content: none; }
   }
   // The slide on screen is refitted in the same frame as the new window size;
   // the others follow when the divider stops.
-  function settle() { slides[current].classList.remove("enter"); }
   var fitTimer;
   window.addEventListener("resize", function () {
-    settle();
+    settle(); serve(slides[current]); // a new size ends any show: the burger just stands
     fit([slides[current]]);
     clearTimeout(fitTimer);
     fitTimer = setTimeout(function () { fit(slides); }, 120);
@@ -622,7 +779,7 @@ ol li::before { content: none; }
   var asked = forced;
   window.addEventListener("beforeprint", function () {
     if (asked) return;
-    clearTimeout(fitTimer); settle(); hold("wide"); fit(slides);
+    clearTimeout(fitTimer); settle(); serve(slides[current]); hold("wide"); fit(slides);
   });
   window.addEventListener("afterprint", function () {
     if (asked) return;
@@ -630,7 +787,9 @@ ol li::before { content: none; }
   });
 
   var first = parseInt(location.hash.slice(1), 10);
-  show(first ? first - 1 : 0, true);
+  slides.forEach(serve);
+  current = Math.max(0, Math.min(slides.length - 1, first ? first - 1 : 0));
+  show(current, true);
 })();
 </script>
 </body>

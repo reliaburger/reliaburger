@@ -236,6 +236,28 @@ def container(name, arg, lines):
 CAST = {"gravy": "Gravy the capybara", "scrappy": "Scrappy the robot"}
 
 
+def steps_bar(value, meta):
+    """The segmented bar of a demo: one segment a step, and one more when the
+    last slide asks for feedback (`@step feedback`). It sits outside the body,
+    so it stays where it is while the slides swipe past."""
+    of, ends = meta["steps"], meta["feedback"]
+    done = of + 1 if value == "feedback" else int(value.partition("/")[0])
+    said = "Feedback" if value == "feedback" else f"Step {done} of {of}"
+    bits = "".join(
+        f'<i class="{"on" if n < done else ""}{" new" if n == done - 1 else ""}"></i>' for n in range(of + ends))
+    tail = '<span class="tail" aria-hidden="true">+ feedback</span>' if ends and value != "feedback" else ""
+    return f'<p class="steps"><span class="said">{said}</span><span class="pips" aria-hidden="true">{bits}</span>{tail}</p>'
+
+
+def tower(steps):
+    """The last slide of a demo: every step becomes a patty, feedback the lettuce."""
+    def layer(kind, bit=""):
+        return f'<span class="layer {kind}"{bit}><img src="../_shared/burger/{kind.split()[-1]}.webp" alt=""><i></i></span>'
+    patties = "".join(layer("patty cheese" if n % 3 == 2 else "patty", f' data-bit="{n}"') for n in range(steps))
+    return (f'<div class="tower" style="--patties:{steps}" role="img" aria-label="A burger with {steps} patties, one for every step">'
+            f'{layer("base")}{patties}{layer("lettuce", f""" data-bit="{steps}" """.rstrip())}{layer("lid")}</div>')
+
+
 def slide(chunk, number, total, meta):
     opts, body = {}, []
     for line in chunk:
@@ -248,12 +270,9 @@ def slide(chunk, number, total, meta):
     classes = ["slide", "L-" + opts.get("layout", "plain")]
     if "dark" in opts:
         classes.append("dark")
+    steps = steps_bar(opts["step"], meta) if "step" in opts else ""
     kicker = ""
-    if "step" in opts:
-        done, _, of = opts["step"].partition("/")
-        pips = "".join(f'<i class="{"on" if n < int(done) else ""}"></i>' for n in range(int(of)))
-        kicker = f'<p class="kicker">Step {int(done)} of {int(of)}<span class="pips" aria-hidden="true">{pips}</span></p>'
-    elif opts.get("kicker"):
+    if opts.get("kicker"):
         kicker = f'<p class="kicker">{inline(opts["kicker"])}</p>'
     gravy = ""
     who = next((name for name in CAST if name in opts), None)
@@ -267,7 +286,7 @@ def slide(chunk, number, total, meta):
         bubble = f'<figcaption class="bubble">{inline(chatter)}</figcaption>' if chatter else ""
         gravy = (
             f'<figure class="gravy {who} {html.escape(opts.get("gravy-class", ""))}">{bubble}'
-            f'<img src="../_shared/{who}/{pose}.webp" alt="{CAST[who]}, {html.escape(pose.replace("-", " "))}"></figure>'
+            f'<img src="../_shared/{who}/{pose}.webp" alt="{CAST[who]}, {html.escape(pose.replace("-", " "))}">{tower(meta["steps"]) if opts.get("step") == "feedback" else ""}</figure>'
         )
     notes = f'<aside class="notes">{inline(opts["notes"])}</aside>' if opts.get("notes") else ""
     section = inline(opts.get("section", ""))
@@ -275,7 +294,7 @@ def slide(chunk, number, total, meta):
         f'<section class="{" ".join(classes)}" aria-label="Slide {number} of {total}">'
         f'<div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span>'
         f'<span class="section">{section}</span></div>'
-        f'<div class="body">{kicker}{blocks(body)}{gravy}</div>'
+        f'{steps}<div class="body">{kicker}{blocks(body)}{gravy}</div>'
         f'<div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button>'
         f'<span class="foot">{inline(meta.get("footer", ""))}</span></span>'
         f'<span class="num">{number:02d} / {total:02d}</span></div>{notes}</section>'
@@ -294,6 +313,9 @@ def build(deck_dir):
     chunks.append(cur)
     meta = dict(re.match(r"([\w-]+):\s*(.*)", l).groups() for l in chunks[0] if re.match(r"[\w-]+:", l))
     slides = [c for c in chunks[1:] if any(l.strip() for l in c)]
+    steps = re.findall(r"^@step\s+(\S+)", source, re.M)
+    meta["feedback"] = "feedback" in steps
+    meta["steps"] = max((int(s.partition("/")[2]) for s in steps if "/" in s), default=0)
     body = "\n".join(slide(c, n + 1, len(slides), meta) for n, c in enumerate(slides))
     css = (ROOT / "engine" / "deck.css").read_text(encoding="utf-8")
     js = (ROOT / "engine" / "deck.js").read_text(encoding="utf-8")
@@ -443,7 +465,7 @@ def main():
             build(ROOT / "decks" / name)
         print(f"checked; scratch copy in {OUT}")
         return
-    for folder in ("gravy", "scrappy", "assets"):
+    for folder in ("gravy", "scrappy", "burger", "assets"):
         target = OUT / "_shared" / folder
         target.mkdir(parents=True, exist_ok=True)
         for picture in (ROOT / folder).iterdir():
