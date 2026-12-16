@@ -28,8 +28,12 @@ VIEWS = {
     "split-mbp16": (859, 990),        # 16-inch MacBook Pro, half
     "split-monitor": (960, 930),      # a 1920 x 1080 monitor, half
     "split-two-thirds": (1000, 860),  # 14-inch, the bigger side of a 2/3 split
+    "16x10": (1512, 945),             # 14-inch MacBook Pro, full screen
+    "tiled-two-thirds": (1008, 783),  # 14-inch, 2/3 tiled, menu bar and Dock showing
+    "split-third": (500, 858),        # 14-inch, a third: Chrome's narrowest window
+    "phone": (390, 664),              # an iPhone with Safari's bars showing; slides scroll
 }
-SHOTS = ("16x9", "split-mbp14", "split-monitor")
+SHOTS = ("16x9", "split-mbp14", "split-monitor", "phone")
 
 MEASURE = """<style>*,*::before,*::after{animation:none!important;transition:none!important}</style><script>
 window.addEventListener("load", function () { setTimeout(function () {
@@ -40,17 +44,22 @@ window.addEventListener("load", function () { setTimeout(function () {
     var body = slide.querySelector(".body"), box = body.getBoundingClientRect();
     var foot = slide.querySelector(".bottom").getBoundingClientRect();
     var gravy = slide.querySelector(".gravy img"), g = gravy && gravy.getBoundingClientRect();
-    var top = 0, down = 0, side = 0, onGravy = false;
+    var top = 0, down = 0, side = 0, left = 0, out = 0, small = 99, onGravy = false;
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), node, range = document.createRange();
     var rects = [].slice.call(body.querySelectorAll("img, .card, .cmds, .qr, table, .label-box, .zero"))
       .filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
     while ((node = walker.nextNode())) {
       if (!node.data.trim() || node.parentNode.closest(".gravy, .hint")) continue;
       range.selectNodeContents(node);
+      small = Math.min(small, parseFloat(getComputedStyle(node.parentNode).fontSize));
+      var own = node.parentNode.closest(".card, .cmds, .label-box, .zero, .qr");
+      if (own) [].forEach.call(range.getClientRects(), function (r) {
+        var o = own.getBoundingClientRect(); out = Math.max(out, r.right - o.right, r.bottom - o.bottom); });
       rects = rects.concat([].slice.call(range.getClientRects()));
     }
     rects.forEach(function (r) {
       if (!r.width) return;
+      left = Math.max(left, box.left - r.left);
       top = Math.max(top, box.top - r.top); down = Math.max(down, r.bottom - foot.top);
       side = Math.max(side, r.right - box.right);
       if (g && r.left < g.right - 8 && r.right > g.left + 8 && r.top < g.bottom - 8 && r.bottom > g.top + 8) onGravy = true;
@@ -59,6 +68,19 @@ window.addEventListener("load", function () { setTimeout(function () {
     if (top > 2) why.push("over the top by " + Math.round(top) + "px");
     if (down > 2) why.push("over the bottom by " + Math.round(down) + "px");
     if (side > 2) why.push("cut off sideways by " + Math.round(side) + "px");
+    if (left > 2) why.push("cut off on the left by " + Math.round(left) + "px");
+    if (out > 2) why.push("words run out of their own box by " + Math.round(out) + "px");
+    if (small < 8) why.push("type of " + small.toFixed(1) + "px: nobody reads that on a call");
+    var head = body.querySelector("h1, h2");
+    if (window.name === "phone" && head && head.getBoundingClientRect().width < slide.clientWidth * 0.6) why.push("squashed into a narrow column");
+    var last = null;
+    [].forEach.call(body.children, function (e) {
+      if (getComputedStyle(e).position === "absolute" || e.matches("img.art")) return;
+      var r = e.getBoundingClientRect();
+      if (last && r.height && r.top < last - 2) why.push("blocks overlap by " + Math.round(last - r.top) + "px");
+      if (r.height) last = r.bottom;
+    });
+    [].forEach.call(slide.querySelectorAll("img"), function (p) { if (!p.naturalWidth) why.push("missing picture " + p.getAttribute("src")); });
     if (onGravy) why.push("Gravy stands on the content");
     var size = parseFloat(body.style.fontSize || "1");
     if (size < 0.7) why.push("too full: the type had to shrink to " + Math.round(size * 100) + "%");
@@ -95,7 +117,7 @@ def main():
             quiet = MEASURE.split("<script>")[0]
             (tmp / "measure.html").write_text(page.replace("</body>", MEASURE + "</body>"), encoding="utf-8")
             (tmp / "show.html").write_text(page.replace("</body>", quiet + "</body>"), encoding="utf-8")
-            frames = "".join(f'<iframe name="{n}" src="measure.html" width="{w}" height="{h}"></iframe>' for n, (w, h) in VIEWS.items())
+            frames = "".join(f'<iframe name="{n}" src="measure.html#5" width="{w}" height="{h}"></iframe>' for n, (w, h) in VIEWS.items())
             (tmp / "all.html").write_text(
                 "<!doctype html><pre id=out></pre><script>var all=[];addEventListener('message',function(e){all.push(e.data);"
                 "document.getElementById('out').textContent=JSON.stringify(all);});</script>" + frames, encoding="utf-8")
@@ -116,7 +138,7 @@ def main():
                 count = next(iter(results.values()))["slides"]
                 for view in SHOTS:
                     w, h = VIEWS[view]
-                    across, scale = (3, 0.4) if view == "16x9" else (4, 0.6)
+                    across, scale = (3, 0.4) if view == "16x9" else (6, 0.8) if view == "phone" else (4, 0.6)
                     cells = "".join(
                         f'<div style="width:{w * scale}px;height:{h * scale}px;overflow:hidden;outline:1px solid #999">'
                         f'<iframe src="show.html#{n}" width="{w}" height="{h}" style="border:0;transform:scale({scale});transform-origin:0 0"></iframe></div>'

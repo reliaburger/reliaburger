@@ -15,7 +15,7 @@ speaker: Mark Pawlikowski
 
 From an empty laptop to a cluster you can break, in one sitting.
 
-![A burger, stacked](assets/burger-still.webp)
+![Scrappy the robot flipping patties at the grill](scrappy/flip.webp)
 
 :::tags
 Laptops out
@@ -25,7 +25,7 @@ Click a command to copy it
 @layout plain
 @section What it is
 @kicker 01 / What is Reliaburger
-@gravy curious: I live in the pub. They cook, I supervise.
+@scrappy build: Bottom bun first. Always.
 @notes Reliaburger runs your apps on a handful of machines and keeps them running. Everything a container platform needs is inside one program. Miko builds it, with Claude and Codex in the kitchen. Mark is the Chief Dietician: he is not an engineer, he brings the ideas and makes sure the burger is easy to digest. If Mark can explain it, anyone can follow it.
 
 ## The whole container platform in one binary.
@@ -126,7 +126,7 @@ Apple-silicon Mac or Linux with KVM
 @layout step
 @section Hands on
 @step 1/11
-@gravy peek: Say "this computer". I'll wait.
+@scrappy hello: Say "this computer". I'm listening.
 @notes The zero in zero to hero. Open Claude Code and paste this one line. Claude reads the playbook on the website, asks where you want the cluster, and you answer: this computer. It builds three small Linux machines on your laptop. It spends nothing and changes nothing without asking.
 
 ## Ask Claude for a cluster
@@ -177,7 +177,7 @@ Three machines, all equal. They keep track of each other like **office gossip**:
 @layout step
 @section Hands on
 @step 4/11
-@gravy box: It came in a box. I kept the box.
+@scrappy serve: Order up.
 @notes Now we ship an app. We download a tiny demo. Build bakes it into a package inside the cluster, no Docker Desktop needed. Apply means: here is my recipe, cook it. Eight little apps start, one for each layer of the burger.
 
 ## Ship the burger
@@ -212,7 +212,7 @@ Open the address in a browser and **keep it open**. Each layer is its own small 
 @layout step
 @section Hands on
 @step 6/11
-@gravy walk: I followed it. It went that way.
+@scrappy inspect: Every layer, every stop.
 @notes Let's look inside. Path is not a ping: it follows one request from the counter to the patty, stop by stop, with timings. Metrics shows the counter's vital signs. The dashboard shows all of it in a browser: the cluster, the apps, the nodes. All of this came in the one binary.
 
 ## Look inside
@@ -247,7 +247,7 @@ A fire drill: **cut one app off from another**. `wtf` is the "what's wrong?" but
 @layout step
 @section Hands on
 @step 8/11
-@gravy look-up: It asked first. Good robot.
+@scrappy ask: Swap the cheese?
 @notes This is the heart of the workshop. An AI agent gets its own key. With it, the agent can ask for a change but never make one. The proposal shows up as pending, in the terminal and in the dashboard. You approve it, the patty goes to two copies, and you can undo it. Every step lands in the audit log.
 
 ## An agent asks, you approve

@@ -64,7 +64,7 @@ img.art { display: block; mix-blend-mode: multiply; }
 
 /* Entrance: each block steps in, a touch of stop motion */
 @keyframes rise { from { opacity: 0; transform: translateY(.5em); } to { opacity: 1; transform: none; } }
-.slide.current .body > * { animation: rise .42s cubic-bezier(.2, .7, .2, 1) both; }
+.slide.current.enter .body > * { animation: rise .42s cubic-bezier(.2, .7, .2, 1) both; }
 .slide.current .body > *:nth-child(2) { animation-delay: .06s; }
 .slide.current .body > *:nth-child(3) { animation-delay: .12s; }
 .slide.current .body > *:nth-child(4) { animation-delay: .18s; }
@@ -73,9 +73,11 @@ img.art { display: block; mix-blend-mode: multiply; }
 
 /* Layout: title */
 .L-title .body { padding-right: 17em; }
-.slide.current.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; transform: translateY(-52%); animation: none; transition: transform .5s cubic-bezier(.2, .7, .2, 1); }
-.slide.current.L-title .body > img.art:hover { transform: translateY(-55%) rotate(-3deg) scale(1.04); }
+.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; transform: translateY(-52%); animation: none; transition: transform .5s cubic-bezier(.2, .7, .2, 1); }
+.slide.L-title .body > img.art:hover { transform: translateY(-55%) rotate(-3deg) scale(1.04); }
 .slide.dark img.art { mix-blend-mode: normal; }
+.L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 20em; }
+.slide.L-title .body > img.art[src*="scrappy"] { width: 18.5em; right: 0; mix-blend-mode: normal; }
 
 /* Layout: statement, one big line and a short follow-up */
 .L-statement h2 { font-size: 2.7em; max-width: 15em; }
@@ -159,9 +161,10 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 
 /* Gravy. Sits at the foot of the slide; moves on twos when you hover. */
 .gravy { position: absolute; right: 0; bottom: -.3em; margin: 0; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; z-index: 2; animation: none !important; }
-.gravy img { height: 7.4em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
-.gravy.small img { height: 5.6em; }
-.gravy.wide img { height: 5.4em; }
+.gravy img { height: 10.4em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
+.gravy.small img { height: 7.8em; }
+.gravy.wide img { height: 7.8em; }
+.gravy.scrappy img { height: 13em; }
 .gravy img { transition: transform .15s ease-out; }
 .gravy img:hover { transform: scale(1.04); }
 .bubble { pointer-events: auto; max-width: 15em; margin: 0 1.6em .55em 0; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: .9em .9em .2em .9em; padding: .5em .8em; font-size: .62em; line-height: 1.35; opacity: 0; transform: translateY(.4em) scale(.96); transform-origin: 100% 100%; transition: opacity .25s, transform .25s; }
@@ -170,6 +173,12 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 .slide:not(.L-step) .gravy { flex-direction: row; align-items: center; }
 .slide:not(.L-step) .gravy .bubble { margin: 0 .4em 2.2em 0; border-radius: .9em .9em .2em .9em; }
 .slide.has-gravy:not(.L-step):not(.L-calories) .body { padding-bottom: 5.2em; }
+/* Scrappy at work beside a stack of cards: the robot gets the right-hand side */
+.slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 20em; padding-bottom: 1em; }
+.slide:has(.gravy.scrappy) .cards { grid-template-columns: minmax(0, 1fr); gap: .7em; }
+.slide:has(.gravy.scrappy) .card { padding: .7em 1em .5em; }
+.slide:has(.cards) .gravy.scrappy { bottom: 50%; transform: translateY(50%); }
+.slide:has(.cards) .gravy.scrappy img { height: 23em; }
 .gravy.left { right: auto; left: 0; align-items: flex-start; }
 .gravy.left .bubble { margin: 0 0 .55em 1.6em; border-radius: .9em .9em .9em .2em; }
 
@@ -182,10 +191,12 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Half a screen: the deck beside a terminal or a browser on a Mac. deck.js puts
-   .split on <html> whenever the window is between 5:8 and 5:4, so dragging the
-   divider swaps the layout on the slide you're on. The root size keeps every
-   such window at least 37em wide and 41.6em tall: what fits there fits all. */
+   .split on <html> for any window wider than a phone and no wider than 1.31 times
+   its height, so dragging the divider swaps the layout on the slide you're on.
+   A slide with too much for its window gets smaller type, never a cut edge. */
 .split .deck { font-size: min(2.7vw, 2.4vh); }
+/* A third of a screen is narrow and tall: wider type, more lines */
+@media (max-aspect-ratio: 3/4) { .split .deck { font-size: min(3.3vw, 2.4vh); } }
 .split .slide { padding: 1.7em 2.2em 1.3em; }
 .split .top, .split .bottom { font-size: .56em; }
 .split .bottom .foot { display: none; }
@@ -204,8 +215,8 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .split .body > ul:has(li:nth-child(11)) { columns: 1; }
 .split .L-title .body { padding-right: 0; }
 .split .L-title .body > .tags { order: 1; }
-.split .slide.current.L-title .body > img.art { order: 2; position: static; align-self: center; width: 15em; margin-top: 2.4em; transform: none; }
-.split .slide.current.L-title .body > img.art:hover { transform: rotate(-3deg) scale(1.04); }
+.split .slide.L-title .body > img.art { order: 2; position: static; align-self: center; width: 15em; margin-top: 2.4em; transform: none; }
+.split .slide.L-title .body > img.art:hover { transform: rotate(-3deg) scale(1.04); }
 .split .L-statement h2 { font-size: 2.9em; }
 .split .L-statement .body > p:not(.kicker) { font-size: 1.2em; max-width: none; }
 .split .L-outro h2 { font-size: 2.7em; }
@@ -228,9 +239,10 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .split .qr h3 { font-size: 1.15em; }
 .split .qr p { font-size: .8em; }
 .split .qr a { font-size: .68em; }
-.split .gravy img { height: 9.4em; }
-.split .gravy.small img { height: 7.4em; }
-.split .gravy.wide img { height: 7em; }
+.split .gravy img { height: 13em; }
+.split .gravy.small img { height: 10em; }
+.split .gravy.wide img { height: 9.6em; }
+.split .gravy.scrappy img { height: 16em; }
 .split .slide.has-gravy:not(.L-calories) .body { padding-bottom: 9.8em; }
 .split .slide.has-gravy:has(.cards) .body { padding-bottom: 7em; }
 .split .slide.has-gravy:has(.cards) .gravy img { height: 6.6em; }
@@ -280,14 +292,24 @@ p, li { text-wrap: pretty; }
 .split .L-calories .zero li { font-size: .7em; }
 .split h1 { font-size: 3em; }
 
+.split .L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 0; }
+.split .slide.L-title .body > img.art[src*="scrappy"] { width: 17em; margin-top: 1.4em; }
+.split .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; padding-bottom: 1em; }
+.split .slide:has(.gravy.scrappy) .cards { margin-right: 15.5em; }
+.split .slide:has(.cards) .gravy.scrappy { bottom: -.3em; transform: none; }
+.split .slide:has(.cards) .gravy.scrappy img { height: 21em; }
+.split .slide.has-gravy:not(.L-calories):not(:has(.cards)) .body { padding-bottom: 13.4em; }
+.split .slide.has-gravy:has(.gravy.scrappy):not(:has(.cards)) .body { padding-bottom: 16.4em; }
+.split .slide.has-gravy:has(.gravy.wide):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 10em; }
+
 /* deck.js measures every slide and shrinks the ones that are too full */
-.fitting .body > * { animation: none !important; }
+.fitting .body, .fitting .body * { animation: none !important; transition: none !important; }
 
 /* Phones held upright: the same slide, restacked, and it may scroll */
 /* template: plain (talks already given): the slides as they were, nothing moves in. */
 .deck.plain .slide.current .body > * { animation: none; }
 
-@media screen and (max-aspect-ratio: 624/1000) {
+@media screen and (max-width: 480px) and (max-aspect-ratio: 1/1) {
   .deck { font-size: 4.6vw; }
   .slide { padding: 1.2em 1.2em 1em; overflow-y: auto; }
   .top .section { display: none; }
@@ -295,7 +317,10 @@ p, li { text-wrap: pretty; }
   h1 { font-size: 2.2em; } h2, .L-statement h2, .L-outro h2 { font-size: 1.6em; }
   .cards, .cols, .L-calories .cols, .qrs { grid-template-columns: 1fr; }
   .L-title .body { padding-right: 0; }
-  .slide.current.L-title .body > img.art, .slide.current.L-title .body > img.art:hover { position: static; transform: none; width: 9em; margin: .6em auto 0; }
+  .slide.L-title .body > img.art, .slide.L-title .body > img.art:hover { position: static; transform: none; width: 9em; margin: .6em auto 0; }
+  .L-title .body:has(> img.art[src*="scrappy"]), .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; }
+  .slide.L-title .body > img.art[src*="scrappy"] { width: 15em; }
+  .slide:has(.cards) .gravy.scrappy { transform: none; }
   .L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: none; }
   .cmds { min-width: 100%; }
   .cmd { font-size: .62em; }
@@ -312,10 +337,11 @@ p, li { text-wrap: pretty; }
   .bottom { margin-top: auto; }
   .bottom .foot { display: none; }
   .qr img { width: 5.4em; height: 5.4em; }
+  .qrs { grid-template-columns: minmax(0, 1fr); } .qr > div { min-width: 0; } .qr h3 { overflow-wrap: anywhere; }
   .qr a { font-size: .78em; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .slide.current .body > *, .slide.current .gravy img, .gravy img:hover, .slide.current .gravy img:hover { animation: none; }
+  .slide.current.enter .body > *, .slide.current .gravy img, .gravy img:hover, .slide.current .gravy img:hover { animation: none; }
 }
 @page { size: 13.333in 7.5in; margin: 0; }
 @media print {
@@ -368,6 +394,7 @@ p, li { text-wrap: pretty; }
     current = Math.max(0, Math.min(slides.length - 1, n));
     slides.forEach(function (slide, i) {
       slide.classList.toggle("current", i === current);
+      slide.classList.toggle("enter", i === current); // blocks step in once, never again on a resize
       slide.setAttribute("aria-hidden", i === current ? "false" : "true");
     });
     progress.style.width = ((current + 1) / slides.length * 100) + "%";
@@ -460,13 +487,13 @@ p, li { text-wrap: pretty; }
   });
 
   // A swipe to the right goes back on a touch screen; a tap goes forward.
-  var startX = null;
-  deck.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; }, { passive: true });
+  var startX = null, startY = 0;
+  deck.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; startY = event.touches[0].clientY; }, { passive: true });
   deck.addEventListener("touchend", function (event) {
     if (startX === null) return;
     var dx = event.changedTouches[0].clientX - startX;
     startX = null;
-    if (dx > 70) back();
+    if (dx > 70 && dx > 2 * Math.abs(event.changedTouches[0].clientY - startY)) back();
   }, { passive: true });
 
   window.addEventListener("hashchange", function () {
@@ -479,14 +506,17 @@ p, li { text-wrap: pretty; }
   // slide number stays. ?view=split or ?view=wide holds one shape, for the PDFs.
   var root = document.documentElement;
   var forced = (/[?&]view=(split|wide)/.exec(location.search) || [])[1];
-  var half = window.matchMedia("(min-aspect-ratio: 624/1000) and (max-aspect-ratio: 5/4)");
-  if (forced) {
-    var box = forced === "split" ? [900, 1000, 24] : [1600, 900, 25.6];
-    var held = document.createElement("style");
-    held.textContent = "@media screen{.deck.deck.deck{right:auto;bottom:auto;width:" + box[0] + "px;height:" + box[1] + "px;font-size:" + box[2] + "px}}" +
-      (forced === "split" ? "@page{size:9in 10in}" : "");
-    document.head.appendChild(held);
+  var half = window.matchMedia("(min-width: 481px) and (max-aspect-ratio: 131/100)");
+  var upright = window.matchMedia("(max-width: 480px) and (max-aspect-ratio: 1/1)");
+  var held = document.createElement("style");
+  document.head.appendChild(held);
+  function hold(view) {
+    var box = view === "split" ? [900, 1000, 24] : [1600, 900, 25.6];
+    forced = view;
+    held.textContent = !view ? "" : "@media screen{.deck.deck.deck{right:auto;bottom:auto;width:" + box[0] + "px;height:" + box[1] + "px;font-size:" + box[2] + "px}}" +
+      (view === "split" ? "@page{size:9in 10in}" : "");
   }
+  if (forced) hold(forced);
 
   // A slide with too much on it gets smaller type instead of running off the
   // edge. Sizes are in em, so one measurement holds for every window of a shape.
@@ -499,11 +529,11 @@ p, li { text-wrap: pretty; }
       return r.width && (r.top < room.top - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
     });
   }
-  function fit() {
-    root.classList.toggle("split", forced ? forced === "split" : half.matches);
-    var phone = !forced && window.matchMedia("(max-aspect-ratio: 624/1000)").matches;
+  function fit(some) {
+    var phone = !forced && upright.matches;
     root.classList.add("fitting");
-    slides.forEach(function (slide) {
+    root.classList.toggle("split", forced ? forced === "split" : half.matches);
+    some.forEach(function (slide) {
       var body = slide.querySelector(".body");
       var size = 1;
       body.style.fontSize = "";
@@ -515,16 +545,32 @@ p, li { text-wrap: pretty; }
       }
       slide.style.display = "";
     });
+    void root.offsetHeight; // settle here, so no transition starts when the class goes
     root.classList.remove("fitting");
   }
+  // The slide on screen is refitted in the same frame as the new window size;
+  // the others follow when the divider stops.
+  function settle() { slides[current].classList.remove("enter"); }
   var fitTimer;
   window.addEventListener("resize", function () {
-    root.classList.toggle("split", forced ? forced === "split" : half.matches);
+    settle();
+    fit([slides[current]]);
     clearTimeout(fitTimer);
-    fitTimer = setTimeout(fit, 120);
+    fitTimer = setTimeout(function () { fit(slides); }, 120);
   });
-  window.addEventListener("load", fit);
-  fit();
+  window.addEventListener("load", function () { settle(); fit(slides); });
+  fit(slides);
+
+  // Cmd+P always prints 16:9, one slide a page, whatever the window looks like.
+  var asked = forced;
+  window.addEventListener("beforeprint", function () {
+    if (asked) return;
+    clearTimeout(fitTimer); settle(); hold("wide"); fit(slides);
+  });
+  window.addEventListener("afterprint", function () {
+    if (asked) return;
+    hold(); fit(slides);
+  });
 
   var first = parseInt(location.hash.slice(1), 10);
   show(first ? first - 1 : 0, true);

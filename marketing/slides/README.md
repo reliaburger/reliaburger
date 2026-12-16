@@ -11,23 +11,51 @@ one web page that looks like reliaburger.com: paper, ink, one rust accent, the
   Gravy the capybara wobbles on twos, like the stop-motion film.
 - `N` shows the speaker notes, `F` or the `full screen` button goes full screen, the address keeps the
   slide number (`#7`), and printing gives one slide a page.
+- **Every slide comes in two shapes**: 16:9, and a tall one for half a Mac
+  screen. The page switches by itself, on the same slide, when the window
+  changes. See "Two shapes".
 - Held upright on a phone, a slide restacks and scrolls.
 
 ## Build
 
 ```sh
 python3 marketing/slides/build.py        # every deck, and the timeline
-sh marketing/slides/tools/pdf.sh         # a PDF beside each deck (needs Chrome)
+sh marketing/slides/tools/pdf.sh         # two PDFs beside each deck (needs Chrome)
+python3 marketing/slides/build.py        # again, so the timeline links the PDFs
+python3 marketing/slides/tools/check_views.py --shots /tmp/shots   # before shipping
 ```
 
 Python's standard library only. `decks/<name>/deck.md` becomes
-`docs/website/assets/media/<name>/index.html`, the pictures in `gravy/` and
-`assets/` are copied to `docs/website/assets/media/_shared/`, and
+`docs/website/assets/media/<name>/index.html`, the pictures in `gravy/`,
+`scrappy/` and `assets/` are copied to `docs/website/assets/media/_shared/`, and
 `docs/website/media/index.html` (reliaburger.com/media) is rewritten from the
 decks' headers plus `timeline.md`. The generated files are committed: the site
 has no build step. Decks sit under `assets/` because they aren't site pages (no
 masthead, no Markdown copy); the timeline is one, so run `make agent-docs`
 after it changes.
+
+## Two shapes
+
+A talk is often given with the deck on one half of the screen and a terminal or
+a call on the other. So the half-screen slide is a layout of its own (bigger
+type, stacked cards, one column), never the 16:9 slide shrunk.
+
+| Window | Layout |
+|---|---|
+| 480px wide or less, and upright | phone: restacked, scrolls |
+| anything wider, up to 1.31 times its height | half screen (also a third, and two thirds) |
+| wider than that | 16:9 |
+
+- A slide with too much on it gets smaller type, in either shape, instead of a
+  cut edge. `check_views.py` fails a slide that had to go below 70%: split it.
+- `?view=split` and `?view=wide` hold one shape whatever the window. The PDFs
+  are printed that way: `<name>.pdf` and `<name>-split.pdf`. Cmd+P in Chrome
+  always prints 16:9.
+- `tools/check_views.py [--shots folder] [deck ...]` opens every slide in nine
+  window sizes and a phone in headless Chrome and reports text over an edge, blocks that
+  overlap, missing pictures and type too small to read. It can't judge looks:
+  open the contact sheets and look at both shapes before shipping.
+- At half a screen the calorie table drops its fourth column ("In plain words").
 
 ## A deck
 
@@ -66,6 +94,7 @@ A slide starts with its options, one per line, then its content:
 | `@step 3/11` | Instead of a kicker: "Step 3 of 11" with progress pips |
 | `@dark` | Ink background |
 | `@gravy peek: Say "this computer".` | Gravy in that pose, with a speech bubble (the text is optional) |
+| `@scrappy serve: Order up.` | Scrappy the robot instead, same rules |
 | `@gravy-class small` | `small`, `wide` (for the lying-down poses) or `left` |
 | `@notes ...` | Speaker notes; several `@notes` lines are joined |
 
@@ -117,6 +146,19 @@ To add poses: generate a new sheet of eight from the same character sheet on a
 plain backdrop, remove the background, then
 `python3 tools/cut_gravy.py <sheet.png> name1,...,name8 gravy` (it needs
 Pillow) and look at every pose before using it.
+
+## Scrappy
+
+The explainer's robot, at work: `flip` (patties on the grill, for a title
+slide), `build` (putting the burger together), `hello`, `serve`, `inspect`,
+`ask`. One figure a slide: Gravy or Scrappy, not both. A title picture is
+`![Scrappy ...](scrappy/flip.webp)`.
+
+Scrappy has four arms, one wheel and a screen for a face; never menacing, sleek
+or branded. It faces left, towards the words. To add a pose, generate it one at
+a time (sheets of several came out with doubled heads) from
+`marketing/explainer/characters/` and an existing pose, remove the background,
+trim the empty edges, save it as a webp here, and count the arms.
 
 ## QR codes
 

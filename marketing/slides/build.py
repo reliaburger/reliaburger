@@ -140,7 +140,7 @@ def blocks(lines):
             i += 1
         elif re.fullmatch(r"!\[[^\]]*\]\([^)]+\)", stripped):
             alt, src = re.fullmatch(r"!\[([^\]]*)\]\(([^)]+)\)", stripped).groups()
-            src = "../_shared/" + src if src.startswith("assets/") else src
+            src = "../_shared/" + src if src.startswith(("assets/", "gravy/", "scrappy/")) else src
             out.append(f'<img class="art" src="{html.escape(src)}" alt="{html.escape(alt)}">')
             i += 1
         else:
@@ -209,7 +209,11 @@ def container(name, arg, lines):
     return f'<div class="{name}">{blocks(lines)}</div>'
 
 
-def slide(chunk, number, total, meta, gravy_dir):
+# Who can stand at the foot of a slide: the option, its pictures' folder, its name.
+CAST = {"gravy": "Gravy the capybara", "scrappy": "Scrappy the robot"}
+
+
+def slide(chunk, number, total, meta):
     opts, body = {}, []
     for line in chunk:
         m = re.match(r"@([\w-]+)\s*(.*)", line.strip())
@@ -229,17 +233,18 @@ def slide(chunk, number, total, meta, gravy_dir):
     elif opts.get("kicker"):
         kicker = f'<p class="kicker">{inline(opts["kicker"])}</p>'
     gravy = ""
-    if "gravy" in opts and meta.get("template", "capybara") != "plain":
-        pose, _, says = opts["gravy"].partition(":")
+    who = next((name for name in CAST if name in opts), None)
+    if who and meta.get("template", "capybara") != "plain":
+        pose, _, says = opts[who].partition(":")
         pose = pose.strip()
-        if not (gravy_dir / f"{pose}.webp").exists():
-            sys.exit(f"slide {number}: no Gravy pose called {pose!r} in {gravy_dir}")
+        if not (ROOT / who / f"{pose}.webp").exists():
+            sys.exit(f"slide {number}: no {who} pose called {pose!r} in {ROOT / who}")
         classes.append("has-gravy")
         chatter = says.strip() if meta.get("chatter") == "on" else ""
         bubble = f'<figcaption class="bubble">{inline(chatter)}</figcaption>' if chatter else ""
         gravy = (
-            f'<figure class="gravy {html.escape(opts.get("gravy-class", ""))}">{bubble}'
-            f'<img src="../_shared/gravy/{pose}.webp" alt="Gravy the capybara, {html.escape(pose.replace("-", " "))}"></figure>'
+            f'<figure class="gravy {who} {html.escape(opts.get("gravy-class", ""))}">{bubble}'
+            f'<img src="../_shared/{who}/{pose}.webp" alt="{CAST[who]}, {html.escape(pose.replace("-", " "))}"></figure>'
         )
     notes = f'<aside class="notes">{inline(opts["notes"])}</aside>' if opts.get("notes") else ""
     section = inline(opts.get("section", ""))
@@ -266,7 +271,7 @@ def build(deck_dir):
     chunks.append(cur)
     meta = dict(re.match(r"([\w-]+):\s*(.*)", l).groups() for l in chunks[0] if re.match(r"[\w-]+:", l))
     slides = [c for c in chunks[1:] if any(l.strip() for l in c)]
-    body = "\n".join(slide(c, n + 1, len(slides), meta, ROOT / "gravy") for n, c in enumerate(slides))
+    body = "\n".join(slide(c, n + 1, len(slides), meta) for n, c in enumerate(slides))
     css = (ROOT / "engine" / "deck.css").read_text(encoding="utf-8")
     js = (ROOT / "engine" / "deck.js").read_text(encoding="utf-8")
     template = "plain" if meta.get("template") == "plain" else "capybara"
@@ -415,7 +420,7 @@ def main():
             build(ROOT / "decks" / name)
         print(f"checked; scratch copy in {OUT}")
         return
-    for folder in ("gravy", "assets"):
+    for folder in ("gravy", "scrappy", "assets"):
         target = OUT / "_shared" / folder
         target.mkdir(parents=True, exist_ok=True)
         for picture in (ROOT / folder).iterdir():
