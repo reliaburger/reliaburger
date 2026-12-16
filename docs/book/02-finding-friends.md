@@ -321,6 +321,8 @@ Why not send each rumour fewer than thirty times instead? Because the resends ar
 
 The same simulation now spreads a hundred failures in 21 to 24 rounds, and `a_correlated_failure_reaches_every_survivor_within_twelve_rounds` checks 30 of 300 in at most twelve (it took 20 to 24 before). In the hollow fleet, datagrams carried about 26 updates on average during the failure, the council listed all hundred down in 6.6 to 7.7 s instead of 14 to 17 s, every survivor held every one of them down within 11 to 12 s, and the fleet's CPU didn't go up.
 
+On the quieter Mac Studio, with the change on the 0.4.0 train, two runs took 6.7 s and 12.2 s, where the same train without it took 26.9 s ([the record](../qualification/2026-12-16-hollow-nodes-2605-studio.md)). The 12.2 s was one straggler: 99 of the 100 were listed down within 6 s.
+
 ### The queue that had no ceiling, and the ceiling that was wrong
 
 `enqueue` pushed unconditionally. `select_updates` drains at most eight per outgoing message. Nothing reconciled those two rates, so a node under churn (or one being fed replayed updates) could grow that heap without limit.
