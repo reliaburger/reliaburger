@@ -406,29 +406,30 @@ ol li::before { content: none; }
 .slide .gravy .layer img { display: block; width: 100%; height: auto; filter: none; }
 .slide .gravy .layer .face { position: absolute; left: 0; top: 50%; transform: translateY(-50%) scaleY(.18); opacity: 0; }
 .layer i { position: absolute; inset: 0; background: var(--accent); border-radius: 2px; opacity: 0; }
-.layer.patty { margin-bottom: -6%; }
-.layer.base + .patty { margin-bottom: -8%; }
+.layer.patty { margin-bottom: -2.5%; }
+.layer.base + .patty { margin-bottom: -5%; }
 .layer.patty:nth-child(4n) img:first-child { scale: -1 1; }
 .layer.lettuce { width: 108%; margin-bottom: -17%; }
 .slide .gravy .layer.lettuce img { height: 2em; }
 .layer.lid { margin-bottom: -15%; }
 .waiting .tower { visibility: hidden; }
 .eaten .pips, .eaten .tail { display: none; }
-.slide .gravy.plate { right: -5.3em; bottom: 1.4em; width: 25em; }
+.slide .gravy.plate { right: -5.7em; bottom: -.8em; width: 25.5em; }
 .slide .gravy.plate > img { width: 100%; height: auto; }
 /* People scan these from the back of the room: the codes come first */
-.slide:has(.tower) .qrs { grid-template-columns: repeat(2, 17em); gap: 1.2em; max-width: none; }
+.slide:has(.tower) .qrs { grid-template-columns: repeat(2, 13em); gap: 1.1em; max-width: none; }
 .slide:has(.tower) .qr { flex-direction: column; align-items: flex-start; gap: .6em; padding: .9em; }
 .slide:has(.tower) .qr img { width: 100%; height: auto; image-rendering: auto; }
 .slide:has(.tower) .qr a { white-space: normal; overflow-wrap: anywhere; font-size: calc(.5em * var(--text)); }
 .slide:has(.tower) .qr p { margin-bottom: .3em; }
 .slide:has(.tower) h2 { margin-bottom: .35em; }
 .slide.has-gravy:has(.tower):not(.L-step):not(.L-calories) .body { padding-right: 0; padding-bottom: .2em; }
-.split .slide .gravy.plate { right: -4.4em; bottom: 2em; width: 19em; }
-.split .slide:has(.tower) .qrs { grid-template-columns: 24em; gap: .7em; }
+.split .slide .gravy.plate { right: -8.6em; bottom: .2em; width: 22.5em; }
+.split .slide:has(.tower) h2 { font-size: 1.64em; }
+.split .slide:has(.tower) .qrs { grid-template-columns: 18.1em; gap: .8em; }
 .split .slide:has(.tower) .qr { flex-direction: row; align-items: center; padding: .6em; gap: .8em; }
-.split .slide:has(.tower) .qr img { width: 13.4em; height: 13.4em; }
-.split .slide:has(.tower) .qr a { font-size: .84em; }
+.split .slide:has(.tower) .qr img { width: 9em; height: 9em; }
+.split .slide:has(.tower) .qr a { font-size: .8em; }
 .split .slide:has(.tower) .qr p { font-size: calc(.72em * var(--text)); }
 .split .slide.has-gravy:has(.tower):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 1em; }
 
