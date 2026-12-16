@@ -632,6 +632,9 @@ relish addresses move front --to wyse-2
 relish addresses remove front   # its holder gives it up first
 ```
 
+Without `--to`, the leader picks the best node other than the one the
+address is leaving; it goes back there only if no other node can hold it.
+
 Moving or removing an address is for a person: an agent's token is refused,
 whatever its role, and gets the command to hand to you instead. Agent
 proposals cover changes to apps; the front door isn't one.
