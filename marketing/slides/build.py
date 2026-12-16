@@ -33,6 +33,13 @@ def inline(text):
     return out
 
 
+def unbroken(line):
+    """A command for the screen: a line may wrap between words, never inside a
+    flag (`--` on one line and `laptop` on the next reads as another command)."""
+    words = html.escape(line, quote=False).split(" ")
+    return " ".join(f'<span class="w">{w}</span>' if "-" in w and len(w) < 40 else w for w in words)
+
+
 def commands(lines, kind, title):
     """A terminal panel. Every command is a button that copies itself."""
     rows = []
@@ -61,7 +68,7 @@ def commands(lines, kind, title):
             continue
         rows.append(
             f'<button class="cmd" type="button" data-copy="{html.escape(line.strip())}">'
-            f'<span class="p">$</span><code>{html.escape(line.strip(), quote=False)}</code>'
+            f'<span class="p">$</span><code>{unbroken(line.strip())}</code>'
             '<span class="hint">copy</span></button>'
         )
     return f'<div class="cmds">{"".join(rows)}</div>'
@@ -344,6 +351,8 @@ def timeline(decks):
                 links.append(f'<a class="pdf-link" href="{base}">SLIDES</a>')
             if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}.pdf').exists():
                 links.append(f'<a class="pdf-link" href="{base}{row["slug"]}.pdf">PDF</a>')
+            if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}-split.pdf').exists():
+                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}-split.pdf">HALF-SCREEN PDF</a>')
         if row["youtube"]:
             links.append(f'<a class="pdf-link" href="{html.escape(row["youtube"])}">VIDEO</a>')
         meta = " · ".join(html.escape(x) for x in (row["where"], row["who"]) if x)

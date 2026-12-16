@@ -121,6 +121,58 @@
     if (n && n - 1 !== current) show(n - 1, true);
   });
 
+  // Two shapes of every slide: 16:9, and half a Mac screen (the deck beside a
+  // terminal). The window decides, so Split View switches by itself and the
+  // slide number stays. ?view=split or ?view=wide holds one shape, for the PDFs.
+  var root = document.documentElement;
+  var forced = (/[?&]view=(split|wide)/.exec(location.search) || [])[1];
+  var half = window.matchMedia("(min-aspect-ratio: 624/1000) and (max-aspect-ratio: 5/4)");
+  if (forced) {
+    var box = forced === "split" ? [900, 1000, 24] : [1600, 900, 25.6];
+    var held = document.createElement("style");
+    held.textContent = "@media screen{.deck.deck.deck{right:auto;bottom:auto;width:" + box[0] + "px;height:" + box[1] + "px;font-size:" + box[2] + "px}}" +
+      (forced === "split" ? "@page{size:9in 10in}" : "");
+    document.head.appendChild(held);
+  }
+
+  // A slide with too much on it gets smaller type instead of running off the
+  // edge. Sizes are in em, so one measurement holds for every window of a shape.
+  function tooFull(body) {
+    var room = body.getBoundingClientRect();
+    var foot = room.bottom - parseFloat(getComputedStyle(body).paddingBottom);
+    return Array.prototype.some.call(body.querySelectorAll("*"), function (el) {
+      if (el.closest(".gravy, .hint")) return false;
+      var r = el.getBoundingClientRect();
+      return r.width && (r.top < room.top - 1 || r.bottom > foot + 1 || r.right > room.right + 1);
+    });
+  }
+  function fit() {
+    root.classList.toggle("split", forced ? forced === "split" : half.matches);
+    var phone = !forced && window.matchMedia("(max-aspect-ratio: 624/1000)").matches;
+    root.classList.add("fitting");
+    slides.forEach(function (slide) {
+      var body = slide.querySelector(".body");
+      var size = 1;
+      body.style.fontSize = "";
+      if (phone) return; // a phone scrolls
+      slide.style.display = "flex";
+      while (size > 0.6 && tooFull(body)) {
+        size -= 0.04;
+        body.style.fontSize = size.toFixed(2) + "em";
+      }
+      slide.style.display = "";
+    });
+    root.classList.remove("fitting");
+  }
+  var fitTimer;
+  window.addEventListener("resize", function () {
+    root.classList.toggle("split", forced ? forced === "split" : half.matches);
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(fit, 120);
+  });
+  window.addEventListener("load", fit);
+  fit();
+
   var first = parseInt(location.hash.slice(1), 10);
   show(first ? first - 1 : 0, true);
 })();

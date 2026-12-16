@@ -46,6 +46,8 @@ h1 + p, h2 + p { font-size: 1.08em; line-height: 1.5; color: var(--muted); }
 ul { margin: 0 0 .7em; padding: 0; list-style: none; }
 li { position: relative; padding-left: 1.2em; margin: .32em 0; max-width: 34em; }
 li::before { content: ""; position: absolute; left: 0; top: .62em; width: .5em; height: 2px; background: var(--accent); }
+.body > ul:has(li:nth-child(11)) { columns: 2; column-gap: 2.4em; font-size: .86em; }
+.body > ul:has(li:nth-child(11)) li { break-inside: avoid; margin: 0 0 .5em; }
 .tags { display: flex; flex-wrap: wrap; gap: .6em; margin-top: 1.1em; }
 .tags span { font: 500 .52em var(--mono); letter-spacing: .08em; text-transform: uppercase; border: 1px solid var(--ink); border-radius: 2px; padding: .45em .7em; transition: background .15s, color .15s; }
 .tags span:hover { background: var(--ink); color: var(--paper); }
@@ -87,6 +89,7 @@ img.art { display: block; mix-blend-mode: multiply; }
 .cmd:hover { background: #2a312c; transform: translateX(.2em); }
 .cmd .p { color: var(--orange); flex: none; }
 .cmd code { font: inherit; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd .w { white-space: nowrap; }
 .cmd .hint { flex: none; font-size: .72em; letter-spacing: .09em; text-transform: uppercase; color: #8b948d; opacity: 0; transition: opacity .12s; }
 .cmd:hover .hint, .cmd.copied .hint { opacity: 1; }
 .cmd.copied { background: #a83b15; }
@@ -169,11 +172,113 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 body.show-notes .slide.current .notes { display: block; position: fixed; left: 0; right: 0; bottom: 0; max-height: 34vh; overflow-y: auto; background: #111; color: #eee; font-size: .6em; line-height: 1.5; padding: 1em 4.4em 1.6em; border-top: 3px solid var(--orange); z-index: 7; cursor: auto; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
+/* Half a screen: the deck beside a terminal or a browser on a Mac. deck.js puts
+   .split on <html> whenever the window is between 5:8 and 5:4, so dragging the
+   divider swaps the layout on the slide you're on. The root size keeps every
+   such window at least 37em wide and 41.6em tall: what fits there fits all. */
+.split .deck { font-size: min(2.7vw, 2.4vh); }
+.split .slide { padding: 1.7em 2.2em 1.3em; }
+.split .top, .split .bottom { font-size: .56em; }
+.split .bottom .foot { display: none; }
+.split .body { padding: 1.2em 0 .6em; }
+.split .kicker { font-size: .62em; }
+.split h1 { font-size: 3.3em; max-width: none; }
+.split h2 { font-size: 2.05em; max-width: none; text-wrap: balance; }
+.split p, .split li, .split .note, .split .qrs { max-width: none; }
+.split .tags span { font-size: .6em; }
+.split .cards, .split .cols, .split .L-calories .cols { grid-template-columns: minmax(0, 1fr); }
+.split .cards:has(.card:nth-child(4)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.split .cols { gap: 1.2em; }
+.split .card .label { font-size: .58em; }
+.split .card p:not(.label), .split .card li { font-size: .86em; }
+.split .note { font-size: .9em; }
+.split .body > ul:has(li:nth-child(11)) { columns: 1; }
+.split .L-title .body { padding-right: 0; }
+.split .L-title .body > .tags { order: 1; }
+.split .slide.current.L-title .body > img.art { order: 2; position: static; align-self: center; width: 15em; margin-top: 2.4em; transform: none; }
+.split .slide.current.L-title .body > img.art:hover { transform: rotate(-3deg) scale(1.04); }
+.split .L-statement h2 { font-size: 2.9em; }
+.split .L-statement .body > p:not(.kicker) { font-size: 1.2em; max-width: none; }
+.split .L-outro h2 { font-size: 2.7em; }
+.split .cmds { min-width: 100%; }
+.split .cmd { font-size: .76em; }
+.split .code .cmd { font-size: .64em; }
+.split .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.split .L-step h2 { font-size: 2.2em; }
+.split .L-step .body > p:not(.kicker) { font-size: 1.12em; max-width: none; }
+.split .L-step.has-gravy .body > ul { max-width: none; }
+.split .L-step ul { font-size: .95em; }
+.split table { font-size: .68em; }
+.split .slide:not(.L-calories) td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; }
+.split .L-calories .cols { flex: none; gap: .9em; }
+.split .L-calories .cols > div:has(> .zero + .zero) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9em; }
+.split .zero + .zero { margin-top: 0; }
+.split .zero > p:not(:first-child), .split .zero li { font-size: .68em; }
+.split .qrs { grid-template-columns: minmax(0, 1fr); }
+.split .qr img { width: 8em; height: 8em; }
+.split .qr h3 { font-size: 1.15em; }
+.split .qr p { font-size: .8em; }
+.split .qr a { font-size: .68em; }
+.split .gravy img { height: 9.4em; }
+.split .gravy.small img { height: 7.4em; }
+.split .gravy.wide img { height: 7em; }
+.split .slide.has-gravy:not(.L-calories) .body { padding-bottom: 9.8em; }
+.split .slide.has-gravy:has(.cards) .body { padding-bottom: 7em; }
+.split .slide.has-gravy:has(.cards) .gravy img { height: 6.6em; }
+
+/* Both shapes: room between blocks, no lone last words, readable labels */
+h2, h3 { text-wrap: balance; }
+p, li { text-wrap: pretty; }
+.tags + p, .qrs + p { margin-top: .9em; }
+.label-box + p, .label-box + ul { margin-top: .5em; }
+.note p:last-child { margin-bottom: 0; }
+.cmds .title { font-size: .58em; }
+.qr a { display: block; width: fit-content; font-size: .9em; white-space: nowrap; }
+.qrs { max-width: none; }
+.cmds:has(> :nth-child(9)) .cmd { padding-block: .14em; }
+/* Half a screen, tuned for a video call: nothing below about 12px at 751 x 860 */
+.split .cmds .title { font-size: .62em; }
+.split .cmd { position: relative; font-size: .74em; }
+.split .paste .cmd { font-size: .8em; }
+.split .cmd .hint { position: absolute; right: .6em; top: .6em; padding-left: .8em; background: inherit; }
+.split .label-box .head span { font-size: .62em; }
+.split table { font-size: .76em; }
+.split .code .cmd { font-size: .7em; }
+.split .body:has(.code) .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7em; }
+.split .cards:has(.card:nth-child(4)) .card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.split .qr a { font-size: .9em; }
+.split .slide.has-gravy .card { padding: .7em 1em; }
+.split .slide.has-gravy .cards { gap: .7em; }
+.split .slide.has-gravy .card p:last-child { margin-bottom: 0; }
+.split .slide.has-gravy:has(.gravy.wide):not(.L-calories) .body { padding-bottom: 7.4em; }
+/* The calorie table: the plain-words column stays on the 16:9 slide and in the
+   notes, so the rest is big enough to read (phones drop it too) */
+.split .L-calories .body { padding-top: .5em; padding-bottom: 0; }
+.split .L-calories .kicker { margin-bottom: .6em; }
+.split .L-calories h2 { font-size: 1.6em; margin-bottom: .35em; }
+.split .L-calories .cols, .split .L-calories .cols > div:has(> .zero + .zero) { gap: .6em; }
+.split .L-calories .label-box { padding: .35em .3em .1em; }
+.split .L-calories table { font-size: .74em; line-height: 1.25; }
+.split .L-calories td { padding: .3em .35em; }
+.split .L-calories :is(th, td):nth-child(4) { display: none; }
+.split .L-calories .zero { padding: .5em .7em .4em; }
+.split .L-calories .zero > p:first-child { float: left; font-size: 1.35em; margin: 0 .35em .1em 0; }
+.split .L-calories .zero h3 { padding-top: .25em; }
+.split .L-calories .zero li { margin: .12em 0; line-height: 1.3; clear: both; }
+.split .L-calories .zero p { margin: 0; }
+.split .L-calories .zero ul { margin: 0; }
+
+.split .L-calories .zero li { font-size: .7em; }
+.split h1 { font-size: 3em; }
+
+/* deck.js measures every slide and shrinks the ones that are too full */
+.fitting .body > * { animation: none !important; }
+
 /* Phones held upright: the same slide, restacked, and it may scroll */
 /* template: plain (talks already given): the slides as they were, nothing moves in. */
 .deck.plain .slide.current .body > * { animation: none; }
 
-@media screen and (max-aspect-ratio: 4/5) {
+@media screen and (max-aspect-ratio: 624/1000) {
   .deck { font-size: 4.6vw; }
   .slide { padding: 1.2em 1.2em 1em; overflow-y: auto; }
   .top .section { display: none; }
@@ -198,6 +303,7 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
   .bottom { margin-top: auto; }
   .bottom .foot { display: none; }
   .qr img { width: 5.4em; height: 5.4em; }
+  .qr a { font-size: .78em; }
 }
 @media (prefers-reduced-motion: reduce) {
   .slide.current .body > *, .slide.current .gravy img, .gravy img:hover, .slide.current .gravy img:hover { animation: none; }
@@ -211,5 +317,11 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
   .bubble { opacity: 1; transform: none; }
   .progress, .toast, .back, .full, .notes { display: none; }
   .slide:last-of-type { break-after: auto; }
+  .slide.dark { box-shadow: 0 .05in 0 var(--paper); } /* no white hairline under a dark page */
   .deck > :not(.slide) { display: none; }
+}
+/* ?view=split prints the half-screen version (deck.js adds the page size) */
+@media print {
+  .split .deck { font-size: .24in; }
+  .split .slide, .split .slide.current { width: 9in; height: 9.95in; }
 }
