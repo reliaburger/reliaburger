@@ -46,7 +46,7 @@
     if (!keepHash) history.replaceState(null, "", "#" + (current + 1));
   }
 
-  // The end of a demo: every segment of the step bar flies off and lands as a
+  // The end of a demo: every segment of the step bar rides to the plate and lands as a
   // patty (the feedback one as the lettuce), then the bun drops on top.
   function serve(slide) { // the finished burger, no show
     clearTimeout(burgerTimer);
@@ -73,53 +73,63 @@
       var room = slide.getBoundingClientRect(), land = 0;
       slide.classList.remove("waiting");
       if (upright.matches) slide.scrollTo({ top: slide.scrollHeight, behavior: "smooth" }); // a phone: the burger is below
-      var hide = [{ opacity: 0 }, { opacity: 0 }];
+      // The bar is a belt. Every segment slides along the bar's own line until it
+      // is right above the plate; there it turns into a patty, flips once and drops
+      // straight down. Nothing crosses the words, and only one piece leaves at a time.
+      var beat = 210, centre = to[0].left + to[0].width / 2, mid = function (r) { return r.left + r.width / 2; };
+      var pace = from.length > 1 ? (mid(from[1]) - mid(from[0])) / beat : 1; // px a millisecond
+      var last = from.length - 1, right = [], left = [];
+      for (var n = 0; n < last; n++) (mid(from[n]) > centre ? right : left).push(n);
+      var queue = right.concat(left.reverse()); // nearest first, from the right, then the belt from the left
+      var start = 420, gone = {}, clock = start;
+      var off = function (n) { return Math.abs(mid(from[n]) - centre) / pace; };
+      right.forEach(function (n) { gone[n] = start + off(n); clock = gone[n]; });
+      var belt = right.length ? Math.max(start, clock + beat - off(left[0])) : start;
+      left.forEach(function (n) { gone[n] = belt + off(n); clock = gone[n]; });
+      gone[last] = clock + beat; // the feedback comes last, as the lettuce
+      from.forEach(function (box, n) {
+        var bit = bits[n], way = off(n), wait = gone[n] - way;
+        bit.animate([{ transform: "none" }, { transform: "translateX(" + (centre - mid(box)) + "px)" }], { duration: Math.max(1, way), delay: wait, fill: "forwards" });
+        bit.animate([{ opacity: 0 }, { opacity: 0 }], { duration: 1, delay: gone[n], fill: "forwards" });
+      });
       layers.forEach(function (layer, i) {
-        var end = to[i], wait = 200 + i * 120, bit = layer.getAttribute("data-bit");
+        var end = to[i], bit = layer.getAttribute("data-bit");
         if (bit === null) { // the buns drop from above
-          if (i) wait += 420;
-          var drop = room.top - end.bottom - 20;
+          var wait = i ? gone[last] + 420 : 0;
           layer.animate([
-            { transform: "translateY(" + drop + "px)", easing: "cubic-bezier(.5,0,.9,.6)" },
+            { transform: "translateY(" + (room.top - end.bottom - 40) + "px)", easing: "cubic-bezier(.5,0,.9,.6)" },
             { transform: "none", offset: 0.62 },
-            { transform: "scale(1.06,.8)", offset: 0.74 },
-            { transform: "scale(.98,1.05)", offset: 0.87 },
+            { transform: "scale(1.05,.84)", offset: 0.74 },
+            { transform: "scale(.98,1.04)", offset: 0.87 },
             { transform: "none" }
-          ], { duration: 620, delay: i ? wait : 0, fill: "backwards" });
+          ], { duration: 620, delay: wait, fill: "backwards" });
           land = wait + 390;
           return;
         }
-        // The segment stays in the bar, straight, until it is its turn.
-        bits[+bit].animate(hide, { duration: 1, delay: wait, fill: "forwards" });
-        layer.animate(hide, { duration: wait });
-        // Then a disc, not a stick: it never turns on its side. It flies level to
-        // a point right above the stack, flips once on the way (the round face
-        // shows), and falls straight down onto the pile.
-        var start = from[+bit];
-        var x = start.left + start.width / 2 - end.left - end.width / 2;
-        var y = start.top + start.height / 2 - end.top - end.height / 2;
-        var above = Math.max(room.top - end.top + end.width * 0.3, Math.min(y, 0) * 0.55 - end.width * 0.35);
-        var path = [], side = [], disc = [], cover = [];
+        var n = +bit === last ? last : queue[+bit], box = from[n], at = gone[n];
+        var drop = box.top + box.height / 2 - end.top - end.height / 2;
+        var deep = box.top + box.height / 2 - to[0].top; // from the bar to the plate: the longest drop
+        // The higher the pile, the shorter the drop and the smaller the flip.
+        var full = Math.min(1, -drop / end.width / 2.6), long = Math.max(360, 640 * Math.sqrt(Math.min(1, drop / deep)));
         var face = layer.querySelector(".face"), flat = end.height / end.width;
-        for (var k = 0; k <= 30; k++) {
-          var t = k / 30, fly = Math.min(1, t / 0.66), ease = fly * fly * (3 - 2 * fly);
-          var fall = Math.max(0, (t - 0.66) / 0.2), land1 = Math.max(0, (t - 0.86) / 0.14);
-          var px = x * (1 - ease), py = fall ? above * Math.max(0, 1 - fall * fall) : y + (above - y) * ease - Math.sin(Math.PI * fly) * end.width * 0.18;
-          var grow = Math.min(1, t / 0.2);
-          var sx = start.width / end.width * (1 - grow) + grow, sy = start.height / end.height * (1 - grow) + grow;
-          if (land1 > 0 && land1 < 1) { sy = 1 - Math.sin(Math.PI * land1) * 0.22; sx = 1 + Math.sin(Math.PI * land1) * 0.05; }
-          path.push({ offset: t, transform: "translate(" + px + "px," + py + "px) scale(" + sx + "," + sy + ")" });
-          var open = Math.sin(Math.PI * Math.max(0, Math.min(1, (t - 0.18) / 0.46))); // 0 edge on, 1 facing us
+        var path = [], side = [], disc = [], cover = [], fall = 0.8; // then it squashes and springs back
+        for (var k = 0; k <= 40; k++) {
+          var t = k / 40, down = Math.min(1, t / fall), grow = Math.min(1, t / 0.22), bump = Math.max(0, (t - fall) / (1 - fall));
+          var sx = box.width / end.width * (1 - grow) + grow, sy = box.height / end.height * (1 - grow) + grow;
+          if (bump > 0 && bump < 1) { sy = 1 - Math.sin(Math.PI * bump) * 0.2; sx = 1 + Math.sin(Math.PI * bump) * 0.04; }
+          path.push({ offset: t, transform: "translateY(" + drop * (1 - down * down) + "px) scale(" + sx + "," + sy + ")" });
+          var open = full * Math.sin(Math.PI * Math.max(0, Math.min(1, (t - 0.16) / 0.56))); // 0 edge on, 1 facing us
           var seen = face && open > flat;
           side.push({ offset: t, opacity: seen ? 0 : 1, easing: "step-end" });
           disc.push({ offset: t, opacity: seen ? 1 : 0, easing: "step-end" });
           cover.push({ offset: t, transform: "translateY(-50%) scaleY(" + Math.max(open, flat) + ")" });
         }
-        var time = { duration: 900, delay: wait };
+        var time = { duration: long, delay: at };
+        layer.animate([{ opacity: 0 }, { opacity: 0 }], { duration: at });
         layer.animate(path, time);
         layer.firstElementChild.animate(side, time);
         if (face) { face.animate(disc, time); face.animate(cover, time); }
-        layer.lastElementChild.animate([{ opacity: 1 }, { opacity: 1, offset: 0.06 }, { opacity: 0, offset: 0.16 }, { opacity: 0 }], time);
+        layer.lastElementChild.animate([{ opacity: 1 }, { opacity: 0, offset: 0.12 }, { opacity: 0 }], time);
       });
       // The bun lands: the burger squashes, and the arm gives a little.
       tower.animate([{ transform: "none" }, { transform: "scale(1.04,.92)", offset: 0.25 }, { transform: "scale(.99,1.02)", offset: 0.6 }, { transform: "none" }],

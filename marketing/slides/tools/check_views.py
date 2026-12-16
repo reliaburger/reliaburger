@@ -52,8 +52,8 @@ window.addEventListener("load", function () { setTimeout(function () {
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), node, range = document.createRange();
     var rects = [].slice.call(body.querySelectorAll("img:not(.tower img), .card, .cmds, .qr, table, .label-box, .zero"))
       .filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
-    var tower = body.querySelector(".tower"); // the burger stands on Gravy's back on purpose
-    if (tower) top = Math.max(0, box.top - tower.getBoundingClientRect().top);
+    var tower = body.querySelector(".tower"); // the burger was the step bar: it may stand in the bar's row, not above it
+    if (tower) top = Math.max(0, slide.querySelector(".steps").getBoundingClientRect().top - tower.getBoundingClientRect().top);
     while ((node = walker.nextNode())) {
       if (!node.data.trim() || node.parentNode.closest(".gravy, .hint")) continue;
       range.selectNodeContents(node);
