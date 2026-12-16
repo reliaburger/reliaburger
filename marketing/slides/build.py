@@ -236,6 +236,14 @@ def container(name, arg, lines):
 
 # Who can stand at the foot of a slide: the option, its pictures' folder, its name.
 CAST = {"gravy": "Gravy the capybara", "scrappy": "Scrappy the robot"}
+# Pictures in the cast's folders that show something other than the one character.
+SCENES = {
+    "scrappy/dance": "Gravy the capybara dancing on a laptop while Scrappy the robot covers his eyes",
+    "scrappy/courier": "A blue delivery robot on four wheels",
+    "gravy/cart": "Gravy the capybara pulling a cart of burger ingredients",
+    "gravy/book": "Gravy the capybara asleep on an open book",
+    "gravy/crumbs-plate": "A plate with the last bite of a burger and a few crumbs",
+}
 
 
 def steps_bar(value, meta):
@@ -303,10 +311,13 @@ def slide(chunk, number, total, meta):
         bubble = f'<figcaption class="bubble">{inline(chatter)}</figcaption>' if chatter else ""
         gravy = (
             f'<figure class="gravy {who} {html.escape(opts.get("gravy-class", ""))}">{bubble}'
-            f'<img src="../_shared/{who}/{pose}.webp" alt="{CAST[who]}, {html.escape(pose.replace("-", " "))}">{tower(meta["steps"]) if opts.get("step") == "feedback" else ""}</figure>'
+            f'<img src="../_shared/{who}/{pose}.webp" alt="{html.escape(SCENES.get(f"{who}/{pose}") or CAST[who] + ", " + pose.replace("-", " "))}">{tower(meta["steps"]) if opts.get("step") == "feedback" else ""}</figure>'
         )
     notes = f'<aside class="notes">{inline(opts["notes"])}</aside>' if opts.get("notes") else ""
     section = inline(opts.get("section", ""))
+    if kicker and opts.get("layout") != "title":
+        # Said once: the numbered line goes top right, in place of the section's name.
+        section, kicker = inline(opts["kicker"]), ""
     return (
         f'<section class="{" ".join(classes)}" aria-label="Slide {number} of {total}">'
         f'<div class="top"><span class="wordmark"><span class="mark">r/</span>reliaburger</span>'

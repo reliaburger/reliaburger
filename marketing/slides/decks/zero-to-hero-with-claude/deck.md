@@ -15,7 +15,7 @@ speaker: Mark Pawlikowski
 
 From an empty laptop to a cluster you can break, in one sitting.
 
-![Scrappy the robot flipping patties at the grill](scrappy/flip.webp)
+![A clay burger monster taking a bite of a burger under a reliaburger flag](scrappy/munch.webp)
 
 :::tags
 Laptops out
@@ -164,7 +164,8 @@ Claude reads the playbook, asks where, and builds **three small machines on your
 @layout step
 @section Hands on
 @step 2/11
-@scrappy diva: By hand? I cannot watch.
+@scrappy dance: By hand? I cannot watch.
+@gravy-class wide
 @notes Prefer to do it by hand, or Claude is busy? This is the same thing without the agent. The first line installs relish and builds the three machines. Verify then checks that every machine runs exactly the published release.
 
 ## Or do it by hand
@@ -181,7 +182,8 @@ One line installs it and builds the cluster. `verify` checks every machine runs 
 @layout step
 @section Hands on
 @step 3/11
-@gravy crates: Three machines. I counted. Twice.
+@gravy cart: Three machines. I counted. Twice.
+@gravy-class wide
 @notes Meet the kitchen. Nodes lists the three machines with their CPU, memory and disk. Council status shows them agreeing on who is in charge. They keep track of each other by gossip, and it works like gossip in an office: one tells its neighbours "I'm alive", they tell theirs, and in a moment everyone knows.
 
 ## Meet the kitchen
@@ -198,7 +200,7 @@ Three machines, all equal. They keep track of each other like **office gossip**:
 @layout step
 @section Hands on
 @step 4/11
-@scrappy serve: Order up.
+@scrappy courier: Order up.
 @notes Now we ship an app. We download a tiny demo. Build bakes it into a package inside the cluster, no Docker Desktop needed. Apply means: here is my recipe, cook it. Eight little apps start, one for each layer of the burger.
 
 ## Ship the burger
@@ -303,7 +305,7 @@ Claude can **look at everything and change nothing**. It reads the cluster and e
 @layout step
 @section Hands on
 @step 10/11
-@gravy lantern: A book. In the box. For 3 am.
+@gravy book: A book. In the box. For 3 am.
 @notes The whole manual lives inside the tool, for exactly the version you are running, and it works offline. No googling at 3 am.
 
 ## The manual is in the box
@@ -320,6 +322,8 @@ The whole manual, **inside the tool**, for the exact version you're running. Wor
 @layout step
 @section Hands on
 @step 11/11
+@gravy crumbs-plate:
+@gravy-class wide
 @notes Clean up the crumbs. Destroy removes the three machines, the second line unplugs Claude, and uninstall removes relish. Your laptop is back where it started.
 
 ## Clean up the crumbs
