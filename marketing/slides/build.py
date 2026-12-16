@@ -417,9 +417,9 @@ def timeline(decks):
             else:
                 links.append(f'<a class="pdf-link" href="{base}">SLIDES</a>')
             if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}.pdf').exists():
-                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}.pdf">PDF</a>')
+                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}.pdf">PDF - LAPTOP</a>')
             if not row["original"] and (OUT / row["slug"] / f'{row["slug"]}-split.pdf').exists():
-                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}-split.pdf">HALF-SCREEN PDF</a>')
+                links.append(f'<a class="pdf-link" href="{base}{row["slug"]}-split.pdf">PDF - PHONE</a>')
         if row["youtube"]:
             links.append(f'<a class="pdf-link" href="{html.escape(row["youtube"])}">VIDEO</a>')
         meta = " · ".join(html.escape(x) for x in (row["where"], row["who"]) if x)
