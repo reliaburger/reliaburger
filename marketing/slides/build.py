@@ -11,6 +11,7 @@ Standard library only. A deck page carries its own CSS and JavaScript, so it
 is one HTML file plus the pictures it points at, and it opens from disk.
 The deck format is described in README.md.
 """
+import hashlib
 import html
 import pathlib
 import re
@@ -249,6 +250,15 @@ def steps_bar(value, meta):
     return f'<p class="steps"><span class="said">{said}</span><span class="pips" aria-hidden="true">{bits}</span>{tail}</p>'
 
 
+def stamped(page):
+    """Puts each shared picture's fingerprint in its link. Browsers keep pictures for
+    hours: without it a changed picture shows up old on a new page, in the old shape."""
+    def stamp(link):
+        picture = ROOT / link[1]
+        return f"{link[0]}?v={hashlib.sha256(picture.read_bytes()).hexdigest()[:8]}"
+    return re.sub(r"\.\./_shared/([\w./-]+)", stamp, page)
+
+
 def tower(steps):
     """The last slide of a demo: every step becomes a patty, feedback the lettuce."""
     def layer(kind, bit=""):
@@ -352,7 +362,7 @@ def build(deck_dir):
         shutil.copyfile(original, target / f"{deck_dir.name}.pdf")
         (target / "index.html").unlink(missing_ok=True)
     else:
-        (target / "index.html").write_text(page, encoding="utf-8")
+        (target / "index.html").write_text(stamped(page), encoding="utf-8")
     print(f"{deck_dir.name}: {len(slides)} slides")
     meta["slug"] = deck_dir.name
     meta["slides"] = len(slides)
