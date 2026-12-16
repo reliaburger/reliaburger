@@ -122,6 +122,14 @@ img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height:
 .L-statement h2 { font-size: 2.7em; max-width: 15em; }
 .L-statement .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); max-width: 30em; }
 
+/* Layout: scene, a whole drawn scene beside the words (under them on half a screen) */
+.L-scene .body { padding-right: 28.8em; }
+.L-scene h2 { font-size: 1.95em; }
+.L-scene .cards { grid-template-columns: minmax(0, 1fr); gap: .6em; margin-bottom: 0; }
+.L-scene .card { padding: .7em .9em .5em; }
+.L-scene .card .label { margin-bottom: .4em; }
+.slide.L-scene .body > img.art { position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 27.4em; height: auto; aspect-ratio: 6 / 5; max-height: none; object-fit: cover; object-position: 80% 50%; mix-blend-mode: normal; border-radius: 4px; }
+
 /* Cards: hover lifts the card and pulls the accent rule in */
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 1em; margin: .5em 0 .8em; }
 .card { border: 1px solid var(--line); border-left: 3px solid var(--line); background: var(--paper); padding: 1em 1.1em .9em; transition: transform .18s, border-color .18s, background .18s, box-shadow .18s; }
@@ -258,6 +266,11 @@ body.show-notes .slide.current .notes { display: block; position: fixed; left: 0
 .split .L-title .body { padding-right: 0; }
 .split .L-title .body > .tags { order: 1; }
 .split .slide.L-title .body > img.art { order: 2; position: static; align-self: center; width: 15em; margin-top: 2.4em; transform: none; }
+.split .L-scene .body { padding-right: 0; justify-content: flex-start; }
+.split .slide.L-scene .body > img.art { position: static; order: 2; flex: 1 1 0; min-height: 12em; width: 100%; height: auto; aspect-ratio: auto; transform: none; margin-top: .6em; object-position: 50% 66%; }
+.split .L-scene .cards { grid-template-columns: minmax(0, .74fr) minmax(0, 1.4fr); margin-top: .2em; }
+.split .L-scene .card { padding: .6em .8em .3em; }
+.split .L-scene .card p:not(.label) { font-size: calc(.78em * var(--text)); line-height: 1.4; }
 .split .L-statement h2 { font-size: 2.9em; }
 .split .L-statement .body > p:not(.kicker) { font-size: calc(1.2em * var(--text)); max-width: none; }
 .split .L-outro h2 { font-size: 2.7em; }
@@ -428,7 +441,9 @@ ol li::before { content: none; }
   .body { justify-content: flex-start; padding-top: 1.2em; flex: none; }
   h1 { font-size: 2.2em; } h2, .L-statement h2, .L-outro h2 { font-size: 1.6em; }
   .cards, .cols, .L-calories .cols, .qrs { grid-template-columns: minmax(0, 1fr); }
-  .L-title .body { padding-right: 0; }
+  .L-title .body, .L-scene .body { padding-right: 0; }
+  .split .L-scene .cards { grid-template-columns: minmax(0, 1fr); }
+  .slide.L-scene .body > img.art, .split .slide.L-scene .body > img.art { position: static; order: 0; flex: none; transform: none; width: 100%; height: auto; min-height: 0; aspect-ratio: 4 / 3; margin: .2em 0 .8em; }
   .slide.L-title .body > img.art { position: static; transform: none; width: 9em; margin: .6em auto 0; }
   .L-title .body:has(> img.art[src*="scrappy"]), .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; }
   .slide.L-title .body > img.art[src*="scrappy"] { width: 15em; transform: none; }

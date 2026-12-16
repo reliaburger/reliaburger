@@ -111,7 +111,7 @@ A slide starts with its options, one per line, then its content:
 
 | Option | What it does |
 |---|---|
-| `@layout title` | `title`, `plain` (the default), `statement`, `calories`, `step`, `outro` |
+| `@layout title` | `title`, `plain` (the default), `statement`, `scene`, `calories`, `step`, `outro` |
 | `@section Hands on` | The label top right |
 | `@kicker 01 / What it is` | The small rust line above the heading |
 | `@step 3/11` | Instead of a kicker: "Step 3 of 11" and a segmented bar across the slide. The bar stands still; only the newest segment fills |
@@ -147,6 +147,7 @@ Content is a small Markdown:
   - `:::qrs` – QR tiles: each starts at its `![](...)` line
 
 Layouts: `title` puts the picture on the right; `statement` is one big line;
+`scene` is a whole drawn scene beside the words, or under them on half a screen;
 `step` is a demo step (heading, commands, then what they do in plain words and
 a "Look for:" list); `calories` is the two-column comparison; `outro` is the
 QR page.

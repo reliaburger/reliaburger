@@ -64,9 +64,30 @@ No platform team
 Bring your Kubernetes YAML
 :::
 ---
+@layout scene
+@section Why not your own
+@kicker 03 / Should you build your own?
+@notes If you know Kubernetes well, you can do this: ten or eleven years of scars, one good prompt, and an AI writes you a container orchestrator this week. It will start containers, and the demo will look great. The question is what happens next. Upgrades, a split network, a full disk, a leaked key, at 3 am, in code nobody has read. Do you have the time? Do you need the complexity? Our opinion: use one that somebody already broke a thousand times. Miko has been on Kubernetes since version 1.0 in 2015, running platforms in fintech, and wrote PowerfulSeal and Goldpinger, two open-source tools for breaking and checking clusters. Reliaburger was made and tested with more than 500,000 dollars' worth of AI tokens (the team's own figure). It is still a prototype, and it says so. If you would enjoy building your own, you are exactly who we want in this kitchen.
+
+## You could prompt your own orchestrator. Please don't.
+
+With AI and your Kubernetes scars, it takes **one prompt**. Then it's yours: every upgrade, every bug, every 3 am.
+
+![A wrecked burger kitchen full of mismatched clay robots, patties and lettuce flying](assets/robot-chaos.webp)
+
+:::cards
+^ Yours, by Friday
+### A hot mess that demos well
+It runs. Nobody has tried to break it yet.
+
+^ Ours
+### A chef who has been burnt before
+On Kubernetes since day one. Fintech SRE. Solo dev behind **PowerfulSeal** and **Goldpinger**. **$500K+ of tokens** spent making and testing it.
+:::
+---
 @layout calories
 @section Side by side
-@kicker 03 / The calorie table
+@kicker 04 / The calorie table
 @notes Read the table left to right: what every platform needs, what you would go shopping for on Kubernetes, and the part of the burger that already does it. The food names are the real names of the parts. Hover a row to read it out. On the right: what is left out on purpose, and why a shorter list is the point. Fewer parts means fewer upgrades, fewer 3 am surprises and something one person can actually understand.
 
 ## Same meal. A shorter list of ingredients.
@@ -109,7 +130,7 @@ Bring your Kubernetes YAML
 ---
 @layout statement
 @section Hands on
-@kicker 04 / The demo
+@kicker 05 / The demo
 @dark
 @gravy laptop: A laptop. Warm. I approve.
 @notes From here on it's hands on. This is the demo Marcos Novelli Harispe ran at LLMday Montevideo, step by step. Each slide has the commands on top and, under them, what they do in plain words. Type them yourself, or paste them to Claude and watch. You need an Apple-silicon Mac, or Linux with KVM, about 8 GiB of free memory and 15 GiB of disk. Close some Chrome tabs.
@@ -314,7 +335,7 @@ Machines gone, Claude unplugged, relish removed. **Your laptop is back where it 
 @layout outro
 @step feedback
 @section Your turn
-@kicker 05 / Your turn
+@kicker 06 / Your turn
 @scrappy plate: Order up.
 @gravy-class plate
 @notes That's it. Reliaburger is young, and that is the exciting part: right now you can shape where it goes. Scan the left code and tell us what broke, what is missing and what confused you. It takes two minutes and Miko reads every one. Or skip the form: the right code is the repository. Small fixes, docs and tests can go straight to a pull request. Thank you.
