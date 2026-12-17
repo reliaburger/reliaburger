@@ -11,7 +11,8 @@
 #                                booted by UEFI HTTP Boot, whose URL
 #                                systemd-stub records)
 #   reliaburger.disk=/dev/<name> install here instead of the largest fixed disk
-#   reliaburger.wipe=1           overwrite a disk that already has partitions
+#   reliaburger.wipe=1           overwrite a disk that already has partitions,
+#                                unless it holds a node's data (holds-node)
 #   reliaburger.ask=<URL>        relish netboot passes this: report a disk
 #                                that isn't empty there and wipe it only if
 #                                the operator says so (ask-to-wipe)
@@ -145,6 +146,11 @@ if [ -n "$(lsblk -nlo NAME "$disk" | tail -n +2)" ] || blkid -p "$disk" >/dev/nu
     fi
     ask=$(arg reliaburger.ask)
     if [ "$(arg reliaburger.wipe)" = 1 ]; then
+        if /usr/lib/reliaburger/holds-node "$disk"; then
+            # A prepared node's data: a command line alone never wipes it
+            # (#2885). relish netboot asks its operator instead.
+            fail "$disk holds a Reliaburger node's data, and reliaburger.wipe=1 doesn't wipe a node; reinstall it with relish netboot --reinstall and answer y there"
+        fi
         say "reliaburger.wipe=1 is set"
     elif [ -n "$ask" ]; then
         # relish netboot: the operator decides, never this machine.

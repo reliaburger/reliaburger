@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 use super::MacAddress;
 use super::installed::BootClient;
+use crate::appliance::prepare::NODE_DATA_LABEL;
 
 /// How long a question waits for the operator, counted from the report.
 /// The installer polls for a little longer (15 minutes), so it always
@@ -120,6 +121,16 @@ impl DiskReport {
         self.table.is_none() && self.fstype.is_none() && self.volumes.is_empty()
     }
 
+    /// True when the disk holds a prepared node's data volume: a
+    /// filesystem labelled [`NODE_DATA_LABEL`].
+    pub fn holds_node(&self) -> bool {
+        self.label.as_deref() == Some(NODE_DATA_LABEL)
+            || self
+                .volumes
+                .iter()
+                .any(|volume| volume.label.as_deref() == Some(NODE_DATA_LABEL))
+    }
+
     /// One line for the operator, such as `/dev/mmcblk0, 7.8 GB, gpt,
     /// 2 partitions: vfat "EFI", ext4 "ThinOS"`. Labels come from the
     /// machine, so they're quoted and escaped: a label can't move the
@@ -151,7 +162,12 @@ impl DiskReport {
                 .collect();
             parts.push(format!("{count} {what}: {}", contents.join(", ")));
         }
-        parts.join(", ")
+        let summary = parts.join(", ");
+        if self.holds_node() {
+            format!("{summary}; it holds a Reliaburger node's data")
+        } else {
+            summary
+        }
     }
 }
 
@@ -277,7 +293,8 @@ impl WipeDecision {
 }
 
 /// The decision that needs no question: a blank disk installs, and a disk
-/// on a machine `--wipe` lists is wiped. `None` means ask the operator.
+/// on a machine `--wipe` lists is wiped, unless it holds a node's data
+/// (#2885). `None` means ask the operator.
 pub fn without_asking(
     report: &DiskReport,
     mac: Option<MacAddress>,
@@ -285,6 +302,8 @@ pub fn without_asking(
 ) -> Option<WipeDecision> {
     if report.is_blank() {
         Some(WipeDecision::Install)
+    } else if report.holds_node() {
+        None
     } else if mac.is_some_and(|mac| pre_approved.contains(&mac)) {
         Some(WipeDecision::WipeAndInstall)
     } else {
@@ -293,7 +312,8 @@ pub fn without_asking(
 }
 
 /// The whole decision table. Only a blank disk, a `--wipe` MAC or the
-/// operator's yes lets the installer write; everything else declines.
+/// operator's yes lets the installer write, and a disk holding a node's
+/// data needs the yes; everything else declines.
 pub fn decide(
     report: &DiskReport,
     mac: Option<MacAddress>,
@@ -426,6 +446,33 @@ mod tests {
     );
 
     const BLANK: &str = r#"NAME="/dev/mmcblk0" TYPE="disk" SIZE="7818182656" PTTYPE="" FSTYPE="" LABEL="" PARTLABEL="""#;
+
+    /// A Wyse 3040 that installed Reliaburger OS and was then claimed:
+    /// its data partition's filesystem carries the node label.
+    const NODE: &str = concat!(
+        r#"NAME="/dev/mmcblk0" TYPE="disk" SIZE="7818182656" PTTYPE="gpt" FSTYPE="" LABEL="" PARTLABEL="""#,
+        "\n",
+        r#"NAME="/dev/mmcblk0p1" TYPE="part" SIZE="536870912" PTTYPE="gpt" FSTYPE="vfat" LABEL="ESP" PARTLABEL="esp""#,
+        "\n",
+        r#"NAME="/dev/mmcblk0p2" TYPE="part" SIZE="1153433600" PTTYPE="gpt" FSTYPE="erofs" LABEL="" PARTLABEL="reliaburger_x86-64""#,
+        "\n",
+        r#"NAME="/dev/mmcblk0p3" TYPE="part" SIZE="67108864" PTTYPE="gpt" FSTYPE="" LABEL="" PARTLABEL="reliaburger_x86-64_verity""#,
+        "\n",
+        r#"NAME="/dev/mmcblk0p4" TYPE="part" SIZE="4000000000" PTTYPE="gpt" FSTYPE="btrfs" LABEL="reliaburger-node" PARTLABEL="reliaburger-data""#,
+        "\n",
+    );
+
+    fn node() -> DiskReport {
+        DiskReport::parse(NODE).unwrap()
+    }
+
+    /// The same disk installed but never claimed: the image's own label.
+    fn installed() -> DiskReport {
+        DiskReport::parse(
+            &NODE.replace(r#"LABEL="reliaburger-node""#, r#"LABEL="reliaburger-data""#),
+        )
+        .unwrap()
+    }
 
     fn mac() -> MacAddress {
         MAC.parse().unwrap()
@@ -638,6 +685,62 @@ mod tests {
             Some(WipeDecision::WipeAndInstall)
         );
         assert_eq!(without_asking(&used(), Some(mac()), &[]), None);
+    }
+
+    #[test]
+    fn a_node_disk_is_known_by_its_data_volume_label() {
+        assert!(node().holds_node());
+        assert!(!installed().holds_node());
+        assert!(!used().holds_node());
+        assert!(!blank().holds_node());
+        // A label on the whole disk counts too: it's still that volume.
+        let whole = DiskReport::parse(
+            r#"NAME="/dev/sda" TYPE="disk" SIZE="8000000000" PTTYPE="" FSTYPE="btrfs" LABEL="reliaburger-node" PARTLABEL="""#,
+        )
+        .unwrap();
+        assert!(whole.holds_node());
+    }
+
+    /// #2885: a restarted `--reinstall --wipe` run wiped the cluster's
+    /// leader. `--wipe` alone never wipes a node's disk: only the
+    /// operator's yes at the terminal does.
+    #[test]
+    fn a_node_disk_is_wiped_only_on_the_operators_yes_even_with_wipe() {
+        let listed = [mac()];
+        assert_eq!(without_asking(&node(), Some(mac()), &listed), None);
+        for (answer, want) in [
+            (Answer::NoTerminal, WipeDecision::Decline),
+            (Answer::NoAnswer, WipeDecision::Decline),
+            (Answer::No, WipeDecision::Decline),
+            (Answer::Yes, WipeDecision::WipeAndInstall),
+        ] {
+            assert_eq!(
+                decide(&node(), Some(mac()), &listed, answer),
+                want,
+                "{answer:?}"
+            );
+            assert_eq!(
+                decide(&node(), Some(mac()), &[], answer),
+                want,
+                "{answer:?}"
+            );
+        }
+        // Installed but never claimed: nothing of a node's to lose, so
+        // --wipe still covers it.
+        assert_eq!(
+            without_asking(&installed(), Some(mac()), &listed),
+            Some(WipeDecision::WipeAndInstall)
+        );
+    }
+
+    #[test]
+    fn the_summary_says_when_a_disk_holds_a_node() {
+        let summary = node().summary();
+        assert!(
+            summary.ends_with(r#"btrfs "reliaburger-node"; it holds a Reliaburger node's data"#),
+            "{summary}"
+        );
+        assert!(!installed().summary().contains("node's data"));
     }
 
     #[test]

@@ -620,24 +620,24 @@ fn print_summary(
 
 /// The summary's lines on used disks: which machines `--wipe` wipes
 /// without asking, and what happens to every other used disk. With
-/// `--wipe`, the question is only for the machines it doesn't list, and
-/// the line says so (#2885).
+/// `--wipe`, the question is for the machines it doesn't list and for any
+/// disk that holds a node's data, and the lines say so (#2885).
 fn wipe_summary(wipe: &[MacAddress], terminal: bool) -> Vec<String> {
     let mut lines = Vec::new();
     let others = if wipe.is_empty() {
-        "a machine"
+        "a machine whose disk isn't blank"
     } else {
         let macs: Vec<String> = wipe.iter().map(|m| m.to_string()).collect();
         lines.push(format!(
-            "  --wipe: the disks of {} are wiped without asking",
+            "  --wipe: the disks of {} are wiped without asking, unless one holds a node's data",
             macs.join(", ")
         ));
-        "any other machine"
+        "any other machine whose disk isn't blank, and any node,"
     };
     lines.push(if terminal {
-        format!("  {others} whose disk isn't blank asks here first: answer y to wipe it")
+        format!("  {others} asks here first: answer y to wipe it")
     } else {
-        format!("  no terminal to ask on: {others} whose disk isn't blank keeps its disk")
+        format!("  no terminal to ask on: {others} keeps its disk")
     });
     lines
 }
@@ -730,8 +730,8 @@ mod tests {
     }
 
     /// #2885: the `--wipe` line and the question line read together. A
-    /// listed machine is wiped without a question, so the question is for
-    /// every other machine, and the line says "any other".
+    /// listed machine is wiped without a question unless its disk holds a
+    /// node, so the question is for every other machine and every node.
     #[test]
     fn the_wipe_lines_do_not_promise_a_question_to_listed_machines() {
         let listed: Vec<MacAddress> = vec![
@@ -741,13 +741,13 @@ mod tests {
         assert_eq!(
             wipe_summary(&listed, true),
             [
-                "  --wipe: the disks of 8c:ec:4b:54:51:92, 8c:ec:4b:55:2b:c4 are wiped without asking",
-                "  any other machine whose disk isn't blank asks here first: answer y to wipe it",
+                "  --wipe: the disks of 8c:ec:4b:54:51:92, 8c:ec:4b:55:2b:c4 are wiped without asking, unless one holds a node's data",
+                "  any other machine whose disk isn't blank, and any node, asks here first: answer y to wipe it",
             ]
         );
         assert_eq!(
             wipe_summary(&listed, false)[1],
-            "  no terminal to ask on: any other machine whose disk isn't blank keeps its disk"
+            "  no terminal to ask on: any other machine whose disk isn't blank, and any node, keeps its disk"
         );
         assert_eq!(
             wipe_summary(&[], true),

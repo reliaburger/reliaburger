@@ -330,8 +330,9 @@ async fn report_installed(
 }
 
 /// Decide what happens to a reported disk: at once for a blank disk, a
-/// `--wipe` machine or one declined already this session; otherwise ask
-/// the operator, if there's a terminal to ask on.
+/// `--wipe` machine (unless its disk holds a node's data) or one declined
+/// already this session; otherwise ask the operator, if there's a
+/// terminal to ask on.
 async fn settle_disk(
     state: Arc<HttpState>,
     ticket: String,
@@ -369,10 +370,12 @@ async fn settle_disk(
         (wipe::decide(&report, client.mac, &state.wipe, answer), why)
     } else {
         let decision = wipe::decide(&report, client.mac, &state.wipe, Answer::NoTerminal);
-        (
-            decision,
-            "no terminal to ask on, and --wipe doesn't list it",
-        )
+        let why = if report.holds_node() {
+            "it holds a node's data, and there's no terminal to ask on"
+        } else {
+            "no terminal to ask on, and --wipe doesn't list it"
+        };
+        (decision, why)
     };
     let what = match decision {
         WipeDecision::Install => "installing",
@@ -1298,6 +1301,62 @@ mod tests {
         assert_eq!(settled(&f.state, &ticket).await, "decline\n");
         let lines = f.lines.lock().unwrap();
         assert!(lines.iter().any(|l| l.contains("--wipe")), "{lines:?}");
+    }
+
+    /// An installed, claimed node: its data volume carries the node label.
+    const NODE: &str = concat!(
+        r#"NAME="/dev/vda" TYPE="disk" SIZE="8589934592" PTTYPE="gpt" FSTYPE="" LABEL="" PARTLABEL="""#,
+        "\n",
+        r#"NAME="/dev/vda4" TYPE="part" SIZE="4000000000" PTTYPE="gpt" FSTYPE="btrfs" LABEL="reliaburger-node" PARTLABEL="reliaburger-data""#,
+        "\n",
+    );
+
+    /// #2885: `--wipe` listed the machine, but its disk holds a node, so
+    /// the operator is asked anyway, and only their yes wipes it.
+    #[tokio::test]
+    async fn a_listed_machine_holding_a_node_is_asked_first() {
+        let (ask, type_line, prompts) = operator();
+        let f = fixture_asking(
+            vec![],
+            false,
+            vec![MAC.parse().unwrap()],
+            Some(ask),
+            Duration::from_secs(30),
+        );
+        let install = install_ticket(&f.state, MAC).await;
+        let (_, ticket) = report(&f.state, &format!("mac={MAC}&ticket={install}"), NODE).await;
+        let prompt = wait_for_prompt(&prompts).await;
+        assert!(
+            prompt.contains("it holds a Reliaburger node's data"),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("wipe? [y/N]"), "{prompt}");
+        assert_eq!(verdict(&f.state, &ticket).await.1, "wait\n");
+        type_line.send("y".to_string()).unwrap();
+        assert_eq!(settled(&f.state, &ticket).await, "wipe\n");
+    }
+
+    /// The 5 December run had a terminal; a run without one must not wipe
+    /// a node either, whatever `--wipe` lists.
+    #[tokio::test]
+    async fn without_a_terminal_a_listed_node_keeps_its_disk() {
+        let f = fixture_asking(
+            vec![],
+            false,
+            vec![MAC.parse().unwrap()],
+            None,
+            Duration::from_secs(30),
+        );
+        let install = install_ticket(&f.state, MAC).await;
+        let (_, ticket) = report(&f.state, &format!("mac={MAC}&ticket={install}"), NODE).await;
+        assert_eq!(settled(&f.state, &ticket).await, "decline\n");
+        let lines = f.lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains(
+                "leaving it alone (it holds a node's data, and there's no terminal to ask on)"
+            )),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]
