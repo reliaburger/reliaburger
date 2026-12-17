@@ -149,7 +149,7 @@ Content is a small Markdown:
   - `:::qrs` – QR tiles: each starts at its `![](...)` line
 
 Layouts: `title` puts the picture on the right; `statement` is one big line;
-`panorama` is one headline over a scene that runs from edge to edge: give it two
+`panorama` is one headline over a scene as wide as the slide: give it two
 pictures, the wide one first and a tall one for half a screen and phones.
 `scene` is a whole drawn scene beside the words, or under them on half a screen;
 `step` is a demo step (heading, commands, then what they do in plain words and
@@ -190,7 +190,9 @@ seen from above), stacked by `.tower` in
 The fleet scene (`assets/fleet-wide.webp`, `assets/fleet-tall.webp`) is a collage:
 every ship, creature and sailor is its own cut-out in `fleet/`, and
 `python3 tools/fleet_scene.py` puts them together. To move a piece, change its line
-there and run it again. No product logos in it, only sea creatures.
+there and run it again. The pieces stand in rows on the plain page, each with its
+own shadow: no sea behind them and nothing pasted onto the ship (that looked
+like floating figures). No product logos in it, only sea creatures.
 
 The full-size originals of drawn pictures are in `originals/`. They are not copied to
 the site: start from them when a picture is needed bigger or elsewhere.

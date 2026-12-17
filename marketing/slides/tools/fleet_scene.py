@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The fleet scene: one over-complicated clay ship and everything it needs.
+"""The fleet scene: one over-complicated clay ship and everything it needs,
+set out like toys on a table: no sea, nothing pasted onto the ship.
 
     python3 marketing/slides/tools/fleet_scene.py
         builds assets/fleet-wide.webp (the 16:9 slide) and assets/fleet-tall.webp
@@ -17,7 +18,7 @@ import pathlib
 import sys
 
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageDraw, ImageFilter
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "fleet"
@@ -100,133 +101,81 @@ def fitted(name, height=None, width=None, flip=False, turn=0):
     return im
 
 
-def put(canvas, name, x, base, height=None, width=None, flip=False, turn=0, sink=0.0):
-    """x = centre, base = where the piece stands. sink cuts that share off the bottom (it's under water)."""
-    im = fitted(name, height and height * SCALE, width and width * SCALE, flip, turn)
-    if sink:
-        im = im.crop((0, 0, im.width, round(im.height * (1 - sink))))
+def stand(canvas, name, x, base, height=None, width=None, flip=False, shadow=True):
+    """Put a piece on the table at `base`, with the soft shadow that holds it there."""
+    im = fitted(name, height and height * SCALE, width and width * SCALE, flip)
+    if not shadow:  # the ship is drawn from above: the row in front holds it down
+        canvas.alpha_composite(im, (round(x * SCALE - im.width / 2), round(base * SCALE - im.height)))
+        return
+    w, h = round(im.width * 0.92), max(6, round(im.width * 0.07))
+    pad = h * 2
+    shadow = Image.new("L", (w + 2 * pad, h + 2 * pad), 0)
+    ImageDraw.Draw(shadow).ellipse((pad, pad, pad + w, pad + h), fill=70)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(h * 0.45))
+    dark = Image.new("RGBA", shadow.size, (40, 34, 28, 0))
+    dark.putalpha(shadow)
+    canvas.alpha_composite(dark, (round(x * SCALE - dark.width / 2), round(base * SCALE - dark.height / 2 - h * 0.25)))
     canvas.alpha_composite(im, (round(x * SCALE - im.width / 2), round(base * SCALE - im.height)))
 
 
-def waves(canvas, top, height, shift=0, flip=False, shade=1.0):
-    """A band of sea right across, its crests at `top`."""
-    sea = piece("sea")
-    if flip:
-        sea = sea.transpose(Image.FLIP_LEFT_RIGHT)
-    k = height * SCALE / sea.height
-    sea = sea.resize((round(sea.width * k), round(sea.height * k)), Image.LANCZOS)
-    if shade != 1.0:
-        r, g, b, a = sea.split()
-        sea = Image.merge("RGBA", (*ImageEnhance.Brightness(Image.merge("RGB", (r, g, b))).enhance(shade).split(), a))
-    x = -round((shift * SCALE) % sea.width)
-    mirror = sea.transpose(Image.FLIP_LEFT_RIGHT)
-    n = 0
-    while x < canvas.width:
-        canvas.alpha_composite(sea if n % 2 == 0 else mirror, (x, round(top * SCALE)))
-        x += sea.width
-        n += 1
+def scene(size, rows):
+    canvas = Image.new("RGBA", (round(size[0] * SCALE), round(size[1] * SCALE)), (0, 0, 0, 0))
+    for base, row in rows:
+        for name, x, kw in row:
+            stand(canvas, name, x, base, **kw)
+    return canvas
 
 
-def on_ship(canvas, box, name, sx, sy, sh, **kw):
-    """Place by the ship's own percentages: sx, sy = where the feet are, sh = height."""
-    x0, y0, w, h = box
-    put(canvas, name, x0 + w * sx / 100, y0 + h * sy / 100, height=h * sh / 100, **kw)
-
-
-CREW = [
-    # name, x%, feet y%, height%, options
-    ("containers", 13, 35.5, 15, {}),
-    ("megaphone", 33, 21.5, 12, {}),
-    ("torch", 39.5, 22, 11, {}),
-    ("lookout", 50.7, 23.5, 10, {}),
-    ("falcon", 68.2, 28, 10, {}),
-    ("monkey", 57.5, 33, 12, {"turn": 12}),
-    ("map", 62, 39.5, 13, {}),
-    ("loki", 55, 47, 12, {}),
-    ("clerk", 22, 34.5, 13, {}),
-    ("wheel", 6.5, 42, 10, {}),
-    ("hound", 16.5, 22, 8, {"flip": True}),
-    ("welder", 43, 53, 11, {}),
-    ("mop", 9, 61, 12, {}),
-    ("crate", 73, 51, 13, {}),
-    ("guard", 80.5, 50.5, 13, {}),
-    ("spyglass", 71.5, 39.5, 11, {"flip": True}),
-    ("barrel", 79, 72, 10, {}),
-    ("helm", 89, 72, 36, {"flip": True}),
-]
-
-
+# Rows from the back to the front: (where the row stands, [(piece, centre x, size)]).
+# Every piece stands on the table. Nothing is put on the ship: it is busy enough.
 def wide():
-    W, H = 3600, 1300
-    c = Image.new("RGBA", (round(W * SCALE), round(H * SCALE)), (0, 0, 0, 0))
-    ship_w = 1800
-    ship_h = ship_w * piece("ship").height / piece("ship").width
-    box = (900, 0, ship_w, ship_h)
-    # far back: what stands in the sea behind everything
-    put(c, "lighthouse", 170, 1000, height=700)
-    put(c, "crane", 560, 960, height=520)
-    put(c, "sailboat", 3400, 930, height=480, flip=True)
-    put(c, "steamer", 2900, 900, height=300, flip=True)
-    waves(c, 800, 300, shift=400, flip=True, shade=0.92)
-    put(c, "ship", box[0] + ship_w / 2, box[1] + ship_h, width=ship_w)
-    for name, sx, sy, sh, kw in CREW:
-        on_ship(c, box, name, sx, sy, sh, **kw)
-    put(c, "bee", 2100, 150, height=150)
-    # the fleet, row by row towards the front, a band of sea between the rows
-    put(c, "fireboat", 3080, 1010, height=330, flip=True)
-    put(c, "pilot", 520, 995, height=260)
-    put(c, "patrol", 3420, 990, height=240, flip=True)
-    put(c, "buoy", 935, 990, height=240)
-    waves(c, 930, 320, shift=120)
-    put(c, "tug", 780, 1135, height=300)
-    put(c, "barge", 2570, 1130, height=280, flip=True)
-    put(c, "raft", 1330, 1130, height=280)
-    put(c, "dinghy", 2230, 1105, height=190)
-    put(c, "rowboat", 1770, 1110, height=200)
-    put(c, "submarine", 3000, 1115, height=220, flip=True)
-    put(c, "whale", 330, 1150, width=620)
-    waves(c, 1060, 300, shift=900, flip=True, shade=1.06)
-    put(c, "squid", 3330, 1330, height=480)
-    put(c, "octopus", 2030, 1270, height=300)
-    put(c, "crab", 1100, 1240, height=200)
-    waves(c, 1180, 260, shift=1500)
-    return c
+    return scene((3200, 1090), [
+        (850, [
+            ("lighthouse", 170, {"height": 600}),
+            ("crane", 520, {"height": 470}),
+            ("ship", 1500, {"width": 1340, "shadow": False}),
+            ("sailboat", 2560, {"height": 500, "flip": True}),
+            ("steamer", 2990, {"height": 300, "flip": True}),
+        ]),
+        (1050, [
+            ("whale", 250, {"width": 420}),
+            ("tug", 640, {"height": 230}),
+            ("crab", 930, {"height": 160}),
+            ("clerk", 1150, {"height": 250}),
+            ("monkey", 1370, {"height": 240}),
+            ("octopus", 1650, {"height": 230}),
+            ("helm", 2000, {"height": 430, "flip": True}),
+            ("guard", 2270, {"height": 270}),
+            ("hound", 2480, {"height": 160, "flip": True}),
+            ("submarine", 2740, {"height": 190, "flip": True}),
+            ("squid", 3030, {"height": 340}),
+        ]),
+    ])
 
 
 def tall():
-    W, H = 2000, 1450
-    c = Image.new("RGBA", (round(W * SCALE), round(H * SCALE)), (0, 0, 0, 0))
-    ship_w = 1640
-    ship_h = ship_w * piece("ship").height / piece("ship").width
-    box = (180, 60, ship_w, ship_h)
-    put(c, "lighthouse", 120, 1000, height=640)
-    put(c, "sailboat", 1820, 930, height=400, flip=True)
-    waves(c, 780, 300, shift=400, flip=True, shade=0.92)
-    put(c, "ship", box[0] + ship_w / 2, box[1] + ship_h, width=ship_w)
-    for name, sx, sy, sh, kw in CREW:
-        on_ship(c, box, name, sx, sy, sh, **kw)
-    put(c, "bee", 1250, 170, height=150)
-    put(c, "crane", 200, 1030, height=470)
-    put(c, "steamer", 1790, 985, height=300, flip=True)
-    put(c, "pilot", 590, 975, height=260)
-    put(c, "patrol", 1010, 970, height=240)
-    put(c, "buoy", 1380, 970, height=240)
-    waves(c, 910, 320, shift=120)
-    put(c, "fireboat", 1500, 1140, height=330, flip=True)
-    put(c, "tug", 430, 1135, height=300)
-    put(c, "raft", 930, 1130, height=280)
-    waves(c, 1060, 300, shift=900, flip=True, shade=1.06)
-    put(c, "whale", 330, 1310, width=620)
-    put(c, "barge", 1660, 1280, height=280, flip=True)
-    put(c, "dinghy", 1220, 1260, height=190)
-    put(c, "rowboat", 830, 1260, height=200)
-    waves(c, 1210, 300, shift=300)
-    put(c, "submarine", 620, 1385, height=220)
-    put(c, "squid", 1760, 1480, height=480)
-    put(c, "octopus", 1250, 1410, height=300)
-    put(c, "crab", 170, 1395, height=200)
-    waves(c, 1320, 300, shift=1500, flip=True)
-    return c
+    return scene((2000, 1740), [
+        (985, [
+            ("lighthouse", 130, {"height": 470}),
+            ("ship", 1040, {"width": 1560, "shadow": False}),
+        ]),
+        (1350, [
+            ("crane", 190, {"height": 380}),
+            ("whale", 600, {"width": 400}),
+            ("helm", 1020, {"height": 400, "flip": True}),
+            ("sailboat", 1420, {"height": 360, "flip": True}),
+            ("squid", 1800, {"height": 320}),
+        ]),
+        (1690, [
+            ("tug", 190, {"height": 220}),
+            ("crab", 500, {"height": 160}),
+            ("clerk", 730, {"height": 250}),
+            ("monkey", 950, {"height": 240}),
+            ("octopus", 1230, {"height": 230}),
+            ("guard", 1500, {"height": 270}),
+            ("submarine", 1790, {"height": 190, "flip": True}),
+        ]),
+    ])
 
 
 def main():
