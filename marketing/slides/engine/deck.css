@@ -32,9 +32,9 @@ b, strong { font-weight: 650; }
 .slide.dark .mark { color: #a83b15; }
 .section { text-transform: uppercase; }
 .bottom .num { color: var(--ink); font-weight: 600; }
-.back, .full { font: inherit; letter-spacing: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px; padding: .35em .7em; margin-right: 1.2em; cursor: pointer; }
+.back, .full, .keys { font: inherit; letter-spacing: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px; padding: .35em .7em; margin-right: 1.2em; cursor: pointer; }
 .full[hidden] { display: none; }
-.back:hover, .full:hover { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.back:hover, .full:hover, .keys:hover, .keys[aria-expanded="true"] { color: var(--paper); background: var(--ink); border-color: var(--ink); }
 .body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; position: relative; padding: 1em 0 .4em; overflow-wrap: break-word; }
 
 /* Type */
@@ -236,6 +236,12 @@ tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--i
 .progress { position: fixed; left: 0; bottom: 0; height: 3px; background: var(--accent); width: 0; z-index: 5; }
 .toast { position: fixed; left: 50%; bottom: 2.2em; transform: translate(-50%, 1em); background: #181b19; color: #fafbf9; font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .07em; text-transform: uppercase; padding: .7em 1em; border-radius: 3px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; z-index: 6; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+/* The shortcuts: closed until the "keys" button or the ? key asks. It hangs just
+   above the buttons; its sizes are in its own, smaller em. */
+.keys-panel { position: absolute; left: 7.1em; bottom: 6.4em; z-index: 8; display: grid; grid-template-columns: auto auto; align-items: center; gap: .6em 1.4em; background: #181b19; color: #fafbf9; border: 1px solid #4a524c; border-radius: 3px; padding: 1em 1.2em; font: 500 .62em var(--mono); letter-spacing: .07em; text-transform: uppercase; white-space: nowrap; cursor: auto; }
+.keys-panel[hidden], .keys-panel [hidden] { display: none; }
+.keys-panel kbd { display: inline-block; font: inherit; color: #f49463; border: 1px solid #4a524c; border-radius: 2px; padding: .2em .55em; margin-right: .4em; }
+.split .keys-panel { left: 3.2em; bottom: 5.4em; font-size: .7em; }
 .notes { display: none; }
 body.show-notes .slide.current .notes { display: block; position: fixed; left: 0; right: 0; bottom: 0; max-height: 34vh; overflow-y: auto; background: #111; color: #eee; font-size: .6em; line-height: 1.5; padding: 1em 4.4em 1.6em; border-top: 3px solid var(--orange); z-index: 7; cursor: auto; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -489,6 +495,7 @@ ol li::before { content: none; }
   .bubble { margin: 0 0 .5em; max-width: none; border-radius: .9em; }
   .bottom { margin-top: auto; }
   .bottom .foot { display: none; }
+  .keys, .keys-panel { display: none; } /* no keyboard on a phone */
   .qr img { width: 5.4em; height: 5.4em; }
   .qrs { grid-template-columns: minmax(0, 1fr); } .qr > div { min-width: 0; } .qr h3 { overflow-wrap: anywhere; }
   .qr a { font-size: calc(.78em * var(--text)); }
@@ -503,7 +510,7 @@ ol li::before { content: none; }
   .bubble { opacity: 1; transform: none; }
   .slide .gravy .layer .face { display: none; } /* the patty's flip side is for the show only */
   .cmds, .card { box-shadow: none; } /* phones and Preview draw a soft shadow as a grey box */
-  .progress, .toast, .back, .full, .notes { display: none; }
+  .progress, .toast, .back, .full, .keys, .notes { display: none; }
   .slide:last-of-type { break-after: auto; }
   .slide.dark { box-shadow: 0 .05in 0 var(--paper); } /* no white hairline under a dark page */
   .deck > :not(.slide) { display: none; }

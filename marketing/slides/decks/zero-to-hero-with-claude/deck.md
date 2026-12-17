@@ -54,7 +54,7 @@ Run it, break it, tell us. Feedback has changed a release the next day.
 @gravy-class captain
 @notes Say this plainly: we are not here to conquer Kubernetes, and nobody is asked to switch. Kubernetes is magnificent for banquets. Reliaburger is for the rising stars and the homelabs: small teams, a few machines, no platform team, who still deserve container orchestration that stays up. If you need what only Kubernetes has, stay there. It reads Kubernetes YAML, so you can bring your recipes.
 
-## Not here to conquer Kubernetes.
+## Kubernetes is an old friend.
 
 Nobody has to switch. This is for **rising stars and homelabs**: reliable container orchestration, without a PhD.
 

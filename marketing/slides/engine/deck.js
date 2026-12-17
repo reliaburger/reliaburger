@@ -155,6 +155,15 @@
     var text = document.fullscreenElement ? "exit full screen" : "full screen";
     fullButtons().forEach(function (button) { button.textContent = text; button.hidden = !canFull; });
   }
+
+  // The shortcuts: closed until the "keys" button or the ? key opens them.
+  var keysPanel = document.querySelector(".keys-panel");
+  function toggleKeys(open) {
+    if (!keysPanel) return;
+    keysPanel.hidden = open === undefined ? !keysPanel.hidden : !open;
+    document.querySelectorAll(".keys").forEach(function (button) { button.setAttribute("aria-expanded", String(!keysPanel.hidden)); });
+  }
+  if (keysPanel && !canFull) keysPanel.querySelectorAll("[data-full]").forEach(function (row) { row.hidden = true; });
   document.addEventListener("fullscreenchange", labelFull);
   labelFull();
 
@@ -206,7 +215,8 @@
     if (copy) { copyFrom(copy); return; }
     if (target.closest(".full")) { toggleFull(); return; }
     if (target.closest(".back")) { back(); return; }
-    if (target.closest("a, button, .gravy, .notes, input, textarea")) return;
+    if (target.closest(".keys")) { toggleKeys(); return; }
+    if (target.closest("a, button, .gravy, .notes, .keys-panel, input, textarea")) return;
     if (String(window.getSelection()) !== "") return;
     next();
   });
@@ -222,6 +232,8 @@
     else if (key === "f" || key === "F") {
       toggleFull();
     }
+    else if (key === "?") toggleKeys();
+    else if (key === "Escape") toggleKeys(false);
   });
 
   // A swipe moves either way on a touch screen; a tap goes forward.
