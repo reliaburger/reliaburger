@@ -149,8 +149,8 @@ Content is a small Markdown:
   - `:::qrs` – QR tiles: each starts at its `![](...)` line
 
 Layouts: `title` puts the picture on the right; `statement` is one big line;
-`panorama` is one headline over a scene as wide as the slide: give it two
-pictures, the wide one first and a tall one for half a screen and phones.
+`panorama` is one headline over one picture as wide as the slide. A second picture,
+if given, is used on half a screen and phones instead of the first.
 `scene` is a whole drawn scene beside the words, or under them on half a screen;
 `step` is a demo step (heading, commands, then what they do in plain words and
 a "Look for:" list); `calories` is the two-column comparison; `outro` is the
@@ -187,12 +187,11 @@ resize nothing moves, and the burger just stands there. The burger's pieces are 
 seen from above), stacked by `.tower` in
 `engine/deck.css`.
 
-The fleet scene (`assets/fleet-wide.webp`, `assets/fleet-tall.webp`) is a collage:
-every ship, creature and sailor is its own cut-out in `fleet/`, and
-`python3 tools/fleet_scene.py` puts them together. To move a piece, change its line
-there and run it again. The pieces stand in rows on the plain page, each with its
-own shadow: no sea behind them and nothing pasted onto the ship (that looked
-like floating figures). No product logos in it, only sea creatures.
+The fleet picture (`assets/fleet.webp`) is one generated group shot, made from the
+ship and the characters as references and cut out with `tools/fleet_scene.py whole`.
+It replaced two collages (figures pasted onto the ship looked like they floated; a
+row of toys looked like a catalogue). The single pieces stay in `fleet/` as spares.
+No product logos in it, only sea creatures.
 
 The full-size originals of drawn pictures are in `originals/`. They are not copied to
 the site: start from them when a picture is needed bigger or elsewhere.

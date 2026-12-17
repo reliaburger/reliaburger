@@ -66,12 +66,11 @@ Bring your Kubernetes YAML
 ---
 @layout panorama
 @section Who it is for
-@notes Let the picture do the talking, no explanation needed. Kubernetes is a fine ship, and it sails with a fleet: something to build and store images, something to deploy from Git, something to watch, something to guard the gate, something to break things on purpose, and a crew to keep all of it afloat. Every creature and boat here is one more thing to install, upgrade and understand. Hold that picture: the next slides are about doing the same job with one binary.
+@notes Let the picture do the talking, no explanation needed. The captain gives the order, and look who has to carry it out: Kubernetes is a fine ship, and it sails with a fleet. Something to build and store images, something to deploy from Git, something to watch, something to guard the gate, and a crew to keep all of it afloat. Every creature here is one more thing to install, upgrade and understand. Hold that picture: the next slides are about doing the same job with one binary.
 
 ## ...who needs a whole fleet to work
 
-![An absurdly complicated clay cargo ship, and lined up around it everything it needs: the captain at his wheel, a whale carrying containers, a squid and an octopus with tools, a crab, a tug, a submarine, a lighthouse, a crane and crew](assets/fleet-wide.webp)
-![The same clay ship and its fleet, in three rows](assets/fleet-tall.webp)
+![The captain out front, arm raised, giving the order; behind him an absurdly complicated clay cargo ship kept going by a whale carrying containers, a squid with a wrench, a grumpy octopus holding pipes together and a monkey in the rigging](assets/fleet.webp)
 ---
 @layout scene
 @section Why not your own
