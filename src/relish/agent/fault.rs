@@ -5,10 +5,11 @@
 //! the whole list, for an agent checking that a game day left nothing
 //! behind, or asking whether the slowness it's chasing was injected. It
 //! reads `GET /v1/fault?cluster=true`, the list `relish fault list` prints.
-//! The node that answers filters it to the token's scope (#2844), so a
-//! token confined to a namespace sees that namespace's faults and no node
-//! fault. Nothing here filters for safety: `--namespace` and `--node` only
-//! narrow what the cluster already let through.
+//! The node that answers filters it to the token's scope (#2844) and its
+//! `[permission]` block (#2986), so a token confined to a namespace sees
+//! that namespace's faults and no node fault. Nothing here filters for
+//! safety: `--namespace` and `--node` only narrow what the cluster already
+//! let through.
 //!
 //! It only reads. Injecting and clearing stay `relish fault`'s, run by a
 //! person or with a person's approval.

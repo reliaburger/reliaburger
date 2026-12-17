@@ -1177,6 +1177,63 @@ async fn fault_needs_the_fault_permission_action() {
     fixture.stop().await;
 }
 
+/// #2986: the fault list shows only the faults the caller's `[permission]`
+/// block grants `fault` on, as a clear does. A block on one app hides the
+/// other apps' faults and the node fault, which needs a cluster-wide grant.
+#[tokio::test]
+async fn fault_list_shows_only_the_faults_the_permission_block_grants() {
+    let fixture = Fixture::start("2986-fault-list").await;
+    let listed = |text: &str| -> Vec<u64> {
+        let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_str(text).unwrap();
+        let mut ids: Vec<u64> = faults.into_iter().map(|fault| fault.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let on_target = block(
+        &fixture,
+        "list-api",
+        ApiRole::Deployer,
+        &["fault"],
+        &[TARGET_APP],
+    )
+    .await;
+    let on_other = block(
+        &fixture,
+        "list-web",
+        ApiRole::ReadOnly,
+        &["fault"],
+        &[OTHER_APP],
+    )
+    .await;
+    let everywhere = block(&fixture, "list-all", ApiRole::ReadOnly, &["fault"], &["*"]).await;
+    let logs_only = block(&fixture, "list-logs", ApiRole::ReadOnly, &["logs"], &["*"]).await;
+    let unblocked = fixture
+        .register(&Caller {
+            label: "list-plain".into(),
+            context: Some(bearer("list-plain", ApiRole::ReadOnly)),
+            spec: None,
+        })
+        .await;
+    for (principal, expected) in [
+        (Some(on_target.as_str()), vec![TARGET_FAULT_ID]),
+        (Some(on_other.as_str()), vec![OTHER_FAULT_ID]),
+        (
+            Some(everywhere.as_str()),
+            vec![TARGET_FAULT_ID, OTHER_FAULT_ID, NODE_FAULT_ID],
+        ),
+        (Some(logs_only.as_str()), vec![]),
+        (
+            unblocked.as_deref(),
+            vec![TARGET_FAULT_ID, OTHER_FAULT_ID, NODE_FAULT_ID],
+        ),
+    ] {
+        let (status, text) = get_body(&fixture, "/v1/fault", principal).await;
+        assert_eq!(status, StatusCode::OK, "{principal:?}: {text}");
+        assert_eq!(listed(&text), expected, "{principal:?}");
+    }
+    fixture.stop().await;
+}
+
 /// D5: test leases provision cluster resources, so a block must grant
 /// `admin` across the cluster for a Deployer to create, renew or release one.
 #[tokio::test]

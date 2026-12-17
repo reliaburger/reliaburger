@@ -751,6 +751,19 @@ caller sees everything, and a scoped one sees a workload fault only when
 `authorize_scoped` passes for its target app and namespace. A node fault has
 no namespace, so a scoped token never sees one.
 
+That rule had a hole, and the review of the agent's fault list found it
+(#2986). A token's scope isn't the only thing that narrows it: a
+`[permission]` block can confine a token scoped to `shop` to `fault` on
+`web`. The clear checked the block, so that token couldn't clear a fault on
+`shop/api`, but the list didn't, so it could read that fault and the reason
+someone typed for it. Now the list asks the question the clear asks.
+`fault_visible_to` takes the replicated permission map and runs the same two
+checks per fault, `authorize_scoped` and `authorize_permission` for the
+`fault` action, and a node fault needs what clearing one needs: no scope and
+a cluster-wide grant. A token with no block is untouched, since permissions
+are opt-in. The rule fits in one sentence: you see a fault exactly when you
+could clear it.
+
 Network faults raised a question. A partition has two ends, the target and
 the `--from` source. Should a token scoped to the source see it? We said no:
 a fault belongs to its target. The source is always in the target's
