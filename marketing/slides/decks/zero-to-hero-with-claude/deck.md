@@ -70,7 +70,7 @@ Bring your Kubernetes YAML
 
 ## ...who needs a whole fleet to work
 
-![The captain out front, arm raised, giving the order; behind him an absurdly complicated clay cargo ship kept going by a whale carrying containers, a squid with a wrench, a grumpy octopus holding pipes together and a monkey in the rigging](assets/fleet.webp)
+![The captain out front, arm raised, giving the order; behind him an absurdly complicated clay cargo ship kept going by a whale carrying containers, a squid with a wrench, a grumpy octopus holding pipes together and a monkey with a wrench on the bridge roof](assets/fleet.webp)
 ---
 @layout scene
 @section Why not your own
