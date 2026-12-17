@@ -49,6 +49,27 @@ def inline(text):
     return re.sub("\0(\\d+)\0", lambda m: f"<code>{breakable(codes[int(m[1])])}</code>", out)
 
 
+def glue(text):
+    """Text rules, done by the engine: a line may not end on the first word of
+    a sentence, and the last word of a block may not sit alone. The words that
+    would be stranded are tied to their neighbour with a no-break space."""
+    words = text.split(" ")
+    if len(words) < 3:
+        return text
+    ties = {len(words) - 2}
+    for i in range(len(words) - 2):
+        if re.search(r"[.!?:][*)\"'”’]*$", words[i]):
+            ties.add(i + 1)
+            if len(words[i + 1]) + len(words[i + 2]) <= 7 and i + 3 < len(words):
+                ties.add(i + 2)  # "This is for" stays in one piece
+    out = words[0]
+    for i in range(1, len(words)):
+        in_code = " ".join(words[:i]).count("`") % 2 == 1  # a command keeps its plain spaces
+        tied = (i - 1) in ties and not in_code and "](" not in words[i - 1] and len(words[i - 1] + words[i]) < 28
+        out += ("\u00a0" if tied else " ") + words[i]
+    return out
+
+
 def unbroken(line):
     """A command for the screen: a line may wrap between words, never inside a
     flag (`--` on one line and `laptop` on the next reads as another command)."""
@@ -143,7 +164,7 @@ def blocks(lines):
             j = i
             items = []
             while j < len(lines) and lines[j].strip().startswith("- "):
-                items.append(f"<li>{inline(lines[j].strip()[2:])}</li>")
+                items.append(f"<li>{inline(glue(lines[j].strip()[2:]))}</li>")
                 j += 1
             out.append("<ul>" + "".join(items) + "</ul>")
             i = j
@@ -151,13 +172,13 @@ def blocks(lines):
             j = i
             items = []
             while j < len(lines) and re.match(r"\d+\. ", lines[j].strip()):
-                items.append(f"<li>{inline(lines[j].strip().split(' ', 1)[1])}</li>")
+                items.append(f"<li>{inline(glue(lines[j].strip().split(' ', 1)[1]))}</li>")
                 j += 1
             out.append(f'<ol start="{int(stripped.split(".")[0])}">' + "".join(items) + "</ol>")
             i = j
         elif re.match(r"#{1,3} ", stripped):
             level = len(stripped.split(" ")[0])
-            out.append(f"<h{level}>{inline(stripped[level + 1:])}</h{level}>")
+            out.append(f"<h{level}>{inline(glue(stripped[level + 1:]))}</h{level}>")
             i += 1
         elif stripped.startswith("^ "):
             out.append(f'<p class="label">{inline(stripped[2:])}</p>')
@@ -175,7 +196,7 @@ def blocks(lines):
                 j += 1
             if not para:
                 para, j = [stripped], i + 1
-            out.append(f"<p>{inline(' '.join(para))}</p>")
+            out.append(f"<p>{inline(glue(' '.join(para)))}</p>")
             i = j
     return "".join(out)
 

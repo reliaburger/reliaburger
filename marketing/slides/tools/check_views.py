@@ -50,7 +50,7 @@ window.addEventListener("load", function () { setTimeout(function () {
     var pictures = [].slice.call(body.querySelectorAll("img")).filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
     var hits = function (a, b, by) { return Math.min(a.right, b.right) - Math.max(a.left, b.left) > by && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > by; };
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), node, range = document.createRange();
-    var rects = [].slice.call(body.querySelectorAll("img:not(.tower img), .card, .cmds, .qr, table, .label-box, .zero"))
+    var rects = [].slice.call(body.querySelectorAll("img:not(.tower img):not(.L-panorama img), .card, .cmds, .qr, table, .label-box, .zero"))
       .filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
     var tower = body.querySelector(".tower"); // the burger was the step bar: it may stand in the bar's row, not above it
     if (tower) top = Math.max(0, slide.querySelector(".steps").getBoundingClientRect().top - tower.getBoundingClientRect().top);
@@ -90,6 +90,36 @@ window.addEventListener("load", function () { setTimeout(function () {
       side = Math.max(side, r.right - box.right);
       if (g && r.left < g.right - 8 && r.right > g.left + 8 && r.top < g.bottom - 8 && r.bottom > g.top + 8) onGravy = true;
       if (says && says.width && hits(says, r, 8)) onBubble = true;
+    });
+    // Text rules: no word alone on the last line, no line ending on the first word of a sentence.
+    [].forEach.call(body.querySelectorAll("p, li, h1, h2, h3"), function (el) {
+      if (el.closest(".cmds, .gravy, .hint, table") || el.querySelector("p, li")) return;
+      var tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), n, words = [], open = true;
+      while ((n = tw.nextNode())) {
+        var re = /\S+/g, m;
+        while ((m = re.exec(n.data))) {
+          range.setStart(n, m.index); range.setEnd(n, m.index + m[0].length);
+          var box = range.getClientRects()[0];
+          if (!box || !box.width) continue;
+          if (m.index === 0 && !open && words.length) words[words.length - 1].t += m[0]; // "homelabs" + ":" across a bold
+          else words.push({ t: m[0], y: box.top + box.height / 2 });
+        }
+        open = !n.data.length || /\s$/.test(n.data);
+      }
+      var rows = [];
+      words.forEach(function (w) {
+        var row = rows[rows.length - 1];
+        if (row && Math.abs(row[row.length - 1].y - w.y) < 8) row.push(w); else rows.push([w]);
+      });
+      if (rows.length < 2) return;
+      var tail = rows[rows.length - 1];
+      if (tail.length === 1 && tail[0].t.length < 14) found["a word alone on the last line: " + tail[0].t] = 1;
+      var flat = [].concat.apply([], rows), at = 0;
+      rows.slice(0, -1).forEach(function (row) {
+        at += row.length;
+        var end = flat[at - 1], before = flat[at - 2];
+        if (before && /[.!?:]["'\u201d\u2019)]*$/.test(before.t) && !/[.!?:]["'\u201d\u2019)]*$/.test(end.t)) found["a sentence opens at a line's end: " + end.t] = 1;
+      });
     });
     var why = Object.keys(found);
     if (top > 2) why.push("over the top by " + Math.round(top) + "px");
