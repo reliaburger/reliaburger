@@ -50,7 +50,7 @@ window.addEventListener("load", function () { setTimeout(function () {
     var pictures = [].slice.call(body.querySelectorAll("img")).filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
     var hits = function (a, b, by) { return Math.min(a.right, b.right) - Math.max(a.left, b.left) > by && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > by; };
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT), node, range = document.createRange();
-    var rects = [].slice.call(body.querySelectorAll("img:not(.tower img):not(.L-panorama img), .card, .cmds, .qr, table, .label-box, .zero"))
+    var rects = [].slice.call(body.querySelectorAll("img:not(.tower img), .card, .cmds, .qr, table, .label-box, .zero"))
       .filter(function (e) { return e !== gravy; }).map(function (e) { return e.getBoundingClientRect(); });
     var tower = body.querySelector(".tower"); // the burger was the step bar: it may stand in the bar's row, not above it
     if (tower) top = Math.max(0, slide.querySelector(".steps").getBoundingClientRect().top - tower.getBoundingClientRect().top);

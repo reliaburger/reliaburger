@@ -70,8 +70,8 @@ Bring your Kubernetes YAML
 
 ## ...who needs a whole fleet to work
 
-![An absurdly complicated clay cargo ship with the captain at the wheel, a crew on every deck, and a fleet around it: a whale carrying containers, a squid with tools, tugs, a fireboat, a lighthouse and more](assets/fleet-wide.webp)
-![The same clay ship and its fleet, stacked tall](assets/fleet-tall.webp)
+![An absurdly complicated clay cargo ship, and lined up around it everything it needs: the captain at his wheel, a whale carrying containers, a squid and an octopus with tools, a crab, a tug, a submarine, a lighthouse, a crane and crew](assets/fleet-wide.webp)
+![The same clay ship and its fleet, in three rows](assets/fleet-tall.webp)
 ---
 @layout scene
 @section Why not your own
