@@ -335,9 +335,29 @@ def slide(chunk, number, total, meta):
         f'<span class="section">{section}</span></div>'
         f'{steps}<div class="body">{kicker}{blocks(body)}{gravy}</div>'
         f'<div class="bottom"><span><button class="back" type="button">back</button><button class="full" type="button">full screen</button>'
+        f'<button class="keys" type="button" aria-expanded="false" aria-controls="keys">keys</button>'
         f'<span class="foot">{inline(meta.get("footer", ""))}</span></span>'
         f'<span class="num">{number:02d} / {total:02d}</span></div>{notes}</section>'
     )
+
+
+# The shortcuts, behind the "keys" button of every slide (or the ? key): closed
+# until asked for. deck.js opens it and drops the F row where full screen can't work.
+KEYS = (
+    '<aside class="keys-panel" id="keys" aria-label="Keyboard shortcuts" hidden>'
+    + "".join(
+        f'<span class="k"{extra}>{"".join(f"<kbd>{k}</kbd>" for k in keys)}</span><span{extra}>{does}</span>'
+        for keys, does, extra in (
+            (("→", "Space"), "next", ""),
+            (("←",), "back", ""),
+            (("Home", "End"), "first, last", ""),
+            (("N",), "notes", ""),
+            (("F",), "full screen", " data-full"),
+            (("?",), "these keys", ""),
+        )
+    )
+    + "</aside>"
+)
 
 
 def build(deck_dir):
@@ -373,6 +393,7 @@ def build(deck_dir):
 <body>
 <main class="deck {template}">
 {body}
+{KEYS}
 </main>
 <div class="progress"></div>
 <div class="toast" aria-hidden="true"></div>

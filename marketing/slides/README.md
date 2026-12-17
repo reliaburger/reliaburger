@@ -11,6 +11,8 @@ one web page that looks like reliaburger.com: paper, ink, one rust accent, the
   Gravy and Scrappy never move, on hover or otherwise.
 - `N` shows the speaker notes, `F` or the `full screen` button goes full screen, the address keeps the
   slide number (`#7`), and printing gives one slide a page.
+- The `keys` button (bottom left) or `?` opens a small list of the shortcuts;
+  it stays closed until asked for, and phones don't get it.
 - **Every slide comes in two shapes**: 16:9, and a tall one for half a Mac
   screen. The page switches by itself, on the same slide, when the window
   changes. See "Two shapes".
