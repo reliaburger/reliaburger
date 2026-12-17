@@ -1,7 +1,7 @@
 ---
 source: src/relish/commands.rs
-assertion_line: 7231
-expression: "json(&ExecReport::new(\"web\", \"default\", &command, 1,\n\"cat: /ready: No such file or directory\\n\",))"
+assertion_line: 7739
+expression: "json(&ExecReport::new(\"web\", \"default\", &command, \"default__web-1\", \"node-2\",\n1, \"cat: /ready: No such file or directory\\n\",))"
 ---
 {
   "app": "web",
@@ -10,6 +10,8 @@ expression: "json(&ExecReport::new(\"web\", \"default\", &command, 1,\n\"cat: /r
     "cat",
     "/ready"
   ],
+  "instance": "default__web-1",
+  "node": "node-2",
   "exit_code": 1,
   "output": {
     "untrusted": {

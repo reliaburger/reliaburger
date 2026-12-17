@@ -164,8 +164,9 @@ async fn reporting_tree_failover() {
     let council_ids: Vec<NodeId> = initial_council.iter().map(|(id, _)| id.clone()).collect();
     let w1_parent = assign_parent(&NodeId::new("w1"), &council_ids).unwrap();
 
-    // Wait for initial reports to arrive (up to 3 seconds)
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    // Wait for initial reports to arrive. Both deadlines are hang guards
+    // (#2801): the watch receivers say when a report lands.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     // Find which watch corresponds to each parent
     let parent_index = |parent: &NodeId| -> usize {
@@ -215,8 +216,8 @@ async fn reporting_tree_failover() {
         "w2 should remap to c1 or c2, got {w2_new_parent:?}"
     );
 
-    // Wait for reports to arrive at the new parents (up to 3 seconds)
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    // Wait for reports to arrive at the new parents.
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(30);
 
     // Wait for w1's report at its new parent
     loop {

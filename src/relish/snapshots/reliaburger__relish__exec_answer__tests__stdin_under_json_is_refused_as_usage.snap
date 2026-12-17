@@ -1,0 +1,22 @@
+---
+source: src/relish/exec_answer.rs
+expression: json(&envelope)
+---
+{
+  "schema": "relish.agent/v1",
+  "command": "exec",
+  "ok": false,
+  "relish": {
+    "version": "0.3.6",
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "dirty": null,
+    "source_digest": null
+  },
+  "error": {
+    "code": "usage",
+    "message": "-o json runs the command once, with no stdin to send it; -i is for a session",
+    "endpoint": null,
+    "status": null,
+    "hint": "drop -i for the one-shot answer, or drop -o json to pipe your stdin: relish exec -i web -- COMMAND"
+  }
+}

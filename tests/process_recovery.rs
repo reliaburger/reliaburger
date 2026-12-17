@@ -1083,6 +1083,58 @@ async fn exec_returns_output_only_after_retiring_surviving_children() {
     assert!(gone, "exec returned while its descendant remained");
 }
 
+/// runc 1.3.0–1.3.5 can miss its command's `SIGCHLD` and wait for ever with
+/// the command a zombie under it (#2881, runc#5208). A stand-in `runc`
+/// that never reaps: its command exits with 3 a moment after it has become
+/// `sleep`, which never waits. The owner sees the zombie, kills the stand-in
+/// and answers with the command's exit and the output so far, in seconds
+/// rather than when `sleep` ends.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_exec_whose_runc_misses_the_commands_exit_answers_with_that_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let bin = directory.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let runc = bin.join("runc");
+    std::fs::write(
+        &runc,
+        "#!/bin/sh\nprintf started\n(sleep 0.3; printf ' finished'; exit 3) &\nexec sleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&runc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let grill = runtime(directory.path());
+    let id = InstanceId("default__exec-missed-0".into());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let command: Vec<String> = [
+        runc.to_str().unwrap(),
+        "--root",
+        "/state",
+        "exec",
+        "--",
+        "app",
+        "true",
+    ]
+    .map(String::from)
+    .to_vec();
+    let started = std::time::Instant::now();
+    let output = tokio::time::timeout(Duration::from_secs(20), grill.exec(&id, &command)).await;
+    let took = started.elapsed();
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    assert_eq!(
+        output
+            .expect("the exec hung behind its stand-in runc")
+            .unwrap(),
+        reliaburger::grill::ExecOutput {
+            output: "started finished".into(),
+            exit_code: 3,
+        }
+    );
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+}
+
 #[tokio::test]
 async fn exec_rejects_empty_commands_and_cuts_excessive_output() {
     let directory = tempfile::tempdir().unwrap();

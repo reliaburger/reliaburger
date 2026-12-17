@@ -2369,8 +2369,15 @@ mod tests {
         let net = InMemoryNetwork::new();
         let t1 = net.register(addr(1)).await;
         let t2 = net.register(addr(2)).await;
-        let mut root = MustardNode::new(NodeId::new("root"), addr(1), fast_config(), t1);
-        let mut peer = MustardNode::new(NodeId::new("peer"), addr(2), fast_config(), t2);
+        // Gossip's suspicion and reaping run on the std clock, so a paused
+        // tokio clock can't stand in for a slow host. Give an ack a
+        // generous wait instead, so that a starved host doesn't declare a
+        // live node dead again, and the test a 30 s hang guard (#2801).
+        let mut config = fast_config();
+        config.probe_timeout = Duration::from_millis(500);
+        config.suspicion_timeout = Duration::from_secs(5);
+        let mut root = MustardNode::new(NodeId::new("root"), addr(1), config.clone(), t1);
+        let mut peer = MustardNode::new(NodeId::new("peer"), addr(2), config, t2);
         // Bootstrap has no configured seeds, but has previously heard a real
         // peer. Both sides then lose contact long enough to declare death.
         root.handle_message(
@@ -2406,7 +2413,7 @@ mod tests {
             peer.run(peer_shutdown).await;
             peer
         });
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let converged =
             loop {
                 let root_live = root_rx.borrow().iter().any(|node| {
@@ -3446,6 +3453,40 @@ mod tests {
 
     /// Answer everything that reaches `node` for `duration`. Returns how many
     /// push-pull requests arrived.
+    /// Handle every message already queued at `client` and `server`, until
+    /// neither has one left, and count the push-pull requests `server`
+    /// received. A reply that missed the client's ack wait on a slow host
+    /// is still in its inbox after the cycle (#2801).
+    async fn settle(
+        client: &mut MustardNode<InMemoryTransport>,
+        server: &mut MustardNode<InMemoryTransport>,
+    ) -> usize {
+        let mut requests = 0;
+        loop {
+            let mut handled = false;
+            while let Some((from, message)) = server.transport.try_recv() {
+                if matches!(
+                    message.payload,
+                    GossipPayload::Sync {
+                        wants_reply: true,
+                        ..
+                    }
+                ) {
+                    requests += 1;
+                }
+                server.handle_message(from, message).await;
+                handled = true;
+            }
+            while let Some((from, message)) = client.transport.try_recv() {
+                client.handle_message(from, message).await;
+                handled = true;
+            }
+            if !handled {
+                return requests;
+            }
+        }
+    }
+
     async fn serve(node: &mut MustardNode<InMemoryTransport>, duration: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + duration;
         let mut requests = 0;
@@ -3654,10 +3695,15 @@ mod tests {
         }
         assert!(seed.dissemination.is_empty());
 
+        // A 5 s exchange interval: the third cycle below must come inside
+        // it, and a loaded host can take far longer than fast_config's
+        // 500 ms between two cycles (#2801).
+        let mut joiner_config = fast_config();
+        joiner_config.push_pull_interval = Duration::from_secs(5);
         let mut joiner = MustardNode::new(
             NodeId::new("joiner"),
             addr(1),
-            fast_config(),
+            joiner_config,
             joiner_transport,
         );
         joiner.add_seed(NodeId::new("seed"), addr(2));
@@ -3668,6 +3714,7 @@ mod tests {
             joiner.run_one_cycle(),
             serve(&mut seed, Duration::from_millis(100))
         );
+        let requests = requests + settle(&mut joiner, &mut seed).await;
         assert_eq!(requests, 1, "the first cycle must start a push-pull");
         // #694: the recovery fence's probe window opens on this signal.
         assert!(
@@ -3694,12 +3741,14 @@ mod tests {
             joiner.run_one_cycle(),
             serve(&mut seed, Duration::from_millis(100))
         );
+        settle(&mut joiner, &mut seed).await;
         let news = joiner.last_push_pull_at;
         assert!(news > joined, "no exchange after news");
         let ((), _) = tokio::join!(
             joiner.run_one_cycle(),
             serve(&mut seed, Duration::from_millis(100))
         );
+        settle(&mut joiner, &mut seed).await;
         assert_eq!(
             joiner.last_push_pull_at, news,
             "push-pull ran again before its interval"
@@ -3736,8 +3785,9 @@ mod tests {
             joiner.run_one_cycle(),
             serve(&mut seed, Duration::from_millis(100))
         );
-        assert_eq!(requests, 1);
         serve(&mut joiner, Duration::from_millis(50)).await;
+        let requests = requests + settle(&mut joiner, &mut seed).await;
+        assert_eq!(requests, 1);
         assert!(
             joiner.membership.len() >= 500,
             "the joiner knows {} members after one exchange",
@@ -3754,6 +3804,9 @@ mod tests {
         // a joiner holding members dead would look behind the seed (#1413).
         let mut joiner_config = fast_config();
         joiner_config.suspicion_timeout = Duration::from_secs(60);
+        // After it catches up, the joiner's next exchange waits a fifth of
+        // this; 5 s keeps a slow host's cycles inside it (#2801).
+        joiner_config.push_pull_interval = Duration::from_secs(5);
         let net = InMemoryNetwork::new();
         let joiner_transport = net.register(addr(1)).await;
         let seed_transport = net.register(addr(2)).await;
@@ -3784,6 +3837,9 @@ mod tests {
             );
             exchanges += requests;
             serve(&mut joiner, Duration::from_millis(50)).await;
+            // A request or a page that missed those windows on a slow host
+            // is still queued (#2801).
+            exchanges += settle(&mut joiner, &mut seed).await;
         }
         assert!(
             joiner.membership.len() >= size,

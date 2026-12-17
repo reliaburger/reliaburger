@@ -127,6 +127,10 @@ pub struct AgentVersion {
     /// The cluster formats the agent speaks.
     #[serde(default)]
     pub compatibility: Option<crate::compatibility::Compatibility>,
+    /// The node's name in the cluster (`local` for a standalone node), so a
+    /// caller knows which node it's connected to (#2682).
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 /// Client for the Bun agent HTTP API.
@@ -561,6 +565,38 @@ fn checked_name(kind: NameKind, name: &str) -> Result<&str, RelishError> {
             name: name.to_string(),
         })
     }
+}
+
+/// A refused WebSocket handshake as the API's own error, with its status
+/// and body, so a `403` reads like any other refusal.
+fn websocket_refusal(error: tokio_tungstenite::tungstenite::Error) -> RelishError {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            let status = response.status().as_u16();
+            let body = response
+                .body()
+                .as_deref()
+                .map(|body| String::from_utf8_lossy(body).into_owned())
+                .unwrap_or_default();
+            RelishError::ApiError { status, body }
+        }
+        other => RelishError::WebSocket(other.to_string()),
+    }
+}
+
+/// A port-forward query, URL-encoded.
+fn forward_query_string(query: &crate::bun::port_forward::ForwardQuery) -> String {
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(port) = query.port {
+        encoded.append_pair("port", &port.to_string());
+    }
+    if let Some(instance) = &query.instance {
+        encoded.append_pair("instance", instance);
+    }
+    if let Some(generation) = query.generation {
+        encoded.append_pair("generation", &generation.to_string());
+    }
+    encoded.finish()
 }
 
 /// `{route}/{app}/{namespace}`, with both names checked.
@@ -1725,6 +1761,30 @@ impl BunClient {
         self.follow_apply_events(response).await
     }
 
+    /// Set and unset an app's environment variables (#2858): the leader
+    /// makes the change to the spec it holds and applies it as a deploy.
+    /// Progress streams to stderr, as an apply's does.
+    pub async fn set_env(
+        &self,
+        app: &str,
+        namespace: &str,
+        set: &std::collections::BTreeMap<String, String>,
+        unset: &[String],
+        force: bool,
+    ) -> Result<(), RelishError> {
+        let url = format!(
+            "{}{}{}",
+            self.base_url,
+            app_path("/v1/env", app, namespace)?,
+            force_query(force)
+        );
+        let body = serde_json::json!({ "set": set, "unset": unset });
+        let response = self
+            .start_stream(self.lease_header(self.streaming_http()?.post(&url).json(&body)))
+            .await?;
+        self.follow_apply_events(response).await
+    }
+
     /// Read an apply-shaped progress stream to its end: progress on stderr,
     /// and the first error as the result.
     async fn follow_apply_events(&self, response: reqwest::Response) -> Result<(), RelishError> {
@@ -1885,11 +1945,11 @@ impl BunClient {
     /// Fetch bounded local disk, cgroup and public certificate evidence.
     pub async fn diagnostics(
         &self,
-        cpu_window_seconds: u64,
+        throttle_window_seconds: u64,
     ) -> Result<crate::bun::diagnostics::LocalDiagnosticSnapshot, RelishError> {
         self.get_typed_json(&format!(
             "/v1/diagnostics?window_seconds={}",
-            cpu_window_seconds.clamp(1, 10)
+            throttle_window_seconds.clamp(60, 3600)
         ))
         .await
     }
@@ -2286,6 +2346,28 @@ impl BunClient {
             })
     }
 
+    /// Open a streaming exec session in a running instance of an app
+    /// (#710). A refusal keeps its HTTP status: `403` for a token that
+    /// can't exec, `404` for an app with no running instance here.
+    pub async fn exec_session(
+        &self,
+        app: &str,
+        namespace: &str,
+        parameters: &crate::bun::exec_wire::SessionParameters,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        RelishError,
+    > {
+        let path = format!(
+            "{}?{}",
+            app_path("/v1/ws/exec", app, namespace)?,
+            parameters.to_query()
+        );
+        self.ws_connect(&path).await
+    }
+
     /// Open an authenticated WebSocket to an agent path.
     pub async fn ws_connect(
         &self,
@@ -2328,7 +2410,7 @@ impl BunClient {
         )
         .await
         .map_err(|_| RelishError::WebSocket("connection timed out".to_string()))?
-        .map_err(|error| RelishError::WebSocket(error.to_string()))?;
+        .map_err(websocket_refusal)?;
         Ok(stream)
     }
 
@@ -2361,6 +2443,44 @@ impl BunClient {
         RelishError,
     > {
         self.ws_connect("/v1/ws/events").await
+    }
+
+    /// Where a `relish port-forward` tunnel would go on this node
+    /// (`GET /v1/port-forward/{app}/{namespace}`): the instance and its
+    /// start, or the node's refusal.
+    pub async fn port_forward_target(
+        &self,
+        app: &str,
+        namespace: &str,
+        query: &crate::bun::port_forward::ForwardQuery,
+    ) -> Result<crate::bun::port_forward::ForwardTarget, RelishError> {
+        let path = format!(
+            "{}?{}",
+            app_path("/v1/port-forward", app, namespace)?,
+            forward_query_string(query)
+        );
+        self.get_typed_json(&path).await
+    }
+
+    /// Open one tunnelled connection to an instance's port
+    /// (`/v1/ws/port-forward/{app}/{namespace}`).
+    pub async fn ws_port_forward(
+        &self,
+        app: &str,
+        namespace: &str,
+        query: &crate::bun::port_forward::ForwardQuery,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        RelishError,
+    > {
+        self.ws_connect(&format!(
+            "{}?{}",
+            app_path("/v1/ws/port-forward", app, namespace)?,
+            forward_query_string(query)
+        ))
+        .await
     }
 
     /// Request a stop. In cluster mode, success means accepted desired state;
@@ -2746,8 +2866,24 @@ impl BunClient {
         command: &[String],
         timeout: Option<std::time::Duration>,
     ) -> Result<crate::grill::ExecOutput, RelishError> {
+        self.exec_in(app, namespace, command, None, timeout).await
+    }
+
+    /// [`Self::exec_with_timeout`] in the instance called `instance`, or in
+    /// any running one of the app's on this node when it's `None` (#2682).
+    pub async fn exec_in(
+        &self,
+        app: &str,
+        namespace: &str,
+        command: &[String],
+        instance: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<crate::grill::ExecOutput, RelishError> {
         let url = format!("{}{}", self.base_url, app_path("/v1/exec", app, namespace)?);
         let mut body = serde_json::json!({ "command": command });
+        if let Some(instance) = instance {
+            body["instance"] = instance.into();
+        }
         if let Some(timeout) = timeout {
             body["timeout_seconds"] = timeout.as_secs().max(1).into();
         }
@@ -2810,6 +2946,23 @@ impl BunClient {
         &self,
     ) -> Result<crate::bun::summary::ClusterSummary, RelishError> {
         self.get_typed_json("/v1/cluster/summary").await
+    }
+
+    /// [`Self::cluster_summary`] with the apps confined to `namespace`
+    /// (`relish status -n`, #2878).
+    pub async fn cluster_summary_in(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<crate::bun::summary::ClusterSummary, RelishError> {
+        match namespace {
+            None => self.cluster_summary().await,
+            Some(namespace) => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                query.append_pair("namespace", namespace);
+                self.get_typed_json(&format!("/v1/cluster/summary?{}", query.finish()))
+                    .await
+            }
+        }
     }
 
     /// This node's own share of the summary: its version, usage and disks
@@ -2969,27 +3122,16 @@ impl BunClient {
         Ok(json["message"].as_str().unwrap_or("ok").to_string())
     }
 
-    /// Clear all active faults.
-    pub async fn clear_all_faults(&self) -> Result<String, RelishError> {
-        let url = format!("{}/v1/fault", self.base_url);
-        let response = self
-            .http()?
-            .delete(&url)
-            .send()
-            .await
-            .map_err(classify_error)?;
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(RelishError::ApiError { status, body });
-        }
-
-        let json: serde_json::Value = response.json().await.map_err(|e| RelishError::ApiError {
-            status: 0,
-            body: format!("failed to parse response: {e}"),
-        })?;
-        Ok(json["message"].as_str().unwrap_or("ok").to_string())
+    /// Clear every active fault the token may clear: every workload fault
+    /// for an unscoped token, only those in its scope for a scoped one
+    /// (#2844). `namespace` confines the clear to one namespace, `node` to
+    /// one node (#2877).
+    pub async fn clear_all_faults(
+        &self,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<String, RelishError> {
+        self.clear_faults_where(None, namespace, node).await
     }
 
     /// Clear every active fault targeting `service`.
@@ -2998,15 +3140,32 @@ impl BunClient {
         service: &str,
         namespace: Option<&str>,
     ) -> Result<String, RelishError> {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("service", service);
-        if let Some(namespace) = namespace {
-            query.append_pair("namespace", namespace);
-        }
-        let url = format!("{}/v1/fault?{}", self.base_url, query.finish());
+        self.clear_faults_where(Some(service), namespace, None)
+            .await
+    }
+
+    /// `DELETE /v1/fault` with whichever of `service`, `namespace` and
+    /// `node` are given, answering the cluster's description of what it
+    /// cleared.
+    pub async fn clear_faults_where(
+        &self,
+        service: Option<&str>,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<String, RelishError> {
+        let query: Vec<(&str, &str)> = [
+            ("service", service),
+            ("namespace", namespace),
+            ("node", node),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect();
+        let url = format!("{}/v1/fault", self.base_url);
         let response = self
             .http()?
             .delete(&url)
+            .query(&query)
             .send()
             .await
             .map_err(classify_error)?;
@@ -3527,6 +3686,24 @@ impl BunClient {
     ) -> Result<crate::sesame::types::SecretPublicKey, RelishError> {
         self.get_typed_json(&secret_public_key_path(namespace))
             .await
+    }
+
+    /// Read the cluster's configuration for `relish cluster export`
+    /// (`POST /v1/cluster/export`, #2108): secrets sealed to `seal_to`, or
+    /// left out without it. It changes nothing on the cluster.
+    pub async fn cluster_export(
+        &self,
+        seal_to: Option<&str>,
+    ) -> Result<crate::bun::cluster_export::ClusterExport, RelishError> {
+        let request = crate::bun::cluster_export::ExportRequest {
+            seal_to: seal_to.map(str::to_string),
+        };
+        let body = serde_json::to_string(&request).map_err(RelishError::SerialiseJson)?;
+        let answer = self.post_json("/v1/cluster/export", body).await?;
+        serde_json::from_value(answer).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("failed to parse the export: {error}"),
+        })
     }
 
     /// Rotate or finalise a secret encryption key: the cluster's, or

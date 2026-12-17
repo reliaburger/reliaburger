@@ -219,6 +219,17 @@ pub fn validate_and_sign_csr(
 // Identity bundle assembly
 // ---------------------------------------------------------------------------
 
+/// The `ca.pem` a workload trusting `ca_bundle` holds: each CA in order, as
+/// PEM. Bun compares a running workload's `ca.pem` with the one the
+/// council's current trust set gives, to tell when a Workload CA rotation
+/// has begun or been finalised since the workload's identity was issued.
+pub fn ca_bundle_pem(ca_bundle: &[Vec<u8>]) -> String {
+    ca_bundle
+        .iter()
+        .map(|der| cert::der_to_pem(der, "CERTIFICATE"))
+        .collect()
+}
+
 /// Build a complete workload identity bundle from a signed certificate.
 ///
 /// `ca_bundle` is every CA the workload should trust, in order: the trusted
@@ -233,10 +244,7 @@ pub fn build_identity_bundle(
     jwt_token: String,
     api_jwt_token: String,
 ) -> WorkloadIdentity {
-    let ca_chain_pem: String = ca_bundle
-        .iter()
-        .map(|der| cert::der_to_pem(der, "CERTIFICATE"))
-        .collect();
+    let ca_chain_pem = ca_bundle_pem(ca_bundle);
 
     let now = SystemTime::now();
     WorkloadIdentity {

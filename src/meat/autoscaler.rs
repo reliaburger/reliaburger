@@ -359,6 +359,78 @@ impl AutoscaleTracker {
     }
 }
 
+/// How much longer than its evaluation window an app may go without
+/// metrics before the autoscaler reports it: two rollup minutes, the
+/// most a minute's rollup takes to reach the leader and be counted.
+pub const METRICS_GAP_GRACE: Duration = Duration::from_secs(120);
+
+/// A change in whether the autoscaler has metrics for an app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsGapChange {
+    /// The app has had no metrics for `silent_for`, longer than its
+    /// grace: it can't be scaled until they come back.
+    Started {
+        /// How long the app has had no metrics.
+        silent_for: Duration,
+    },
+    /// Metrics are back after a gap that was reported.
+    Ended,
+}
+
+/// When each autoscaled app started going without metrics, so a gap is
+/// reported once when it starts and once when it ends, not on every tick
+/// (#2882). The autoscaler used to skip an app with no metrics without a
+/// word, so an app that never scaled left nothing to say why.
+#[derive(Debug, Default)]
+pub struct MetricsGapTracker {
+    gaps: HashMap<AppId, MetricsGap>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MetricsGap {
+    since: Instant,
+    reported: bool,
+}
+
+impl MetricsGapTracker {
+    /// Note whether `app_id` had metrics at `now`. Returns the change to
+    /// report, if any: `Started` the first time a gap outlasts `grace`,
+    /// `Ended` when metrics come back after a reported gap.
+    pub fn observe(
+        &mut self,
+        app_id: &AppId,
+        has_metrics: bool,
+        grace: Duration,
+        now: Instant,
+    ) -> Option<MetricsGapChange> {
+        if has_metrics {
+            let gap = self.gaps.remove(app_id)?;
+            return gap.reported.then_some(MetricsGapChange::Ended);
+        }
+        let gap = self.gaps.entry(app_id.clone()).or_insert(MetricsGap {
+            since: now,
+            reported: false,
+        });
+        let silent_for = now.saturating_duration_since(gap.since);
+        if gap.reported || silent_for < grace {
+            return None;
+        }
+        gap.reported = true;
+        Some(MetricsGapChange::Started { silent_for })
+    }
+
+    /// Forget every app not in `live`, the apps that autoscale now.
+    pub fn retain_apps(&mut self, live: &std::collections::HashSet<AppId>) {
+        self.gaps.retain(|app_id, _| live.contains(app_id));
+    }
+
+    /// Forget every gap: this node stopped leading, and its next term
+    /// counts afresh.
+    pub fn clear(&mut self) {
+        self.gaps.clear();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Async task runner
 // ---------------------------------------------------------------------------
@@ -895,5 +967,69 @@ mod tests {
         )
         .expect("should scale up");
         assert_eq!(decision.to, 4);
+    }
+
+    // -- #2882: a gap in an app's metrics is reported once, start and end --
+
+    #[test]
+    fn a_metrics_gap_is_reported_once_after_its_grace() {
+        let mut gaps = MetricsGapTracker::default();
+        let app = test_app();
+        let grace = Duration::from_secs(180);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+
+        assert_eq!(gaps.observe(&app, false, grace, at(0)), None);
+        assert_eq!(gaps.observe(&app, false, grace, at(150)), None);
+        assert_eq!(
+            gaps.observe(&app, false, grace, at(180)),
+            Some(MetricsGapChange::Started {
+                silent_for: Duration::from_secs(180)
+            })
+        );
+        // Every later tick of the same gap stays quiet.
+        assert_eq!(gaps.observe(&app, false, grace, at(210)), None);
+        assert_eq!(gaps.observe(&app, false, grace, at(3600)), None);
+        assert_eq!(
+            gaps.observe(&app, true, grace, at(3630)),
+            Some(MetricsGapChange::Ended)
+        );
+        assert_eq!(gaps.observe(&app, true, grace, at(3660)), None);
+    }
+
+    #[test]
+    fn a_gap_shorter_than_its_grace_is_never_reported() {
+        let mut gaps = MetricsGapTracker::default();
+        let app = test_app();
+        let grace = Duration::from_secs(180);
+        let start = Instant::now();
+        assert_eq!(gaps.observe(&app, false, grace, start), None);
+        assert_eq!(
+            gaps.observe(&app, true, grace, start + Duration::from_secs(90)),
+            None,
+            "an unreported gap ends quietly"
+        );
+        // The next gap counts from its own start.
+        let next = start + Duration::from_secs(120);
+        assert_eq!(gaps.observe(&app, false, grace, next), None);
+        assert_eq!(
+            gaps.observe(&app, false, grace, next + Duration::from_secs(150)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cleared_tracker_counts_a_gap_afresh() {
+        let mut gaps = MetricsGapTracker::default();
+        let app = test_app();
+        let grace = Duration::from_secs(180);
+        let start = Instant::now();
+        gaps.observe(&app, false, grace, start);
+        gaps.clear();
+        assert_eq!(
+            gaps.observe(&app, false, grace, start + Duration::from_secs(200)),
+            None,
+            "a new leader term doesn't inherit the old term's gap"
+        );
     }
 }

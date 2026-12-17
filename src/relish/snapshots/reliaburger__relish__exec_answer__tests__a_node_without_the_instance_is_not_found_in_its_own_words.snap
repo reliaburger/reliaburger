@@ -1,0 +1,22 @@
+---
+source: src/relish/exec_answer.rs
+expression: envelope
+---
+{
+  "schema": "relish.agent/v1",
+  "command": "exec",
+  "ok": false,
+  "relish": {
+    "version": "0.3.6",
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "dirty": null,
+    "source_digest": null
+  },
+  "error": {
+    "code": "not_found",
+    "message": "API error (status 404): no running instance of app \"web\" in namespace \"default\" on node \"node-1\"; it's placed on node-2 (relish exec finds the node for you)",
+    "endpoint": null,
+    "status": 404,
+    "hint": "relish apps web lists its instances and their states"
+  }
+}

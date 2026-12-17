@@ -74,6 +74,16 @@
 #                           in order (default: a new random seed, #1062)
 #   --plan                  print the fault schedule these options give and
 #                           exit, touching nothing
+#   --skip-features N[,N]   leave these soak features out of the run (default:
+#                           $SOAK_SKIP_FEATURES): none of their hooks,
+#                           workloads or checks run. The record lists each as
+#                           MISSING (skipped), so a final tier with a skipped
+#                           feature fails
+#
+# Soak features add their own workloads, hooks and checks without changing
+# this script: sustained/features/NAME.toml and NAME.sh, and
+# soak_features/NAME.py (sustained/feature-layer.sh says how). Every tier but
+# the day runs them, and --plan names them and their cycle slots.
 #
 # scripts/release/qualify-jobs-sustained.sh runs the job qualification tiers
 # (D18-C) through this script.
@@ -100,6 +110,17 @@ guest_memory=$repository/scripts/release/sustained/guest-memory.sh
 # shellcheck source=sustained/power.sh
 . "$repository/scripts/release/sustained/power.sh"
 bun_memory_awk=$repository/scripts/release/sustained/bun-memory.awk
+# Smoker's node and disk faults, and faults on the job campaign's runs (the
+# soak coverage plan's chunk E).
+smoker_tool=$repository/scripts/release/smoker_soak.py
+# shellcheck source=sustained/smoker-faults.sh
+. "$repository/scripts/release/sustained/smoker-faults.sh"
+# The soak features (the soak coverage plan's chunk 0): their workloads and
+# hooks, and the checker's side of them.
+features_dir=$repository/scripts/release/sustained/features
+feature_checks_dir=$repository/scripts/release/soak_features
+# shellcheck source=sustained/feature-layer.sh
+. "$repository/scripts/release/sustained/feature-layer.sh"
 history_client=$repository/scripts/release/council_history.py
 linearizability=$repository/scripts/release/linearizability.py
 history_clients=4
@@ -126,6 +147,7 @@ target_rate=
 node_faults=
 seed=
 plan=false
+skip_features=${SOAK_SKIP_FEATURES:-}
 while [ "$#" -gt 0 ]; do
     case $1 in
         --base-url) base_url=${2:-}; shift 2 ;;
@@ -144,6 +166,7 @@ while [ "$#" -gt 0 ]; do
         --node-faults) node_faults=true; shift ;;
         --seed) seed=${2:-}; shift 2 ;;
         --plan) plan=true; shift ;;
+        --skip-features) skip_features=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "unknown argument: $1" ;;
     esac
@@ -159,6 +182,12 @@ if [ "$resume" = true ] && [ -f "${evidence:-.}/metadata.json" ]; then
     [ -n "$job_load" ] || job_load=$(started_with job_load)
     [ -n "$target_rate" ] || target_rate=$(started_with target_rate)
     [ -n "$node_faults" ] || { [ "$(started_with node_faults)" != True ] || node_faults=true; }
+    # So are the features it skipped.
+    started_skip=$(features_skipped_before)
+    asked_skip=$(printf '%s' "$skip_features" | tr , '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd , -)
+    [ -z "$asked_skip" ] || [ "$asked_skip" = "$started_skip" ] \
+        || fail "--skip-features $skip_features: the run started skipping '${started_skip}'"
+    skip_features=$started_skip
 fi
 : "${job_load:=calibration}" "${node_faults:=false}"
 case $job_load in
@@ -211,6 +240,15 @@ fi
 # since a final can't start without one.
 walks=false
 if [ -n "$soak_bun" ] || { [ "$plan" = true ] && [ "$tier" = final ]; }; then walks=true; fi
+# The day tier is the throughput record's, with nothing beside the jobs.
+soak_features=()
+skipped_features=()
+if [ "$tier" != day ]; then
+    feature_list=$(feature_names "$features_dir" "$feature_checks_dir") || fail 'a soak feature file has a name no feature can have'
+    for feature in $feature_list; do soak_features+=("$feature"); done
+    feature_skip "$skip_features" || fail "--skip-features $skip_features: name only this run's features (${soak_features[*]-none})"
+fi
+feature_load
 
 case $duration_text in
     *[0-9]m) duration=$(( ${duration_text%m} * 60 )) ;;
@@ -712,6 +750,7 @@ configure_nodes() {
     done
     probe_leaf_lifetime
     meta deviations+ 'node.toml `[testing] allowed_operations` adds `provision_isolated_workloads` (quickstart allows only inject_workload_faults and alter_node_state), so the catalogue pulse can lease test namespaces'
+    meta deviations+ "node.toml \`[testing] allowed_operations\` adds \`saturate_capacity\`, with \`max_node_pressure_cpu_percent = $smoker_pressure_cpu\` and \`max_node_pressure_memory_percent = $smoker_pressure_memory\`, so the Smoker slot can inject node-pressure (quickstart allows none)"
     meta deviations+ 'node.toml `[logs]`/`[metrics]` export to file:///var/lib/reliaburger/soak-export every 60 s with max_storage_mb = 8 (the harness deletes a metrics export 30 minutes after its source has gone), `[storage.snapshots]` every 900 s (compressed: 120 s), retain 4, uploaded to the same directory'
     meta deviations+ 'node.toml `[ingress] tls_cert/tls_key` point at an operator pair from a soak CA, 45-minute leaves rotated by the harness'
     meta deviations+ 'Bun runs with auto/mixed; host jobs opt in to a single pinned BusyBox copy under /var/lib/reliaburger/soak-jobs, mount_isolation=false. The independent verifier listens on each private VM address, TCP 8189, with a separate run token'
@@ -739,7 +778,9 @@ configure_nodes() {
             "storage.snapshots.interval_secs=$([ "$schedule" = full ] && echo 900 || echo 120)"
             storage.snapshots.retain=4
             'storage.snapshots.upload_url="file:///var/lib/reliaburger/soak-export/snapshots"'
-            'testing.allowed_operations=["inject_workload_faults", "alter_node_state", "provision_isolated_workloads"]'
+            'testing.allowed_operations=["inject_workload_faults", "alter_node_state", "provision_isolated_workloads", "saturate_capacity"]'
+            "testing.max_node_pressure_cpu_percent=$smoker_pressure_cpu"
+            "testing.max_node_pressure_memory_percent=$smoker_pressure_memory"
             'ingress.tls_cert="/etc/reliaburger/soak-tls/ingress.crt"'
             'ingress.tls_key="/etc/reliaburger/soak-tls/ingress.key"'
             'process_workloads.allowed_binaries=["/var/lib/reliaburger/soak-jobs/busybox"]'
@@ -751,6 +792,7 @@ configure_nodes() {
         if [ "$node" -eq 1 ] && [ "$tier" = day ]; then settings+=('node.labels.soak-logs="client"'); fi
         [ "$leaf_supported" != yes ] || settings+=("security.leaf_lifetime_override_secs=$leaf_lifetime")
         [ -z "$operator_public" ] || settings+=("upgrades.external_signing_key=\"$operator_public\"")
+        features_configure "$node"
         check toml-set "$evidence/config/node-$node.soak.toml" "${settings[@]}"
         push_pair "$node" "$tls/current/cert.pem" "$tls/current/key.pem"
         gsh_in "$node" < <(printf 'set -e\numask 077\nmkdir -p /var/lib/reliaburger/soak-export\ncat > /etc/reliaburger/node.toml.new <<"TOML"\n%s\nTOML\nmv /etc/reliaburger/node.toml.new /etc/reliaburger/node.toml\n' "$(cat "$evidence/config/node-$node.soak.toml")")
@@ -988,10 +1030,15 @@ jobs_applied() {
     [ -z "$stop_at" ] || [ $(( $(date +%s) + 60 )) -lt "$stop_at" ]
 }
 
-# The soak workloads at the current generations, without the job fixtures.
+# The soak workloads at the current generations, without the job fixtures,
+# and each feature's after them; a feature's SOAK_GENERATION rolls with the
+# soak's.
 soak_workloads() {
-    sed -e "s/SOAK_GENERATION = \"[0-9]*\"/SOAK_GENERATION = \"$generation\"/" \
-        -e "s/SOAK_SLO_GENERATION = \"[0-9]*\"/SOAK_SLO_GENERATION = \"$slo_generation\"/" "$workloads_template"
+    local manifest
+    for manifest in "$workloads_template" $(feature_manifests); do
+        sed -e "s/SOAK_GENERATION = \"[0-9]*\"/SOAK_GENERATION = \"$generation\"/" \
+            -e "s/SOAK_SLO_GENERATION = \"[0-9]*\"/SOAK_SLO_GENERATION = \"$slo_generation\"/" "$manifest"
+    done
     # The day tier's log-store A/B (#1417): a slow, never-queried log source
     # on node 3, and the Redis client pinned to node 1.
     [ "$tier" != day ] || cat "$day_workloads"
@@ -1005,6 +1052,16 @@ write_workloads() {
     soak_workloads | awk -v policies="$evidence/policies.toml" -v rest="$evidence/workloads.toml" \
         '/^\[/ { policy = ($0 ~ /^\[policy\./) } { print > (policy ? policies : rest) }'
     ! jobs_applied || cat "$repository/scripts/release/sustained/soak-jobs.toml" >> "$evidence/workloads.toml"
+}
+
+# The SLO rollout's manifest: the soak's apps and namespaces, without the
+# policies or the jobs. The API refuses policies in a manifest with jobs, and
+# a feature can bring a job (observe's soak-observe-fail), which the policy
+# split above keeps with the apps. The policies are in force and unchanged,
+# and a job applied again runs again (#963); apply removes nothing a manifest
+# leaves out, so both stay as they are.
+slo_workloads() {
+    soak_workloads | awk '/^\[/ { skip = ($0 ~ /^\[\[?(policy|job)\./) } !skip'
 }
 
 # Apply the policies, then the workloads (and the job fixtures with them),
@@ -1040,6 +1097,10 @@ instances_json() {
     rel --output json apps --instances
 }
 
+# The running instances the setup waits for, as APP=COUNT; the day tier adds
+# its quiet logger, and each feature its own (feature_NAME_want).
+soak_want=(soak-writer=1 soak-redis=1 soak-redis-client=1 soak-spammer=1 soak-identity=3 soak-slo=3 frontend=3 backend=1 redis=1 loadgen=1)
+
 apply_workloads() {
     write_workloads
     rel apply -f "$podinfo" > "$evidence/config/apply-podinfo.log" 2>&1 || fail "applying $podinfo failed"
@@ -1048,13 +1109,12 @@ apply_workloads() {
     # every later check makes sure they stay in force.
     rel --output json policy list > "$evidence/config/policies.json" 2>&1 || fail 'listing the soak policies failed'
     check policies "$evidence" "$evidence/config/policies.json" || fail 'the soak policies are not all in force'
-    local deadline=$(( $(date +%s) + 600 )) file=$evidence/.status.json
-    until instances_json > "$file" 2>/dev/null && python3 - "$file" "$tier" <<'PY'
+    local deadline=$(( $(date +%s) + 600 )) file=$evidence/.status.json want=("${soak_want[@]}")
+    [ "$tier" != day ] || want+=(soak-quiet=1)
+    features_want
+    until instances_json > "$file" 2>/dev/null && python3 - "$file" "${want[@]}" <<'PY'
 import json, sys
-want = {"soak-writer": 1, "soak-redis": 1, "soak-redis-client": 1, "soak-spammer": 1, "soak-identity": 3, "soak-slo": 3,
-        "frontend": 3, "backend": 1, "redis": 1, "loadgen": 1}
-if sys.argv[2] == "day":
-    want["soak-quiet"] = 1
+want = {app: int(count) for app, count in (item.split("=", 1) for item in sys.argv[2:])}
 running = {}
 for instance in json.load(open(sys.argv[1])):
     if instance["state"] == "running":
@@ -1065,6 +1125,7 @@ PY
         [ "$(date +%s)" -lt "$deadline" ] || setup_fail 'soak workloads not running after 600 s'
         sleep 10
     done
+    features_applied
     event --phase configure --target workloads --verdict ok --detail "generation $generation"
 }
 
@@ -1483,6 +1544,7 @@ collect() {
             > "$directory/writer-file.txt" 2>/dev/null || rm -f "$directory/writer-file.txt"
         [ "${down[1]}" = 1 ] || registry verify > "$directory/registry.json" 2>/dev/null || true
     fi
+    features_collect "$directory" "$kind"
 }
 
 registry() {
@@ -1505,6 +1567,8 @@ record_failure() {
         event --phase failure --target "$check_name" --verdict repeat --detail "$detail"
         return 0
     fi
+    # A new check on probation (DISPOSITION probation) is recorded and fails nothing.
+    local disposition=${6:-open}
     failure_count=$(( $(find "$evidence/failures" -mindepth 1 -maxdepth 1 -type d | wc -l) + 1 ))
     directory=$evidence/failures/$failure_count
     mkdir -p "$directory"
@@ -1513,11 +1577,13 @@ record_failure() {
         read -r captured since <<<"$(check test-states "$report" "$directory/captured-state.json" 2>/dev/null)" || true
         since=${since:--15min}
     fi
-    python3 - "$directory/summary.json" "$check_name" "$detail" "${current_slot:-}" "${snapshot:-}" "$captured" <<'PY'
+    python3 - "$directory/summary.json" "$check_name" "$detail" "${current_slot:-}" "${snapshot:-}" "$captured" "$disposition" <<'PY'
 import json, sys, time
-path, check, detail, slot, snapshot, captured = sys.argv[1:]
+path, check, detail, slot, snapshot, captured, disposition = sys.argv[1:]
 summary = {"ts": int(time.time()), "check": check, "detail": detail, "slot": slot, "snapshot": snapshot,
            "class": "unclassified", "cause": "open", "action": "open", "disposition": "open"}
+if disposition == "probation":
+    summary.update({"class": "probation", "action": "recorded on probation", "disposition": "probation"})
 if captured:
     summary["captured"] = captured
 json.dump(summary, open(path, "w"), indent=1)
@@ -1827,8 +1893,10 @@ catalogue_pulse() {
     output=$evidence/snapshots/pulse-$(date +%s).json
     say 'catalogue pulse'
     open_window pulse
-    # Five groups, four at a time, 300 s each at most.
-    rel_budget=1800 rel --output json test --profile full-runc --filter volumes,image-registry,workload-identity,ingress,deployments \
+    # Seven groups, four at a time, 300 s each at most. firewall is the
+    # network feature's (soak_features/network.py) and secrets-config the
+    # secrets feature's (soak_features/secrets.py).
+    rel_budget=1800 rel --output json test --profile full-runc --filter volumes,image-registry,workload-identity,ingress,deployments,firewall,secrets-config \
         --timeout 300s > "$output" 2>"$output.err" || result=$?
     event --phase pulse --exit "$result" --verdict "$([ "$result" -eq 0 ] && echo ok || echo fail)" --detail "${output##*/}"
     [ "$result" -eq 0 ] || record_failure pulse \
@@ -2007,7 +2075,7 @@ wait_versions() {
 # each node's new deploy entry, from its start until the instance passes its
 # health check, is an app start; from the apply returning until every node
 # completed is the deploy-to-ready. The apply never carries the job
-# fixtures, so it re-runs no job work (#963). Recorded, never a failure
+# fixtures or any other job, so it re-runs no job work (#963). Recorded, never a failure
 # bundle: the SLO table in the record judges it.
 slo_rollout() {
     [ -z "$window_label" ] || return 0
@@ -2018,7 +2086,7 @@ slo_rollout() {
     api_get "$node" /v1/deploys/history/soak-slo > "$before" 2>/dev/null || return 0
     slo_generation=$(( slo_generation + 1 ))
     meta slo_generation "$slo_generation"
-    soak_workloads > "$evidence/workloads-slo.toml"
+    slo_workloads > "$evidence/workloads-slo.toml"
     started=$(now_ms)
     if ! rel apply -f "$evidence/workloads-slo.toml" > "$evidence/snapshots/slo-apply-$slo_generation.log" 2>&1; then
         slo rollout "$evidence" --apply-ms $(( $(now_ms) - started )) --failed "generation $slo_generation: relish apply failed"
@@ -2110,8 +2178,11 @@ run_cycle() {
         current_slot="$index:power-off"; wait_until $(( start + 3 * slot )); run_slot slot_power_off
         current_slot="$index:chaos"; wait_until $(( start + 4 * slot )); run_slot slot_chaos
     fi
+    # Smoker's node and disk faults: one a cycle, after the chaos slot.
+    current_slot="$index:smoker"; wait_until $(( start + 4 * slot )); run_slot slot_smoker
     if [ "$node_faults" = true ]; then
         current_slot="$index:node-fault"; wait_until $(( start + 5 * slot )); run_slot slot_node_fault
+        current_slot="$index:job-fault"; run_slot slot_job_fault
     fi
     current_slot="$index:settle"; wait_until $(( start + 5 * slot ))
     observe heavy || true
@@ -2125,7 +2196,31 @@ run_cycle() {
         run_slot catalogue_pulse
     fi
     run_slot special_for_cycle "$index"
+    for feature in $(features_with cycle); do
+        current_slot="$index:feature-$feature"; run_slot feature_cycle "$feature" "$index"
+    done
     current_slot=
+}
+
+# A feature's slot in cycle INDEX: never inside a fault window, though the
+# slots before it close theirs. The slot has a budget (feature_budget); its
+# length is recorded either way, as `overrun` past the budget.
+feature_cycle() {
+    local name=$1 index=$2 budget started status=0 took verdict=ok
+    if [ -n "$window_label" ]; then
+        event --phase "feature:$name" --verdict skipped --detail "cycle $index: inside the $window_label window"
+        return 0
+    fi
+    budget=$(feature_budget "$name" "$index") || budget=$FEATURE_SLOT_SECONDS_FULL
+    started=$(date +%s)
+    feature_deadline=$(( started + budget ))
+    "feature_${name}_cycle" "$index" || status=$?
+    feature_deadline=
+    took=$(( $(date +%s) - started ))
+    # A minute's grace: a step that started in time may finish after it.
+    [ "$took" -le $(( budget + 60 )) ] || verdict=overrun
+    event --phase "slot:feature-$name" --verdict "$verdict" --duration "$took" --detail "cycle $index: $took s of a $budget s budget"
+    return "$status"
 }
 
 # Specials scale with the run: graceful stop/start at each half, quorum loss
@@ -2195,6 +2290,8 @@ finish() {
     [ -z "${background_pid:-}" ] || kill "$background_pid" 2>/dev/null || true
     [ -z "${history_pid:-}" ] || kill "$history_pid" 2>/dev/null || true
     [ -f "$evidence/metadata.json" ] || { printf 'sustained: stopped before the soak started\n' >&2; exit "$result"; }
+    # The features' last word, with the cluster still up.
+    [ "${features_ready:-false}" != true ] || features_finish
     meta finished_at "json:$(date +%s)"
     [ -z "${vm[3]:-}" ] || keep_host_logs end 1 2 3
     if [ "$keep" = true ]; then
@@ -2238,6 +2335,8 @@ start_run() {
     meta job_load "$job_load"
     [ -z "$target_rate" ] || meta target_rate "$target_rate"
     meta node_faults "json:$node_faults"
+    meta features "json:$(features_json ${soak_features[@]+"${soak_features[@]}"})"
+    meta skipped_features "json:$(features_json ${skipped_features[@]+"${skipped_features[@]}"})"
     meta ingress_rotation_secs "json:$rotation"
     [ -z "$base_url" ] || meta base_url "<$base_url>"
     meta candidate_digest "\`${qualified_digest:-not checked}\`"
@@ -2271,6 +2370,16 @@ if [ "$plan" = true ]; then
             slot_node_fault) printf 'plan: cycle %s node-fault %s node %s\n' "$index" "$(node_fault_kind "$node_fault_index")" \
                                  "$(node_fault_node "$node_fault_index")"
                              node_fault_index=$(( node_fault_index + 1 )) ;;
+            slot_smoker) printf 'plan: cycle %s smoker %s\n' "$index" "$(smoker_kind "$smoker_index")"
+                         smoker_index=$(( smoker_index + 1 )) ;;
+            slot_job_fault) printf 'plan: cycle %s job-fault %s\n' "$index" "$(job_fault_kind "$job_fault_index")"
+                            job_fault_index=$(( job_fault_index + 1 )) ;;
+            # A feature's slot, and the inventory items its plan hook says it completes.
+            feature_cycle) printf 'plan: cycle %s feature %s' "$index" "$2"
+                           if declare -F "feature_${2}_plan" > /dev/null; then
+                               for item in $("feature_${2}_plan" "$index"); do printf ' %s' "$item"; done
+                           fi
+                           printf '\n' ;;
             *) printf 'plan: cycle %s %s\n' "$index" "$(printf '%s' "${1#slot_}" | tr _ -)" ;;
         esac
     }
@@ -2294,6 +2403,11 @@ if [ "$plan" = true ]; then
     [ "$tier" != day ] || printf 'plan: log-ab soak-quiet on node 3, never queried; tails ask only the node holding the lines\n'
     [ "$hook_every" -eq 0 ] || printf 'plan: hook-apply every %s s: the job fixtures again at unchanged generations, so every deploy hook and after job runs while the controller watches\n' "$hook_every"
     printf 'plan: %s\n' "$job_runs"
+    [ "${#soak_features[@]}" -eq 0 ] || printf 'plan: features %s\n' "${soak_features[*]}"
+    if [ "${#skipped_features[@]}" -gt 0 ]; then
+        printf 'plan: skipped features %s (by request%s)\n' "${skipped_features[*]}" \
+            "$([ "$tier" != final ] || echo '; a final tier with skipped features fails')"
+    fi
     printf 'plan: seed %s for every fault and node choice\n' "${seed:-random}"
     [ "$tier" = day ] || printf 'plan: council-history %s clients, checked for linearizability after the soak\n' "$history_clients"
     for (( index = 0; index < plan_cycles; index++ )); do run_cycle "$index" 0; done
@@ -2302,6 +2416,7 @@ if [ "$plan" = true ]; then
     exit 0
 fi
 
+features_ready=false
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
@@ -2317,6 +2432,8 @@ if [ "$resume" = true ]; then
     discover
     [ "$(meta_get job_soak)" = True ] || fail '--resume needs a job-enabled campaign; start a fresh qualification for this harness'
     [ ! -f "$evidence/jobs/stop" ] || fail 'cannot resume a campaign already asked to drain'
+    # A feature dropped at setup stays dropped.
+    features_forget_dropped
     generation=$(meta_get generation); generation=${generation:-0}
     slo_generation=$(meta_get slo_generation); slo_generation=${slo_generation:-0}
     first_cycle=$(meta_get cycles); first_cycle=${first_cycle:-0}
@@ -2330,12 +2447,15 @@ if [ "$resume" = true ]; then
     chaos_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:chaos-") and "exit" in e))' "$evidence/events.jsonl")
     upgrade_walks=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase") == "upgrade:upgrade"))' "$evidence/events.jsonl")
     node_fault_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:node-") and "exit" in e))' "$evidence/events.jsonl")
+    smoker_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:smoker-") and "exit" in e))' "$evidence/events.jsonl")
+    job_fault_index=$(python3 -c 'import json,sys; print(sum(1 for e in map(json.loads, open(sys.argv[1])) if e.get("phase", "").startswith("fault:job-") and e.get("settle_seconds") is None))' "$evidence/events.jsonl")
     ingress_rotations=$(find "$tls" -maxdepth 1 -name 'leaf-*' | wc -l | tr -d ' ')
     say "resuming at cycle $first_cycle after a $gap s gap"
     paused=$(python3 -c 'import json,sys; print(sum(e.get("duration", 0) for e in map(json.loads, open(sys.argv[1])) if e.get("phase") == "pause"))' "$evidence/events.jsonl")
     end=$(( started_at + duration + paused ))
     wait_cluster 600 || fail 'the cluster is not healthy; fix it before resuming'
     next_rotation=$(date +%s)
+    features_ready=true
 else
     start_run
     if [ -n "$home" ]; then
@@ -2367,6 +2487,7 @@ PY
         meta deviations+ 'Log-store A/B (#1417): `soak-quiet` logs about 8 lines a second on node 3 (pinned by `soak-volume=redis`) and nothing queries it; `soak-redis-client` is pinned to node 1 (node.toml `[node.labels] soak-logs = "client"`); each check tails `soak-writer` and `soak-redis-client` through `/v1/logs/entries` on node 2 and node 1, the per-node query `relish logs` fans out to, so node 3'"'"'s log store is never read'
     fi
     apply_workloads
+    features_ready=true
     versions=$(node_versions)
     meta versions "$(printf '%s\n' "$versions" | sort | uniq -c | awk '{printf "%s%s x%s", sep, $2, $1; sep=", "}')"
     if [ -n "$soak_bun" ]; then

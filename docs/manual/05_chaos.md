@@ -23,6 +23,9 @@ relish fault node-pressure node-03 --cpu 80% --memory 90% --acknowledge
 
 Workload faults take `--namespace` (default `default`), `--instance` to hit
 one instance, `--duration` and `--reason`, which is recorded with the fault.
+Every fault command takes `--reason`, up to 256 characters. Give one: whoever
+finds the fault later, an on-call engineer or an agent, reads it in
+`relish fault list` and in the audit log.
 
 On runc a pause freezes every process in the container. Kill signals the
 instance's pid, as `relish apps NAME` shows it.
@@ -87,8 +90,55 @@ Every fault has a duration (default 10 minutes) and cleans up after itself:
 
 ```sh
 relish fault list
-relish fault clear          # or: relish fault clear <id>
+relish fault clear                 # every fault your token may clear
+relish fault clear <id>            # one fault, on every node it's on
+relish fault clear --namespace payments
+relish fault clear --node node-2   # only what's on node-2
 ```
+
+A clear says what it cleared, node by node: `cleared 1 fault(s): fault 3
+(delay 200ms on shop/db)`. `relish fault clear` with no target clears every
+workload fault your token may clear: all of them for an unscoped token, only
+its own for a scoped one. Node faults (`node-kill`, `node-drain`,
+`node-pressure`) are cleared only by id, and a clear that leaves one behind
+says so and how. `--node` is an optional narrowing, never required. A clear
+never asks for confirmation: `--yes` (or `--acknowledge`, the same flag) is
+accepted and changes nothing, and `-o json` prints one `message` without
+reading anything from you.
+
+`relish fault list` shows each fault's nodes, namespace, target, when it
+started (UTC), how long it was asked to run, how long it has left and who
+injected it, with its reason on the line below. A kill shows `-` for its
+duration: it's instantaneous, and stays listed for ten seconds only so the
+replica rail counts it. The start time and the reason live in the fault's own
+record, not in the events ring, so a fault injected hours ago on a busy node
+still shows them. With `-o json` the same facts are fields:
+`started_at_unix_secs`, `duration_secs`, `reason` and `namespace`, each left
+out when there's nothing to say (a node fault has no namespace).
+
+The other places a fault shows say the same. `relish status`, the TUI and the
+dashboard's `faults` line name the soonest to expire, when it started, for how
+long and why:
+
+```text
+faults   1 active: delay 300ms from web on api (shop), started 10 m ago for 30 m, 20 m left ("game day")
+```
+
+`relish wtf` puts a fault on the app it affects, not only in its
+cluster-wide `active-faults` warning. Each app a fault acts on, as its target
+or as the caller `--from` limits it to, gets a `fault-on-app` warning that
+says what it does, who injected it, when and for how long:
+
+```text
+calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
+```
+
+An app finding the fault explains, such as a crash loop after a `kill` or the
+throttling a `cpu` fault causes, names the fault as its `cause` and says so
+in its details. `relish wtf --app web` keeps the faults on web and on its
+calls, and leaves the others out. The reason isn't in these sentences: it's
+the injector's own words, so `relish agent context` carries it wrapped as
+untrusted text (see `working-with-an-ai-agent`).
 
 `drop` and `partition` need the Linux eBPF connect hook. `delay` needs runc
 containers: it adds a `tc` netem qdisc to each caller container's own `eth0`,
@@ -120,8 +170,10 @@ out its duration, the node that held it records `fault.expired` as `system`.
 
 A token with a `[permission]` block (see `security`) also needs the `fault`
 action. On one app it covers injecting and clearing that app's faults. A node
-fault targets no app, and `relish fault clear` with no service reaches every
-tenant, so those need `fault` with `apps = ["*"]` and no `namespaces`.
+fault targets no app, and an unscoped token's `relish fault clear` with no
+service reaches every tenant, so those need `fault` with `apps = ["*"]` and no
+`namespaces`. A clear with no service from a scoped token, or with
+`--namespace`, skips the faults on apps the block doesn't grant.
 
 `[testing] safety_class` is `development`, `staging`, `production` or, when
 unset, `unknown`. On `production` and `unknown` clusters every injection also
@@ -147,14 +199,31 @@ the cluster (so `kill web --count 3` on a three-replica app is refused even
 though each node holds one, and a pause without `--instance` counts as
 freezing every replica, so it's always refused; and a replica killed in the last ten seconds still counts as gone, since it can read `running` until its node notices, so two quick kills can't take the last replica between them), and forwards each owner its
 share under your own credential, so the owner repeats every check. Add `--node NAME` to pick the
-node. A fault spread over several nodes becomes one fault per node, and the
-command prints each one. `relish fault list` shows every node's faults with a
-`NODE` column, and `relish fault clear <id>` finds the node that holds that
-id (pass `--node` if two nodes happen to use the same number). `relish fault
-clear` with no id, or with a service name, clears on every node; clearing
-everything needs an unscoped token. So does `relish fault list`: a token
-scoped to some apps or namespaces sees only its own apps' faults on the node
-it asks, and the cluster-wide list refuses it.
+node. A fault spread over several nodes is still one fault with one id: each
+node keeps its own copy, stamped with the injection it belongs to, and the
+command prints one line naming every node it reached. `relish fault list`,
+`relish agent context` and `relish wtf` show one row per fault with the nodes
+it's on, and `relish status` counts it once. `relish fault clear <id>` clears
+every node's copy, the same way the injection was routed: the node that holds
+the id clears its copy and asks each peer to clear theirs, under your own
+credential. Only if two *different* faults happen to share a number on two
+nodes does the clear stop and name the `--node` to add. `relish fault clear`
+with no id, or with a service name, clears on every node.
+
+A token scoped to some apps or namespaces works on its own faults across the
+whole cluster. That's what a team's chaos token needs at the end of a game
+day: proof it left nothing behind. `relish fault list` shows it only the
+faults on its own apps, on every node, and never a node fault, which belongs
+to no tenant. `relish fault clear` with no target clears just those faults,
+and `relish fault clear --namespace NS` narrows that to one namespace the
+token may touch (any token can use `--namespace`). A network fault counts as
+its target's: a partition on `redis --from frontend` is visible to whoever
+may touch `redis`, not to a token scoped to `frontend` alone. Each node that
+clears records `fault.cleared-in-scope` in the audit log, with the ids it
+cleared. Clearing a service in every namespace, `relish fault clear redis`
+without `--namespace`, still needs an unscoped token. With `-o json`,
+`relish fault list` prints the same `faults` and `warnings` for every token,
+and a clear prints its `message`.
 
 Network faults (`delay`, `drop`, `dns`, `partition`) are the other way round.
 They change what happens when something *calls* the target, and that happens
@@ -354,7 +423,9 @@ the answer, and removes everything it created before the next run.
 
 The agent is any program. It gets the prompt on stdin and in the file
 `$GYM_PROMPT`, the namespace in `$GYM_NAMESPACE`, a `relish` first on its
-`PATH` that records every call, and its token in `RELIABURGER_TOKEN`. It
+`PATH` that records every call, and its token in `RELIABURGER_TOKEN`. That
+`relish` hides the gym's own code and the docs that describe its scenarios
+from `relish agent source`, since they'd give the answers away. It
 writes one JSON object naming the app, namespace, node and fault kind to
 `$GYM_ANSWER`. A solver written for the repository's `make test-gym` works
 unchanged. `--solver baseline` (the default) runs a scripted playbook built

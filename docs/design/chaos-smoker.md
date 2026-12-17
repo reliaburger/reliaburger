@@ -1037,6 +1037,8 @@ fn simulate_node_drain(node_id: &str, duration: Duration) -> Result<()> {
 }
 ```
 
+> **Status (shipped, narrower than the sketch).** The drain evicts nothing. Bun on the target registers a critical readiness subsystem, `node:chaos-drain`, and marks it degraded (`FaultType::NodeDrain` in `src/bun/agent/faults.rs`); clearing the fault makes it ready again. The node's readiness reports carry that to the leader, and for the drain's length the leader treats it as not ready: the app scheduler places nothing new there and moves its replicas as it would off any unready node ([scheduler-meat.md](scheduler-meat.md)), and the task-array leader grants it no new job chunks, so cron occurrences and other runs go to the other ready nodes or wait for one (#2754). Chunks the node already holds finish there.
+
 #### 5.4.2 Node Kill
 
 Simulates an abrupt node failure. Bun on the target node immediately stops responding to gossip heartbeats, stops reporting via the reporting tree, and freezes all local coordination. From the cluster's perspective, the node has vanished. This tests failure detection, leader reconstruction, and rescheduling -- the full disaster recovery path.
@@ -1398,10 +1400,19 @@ answers:
 }
 ```
 
-The reversals are `fault.cleared` (by id), `fault.cleared-by-service` and
-`fault.cleared-all-workload`, attributed to the caller, and `fault.expired`,
+The reversals are `fault.cleared` (by id), `fault.cleared-by-service`,
+`fault.cleared-all-workload` and `fault.cleared-in-scope` (a clear with no
+service from a scoped token or with `?namespace=`, carrying the `fault_ids`
+it removed and their `count`, #2844), attributed to the caller, and `fault.expired`,
 which the agent records as principal `system` when a fault's duration runs
-out and it reverses the effect. The agent loop doesn't wait for the disk, so
+out and it reverses the effect. When a person approves an agent's `clear_fault`
+proposal, the approval clears the fault through the same handler with
+`?proposal=N` (carried along when the clear is forwarded to the fault's
+node), and `fault.cleared` then also carries the proposal's `proposal`,
+`kind`, `author`, `author_kind`, `reason` and `approved_by`. The node adds
+them only when proposal N is a pending `clear_fault` for that very fault on
+that node, so a hand-run clear can't borrow another proposal's facts
+([#2116](https://github.com/reliaburger/reliaburger/issues/2116)). The agent loop doesn't wait for the disk, so
 an expiry reaches the log a moment after it happens.
 
 Permission evaluation flow:

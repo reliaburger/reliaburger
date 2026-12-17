@@ -558,6 +558,20 @@ def exact_prompt(mode):
     )
 
 
+def cluster_maker(scratch, mode, port_base, binaries, clusters):
+    """The `make_cluster` gym.run_once calls: a local cluster under `scratch`.
+
+    Each cluster it makes is appended to `clusters`, so the solver can find
+    the gym's cluster for the person's steps.
+    """
+    def make_cluster(nodes, work_dir, scenario=None):
+        made = cluster_module.LocalCluster(scratch / mode, nodes, port_base, binaries)
+        clusters.append(made)
+        return made
+
+    return make_cluster
+
+
 def record(args):
     mode = args.mode
     binaries = gym._binaries(args)
@@ -588,11 +602,7 @@ def record(args):
 
     scratch = Path(tempfile.mkdtemp(prefix="record-"))
     clusters = []
-
-    def make_cluster(nodes, work_dir):
-        made = cluster_module.LocalCluster(scratch / mode, nodes, args.port_base, binaries)
-        clusters.append(made)
-        return made
+    make_cluster = cluster_maker(scratch, mode, args.port_base, binaries, clusters)
 
     solver = RecordingSolver(mode, cast, clusters, os.environ.get("CLAUDE", "claude"), args.model,
                              args.budget_usd, args.title_version or version_of(solver_relish),

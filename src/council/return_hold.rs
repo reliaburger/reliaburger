@@ -58,31 +58,67 @@ pub fn return_hold_ends(
 }
 
 /// Whether this node has had an AppendEntries from a leader since it
-/// started. Cloning shares the signal: the transport notes it, the node's
-/// hold watches it.
+/// started, and when the latest one came. Cloning shares the signal: the
+/// transport notes it, the node's hold watches it, and the API asks how
+/// long the node has gone without one (#2822).
 #[derive(Debug, Clone)]
-pub struct LeaderContact(Arc<watch::Sender<bool>>);
+pub struct LeaderContact {
+    heard: Arc<watch::Sender<bool>>,
+    /// The latest AppendEntries, or the moment the signal was made, so a
+    /// node that has just started isn't counted as long silent.
+    latest: Arc<watch::Sender<Instant>>,
+}
 
 impl LeaderContact {
     /// A signal nobody has noted yet.
     pub fn new() -> Self {
-        Self(Arc::new(watch::Sender::new(false)))
+        Self {
+            heard: Arc::new(watch::Sender::new(false)),
+            latest: Arc::new(watch::Sender::new(Instant::now())),
+        }
     }
 
     /// Record that a leader's AppendEntries arrived.
     pub fn note(&self) {
-        self.0
+        self.heard
             .send_if_modified(|heard| !std::mem::replace(heard, true));
+        // Nobody waits on the time, so it's replaced without waking anyone.
+        self.latest.send_if_modified(|latest| {
+            *latest = Instant::now();
+            false
+        });
     }
 
     /// Whether a leader's AppendEntries has arrived.
     pub fn heard(&self) -> bool {
-        *self.0.borrow()
+        *self.heard.borrow()
+    }
+
+    /// How long it has been since a leader's AppendEntries arrived, or
+    /// since the signal was made if none has.
+    pub fn silent_for(&self) -> Duration {
+        let latest = *self.latest.borrow();
+        latest.elapsed()
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
-        self.0.subscribe()
+        self.heard.subscribe()
     }
+}
+
+/// How long a node with a Raft seat may go without word from a leader
+/// before it stops vouching that its token list is current (#2822): two
+/// election timeouts. A follower hears a heartbeat every
+/// `heartbeat_interval`, and a leader election takes about one timeout, so
+/// a healthy node never gets near it.
+pub fn council_contact_window(election_timeout_max: Duration) -> Duration {
+    election_timeout_max * 2
+}
+
+/// The silence that puts a node out of touch with the council: `silent_for`
+/// when it's longer than `window`, else `None`.
+pub fn out_of_touch(silent_for: Duration, window: Duration) -> Option<Duration> {
+    (silent_for > window).then_some(silent_for)
 }
 
 impl Default for LeaderContact {
@@ -170,6 +206,34 @@ mod tests {
             at(start, 6),
             at(start, 20)
         ));
+    }
+
+    #[test]
+    fn a_node_is_out_of_touch_only_once_its_silence_passes_the_window() {
+        let window = council_contact_window(Duration::from_secs(2));
+        assert_eq!(window, Duration::from_secs(4));
+        assert_eq!(out_of_touch(Duration::from_secs(4), window), None);
+        assert_eq!(
+            out_of_touch(Duration::from_secs(5), window),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn a_new_contact_signal_counts_its_silence_from_when_it_was_made() {
+        let contact = LeaderContact::new();
+        assert!(!contact.heard());
+        assert!(contact.silent_for() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn noting_a_contact_ends_the_silence() {
+        let contact = LeaderContact::new();
+        std::thread::sleep(Duration::from_millis(30));
+        let before = contact.silent_for();
+        contact.note();
+        assert!(contact.heard());
+        assert!(contact.silent_for() < before);
     }
 
     #[test]

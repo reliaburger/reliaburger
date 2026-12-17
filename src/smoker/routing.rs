@@ -488,9 +488,14 @@ mod tests {
             target_instance: None,
             target_node: None,
             remaining_secs: 30,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),
@@ -514,9 +519,14 @@ mod tests {
             target_instance: None,
             target_node: None,
             remaining_secs: 9,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let one = (FaultType::Kill { count: 1 }).to_string();
         let two = (FaultType::Kill { count: 2 }).to_string();
@@ -565,9 +575,14 @@ mod tests {
             target_instance: None,
             target_node: None,
             remaining_secs: 30,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),
@@ -594,9 +609,14 @@ mod tests {
             target_instance: None,
             target_node: None,
             remaining_secs: 30,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),

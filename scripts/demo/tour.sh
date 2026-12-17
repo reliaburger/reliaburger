@@ -59,7 +59,7 @@ BURGER_URL="https://reliaburger.com/demo/burger.tar.gz"
 BURGER_FETCH="curl -fsSL ${BURGER_URL} | tar xz"
 # The example policies, from the release's tag: the demo archive is
 # built from the tag too, so the tour never needs a file the release lacks.
-PLATFORM_FETCH="curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.3.5/examples/policies/platform.toml"
+PLATFORM_FETCH="curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.3.6/examples/policies/platform.toml"
 POLICY_TEST="relish policy test -f platform.toml -f burger/burger.toml"
 AGENT_TOKEN='AGENT=$(relish token create --name burger-agent --agent --role deployer --namespaces default --ttl 1h)'
 PROPOSE='relish agent propose scale patty --replicas 2 --reason "a double is plenty" --token "$AGENT"'
@@ -530,7 +530,7 @@ agent_step() {
     # The apps' counts come from the cluster summary, with the worst listed;
     # after the lost node every app may be running again, so the list can
     # be empty and the counts still say something.
-    show "relish agent context | jq -c '.data.status.value.summary.apps.value | {total, running, degraded, down, worst}'"
+    show "relish agent context | jq -c '.data.status.value.apps.value | {total, running, degraded, down, worst}'"
     show "relish agent diagnose | jq -c '.data.findings[] | {id, severity, title}'"
     say "The manual chapter an agent reads first, from the binary itself:"
     show "relish agent guide | jq -r '.data.sections[].heading' | head -n 8"
@@ -775,6 +775,6 @@ say "That's the tour. \`relish local destroy --yes\` removes the cluster,"
 say "and \`relish uninstall\` removes relish itself."
 say "New in 0.3.0: the same cluster on real machines. \`sudo relish netboot\` installs our"
 say "appliance OS on them over the network; https://reliaburger.com/#netboot shows how."
-say "New in 0.3.5: \`--profile lite\` sets up nodes that run in 1 GiB of RAM, and"
-say "\`relish wtf\` warns when RELIABURGER_* variables override your saved context."
+say "New in 0.3.6: \`relish exec -it APP -- sh\` opens a shell in an instance, and"
+say "\`relish port-forward\` tunnels a local port to one instance's port."
 sleep 2

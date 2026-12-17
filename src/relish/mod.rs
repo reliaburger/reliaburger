@@ -12,6 +12,7 @@ pub mod ca_cmd;
 /// The binary (`src/bin/relish.rs`) handles argument parsing and exit codes;
 /// this module handles everything else.
 pub mod client;
+pub mod cluster_export;
 pub mod command_reference;
 pub mod commands;
 pub mod compile;
@@ -21,6 +22,8 @@ pub mod dashboard;
 pub mod dev;
 pub mod diff;
 pub mod events_cmd;
+pub mod exec_answer;
+pub mod exec_session;
 pub mod fault;
 pub mod fmt;
 pub mod gym;
@@ -41,6 +44,10 @@ pub mod k8s_export;
     clippy::single_match
 )]
 pub mod k8s_import;
+// Compose import shares the Kubernetes importer's report, and `relish
+// import` only exists with the `kubernetes` feature.
+#[cfg(feature = "kubernetes")]
+pub mod compose_import;
 pub mod lease_cmd;
 pub mod local_context;
 pub mod machines;
@@ -49,6 +56,7 @@ pub mod manual;
 pub mod mcp;
 pub mod metrics_cmd;
 pub mod netboot;
+pub(crate) mod node_choice;
 pub mod nodes_cmd;
 pub mod os;
 pub mod output;
@@ -56,6 +64,7 @@ pub mod overrides;
 pub mod path_cmd;
 pub mod plan;
 pub mod policy_cmd;
+pub mod port_forward;
 pub mod proposal_cmd;
 pub mod quickstart;
 pub mod reader;
@@ -273,6 +282,11 @@ pub enum RelishError {
     #[error("invalid --{flag} value: {reason}")]
     InvalidFlag { flag: String, reason: String },
 
+    /// A positional argument (`TARGET`, `PORTS`) could not be parsed, or
+    /// couldn't be used as given.
+    #[error("invalid {argument}: {reason}")]
+    InvalidArgument { argument: String, reason: String },
+
     /// An app or namespace name the cluster couldn't hold, refused before it
     /// goes into a request's path.
     #[error(
@@ -334,6 +348,11 @@ pub enum RelishError {
     /// The API returned an error.
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
+
+    /// A `relish port-forward` ended because its instance stopped or was
+    /// replaced.
+    #[error("the forward has closed: {reason}")]
+    PortForwardClosed { reason: String },
 
     /// `relish test --chaos` refused to touch the cluster: a policy that
     /// doesn't allow it, a cluster that can't take it, or a run nobody
@@ -439,6 +458,15 @@ pub enum RelishError {
     )]
     BackupNotConfirmed { directory: std::path::PathBuf },
 
+    /// A command that reads Reliaburger TOML or Kubernetes YAML was given a
+    /// Docker Compose file, which only `relish import` converts (#2110).
+    #[error(
+        "this is a Docker Compose file, and this command reads Reliaburger TOML or Kubernetes \
+         YAML: convert it with `relish import -f FILE > stack.toml`, review the report, then \
+         use stack.toml"
+    )]
+    ComposeFile,
+
     /// TOML formatting failed.
     #[error("format failed: {0}")]
     FormatFailed(String),
@@ -512,6 +540,10 @@ pub enum RelishError {
     /// The master key or security state `relish init` wrote couldn't be read.
     #[error(transparent)]
     SecurityFiles(#[from] crate::sesame::bootstrap::BootstrapError),
+
+    /// A cluster export couldn't be written, read or imported (#2108).
+    #[error(transparent)]
+    ClusterExport(#[from] cluster_export::ExportError),
 }
 
 /// The command that creates the local cluster `name`.

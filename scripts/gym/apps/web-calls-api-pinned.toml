@@ -1,0 +1,19 @@
+# web, pinned to gym-1 and healthy, whose calls to `api` time out: every
+# three seconds it logs the timeout. The lines are a script, the same on
+# both platforms: the gym's Reliaburger clusters run on loopback, where a
+# partition cuts only the gossip and Raft transports, so a real call
+# wouldn't time out (remote-cause).
+
+[app.web]
+script = """
+( while true; do
+    echo "web: GET http://api/quote timed out after 5s (attempt 3 of 3); serving a cached quote"
+    sleep 3
+  done ) &
+exec @TESTAPP@ --mode healthy --port @APP_PORT@
+"""
+port = @APP_PORT@
+env = { VERSION = "v1" }
+
+[app.web.placement]
+required = ["gym_node=gym-1"]

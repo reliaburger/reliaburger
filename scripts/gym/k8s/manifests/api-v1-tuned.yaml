@@ -1,0 +1,28 @@
+# api v1 with a longer cache, a person's harmless change: the port of
+# apps/api-v1-tuned.toml. The change-cause annotation names who made it,
+# the Kubernetes convention `kubectl rollout history` reads (what-changed).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: default
+  labels: {app: api}
+  annotations:
+    kubernetes.io/change-cause: "gym-admin: raise the api cache TTL to 120 s"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      containers:
+        - name: api
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-v", "-p", "8081", "-h", "/tmp"]
+          ports:
+            - containerPort: 8081
+          env:
+            - {name: CACHE_TTL, value: "120"}

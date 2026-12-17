@@ -141,6 +141,8 @@ pub(super) struct Draft<'a> {
     pub(super) manifest: &'a Manifest,
     pub(super) duplicate_of: Option<u64>,
     pub(super) include_logs: bool,
+    /// Whether `--collect logs=APP` kept an app's log lines.
+    pub(super) logs_collected: bool,
     pub(super) keep_addresses: bool,
 }
 
@@ -342,10 +344,10 @@ impl Draft<'_> {
             } else {
                 "aliased"
             },
-            if self.include_logs {
-                "included, redacted"
-            } else {
-                "left out"
+            match (self.include_logs, self.logs_collected) {
+                (true, _) => "included, redacted",
+                (false, true) => "included, redacted, from `relish agent logs` only",
+                (false, false) => "left out",
             },
         );
         for (kind, name, bytes, included, redactions) in self.manifest.rows() {

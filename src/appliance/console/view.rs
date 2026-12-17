@@ -1017,6 +1017,7 @@ mod tests {
                 instance: instance("web-0", "running", 0),
                 cpu_percent: Some(1.5),
                 memory_bytes: Some(48 * 1024 * 1024),
+                cpu_throttled_percent: None,
                 tasks: None,
             },
             TopRow {
@@ -1024,6 +1025,7 @@ mod tests {
                 instance: instance("worker-1", "unhealthy", 4),
                 cpu_percent: Some(92.0),
                 memory_bytes: Some(700 * 1024 * 1024),
+                cpu_throttled_percent: None,
                 tasks: None,
             },
             TopRow {
@@ -1031,6 +1033,7 @@ mod tests {
                 instance: instance("burger-0", "pending", 0),
                 cpu_percent: None,
                 memory_bytes: None,
+                cpu_throttled_percent: None,
                 tasks: None,
             },
         ]
@@ -1197,6 +1200,7 @@ mod tests {
                 instance: instance(label, "running", 0),
                 cpu_percent: None,
                 memory_bytes: None,
+                cpu_throttled_percent: None,
                 tasks: None,
             });
         }
@@ -1208,6 +1212,7 @@ mod tests {
             instance: other,
             cpu_percent: None,
             memory_bytes: None,
+            cpu_throttled_percent: None,
             tasks: None,
         });
         rows

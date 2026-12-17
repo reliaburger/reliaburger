@@ -1,0 +1,59 @@
+---
+source: src/relish/compose_import.rs
+expression: render(&result)
+---
+[app.api]
+image = "ghcr.io/example/api:3"
+replicas = 1
+port = 3000
+
+[app.api.env]
+API_KEY = "not-a-real-key"
+EMPTY = ""
+GREETING = "hello world"
+LOG_LEVEL = "debug"
+NODE_ENV = "production"
+REDIS_URL = "redis://redis:6379"
+
+[app.optional]
+image = "ghcr.io/example/api:3"
+replicas = 1
+
+[app.optional.env]
+GREETING = "hello world"
+LOG_LEVEL = "info"
+NODE_ENV = "production"
+REDIS_URL = "redis://redis:6379"
+
+[app.worker]
+image = "ghcr.io/example/api:3"
+args = [
+    "npm",
+    "run",
+    "worker",
+]
+replicas = 1
+
+[app.worker.env]
+GREETING = "hello world"
+LOG_LEVEL = "info"
+NODE_ENV = "production"
+REDIS_URL = "redis://redis:6379"
+
+# --- report ---
+Converted:
+  + service/api → [app.api]
+  + service/worker → [app.worker]
+  + service/optional → [app.optional]
+
+Approximated (review recommended):
+  ~ service/api — env_file common.env: its 4 variable(s) are written into the TOML as plain text; encrypt secrets with relish secret encrypt
+  ~ service/api — env_file api.env: its 2 variable(s) are written into the TOML as plain text; encrypt secrets with relish secret encrypt
+  ~ service/api — ports 3000:3000: the host port 3000 is not published; inside the cluster call it api:3000, and from outside add [app.api.ingress] for HTTP
+  ~ service/worker — env_file common.env: its 4 variable(s) are written into the TOML as plain text; encrypt secrets with relish secret encrypt
+  ~ service/worker — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.worker] port if anything connects to it
+  ~ service/optional — env_file common.env: its 4 variable(s) are written into the TOML as plain text; encrypt secrets with relish secret encrypt
+  ~ service/optional — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.optional] port if anything connects to it
+
+Dropped (no Reliaburger equivalent):
+  - service/optional env_file missing.env: can't be read (No such file or directory (os error 2)), so its variables are missing

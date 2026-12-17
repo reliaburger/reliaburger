@@ -319,6 +319,7 @@ pub(super) async fn cluster_deploy_history(
     };
     let mut answers = vec![(local_node_name(state), local)];
     let mut warnings = Vec::new();
+    let mut spec_redaction = state.static_capabilities.spec_redaction;
     if !local_only {
         let namespace_value: String =
             url::form_urlencoded::byte_serialize(namespace.as_bytes()).collect();
@@ -341,6 +342,7 @@ pub(super) async fn cluster_deploy_history(
                 ),
             };
         answers.extend(peers.into_iter().map(|(node, view)| {
+            spec_redaction = spec_redaction.max(view.spec_redaction);
             let entries = view.history.into_iter().map(|entry| entry.row).collect();
             (node, entries)
         }));
@@ -351,6 +353,7 @@ pub(super) async fn cluster_deploy_history(
         namespace: namespace.to_string(),
         history: crate::bun::cluster_view::merge_deploy_history(answers),
         warnings,
+        spec_redaction,
     }
 }
 
@@ -386,7 +389,13 @@ pub(super) async fn deploys_history_handler(
     if !whole {
         for entry in &mut view.history {
             if let Some(spec) = entry.row.spec.as_mut() {
-                **spec = crate::bun::spec_read::redact_spec(spec, "spec", &mut Vec::new());
+                // The strictest setting of every node that answered.
+                **spec = crate::bun::spec_read::redact_spec(
+                    spec,
+                    "spec",
+                    view.spec_redaction,
+                    &mut crate::bun::spec_read::Redactions::default(),
+                );
             }
         }
     }
@@ -548,6 +557,26 @@ pub(super) async fn rollback_handler(
     // Who manages the app isn't part of its version: the rollback keeps
     // today's owner, whatever the old spec said (#1125).
     spec.owner = current.as_ref().and_then(|current| current.owner.clone());
+    // Rolling a host app back to another version changes what runs on the
+    // host (an earlier `LD_PRELOAD`, say), so it needs `host-exec`, as
+    // applying that spec would.
+    let version = crate::meat::deploy_types::version_fingerprint;
+    let host_code = spec.needs_host_access()
+        && current
+            .as_ref()
+            .is_none_or(|current| version(current) != version(&spec));
+    if host_code {
+        let permissions = super::permission_map(&state).await;
+        if let Err(response) = crate::sesame::auth::authorize_workload(
+            auth.as_deref(),
+            &app,
+            &namespace,
+            true,
+            &permissions,
+        ) {
+            return response;
+        }
+    }
     // Re-apply the previous spec through the standard deploy path.
     let mut config = Config::default();
     config.app.insert(app.clone(), spec);

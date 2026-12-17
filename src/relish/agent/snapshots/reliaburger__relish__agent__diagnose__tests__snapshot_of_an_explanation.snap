@@ -1,6 +1,5 @@
 ---
 source: src/relish/agent/diagnose.rs
-assertion_line: 1056
 expression: value
 ---
 {
@@ -83,7 +82,7 @@ expression: value
     {
       "read_only": true,
       "run": "relish agent source show src/relish/wtf/diagnose.rs:3-42",
-      "why": "optional: the code that decides it, only if you think relish got this wrong"
+      "why": "only if you suspect Reliaburger itself is wrong: the code that decides it"
     }
   ],
   "ok": true,

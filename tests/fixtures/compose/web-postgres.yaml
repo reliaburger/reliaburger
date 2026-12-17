@@ -1,0 +1,54 @@
+# A web app with a database and a migration, the shape most small teams
+# run. The web service waits for the database's health check and for the
+# migration to finish.
+services:
+  web:
+    image: ghcr.io/example/shop-web:1.4.2
+    command: ["gunicorn", "--bind", "0.0.0.0:8000", "shop.wsgi"]
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgres://shop:shop@db:5432/shop
+      DJANGO_DEBUG: "false"
+      WORKERS: 4
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+
+  migrate:
+    image: ghcr.io/example/shop-web:1.4.2
+    entrypoint: ["python", "manage.py"]
+    command: ["migrate", "--noinput"]
+    environment:
+      DATABASE_URL: postgres://shop:shop@db:5432/shop
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

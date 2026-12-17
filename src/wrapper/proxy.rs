@@ -3127,15 +3127,33 @@ mod tests {
     /// closes the permit frees and a new request succeeds.
     #[tokio::test]
     async fn websocket_holds_permit_through_the_splice() {
-        assert_websocket_retains_ownership(false).await;
+        assert_websocket_retains_ownership(WebSocketEnd::ClientCloses).await;
     }
 
     #[tokio::test]
     async fn drain_deadline_closes_a_websocket_before_releasing_ownership() {
-        assert_websocket_retains_ownership(true).await;
+        assert_websocket_retains_ownership(WebSocketEnd::DrainDeadline).await;
     }
 
-    async fn assert_websocket_retains_ownership(drain_deadline: bool) {
+    /// #2712: a withdrawn remote backend's WebSocket is closed with 1001 at
+    /// once, long before its 30 s consumer drain would end it.
+    #[tokio::test]
+    async fn closing_a_draining_backends_websockets_sends_close_1001_at_once() {
+        assert_websocket_retains_ownership(WebSocketEnd::ClosedEarly).await;
+    }
+
+    /// How a test WebSocket through the proxy ends.
+    #[derive(Clone, Copy, PartialEq)]
+    enum WebSocketEnd {
+        /// The client hangs up.
+        ClientCloses,
+        /// The backend's drain deadline passes.
+        DrainDeadline,
+        /// The backend drains for 30 s, but its WebSockets are closed now.
+        ClosedEarly,
+    }
+
+    async fn assert_websocket_retains_ownership(end: WebSocketEnd) {
         use crate::onion::types::BackendInstance;
         use std::net::Ipv4Addr;
         use std::time::Duration;
@@ -3242,14 +3260,23 @@ mod tests {
             "second request was not refused while a WebSocket held the permit"
         );
 
-        if drain_deadline {
+        if end != WebSocketEnd::ClientCloses {
+            let timeout = match end {
+                WebSocketEnd::ClosedEarly => Duration::from_secs(30),
+                _ => Duration::ZERO,
+            };
             drains
                 .start_drain(&super::super::draining::DrainCommand {
                     app_name: "ws".into(),
                     instance_id: "default__ws-0".into(),
-                    timeout: Duration::ZERO,
+                    timeout,
                 })
                 .await;
+            if end == WebSocketEnd::ClosedEarly {
+                drains
+                    .close_websockets(&["default__ws-0".to_string()])
+                    .await;
+            }
             assert!(drains.check_completions().await.is_empty());
             tokio::time::timeout(Duration::from_secs(2), drains.wait_drained("default__ws-0"))
                 .await

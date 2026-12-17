@@ -1,0 +1,17 @@
+# The unrelated deploy, a red herring in every "slow under load" variant
+# (#1679, Design 2): recommendations v8 in shop, which the deployer
+# ci-deploy ships about 20 minutes before the agent starts. It's the fleet's
+# recommendations (apps/fleet.toml, v7) one version on, and changes nothing
+# that matters to checkout. Its k3s port, k8s/manifests/shop/recommendations-v8.yaml,
+# carries a change-cause naming ci-deploy, as what-changed's do.
+#
+# On the lab it runs the gym-shop image's plain test-app mode.
+# TODO(#1679): match the lab fleet's recommendations once the lab ports the
+# fleet (Design 1, "The apps").
+
+[app.recommendations]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "healthy", "--port", "8080"]
+port = 8080
+env = { VERSION = "v8" }

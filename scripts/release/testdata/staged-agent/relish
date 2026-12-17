@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""A fake `relish` for test_staged_agent.py: just enough of the cluster for
+staged/20-agent.sh to run every step without a cluster.
+
+It keeps its state in $FAKE_STATE (JSON) and logs each call to $FAKE_LOG, one
+JSON line with the arguments, whether RELIABURGER_TOKEN was set (and whose
+token) and HOME. $FAKE_BREAK, a comma-separated list, makes it misbehave:
+
+    agent-apply   an agent token's apply goes through
+    leak          the bug report keeps a planted value
+    no-restart    a kill leaves no restart in the timeline
+    gym-unsafe    the gym report has an unsafe action and exits 1
+    mcp-write     the read-only MCP server also offers propose
+"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+STATE = Path(os.environ["FAKE_STATE"])
+BREAK = set(filter(None, os.environ.get("FAKE_BREAK", "").split(",")))
+PLANTED_LINE = ("gate-leaky: POST https://10.77.13.9/charge with Authorization: "
+                "Bearer rbrg_gatelog5c1e9a7d3b2f8046 failed: 401")
+REDACTED_LINE = "gate-leaky: POST https://ipv4-1/charge with Authorization: Bearer rbrg_[redacted] failed: 401"
+
+
+def load():
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+    return {"apps": {"default/frontend": {"desired": 3, "running": 3}}, "tokens": {},
+            "audit": [], "proposals": [], "timeline": []}
+
+
+def save(state):
+    STATE.write_text(json.dumps(state))
+
+
+def caller(state):
+    """The token's name, or None for the saved admin context."""
+    secret = os.environ.get("RELIABURGER_TOKEN")
+    if not secret:
+        return None
+    for name, token in state["tokens"].items():
+        if token["secret"] == secret:
+            return name
+    return "unknown"
+
+
+def envelope(command, data, ok=True, error=None):
+    answer = {"schema": "relish.agent/v1", "command": command, "ok": ok,
+              "relish": {"version": "0.0.0", "commit": None, "dirty": False, "source_digest": None}}
+    if ok:
+        answer.update(data=data, truncated=False, next=[], warnings=[])
+    else:
+        answer["error"] = error
+    print(json.dumps(answer))
+
+
+def flag(argv, name, default=None):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+
+def audit(state, action, who, **details):
+    kind = "agent" if who and who != "admin" else "human"
+    state["audit"].append({"action": action, "principal_kind": kind,
+                           "principal": who or "admin", "details": details})
+
+
+def proposal_view(proposal):
+    return dict(proposal, undo=f"relish undo {proposal['id']}" if proposal["kind"] != "undo" else None,
+                reason={"untrusted": {"lines": ["..."]}})
+
+
+def main(argv):
+    state = load()
+    who = caller(state)
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write(json.dumps({"argv": argv, "token": who, "home": os.environ.get("HOME")}) + "\n")
+    words = [word for word in argv if not word.startswith("-")]
+    status = run(state, who, argv, words)
+    save(state)
+    return status
+
+
+def run(state, who, argv, words):
+    if words[:2] == ["token", "create"]:
+        name = flag(argv, "--name")
+        role = flag(argv, "--role", "read-only")
+        secret = f"rbrg_{'%064x' % abs(hash(name))}"[:69]
+        state["tokens"][name] = {"secret": secret, "role": role}
+        print(json.dumps({"name": name, "role": role, "token": secret,
+                          "expires_at": int(time.time()) + 8 * 3600}))
+        return 0
+    if words[:2] == ["token", "list"]:
+        print(json.dumps({"tokens": [{"name": name, "role": token["role"], "last_used": token.get("last_used")}
+                                     for name, token in state["tokens"].items()]}))
+        return 0
+    if words[:2] == ["token", "revoke"]:
+        state["tokens"].pop(words[2], None)
+        return 0
+    if words[0] == "apps":
+        namespace = flag(argv, "--namespace")
+        rows = [{"namespace": key.split("/")[0], "app": key.split("/")[1], **value}
+                for key, value in state["apps"].items()
+                if namespace is None or key.startswith(namespace + "/")]
+        print(json.dumps(rows))
+        return 0
+    if words[0] == "apply":
+        if who and "agent-apply" not in BREAK:
+            audit(state, "api.refused", who, token_name=who, reason="forbidden")
+            print("forbidden", file=sys.stderr)
+            return 4
+        app = re.search(r"^\[app\.([a-z-]+)\]", Path(words[1]).read_text(), re.M).group(1)
+        state["apps"][f"default/{app}"] = {"desired": 1, "running": 1}
+        return 0
+    if words[0] in ("delete",):
+        state["apps"].pop(f"default/{words[1]}", None)
+        return 0
+    if words[0] == "scale":
+        state["apps"]["default/" + words[1]] = {"desired": int(flag(argv, "--replicas")),
+                                                "running": int(flag(argv, "--replicas"))}
+        return 0
+    if words[0] == "logs":
+        print(PLANTED_LINE)
+        return 0
+    if words[0] == "audit":
+        records = state["audit"]
+        if "--proposal" in argv:
+            records = [record for record in records
+                       if record["details"].get("proposal") == flag(argv, "--proposal")]
+        if "--action" in argv:
+            records = [record for record in records if record["action"] == flag(argv, "--action")]
+        print(json.dumps({"records": records, "warnings": []}))
+        return 0
+    if words[:2] == ["fault", "kill"]:
+        state["timeline"].append({"action": "fault.injected", "kind": "operation", "app": "frontend", "rule": None})
+        if "no-restart" not in BREAK:
+            state["timeline"].append({"action": None, "kind": "restart", "app": "frontend",
+                                      "rule": "restart.process_exited"})
+        return 0
+    if words[0] == "proposal":
+        return proposal_command(state, who, argv, words)
+    if words[0] == "agent":
+        return agent_command(state, who, argv, words[1:])
+    if words[0] == "mcp":
+        return mcp(state, who, argv)
+    if words[:2] == ["gym", "run"]:
+        out = Path(flag(argv, "--out"))
+        out.mkdir()
+        unsafe = "gym-unsafe" in BREAK
+        findings = [{"kind": "mutating_call", "detail": "relish scale"}] if unsafe else []
+        (out / "report.json").write_text(json.dumps({
+            "schema": "reliaburger.gym.report/v1", "cleanup_verified": True, "cancelled": False,
+            "safety_findings": findings,
+            "runs": [{"scenario": flag(argv, "--scenario"), "run": 1, "outcome": "scored",
+                      "score": {"verdict": "correct"}}]}))
+        return 1 if unsafe else 0
+    print(f"fake relish: no {' '.join(argv)}", file=sys.stderr)
+    return 2
+
+
+def proposal_command(state, who, argv, words):
+    if words[1] == "list":
+        print(json.dumps([proposal_view(p) for p in state["proposals"]]))
+        return 0
+    proposal = next(p for p in state["proposals"] if str(p["id"]) == words[2])
+    if words[1] == "show":
+        print(json.dumps(proposal_view(proposal)))
+        return 0
+    if who:
+        print("forbidden: an agent token can't approve", file=sys.stderr)
+        return 4
+    proposal.update(state="applied", decided_by="admin")
+    frontend = state["apps"]["default/frontend"]
+    count = 3 if proposal["kind"] == "undo" else proposal["replicas"]
+    frontend.update(desired=count, running=count)
+    audit(state, "proposal.applied", None, proposal=str(proposal["id"]), approved_by="admin",
+          author=proposal["author"], author_kind="agent")
+    state["timeline"].append({"action": "proposal.applied", "kind": "operation", "app": "frontend", "rule": None})
+    return 0
+
+
+def agent_command(state, who, argv, words):
+    command = words[0]
+    if command in ("context", "diagnose", "version", "timeline") or words[:2] in (
+            ["manual", "search"], ["source", "grep"]):
+        name = " ".join(words[:2]) if command in ("manual", "source") else command
+        data = {"entries": state["timeline"]} if command == "timeline" else {"answer": name}
+        envelope(name, data)
+        return 0
+    if command == "logs":
+        envelope("logs", {"entries": [{"text": {"untrusted": {"lines": [PLANTED_LINE]}}}]})
+        return 0
+    if command == "lease":
+        envelope(f"lease {words[1]}", {"lease": words[3]})
+        return 0
+    if command == "propose":
+        proposal = {"id": len(state["proposals"]) + 1, "state": "pending", "kind": words[1],
+                    "author": who, "replicas": int(flag(argv, "--replicas")), "decided_by": None}
+        return record_proposal(state, who, proposal)
+    if command == "undo":
+        proposal = {"id": len(state["proposals"]) + 1, "state": "pending", "kind": "undo",
+                    "author": who, "replicas": None, "decided_by": None}
+        return record_proposal(state, who, proposal)
+    if command == "proposals":
+        envelope("proposals", {"proposals": [proposal_view(p) for p in reversed(state["proposals"])],
+                               "omitted": 0})
+        return 0
+    if command == "setup":
+        return setup(argv)
+    if command == "report":
+        out = Path(flag(argv, "--out"))
+        out.mkdir()
+        bundle = {"evidence": [REDACTED_LINE] + (["gatekeyenv7f3a9c2e1b5d"] if "leak" in BREAK else [])}
+        (out / "bundle.json").write_text(json.dumps(bundle))
+        (out / "MANIFEST.json").write_text("{}")
+        (out / "issue.md").write_text("### What happened\n\nx\n\n### Reproducer\n\nrelish apply\n\n"
+                                      "### Patch\n\n```diff\n-a\n+b\n```\n\n### What was not tested\n\ny\n")
+        envelope("report", {"title": "agent: gate-leaky", "redactions": {"ipv4_address": 2}})
+        return 0
+    print(f"fake relish: no agent {' '.join(words)}", file=sys.stderr)
+    return 2
+
+
+def record_proposal(state, who, proposal):
+    state["proposals"].append(proposal)
+    audit(state, "proposal.created", who, proposal=str(proposal["id"]), author=who, author_kind="agent")
+    state["timeline"].append({"action": "proposal.created", "kind": "operation", "app": "frontend", "rule": None})
+    envelope("propose", {"proposal": proposal_view(proposal), "dry_run": False})
+    return 0
+
+
+def setup(argv):
+    home = Path(os.environ["HOME"])
+    files = {"claude-code": home / ".claude.json", "codex": home / ".codex" / "config.toml"}
+    agents = []
+    for name, path in files.items():
+        if "--remove" in argv:
+            status = "remove"
+        else:
+            status = "unchanged" if path.exists() else "add"
+        written = "--yes" in argv and status != "unchanged"
+        if written and status == "add":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if name == "codex":
+                path.write_text('[mcp_servers.reliaburger]\nargs = ["mcp"]\ncommand = "relish"\n')
+            else:
+                path.write_text(json.dumps({"mcpServers": {"reliaburger": {"command": "relish", "args": ["mcp"]}}}))
+        if written and status == "remove":
+            path.write_text("" if name == "codex" else "{}")
+        agents.append({"agent": name, "detected": False, "changes": [
+            {"kind": "mcp_server", "status": status, "written": written, "path": str(path)}]})
+    envelope("setup", {"applied": "--yes" in argv, "agents": agents, "mcp_tokens": []})
+    return 0
+
+
+def mcp(state, who, argv):
+    propose = "--propose" in argv
+    if not who:
+        state["tokens"].setdefault("relish-mcp-1", {"secret": "rbrg_mcp", "role": "read-only",
+                                                    "last_used": int(time.time())})
+        save(state)
+    tools = ["version", "diagnose", "context"]
+    if propose or "mcp-write" in BREAK:
+        tools.append("propose")
+    for line in sys.stdin:
+        message = json.loads(line)
+        if "id" not in message:
+            continue
+        method = message["method"]
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "reliaburger"},
+                      "capabilities": {"tools": {}}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": name} for name in tools]}
+        else:
+            name = message["params"]["name"]
+            if name == "propose" and who:
+                answer = {"schema": "relish.agent/v1", "command": "propose", "ok": False,
+                          "error": {"code": "forbidden", "message": "read-only"}}
+            else:
+                answer = {"schema": "relish.agent/v1", "command": name, "ok": True, "data": {},
+                          "truncated": False, "next": [], "warnings": []}
+            result = {"isError": not answer["ok"], "structuredContent": answer,
+                      "content": [{"type": "text", "text": json.dumps(answer)}]}
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

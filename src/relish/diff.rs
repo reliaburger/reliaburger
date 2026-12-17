@@ -218,6 +218,12 @@ fn diff_values<T: Serialize>(old: &T, new: &T) -> Vec<FieldDiff> {
     changes
 }
 
+/// An app spec as the flat map of dotted paths to values that
+/// [`diff_app_specs`] compares, for showing one side of a change.
+pub fn flatten_spec(spec: &crate::config::app::AppSpec) -> BTreeMap<String, String> {
+    to_flat_map(spec)
+}
+
 /// Serialise a value to a flat map of dotted-path → string pairs.
 ///
 /// Uses serde_json as an intermediate format to walk the structure,

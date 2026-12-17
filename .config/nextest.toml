@@ -32,6 +32,20 @@ process-heavy = { max-threads = 2 }
 upgrade-heavy = { max-threads = 1 }
 crash-recovery = { max-threads = 1 }
 
+# On macOS, tests that spawn nothing were sometimes reported as LEAK-FAIL
+# while other agents' builds loaded the host (#2863, #2690). Nothing
+# outlived them: they start no process, thread or task, and every test in
+# the workspace closes its stdout and stderr within 1 ms of exiting (11,447
+# tests at a 10 ms window and 20,474 lib tests at 1 ms, at load up to 35,
+# leaked nothing). So the 100 ms window was timing a stall of nextest or the
+# host, not the test. On macOS the window is 1 s: an orphan that lives
+# longer still fails its test, and Linux keeps 100 ms. Overrides in the
+# default profile apply to every profile, and no other override sets
+# `leak-timeout`, so this one covers every test.
+[[profile.default.overrides]]
+platform = { host = 'cfg(target_os = "macos")' }
+leak-timeout = { period = "1s", result = "fail" }
+
 # A stop hook test may spend its 30 s pre-stop bound and its 30 s stop
 # confirmation on a host flushing hard (#1794), past the default 60 s.
 [[profile.default.overrides]]

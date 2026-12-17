@@ -491,6 +491,37 @@ async fn a_persons_scale_meets_a_lease_and_breaks_it_only_when_asked() {
     assert!(desired.agent_leases.leases.is_empty());
 }
 
+/// Someone else's lease refuses a person's env change too, naming the
+/// holder, until they break it (#2858).
+#[tokio::test]
+async fn a_persons_env_change_meets_a_lease_and_breaks_it_only_when_asked() {
+    let cluster = cluster("lease-fence-env").await;
+    cluster.seed_web().await;
+    cluster.take(&cluster.holmes, WEB, "investigating").await;
+    let change = r#"{"set":{"POOL_SIZE":"12"}}"#.to_string();
+    let (status, body) = cluster
+        .post_breaking("/v1/env/web/shop", &cluster.alice, change.clone(), false)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "lease_held");
+    assert_eq!(body["lease"]["holder"], "holmes");
+    let web = crate::meat::AppId::new("web", "shop");
+    assert!(
+        cluster.council.desired_state().await.apps[&web]
+            .env
+            .is_empty()
+    );
+
+    let (status, body) = cluster
+        .post_breaking("/v1/env/web/shop", &cluster.alice, change, true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let desired = cluster.council.desired_state().await;
+    assert_eq!(desired.apps[&web].env["POOL_SIZE"].as_str(), "12");
+    assert!(desired.agent_leases.leases.is_empty());
+    assert_eq!(cluster.records("lease.broken").await.len(), 1);
+}
+
 /// A namespace lease holds back a write to any app in it, and a malformed
 /// break-lease header is refused rather than ignored.
 #[tokio::test]

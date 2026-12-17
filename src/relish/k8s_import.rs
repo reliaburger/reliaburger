@@ -135,7 +135,7 @@ pub fn import_kubernetes(files: &[PathBuf]) -> Result<ImportResult, RelishError>
     let mut all_resources = Vec::new();
 
     for file in files {
-        let content = std::fs::read_to_string(file)?;
+        let content = super::manifest::read_file(file)?;
         let resources = parse_multi_document_yaml(&content)?;
         all_resources.extend(resources);
     }
@@ -1054,6 +1054,7 @@ fn import_pod_template(
             app.placement = Some(PlacementSpec {
                 required: labels,
                 preferred: Vec::new(),
+                strategy: Default::default(),
             });
         }
     }
@@ -1682,7 +1683,8 @@ fn resource_range_from(
 // ---------------------------------------------------------------------------
 
 /// Create an AppSpec with all fields set to None/default.
-fn empty_app_spec() -> AppSpec {
+/// An app with every field unset, for an importer to fill in.
+pub(super) fn empty_app_spec() -> AppSpec {
     AppSpec {
         image: None,
         command: Vec::new(),

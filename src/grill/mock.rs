@@ -95,6 +95,9 @@ pub struct MockGrill {
     /// Cgroup ids a workload cgroup read names, for a test on a host that
     /// can't resolve a real cgroup path.
     workload_cgroups: Arc<Mutex<HashMap<InstanceId, u64>>>,
+    /// How many times each instance's workload cgroup was read. On runc
+    /// every read is a journalled `runc state`, with an fsync (#2727).
+    workload_cgroup_reads: Arc<Mutex<HashMap<InstanceId, usize>>>,
     /// Per-instance pid delays, on top of `pid_delay`.
     instance_pid_delays: Arc<Mutex<HashMap<InstanceId, std::time::Duration>>>,
     /// Make pid reads fail, as an owner that doesn't answer does.
@@ -137,6 +140,10 @@ pub struct MockGrill {
     call_delays: Arc<Mutex<HashMap<MockCall, std::time::Duration>>>,
     /// What `logs` returns per instance; empty when unset.
     captured_logs: Arc<Mutex<HashMap<InstanceId, String>>>,
+    /// Whether `follow_logs` never ends: it sends a line every millisecond
+    /// for as long as its receiver is open, as a follower that never sees
+    /// its source stop does (#2879).
+    endless_follow: Arc<AtomicBool>,
     /// The spec each instance was last created from.
     created_specs: Arc<Mutex<HashMap<InstanceId, OciSpec>>>,
     /// Each identity's current launch generation, as a journalling runtime
@@ -196,6 +203,7 @@ impl Default for MockGrill {
             workload_cgroup_delay: Arc::default(),
             prompt_workload_cgroup_reads: Arc::default(),
             workload_cgroups: Arc::default(),
+            workload_cgroup_reads: Arc::default(),
             instance_pid_delays: Arc::default(),
             fail_pid: Arc::default(),
             fail_create: Arc::default(),
@@ -217,6 +225,7 @@ impl Default for MockGrill {
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
+            endless_follow: Arc::default(),
             created_specs: Arc::default(),
             generations: Arc::default(),
             last_generation: Arc::default(),
@@ -268,6 +277,11 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone(), stem);
+    }
+
+    /// Make `follow_logs` never end on its own (#2879).
+    pub fn set_endless_follow(&self, value: bool) {
+        self.endless_follow.store(value, Ordering::SeqCst);
     }
 
     /// Keep reporting the existing state after an acknowledged kill.
@@ -650,6 +664,16 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone(), cgroup_id);
+    }
+
+    /// How many times `instance`'s workload cgroup has been read.
+    pub fn workload_cgroup_reads(&self, instance: &InstanceId) -> usize {
+        self.workload_cgroup_reads
+            .lock()
+            .unwrap()
+            .get(instance)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Make every pid read fail, as a runtime that can't say does.
@@ -1073,6 +1097,28 @@ impl super::Grill for MockGrill {
         self.log_stems.lock().unwrap().get(instance).cloned()
     }
 
+    async fn follow_logs(
+        &self,
+        _instance: &InstanceId,
+        lines_tx: tokio::sync::mpsc::Sender<crate::ketchup::types::CapturedLine>,
+        _resume: &crate::ketchup::types::CaptureOffsets,
+    ) {
+        if !self.endless_follow.load(Ordering::SeqCst) {
+            return;
+        }
+        loop {
+            let line = crate::ketchup::types::CapturedLine {
+                stream: crate::ketchup::types::LogStream::Stdout,
+                line: "still following".into(),
+                position: None,
+            };
+            if lines_tx.send(line).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     async fn container_ip(&self, _instance: &InstanceId) -> Option<std::net::Ipv4Addr> {
         *self.container_ip.lock().unwrap()
     }
@@ -1094,6 +1140,12 @@ impl super::Grill for MockGrill {
     }
 
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
+        *self
+            .workload_cgroup_reads
+            .lock()
+            .unwrap()
+            .entry(instance.clone())
+            .or_default() += 1;
         let prompt = {
             let mut prompt = self.prompt_workload_cgroup_reads.lock().unwrap();
             let answer_at_once = *prompt > 0;
@@ -1174,6 +1226,47 @@ impl super::Grill for MockGrill {
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
             })
+    }
+
+    /// An echo session: the command line, then whatever stdin brings, then
+    /// exit code 0 once stdin closes (at once without stdin).
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        use super::exec_stream::{ExecEvent, ExecExit, OutputStream};
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("attach".to_string(), instance.clone()));
+        let (events_tx, events) = tokio::sync::mpsc::channel(super::exec_stream::EVENT_QUEUE);
+        let (stdin_tx, mut stdin) = tokio::sync::mpsc::channel(super::exec_stream::STDIN_QUEUE);
+        let (resize_tx, _resizes) = tokio::sync::mpsc::channel(super::exec_stream::STDIN_QUEUE);
+        let banner = format!("{}\n", request.command.join(" "));
+        tokio::spawn(async move {
+            let output = |bytes: Vec<u8>| ExecEvent::Output {
+                stream: OutputStream::Stdout,
+                bytes,
+            };
+            if events_tx.send(output(banner.into_bytes())).await.is_err() {
+                return;
+            }
+            while let Some(bytes) = stdin.recv().await {
+                if events_tx.send(output(bytes)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = events_tx
+                .send(ExecEvent::Exit(ExecExit { code: Some(0) }))
+                .await;
+        });
+        Ok(super::exec_stream::ExecSession::from_channels(
+            request.stdin.then_some(stdin_tx),
+            request.terminal.map(|_| resize_tx),
+            events,
+            tokio_util::sync::CancellationToken::new(),
+        ))
     }
 
     async fn rootless_network_record(

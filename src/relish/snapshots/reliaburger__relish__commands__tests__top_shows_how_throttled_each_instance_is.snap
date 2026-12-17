@@ -1,0 +1,8 @@
+---
+source: src/relish/commands.rs
+expression: "render_top(&[capped, unlimited, unmeasured])"
+---
+NODE               APP                  NAMESPACE    STATE      PID      RESTARTS      CPU     MEMORY THROTTLED
+rb-1               podinfo              default      running    2311     0           25.0%   23.0 MiB     38.2%
+rb-2               podinfo              default      running    2290     0            3.0%      900 B      0.0%
+rb-3               podinfo              default      running    17       1            1.0%      900 B         -

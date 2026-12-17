@@ -196,6 +196,12 @@ a.row-link:hover { text-decoration: underline; }
     margin: 0.5rem 0 0;
     color: #e74c3c;
 }
+/* Replicas on an unreachable node: where they were last seen (#2835). */
+.unseen { color: #888; font-size: 0.85rem; }
+.detail-header .unseen {
+    flex-basis: 100%;
+    margin: 0.5rem 0 0;
+}
 
 /* Proposals (#1682). The author's reason is an agent's text, not the
    cluster's: it sits in a dashed box that says so. */

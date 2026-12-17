@@ -995,6 +995,99 @@ async fn cron_in_one_namespace_fires_while_another_fills_the_bulk_cap() {
     root.cancel();
 }
 
+/// #2754: a cron run due while the node it would land on is drained goes
+/// to another ready node. Every node is idle, so without the drain the
+/// leader grants the run to `common0`, the first by name. The drain is
+/// the one `relish fault node-drain` applies: a critical readiness
+/// subsystem degraded on the node, which its reports carry to the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a real multi-node cluster; run with make test-cluster"]
+async fn a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node() {
+    assert!(cluster_tests_enabled());
+    let start = reliaburger::meat::batch_ids::epoch_now_secs() / 60 * 60;
+    let clock = CronClock::manual(start);
+    let (root, _data, _ports, nodes, token) =
+        common_cluster_with_cron_clock(Duration::from_secs(2), clock.clone()).await;
+    let drained = reliaburger::meat::NodeId::new("common0");
+    assert_eq!(nodes[0].name, drained.0);
+    nodes[0].readiness.register("node:chaos-drain", true).await;
+    nodes[0]
+        .readiness
+        .degraded("node:chaos-drain", "node drain fault is active")
+        .await;
+    let leader = nodes
+        .iter()
+        .position(|node| *node.thinks_leader.borrow())
+        .unwrap();
+    wait_until(
+        "the leader hears that common0 is drained",
+        Duration::from_secs(30),
+        async || {
+            nodes[leader]
+                .aggregated_rx
+                .borrow()
+                .readiness
+                .get(&drained)
+                .is_some_and(|report| !report.evidence.ready)
+        },
+    )
+    .await;
+
+    let occurrence = start + 30 * 60;
+    let next = time::OffsetDateTime::from_unix_timestamp(occurrence as i64).unwrap();
+    let expression = format!(
+        "{} {} {} {} *",
+        next.minute(),
+        next.hour(),
+        next.day(),
+        u8::from(next.month())
+    );
+    let http = reqwest::Client::new();
+    let response = http
+        .post(format!(
+            "http://127.0.0.1:{}/v1/jobs/runs",
+            nodes[leader].api_port
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"name":"drained-cron","definition":{"template":{"runtime":"process","exec":BINARY},"cron":{"expression":expression}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    clock.set(occurrence);
+
+    let mut id = None;
+    wait_until(
+        "the cron run finishes",
+        Duration::from_secs(60),
+        async || {
+            let arrays = nodes[leader].council.desired_state().await.task_arrays;
+            id = arrays
+                .jobs()
+                .runs()
+                .find(|(_, run)| run.name == "drained-cron")
+                .map(|(id, _)| id);
+            id.and_then(|id| arrays.get(id))
+                .is_some_and(|record| record.state.summary().succeeded == 1)
+        },
+    )
+    .await;
+    let id = id.unwrap();
+    assert!(
+        chunks_accepted_from(&nodes[leader], id, &drained)
+            .await
+            .is_empty(),
+        "the cron run ran on the drained node"
+    );
+    let mut elsewhere = 0;
+    for node in &nodes[1..] {
+        let owner = reliaburger::meat::NodeId::new(node.name.clone());
+        elsewhere += chunks_accepted_from(&nodes[leader], id, &owner).await.len();
+    }
+    assert_eq!(elsewhere, 1, "the run's one chunk ran on a ready node");
+    root.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a real multi-node cluster; run with make test-cluster"]
 async fn losing_a_singleton_worker_requires_exact_operator_replay_before_another_attempt() {

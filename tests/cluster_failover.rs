@@ -892,6 +892,199 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
+/// A two-replica blue-green service at `version`, pinned by the `bg=yes`
+/// label, with an ingress route on `bg.local`. Like
+/// [`versioned_service_spec`] it ignores SIGTERM, so blue keeps serving
+/// through its whole `drain_timeout` while it retires.
+fn blue_green_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        image = "bg:{version}"
+        command = ["/bin/sh", "-c", "trap '' TERM; while true; do sleep 0.2; done"]
+        replicas = 2
+        port = {port}
+        [env]
+        VERSION = "{version}"
+        [ingress]
+        host = "bg.local"
+        [placement]
+        required = ["bg=yes"]
+        [deploy]
+        strategy = "blue-green"
+        drain_timeout = "3s"
+        "#
+    ))
+    .unwrap()
+}
+
+/// The host ports `node` resolves `bg` to, once it resolves to `replicas`
+/// healthy backends.
+async fn serving_bg_ports(node: &WiredNode, replicas: usize) -> Option<BTreeSet<u16>> {
+    let info = node.resolve("bg").await?;
+    (info.healthy_backends == replicas
+        && info.backends.len() == replicas
+        && info.backends.iter().all(|backend| backend.healthy))
+    .then(|| {
+        info.backends
+            .iter()
+            .map(|backend| backend.host_port)
+            .collect()
+    })
+}
+
+/// Sample every node's service view and ingress route for `bg` every 50 ms
+/// until each one names only backends outside `before`, all healthy.
+/// Returns every sample that had no healthy backend: each is a moment a
+/// request through that node's ingress would have got a 502.
+async fn sample_blue_green_switch(nodes: &[WiredNode], before: &BTreeSet<u16>) -> Vec<String> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(120);
+    let mut gaps = Vec::new();
+    loop {
+        let mut switched = 0;
+        for node in nodes {
+            let view = node.resolve("bg").await;
+            let route = node
+                .routes()
+                .await
+                .into_iter()
+                .find(|route| route.host == "bg.local");
+            let at = started.elapsed();
+            if !view.as_ref().is_some_and(|info| info.healthy_backends >= 1) {
+                gaps.push(format!("{} view at {at:?}: {view:?}", node.name));
+            }
+            if !route
+                .as_ref()
+                .is_some_and(|route| route.healthy_backends >= 1)
+            {
+                gaps.push(format!("{} ingress route at {at:?}: {route:?}", node.name));
+            }
+            if view.is_some_and(|info| {
+                !info.backends.is_empty()
+                    && info
+                        .backends
+                        .iter()
+                        .all(|backend| backend.healthy && !before.contains(&backend.host_port))
+            }) {
+                switched += 1;
+            }
+        }
+        if switched == nodes.len() {
+            return gaps;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the blue-green switch never reached every node's view; gaps: {gaps:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #2714: a blue-green switch, and the rollback after it, must keep a
+/// healthy backend in every node's view and ingress route the whole way
+/// through. The soak polled a two-replica blue-green app, pinned to one
+/// node, through another node's ingress, and every switch failed 2 to 9 s
+/// of requests with 502: retiring blue fenced it out of the leader's
+/// catalogue at once, and green arrived there only with the pinned node's
+/// next report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+
+    let mut fixture = Fixture::new();
+    const N: usize = 3;
+    const PORT: u16 = 6392;
+    let all: Vec<usize> = (0..N).collect();
+    let mut nodes = Vec::with_capacity(N);
+    nodes.push(fixture.start_node(310, vec![], true, None).await);
+    let seed = fixture.gossip(310);
+    nodes.push(fixture.start_node(311, vec![seed], true, None).await);
+    // Both replicas on one node, as in the soak: no other node's replica
+    // can serve while this one switches.
+    let pinned = NodePlacement {
+        labels: BTreeMap::from([("bg".to_string(), "yes".to_string())]),
+        ..NodePlacement::default()
+    };
+    nodes.push(
+        fixture
+            .start_node_with(312, vec![seed], true, None, pinned)
+            .await,
+    );
+    wait_until(
+        "three settled voters",
+        Duration::from_secs(60),
+        async || settled_voters(&pick(&nodes, &all)).is_some_and(|voters| voters.len() == N),
+    )
+    .await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == N)
+        },
+    )
+    .await;
+
+    let app_id = AppId::new("bg", "default");
+    let mut serving = BTreeSet::new();
+    for (step, version) in ["v1", "v2", "v1"].into_iter().enumerate() {
+        write_through_leader(
+            &nodes,
+            &all,
+            RaftRequest::AppSpec {
+                app_id: app_id.clone(),
+                spec: Box::new(blue_green_service_spec(PORT, version)),
+            },
+        )
+        .await;
+        if step > 0 {
+            // v1 to v2 is the switch, v2 back to v1 the rollback.
+            let gaps = sample_blue_green_switch(&nodes, &serving).await;
+            assert!(
+                gaps.is_empty(),
+                "the switch to {version} left nodes without a healthy bg backend \
+                 ({} samples):\n{}",
+                gaps.len(),
+                gaps.join("\n")
+            );
+        }
+        let mut settled = None;
+        wait_until(
+            "bg resolves to two healthy backends on every node",
+            Duration::from_secs(90),
+            async || {
+                let mut seen = None;
+                for node in &nodes {
+                    let Some(ports) = serving_bg_ports(node, 2).await else {
+                        return false;
+                    };
+                    if seen.get_or_insert_with(|| ports.clone()) != &ports {
+                        return false;
+                    }
+                }
+                settled = seen;
+                true
+            },
+        )
+        .await;
+        let next = settled.expect("bg settled");
+        assert!(
+            next.is_disjoint(&serving),
+            "{version} still serves from an earlier fleet: {next:?} after {serving:?}"
+        );
+        serving = next;
+    }
+
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn eight_plus_node_cluster_reconciles_and_reports_through_leader_failover() {

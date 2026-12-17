@@ -113,8 +113,9 @@ class LocalGateTests(unittest.TestCase):
 
     def test_the_audit_expiry_in_the_design_doc_is_the_makefiles(self):
         # The doc said 18 August 2026 long after the Makefile moved on (#2494).
-        expiry = re.search(r"expiry=(\d{8})", (REPO / "Makefile").read_text()).group(1)
-        when = datetime.date(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:]))
+        due = re.search(r"^AUDIT_REVIEW_DUE := (\d{4}-\d{2}-\d{2})$", (REPO / "Makefile").read_text(), re.M)
+        self.assertIsNotNone(due, "the Makefile sets AUDIT_REVIEW_DUE")
+        when = datetime.date.fromisoformat(due.group(1))
         doc = " ".join((REPO / "docs" / "design" / "test-harness.md").read_text().split())
         self.assertIn(f"{when.day} {when:%B} {when.year}", doc)
 
@@ -580,6 +581,19 @@ class TrainAndQueueTests(unittest.TestCase):
                 self.assertIn("fetch-depth: 0", text)
                 self.assertIn("git branch -r --list 'origin/release-*'", text)
                 self.assertIn("sort -V | tail -n 1", text)
+
+    def test_the_mutants_nightly_gets_swap_before_it_builds(self):
+        # It builds the lib tests for the baseline and again for every
+        # mutant: about 15.6 GB in one rustc (#2622). Without the top-up
+        # its runner was lost on six nights out of seven, 4 to 10 December
+        # 2026, and a lost runner leaves no summary and no cache. The step
+        # comes before the job switches to the train, so it runs the copy
+        # of give-swap that came with this workflow.
+        text = (WORKFLOWS / "mutants.yml").read_text()
+        swap = text.index("scripts/ci/give-swap 8388608 /")
+        self.assertLess(swap, text.index('git checkout --quiet --detach "$ref"'))
+        self.assertLess(swap, text.index("cargo mutants --list"))
+        self.assertIn("swapon --show", text[swap:text.index("- name: Choose what to mutate")])
 
     def test_a_merge_group_is_judged_against_the_commit_it_sits_on(self):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",

@@ -66,7 +66,12 @@
 # x25519's x-only multiplication is unaffected. No age release takes
 # x25519-dalek 3 (curve25519-dalek 5), so there's nothing to upgrade to yet:
 # #2568 removes it by upgrading.
-# Next review: 10 December 2026.
+# All six were reviewed again and kept on 7 December 2026 (see
+# docs/qualification/2026-12-07-dependency-exceptions-review.md): no release
+# cargo update can take drops any of them. age 0.13 (#2568) would remove
+# RUSTSEC-2026-0620 and -0173; DataFusion 56 (#1366) plus an object_store
+# release with apache/arrow-rs-object-store#938 would remove RUSTSEC-2026-0542.
+# Next review: 2027-02-10 (AUDIT_REVIEW_DUE in the Makefile).
 [advisories]
 ignore = [
     "RUSTSEC-2026-0374",

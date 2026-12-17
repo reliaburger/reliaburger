@@ -1,0 +1,23 @@
+---
+source: src/relish/fault.rs
+expression: "crate::relish::output::format_output(&FaultList(listing),\nOutputFormat::Json).unwrap()"
+---
+{
+  "faults": [
+    {
+      "id": 2,
+      "fault_type": "delay 200ms",
+      "target_service": "checkout",
+      "namespace": "shop",
+      "target_instance": null,
+      "target_node": "node-1",
+      "remaining_secs": 3000,
+      "started_at_unix_secs": 1796722200,
+      "duration_secs": 5400,
+      "reason": "game day:\ndoes checkout ride out a slow cache?",
+      "injected_by": "ops",
+      "node": "node-1"
+    }
+  ],
+  "warnings": []
+}

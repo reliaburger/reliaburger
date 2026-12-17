@@ -30,18 +30,18 @@ const EXCERPT_LINE_BYTES: usize = 160;
 /// The `relish agent manual` commands.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum ManualCommand {
-    /// Up to ten sections that mention every word, best first, each with a
-    /// short excerpt and the `show` command that prints it.
+    /// Up to ten sections that mention every word, best first, with
+    /// excerpts.
     Search {
         /// The words to look for; case doesn't matter.
         #[arg(required = true, num_args = 1..)]
         words: Vec<String>,
     },
     /// One chapter, or one section of it, as Markdown: `diagnostics` or
-    /// `diagnostics#relish-path-can-a-reach-b`.
+    /// `diagnostics#SECTION`.
     Show {
-        /// A chapter (its short name, part of it, or part of its title),
-        /// optionally followed by `#` and a section's anchor.
+        /// A chapter (its short name or part of its title), optionally with
+        /// `#` and a section's anchor.
         target: String,
     },
 }

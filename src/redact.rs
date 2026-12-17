@@ -73,6 +73,146 @@ pub fn is_secret_key(key: &str) -> bool {
     SECRET_KEY.is_match(key)
 }
 
+/// Whether an environment variable named `name` holds a secret, judged by
+/// its name alone (#2857).
+///
+/// Wider than [`is_secret_key`], which reads keys inside log text and must
+/// not take out `token_bucket`. An env var hides one value, so a false
+/// positive costs little: the name counts when it contains `pass`,
+/// `secret`, `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`,
+/// `signature`, `cookie`, `session`, `private` or a connection string
+/// (`conn_str`, `connection_string`); when one of its words is `pw`, `pwd`,
+/// `sig` or `token` (`API_TOKEN_PROD`), or ends in `key` (`APP_KEY`,
+/// `apiKey`), unless the next word is
+/// `id`, `file` or `path` (`AWS_ACCESS_KEY_ID`, `TLS_KEY_PATH`); or when
+/// [`is_secret_key`] says so. `POOL_SIZE`, `MAX_CONNECTIONS` and
+/// `MAX_TOKENS` don't.
+pub fn is_secret_env_name(name: &str) -> bool {
+    const ANYWHERE: [&str; 12] = [
+        "pass",
+        "secret",
+        "credential",
+        "auth",
+        "dsn",
+        "webhook",
+        "salt",
+        "pepper",
+        "signature",
+        "cookie",
+        "session",
+        "private",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if ANYWHERE.iter().any(|word| lower.contains(word))
+        || CONNECTION_STRING.is_match(&lower)
+        || is_secret_key(name)
+    {
+        return true;
+    }
+    let words = name_words(name);
+    words.iter().enumerate().any(|(index, word)| {
+        if matches!(word.as_str(), "pw" | "pwd" | "sig" | "token") {
+            return true;
+        }
+        let names_a_path_or_id = words
+            .get(index + 1)
+            .is_some_and(|next| matches!(next.as_str(), "id" | "file" | "path"));
+        (word.ends_with("key") || word.ends_with("keys")) && !names_a_path_or_id
+    })
+}
+
+/// `name` split into lowercase words at `_`, `-`, `.` and each lowercase
+/// to uppercase step, so `DD_APP_KEY` and `apiKey` read alike.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut previous_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            words.push(std::mem::take(&mut word));
+            previous_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && previous_lower {
+            words.push(std::mem::take(&mut word));
+        }
+        previous_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        word.push(c.to_ascii_lowercase());
+    }
+    words.push(word);
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// A connection string's name, lowercased: `conn_str`, `connstring`,
+/// `connection_string`.
+static CONNECTION_STRING: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"conn(?:ection)?[_.-]?str(?:ing)?"));
+
+/// Shapes of a credential that only an env value needs to catch: vendor
+/// tokens, webhook URLs, connection-string and signed-URL parameters, and a
+/// JSON password or auth field.
+static ENV_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}",
+        r"|xox[abposr]-[A-Za-z0-9-]{10,}|[rs]k_(?:live|test)_[A-Za-z0-9]{10,}",
+        r"|AIza[0-9A-Za-z_-]{30,}|npm_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})",
+        r"|hooks\.slack\.com/|discord(?:app)?\.com/api/webhooks/",
+        r"|(?i:\b(?:AccountKey|SharedAccessKey|Pwd|pass|sig|X-Amz-Signature|X-Goog-Signature)=)",
+        r#"|(?i:"(?:pass|pwd|pw|auths?)"\s*:)"#,
+    ))
+});
+
+/// Whether an env value looks like a credential (#2857): the shared rules
+/// would redact something in it ([`redact`]), it has a vendor token, a
+/// webhook URL or a password or signature parameter in it, or it's one
+/// long random-looking token.
+pub fn looks_like_credential(value: &str) -> bool {
+    redact_secrets(value) != value || ENV_CREDENTIAL.is_match(value) || is_random_token(value)
+}
+
+/// Whether `value` is a single token that looks random: 32 or more hex
+/// digits with letters and digits both, or 24 or more base64 characters
+/// with upper case, lower case and digits and at least 3.5 bits of entropy
+/// per character. An optional `base64:` prefix is skipped. A path, a host
+/// name or a UUID doesn't qualify.
+fn is_random_token(value: &str) -> bool {
+    let token = value.trim();
+    let token = token.strip_prefix("base64:").unwrap_or(token);
+    if token.len() < 24 {
+        return false;
+    }
+    let has = |test: fn(&u8) -> bool| token.as_bytes().iter().any(test);
+    if token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return token.len() >= 32 && has(u8::is_ascii_digit) && has(u8::is_ascii_alphabetic);
+    }
+    let base64 = token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"+/=_-".contains(&byte));
+    base64
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_lowercase)
+        && has(u8::is_ascii_digit)
+        && entropy_bits_per_char(token) >= 3.5
+}
+
+/// Shannon entropy of `text`'s bytes, in bits per byte.
+fn entropy_bits_per_char(text: &str) -> f64 {
+    let mut counts = [0usize; 256];
+    for byte in text.bytes() {
+        counts[usize::from(byte)] += 1;
+    }
+    let length = text.len() as f64;
+    counts
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let share = *count as f64 / length;
+            -share * share.log2()
+        })
+        .sum()
+}
+
 /// `value` with secrets redacted, as [`redact`] does, except that when `key`
 /// names a secret ([`is_secret_key`]) the whole value goes, counted as
 /// [`Rule::SecretKeyValue`]. For a field of structured evidence, where the
@@ -376,6 +516,25 @@ mod tests {
     }
 
     // Reliaburger tokens.
+
+    #[test]
+    fn env_names_split_into_words_at_case_and_punctuation() {
+        assert_eq!(name_words("DD_APP_KEY"), ["dd", "app", "key"]);
+        assert_eq!(name_words("apiKey"), ["api", "key"]);
+        assert_eq!(name_words("x-api.key"), ["x", "api", "key"]);
+        assert!(name_words("__").is_empty());
+    }
+
+    #[test]
+    fn random_tokens_need_length_mixed_classes_and_entropy() {
+        assert!(is_random_token("Zx8Qp2Lm7Rt4Vw9Ks3Hd6Ny1"));
+        assert!(is_random_token("base64:Zx8Qp2Lm7Rt4Vw9Ks3Hd6Ny1"));
+        assert!(!is_random_token("Zx8Qp2Lm7Rt4Vw9Ks3Hd6N"));
+        assert!(!is_random_token("AAAAAAAAAAAAAAAAAAAAAAa1"));
+        assert!(!is_random_token("/var/lib/reliaburger/data/volumes"));
+        assert!(!is_random_token("0123456789012345678901234567890123"));
+        assert!(!is_random_token("two words Zx8Qp2Lm7Rt4Vw9Ks3Hd6Ny1"));
+    }
 
     #[test]
     fn a_reliaburger_token_is_redacted() {

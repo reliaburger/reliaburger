@@ -12,33 +12,41 @@ use status_snapshot::{STATUS_FRESHNESS_WAIT, STATUS_SNAPSHOT_MAX_AGE};
 
 /// While the loop is in a long turn, the reader still answers at once, from
 /// the snapshot the loop published before it.
-#[tokio::test]
+///
+/// The test is the loop here, driving a turn by hand on a paused clock, so
+/// "while the loop is busy" is a turn still pending, and "at once" is no
+/// time on that clock, whatever the host's load (#2801).
+#[tokio::test(start_paused = true)]
 async fn status_answers_from_the_snapshot_while_the_loop_is_busy() {
-    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 1)).await);
     let reader = agent.status_reader();
-    let task = tokio::spawn(async move { agent.run().await });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    agent.publish_status();
 
-    // `Logs` still reads its capture inline (stage 3), so it holds a turn.
-    grill.set_call_delay(MockCall::Logs, Some(std::time::Duration::from_millis(1500)));
-    let (response, _logs) = oneshot::channel();
-    tx.send(AgentCommand::Logs {
-        app_name: "web".into(),
-        namespace: "default".into(),
-        tail: None,
-        response,
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // A health tick's startup retirement reads the runtime inventory inline,
+    // so a slow inventory holds the turn. (`Logs`, which this test used to
+    // hold a turn with, reads off the loop now, so the loop was idle.)
+    grill.set_inventory_delay(Some(std::time::Duration::from_secs(30)));
+    let turn = agent.read_runtime_inventory(std::time::Duration::from_secs(10));
+    tokio::pin!(turn);
+    assert!(futures_util::poll!(turn.as_mut()).is_pending());
+    let into_the_turn = std::time::Duration::from_millis(500);
+    tokio::time::advance(into_the_turn).await;
+    assert!(
+        futures_util::poll!(turn.as_mut()).is_pending(),
+        "the turn finished before the status read"
+    );
 
-    let asked = std::time::Instant::now();
+    let asked = tokio::time::Instant::now();
     let statuses = reader.read().await.unwrap();
     assert!(
         asked.elapsed() < std::time::Duration::from_millis(500),
         "status waited {:?} for a busy loop",
         asked.elapsed()
+    );
+    assert!(
+        futures_util::poll!(turn.as_mut()).is_pending(),
+        "status was answered only after the turn finished"
     );
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].state, "running");
@@ -46,10 +54,11 @@ async fn status_answers_from_the_snapshot_while_the_loop_is_busy() {
         .status_age_ms
         .expect("the answer didn't carry its age");
     assert!(
-        age >= 400 && age <= STATUS_SNAPSHOT_MAX_AGE.as_millis() as u64,
+        age >= into_the_turn.as_millis() as u64
+            && age <= STATUS_SNAPSHOT_MAX_AGE.as_millis() as u64,
         "the answer's age ({age} ms) doesn't match the busy turn"
     );
-    stop_agent_task(shutdown, task).await;
+    let _ = turn.await;
 }
 
 /// A loop that stopped publishing (stuck, or never started) gets no answer
@@ -129,14 +138,16 @@ async fn status_reports_an_exited_instance_before_the_loop_notices() {
 }
 
 /// The `Status` command still works for callers that hold only the command
-/// channel, but the loop no longer waits for the runtime to answer it.
-#[tokio::test]
+/// channel, but the loop no longer waits for the runtime to answer it. The
+/// clock is paused, so the turn's time is what it waited on, not how busy
+/// the host was (#2801).
+#[tokio::test(start_paused = true)]
 async fn the_status_command_reads_the_runtime_off_the_loop() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 1)).await);
     grill.set_pid_delay(Some(std::time::Duration::from_secs(30)));
     let (response, answer) = oneshot::channel();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     agent
         .handle_command(AgentCommand::Status { response })
         .await;
