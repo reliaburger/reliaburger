@@ -113,7 +113,7 @@ A slide starts with its options, one per line, then its content:
 
 | Option | What it does |
 |---|---|
-| `@layout title` | `title`, `plain` (the default), `statement`, `scene`, `calories`, `step`, `outro` |
+| `@layout title` | `title`, `plain` (the default), `statement`, `scene`, `panorama`, `calories`, `step`, `outro` |
 | `@section Hands on` | The label top right |
 | `@kicker 01 / What it is` | The small rust line above the heading |
 | `@step 3/11` | Instead of a kicker: "Step 3 of 11" and a segmented bar across the slide. The bar stands still; only the newest segment fills |
@@ -149,6 +149,8 @@ Content is a small Markdown:
   - `:::qrs` – QR tiles: each starts at its `![](...)` line
 
 Layouts: `title` puts the picture on the right; `statement` is one big line;
+`panorama` is one headline over a scene that runs from edge to edge: give it two
+pictures, the wide one first and a tall one for half a screen and phones.
 `scene` is a whole drawn scene beside the words, or under them on half a screen;
 `step` is a demo step (heading, commands, then what they do in plain words and
 a "Look for:" list); `calories` is the two-column comparison; `outro` is the
@@ -159,9 +161,14 @@ in plain words next to it, numbers only with a source in the notes.
 
 ## Text rules
 
-- No word alone on a line, and no sentence that opens at the end of a line. The
-  engine balances headings and paragraphs by itself (`text-wrap: balance`); if a
-  line still breaks badly, reword it rather than forcing a break.
+- A deck is proofread slide by slide before it ships: spelling, grammar, facts,
+  and how every line breaks, in both shapes.
+- No word alone on the last line, no line that ends on the first word of a
+  sentence, nothing left hanging after a colon; the lines of a block are of
+  similar length. The engine balances lines (`text-wrap: balance`) and ties
+  stranded words to their neighbour (`glue` in `build.py`), and
+  `tools/check_views.py` fails a slide that still has one. Reword a flagged
+  line rather than forcing a break.
 - A deck that is reused says nothing that belongs to one past event: no "the
   demo from <conference>", no speaker of an earlier edition. The deck's own
   header (title, footer, event) is the only place an event is named.
@@ -179,6 +186,11 @@ resize nothing moves, and the burger just stands there. The burger's pieces are 
 `burger/` (the two buns `base` and `lid`, one picture per ingredient, and `patty-face`
 seen from above), stacked by `.tower` in
 `engine/deck.css`.
+
+The fleet scene (`assets/fleet-wide.webp`, `assets/fleet-tall.webp`) is a collage:
+every ship, creature and sailor is its own cut-out in `fleet/`, and
+`python3 tools/fleet_scene.py` puts them together. To move a piece, change its line
+there and run it again. No product logos in it, only sea creatures.
 
 The full-size originals of drawn pictures are in `originals/`. They are not copied to
 the site: start from them when a picture is needed bigger or elsewhere.

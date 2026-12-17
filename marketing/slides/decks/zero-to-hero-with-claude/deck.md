@@ -54,7 +54,7 @@ Run it, break it, tell us. Feedback has changed a release the next day.
 @gravy-class captain
 @notes Say this plainly: we are not here to conquer Kubernetes, and nobody is asked to switch. Kubernetes is magnificent for banquets. Reliaburger is for the rising stars and the homelabs: small teams, a few machines, no platform team, who still deserve container orchestration that stays up. If you need what only Kubernetes has, stay there. It reads Kubernetes YAML, so you can bring your recipes.
 
-## Kubernetes is an old friend.
+## Kubernetes is an old friend...
 
 Nobody has to switch. This is for **rising stars and homelabs**: reliable container orchestration, without a PhD.
 
@@ -64,14 +64,23 @@ No platform team
 Bring your Kubernetes YAML
 :::
 ---
+@layout panorama
+@section Who it is for
+@notes Let the picture do the talking, no explanation needed. Kubernetes is a fine ship, and it sails with a fleet: something to build and store images, something to deploy from Git, something to watch, something to guard the gate, something to break things on purpose, and a crew to keep all of it afloat. Every creature and boat here is one more thing to install, upgrade and understand. Hold that picture: the next slides are about doing the same job with one binary.
+
+## ...who needs a whole fleet to work
+
+![An absurdly complicated clay cargo ship with the captain at the wheel, a crew on every deck, and a fleet around it: a whale carrying containers, a squid with tools, tugs, a fireboat, a lighthouse and more](assets/fleet-wide.webp)
+![The same clay ship and its fleet, stacked tall](assets/fleet-tall.webp)
+---
 @layout scene
 @section Why not your own
 @kicker 03 / Should you build your own?
-@notes If you know Kubernetes well, you can do this: ten or eleven years of scars, one good prompt, and an AI writes you a container orchestrator this week. It will start containers, and the demo will look great. The question is what happens next. Upgrades, a split network, a full disk, a leaked key, at 3 am, in code nobody has read. Do you have the time? Do you need the complexity? Our opinion: use one that somebody already broke a thousand times. Miko has been on Kubernetes since version 1.0 in 2015, running platforms in fintech. Reliaburger was made and tested with more than 100,000 dollars' worth of AI tokens (the team's own figure). It is still a prototype, and it says so. If you would enjoy building your own, you are exactly who we want in this kitchen.
+@notes A single prompt gets you a demo: something that starts containers and looks great on a screen. A supported version one is another thing: it takes a team a year or more, through upgrades, split networks, full disks and 3 am in code nobody has read. So the question is whether you want that to be yours. Miko has been on Kubernetes since version 1.0, running platforms in fintech. Every fault you will see in this workshop is injected by Reliaburger itself, on purpose. It is still a prototype, and it says so. If you would enjoy building your own, you are exactly who we want in this kitchen.
 
 ## You could prompt your own orchestrator. But should you?
 
-With AI and your Kubernetes scars, it takes **one prompt**. Then it's yours: every upgrade, every bug, every 3 am.
+One prompt gets you something that starts containers. The next year is upgrades, split networks, full disks and 3am in code nobody has read. Do you want that to be yours?
 
 ![Six mismatched robots in a pile-up, patties, lettuce and mustard flying](assets/robot-chaos.webp)
 
@@ -81,8 +90,8 @@ With AI and your Kubernetes scars, it takes **one prompt**. Then it's yours: eve
 It runs. Nobody has tried to break it yet.
 
 ^ Reliaburger
-### Made by a chef who has been burnt before
-On Kubernetes since day one. Fintech SRE. **$100K+ tokens** spent making and testing it.
+### Made by people who have been burnt before
+Kubernetes since 1.0, fintech SRE. Every fault in this deck is injected by the product on purpose.
 :::
 ---
 @layout calories
