@@ -16777,6 +16777,98 @@ async fn missing_identity_is_retried_before_the_first_healthy_probe() {
     agent.abandon_identity_signings();
 }
 
+/// #3005: a rolling replacement waits in `Starting` until its health check
+/// passes. The rotation tick retried a missing identity only from
+/// HealthWait onwards, so a replacement whose deploy-time signing failed
+/// was never retried, and an app that reads its certificate before it
+/// listens never answered its health check.
+#[tokio::test]
+async fn missing_identity_is_retried_for_a_starting_replacement() {
+    let mut agent = follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.state = ContainerState::Starting;
+    assert!(instance.identity.is_none());
+
+    agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
+    agent.check_identity_rotation(None);
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "the rotation tick didn't retry the identity of a starting replacement"
+    );
+    agent.abandon_identity_signings();
+}
+
+/// Stands in for an mTLS app that waits for its certificate before it
+/// listens: answers 200 once some instance other than `default__web-0`
+/// has a `cert.pem` in its identity directory, and 503 until then.
+async fn spawn_identity_gated_responder(volumes: std::path::PathBuf) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let replacement_has_cert = identity_dir_names(&volumes)
+                .iter()
+                .filter(|name| name.as_str() != "default__web-0")
+                .any(|name| {
+                    crate::sesame::identity::instance_identity_dir(&volumes, name)
+                        .join("cert.pem")
+                        .exists()
+                });
+            let status = if replacement_has_cert { 200 } else { 503 };
+            let response = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        }
+    });
+    port
+}
+
+/// #3005: a replacement got its workload identity only after it passed
+/// its health check. An app that waits for `cert.pem` before it answers
+/// (the documented mTLS pattern) never passed, so every rolling and
+/// blue-green update of it rolled back. The identity now comes first, as
+/// on the fresh path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_that_needs_its_certificate_to_be_healthy_is_rolled_out() {
+    let ikm = [7u8; 32];
+    let hierarchy = crate::sesame::ca::generate_ca_hierarchy("default", &ikm).unwrap();
+    let council = signing_leader_council(&hierarchy, ikm).await;
+    for strategy in ["rolling", "blue-green"] {
+        let mut agent = agent_with_council(council.clone());
+        let volumes = tempfile::tempdir().unwrap();
+        agent.set_volumes_dir(volumes.path().to_path_buf());
+        let port = spawn_identity_gated_responder(volumes.path().to_path_buf()).await;
+
+        expect_complete(&drain_deploy(&mut agent, no_health_config(port)).await);
+        let events = drain_deploy(&mut agent, health_gated_config(port, strategy)).await;
+        expect_complete(&events);
+
+        let ids: Vec<String> = agent
+            .supervisor
+            .list_instances()
+            .iter()
+            .map(|instance| instance.id.0.clone())
+            .collect();
+        assert!(
+            !ids.contains(&"default__web-0".to_string()),
+            "{strategy}: the replacement didn't take over: {ids:?}"
+        );
+        agent.abandon_identity_signings();
+    }
+}
+
 /// #2758: once a Workload CA rotation is finalised, a running workload's
 /// `ca.pem` must stop naming the retired CA. Its certificate was issued
 /// while both CAs were trusted and isn't due for 30 minutes, so the

@@ -261,16 +261,26 @@ Only the leader signs, and leaders come and go. In December 2026 the 0.3.6 eight
 
 The mTLS app does what the previous section recommends: it waits for `cert.pem` to appear before it does anything else, including opening its health port. So its probe was refused, again and again, while it waited. The rotation tick does retry a missing identity every 30 seconds, but it only did so for instances in `Running`, and this one was still in `HealthWait`, waiting for a first healthy probe it could never pass. Nothing asked the leader again. After 60 refused probes the startup grace from Chapter 1 ran out. That grace assumes a probe that never passes is a wrong path or port, which fails the same way every time, so the node stopped the instance and marked it `Failed` for good. Here the probe was fine. The certificate was missing.
 
-Two changes close the loop, one for each half. First, the rotation tick retries a missing identity for every started instance, `HealthWait` and `Unhealthy` as well as `Running`:
+Two changes close the loop, one for each half. First, the rotation tick retries a missing identity for every started instance, `HealthWait` and `Unhealthy` as well as `Running` (and, since #3005 below, `Starting`). The states it retries live in one small function with an exhaustive `match`, so a new `ContainerState` variant won't compile until someone decides whether it needs a certificate:
 
 ```rust
-if retry_missing
-    && matches!(
-        inst.state,
-        ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy
-    )
-{
+fn awaits_identity(state: ContainerState) -> bool {
+    match state {
+        ContainerState::Starting
+        | ContainerState::HealthWait
+        | ContainerState::Running
+        | ContainerState::Unhealthy => true,
+        ContainerState::Pending
+        | ContainerState::Preparing
+        | ContainerState::Initialising
+        | ContainerState::Stopping
+        | ContainerState::Stopped
+        | ContainerState::Failed => false,
+    }
+}
 ```
+
+`matches!` would be shorter, but it has an implicit "everything else is `false`", and that's exactly the arm that hid `Starting`.
 
 A leader that's back within the grace now signs in time, and the app comes up without a restart. Second, for an outage that outlasts the grace, the agent checks what was missing before it gives up. When the grace runs out on an instance with no identity, on a cluster that issues them, it names a different cause, `RestartCause::IdentityMissing`, and the instance is restarted under its restart policy instead of failed. The decision carries the probe and the failures in a row, as `restart.never_healthy` does, so `relish agent explain` shows which probe was waiting:
 
@@ -297,6 +307,14 @@ What if the leader never comes back? Then the replica restarts once per grace, f
 Adding the variant made the compiler stop us again, as it did when `NeverHealthy` arrived in Chapter 1: `retry_restart` matches on the cause to name the decision it records, so we had to say what an `IdentityMissing` restart is called. It's `restart.identity_missing`, and `relish agent explain` shows it.
 
 Two tests in `src/bun/agent/tests/` pin the fix against a "leader" that hangs up on every CSR. `missing_identity_is_retried_before_the_first_healthy_probe` deploys a health-checked app, lets its CSR fail, and checks that the next retry tick starts a new signing while the instance is still in `HealthWait`. `a_replica_never_healthy_without_its_identity_is_restarted_not_failed` refuses every probe until the grace runs out, and checks that the instance is killed and restarted once, with one `restart.identity_missing` decision, not `Failed`. Then the leader comes back: the retry tick asks again, the signature lands, the first healthy probe passes, and the replica is `Running`, all in the same agent, with no Bun restart. Its twin, `a_replica_never_healthy_with_its_identity_is_still_failed`, gives the instance a certificate first and checks that a probe that's really wrong still ends in `Failed`.
+
+### Identity before health, on every path
+
+A fresh instance gets its identity right after it launches, before anyone probes it. A rolling or blue-green replacement didn't. It was launched, registered, and then had to pass its deploy health check before the worker asked for its certificate. For most apps the order doesn't matter. For the mTLS app it's fatal: it waits for `cert.pem` before it listens, so the health check was refused until it timed out, the replacement was rolled back, and the next attempt did the same. The 0.4.0 gate's fast tier caught it ([#3005](https://github.com/reliaburger/reliaburger/issues/3005)). A Bun restart sent `soak-mtls-a` down the rolling path, and eleven replacements in a row failed with `ConnectionRefused` while the app ran a replica short for 28 minutes. The retry tick couldn't rescue them either, because a replacement stays `Starting` until it's healthy, and `Starting` wasn't on the list.
+
+So `start_replacement` and the blue-green loop now call `provision_identity` straight after `register_rolling_instance`, before the health wait, as the fresh path does. A signing that fails doesn't fail the replacement: `provision_identity` returns nothing to fail with, the health check decides as before, and the rotation tick, which now covers `Starting`, asks again. The wait is bounded by `WORKLOAD_SIGNING_TIMEOUT` and comes before the health clock starts, so it doesn't eat into `health_timeout`.
+
+`replacement_that_needs_its_certificate_to_be_healthy_is_rolled_out` runs both strategies against a real signing leader, with a health endpoint that answers 200 only once a replacement's identity directory holds `cert.pem`. Before the fix both rolled back. `missing_identity_is_retried_for_a_starting_replacement` checks that the retry tick asks for a `Starting` instance's identity.
 
 ### What we built
 

@@ -1627,6 +1627,13 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             })
             .await
             .map_err(|error| error.to_string())?;
+        // Identity before health, as on the fresh path: an app that reads
+        // its certificate before it listens can't pass a health check
+        // without one (#3005). A failed signing doesn't fail the
+        // replacement; the rotation tick retries it.
+        self.ops
+            .provision_identity(app_name, namespace, new_id)
+            .await;
 
         let container_ip = self.grill.container_ip(new_id).await;
 
@@ -1643,9 +1650,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .send(ApplyEvent::Progress {
                 message: format!("{} healthy ✓", new_id.0),
             })
-            .await;
-        self.ops
-            .provision_identity(app_name, namespace, new_id)
             .await;
 
         started.specs.insert(new_id.clone(), oci_spec);
@@ -2391,6 +2395,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 new_failed = true;
                 break;
             }
+            // Identity before health, as on the rolling path (#3005).
+            self.ops
+                .provision_identity(app_name, namespace, &new_id)
+                .await;
 
             let container_ip = self.grill.container_ip(&new_id).await;
 
@@ -2408,9 +2416,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         .send(ApplyEvent::Progress {
                             message: format!("{} healthy ✓", new_id.0),
                         })
-                        .await;
-                    self.ops
-                        .provision_identity(app_name, namespace, &new_id)
                         .await;
                 }
                 Err(message) => {
