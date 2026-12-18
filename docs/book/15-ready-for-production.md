@@ -11276,6 +11276,29 @@ instrumented with `cargo llvm-cov` runs its tests with
 second instead of half of it. The worst turn ever measured used
 116 ms, and the mutant that adds 2 s of CPU still fails.
 
+The third batch, the API's tests, found that a fixed sleep is often a
+signal nobody wired up. Six tests check that a settled leader serves a
+request after its followers miss one heartbeat round. They used to heal
+the partition after 300 ms and hope that landed inside the request's 3 s
+budget, and after its first round. On a quiet host it usually landed
+before that round, so the test passed without ever missing one. Now the
+council node counts, under `#[cfg(test)]`, each time a request waits on
+the quorum: a round `confirm_leadership` has to retry, or a write handed
+to Raft. The test heals once that count moves. The first version counted
+only retried rounds, and the CA finalise route, which just writes,
+never moved it: the stress run hung there at once. A revoked token's event stream
+works the same way: the test reads until the stream's own warning frame,
+then records the event that mustn't arrive, instead of sleeping three
+re-check intervals. A host-path check that stalled for 300 ms, racing a
+20 ms timeout, now waits at a gate the test opens; the gate opens on drop
+too, so a failing test can't leave a blocking thread stuck. A token that
+lived 2 s is made after the three-node council is elected, not before.
+And two wall-clock budgets went. Assembling a 1,000-app summary had to
+take under 250 ms of CPU, which measures the build and the host, not the
+code; `make test-hollow` already holds a real summary to its 1 s budget.
+A refused peer had to cost under a second, but the peer timeout is
+700 ms, so that bound couldn't tell a refusal from a stall anyway.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone
