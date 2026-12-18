@@ -10,12 +10,16 @@ else the keyboard could do is off, or deliberately limited:
 - no gettys on tty2-tty6: logind's NAutoVTs=0 and ReserveVT=0, and Ubuntu's
   getty-static.service masked, and nothing enables a getty or an autovt on
   any VT but tty1;
-- Ctrl-Alt-Del does nothing: ctrl-alt-del.target masked or absent (a
-  preset disables reboot.target, whose alias it is), and PID 1's
+- Ctrl-Alt-Del does nothing: ctrl-alt-del.target masked in the image's
+  /etc (in a built image, masked or absent; a preset disables
+  reboot.target, whose alias it is), and PID 1's
   CtrlAltDelBurstAction=none, so seven quick presses don't force a reboot;
 - magic SysRq is 176: sync, remount read-only and reboot only. That keeps
   the operator's one recovery path on a node with no login, Alt-SysRq-S, U,
-  B to restart a hung node, and nothing that could signal bun.
+  B to restart a hung node, and nothing that could signal bun. kernel.sysrq
+  gates only the keyboard: root writing /proc/sysrq-trigger (the boot
+  check's last-resort reboot, the lab's `echo b` hard resets over SSH) works
+  whatever it says.
 
 The console itself has to survive this: reliaburger-console.service is
 there, not masked, and owns tty1's keyboard (StandardInput=tty,
@@ -153,13 +157,17 @@ def found(path):
     return ", it's a file" if path.exists() else ", it's missing"
 
 
-def ctrl_alt_del(tree):
-    """ctrl-alt-del.target either masked in /etc or nowhere at all: with no
-    unit by that name, PID 1 has nothing to start."""
+def ctrl_alt_del(tree, built):
+    """ctrl-alt-del.target either masked in /etc or, in a built image,
+    nowhere at all: with no unit by that name, PID 1 has nothing to start.
+    The image's own config always carries the mask, since it can't know
+    whether the systemd it gets ships the alias in /usr."""
     problems = []
     etc = tree.etc / "systemd" / "system" / CTRL_ALT_DEL
     usr = tree.usr / "lib" / "systemd" / "system" / CTRL_ALT_DEL
-    if not masked(etc):
+    if not built and not masked(etc):
+        problems.append(f"{etc}: not masked (a symlink to /dev/null){found(etc)}")
+    elif not masked(etc):
         for path in (etc, usr):
             if path.exists() or path.is_symlink():
                 problems.append(f"{path}: Ctrl-Alt-Del reboots; mask it or remove it{found(path)}")
@@ -227,7 +235,7 @@ def check(tree, built):
         mask = tree.etc / "systemd" / "system" / unit
         if not masked(mask):
             problems.append(f"{mask}: not masked (a symlink to /dev/null){found(mask)}")
-    problems += ctrl_alt_del(tree)
+    problems += ctrl_alt_del(tree, built)
     value, where = sysctl(tree, "kernel.sysrq")
     if value != SYSRQ:
         problems.append(sysrq_problem(value, where))

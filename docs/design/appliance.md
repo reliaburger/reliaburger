@@ -113,7 +113,19 @@ also holds the two things the hardening mustn't take away: the console unit
 is present, unmasked and still owns tty1 (`StandardInput=tty`,
 `TTYPath=/dev/tty1`), and the SysRq mask keeps all three of S, U and B. A
 value of 0 fails as surely as one that adds signalling, because it leaves a
-hung node with no login nothing but the plug.
+hung node with no login nothing but the plug. In the image's own config
+(`local_keyboard.py config`) the mask in `/etc` is required; only a built
+image may instead have no `ctrl-alt-del.target` at all.
+
+`kernel.sysrq` gates the keyboard and a serial break only. Root writing
+`/proc/sysrq-trigger` can use every function whatever the mask says, so the
+boot check's `echo b` fallback (section 4.4) and the Wyse lab's hard
+resets over SSH (`echo b > /proc/sysrq-trigger`) are untouched. The serial
+console keeps the getty `systemd-getty-generator` starts for the last
+`console=` argument; root is locked, so it gives no shell. The SysRq setting
+is the only line in `60-reliaburger-sysrq.conf`; other sysctls the appliance
+sets, such as `vm.compact_unevictable_allowed` (#3012), get files of their
+own.
 
 ## 2. `relish netboot`
 

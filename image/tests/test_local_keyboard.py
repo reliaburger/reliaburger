@@ -8,6 +8,7 @@ reboot. CI runs the same script on each built image's /usr partition
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,17 @@ class Config(unittest.TestCase):
     def test_the_repository_s_image_passes(self):
         done = run("config", IMAGE)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_an_image_config_without_the_ctrl_alt_del_mask_fails(self):
+        # A built /usr may lack ctrl-alt-del.target altogether, but the
+        # repository's /etc has to carry the mask: without it, an image whose
+        # systemd still ships the alias in /usr reboots on Ctrl-Alt-Del.
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(IMAGE / "mkosi.extra", Path(tmp) / "mkosi.extra", symlinks=True)
+            (Path(tmp) / "mkosi.extra" / "etc" / "systemd" / "system" / "ctrl-alt-del.target").unlink()
+            done = run("config", tmp)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("ctrl-alt-del.target", done.stdout)
 
 
 class BuiltUsr(unittest.TestCase):
@@ -133,6 +145,14 @@ class BuiltUsr(unittest.TestCase):
     def test_the_ctrl_alt_del_burst_left_at_its_default_fails(self):
         (self.usr / "lib" / "systemd" / "system.conf.d" / "50-reliaburger-keyboard.conf").unlink()
         self.assert_fails_with("CtrlAltDelBurstAction")
+
+    def test_another_reliaburger_sysctl_file_beside_ours_passes(self):
+        # 0.4.1 adds vm.compact_unevictable_allowed=0 in a file of its own
+        # (#3012); the SysRq file keeps its name and its one key.
+        write(self.usr / "lib" / "sysctl.d" / "60-reliaburger-compaction.conf",
+              "vm.compact_unevictable_allowed = 0\n")
+        done = self.check()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_a_later_sysctl_file_that_reopens_sysrq_fails(self):
         write(self.etc / "sysctl.d" / "99-sysctl.conf", "kernel/sysrq=1\n")

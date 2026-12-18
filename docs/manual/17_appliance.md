@@ -857,6 +857,14 @@ very little:
   (killing processes, dumping memory or tasks onto the screen) is off.
 - **The power button** shuts the node down cleanly.
 
+The serial port, on machines that have one, still shows a login prompt,
+as it always has: with root's password locked, it leads nowhere. SysRq on
+the serial line (a break, then the letter) has the same three keys.
+
+The SysRq setting only limits the keyboard. Root on the node can still use
+every SysRq function through `/proc/sysrq-trigger`, which is how the boot
+check forces a reboot when an ordinary one hangs.
+
 None of this is a security boundary. Anyone who can touch the machine can
 power it off, boot it from a USB stick or pull its disk, and read or change
 everything on it: physical access is still root. Keep the nodes somewhere
