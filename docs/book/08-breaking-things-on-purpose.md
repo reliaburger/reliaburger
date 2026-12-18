@@ -132,9 +132,9 @@ The fix has two halves. First, `check_faults` moved out of the unscoped block an
 calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
 ```
 
-A delay from `web` to `api` lands on both apps, since the caller sees the slowness and the target is where it was injected. The caller isn't a field of the fault summary; it's part of the fault type Smoker prints, `delay 300ms from web`, so `collect.rs` reads it back with `rsplit_once(" from ")`, and only for a `delay` or a `partition`, the two faults `--from` applies to. `council-partition from node-1,node-2` also has a "from", and its "source" is a list of nodes. Matching on the kind first keeps that out.
+A delay from `web` to `api` lands on both apps, since the caller sees the slowness and the target is where it was injected. The caller comes from the fault's type as data: each row of the fault list carries `kind`, the `FaultType` itself, and `FaultType::source_app` returns the `--from` app of a `delay` or a `partition`, the two faults `--from` applies to, and `None` for anything else. The first version read it back out of the text Smoker prints, `delay 300ms from web`, with `rsplit_once(" from ")`, and had to skip `council-partition from node-1,node-2`, whose "source" is a list of nodes. "A fault's type as data" below says why that went.
 
-Where the app also has a symptom finding, the fault becomes its `cause`, exactly the way a dead node became the cause of the apps it stranded in Chapter 19. A second pass, `relate_to_faults` in `src/relish/wtf/causes.rs`, runs after the checks. It only links what the fault could have done: a `kill` explains a crash loop, missing replicas or no backends; a `cpu` fault explains throttling; any fault explains an alert. A delay doesn't make an app unschedulable, so an unschedulable app keeps no cause, and a finding a dead node already explains keeps the node. The table of which fault explains what is a `match` on the fault's first word returning a `&'static [&'static str]`: a slice of string literals that lives for the whole program, so the function can hand it out without allocating.
+Where the app also has a symptom finding, the fault becomes its `cause`, exactly the way a dead node became the cause of the apps it stranded in Chapter 19. A second pass, `relate_to_faults` in `src/relish/wtf/causes.rs`, runs after the checks. It only links what the fault could have done: a `kill` explains a crash loop, missing replicas or no backends; a `cpu` fault explains throttling; any fault explains an alert. A delay doesn't make an app unschedulable, so an unschedulable app keeps no cause, and a finding a dead node already explains keeps the node. The table of which fault explains what is a `match` on the fault's `kind` returning a `&'static [&'static str]`: a slice of string literals that lives for the whole program, so the function can hand it out without allocating. The `match` names every `FaultType` variant rather than ending in `_`, so a new fault type doesn't compile until someone decides what it can explain.
 
 The reason stays out of those sentences. Whoever injected the fault wrote it, and a finding's title is something an agent reads as the cluster's own words. So the reason travels in the fault evidence and in `relish agent context`'s faults, wrapped as untrusted text with origin `fault_reason`, and the `relish status` line, which a person reads, quotes it.
 
@@ -3006,12 +3006,16 @@ pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
         FaultType::Pause => 1,
         FaultType::Kill { count: 0 } => KILL_ALL_REPLICAS,
         FaultType::Kill { count } => *count,
-        _ => 0,
+        FaultType::Delay { .. }
+        | FaultType::Drop { .. }
+        | FaultType::DnsNxdomain
+        // ... every other variant, by name ...
+        | FaultType::NodePressure { .. } => 0,
     }
 }
 ```
 
-Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP and recovers the type from its displayed form. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
+Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. The first version ended in `_ => 0`, and a review of #2353 caught what that costs. `_` matches anything, including a variant nobody has written yet, so a future fault that does take replicas out of service, a "restart" say, would have compiled and quietly counted zero, and the rail would have let it take the last replica. With every variant named and no `_`, Rust's exhaustiveness check turns that into a compile error in this function: whoever adds a fault type has to decide here what it costs. `{ .. }` matches a variant whatever its fields hold, and `|` joins patterns that share an arm. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
 
 It wasn't visible enough. Checking the gym's `killed-instance` scenario, we killed one replica of a two-replica app, killed another a few seconds later, and got "replica minimum: gym-api has 2 replicas, only 0 would survive" while `relish apps` showed both replicas running. The rail was right: the first replica had restarted, but its kill still had six seconds to settle. The refusal just didn't say so, and a refusal that looks wrong teaches people (and agents) to distrust the rail. So the violation now carries the kills it counted (#2833):
 
@@ -3028,7 +3032,7 @@ pub struct SettlingKill {
 
 impl SettlingKill {
     pub fn from_summary(fault: &FaultSummary) -> Option<Self> {
-        let FaultType::Kill { count } = parse_listed_signal_fault(&fault.fault_type)? else {
+        let FaultType::Kill { count } = fault.kind else {
             return None;
         };
         let settles_in_secs = fault.remaining_secs.saturating_add(1);
@@ -3044,7 +3048,7 @@ impl SettlingKill {
 }
 ```
 
-The first line does two jobs. The `?` after `parse_listed_signal_fault(...)` works on `Option` as it does on `Result`: a `None` (the entry isn't a pause or a kill) returns `None` from the whole function. What's left is a `FaultType`, and the let-else keeps only a kill, so a pause falls into the `else` and returns `None` too. A pause isn't listed: a paused replica doesn't read as healthy, and its fault stays on the list for as long as it lasts, so nobody wonders why it counts.
+The let-else keeps only a kill: `fault.kind` is the fault's `FaultType`, and anything that isn't a `Kill` falls into the `else` and returns `None`. `count` is a `u32`, which is `Copy`, so binding it out of `fault.kind` copies the number and leaves the borrowed summary alone. A pause isn't listed: a paused replica doesn't read as healthy, and its fault stays on the list for as long as it lasts, so nobody wonders why it counts.
 
 Both the node's own registry and the cluster-wide evidence build these from the same `FaultSummary` a fault list shows, so they can't disagree. That summary's `remaining_secs` is rounded down, which means the true wait is up to a second longer; `settles_in_secs` adds the second, so "retry in 6s" never sends anyone back early. It can make the age a second short, which is the error we'd rather have.
 
@@ -3055,6 +3059,31 @@ What it doesn't name, for a kill of a count, is which instance went: the node pi
 The game keeps a rule of its own as well: in kill mode it holds fire while a kill is out. That isn't the protection any more; the server is. It's about what the screen says. The console gives bun ten seconds, and the server's path can take longer (a leader read, the cluster-wide evidence, the signal), so a timeout doesn't mean the kill failed. Only a 4xx is a clear no, which brings the invader back. A timeout, a dropped connection or a 5xx is `KillAnswer::Unknown`: the game says so, and holds fire until the workload list shows the instance has left `running` or restarted (its restart count moved), or 30 seconds have passed, by which time the server's own window has closed too.
 
 The stricter rail caught one of our own tools two weeks later. `relish gym run`'s `killed-instance` scenario kills a two-replica app three times, three seconds apart, waiting between kills until both replicas run again. Both did, within a few seconds, and the second kill was still refused: "gym-api has 2 replicas, only 0 would survive". The first kill was still on the list, so the rail counted one replica out and the second kill as taking the other. The rail was right by its own rule, and the gym had simply been written before the rule existed. Its gap between kills now outlasts `KILL_SETTLE`, and a test pins the one to the other, so a longer settle can't quietly bring the refusal back.
+
+### A fault's type as data
+
+At first the cluster-wide evidence recovered each fault's type from its displayed form. The fault list a node returns, `FaultSummary`, had only `fault_type: String`, the text `relish fault list` prints, so the rail parsed `"pause"`, `"kill 2"` and `"kill (all)"` back into a `FaultType`, and `relish wtf` read the first word of the same text to decide what a fault could explain, and the words after `from` to find a delay's caller. It worked, and it was a trap. That text is for people, and whoever next makes it friendlier (`"SIGKILL x2"`, say) would have turned every peer's kill into "not a kill" without a single test going red, because the parser returned zero for text it didn't know. A safety rail that a copy edit can weaken isn't a rail (#2353).
+
+So the fault list carries the type as data too:
+
+```rust
+pub struct FaultSummary {
+    pub id: u64,
+    /// The fault's type as text, for people. Code reads `kind`.
+    pub fault_type: String,
+    /// The fault's type as data.
+    pub kind: FaultType,
+    // ...
+}
+```
+
+`kind` is the same `FaultType` the request and the node's `FaultRule` hold, filled in by `From<&FaultRule>` beside the text, so the two can't describe different faults. `FaultType` is `#[serde(tag = "type")]`, *internally tagged*: the variant's name goes in a `"type"` field next to its own fields, so a kill of two crosses the wire as `{"type": "Kill", "count": 2}` and a delay from `web` as `{"type": "Delay", "delay_ns": 300000000, "jitter_ns": 0, "source_app": "web"}`. The rail now reads `replicas_out_of_service(&fault.kind)`, `SettlingKill::from_summary` matches on `fault.kind`, and `relish wtf` takes the caller from `kind.source_app()`, the explanation table from a `match` on `kind`, and the amounts in its sentences ("delayed 300 ms") from the variant's fields. The parser is gone.
+
+An earlier draft of this change added a smaller enum, `FaultKind`: `FaultType` with its parameters stripped except a kill's count, which is all the rail needs. It left `wtf` parsing the caller and the amounts out of the text, so we carry the whole `FaultType`. Nothing in it is private: everything it holds is already in the display text.
+
+The tests that keep it honest build fault lists whose text lies. A kill shown as `"SIGKILL x1 (settling)"`, a pause shown as `"frozen"`, an NXDOMAIN shown as `"pause"` and a resume shown as `"kill 5"`: the rail must count exactly the kill and the pause, and refuse a second quick kill of a two-replica app on evidence from another node whose kill reads `"terminated one replica"`. A delay from `web` shown as `"slowdown of three tenths of a second"` must still read "calls from web to api are delayed 300 ms" in `wtf`. Each was red against the parser.
+
+`kind` has no `#[serde(default)]`, so a list from a node that doesn't send it fails to decode instead of reading as "nothing out of service". That's a wire change, and it rides the 0.4.0 train's compatibility bump (64/80): an older node is refused at the door rather than half understood.
 
 ## Lessons learned
 

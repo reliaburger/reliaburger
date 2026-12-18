@@ -1005,6 +1005,7 @@ mod tests {
             task_index: None,
             id,
             fault_type: "kill".to_string(),
+            kind: crate::smoker::types::FaultType::Kill { count: 1 },
             target_service: service.to_string(),
             namespace: Some("default".to_string()),
             target_instance: None,
@@ -1024,7 +1025,12 @@ mod tests {
     /// `fault` with a start (2026-12-08 09:30:00 UTC), a duration and a
     /// reason on two lines.
     fn explained(mut fault: FaultSummary) -> FaultSummary {
-        fault.fault_type = "delay 200ms".to_string();
+        fault.kind = crate::smoker::types::FaultType::Delay {
+            delay_ns: 200_000_000,
+            jitter_ns: 0,
+            source_app: None,
+        };
+        fault.fault_type = fault.kind.to_string();
         fault.namespace = Some("shop".to_string());
         fault.started_at_unix_secs = Some(1_796_722_200);
         fault.duration_secs = Some(5400);
@@ -1198,7 +1204,12 @@ mod tests {
     #[test]
     fn fault_list_shows_one_row_per_injection_with_its_nodes() {
         let mut row = summary(1, "node-1", "db");
-        row.fault_type = "delay 200ms".to_string();
+        row.kind = crate::smoker::types::FaultType::Delay {
+            delay_ns: 200_000_000,
+            jitter_ns: 0,
+            source_app: None,
+        };
+        row.fault_type = row.kind.to_string();
         row.nodes = vec![
             "node-1".to_string(),
             "node-2".to_string(),
@@ -1212,7 +1223,10 @@ mod tests {
     #[test]
     fn fault_list_shows_the_holding_node_and_the_target() {
         let mut node_fault = summary(4, "node-2", "");
-        node_fault.fault_type = "node-kill".to_string();
+        node_fault.kind = crate::smoker::types::FaultType::NodeKill {
+            kill_containers: false,
+        };
+        node_fault.fault_type = node_fault.kind.to_string();
         node_fault.namespace = None;
         insta::assert_snapshot!(render_fault_list(&[
             summary(1, "node-1", "web"),

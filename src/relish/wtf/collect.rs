@@ -903,8 +903,10 @@ pub(crate) fn fault_observation(fault: crate::smoker::types::FaultSummary) -> Fa
         target: format!("{target} (on {})", fault.nodes.join(", ")),
         source_app: target_app
             .as_ref()
-            .and_then(|_| source_app_of(&fault.fault_type)),
+            .and_then(|_| fault.kind.source_app())
+            .map(str::to_string),
         fault_type: fault.fault_type,
+        kind: fault.kind,
         target_app,
         namespace: fault.namespace,
         injected_by: fault.injected_by,
@@ -915,18 +917,6 @@ pub(crate) fn fault_observation(fault: crate::smoker::types::FaultSummary) -> Fa
         node: fault.node,
         nodes: fault.nodes,
     }
-}
-
-/// The caller a delay or partition is limited to (`--from`), read from
-/// the fault type Smoker shows: `delay 300ms from web`, `partition from
-/// web`. `None` when every caller is affected, or for any other fault.
-fn source_app_of(fault_type: &str) -> Option<String> {
-    let kind = fault_type.split_whitespace().next()?;
-    if !matches!(kind, "delay" | "partition") {
-        return None;
-    }
-    let (_, source) = fault_type.rsplit_once(" from ")?;
-    Some(source.trim().to_string()).filter(|source| !source.is_empty())
 }
 
 fn collect_alerts(
@@ -1516,6 +1506,7 @@ mod tests {
     use crate::bun::diagnostics::{
         CpuThrottleEvidence, DiagnosticSource, DiskUsageEvidence, PublicCertificateMetadata,
     };
+    use crate::smoker::types::FaultType;
 
     fn node(address: &str) -> NodeStatus {
         NodeStatus {
@@ -1938,10 +1929,11 @@ mod tests {
     /// start, duration and reason; a node fault names no app.
     #[test]
     fn a_fault_carries_its_app_caller_start_duration_and_reason() {
-        let fault = |id: u64, service: &str, node: Option<&str>, kind: &str| {
+        let fault = |id: u64, service: &str, node: Option<&str>, kind: FaultType| {
             crate::smoker::types::FaultSummary {
                 id,
                 fault_type: kind.to_string(),
+                kind,
                 target_service: service.to_string(),
                 namespace: node.is_none().then(|| "shop".to_string()),
                 target_instance: None,
@@ -1966,8 +1958,17 @@ mod tests {
             deploys: Err("unused".to_string()),
             alerts: Err("unused".to_string()),
             faults: Ok(vec![
-                fault(4, "api", None, "delay 300ms from web"),
-                fault(5, "", Some("node-2"), "node-drain"),
+                fault(
+                    4,
+                    "api",
+                    None,
+                    FaultType::Delay {
+                        delay_ns: 300_000_000,
+                        jitter_ns: 0,
+                        source_app: Some("web".to_string()),
+                    },
+                ),
+                fault(5, "", Some("node-2"), FaultType::NodeDrain),
             ]),
             instances: Err("unused".to_string()),
             version: Err("unused".into()),
@@ -1985,23 +1986,6 @@ mod tests {
         assert_eq!(faults[0].reason.as_deref(), Some("game day"));
         assert_eq!(faults[1].target_app, None);
         assert_eq!(faults[1].source_app, None);
-    }
-
-    #[test]
-    fn only_a_delay_or_partition_names_its_caller() {
-        assert_eq!(
-            source_app_of("delay 300ms from web").as_deref(),
-            Some("web")
-        );
-        assert_eq!(
-            source_app_of("delay 300ms +/-50ms from web").as_deref(),
-            Some("web")
-        );
-        assert_eq!(source_app_of("partition from web").as_deref(), Some("web"));
-        assert_eq!(source_app_of("partition (all callers)"), None);
-        assert_eq!(source_app_of("delay 300ms"), None);
-        assert_eq!(source_app_of("council-partition from node-1,node-2"), None);
-        assert_eq!(source_app_of("kill"), None);
     }
 
     #[test]
