@@ -156,6 +156,12 @@ pub struct CouncilNode {
     /// request is really waiting on it (#2955).
     #[cfg(test)]
     quorum_waits: watch::Sender<u64>,
+    /// Test hook: the longest [`Self::confirm_leadership`] may wait, in
+    /// microseconds, whatever `within` its caller passed; 0 means no cap. A
+    /// test whose leader can never prove it leads sets this, so each request
+    /// fails in a fraction of [`LEADER_CONFIRMATION`] (#2955).
+    #[cfg(test)]
+    confirmation_cap_micros: std::sync::atomic::AtomicU64,
 }
 
 /// Test hook: counts a leadership proof while it runs, including one a
@@ -271,6 +277,8 @@ impl CouncilNode {
             proofs_in_flight: Default::default(),
             #[cfg(test)]
             quorum_waits: watch::Sender::new(0),
+            #[cfg(test)]
+            confirmation_cap_micros: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -331,6 +339,15 @@ impl CouncilNode {
     #[cfg(test)]
     pub(crate) fn quorum_waits(&self) -> watch::Receiver<u64> {
         self.quorum_waits.subscribe()
+    }
+
+    /// Test hook: from now on [`Self::confirm_leadership`] waits at most
+    /// `cap`, whatever its caller asked for.
+    #[cfg(test)]
+    pub(crate) fn cap_leader_confirmation(&self, cap: Duration) {
+        let micros = u64::try_from(cap.as_micros()).unwrap_or(u64::MAX);
+        self.confirmation_cap_micros
+            .store(micros, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test hook: from now on every write and linearizable read hangs.
@@ -499,6 +516,14 @@ impl CouncilNode {
     /// names another voter, or no leader at all, returns `false` straight
     /// away: it has nothing to confirm.
     pub async fn confirm_leadership(&self, within: std::time::Duration) -> bool {
+        #[cfg(test)]
+        let within = match self
+            .confirmation_cap_micros
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => within,
+            cap => within.min(Duration::from_micros(cap)),
+        };
         let deadline = tokio::time::Instant::now() + within;
         let retry_pause = std::time::Duration::from_millis(self.raft.config().heartbeat_interval);
         loop {

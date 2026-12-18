@@ -11367,6 +11367,28 @@ Python test that read the wall clock twice now fixes the checker's
 clock with `unittest.mock`, so it can assert the exact `--since` it
 expects.
 
+Three more turned up outside the list. A leader without a quorum must
+answer 503 rather than forward to itself, and the test proved it for
+fourteen routes, each waiting out the 3 s `LEADER_CONFIRMATION`: 47 s,
+against nextest's 60 s kill. The council node now takes a test-only cap
+on that wait, the way the task-array service takes its write timeout,
+and at 300 ms the same fourteen 503s take under three seconds. Pickle's
+paced-peer tests sent a chunk every 50 ms against a 250 ms idle limit,
+so a 200 ms stall failed them. Now the gaps are 20 ms against limits of
+a second or more, and each test switches off the limit it isn't about:
+the idle tests get the production floor's 30 s grace, and the floor test
+a 30 s idle limit. Counting the idle limit from the request instead of
+the last chunk still fails the steady-peer test, and switching the floor
+off still fails the trickle test. The last one proved nothing at all. A
+cheap request had to answer within 5 s while a 16 MiB blob hashed, on
+two workers, so the second worker would have answered even with the
+hash on the first. The test now runs on a current-thread runtime, and
+under `#[cfg(test)]` the store holds the hash until the test lets it
+go. A hash on the async thread would hold the only thread, so the test
+could only go on once the hold gave up by itself, and it checks for
+that. We moved the hash onto the async thread to be sure, and the test
+failed.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone

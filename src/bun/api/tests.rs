@@ -2832,6 +2832,11 @@ async fn router_of_a_leader_without_quorum(
     .unwrap();
     network.partition(1, 2).await;
     network.partition(1, 3).await;
+    // Node 1 can never prove it leads now, so every request waits out the
+    // whole confirmation window before its 503. A short window gives the
+    // same answer: 14 calls at the production 3 s took 47 s, against
+    // nextest's 60 s kill (#2955).
+    nodes[0].cap_leader_confirmation(std::time::Duration::from_millis(300));
     tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
