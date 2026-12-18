@@ -8465,60 +8465,36 @@ image = "web:v1"
 
     /// The same through the store: a rollup stamped the way a node stamps
     /// the minute that just ended is in a one-minute window.
+    ///
+    /// The leader's clock is a fixed instant, 30 s into a minute: read from
+    /// the wall clock, a run that crossed a minute boundary between stamping
+    /// the rollup and reading it moved the window off it (#2955, as #2767).
     #[tokio::test]
     async fn a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up() {
-        use crate::mayo::rollup::{NodeRollup, RollupAggregate, RollupEntry};
         use crate::mayo::rollup_store::RollupStore;
 
         let dir = tempfile::tempdir().unwrap();
         let store = tokio::sync::RwLock::new(RollupStore::new(dir.path().to_path_buf()));
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = 1_796_846_760 + 30; // a minute boundary, plus 30 s
         // `RollupGenerator` stamps the previous complete minute with its start.
         let newest_minute = now - now % 60 - 60;
         {
             let mut w = store.write().await;
-            w.ingest(&NodeRollup {
-                node_id: NodeId::new("n1"),
-                // One more minute back if the clock is about to cross into
-                // the next one: the test must not depend on when it runs.
-                timestamp: if now % 60 >= 58 {
-                    newest_minute + 60
-                } else {
-                    newest_minute
-                },
-                part: 0,
-                entries: vec![RollupEntry {
-                    metric_name: "process_cpu_percent".to_string(),
-                    labels: BTreeMap::from([("app".to_string(), "default/burner".to_string())]),
-                    aggregate: RollupAggregate {
-                        min: 5.0,
-                        max: 5.0,
-                        sum: 5.0,
-                        count: 1,
-                    },
-                }],
-            });
+            w.ingest(&burner_rollup("n1", newest_minute));
             w.flush().await.unwrap();
         }
-        let spec = crate::config::app::AutoscaleSpec {
-            metric: "cpu".to_string(),
-            target: "60%".to_string(),
-            min: 1,
-            max: 3,
-            evaluation_window: Some("60s".to_string()),
-            cooldown: Some("60s".to_string()),
-            scale_down_threshold: None,
-        };
-        // The soak's soak-autoscale: 50m, pinned at its limit.
-        let cpu = Some(crate::config::types::ResourceRange {
-            request: 50,
-            limit: 50,
-        });
-        let config = crate::meat::autoscaler::AutoscaleConfig::from_spec(&spec, cpu, None).unwrap();
-        let value = one_app_utilisation(&store, &config, &AppId::new("burner", "default")).await;
+        // The soak's soak-autoscale: 50m, pinned at its limit, over 60 s.
+        let config = soak_autoscale_config();
+        let app = AppId::new("burner", "default");
+        let reading = apps_metric_utilisation_at(
+            &store,
+            &[(&app, &config)],
+            now,
+            &StartingInstances::default(),
+        )
+        .await;
+        assert!(reading.error.is_none(), "{reading:?}");
+        let value = reading.values.get(&app).copied();
         assert!(
             value.is_some_and(|v| (v - 1.0).abs() < 1e-9),
             "a 50m app at 5% of a core is 100% of its request, read {value:?}"

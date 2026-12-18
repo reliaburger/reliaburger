@@ -1391,10 +1391,11 @@ impl MayoStore {
         metric_name: &str,
         app_label: &str,
         window_secs: u64,
+        now: u64,
     ) -> Result<Option<f64>, MayoError> {
         self.snapshot()
             .await?
-            .query_avg(metric_name, app_label, window_secs)
+            .query_avg(metric_name, app_label, window_secs, now)
             .await
     }
 
@@ -1725,9 +1726,10 @@ impl MetricsSnapshot {
         self.query_sql_since(&sql, since).await
     }
 
-    /// Query the average value of a metric over a time window.
+    /// Query the average value of a metric over the `window_secs` up to
+    /// `now` (Unix seconds). The caller passes the clock, so a window
+    /// can't move under a test that filled it (#2955).
     ///
-    /// Used by the autoscaler to compute average CPU/memory utilisation.
     /// The `app_label` filters by the `app` label in the metrics labels JSON.
     /// Returns `None` if no data points exist in the window.
     pub async fn query_avg(
@@ -1735,11 +1737,8 @@ impl MetricsSnapshot {
         metric_name: &str,
         app_label: &str,
         window_secs: u64,
+        now: u64,
     ) -> Result<Option<f64>, MayoError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let start = now.saturating_sub(window_secs);
 
         let metric_name = escape_sql_literal(metric_name);
@@ -2876,10 +2875,9 @@ mod tests {
     #[tokio::test]
     async fn query_avg_filters_by_app_label_and_window() {
         let (mut store, _dir) = test_store();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        // A fixed instant, not the wall clock: the samples and the window
+        // must agree whenever the test runs (#2955).
+        let now = 1_796_846_790;
 
         let mut web = std::collections::BTreeMap::new();
         web.insert("app".to_string(), "web".to_string());
@@ -2894,11 +2892,11 @@ mod tests {
         store.flush().await.unwrap();
 
         // Average across web's two samples only: (10 + 30) / 2 = 20.
-        let avg = store.query_avg("cpu", "web", 60).await.unwrap();
+        let avg = store.query_avg("cpu", "web", 60, now).await.unwrap();
         assert_eq!(avg, Some(20.0));
 
         // No data for an unknown app in the window → None.
-        let none = store.query_avg("cpu", "ghost", 60).await.unwrap();
+        let none = store.query_avg("cpu", "ghost", 60, now).await.unwrap();
         assert_eq!(none, None);
     }
 
