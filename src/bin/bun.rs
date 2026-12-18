@@ -310,11 +310,14 @@ fn cluster_params_from_config(
 /// Assemble Pickle's live listener, membership and catalogue evidence.
 /// `self_id` always counts as live: this node's own copies can answer.
 /// `needs_mtls` says the cluster is plaintext, so the registry can't forward.
+/// `api_listen_mismatch` says the API listener misses the advertise address,
+/// so replication can't reach this node's own API either (#3032).
 #[allow(clippy::too_many_arguments)]
 async fn current_registry_capability(
     bind: reliaburger::pickle::capability::RegistryBindPlan,
     tls: bool,
     needs_mtls: bool,
+    api_listen_mismatch: Option<reliaburger::pickle::capability::ApiListenMismatch>,
     p2p_enabled: bool,
     redundancy_target: u32,
     membership: Option<
@@ -341,6 +344,7 @@ async fn current_registry_capability(
     };
     reliaburger::pickle::capability::RegistryCapabilityEvidence {
         needs_mtls,
+        api_listen_mismatch,
         ..reliaburger::pickle::capability::registry_capability_evidence(
             bind,
             true,
@@ -1535,6 +1539,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let mut expected_council = None;
     // Address peers use for this node, captured before ClusterParams moves.
     let mut registry_cluster_advertise = None;
+    // The API listener, when it doesn't cover the advertised API address
+    // (#3032). Cluster mode only: a standalone node advertises nothing.
+    let mut api_listen_mismatch = None;
     // Peer API addresses for cross-node fan-out and apply forwarding.
     let mut api_membership: Option<Arc<RwLock<Vec<api::NodeMembershipInfo>>>> = None;
     let mut api_known_members: Option<api::KnownMembers> = None;
@@ -1557,6 +1564,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // Advertised via the gossip directory (12b.2): peers reach this
         // node's API at the port it actually listens on, not a derived one.
         params.api_port = api_port;
+        // Peers, and this node's own Pickle replication, call the API at the
+        // advertise address. A first node must listen on loopback until its
+        // first token exists, so warn rather than refuse.
+        api_listen_mismatch = reliaburger::pickle::capability::ApiListenMismatch::check(
+            api_socket.local_addr()?,
+            params.gossip_addr.ip(),
+        );
+        if let Some(mismatch) = api_listen_mismatch {
+            reliaburger::diag!("bun: WARNING — {mismatch}");
+        }
 
         // Mode matrix: with require_mtls set, a node must have an identity on
         // disk before it can speak the internal transports. Refuse to start
@@ -4141,6 +4158,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 registry_bind,
                 registry_over_tls,
                 registry_needs_mtls,
+                api_listen_mismatch,
                 registry_p2p_enabled,
                 config.images.redundancy,
                 replication_membership.as_ref(),
@@ -4174,6 +4192,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             registry_bind,
                             registry_over_tls,
                             registry_needs_mtls,
+                            api_listen_mismatch,
                             registry_p2p_enabled,
                             registry_redundancy,
                             registry_evidence_membership.as_ref(),

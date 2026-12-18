@@ -480,6 +480,11 @@ pub struct RegistryObservation {
     /// cluster runs plaintext transports (#792).
     #[serde(default)]
     pub needs_mtls: bool,
+    /// The node's API listener when it doesn't cover the address the
+    /// cluster calls it at, so peers and the node's own image pulls fail
+    /// (#3032).
+    #[serde(default)]
+    pub api_listen_mismatch: Option<crate::pickle::capability::ApiListenMismatch>,
 }
 
 /// A recent application log line used only for correlation.

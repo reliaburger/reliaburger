@@ -215,6 +215,14 @@ CPU/memory limits and container egress enforcement remain unavailable to them.
 While no API token exists, Bun refuses any `--listen` address that isn't a
 loopback IP.
 
+In a cluster, `--listen` must cover the node's `[network] advertise_address`:
+`0.0.0.0` (or `[::]`) or that address itself. Peers call the API there, and
+so does the node's own image pull, which asks the leader. A loopback
+listener on a routable node fails every image pull, so Bun warns at start-up
+and `relish wtf` reports `api-listen-misses-advertise`. On a first node
+that's expected until its first API token exists; then restart it with
+`--listen 0.0.0.0:9117`.
+
 ## Ports
 
 | Port | What | Config |
