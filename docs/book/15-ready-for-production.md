@@ -11299,6 +11299,33 @@ code; `make test-hollow` already holds a real summary to its 1 s budget.
 A refused peer had to cost under a second, but the peer timeout is
 700 ms, so that bound couldn't tell a refusal from a stall anyway.
 
+The summary's peer timeout had no test of its own, and the one test near
+it used a peer that refused at once, which never needs a timeout. The new
+peer accepts the connection and then says nothing. The cluster client has
+no overall request timeout, so `SUMMARY_PEER_TIMEOUT` is all that stops
+the summary waiting on it. With the timeout set to an hour, the test hits
+its 30 s hang guard; with it in place, the summary comes back partial,
+naming the peer, in under a second.
+
+The third tier was lower risk: about ninety entries whose bounds were
+already five to fifty times the work. For each, the first question was
+whether a busy host could fail it at all. A health probe loop on a
+listener bound before the server starts can't: connections queue in the
+backlog. Nor can a check that something does *not* happen within a short
+window, since a slow host only makes that easier. The rest were the
+familiar shapes. Where the failure is "never", a deploy held until the test
+releases it or a council that never elects, the bound became a hang guard
+of 10 to 60 s. Eight copies of a single-voter "wait for leader" loop fell
+through silently after two seconds and let a later write fail for no
+visible reason; they now share `wait_until_leading`, which panics with a
+clear message after a minute. Where the bound tells two outcomes apart,
+we moved the thing it's compared with rather than the bound. A stop must
+take the app's grace, not the default, so the default went from 30 s to
+120 s and the bound to 60. A future CA window that opened 30 s out now
+opens a day out. A relayed leader hint a second short of its 60 s expiry
+now has thirty seconds to spare. And a 600 ms stalled read that a timer
+had to beat by half became a 3 s read that the timer only has to beat.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone
