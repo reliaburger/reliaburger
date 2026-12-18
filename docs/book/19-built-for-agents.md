@@ -11603,8 +11603,10 @@ a `relish agent` command, so it has no envelope, no budget and no tool.
 `relish agent fault list` is that command (#2846). It reads `GET
 /v1/fault?cluster=true`, the list `relish fault list` prints, so it needs
 nothing new from the nodes. The node that answers filters the list to the
-token's scope (#2844, chapter 8), so an agent with a read-only token scoped
-to `shop` sees `shop`'s faults and never a node fault. `--namespace` and
+token's scope and its `[permission]` block (#2844, #2986, chapter 8), so an
+agent with a read-only token scoped to `shop` sees `shop`'s faults and never
+a node fault, and one whose block grants `fault` on `web` alone sees `web`'s
+and not `api`'s. `--namespace` and
 `--node` narrow the answer further, after the cluster has filtered it.
 They're conveniences, not permissions, and the module's own comment says
 so, because the next person to read it will wonder.

@@ -181,7 +181,12 @@ action. On one app it covers injecting and clearing that app's faults. A node
 fault targets no app, and an unscoped token's `relish fault clear` with no
 service reaches every tenant, so those need `fault` with `apps = ["*"]` and no
 `namespaces`. A clear with no service from a scoped token, or with
-`--namespace`, skips the faults on apps the block doesn't grant.
+`--namespace`, skips the faults on apps the block doesn't grant. The block
+decides what `relish fault list` shows too: a token sees a workload fault
+only where it could clear it, so a block that grants `fault` on `web` lists
+`web`'s faults and not `api`'s, and a node fault needs the cluster-wide
+grant. A block without `fault` lists nothing. A token with no block lists by
+its scope alone.
 
 `[testing] safety_class` is `development`, `staging`, `production` or, when
 unset, `unknown`. On `production` and `unknown` clusters every injection also
