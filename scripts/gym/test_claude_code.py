@@ -147,7 +147,127 @@ class Wrapper(unittest.TestCase):
         result = self.run_claude(GYM_CLAUDE_TIMEOUT="1", GYM_FAKE_CLAUDE_SLEEP="30")
         self.assertEqual(result["solver_exit"], 124)
         self.assertTrue(result["solver_meta"]["timed_out"])
+        # The wrapper stopped it, not the runner: the run is timed out all
+        # the same (full run, 13 December 2026, recorded `timed_out: false`).
+        self.assertTrue(result["timed_out"])
         self.assertEqual(result["score"]["verdict"], "no_answer")
+
+
+TRANSCRIPTS = Path(__file__).resolve().parent / "fixtures" / "transcripts"
+
+
+def transcript(name):
+    """A recorded session's events (full run, 13 December 2026), trimmed to
+    the init, each assistant message's tool uses and usage, and the results."""
+    return claude_code.events((TRANSCRIPTS / name).read_text())
+
+
+def meta(stream, timed_out=False):
+    return claude_code.meta_from(stream, "2.1.319 (Claude Code)", 0, 1500.0,
+                                 claude_code.claude_argv("claude"), timed_out)
+
+
+class SeveralResults(unittest.TestCase):
+    """A session can print more than one result: a background task that
+    finishes after the answer re-enters it (full run, 13 December 2026)."""
+
+    def test_an_answer_before_the_budget_ran_out_is_kept(self):
+        # Sonnet, Reliaburger V3 run 1: answered at turn 86, then a re-entry
+        # tipped the session past its $1 budget, a last result with no answer.
+        stream = transcript("multi-result-budget.jsonl")
+        answer = claude_code.answer_from(claude_code.answer_result(stream))
+        self.assertEqual(answer["bottleneck"], "db_capacity")
+        self.assertEqual(answer["confirmation"]["method"], "scaled_model")
+        found = meta(stream)
+        self.assertEqual(found["result_subtype"], "error_max_budget_usd")
+        self.assertEqual(found["results"], 2)
+        self.assertAlmostEqual(found["cost_usd"], 1.0011769)
+
+    def test_the_last_answer_is_kept_when_later_results_have_none(self):
+        # Haiku, Reliaburger V3 run 2: eight results, the last three with no
+        # structured output ("I'm not calling StructuredOutput again").
+        stream = transcript("multi-result-last-unanswered.jsonl")
+        results = [e for e in stream if e.get("type") == "result"]
+        self.assertIsNone(claude_code.answer_from(results[-1]))
+        answer = claude_code.answer_from(claude_code.answer_result(stream))
+        self.assertEqual(answer, results[4]["structured_output"])
+        self.assertEqual(answer["bottleneck"], "db_capacity")
+
+    def test_turns_add_up_over_every_result(self):
+        found = meta(transcript("multi-result-last-unanswered.jsonl"))
+        self.assertEqual(found["num_turns"], 53 + 3 + 3 + 2 + 3 + 2 + 2 + 2)
+        self.assertEqual(meta(transcript("multi-result-budget.jsonl"))["num_turns"], 87)
+
+    def test_tokens_are_the_whole_sessions_not_the_last_results(self):
+        # Each result's `usage` covers its own stretch of the session, and the
+        # budget result's is all zeros; `modelUsage` runs on over the whole
+        # session, as `total_cost_usd` does.
+        found = meta(transcript("multi-result-budget.jsonl"))
+        # The answering result alone said 110 + 3,589,829 + 96,644 in and
+        # 15,257 out; the session as a whole:
+        self.assertEqual(found["prompt_tokens"], 112 + 3589829 + 195016)
+        self.assertEqual(found["cache_write_tokens"], 195016)
+        self.assertEqual(found["completion_tokens"], 15443)
+        self.assertEqual(found["usage_source"], "result")
+
+    def test_a_session_with_one_result_reads_as_before(self):
+        stream = [{"type": "result", "subtype": "success", "num_turns": 4, "total_cost_usd": 0.5,
+                   "usage": {"input_tokens": 10, "cache_creation_input_tokens": 20,
+                             "cache_read_input_tokens": 30, "output_tokens": 5},
+                   "structured_output": {"app": "web"}}]
+        found = meta(stream)
+        self.assertEqual((found["num_turns"], found["prompt_tokens"], found["completion_tokens"],
+                          found["results"]), (4, 60, 5, 1))
+        self.assertEqual(claude_code.answer_from(claude_code.answer_result(stream)), {"app": "web"})
+
+
+class StoppedAtTheTimeLimit(unittest.TestCase):
+    """A session the wrapper stops prints no result, so no cost of Claude
+    Code's (Haiku, k3s V3 run 2: 141 tool uses in 1,500 s)."""
+
+    def test_the_tokens_come_from_the_transcripts_messages(self):
+        stream = transcript("timed-out.jsonl")
+        self.assertFalse([e for e in stream if e.get("type") == "result"])
+        found = meta(stream, timed_out=True)
+        self.assertTrue(found["timed_out"])
+        self.assertIsNone(found["cost_usd"])
+        self.assertEqual(found["usage_source"], "transcript")
+        # The input side is exact. Streamed output counts, and so the cost,
+        # are floors, kept apart so no total adds one up as exact.
+        self.assertGreater(found["prompt_tokens"], 1_000_000)
+        self.assertIsNone(found["list_cost_usd"])
+        self.assertGreater(found["list_cost_floor_usd"], 0)
+        self.assertIsNone(found["completion_tokens"])
+        self.assertGreater(found["completion_tokens_floor"], 0)
+        self.assertTrue(found["cost_is_floor"])
+        self.assertIn("not reported", found["cost_source"])
+
+    def test_a_session_stopped_after_it_printed_a_result_reports_a_floor(self):
+        # Its last result's cost is what it had spent then; the session ran
+        # on until it was stopped.
+        found = meta(transcript("multi-result-budget.jsonl"), timed_out=True)
+        self.assertAlmostEqual(found["cost_usd"], 1.0011769)
+        self.assertTrue(found["cost_is_floor"])
+        self.assertIn("floor", found["cost_source"])
+        self.assertFalse(meta(transcript("multi-result-budget.jsonl"))["cost_is_floor"])
+
+    def test_each_message_is_counted_once_however_many_events_carry_it(self):
+        usage = {"input_tokens": 1, "cache_creation_input_tokens": 100,
+                 "cache_read_input_tokens": 1000, "output_tokens": 3}
+        later = {**usage, "output_tokens": 40}
+        stream = [
+            {"type": "system", "subtype": "init", "model": "claude-haiku-5-5"},
+            {"type": "assistant", "message": {"id": "a", "model": "claude-haiku-5-5",
+                                              "content": [], "usage": usage}},
+            {"type": "assistant", "message": {"id": "a", "model": "claude-haiku-5-5",
+                                              "content": [], "usage": later}},
+            {"type": "assistant", "message": {"id": "b", "model": "claude-haiku-5-5",
+                                              "content": [], "usage": usage}},
+        ]
+        found = meta(stream, timed_out=True)
+        self.assertEqual(found["prompt_tokens"], 2 * 1101)
+        self.assertEqual(found["completion_tokens_floor"], 43)
+        self.assertEqual(found["cache_read_tokens"], 2000)
 
 
 class CommandLine(unittest.TestCase):
@@ -192,7 +312,7 @@ class CommandLine(unittest.TestCase):
         env = claude_code.session_env(
             {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "x", "PATH": "/bin", "GYM_ANSWER": "a"}
         )
-        self.assertEqual(env, {"PATH": "/bin", "GYM_ANSWER": "a"})
+        self.assertEqual(env, {"PATH": "/bin", "GYM_ANSWER": "a", **claude_code.SESSION_SETTINGS})
 
     def test_every_inherited_claude_variable_is_left_out(self):
         # The pilot (#2558) found CLAUDE_EFFORT from the outer session reaching
@@ -207,7 +327,17 @@ class CommandLine(unittest.TestCase):
         }
         kept = {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "GYM_CLAUDE_MODEL": "m",
                 "GYM_CLAUDE_EFFORT": "high"}
-        self.assertEqual(claude_code.session_env({**inherited, **kept}), kept)
+        self.assertEqual(claude_code.session_env({**inherited, **kept}),
+                         {**kept, **claude_code.SESSION_SETTINGS})
+
+    def test_background_tasks_are_off_so_a_session_ends_when_it_answers(self):
+        # Full run, 13 December 2026: agents waiting for a rollout ran
+        # `sleep 150`, Claude Code moved it to the background, and each
+        # finished task re-entered the session after it had answered, with
+        # more results; one tipped a session past its budget. An outer
+        # session's own setting doesn't get through either way.
+        env = claude_code.session_env({"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"})
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
 
     def test_the_effort_is_pinned_the_same_on_both_platforms(self):
         for platform in ("reliaburger", "k8s"):

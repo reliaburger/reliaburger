@@ -6775,6 +6775,13 @@ That last part catches the sneakiest case. 0.1.6's `batch` takes a manifest
 path, so `relish batch submit jobs.toml` reads to it as the path `submit`
 followed by a stray argument. That's a rejection, not a pass.
 
+clap also lets short flags share one dash, so `relish exec -it web -- sh` is
+`-i -t`. The checker missed that until 0.3.6's promotion, when the snapshot
+first had an `exec` with `-i` and `-t` and still rejected `-it` as one
+unknown option. A word like `-it` that isn't an option itself is now read
+letter by letter: each letter must be an option, and only the last may take
+a value, which is then the next word, as clap does.
+
 Two tests use it. `every_advertised_command_exists_in_the_installed_release`
 lets the tour use only released commands; everything else on the homepage,
 in the README and in the tour chapter must carry "0.2.0, not in 0.1.6" in the

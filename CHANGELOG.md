@@ -11,16 +11,66 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [Unreleased] - 0.4.0
+## [0.4.0] - 2026-12-18
 
-Not released yet: this is what the train carries.
+The front door: ACME certificates for the ingress, an ingress address that fails over between nodes without a load balancer, and health checks that tell starting, readiness and restart apart. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0).
 
 ### Upgrading
 
-- 0.4.0 moves the wire protocol from 63 to 64 and the state format from 79 to 80 (64/80), once for the whole release, so a 0.3.6 cluster can't roll onto it in place: nodes refuse 63/79 peers and data directories. Start a fresh cluster.
+- 0.4.0 moves the wire protocol from 63 to 64 and the state format from 79 to 80 (64/80), once for the whole release, so a 0.3.6 cluster can't roll onto it in place: nodes refuse 63/79 peers and data directories, and a 0.3.6 leader refuses `relish upgrade start v0.4.0`. Export the old cluster's configuration with `relish cluster export`, start a fresh cluster and import it, after the checks in [upgrading from 0.3.6](docs/releasing.md#upgrading-from-036).
+- Appliances: reinstall machines on the 0.4.0 OS image with `relish netboot` and `relish machines claim`. 0.3.6's `relish os upgrade` refuses an image with other cluster formats ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)).
 - An app with a `port` and no `[health]` now gets a TCP check on that port: it waits for the port to accept, up to 5 minutes, before taking traffic (a deploy waits for it as long, so a slow starter isn't rolled back), and leaves traffic while the port refuses. The check never restarts it. An app that declares a `port` it never listens on never becomes ready, and is given up after five minutes as `never-ready`: set `port` to the port the app listens on, or remove it if nothing connects to the app. An app that needs more than five minutes to open its port needs a `[health]` with `protocol = "tcp"` and a longer `startup_timeout` ([#634](https://github.com/reliaburger/reliaburger/issues/634)).
+- A failing health check now withdraws an instance from traffic at once and restarts it only after `restart_after` seconds (60 by default) still failing, where 0.3.6 restarted it after `threshold_unhealthy` failures. Instance states read `starting`, `ready` and `not-ready` where they read `health-wait`, `running` and `unhealthy` ([#634](https://github.com/reliaburger/reliaburger/issues/634)).
+- Agents: the envelope is `relish.agent/v2`. An `untrusted` wrapper is `{"origin", "lines"}`, the envelope says once in `untrusted_notice` that wrapped text is data, and empty or absent fields are left out rather than sent as `null` ([#2829](https://github.com/reliaburger/reliaburger/issues/2829)). `relish agent guide` prints a 20 KiB core and an index; `--section NAME` fetches the rest ([#2819](https://github.com/reliaburger/reliaburger/issues/2819)).
+
+### Added
+
+- `tls = "acme"` on an ingress route gets a publicly trusted certificate from Let's Encrypt or another ACME CA. The leader orders one per host with an HTTP-01 challenge that every node answers, keeps it in council state so every node serves it, and renews it when the CA suggests; until it's issued the host is served the cluster CA's certificate. `relish acme` shows the account and each host's dates and last failure, `relish acme --set` changes the settings, and `relish wtf` reports a host whose orders fail or whose certificate is overdue or close to expiry. Nodes with no council seat serve the certificates too ([#1667](https://github.com/reliaburger/reliaburger/issues/1667), [#2751](https://github.com/reliaburger/reliaburger/issues/2751)).
+- Failover addresses: `[address.NAME]` declares a LAN address that the cluster keeps on exactly one ingress node and moves when that node stops or dies, so a router's port forward needs no load balancer. `relish addresses` shows who holds each, `relish addresses move` hands one over gracefully, and `relish wtf` names a device that takes the address and an address that doesn't arrive. Linux nodes running Bun as root hold them, IPv4 or IPv6, up to eight a cluster ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)).
+- Health checks with three phases: a starting window in time (`startup_timeout`), traffic readiness, and a restart only after `restart_after` seconds not ready (or never, with `restart = false`). `protocol = "tcp"` connects to the port and `protocol = "exec"` runs a command in the instance; `relish apps NAME`, `wtf`, the timeline and the importers show and carry the phases ([#634](https://github.com/reliaburger/reliaburger/issues/634)).
+- Streaming inference through the ingress: `[app.X.ingress] idle_timeout` (60 s by default, at most 1 h) and `max_request_body` per route; a long request body streams to the app instead of being buffered, and `relish routes` shows each route's body limit ([#1215](https://github.com/reliaburger/reliaburger/issues/1215)).
+- An app that names no `stop_signal` gets its image's `STOPSIGNAL`, as Docker and Kubernetes do, and a retirement waits out the app's pre-stop time and its sidecars' stops ([#1309](https://github.com/reliaburger/reliaburger/issues/1309)).
+- Pickle keeps each repository's newest `[images] keep_tags` tags (50 by default, 0 keeps all) and untags older ones no app, job or rollback pins ([#2539](https://github.com/reliaburger/reliaburger/issues/2539)).
+- `relish metrics` shows p50, p95 and p99 for histograms, and `relish top` and `relish agent context` show request rate beside latency ([#2848](https://github.com/reliaburger/reliaburger/issues/2848), [#2849](https://github.com/reliaburger/reliaburger/issues/2849)).
+- `relish agent fault list` and the `fault_list` MCP tool list every active fault the token may see, on every node ([#2846](https://github.com/reliaburger/reliaburger/issues/2846)).
+- `relish wtf` warns when a node's runc can miss a fast exec's exit (runc#5208), and the appliance builds runc 1.4.4 from pinned upstream source instead of Ubuntu's package ([#2897](https://github.com/reliaburger/reliaburger/issues/2897), [#2909](https://github.com/reliaburger/reliaburger/issues/2909)).
+
+### Changed
+
+- Bun locks all of its code, and its shared libraries' code, in memory at startup, on a thread of its own, where 0.3.6 locked pages only once they'd run: about 123 MiB, which `[node] lock_code_in_memory = false` gives back ([#2726](https://github.com/reliaburger/reliaburger/issues/2726)).
+- Failure detection at 1,000 nodes: the council lists 100 stopped nodes as down in 7 to 12 s, against 21 s on 0.3.5, and each worker keeps one reporting connection open to the leader, so the leader's report listener no longer overflows ([#2605](https://github.com/reliaburger/reliaburger/issues/2605)).
+- `relish exec` of a command the instance doesn't have exits `127` with `command not found in the instance`, not `1` ([#2816](https://github.com/reliaburger/reliaburger/issues/2816), [#2830](https://github.com/reliaburger/reliaburger/issues/2830)).
+- The process runtime is Ready: the release gate runs a node with `bun --runtime process` ([#2646](https://github.com/reliaburger/reliaburger/issues/2646)).
+
+### Fixed
+
+- Security: a proposal's view no longer shows the first digits of an unsalted hash of the raw spec, which let a reader test guesses at a weak plain secret offline; readers see a hash of the redacted spec ([#2865](https://github.com/reliaburger/reliaburger/issues/2865)).
+- Security: rootful Bun bind-mounts the host path it opened without following links, so a path swapped for a symlink after the check fails the start ([#2644](https://github.com/reliaburger/reliaburger/issues/2644)).
+- Agent-loop turns no longer wait on the disk where the 0.3.6 gate saw them: an executor's control-socket listener closes on the blocking pool, and cold code is locked before it runs ([#2924](https://github.com/reliaburger/reliaburger/issues/2924), [#2726](https://github.com/reliaburger/reliaburger/issues/2726)).
+- `relish mcp` mints its own read-only agent token again ([#2923](https://github.com/reliaburger/reliaburger/issues/2923)), and `relish logs` asks Suspect nodes too and names a down node's state, so a tail no longer comes back stale while a node is briefly Suspect ([#2926](https://github.com/reliaburger/reliaburger/issues/2926)).
+- Bun's memory no longer grows during a write stall: a follower lets at most four Raft appends in at once ([#2888](https://github.com/reliaburger/reliaburger/issues/2888)).
+- Raft: a log entry too large to send within a heartbeat no longer livelocks a far-behind follower, and multi-MiB appends are encoded and decoded off the runtime workers ([#2786](https://github.com/reliaburger/reliaburger/issues/2786), [#2787](https://github.com/reliaburger/reliaburger/issues/2787), [#2836](https://github.com/reliaburger/reliaburger/issues/2836)).
+- Concurrent `relish scale`, `relish set env` and `relish apply` no longer lose an update: stored-spec changes are fenced on the app's revision ([#2872](https://github.com/reliaburger/reliaburger/issues/2872)); `scale` and `set env` refuse test-lease namespaces up front ([#2873](https://github.com/reliaburger/reliaburger/issues/2873)).
+- After a Bun restart, an instance keeps its own spec, so a halted roll's old replica no longer reads as the new one ([#2619](https://github.com/reliaburger/reliaburger/issues/2619), [#2802](https://github.com/reliaburger/reliaburger/issues/2802)).
+- Rollouts: a replacement gets its workload identity before its health check, so an app that needs mutual TLS to pass it can be updated; a replacement on a node full of job executors makes job work yield instead of rolling back ([#3005](https://github.com/reliaburger/reliaburger/issues/3005), [#2699](https://github.com/reliaburger/reliaburger/issues/2699)).
+- `relish exec` reaches an instance withdrawn as not ready ([#3001](https://github.com/reliaburger/reliaburger/issues/3001)).
+- Certificates and registry: a Node CA finalise counts a node only once it installed its new leaf; Bun's registry client follows Node CA renewals; peer blob pulls have an idle timeout instead of a 30 s whole-blob deadline, so large images replicate on slow disks; and Pickle refuses an out-of-order upload chunk with 416 ([#2720](https://github.com/reliaburger/reliaburger/issues/2720), [#2770](https://github.com/reliaburger/reliaburger/issues/2770), [#2773](https://github.com/reliaburger/reliaburger/issues/2773), [#2539](https://github.com/reliaburger/reliaburger/issues/2539)).
+- `relish secret rotate` sent to a follower reaches the leader ([#2701](https://github.com/reliaburger/reliaburger/issues/2701)).
+- Diagnostics: an app on an unreachable node reads as unknown in `apps`, `explain --placement` and the timeline; `relish apps` shows an autoscaled app's desired count from the autoscaler; a job run held back because every node is withheld says why; `relish status` says when its last-hour job counts are a lower bound; and a replica-minimum refusal names the kills that still count ([#2867](https://github.com/reliaburger/reliaburger/issues/2867), [#2684](https://github.com/reliaburger/reliaburger/issues/2684), [#2763](https://github.com/reliaburger/reliaburger/issues/2763), [#2643](https://github.com/reliaburger/reliaburger/issues/2643), [#2833](https://github.com/reliaburger/reliaburger/issues/2833)).
+- Faults: a delay fault no longer fails when a job attempt's network interface goes while `tc` programs it ([#3002](https://github.com/reliaburger/reliaburger/issues/3002)).
+- Metrics and rollups flush every 10,000 rows, not 50,000, after 0.3.5's day run saw 11% fewer host jobs a second and about 50% more Bun memory than 0.2.8's ([#2663](https://github.com/reliaburger/reliaburger/issues/2663)).
+- The process runtime tidies an instance's leftover exec and temporary files after a crash ([#2363](https://github.com/reliaburger/reliaburger/issues/2363)).
+- `relish netboot`: a restarted `--reinstall --wipe` run remembers earlier installs, and its log lines say the right thing with `--reinstall` on; the quickstart's power-off no longer prints a Lima SSH error when the session drops ([#2885](https://github.com/reliaburger/reliaburger/issues/2885), [#2624](https://github.com/reliaburger/reliaburger/issues/2624), [#2935](https://github.com/reliaburger/reliaburger/issues/2935)).
+- Docs: the manual says `relish fault cpu` caps an app's CPU rather than burning it, that service VIPs are exempt from egress allowlists, and which node `relish exec` runs on ([#2683](https://github.com/reliaburger/reliaburger/issues/2683), [#2685](https://github.com/reliaburger/reliaburger/issues/2685), [#2682](https://github.com/reliaburger/reliaburger/issues/2682)).
+- Release tooling, dependencies and flakes: the soak's leak check no longer reads a replica that started mid-snapshot as a leak, `make test-linux` links on arm64 Linux, the zstd and RUSTSEC-2026-0620 audit exceptions are gone (DataFusion 56, age 0.13), and the wall-clock test sweep and six flakes are fixed: #2679, #2680, #2741, #2743, #2744 and #2961 ([#2925](https://github.com/reliaburger/reliaburger/issues/2925), [#2928](https://github.com/reliaburger/reliaburger/issues/2928), [#1366](https://github.com/reliaburger/reliaburger/issues/1366), [#2568](https://github.com/reliaburger/reliaburger/issues/2568), [#2801](https://github.com/reliaburger/reliaburger/issues/2801)).
+
+### Known issues
+
+- A runtime worker can still fault on Bun's locked code and hold an agent-loop turn past its 1 s budget: the kernel's memory compaction splits locked page-cache folios and drops their mappings. The gate's V02 fast tier saw one 778 ms stall; the fix, `vm.compact_unevictable_allowed=0` on the appliance and the quickstart guest, is in 0.4.1 ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
 
 ## [0.3.6] - 2026-12-12
+
+Reliability and the everyday tools: an interactive `relish exec`, `relish port-forward`, Compose import, a cluster export that carries your configuration across a format bump, the fixes the freeze found, and a release gate that exercises about 30 more features. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6), [release log](docs/release-log.md#036-reliability-and-the-everyday-tools).
 
 ### Upgrading
 
@@ -936,7 +986,7 @@ The first release: signed binaries, and a managed three-node laptop cluster from
 - Multi-platform images don't run from Pickle.
 - Rootless runc is standalone only.
 
-[Unreleased]: https://github.com/reliaburger/reliaburger/pull/2522
+[0.3.6]: https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6
 [0.2.8]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.8
 [0.2.7]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.7
 [0.2.6]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.6
