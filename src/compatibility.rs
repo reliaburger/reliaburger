@@ -470,13 +470,21 @@ pub struct Compatibility {
 /// reporting over a connection it already holds until the listener closes
 /// it, at most `SERVER_CONNECTION_MAX_AGE` (60 s) after it opened.
 ///
+/// 0.4.1 (65/81): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.4.1 change adds its line below this one.
+/// An agent token's fault grant (#2845): `ApiToken::fault_grant`, the
+/// person who minted it, in the council's security state; and a fault's
+/// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
+/// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
+/// when they route, list or clear faults.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 64,
-    state: 80,
+    protocol: 65,
+    state: 81,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

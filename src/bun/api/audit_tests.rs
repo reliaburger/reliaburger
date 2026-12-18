@@ -394,6 +394,7 @@ async fn fault_injected_audit_carries_namespace_and_override_flags() {
     )
     .await;
     let body = serde_json::to_string(&crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::DnsNxdomain,
@@ -442,6 +443,7 @@ async fn fault_injected_audit_carries_namespace_and_override_flags() {
 /// running instance, so a test can hold faults in several tenants at once.
 fn dns_fault_in(service: &str, namespace: &str) -> String {
     serde_json::to_string(&crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::DnsNxdomain,

@@ -453,7 +453,7 @@ builds for tests and is ignored in a release build.
 | `[alerts]` | `evaluation_interval_secs` (30, not 0: how often the alert rules run), webhook destinations, and `[alerts.thresholds]`: `cpu_throttle` (90), `oom_risk` (95), `memory_high` (85, at most `oom_risk`) and `disk_high` (80), each a percentage above 0 and at most 100 (see `observability`) |
 | `[gitops]` | see `operations` |
 | `[upgrades]` | see `operations`; `binary_dir` (unset: the directory of the running binary, which holds the versioned binaries and the `bun` symlink), `boot_grace_secs` (30: how long a new binary must stay up after it answers `/v1/version` before the upgrade counts), `gossip_rejoin_secs` (60: how long it has to rejoin gossip, in a cluster, or to lead its own council if it had no live peer when the upgrade started), `max_boot_attempts` (2, not 0: boots on the new version before Bun reverts) |
-| `[smoker]`, `[testing]` | fault durations, `default_duration_secs` (600) and `max_duration_secs` (3600), where `0 < default <= max <= 86400`, and the fault and test policy (see `chaos`), including `[testing] max_lease_seconds` (3600, at most 86400: the longest test lease this node issues) |
+| `[smoker]`, `[testing]` | fault durations, `default_duration_secs` (600) and `max_duration_secs` (3600), where `0 < default <= max <= 86400`, and the fault and test policy (see `chaos`), including `[testing] max_lease_seconds` (3600, at most 86400: the longest test lease this node issues) and `allowed_operations`: `inject_workload_faults`, `inject_agent_workload_faults` (an agent token's faults, on top of the first), `alter_node_state`, `saturate_capacity`, `provision_isolated_workloads`, `probe_external_destination` |
 | `[process_workloads]` | `allowed_binaries` for `exec` workloads (empty: none; a `script` needs `/bin/sh`), which the scheduler also places by; host commands inherit only `PATH`, `HOME`, `LANG`, `LANGUAGE`, `TZ`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR` and `LC_*` from Bun |
 | `[secret_providers.NAME]` | `binary` (absolute), `timeout_secs` (5, at most 60), `max_output_bytes` (64 KiB, at most 1 MiB), `env`: the exec secret providers this node runs for `PROVIDER[NAME:path]` values, which the scheduler also places by (see `security`) |
 | `[reporting_tree]` | `report_interval_secs` (5, not 0), `stale_report_timeout_secs` (30: more than `report_interval_secs`, at most 86400), `stale_node_grace_secs` (300, not 0: how long a live node whose reports stopped keeps its replicas before they move; see `deploy-an-app`) |
@@ -723,7 +723,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
 - `relish agent`: Commands for LLM agents: one JSON envelope, bounded, never interactive
   - `relish agent guide`: How to use relish as an agent: the guide's core, with an index of the sections to fetch
   - `relish agent version`: This binary's version, commit, target and cluster formats
-  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|spec|manual-search|manual-show|context|diagnose|explain|timeline|fault-list|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|exec|setup-remove|setup-ssh]`: The JSON Schema of the envelope and of each command's data
+  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|spec|manual-search|manual-show|context|diagnose|explain|timeline|fault-list|fault-inject|fault-clear|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|exec|setup-remove|setup-ssh]`: The JSON Schema of the envelope and of each command's data
   - `relish agent source`: The source this binary was built from: search it, read it, extract it
     - `relish agent source version`: This binary's source: version, commit, digest, file count, and the commit every node runs
     - `relish agent source tree [PREFIX]`: Files with their size in bytes and their line count
@@ -739,8 +739,10 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first
-  - `relish agent fault`: Every active fault you may see, on every node, soonest to expire first *(0.4.0, not in 0.3.6)*
+  - `relish agent fault`: Smoker faults: list them; inject and clear them with a --faults agent token *(0.4.0, not in 0.3.6)*
     - `relish agent fault list`: Every active fault you may see, on every node, soonest to expire first *(0.4.0, not in 0.3.6)*
+    - `relish agent fault inject --namespace <NAMESPACE> --reason <REASON> <delay|drop|dns|kill|pause|cpu|memory> <APP>`: Inject a workload fault (a --faults agent token, under a lease) *(0.4.0, not in 0.3.6)*
+    - `relish agent fault clear [ID]`: Clear a fault, or every one in a namespace *(0.4.0, not in 0.3.6)*
   - `relish agent upgrade-check`: Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`
   - `relish agent verify`: Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown`
   - `relish agent report --title <TITLE> --what-happened <WHAT_HAPPENED> --expected <EXPECTED> --not-tested <NOT_TESTED> --caught-by <CAUGHT_BY> --out <OUT>`: Draft a redacted bug report for a human to post. Never posts
@@ -807,7 +809,7 @@ See [security and access](10_security.md).
 
 - `relish token`: Manage API tokens
   - `relish token create --name <NAME>`: Create a new API token
-  - `relish token list`: List all API tokens with their scope, expiry and last use
+  - `relish token list`: List all API tokens with their scope, expiry, last use and fault grant
   - `relish token revoke <NAME>`: Revoke an API token by name
   - `relish token rotate <NAME>`: Give a token a new secret under the same name. The old secret keeps working for the grace period, then stops
 - `relish secret`: Manage secrets (encrypt values for use in app configs)

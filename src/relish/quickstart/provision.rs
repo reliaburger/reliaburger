@@ -252,6 +252,7 @@ pub fn laptop_test_policy() -> crate::testkit::safety::ClusterTestPolicy {
         safety_class: ClusterSafetyClass::Development,
         allowed_operations: [
             OperationPermission::InjectWorkloadFaults,
+            OperationPermission::InjectAgentWorkloadFaults,
             OperationPermission::AlterNodeState,
         ]
         .into(),
@@ -708,6 +709,7 @@ mod tests {
         };
         for allowed in [
             OperationPermission::InjectWorkloadFaults,
+            OperationPermission::InjectAgentWorkloadFaults,
             OperationPermission::AlterNodeState,
         ] {
             assert!(node.testing.authorise(allowed, &admin).is_ok(), "{allowed}");
@@ -738,7 +740,8 @@ mod tests {
     fn local_status_describes_the_live_fault_policy() {
         assert_eq!(
             describe_test_policy(&laptop_test_policy()),
-            "fault policy: development; allows inject_workload_faults, alter_node_state"
+            "fault policy: development; allows inject_workload_faults, \
+             inject_agent_workload_faults, alter_node_state"
         );
         assert_eq!(
             describe_test_policy(&crate::testkit::safety::ClusterTestPolicy::default()),

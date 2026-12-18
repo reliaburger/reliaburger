@@ -108,6 +108,7 @@ async fn a_fresh_node_with_seeds_waits_for_its_council_instead_of_bootstrapping(
 async fn a_recovered_council_keeps_its_restored_tokens_over_the_bootstrap_file() {
     let hierarchy = reliaburger::sesame::ca::generate_ca_hierarchy("restored", &[5; 32]).unwrap();
     let token = reliaburger::sesame::types::ApiToken {
+        fault_grant: None,
         name: "admin".into(),
         token_hash: vec![1],
         role: reliaburger::sesame::types::ApiRole::Admin,

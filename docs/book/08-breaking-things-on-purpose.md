@@ -815,13 +815,33 @@ the old road, clearing every workload fault and recording
 The same filter answers an agent. `relish agent fault list`, and the
 `fault_list` tool `relish mcp` derives from it, ask for the cluster-wide
 list and get exactly what the token may see, so an agent with a read-only
-token scoped to `payments` can do the team's last check for it. It can't do
-the rest of the game day yet: an agent token never injects, and the grant
-that would let it is planned for 0.4.1 (#2845). Until then the manual's
-recipe (`chaos#letting-an-agent-run-a-game-day`) is a person's Deployer
-token scoped to the namespace and narrowed by a `[permission]` block to
-`fault`, `logs` and `metrics`, with a person approving each command the
-agent runs. Chapter 19 has the command.
+token scoped to `payments` can do the team's last check for it.
+
+### An agent's game day
+
+From 0.4.1 it can do the rest, too (#2845). A person mints the agent a
+token with `--faults`, scoped to the namespace, and the agent injects and
+clears workload faults there as itself, so the audit log says an agent did
+it and names the person who made the token. The fault routes are the only
+ones that read the grant, and they hold the agent to rails a person's
+fault doesn't have: no node faults and no overrides of the leader or
+half-the-nodes rails, a node that lists `inject_agent_workload_faults` as
+well as `inject_workload_faults`, a lease on the app or its namespace,
+and faults of five minutes unless asked, fifteen at most, never past the
+token's expiry. The replica rail is the same for both: an agent asked to
+kill both of `web`'s replicas gets the refusal a person would, which is the
+point of running the game day at all.
+
+Clearing reuses this section's scoped clear twice. The agent's own
+`relish agent fault clear --namespace payments` is the scoped clear above,
+run with the agent's credential, so it clears everyone's faults in its
+namespace and no one else's. And revoking the token runs the same clear
+under the revoking person's credential with one more filter,
+`?agent_token=NAME`, keeping only the faults whose `author` is an agent and
+whose `injected_by` is that token, on every node. Chapter 19 has the grant
+itself and the test that keeps it off every other route. The manual keeps
+the older recipe beside it, a person's token narrowed to faults, for a team
+that wants to approve every command itself.
 
 ### One injection, one id
 

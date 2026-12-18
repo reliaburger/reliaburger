@@ -38,6 +38,9 @@ pub enum OperationPermission {
     ReadDiagnostics,
     ProvisionIsolatedWorkloads,
     InjectWorkloadFaults,
+    /// An agent token's workload faults (#2845), needed on top of
+    /// `inject_workload_faults`: letting people run chaos doesn't let agents.
+    InjectAgentWorkloadFaults,
     AlterNodeState,
     SaturateCapacity,
     ProbeExternalDestination,
@@ -49,6 +52,7 @@ impl std::fmt::Display for OperationPermission {
             Self::ReadDiagnostics => "read_diagnostics",
             Self::ProvisionIsolatedWorkloads => "provision_isolated_workloads",
             Self::InjectWorkloadFaults => "inject_workload_faults",
+            Self::InjectAgentWorkloadFaults => "inject_agent_workload_faults",
             Self::AlterNodeState => "alter_node_state",
             Self::SaturateCapacity => "saturate_capacity",
             Self::ProbeExternalDestination => "probe_external_destination",
@@ -61,7 +65,9 @@ impl OperationPermission {
     pub fn minimum_role(self) -> ApiRole {
         match self {
             Self::ReadDiagnostics => ApiRole::ReadOnly,
-            Self::ProvisionIsolatedWorkloads | Self::InjectWorkloadFaults => ApiRole::Deployer,
+            Self::ProvisionIsolatedWorkloads
+            | Self::InjectWorkloadFaults
+            | Self::InjectAgentWorkloadFaults => ApiRole::Deployer,
             Self::AlterNodeState | Self::SaturateCapacity | Self::ProbeExternalDestination => {
                 ApiRole::Admin
             }
@@ -71,7 +77,10 @@ impl OperationPermission {
     fn needs_acknowledgement(self) -> bool {
         matches!(
             self,
-            Self::InjectWorkloadFaults | Self::AlterNodeState | Self::SaturateCapacity
+            Self::InjectWorkloadFaults
+                | Self::InjectAgentWorkloadFaults
+                | Self::AlterNodeState
+                | Self::SaturateCapacity
         )
     }
 
@@ -176,6 +185,7 @@ fn not_allowed(operation: OperationPermission) -> String {
         OperationPermission::InjectWorkloadFaults
         | OperationPermission::AlterNodeState
         | OperationPermission::SaturateCapacity => "fault injection",
+        OperationPermission::InjectAgentWorkloadFaults => "fault injection by agents",
         OperationPermission::ReadDiagnostics
         | OperationPermission::ProvisionIsolatedWorkloads
         | OperationPermission::ProbeExternalDestination => "this operation",
@@ -290,6 +300,34 @@ mod tests {
             ))
         );
         assert!(policy.safety_class.is_protected());
+    }
+
+    /// Letting people run chaos doesn't let agents (#2845): an agent's
+    /// workload fault needs its own operation, and the refusal names it.
+    #[test]
+    fn allowing_workload_faults_does_not_allow_agent_faults() {
+        let policy = ClusterTestPolicy {
+            safety_class: ClusterSafetyClass::Development,
+            allowed_operations: BTreeSet::from([OperationPermission::InjectWorkloadFaults]),
+            ..ClusterTestPolicy::default()
+        };
+        let deployer = caller(ApiRole::Deployer, true);
+        assert!(
+            policy
+                .authorise(OperationPermission::InjectWorkloadFaults, &deployer)
+                .is_ok()
+        );
+        let refusal = policy
+            .authorise(OperationPermission::InjectAgentWorkloadFaults, &deployer)
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            SafetyError::OperationNotAllowed(OperationPermission::InjectAgentWorkloadFaults)
+        );
+        assert!(
+            refusal.to_string().contains("inject_agent_workload_faults"),
+            "{refusal}"
+        );
     }
 
     /// The refusal says what's off and which setting turns it on, rather

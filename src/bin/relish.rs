@@ -1681,8 +1681,13 @@ enum TokenAction {
         /// How long the agent token lives, e.g. 8h (at most 168h).
         #[arg(long, requires = "agent", value_parser = parse_agent_token_ttl)]
         ttl: Option<std::time::Duration>,
+        /// Let the agent token inject and clear workload faults in its
+        /// namespaces, under the agent rails (needs --agent, --role deployer
+        /// and --namespaces).
+        #[arg(long, requires_all = ["agent", "namespaces"])]
+        faults: bool,
     },
-    /// List all API tokens with their scope, expiry and last use.
+    /// List all API tokens with their scope, expiry, last use and fault grant.
     List,
     /// Revoke an API token by name.
     Revoke {
@@ -3884,6 +3889,7 @@ async fn main() -> ExitCode {
                 inherit_permissions,
                 agent,
                 ttl,
+                faults,
             } => {
                 use reliaburger::relish::client::{TokenLifetime, TokenRequest};
                 let split = |list: &Option<String>| {
@@ -3905,6 +3911,7 @@ async fn main() -> ExitCode {
                         lifetime,
                         inherit_permissions: *inherit_permissions,
                         agent: *agent,
+                        faults: *faults,
                     },
                     cli.output,
                 )
