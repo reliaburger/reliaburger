@@ -11299,6 +11299,25 @@ code; `make test-hollow` already holds a real summary to its 1 s budget.
 A refused peer had to cost under a second, but the peer timeout is
 700 ms, so that bound couldn't tell a refusal from a stall anyway.
 
+The gated suites, which only `make test-linux`, `make test-cluster` and
+their neighbours run, came last. Some of their bets were on who gets
+there first. A DNS test slept 100 ms "to let the responder bind"; now it
+binds the socket before it spawns the task that serves it. A status read
+mustn't queue behind four slow state reads, and the test timed it
+against 250 ms; now it checks that one of the four is still running when
+the answer comes, which a read that queued could never see. Others bet
+on the host. A spinning container had to read as more than half a core,
+but on a crowded host a spinner gets only its share, so the test now
+reads the cgroup's `usage_usec` around the collector's window and asks
+that the collector saw at least half of what the kernel counted. Where a
+bound has to stay tight, the `HostLateness` probe moved into
+`tests/support/`, and the bound grows by however late the host ran a
+thread. And some bet on production timing. A database controller fails
+over after seven missed checks, fourteen seconds, which a slow host can
+spend starting the app the first time. The test drives one controller
+through two thresholds: a patient one while an app it wrote starts, the
+real one where the failover is the point.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone
