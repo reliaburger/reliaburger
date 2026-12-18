@@ -160,13 +160,7 @@ async fn leader_with_log() -> (Arc<CouncilNode>, MemLogStore) {
     )]))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !node.is_leader().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&node).await;
     (Arc::new(node), log)
 }
 

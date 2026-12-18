@@ -728,7 +728,8 @@ async fn a_volume_app_is_refused_for_want_of_a_container_runtime() {
     // Status answers from the snapshot the agent loop publishes after each
     // turn, so the turn that failed the instance may not have published yet
     // when the apply returns (#1723).
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // A hang guard: the failure is a state that never comes (#2955).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let statuses = harness.client.status().await.unwrap();
         assert_eq!(statuses[0].app_name, "volapp");
@@ -933,7 +934,9 @@ async fn kill_fault_actually_kills_the_instance() {
 
     // Wait until both replicas have live PIDs.
     let mut pids_before: Vec<u32> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Hang guards here and below: processes start and die in milliseconds, but
+    // a busy host can stretch that, and the failure is never (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         pids_before = harness
             .client
@@ -976,7 +979,7 @@ async fn kill_fault_actually_kills_the_instance() {
     // At least one of the original PIDs must be dead (the supervisor may
     // restart with a NEW pid, but the killed process is gone).
     let killed = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut ok = false;
         while tokio::time::Instant::now() < deadline {
             // kill -0 to an old pid: an error means it's gone.
@@ -1017,7 +1020,8 @@ async fn wtf_puts_a_kill_on_the_app_it_hit_and_only_there() {
     )
     .unwrap();
     harness.client.apply(&config).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // A hang guard: the failure is replicas that never start (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let running = harness
             .client
@@ -1104,8 +1108,9 @@ async fn network_fault_without_ebpf_is_rejected_not_faked() {
     )
     .unwrap();
     harness.client.apply(&config).await.unwrap();
+    // A hang guard: the failure is an instance that's never ready (#2955).
     harness
-        .wait_for_instance("svc", Duration::from_secs(2), |status| status.is_ready())
+        .wait_for_instance("svc", Duration::from_secs(30), |status| status.is_ready())
         .await;
 
     let fault = FaultRequest {

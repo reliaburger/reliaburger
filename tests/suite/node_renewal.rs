@@ -64,13 +64,7 @@ async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNo
         )]))
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !node.is_leader().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::cluster_support::wait_until_leading(&node).await;
         node.write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
             certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
             next_serial: 100,
@@ -1270,7 +1264,9 @@ async fn worker_shutdown_cancels_an_inflight_request_and_exposes_stopped_health(
     wait_for_condition(|| fixture.calls.load(Ordering::SeqCst) > 0).await;
     assert_eq!(monitor.state(), RenewalState::Renewing);
     fixture.shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    // The request it cancels would time out by itself after 10 s; 5 s tells
+    // the two apart and leaves a busy host room (#2955).
+    tokio::time::timeout(Duration::from_secs(5), async {
         while monitor.state() != RenewalState::Stopped {
             tokio::task::yield_now().await;
         }

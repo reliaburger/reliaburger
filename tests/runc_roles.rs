@@ -766,9 +766,9 @@ async fn a_seal_against_a_dead_owner_refuses_at_once() {
         "unexpected refusal: {error}"
     );
     // Asking again would take the seal's whole 27 s of asking; the bound
-    // leaves room for a loaded host.
+    // leaves room for a loaded host, and still fails that (#2955).
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < Duration::from_secs(15),
         "refusal took {:?}",
         started.elapsed()
     );
@@ -932,8 +932,9 @@ async fn a_seal_whose_owner_dies_before_the_drain_refuses_at_once() {
     drop(helper_stopped);
     let resumed = std::time::Instant::now();
     // Asking again would take the drain's whole remaining 20 s or more;
-    // the bound leaves room for a loaded host.
-    let error = tokio::time::timeout(Duration::from_secs(10), seal)
+    // the bound leaves room for a loaded host, and still fails that
+    // (#2955).
+    let error = tokio::time::timeout(Duration::from_secs(15), seal)
         .await
         .expect("the drain asked a dead owner again")
         .unwrap()
@@ -947,7 +948,7 @@ async fn a_seal_whose_owner_dies_before_the_drain_refuses_at_once() {
         "the refusal came before the drain"
     );
     assert!(
-        resumed.elapsed() < Duration::from_secs(10),
+        resumed.elapsed() < Duration::from_secs(15),
         "refusal took {:?}",
         resumed.elapsed()
     );

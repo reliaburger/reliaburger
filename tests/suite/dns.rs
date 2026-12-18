@@ -105,11 +105,19 @@ impl DnsHarness {
         }
     }
 
+    /// Send `packet` and wait for the answer. The bound is a hang guard: a
+    /// loopback answer takes milliseconds, but a busy host can stretch that
+    /// (#2955).
     async fn query(&self, packet: &[u8]) -> Option<Vec<u8>> {
+        self.query_within(packet, Duration::from_secs(10)).await
+    }
+
+    /// Send `packet` and wait up to `wait` for the answer.
+    async fn query_within(&self, packet: &[u8], wait: Duration) -> Option<Vec<u8>> {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.send_to(packet, self.addr).await.unwrap();
         let mut buf = [0u8; 1500];
-        match tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await {
+        match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
             _ => None,
         }
@@ -254,7 +262,13 @@ async fn malformed_packet_does_not_kill_the_loop() {
 
     // Garbage first: must be dropped without an answer or a crash.
     let garbage = vec![0xFF; 5];
-    assert!(harness.query(&garbage).await.is_none());
+    // No answer is the verdict here, and a busy host only makes one later.
+    assert!(
+        harness
+            .query_within(&garbage, Duration::from_secs(2))
+            .await
+            .is_none()
+    );
 
     // A valid query afterwards still gets answered.
     let response = harness
@@ -824,7 +838,9 @@ async fn udp_and_tcp_short_names_follow_live_source_identity() {
         sources_tx.send_replace(DnsSourceNamespaces::from_bindings(bindings));
         for tcp in [false, true] {
             let query = build_query("api.internal", QTYPE_A);
-            let response = tokio::time::timeout(Duration::from_secs(2), async {
+            // Hang guards on loopback answers, which take milliseconds
+            // (#2955).
+            let response = tokio::time::timeout(Duration::from_secs(10), async {
                 if tcp {
                     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
                     stream.write_u16(query.len() as u16).await.unwrap();
@@ -859,7 +875,8 @@ async fn udp_and_tcp_short_names_follow_live_source_identity() {
         .await
         .unwrap();
     let mut response = [0; 1500];
-    let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut response))
+    // A hang guard on a loopback answer (#2955).
+    let (len, _) = tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -917,7 +934,8 @@ async fn malformed_questions_cannot_receive_an_internal_answer() {
         socket.send_to(&valid, harness.addr).await.unwrap();
         let mut bytes = [0; 1500];
         let (length, _) =
-            tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut bytes))
+            // A hang guard on a loopback answer (#2955).
+            tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut bytes))
                 .await
                 .unwrap()
                 .unwrap();
@@ -973,7 +991,8 @@ async fn tcp_refuses_a_truncated_question_and_keeps_the_listener_available() {
             .unwrap();
         socket.write_all(&query).await.unwrap();
         let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
+        // A hang guard on a loopback answer (#2955).
+        tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut response))
             .await
             .unwrap()
             .unwrap();

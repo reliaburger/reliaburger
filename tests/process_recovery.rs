@@ -964,8 +964,11 @@ async fn read_exec_pid(path: &Path) -> u32 {
     .unwrap()
 }
 
+/// Whether `pid` goes within thirty seconds. A hang guard: a killed process
+/// goes in milliseconds, but a busy host can take a while to reap it, and
+/// every caller asserts that it goes (#2955).
 async fn exec_process_is_gone(pid: u32) -> bool {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while reliaburger::grill::records::process_start_time(pid).is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

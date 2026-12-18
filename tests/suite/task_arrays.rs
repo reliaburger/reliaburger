@@ -108,12 +108,7 @@ async fn single_node_leader() -> (Arc<CouncilNode>, MemLogStore) {
     );
     node.initialize(members).await.unwrap();
     let node = Arc::new(node);
-    for _ in 0..80 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     (node, log)
 }
 
@@ -666,7 +661,10 @@ async fn host_runs_under_mount_isolation_are_refused_with_the_reason() {
             .contains("mount_isolation"),
         "{answer}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The 422 is the verdict; the bound only catches a submit that hangs
+    // before refusing, since one HTTP round trip can take seconds on a busy
+    // host (#2955).
+    assert!(started.elapsed() < Duration::from_secs(30));
 
     // With a council other nodes might run it, so the run is admitted and
     // the leader fails it once every node has refused it.
@@ -832,7 +830,9 @@ async fn a_cluster_refuses_a_run_no_live_node_can_take_at_submission() {
         1,
         "both nodes give one reason, quoted once: {error}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The 422 is the verdict; the bound only catches a submit that hangs
+    // before refusing (#2955).
+    assert!(started.elapsed() < Duration::from_secs(30));
     let response = harness
         .http
         .post(format!("{}/v1/jobs/runs", harness.base_url))

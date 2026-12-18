@@ -329,12 +329,7 @@ async fn single_node_leader() -> Arc<CouncilNode> {
     node.initialize(members).await.unwrap();
 
     let node = Arc::new(node);
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 
@@ -1166,13 +1161,7 @@ async fn follower_forwarding_cannot_bypass_a_failed_cluster_prerequisite() {
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !councils[0].is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&councils[0]).await;
     councils[0]
         .add_learner(
             2,
@@ -1293,13 +1282,7 @@ async fn assert_handover_keeps_an_uncertain_prerequisite_claim(mode: &str) {
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !councils[0].is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&councils[0]).await;
     councils[0]
         .add_learner(
             2,
@@ -1356,7 +1339,8 @@ async fn assert_handover_keeps_an_uncertain_prerequisite_claim(mode: &str) {
         .change_membership(std::collections::BTreeSet::from([2]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Node 2 has to win an election of its own: a hang guard (#2955).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !councils[1].is_leader().await {
             tokio::task::yield_now().await;
         }

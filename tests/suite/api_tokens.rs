@@ -46,13 +46,7 @@ async fn api_with_capacity(capacity: bool) -> (Arc<CouncilNode>, Router) {
         .initialize(BTreeMap::from([(1, CouncilNodeInfo::default())]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !council.is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&council).await;
     // A cluster with a master key: its nodes hold a service token, so the
     // API lets the first API token be created (#1248).
     let service_token = format!("rbrg_{}", "7".repeat(64));
@@ -437,13 +431,7 @@ async fn follower_batch_submission_preserves_the_callers_credential_for_leader_a
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !nodes[0].is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&nodes[0]).await;
     nodes[0]
         .add_learner(
             2,

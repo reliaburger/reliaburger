@@ -119,8 +119,11 @@ fn safe_relish_phase(args: &[&str]) -> &'static str {
     "relish-command"
 }
 
-/// How long a helper waits for Bun or Relish before failing the test.
-pub const WAIT: Duration = Duration::from_secs(30);
+/// How long a helper waits for Bun or Relish before failing the test. A
+/// hang guard: start-up takes seconds, but a debug or coverage Bun on a busy
+/// host can take several times that, and the failure each wait catches is
+/// "never" (#2955).
+pub const WAIT: Duration = Duration::from_secs(90);
 
 /// Stop a Mac idle-sleeping while the process `pid` runs.
 ///
