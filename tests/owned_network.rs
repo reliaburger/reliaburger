@@ -86,7 +86,7 @@ async fn owned_network_setup_and_forwarding_retire_through_the_generation() {
         .unwrap();
     cleanup.finish(None).await.unwrap();
     assert!(!network.namespace_path.exists());
-    assert!(!Path::new("/sys/class/net").join(network.host_veth).exists());
+    assert!(!link_exists(&network.host_veth));
     assert_eq!(
         journal(root.path()).inventory().await.unwrap()[0].phase,
         IntentPhase::Retired { exit_code: None }
@@ -129,8 +129,7 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
     // A prefix of the batch ran: the namespace and the veth, but not the
     // host end's address.
     assert!(planned.namespace_path.exists());
-    let veth = Path::new("/sys/class/net").join(&planned.host_veth);
-    assert!(veth.exists());
+    assert!(link_exists(&planned.host_veth));
     assert!(!ip_output(&["-4", "address", "show", "dev", &planned.host_veth]).contains("inet"));
     child.kill().await.unwrap();
     child.wait().await.unwrap();
@@ -152,7 +151,7 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
     std::fs::write(root.path().join("release"), "continue").unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!planned.namespace_path.exists());
-    assert!(!Path::new("/sys/class/net").join(planned.host_veth).exists());
+    assert!(!link_exists(&planned.host_veth));
     assert_eq!(
         journal.inventory().await.unwrap()[0].phase,
         IntentPhase::Retired { exit_code: None }
@@ -166,6 +165,22 @@ fn ip_output(args: &[&str]) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Whether a link named `name` exists in this process's network namespace.
+///
+/// `/sys/class/net` lists the links of the namespace that mounted sysfs, not
+/// the caller's: under `unshare --net`, as qualify-oci-interruptions.sh runs
+/// this binary, a veth made in the new namespace is missing there and a
+/// deleted one is never seen.
+fn link_exists(name: &str) -> bool {
+    std::process::Command::new("ip")
+        .args(["link", "show", "dev", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
 }
 
 /// A batch that fails part way leaves its prefix, as a sequence of single
@@ -207,11 +222,7 @@ async fn a_batch_that_fails_part_way_is_torn_down_like_single_commands() {
         .unwrap();
     cleanup.finish(None).await.unwrap();
     assert!(!planned.namespace_path.exists());
-    assert!(
-        !Path::new("/sys/class/net")
-            .join(&planned.host_veth)
-            .exists()
-    );
+    assert!(!link_exists(&planned.host_veth));
 }
 
 /// Make network namespace `name` the way `ip netns add` does for a test
