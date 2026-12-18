@@ -827,9 +827,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// published host ports changed. The `nft` subprocess runs off the loop;
     /// until it reports back, the tick leaves the firewall alone.
     ///
-    /// A released port leaves the `published` set here, at the next tick. A
-    /// newly allocated one is added by its launch before the runtime creates
-    /// it (`PublishedPorts::cover`), and the next tick's rebuild keeps it.
+    /// A released port leaves the `published` set here, at the next tick,
+    /// even one a failed launch covered after the last rebuild. A newly
+    /// allocated one is added by its launch before the runtime creates it
+    /// (`PublishedPorts::cover`), and the next tick's rebuild keeps it.
     pub(super) async fn reconcile_firewall(&mut self) {
         if !self.perimeter_config.enabled || self.firewall_applying.is_some() {
             return;
@@ -851,8 +852,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // LOOP-INLINE: in-memory lock, no I/O
             published: self.published_ports.wanted().await,
         };
+        // The inputs record what the last rebuild rendered, not what covers
+        // added since: a launch that covered its port and then failed puts
+        // the allocator back where it was, with the port still in the
+        // kernel's set. So the set's own view is compared too.
         if self.last_firewall_inputs.as_ref() == Some(&inputs)
-            && !self.published_ports.needs_rebuild()
+            && !self.published_ports.needs_rebuild_for(&inputs.published)
         {
             return;
         }

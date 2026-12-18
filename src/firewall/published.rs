@@ -11,7 +11,10 @@
 //! - [`PublishedPorts::rebuild`] re-applies the whole perimeter, with the set
 //!   holding exactly the allocator's ports. That's how a released port leaves
 //!   the set, and how a restarted Bun replaces whatever its previous process
-//!   left in the kernel.
+//!   left in the kernel. The agent's tick asks for one whenever the kernel's
+//!   set, as this process last wrote it, differs from the allocator's ports
+//!   ([`PublishedPorts::needs_rebuild_for`]), and a failed one forgets that
+//!   view until the next lands.
 //!
 //! Both take one lock and read the allocator under it, so they land in the
 //! order they were decided. A rebuild never drops a port a cover has added:
@@ -19,8 +22,12 @@
 //! workload has gone. A cover waits for this process's first rebuild, so
 //! after a crash nothing is published before the set holds the adopted
 //! workloads' ports and the input chain's drop is loaded.
+//!
+//! A host app awaiting its retirement after a restart takes no claim in the
+//! allocator (#2601); [`PublishedPorts::keep_lingering`] keeps its port in
+//! the set until the retirement lets it go.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -100,9 +107,14 @@ struct Shared<A> {
     /// The ports the kernel's set holds, as this process last wrote them.
     /// Held across every write, so the writes land in order.
     kernel: Mutex<BTreeSet<u16>>,
-    /// Whether this process's perimeter is loaded: false until the first
-    /// rebuild, and again after a write failed or the perimeter was removed.
+    /// Whether this process's perimeter is loaded and `kernel` is known:
+    /// false until the first rebuild, and again after a write failed or the
+    /// perimeter was removed.
     rebuilt: watch::Sender<bool>,
+    /// Ports a process may still listen on although the allocator holds no
+    /// claim for them, each with how many instances linger there: a host
+    /// app awaiting its retirement after a restart (#2601).
+    lingering: Mutex<BTreeMap<u16, usize>>,
 }
 
 impl<A: RulesetApplier> PublishedPorts<A> {
@@ -115,6 +127,7 @@ impl<A: RulesetApplier> PublishedPorts<A> {
                 enabled: AtomicBool::new(false),
                 kernel: Mutex::new(BTreeSet::new()),
                 rebuilt: watch::Sender::new(false),
+                lingering: Mutex::new(BTreeMap::new()),
             }),
             rebuild_wait: DEFAULT_REBUILD_WAIT,
         }
@@ -135,6 +148,44 @@ impl<A: RulesetApplier> PublishedPorts<A> {
     /// it never was in this process, or a write since failed.
     pub fn needs_rebuild(&self) -> bool {
         !*self.shared.rebuilt.borrow()
+    }
+
+    /// Whether the tick should rebuild for `wanted`, the ports
+    /// [`Self::wanted`] returned: the perimeter needs one, or the kernel's
+    /// set differs from `wanted`. A cover whose launch then failed leaves its
+    /// port in the kernel after the allocator has let it go, and only this
+    /// comparison sees it.
+    ///
+    /// Never waits: while a write holds the view, the answer is `false`,
+    /// and the next tick asks again.
+    pub fn needs_rebuild_for(&self, wanted: &BTreeSet<u16>) -> bool {
+        if self.needs_rebuild() {
+            return true;
+        }
+        match self.shared.kernel.try_lock() {
+            Ok(kernel) => *kernel != *wanted,
+            Err(_) => false,
+        }
+    }
+
+    /// Keep `port` in the set while a process the allocator holds no claim
+    /// for may still listen on it, until [`Self::forget_lingering`]. Each
+    /// call counts once.
+    pub async fn keep_lingering(&self, port: u16) {
+        *self.shared.lingering.lock().await.entry(port).or_default() += 1;
+    }
+
+    /// Undo one [`Self::keep_lingering`]. The port leaves the set at the
+    /// next rebuild, unless the allocator or another lingering instance
+    /// still holds it.
+    pub async fn forget_lingering(&self, port: u16) {
+        let mut lingering = self.shared.lingering.lock().await;
+        if let Some(count) = lingering.get_mut(&port) {
+            *count -= 1;
+            if *count == 0 {
+                lingering.remove(&port);
+            }
+        }
     }
 
     /// Make sure the kernel's set holds `port` before its workload is
@@ -195,12 +246,14 @@ impl<A: RulesetApplier> PublishedPorts<A> {
         }
     }
 
-    /// The ports the set should hold: the allocator's, inside `[network]
-    /// port_range`. A port outside the range (a host app's own `port`, or
-    /// an adopted workload's from an older range) was never closed by the
-    /// range drop this set replaced, so the set leaves it alone too.
+    /// The ports the set should hold: the allocator's and the lingering
+    /// ones, inside `[network] port_range`. A port outside the range (a host
+    /// app's own `port`, or an adopted workload's from an older range) was
+    /// never closed by the range drop this set replaced, so the set leaves
+    /// it alone too.
     pub async fn wanted(&self) -> BTreeSet<u16> {
         let mut ports = self.shared.allocator.ports().await;
+        ports.extend(self.shared.lingering.lock().await.keys());
         ports.retain(|port| self.in_range(*port));
         ports
     }
@@ -222,7 +275,14 @@ impl<A: RulesetApplier> PublishedPorts<A> {
         let mut kernel = self.shared.kernel.lock().await;
         let ports = self.wanted().await;
         let ruleset = render(&ports)?;
-        self.shared.applier.apply(&ruleset).await?;
+        if let Err(error) = self.shared.applier.apply(&ruleset).await {
+            // `nft -f` commits all or nothing, but one killed on its timeout
+            // may have committed first: the kernel holds either set, so the
+            // view is unknown until the next rebuild writes it whole.
+            kernel.clear();
+            self.shared.rebuilt.send_replace(false);
+            return Err(error);
+        }
         *kernel = ports.clone();
         self.shared.rebuilt.send_replace(true);
         Ok(ports)
@@ -418,19 +478,105 @@ mod tests {
         assert_eq!(published.rebuild(render).await.unwrap(), BTreeSet::new());
     }
 
-    /// A rebuild that fails leaves the kernel as it was (`nft -f` applies
-    /// one transaction or nothing), so covers already in the set stay valid
-    /// and the next tick tries again.
+    /// A launch that fails after its cover releases the port before the
+    /// next tick. The allocator then matches what the last rebuild
+    /// rendered, but the kernel's set still holds the port: the tick must
+    /// rebuild anyway, or the port stays closed to outsiders.
     #[tokio::test]
-    async fn a_failed_rebuild_keeps_what_the_kernel_held() {
+    async fn a_covered_port_released_before_the_next_tick_leaves_the_set() {
         let allocator = allocator();
         let (published, recording) = enabled(&allocator);
+        let rendered = published.rebuild(render).await.unwrap();
+        let port = allocator.allocate().await.unwrap();
+        published.cover(port).await.unwrap();
+        allocator.release(port).await.unwrap();
+
+        let wanted = published.wanted().await;
+        assert_eq!(wanted, rendered, "the allocator is back where it was");
+        assert!(published.needs_rebuild_for(&wanted));
+        assert_eq!(published.rebuild(render).await.unwrap(), BTreeSet::new());
+        assert_eq!(recording.applied().last().unwrap(), "rebuild {}");
+        assert!(!published.needs_rebuild_for(&published.wanted().await));
+    }
+
+    /// Between an allocation and its cover the kernel lags the allocator
+    /// too; a rebuild then only adds the port a little early.
+    #[tokio::test]
+    async fn the_set_is_in_step_once_a_rebuild_or_cover_has_landed() {
+        let allocator = allocator();
+        let (published, _) = enabled(&allocator);
+        assert!(published.needs_rebuild_for(&BTreeSet::new()));
+        published.rebuild(render).await.unwrap();
+        assert!(!published.needs_rebuild_for(&published.wanted().await));
+        let port = allocator.allocate().await.unwrap();
+        published.cover(port).await.unwrap();
+        assert!(!published.needs_rebuild_for(&published.wanted().await));
+    }
+
+    /// `nft -f` applies one transaction or nothing, but a rebuild that timed
+    /// out may have been killed after the kernel committed it. Bun can't
+    /// tell which, so it forgets its view: the next tick re-applies, and a
+    /// cover waits for that rather than trust a port the kernel may no
+    /// longer hold.
+    #[tokio::test]
+    async fn a_failed_rebuild_forgets_what_the_kernel_held() {
+        let allocator = allocator();
+        let (published, recording) = enabled(&allocator);
+        let published = published.with_rebuild_wait(Duration::from_millis(20));
         let port = allocator.allocate().await.unwrap();
         published.rebuild(render).await.unwrap();
+        // The workload goes, and the rebuild that drops its port times out
+        // after the kernel committed it.
+        allocator.release(port).await.unwrap();
         recording.fail_next(true);
         assert!(published.rebuild(render).await.is_err());
+
+        // The next tick re-applies even with nothing else changed.
+        assert!(published.needs_rebuild());
+        assert!(published.needs_rebuild_for(&published.wanted().await));
+        // The port goes to a new workload: its cover can't trust the old
+        // view, so it waits for the rebuild.
+        allocator.reserve(port).await.unwrap();
+        assert!(matches!(
+            published.cover(port).await,
+            Err(FirewallError::NotInPlace { .. })
+        ));
+        assert_eq!(published.rebuild(render).await.unwrap(), [port].into());
         published.cover(port).await.unwrap();
-        assert_eq!(recording.applied().len(), 1, "the cover wrote nothing");
+        assert_eq!(
+            recording.applied().last().unwrap(),
+            &format!("rebuild {{{port}}}")
+        );
+    }
+
+    /// A host app awaiting its retirement after a restart holds no claim
+    /// in the allocator (#2601), but its process may still listen: the set
+    /// keeps its port until the retirement lets it go.
+    #[tokio::test]
+    async fn a_lingering_port_stays_in_the_set_until_it_is_let_go() {
+        let allocator = allocator();
+        let (published, _) = enabled(&allocator);
+        published.keep_lingering(20050).await;
+        published.keep_lingering(8080).await;
+        assert!(!allocator.is_allocated(20050).await);
+        assert_eq!(published.rebuild(render).await.unwrap(), [20050].into());
+        published.forget_lingering(20050).await;
+        published.forget_lingering(8080).await;
+        assert_eq!(published.rebuild(render).await.unwrap(), BTreeSet::new());
+    }
+
+    /// Two instances of one host app may linger on its port: it stays
+    /// until the second has gone.
+    #[tokio::test]
+    async fn a_port_two_instances_linger_on_stays_until_both_go() {
+        let allocator = allocator();
+        let (published, _) = enabled(&allocator);
+        published.keep_lingering(20050).await;
+        published.keep_lingering(20050).await;
+        published.forget_lingering(20050).await;
+        assert_eq!(published.wanted().await, [20050].into());
+        published.forget_lingering(20050).await;
+        assert_eq!(published.wanted().await, BTreeSet::new());
     }
 
     fn host_app(name: &str) -> crate::meat::AppId {

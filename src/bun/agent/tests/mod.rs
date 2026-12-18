@@ -13283,6 +13283,23 @@ async fn only_a_retiring_container_holds_its_port() {
     assert!(allocator.is_allocated(30123).await);
 }
 
+/// A host app awaiting its startup retirement takes no claim in the
+/// allocator (#2601), but its process may still listen on its port. The
+/// perimeter keeps that port closed to outsiders until the retirement has
+/// confirmed the exit (#2537).
+#[tokio::test]
+async fn a_retiring_host_app_keeps_its_port_in_the_perimeter_until_retired() {
+    let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let spec = retiring_launch_spec("default__api-0", "api", true);
+    // Inside the test agent's port_range, 30000 to 31000.
+    agent.hold_retiring_port(30123, &spec).await.unwrap();
+    assert!(!agent.supervisor.port_allocator.is_allocated(30123).await);
+    assert!(agent.published_ports.wanted().await.contains(&30123));
+
+    agent.release_retiring_port(30123, &spec).await.unwrap();
+    assert!(!agent.published_ports.wanted().await.contains(&30123));
+}
+
 /// Two different host apps recorded on one port can't both run: the one
 /// adopted second is stopped and retired, and Bun starts.
 #[tokio::test]

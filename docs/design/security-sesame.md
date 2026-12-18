@@ -1860,6 +1860,12 @@ after a crash, adoption reserves the surviving workloads' ports before the
 loop starts, the first tick's rebuild renders exactly those (plus anything
 allocated since), and nothing new is published until it has landed. A cover
 that can't complete fails the launch rather than publish an unprotected port.
+The tick rebuilds whenever `PublishedPorts`' view of the kernel's set differs from
+the allocator's ports, which catches a port a failed launch covered and then
+released. A failed rebuild clears that view and asks for another, since an
+`nft` killed on its timeout may have committed. A host app awaiting its
+startup retirement takes no allocator claim (#2601), so its port is kept in
+the set as a lingering port until the retirement confirms the exit.
 Only allocator ports inside the range join the set, so the set never closes a
 port the old range drop left open: a host app's own `port` outside the range
 (8080, say) answers outsiders as it did before.
