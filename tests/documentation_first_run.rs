@@ -770,7 +770,11 @@ fn exited_bun_for_log_diagnostic(log_path: std::path::PathBuf) -> bun_process::B
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let mut bun = bun_process::BunProcess { child, log_path };
+    let mut bun = bun_process::BunProcess {
+        child,
+        log_path,
+        data: None,
+    };
     assert!(bun.child.wait().unwrap().success());
     bun
 }

@@ -100,7 +100,7 @@ fn lines(path: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
     // Written first thing by the hook, so a failure says whether it ever
     // started (#1794).
@@ -158,7 +158,7 @@ async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
 
 #[tokio::test]
 async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let ready = dir.path().join("ready");
     let grill = runtime(&dir.path().join("owners"));
     let id = InstanceId("default__owned-stubborn-0".into());

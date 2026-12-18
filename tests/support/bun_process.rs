@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 // that also needs it directly reaches it as `bun_process::first_launch`.
 #[path = "first_launch.rs"]
 pub mod first_launch;
+// Stops what a killed Bun left under its data directory (#3017).
+#[path = "root_processes.rs"]
+pub mod root_processes;
 
 /// Pay the first launch of `bun`, `relish` and `testapp` in this test
 /// process, all at once, before any helper starts a deadline (#1149). On
@@ -151,9 +154,28 @@ fn keep_host_awake_while_running(pid: u32) {
 }
 
 /// A running `bun` child, terminated (SIGTERM, then SIGKILL) on drop.
+///
+/// Dropping it also stops whatever still runs under its data directory: the
+/// process owners Bun launched, which outlive a Bun that was killed rather
+/// than stopped, and with them their workloads (#3017).
 pub struct BunProcess {
     pub child: Child,
     pub log_path: PathBuf,
+    /// The config's `[storage] data`, under which Bun's owners run. `None`
+    /// when the config names none, and then nothing is swept.
+    pub data: Option<PathBuf>,
+}
+
+/// How long the owners a Bun left behind get to stop their workloads after
+/// SIGTERM before they're killed.
+const OWNER_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The `[storage] data` directory `config` names, if it can be read.
+pub fn data_directory(config: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(config).ok()?;
+    let config = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let data = config.get("storage")?.get("data")?.as_str()?;
+    Some(PathBuf::from(data))
 }
 
 impl BunProcess {
@@ -189,7 +211,11 @@ impl BunProcess {
         }
         let child = command.spawn().unwrap();
         keep_host_awake_while_running(child.id());
-        Self { child, log_path }
+        Self {
+            child,
+            log_path,
+            data: data_directory(config),
+        }
     }
 
     /// Panic with Bun's log if the process has already exited.
@@ -203,6 +229,24 @@ impl BunProcess {
 
 impl Drop for BunProcess {
     fn drop(&mut self) {
+        self.stop();
+        // A Bun that stopped cleanly retired its owners, and this finds
+        // nothing. One the test killed, or that crashed, left them running
+        // for good, each in a process group of its own beyond any group
+        // kill (#3017).
+        if let Some(data) = &self.data {
+            let killed = root_processes::stop_named(data, OWNER_PATIENCE);
+            if !killed.is_empty() {
+                eprintln!("bun fixture: SIGKILLed {killed:?}, which ignored SIGTERM");
+            }
+        }
+    }
+}
+
+impl BunProcess {
+    /// SIGTERM Bun and wait for it to stop its workloads and exit, then
+    /// SIGKILL it if it hasn't.
+    fn stop(&mut self) {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }

@@ -15112,3 +15112,86 @@ names the one copy. Tests that spawn `bun` or
 before their own deadline. No deadline changed, and the same thirteen tests
 passed all eight rounds we ran under the same conditions. The PR lists every
 test the audit found and what happened to each.
+
+### What a test starts, it stops
+
+In December 2026 a clean-up of a developer's laptop found three test
+processes whose parent was PID 1, and two test apps they'd started, still
+running up to two days after their test runs
+([#3017](https://github.com/reliaburger/reliaburger/issues/3017)). One of
+them ignored SIGTERM and took `kill -9`. Nobody had written down their
+command lines, so we had to work out which tests could leave them.
+
+The answer starts with a design decision from Chapter 1. Every process
+workload runs under a `bun __process-owner`, which Bun double-forks so that
+init becomes its parent. The owner outlives Bun on purpose: a Bun that
+crashes or upgrades comes back and adopts the workload instead of
+restarting it. Only Bun's own shutdown, on SIGTERM, tells the owners to
+stop. So a test that kills Bun with SIGKILL, or a Bun that crashes, leaves
+owners and workloads that nothing will ever stop. Both lead process groups
+of their own, so they're out of reach of nextest too: when a test runs past
+its `slow-timeout`, nextest kills the test's process group, and its leak
+check only notices a child that still holds the test's stdout or stderr.
+The owners write to their own files.
+
+`BunProcess`, the fixture that runs a real Bun, had a `Drop` that sent
+SIGTERM and waited. If Bun had already exited, it returned at once, and a
+test that had killed Bun on purpose left its owners behind. A one-line
+reproduction shows it: deploy a test app, `bun.child.kill()`, drop the
+fixture, and the app is still serving. Now the `Drop` finishes with
+`root_processes::stop_named` on the config's data directory. It finds
+every process whose command line names that directory, which an owner's
+`--directory` argument does, and sends each one SIGTERM. The order matters
+here. An owner's SIGTERM handler kills its workload's whole process group
+and retires; a SIGKILL of the owner would leave the workload running with
+nobody to stop it, because it leads a group of its own. Only what is still
+there after ten seconds gets SIGKILL, together with each owner's workload
+group, which the function noted while the owner was still its parent.
+
+The tests that run owners inside the test process (stop hooks, paused
+workloads, owned commands) had the same hole: a test that failed before it
+stopped its workload left it running. They now take their directory from
+`root_processes::tempdir()`, an `OwnedTempDir`:
+
+```rust
+pub struct OwnedTempDir {
+    directory: tempfile::TempDir,
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let killed = stop_named(self.directory.path(), PATIENCE);
+        // ...
+    }
+}
+```
+
+Rust runs a struct's own `drop` first and then drops its fields, so the
+processes stop before the `TempDir` field removes the directory they were
+using. And because `Drop` runs while a failed assertion's panic unwinds, a
+failing test cleans up exactly as a passing one does.
+
+A `Drop` can't help a test that is killed, though, and that's the case
+nextest's timeout produces. So `make test` ends with
+`scripts/ci/leftover_processes.py`. It lists every process still running a
+binary from the run's cargo target directory that started after the run
+began, gives them ten seconds to finish on their own, then names them, stops
+them and fails the target. Every agent on the host builds into a target
+directory of its own, so the check can't touch anyone else's run.
+
+The SIGTERM that was ignored has several candidates, and we couldn't tell
+which one it was. A workload that Smoker's `pause` fault stopped with
+SIGSTOP doesn't act on SIGTERM until it runs again, and only SIGKILL
+reaches it; the paused-workload tests make exactly that. Several tests run
+workloads that `trap '' TERM` on purpose, to test the kill that follows a
+grace. And Bun itself had a gap. Tokio installs its SIGTERM handler for good,
+so after the first SIGTERM every later one is swallowed. After the agent
+stopped, `main` dropped the runtime, and dropping a tokio `Runtime` waits
+for every `spawn_blocking` closure to return, however long that takes. One
+wedged closure, a read that never ends or a disk that stopped answering,
+would have kept a Bun that had said `shutdown complete` running for good.
+`main` now calls `runtime_threads::shut_down`, which uses tokio's
+`Runtime::shutdown_timeout` with ten seconds of patience and logs when it
+had to leave work behind. Unlike `drop`, which every type has,
+`shutdown_timeout` takes the runtime by value (`self`, not `&self`), so the
+compiler guarantees nothing touches the runtime after it.

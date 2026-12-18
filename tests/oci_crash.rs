@@ -13,9 +13,9 @@ use reliaburger::relish::client::BunClient;
 mod bun_process;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dir;
-#[path = "support/root_processes.rs"]
-mod root_processes;
+// `bun_process` includes `root_processes.rs` itself (#3017).
 use bun_process::PortBlockReservation;
+use bun_process::root_processes;
 
 /// Whether recovery left `state`'s instance retired. Once it has, the agent
 /// may already have asked the runtime to forget the instance (#738), which

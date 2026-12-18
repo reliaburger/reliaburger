@@ -948,8 +948,16 @@ fn main() -> anyhow::Result<()> {
     let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
     let result = runtime.block_on(run_agent(cli));
-    // The tasks the runtime stops on its way down may still print.
-    drop(runtime);
+    // Bounded: a wedged blocking task mustn't keep a Bun that has taken
+    // SIGTERM running for good (#3017). The tasks the runtime stops on its
+    // way down may still print.
+    let patience = reliaburger::bun::runtime_threads::SHUTDOWN_PATIENCE;
+    if reliaburger::bun::runtime_threads::shut_down(runtime, patience) {
+        reliaburger::diag!(
+            "bun: blocking work was still running {patience:?} after the agent stopped; \
+             exiting without it"
+        );
+    }
     reliaburger::diag::flush(reliaburger::diag::FLUSH_PATIENCE);
     result
 }

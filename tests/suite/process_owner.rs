@@ -50,7 +50,7 @@ fn owner_record(
 }
 
 struct Owner {
-    directory: tempfile::TempDir,
+    directory: crate::root_processes::OwnedTempDir,
     nonce: String,
     socket: PathBuf,
     child: Child,
@@ -64,7 +64,7 @@ impl Owner {
     /// Start an owner whose launch spec asks for `oom_score_adj`, as Bun's
     /// generated workload specs do.
     fn start_with_oom_score(script: &str, oom_score_adj: Option<i32>) -> Self {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = crate::root_processes::tempdir_in("/tmp");
         let nonce = generation();
         let mut spec = owner_record(
             &nonce,
@@ -241,7 +241,7 @@ fn owner_persists_observed_exit_without_an_agent_adoption_record() {
 
 #[test]
 fn owner_retires_children_after_the_foreground_parent_exits() {
-    let marker = tempfile::tempdir_in("/tmp").unwrap();
+    let marker = crate::root_processes::tempdir_in("/tmp");
     let path = marker.path().join("child.pid");
     let release = marker.path().join("exit-parent");
     let mut owner = Owner::start(&format!(
@@ -272,7 +272,7 @@ fn owner_retires_children_after_the_foreground_parent_exits() {
 /// The workload's own OOM score, as the kernel reports it once user code runs.
 #[cfg(target_os = "linux")]
 fn workload_oom_score(oom_score_adj: Option<i32>) -> i32 {
-    let marker = tempfile::tempdir_in("/tmp").unwrap();
+    let marker = crate::root_processes::tempdir_in("/tmp");
     let path = marker.path().join("score");
     let mut owner = Owner::start_with_oom_score(
         &format!("cat /proc/self/oom_score_adj > '{}'", path.display()),
@@ -344,7 +344,7 @@ fn wrong_generation_cannot_signal_a_live_owner() {
 
 #[test]
 fn execution_gate_refuses_eof_before_activation() {
-    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let directory = crate::root_processes::tempdir_in("/tmp");
     let marker = directory.path().join("ran");
     let spec = owner_record(
         &generation(),
@@ -445,7 +445,7 @@ fn execution_gate_requires_its_exact_durable_identity() {
         serde_json::json!({"state": "prepared"}),
         serde_json::json!({"state": "running", "pid": 0}),
     ] {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = crate::root_processes::tempdir_in("/tmp");
         let marker = directory.path().join("ran");
         std::fs::write(
             directory.path().join("owner.json"),
@@ -519,7 +519,7 @@ fn zombie_children(parent: u32) -> usize {
 
 #[test]
 fn owner_reaps_orphaned_descendants_while_the_workload_runs() {
-    let marker = tempfile::tempdir_in("/tmp").unwrap();
+    let marker = crate::root_processes::tempdir_in("/tmp");
     let release = marker.path().join("exit-parent");
     // Each subshell backgrounds a short sleep and exits at once, so the sleep
     // is orphaned to the subreaper owner, the way a double-forking daemon is.

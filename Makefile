@@ -54,8 +54,17 @@ build: ## Compile all crates (debug)
 release: ## Compile all crates (optimised release)
 	$(CARGO) build --release
 
-test: warm-executables ## Run the portable suite with nextest (ignored suites are separate)
-	$(NEXTEST)
+# A process a test started that outlives the run, such as a detached process
+# owner whose test was killed before its fixture's `Drop`, holds ports, files
+# and CPU for days (#3017). Nextest's leak check sees only a test's own
+# stdout and stderr. After the suite, leftover_processes.py names and stops
+# any process from this target directory that started during the run, and
+# fails the target if there was one.
+LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-started" --under "$(TARGET_DIR)"
+test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that no test process outlived it
+	date +%s > "$(TARGET_DIR)/test-run-started"
+	$(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 # `cargo test --no-run` builds the binaries exactly as the suite does. A plain
 # `cargo build --bins` leaves out the dev-dependencies' features, so nextest
