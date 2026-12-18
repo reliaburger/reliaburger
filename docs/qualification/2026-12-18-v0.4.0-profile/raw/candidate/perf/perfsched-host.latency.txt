@@ -1,0 +1,47 @@
+
+ -------------------------------------------------------------------------------------------------------------------------------------------
+  Task                  |   Runtime ms  | Switches | Avg delay ms    | Max delay ms    | Max delay start           | Max delay end          |
+ -------------------------------------------------------------------------------------------------------------------------------------------
+  helper:(32)           |   2950.186 ms |   389129 | avg:   0.112 ms | max:   6.026 ms | max start:   214.394270 s | max end:   214.400295 s
+  busybox:(80373)       |   6227.205 ms |   106500 | avg:   0.141 ms | max:   5.778 ms | max start:   214.758328 s | max end:   214.764106 s
+  tokio-rt-worker:(7)   |   2535.509 ms |    94740 | avg:   0.046 ms | max:   2.456 ms | max start:   215.389627 s | max end:   215.392083 s
+  tokio-blocking:(60)   |     35.612 ms |      838 | avg:   0.033 ms | max:   2.261 ms | max start:   217.896009 s | max end:   217.898270 s
+  ksoftirqd/3:36        |     46.471 ms |     1171 | avg:   0.012 ms | max:   2.004 ms | max start:   213.695645 s | max end:   213.697649 s
+  lima-guestagent:(5)   |      3.414 ms |      111 | avg:   0.083 ms | max:   1.354 ms | max start:   216.993143 s | max end:   216.994498 s
+  containerd:(4)        |      2.651 ms |      158 | avg:   0.028 ms | max:   0.816 ms | max start:   217.386732 s | max end:   217.387548 s
+  exe:(28)              |      3.372 ms |      214 | avg:   0.020 ms | max:   0.735 ms | max start:   215.846451 s | max end:   215.847186 s
+  kworker/u8:0-wr:11    |      0.557 ms |       52 | avg:   0.031 ms | max:   0.659 ms | max start:   214.490856 s | max end:   214.491515 s
+  kworker/1:3-eve:562   |     29.272 ms |    12048 | avg:   0.006 ms | max:   0.622 ms | max start:   217.415070 s | max end:   217.415691 s
+  ksoftirqd/1:24        |     77.579 ms |     1205 | avg:   0.010 ms | max:   0.620 ms | max start:   217.415074 s | max end:   217.415695 s
+  ksoftirqd/0:16        |     83.070 ms |     1195 | avg:   0.009 ms | max:   0.598 ms | max start:   214.962784 s | max end:   214.963382 s
+  rcu_preempt:17        |      7.029 ms |     2335 | avg:   0.011 ms | max:   0.577 ms | max start:   217.387038 s | max end:   217.387615 s
+  kworker/2:3-eve:727   |     28.018 ms |    12177 | avg:   0.005 ms | max:   0.573 ms | max start:   216.929165 s | max end:   216.929738 s
+  kworker/0:3-eve:167   |     31.538 ms |    13104 | avg:   0.006 ms | max:   0.523 ms | max start:   218.397615 s | max end:   218.398138 s
+  kworker/3:0-eve:37    |     17.737 ms |     6830 | avg:   0.007 ms | max:   0.498 ms | max start:   216.708973 s | max end:   216.709471 s
+  loop-watchdog:1878    |      0.457 ms |       50 | avg:   0.043 ms | max:   0.447 ms | max start:   213.801147 s | max end:   213.801594 s
+  rootlesskit:(3)       |      0.247 ms |       12 | avg:   0.050 ms | max:   0.434 ms | max start:   214.419820 s | max end:   214.420254 s
+  sleep:2270288         |      0.389 ms |       10 | avg:   0.062 ms | max:   0.430 ms | max start:   218.696857 s | max end:   218.697286 s
+  jbd2/vda1-8:230       |      3.351 ms |      255 | avg:   0.017 ms | max:   0.422 ms | max start:   218.002553 s | max end:   218.002975 s
+  ksoftirqd/2:30        |     70.926 ms |     1202 | avg:   0.008 ms | max:   0.399 ms | max start:   218.671182 s | max end:   218.671581 s
+  vmstat:1894606        |      0.380 ms |        5 | avg:   0.098 ms | max:   0.339 ms | max start:   215.580583 s | max end:   215.580923 s
+  kworker/u8:4-ev:359   |      0.802 ms |       88 | avg:   0.027 ms | max:   0.298 ms | max start:   216.590777 s | max end:   216.591076 s
+  kworker/u8:2-ev:66    |      2.348 ms |       95 | avg:   0.022 ms | max:   0.287 ms | max start:   217.899169 s | max end:   217.899457 s
+  kcompactd0:46         |      0.254 ms |       10 | avg:   0.043 ms | max:   0.152 ms | max start:   217.778090 s | max end:   217.778242 s
+  rb-relish:1894607     |      2.922 ms |       76 | avg:   0.013 ms | max:   0.142 ms | max start:   218.413734 s | max end:   218.413876 s
+  perf:(2)              |     57.045 ms |       32 | avg:   0.025 ms | max:   0.134 ms | max start:   216.817535 s | max end:   216.817670 s
+  kworker/0:1H-kb:140   |      1.232 ms |      221 | avg:   0.002 ms | max:   0.100 ms | max start:   214.490224 s | max end:   214.490323 s
+  gmain:(2)             |      0.036 ms |        2 | avg:   0.033 ms | max:   0.060 ms | max start:   215.997883 s | max end:   215.997942 s
+  in:imklog:812         |      0.015 ms |        1 | avg:   0.057 ms | max:   0.057 ms | max start:   213.828470 s | max end:   213.828527 s
+  systemd-journal:303   |      0.083 ms |        3 | avg:   0.020 ms | max:   0.034 ms | max start:   213.828516 s | max end:   213.828549 s
+  migration/3:35        |     20.684 ms |     5637 | avg:   0.001 ms | max:   0.016 ms | max start:   217.582534 s | max end:   217.582550 s
+  kworker/1:1H-kb:127   |      0.171 ms |       30 | avg:   0.002 ms | max:   0.013 ms | max start:   213.976657 s | max end:   213.976670 s
+  migration/2:29        |     28.577 ms |     7805 | avg:   0.001 ms | max:   0.011 ms | max start:   217.893086 s | max end:   217.893097 s
+  migration/0:18        |     28.289 ms |     7771 | avg:   0.001 ms | max:   0.008 ms | max start:   214.908759 s | max end:   214.908767 s
+  migration/1:23        |     29.830 ms |     8026 | avg:   0.001 ms | max:   0.008 ms | max start:   215.736871 s | max end:   215.736879 s
+  multipathd:(2)        |      0.147 ms |       10 | avg:   0.005 ms | max:   0.007 ms | max start:   213.828253 s | max end:   213.828260 s
+  kworker/3:1H-kb:61    |      0.066 ms |        8 | avg:   0.002 ms | max:   0.003 ms | max start:   215.383398 s | max end:   215.383401 s
+  kworker/2:1H-kb:69    |      0.090 ms |       12 | avg:   0.002 ms | max:   0.003 ms | max start:   217.385882 s | max end:   217.385885 s
+ -----------------------------------------------------------------------------------------------------------------
+  TOTAL:                |  12327.560 ms |   673168 |
+ ---------------------------------------------------
+
