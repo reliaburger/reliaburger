@@ -1059,7 +1059,7 @@ async fn a_start_whose_port_was_taken_retries_on_fresh_ports() {
     let pebble = Pebble::start_with_ports(
         &bin,
         PebbleOptions {
-            http_port: pebble::free_port(),
+            http_port: bun_process::reserve_port_block(1),
             validity: Duration::from_secs(3600),
         },
         || {
