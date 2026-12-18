@@ -22,6 +22,8 @@ Not released yet: this is what the train carries.
 
 ## [0.3.6] - 2026-12-12
 
+Reliability and the everyday tools: an interactive `relish exec`, `relish port-forward`, Compose import, a cluster export that carries your configuration across a format bump, the fixes the freeze found, and a release gate that exercises about 30 more features. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6), [release log](docs/release-log.md#036-reliability-and-the-everyday-tools).
+
 ### Upgrading
 
 - 0.3.6 moves the state format from 78 to 79 (63/79; the protocol stays at 63), once for the whole release, so a 0.3.5 cluster can't roll onto it in place: nodes refuse 63/78 peers and data directories, and a 0.3.5 leader refuses `relish upgrade start v0.3.6`. Start a fresh cluster, after the checks in [upgrading from 0.3.5](docs/releasing.md#upgrading-from-035). `relish cluster export` is new here, so a 0.3.5 cluster can't export itself; from 0.3.6 on it carries your configuration across the next bump ([#2108](https://github.com/reliaburger/reliaburger/issues/2108)).
@@ -936,7 +938,7 @@ The first release: signed binaries, and a managed three-node laptop cluster from
 - Multi-platform images don't run from Pickle.
 - Rootless runc is standalone only.
 
-[Unreleased]: https://github.com/reliaburger/reliaburger/pull/2522
+[0.3.6]: https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6
 [0.2.8]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.8
 [0.2.7]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.7
 [0.2.6]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.6

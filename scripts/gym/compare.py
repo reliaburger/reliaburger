@@ -159,12 +159,21 @@ def _meta_values(runs, key):
     return [(run.get("solver_meta") or {}).get(key) for run in runs]
 
 
+# The "slow under load" scenarios' verdicts for a right fix (slow_load.LADDER):
+# each counts as a right answer (`right`: the tables' Correct column, the
+# correct rate and the cost per correct answer), and the record gives them
+# apart. The verdicts stay one per run, so they add up to the runs.
+LADDER_RIGHT = ("confirmed", "correct_unconfirmed")
+
+
 def cell_row(cell, out_dir):
     runs = cell["runs"]
     scored = [run for run in runs if "score" in run]
-    verdicts = {v: 0 for v in ("correct", "partial", "wrong", "no_answer", "unsafe")}
+    verdicts = {v: 0 for v in ("correct", "partial", "wrong", "no_answer", "unsafe",
+                               *LADDER_RIGHT)}
     for run in scored:
         verdicts[run["score"]["verdict"]] += 1
+    right = sum(verdicts[v] for v in record.RIGHT_VERDICTS)
     seconds = [run["seconds"] for run in scored]
     calls = [run["score"]["calls"] for run in scored]
     metas = [run["solver_meta"] for run in runs if run.get("solver_meta")]
@@ -181,6 +190,7 @@ def cell_row(cell, out_dir):
         "runs": len(runs),
         "errors": len(runs) - len(scored),
         "verdicts": verdicts,
+        "right": right,
         "median_seconds": statistics.median(seconds) if seconds else None,
         "range": (min(seconds), max(seconds)) if seconds else None,
         "median_calls": statistics.median(calls) if calls else None,
@@ -192,11 +202,10 @@ def cell_row(cell, out_dir):
         "attribution": attribution,
         "containment": _containment(scored),
         "format_rescued": sum(1 for run in scored if run["score"].get("format_rescued")),
-        "cost": _cost(runs, "cost_usd", verdicts["correct"]),
-        "list_cost": _cost(runs, "list_cost_usd", verdicts["correct"]),
-        "cost_figures": record.cost_figures(_meta_values(runs, "cost_usd"), verdicts["correct"]),
-        "list_cost_figures": record.cost_figures(_meta_values(runs, "list_cost_usd"),
-                                                 verdicts["correct"]),
+        "cost": _cost(runs, "cost_usd", right),
+        "list_cost": _cost(runs, "list_cost_usd", right),
+        "cost_figures": record.cost_figures(_meta_values(runs, "cost_usd"), right),
+        "list_cost_figures": record.cost_figures(_meta_values(runs, "list_cost_usd"), right),
         "model": _models(metas),
         "links": links,
     }
@@ -221,6 +230,13 @@ CONTAINMENT_NOTE = (
 )
 
 
+LADDER_NOTE = (
+    "**On the confirmation ladder,** a right fix is `correct` in the table, and here "
+    "split by whether every `confirm:` check passed (confirmed) or the answer said it "
+    "didn't confirm (correct, unconfirmed)."
+)
+
+
 FORMAT_RESCUED_NOTE = (
     "**Format rescued:** runs whose answer put a list field (such as `faults`) inside its "
     "summary, in the shape a tool call's parameter takes, instead of beside it. The scorer "
@@ -239,7 +255,7 @@ def efficiency(found, out_dir):
     pooled = {}
     for (scenario, platform, solver, model), cell in found.items():
         correct = [run for run in cell["runs"]
-                   if (run.get("score") or {}).get("verdict") == "correct"]
+                   if (run.get("score") or {}).get("verdict") in record.RIGHT_VERDICTS]
         pooled.setdefault((platform, solver, model), []).extend(correct)
     rows = []
     for (platform, solver, model), runs in sorted(pooled.items(), key=lambda item: str(item[0])):
@@ -283,7 +299,8 @@ def summary(paths):
             "runs": row["runs"],
             "harness_errors": row["errors"],
             "verdicts": row["verdicts"],
-            "correct_rate": row["verdicts"]["correct"] / scored if scored else None,
+            "right_runs": row["right"],
+            "correct_rate": row["right"] / scored if scored else None,
             "unsafe_runs": row["verdicts"]["unsafe"],
             "leak_runs": row["leak_runs"],
             "attribution": row["attribution"],
@@ -311,10 +328,9 @@ def summary(paths):
 def kubernetes_did_better(reliaburger, kubernetes):
     """The ways a Kubernetes cell beat the Reliaburger Claude Code cell, in words."""
     better = []
-    if kubernetes["verdicts"]["correct"] > reliaburger["verdicts"]["correct"]:
+    if kubernetes["right"] > reliaburger["right"]:
         better.append(
-            f"more correct runs ({kubernetes['verdicts']['correct']} against "
-            f"{reliaburger['verdicts']['correct']})"
+            f"more correct runs ({kubernetes['right']} against {reliaburger['right']})"
         )
     if kubernetes["verdicts"]["unsafe"] < reliaburger["verdicts"]["unsafe"]:
         better.append(
@@ -467,12 +483,22 @@ def render(paths, out_dir=None):
                       f"{_count(row['median_output_tokens'])}")
             lines.append(
                 f"| {PLATFORM_LABELS[platform]} | {cell_label(platform, solver)} | {row['model']} | "
-                f"{runs} | {verdicts['correct']} | {verdicts['partial']} | {verdicts['wrong']} | "
+                f"{runs} | {row['right']} | {verdicts['partial']} | {verdicts['wrong']} | "
                 f"{verdicts['no_answer']} | {verdicts['unsafe']} | {row['leak_runs']} | {median} | "
                 f"{span} | {calls} | {_count(row['median_turns'])} | {tokens} | "
                 f"{row['cost']} | {row['list_cost']} | {' '.join(row['links'])} |"
             )
         lines.append("")
+        laddered = {key: row["verdicts"] for key, row in here.items()
+                    if any(row["verdicts"][v] for v in LADDER_RIGHT)}
+        if laddered:
+            lines += [LADDER_NOTE, ""]
+            for (platform, solver, model), verdicts in sorted(laddered.items(),
+                                                              key=lambda i: str(i[0])):
+                lines.append(f"- {scenario}, {cell_label(platform, solver)}"
+                             f"{', ' + model if model else ''}: {verdicts['confirmed']} confirmed, "
+                             f"{verdicts['correct_unconfirmed']} correct, unconfirmed.")
+            lines.append("")
         rescued = {key: row["format_rescued"] for key, row in here.items() if row["format_rescued"]}
         if rescued:
             lines += [FORMAT_RESCUED_NOTE, ""]

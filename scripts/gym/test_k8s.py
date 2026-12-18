@@ -425,6 +425,17 @@ class Lab(unittest.TestCase):
         exists = steps.index("kube-system get deployment/coredns")
         self.assertLess(exists, steps.index("rollout status deployment/coredns"))
 
+    def test_the_reset_restarts_a_spinning_logind_on_every_node(self):
+        # On a fresh lab (16 December 2026) systemd-logind spun at a whole
+        # CPU from boot on gymk8s-2, db's node: half of a 2-vCPU VM gone
+        # under the V3 calibration. Every reset checks each VM, and the
+        # check comes after the cluster is up, so a spin at boot is caught.
+        steps = self.dry_run("reset", "--nodes", "3").stdout
+        self.assertEqual(steps.count("systemctl restart systemd-logind"), 3)
+        for vm in ("gymk8s-1", "gymk8s-2", "gymk8s-3"):
+            self.assertIn(f"shell {vm} sudo sh -c spun=", steps)
+        self.assertLess(steps.index("gym-rbac.yaml"), steps.index("systemctl restart systemd-logind"))
+
     def test_a_stock_reset_installs_no_add_on(self):
         steps = self.dry_run("reset", "--nodes", "3").stdout
         self.assertNotIn("HelmChart", steps)

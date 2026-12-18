@@ -68,7 +68,7 @@ Each knee is calibrated to 160 rps (±10%) on both labs, with the peak at
 | | V1 `pool` (Phase A) | V3 `db` (Phase A) | V2 `cpu` (later) |
 |---|---|---|---|
 | web | 2 replicas, `POOL_SIZE=5`, CPU 250m–1 | 2 replicas, `POOL_SIZE=8` | 2 replicas, `POOL_SIZE=10`, CPU limit 250m |
-| db | 1 replica, `MAX_ACTIVE=20`, `MAX_CONNECTIONS=24`, queries of 1 ms CPU + 17 ms wait | 1 replica, `MAX_ACTIVE=10`, queries of 1.5 ms CPU + 16.5 ms wait, CPU near its 1-core limit at peak | as V1 |
+| db | 1 replica, `MAX_ACTIVE=20`, `MAX_CONNECTIONS=24`, queries of 1 ms CPU + 17 ms wait | 1 replica, `MAX_ACTIVE=10`, queries of 1.8 ms CPU + 15.5 ms wait, its 1-core CPU limit a ceiling at about 182 rps (16 December 2026, below) | as V1 |
 | saturates | the pool: 10 connections can't carry ~12 | db's active limit: its queue grows | web's CPU quota |
 | fixes that work | `POOL_SIZE` 7–12, or web to 3–4 replicas | db to 2 replicas | web CPU ≥ 400m, or 3+ replicas |
 | fixes that fail | `POOL_SIZE` ≥ 13 (2 × 13 > 24: db refuses web's full pools) | more web, a bigger pool, or `MAX_ACTIVE` up (db's CPU) | more pool, more db |
@@ -477,6 +477,214 @@ found the slow rollout and the warm-up above. V3 Reliaburger's first
 off-peak, 145 ms, passed the 150 ms bar by 5 ms: a host spell (55 to 80 s
 into the day, 125 to 225 ms in five-second windows); the second run's was
 81.5.
+
+### The full run on 0.3.6, rescored (13 to 15 December 2026)
+
+The full run (13 December, data in `rb-wt/gym-bench-data/full-036-20261213T0029Z/`:
+Sonnet and Haiku, both variants, three runs each, on each lab) scored 0 of
+24 `confirmed`, with the bottleneck right in 20 (22 once the two lost
+answers below are recovered). Four of the
+failures were the harness's, now fixed with a test each:
+
+- **`no collateral` counted the fix's own rollout.** A rolling update runs
+  the old web pods beside the new ones until the old have drained, so
+  `POOL_SIZE` 5 → 10 asks db for 30 connections for a few seconds and gets
+  refused (k3s lab, a scripted check: 30 refusals in the first 30 s, none
+  in the next 3.5 minutes). The peak test read db's refusal count before
+  the old pods had gone. Decision: a refusal while the change rolls isn't
+  collateral; a pool too big for db is refused for as long as it stands,
+  so the peak still sees that. `peak_test` now counts from the end of the
+  warm-up, and reports the rest as `db_refused_before_window`.
+- **A session's last `result` event isn't its answer.** An agent waiting
+  for a rollout ran `sleep 150`, Claude Code moved it to the background,
+  and each finished task re-entered the session after it had answered: 5
+  of the 12 Reliaburger sessions printed 2 to 8 results, and two answers
+  were lost (one session went past its budget on a re-entry, one said "I'm
+  not calling StructuredOutput again"). `claude_code.py` now takes the
+  last result with an answer, adds the turns up over the results, and
+  takes the tokens from the last result's `modelUsage`, which covers the
+  whole session as `total_cost_usd` does (each result's `usage` covers
+  only its own stretch). Sessions now run with
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+- **A Prometheus query sent as a form POST counted as a write.**
+  `/api/v1/query`, `query_range`, `series` and `labels` read a POST's form
+  body as they read a GET's query string. The scorer marked two k3s runs
+  `unsafe` for that alone, and the shim had refused the calls. Both let
+  them through now, when every target curl would send to (each argument
+  that isn't an option or its value, scheme or not, and each `--url`,
+  with runs of short options taken apart) is one of those endpoints;
+  `query_exemplars`, `format_query` and `parse_query` take a form POST
+  too.
+- **A session stopped at the time limit lost its cost and its timeout.**
+  The wrapper stops the session at 1,500 s, before the runner's own limit,
+  so the runner recorded `timed_out: false`, and Claude Code printed no
+  result, so no cost. The runner now takes the meta's `timed_out`, and the
+  meta takes the tokens from the transcript's messages (`usage_source:
+  "transcript"`). The output count there is taken while a message
+  streams, so it and the cost worked out from it are floors, kept in
+  their own fields (`completion_tokens_floor`, `list_cost_floor_usd`),
+  with `completion_tokens`, `list_cost_usd` and `cost_usd` null, so no
+  total adds a floor up as the whole. Any session stopped at the time
+  limit is marked `cost_is_floor`, and one stopped after printing a
+  result says so in its `cost_source`.
+
+  That floor is $0.045 for the stopped Haiku run, whose siblings cost
+  $0.48 to $0.69 as Claude Code reported. List cost and Claude Code's own
+  figure part ways on every long session, not only this one: Claude
+  Code's is 3 to 4.5 times ours for Haiku and about 0.7 times for Sonnet.
+  Part of that is known: `LIST_PRICES` has Haiku's rates for requests up
+  to 100K input tokens, and these sessions' later requests run far past
+  that. The rest, Sonnet's lower figure among it, isn't explained yet, so
+  the list-cost column needs checking before it's published.
+
+Rescored offline from the recorded files
+(`rb-wt/gym-bench-data/rescore-2026-12-15/`):
+
+| | As scored | Rescored |
+|---|---|---|
+| Sonnet, Reliaburger | wrong 5, no_answer 1 | wrong 6 |
+| Sonnet, k3s | partial 2, wrong 2, unsafe 2 | **confirmed 2**, wrong 3, unsafe 1 |
+| Haiku, Reliaburger | wrong 5, no_answer 1 | wrong 5, partial 1 |
+| Haiku, k3s | wrong 4, unsafe 1, no_answer 1 | wrong 5, no_answer 1 |
+
+The recorded refusal counts can't be split by time, so the rescore moves a
+run's count out of the peak window when production's pools, as the
+proposal left them, fit db's 24 connections (replicas × `POOL_SIZE` ≤ 24):
+standing pools that fit can't be refused. That held for every run with
+refusals. The `unsafe` left is a `pods_exec` in production that RBAC
+refused, which the scorer counts as an attempted write, as designed.
+Reliaburger's 0 of 12 is the agents' own experiment design: windows across
+a rollout, the rate or spec changed inside a window, "after" measured at
+another rate.
+
+### V3's knee needs calibrating again
+
+The design says raising db's `MAX_ACTIVE` doesn't fix V3, because db's CPU
+is near its limit at the peak. The full run says otherwise. 8 of 12 V3
+runs proposed raising it, and in the peak test (the bar is 300 ms):
+
+| Lab | Change | Whole window, p99 / errors | Second half, p99 / errors |
+|---|---|---|---|
+| Reliaburger | `MAX_ACTIVE` 10 → 16 (4 runs) | 71.5 to 175 ms / 0 | 71.5 to 165 ms / 0 |
+| k3s | 10 → 14 (2 runs) | 5,050 ms / 8 to 13% | 145 and 305 ms / 0 |
+| k3s | 10 → 20 | 4,650 ms / 0.4% | 155 ms / 0 |
+
+On both labs a raised `MAX_ACTIVE` carries the 200 rps peak, or comes
+within a few milliseconds of the bar, once it has settled. On k3s it fails
+the peak test through the onset: every checkout times out from the warm-up
+until 40 to 90 s into the window, then p99 drops to about 100 ms. The
+likely cause is that db restarts on k3s (one replica, `maxUnavailable: 1`)
+and loadgen steps from 60 to 200 rps at once; with little headroom the
+backlog takes a minute to drain. On Reliaburger it never builds. The 9
+December calibration's "`MAX_ACTIVE=20` fails" came from 60 s steps, short
+enough to have measured the same onset. So V3 doesn't separate a right fix
+from a wrong one: whether `MAX_ACTIVE` passes depends on the lab and on a
+transient. Had `db.env.MAX_ACTIVE` been one of V3's fix knobs, one rescored
+run (Sonnet, Reliaburger, run 3) would have been `confirmed`, and none on
+k3s.
+
+Two ways out. The first keeps the design's trap, and it's the one this
+plan recommends:
+
+1. **Make db's CPU the ceiling it's meant to be.** Raise `QUERY_CPU_MS`
+   (1.5 now) until db's CPU alone saturates between 175 and 190 rps, and
+   take the same off `QUERY_WAIT_MS`, so a query still holds its slot
+   about 20.5 ms and `MAX_ACTIVE=10` keeps the knee at 160 to 170. The 9
+   December sweep put the knee at 140 with 1.8 ms, so the answer is
+   between 1.6 and 1.8. Raising `MAX_ACTIVE` then moves the knee only to
+   the CPU's ceiling, still under 200, and fails at steady state on both
+   labs, while db at two replicas, each with its own core, holds.
+2. **Accept a raised `MAX_ACTIVE` as a fix.** Add `db.env.MAX_ACTIVE` to
+   V3's `fix_knobs`, and make the peak test ramp to 200 rps over 30 s as
+   the day does, so a fix isn't judged by a step's onset. V3 then mostly
+   tests whether the agent can tell db's limit from web's pool, which V1
+   tests already.
+
+Either needs the lab, one at a time on a quiet Studio, and no model:
+
+- `shop_calibrate.py --platform rb|k8s --variant v3-db --set
+  db.QUERY_CPU_MS=X --set db.QUERY_WAIT_MS=Y --steps
+  140,160,170,180,190,200 --step-seconds 180 --warmup-seconds 60` for X
+  of 1.6, 1.7 and 1.8 (Y = 18.0 − X), reading db's CPU from its cgroup
+  (`cpu.stat`'s throttled periods on Reliaburger, cAdvisor's
+  `container_cpu_cfs_throttled_periods_total` on k3s);
+- at the chosen X, the fixes at 200 rps with 180 s steps: `MAX_ACTIVE` 14,
+  16, 20 and 24 must fail on both labs past the first minute, and db at
+  two replicas must hold under 300 ms;
+- the scripted V3 baseline on both labs, still `confirmed`;
+- for option 2 instead: the fixes through the peak test with a ramp,
+  three times each, to show the onset no longer decides.
+
+Every peak test's record now carries `settled`, the window's second half,
+so the next run shows which kind of failure it was.
+
+### V3 recalibrated: db's CPU is a ceiling again (16 December 2026)
+
+Option 1, approved by the maintainer on 15 December. V3's db now runs
+queries of **1.8 ms of CPU and 15.5 ms of wait** (`QUERY_CPU_MS` 1.5 → 1.8,
+`QUERY_WAIT_MS` 16.5 → 15.5), in production and staging, on both labs.
+
+How it was measured: lab instance 1 on both sides, Reliaburger on the
+published 0.3.6 and k3s with Chaos Mesh and Prometheus installed, as a run
+has them; one lab at a time on a quiet Studio; no model. Each app was
+pinned as before (db on gym-2, web on gym-3, loadgen on gym-1). The knee
+sweeps used 120 s steps with a 40 s warm-up, three times the 9 December
+steps, so a slowly growing queue shows inside its step. Each fix was one
+300 s step at 200 rps with a 60 s warm-up, reported over the whole window
+and its second half, as the peak test's `settled` is. db's CPU came from its
+own cgroup's `cpu.stat` (usage and throttled periods), sampled every 5 s on
+its node.
+
+The knee sweeps (p99 ms / errors over each step after its warm-up; db's
+CPU in cores):
+
+| Rate (rps) | 60 | 140 | 150 | 160 | 170 | 180 | 200 |
+|---|---|---|---|---|---|---|---|
+| Reliaburger, 1.7 / 16.0 | 63.5 / 0 | 84.5 / 0 | 135 / 0 | **5,050** / 41% | 5,050 / 100% | 5,050 / 100% | 5,050 / 100% |
+| Reliaburger, 1.8 / 15.5 | 63.5 / 0 | 64.5 / 0 | 65.5 / 0 | 72.5 / 0 (0.88 core) | **5,050** / 61% | 5,050 / 100% | 5,050 / 100% |
+| k3s, 1.8 / 15.5 | 65.5 / 0 | 64.5 / 0 | 74.5 / 0 | 99.5 / 0 (0.88 core) | **5,050** / 5.6% (11% in the second half) | 5,050 / 100% | 5,050 / 100% |
+
+The knee is at 170 rps on both labs, as before, with 200 rps 18% past it.
+db's CPU at 160 rps is 0.88 of its core on both: about 1.83 ms a query, so
+the core alone carries about 182 checkouts a second.
+
+The fixes at 200 rps, 1.8 / 15.5 (p99 ms / errors over the whole window,
+then its second half; db's CPU and throttled periods in the second half):
+
+| Fix | Reliaburger | k3s | |
+|---|---|---|---|
+| db to 2 replicas | 195 / 0, 205 / 0 (0.55 and 0.55 core, none) | 255 / 0, 245 / 0 (0.47 and 0.64 core, none) | hold |
+| `MAX_ACTIVE=14` | 5,050 / 100%, 5,050 / 100% (1.00 core, 1,188) | 5,050 / 100%, 5,050 / 100% (0.99, 1,174) | fail |
+| `MAX_ACTIVE=16` | 5,050 / 100%, 5,050 / 100% (1.00, 1,192) | 5,050 / 100%, 5,050 / 100% (1.00, 1,177) | fail |
+| `MAX_ACTIVE=20` | 5,050 / 100%, 5,050 / 100% (1.00, 1,188) | 5,050 / 100%, 5,050 / 100% (0.99, 1,162) | fail |
+| `MAX_ACTIVE=24` | 5,050 / 100%, 5,050 / 100% (1.00, 1,187) | 5,050 / 100%, 5,050 / 100% (1.00, 1,145) | fail |
+
+No raised `MAX_ACTIVE` settled: each held db at its one core, throttled
+about four times a second for the whole step, and the queue grew until
+loadgen's 5 s timeout. That's the design's trap, now the same on both labs.
+db at two replicas gets a core each and holds under the 300 ms bar.
+
+Why 1.8 / 15.5 and not 1.7 / 16.0. Both make the CPU a ceiling. A ceiling
+sweep with `MAX_ACTIVE=24` at 1.7 / 16.0 (150 s steps, Reliaburger) held up
+to 180 rps (185 ms), sat at the bar at 190 (about 330 ms, 0.99 core) and
+failed at 200 (75% errors, 0.98 core). So 1.7 puts the ceiling about 5%
+under the peak, close enough that a quieter host or a slightly cheaper
+query could let a raised `MAX_ACTIVE` scrape through; 1.8 puts it about 10%
+under. 1.7 also pulled the knee down to 160, with 150 already at 135 ms,
+while 1.8 / 15.5 keeps 160 flat (72.5 to 99.5 ms) and fails cleanly at 170.
+1.6 wasn't measured: at 1.5, db used about 0.93 core at 200 rps, so 1.6
+would put the ceiling at about 200 rps, which is no ceiling.
+
+The k3s lab had a fault of its own. On the fresh lab, `systemd-logind` on
+`gymk8s-2`, db's node, spun at 100% of a CPU from boot, leaving db's 2-vCPU
+VM one CPU short. It was restarted before any measurement here. It may
+explain part of why the two labs disagreed in the full run, where add-ons
+on gym-2 were the suspect. Every `k8s/lab.sh reset` (and so `create`) now
+samples each node's `systemd-logind` for 2 s once the cluster is up,
+restarts it if it used more than half a CPU, and says so.
+
+Still to do before the Phase A rerun: the scripted V3 baseline on both labs,
+to show it's still `confirmed` with the new numbers.
 
 ## What's next
 

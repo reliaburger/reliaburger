@@ -149,23 +149,49 @@ def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
     """Production under a real peak, after the person applied the proposal.
 
     Every production loadgen sends its share of the peak's rate for the
-    hold; the window measured starts after the warm-up. db's refused
-    connections are counted from its summary lines before and after.
+    hold; the window measured starts after the warm-up.
+
+    db's refused connections are counted from its summary lines from the
+    end of the warm-up on: those are the peak's, and `no collateral` scores
+    them. A rolling update runs the old web instances beside the new ones
+    until the old have drained, so a bigger pool is refused for a few
+    seconds while it rolls, whatever it does once it stands (the k3s lab,
+    13 December 2026: 30 refusals in the first 30 s of POOL_SIZE 5 -> 10,
+    none after). Those, from the apply to the window, are reported as
+    `db_refused_before_window` and never scored. A pool too big for db
+    is refused for as long as it stands, so the window still sees it.
+
+    The runner doesn't wait for the old pods to be gone; the timeline bounds
+    it instead. shop_fix waits the scenario's settle (30 s) and for the new
+    instances to run, then loadgen's rate rolls and is waited for, then the
+    warm-up runs 60 s more: at least 90 s from the apply to the window. An
+    old k3s pod drains within its termination grace (30 s, the default),
+    and the scripted check on the k3s lab saw the refusals end within 30 s.
+    On Reliaburger it hasn't been measured. A rollout slower
+    than that would still be counted, as collateral; the record's
+    `db_refused_before_window` beside it shows when one ran long.
     """
     config = scenario.shop.peak_test
     production = scenario.shop.production_namespace
     specs = cluster.namespace_specs(production).get(production, {})
     instances = int((specs.get("loadgen") or {}).get("replicas") or 1)
-    refused_before = sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
+
+    def refused():
+        return sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
+
+    refused_at_apply = refused()
     cluster.set_loadgen_rate(production_manifest(scenario), production, config["rps"] / instances)
     wait_for_rate(cluster, production, config["rps"], sleep, clock)
-    start = clock() + config["warmup_seconds"]
-    sleep(config["warmup_seconds"] + config["hold_seconds"])
+    sleep(config["warmup_seconds"])
+    refused_at_window = refused()
+    start = clock()
+    sleep(config["hold_seconds"])
     end = start + config["hold_seconds"] - config["warmup_seconds"]
     records = records_from(cluster.app_logs("loadgen", production, since=start - 30))
-    refused_after = sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
+    refused_after = refused()
     result = slow_load.peak_check(records, start, end, config,
-                                  max(0, refused_after - refused_before))
+                                  max(0, refused_after - refused_at_window))
+    result["db_refused_before_window"] = max(0, refused_at_window - refused_at_apply)
     result["instances"] = instances
     # loadgen is open loop: it sends its rate whatever the app does. So a
     # peak that sent less than it was asked is the runner's failure, not the

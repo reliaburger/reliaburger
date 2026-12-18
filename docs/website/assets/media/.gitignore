@@ -1,0 +1,2 @@
+# The decks' PDFs are published with the site (the repository ignores *.pdf elsewhere).
+!*.pdf

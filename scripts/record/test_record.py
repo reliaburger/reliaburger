@@ -494,6 +494,20 @@ sys.exit(done.returncode)
 """
 
 
+class Clusters(unittest.TestCase):
+    def test_the_gym_can_make_the_recordings_cluster(self):
+        # gym.run_once calls make_cluster(nodes, work_dir, scenario).
+        import tempfile
+        directory = Path(tempfile.mkdtemp())
+        binaries = {"relish": "relish", "bun": "bun", "testapp": "testapp"}
+        made = []
+        make_cluster = recording.cluster_maker(directory, "act", 29400, binaries, made)
+        cluster = make_cluster(1, directory / "run" / "cluster", recording.load_scenario("act"))
+        self.assertEqual(made, [cluster])
+        self.assertEqual(cluster.names, ["gym-1"])
+        self.assertEqual(cluster.work_dir, directory / "act")
+
+
 class Recorded(unittest.TestCase):
     def test_the_session_is_shown_and_its_answer_reaches_the_gym(self):
         import os

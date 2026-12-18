@@ -2,8 +2,9 @@
 
 It checks the command line the wrapper built (print mode, `dontAsk`, the
 plugin, no skip-permissions flag, the effort, budget and turn cap the gym
-asked for, no inherited CLAUDE* variable), runs one `relish` the way a
-session's Bash tool would, and prints a short stream-json transcript whose
+asked for, no inherited CLAUDE* variable, background tasks off), runs one
+`relish` the way a session's Bash tool would, and prints a short
+stream-json transcript whose
 result carries `GYM_FAKE_CLAUDE_ANSWER` as structured output. No model is
 called. A `--max-turns` below the two turns it takes ends it the way Claude
 Code ends a capped session: `error_max_turns` and no answer.
@@ -67,9 +68,13 @@ def problems(argv):
         found.append("the budget isn't the one the gym asked for")
     if value(argv, "--max-turns") != (os.environ.get("GYM_CLAUDE_MAX_TURNS") or None):
         found.append("the turn cap isn't the one the gym asked for")
-    inherited = sorted(key for key in os.environ if key.startswith("CLAUDE"))
+    # The gym's own settings (claude_code.SESSION_SETTINGS) aside.
+    inherited = sorted(key for key in os.environ
+                       if key.startswith("CLAUDE") and key != "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")
     if inherited:
         found.append(f"inherited {', '.join(inherited)}")
+    if os.environ.get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") != "1":
+        found.append("background tasks aren't off")
     return found
 
 
