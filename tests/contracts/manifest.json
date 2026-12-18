@@ -4731,6 +4731,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-agent_chaos-runc_an_agent_tokens_delay_and_kill_take_effect_under_the_rails",
+          "binary": "reliaburger::agent_chaos",
+          "test": "runc_an_agent_tokens_delay_and_kill_take_effect_under_the_rails",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/agent_chaos.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-autoscale_memory-runc_autoscaler_scales_up_on_real_memory_growth",
           "binary": "reliaburger::autoscale_memory",
           "test": "runc_autoscaler_scales_up_on_real_memory_growth",
