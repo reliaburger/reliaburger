@@ -161,6 +161,10 @@ pub struct ReportWorker<T: ReportingTransport> {
     has_buildah: bool,
     /// The program the probe runs: `buildah`, found on `PATH`.
     buildah_program: PathBuf,
+    /// How long the probe waits: [`BUILDAH_PROBE_DEADLINE`]. A test running
+    /// a freshly written script gives it longer, since a busy Mac can take
+    /// seconds to assess a new executable (#2955).
+    buildah_probe_deadline: Duration,
     /// Live readiness evidence, read directly so a busy agent loop can't
     /// hold it back. `None` falls back to the snapshot's copy.
     readiness: Option<crate::bun::readiness::ReadinessTracker>,
@@ -190,6 +194,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
             shutdown,
             has_buildah: false,
             buildah_program: PathBuf::from("buildah"),
+            buildah_probe_deadline: BUILDAH_PROBE_DEADLINE,
             readiness: None,
             last_observed: None,
         }
@@ -206,7 +211,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
     pub async fn run(&mut self) {
         // One probe as the worker starts; buildah appearing later needs an
         // agent restart, which is fine for a build host.
-        self.has_buildah = probe_buildah(&self.buildah_program, BUILDAH_PROBE_DEADLINE).await;
+        self.has_buildah = probe_buildah(&self.buildah_program, self.buildah_probe_deadline).await;
         let interval_duration = Duration::from_secs(self.config.report_interval_secs);
         let mut interval = tokio::time::interval(interval_duration);
         // Skip the first tick (fires immediately)
@@ -550,10 +555,11 @@ mod tests {
         );
         let (_dir, works) = script("exit 0");
         worker.buildah_program = works;
+        worker.buildah_probe_deadline = Duration::from_secs(20);
         let handle = tokio::spawn(async move { worker.run().await });
 
         let (_, _, message) =
-            tokio::time::timeout(Duration::from_secs(4), council_transport.recv())
+            tokio::time::timeout(Duration::from_secs(40), council_transport.recv())
                 .await
                 .expect("no report arrived")
                 .unwrap();
@@ -859,8 +865,9 @@ mod tests {
 
         let handle = tokio::spawn(async move { worker.run().await });
 
-        // The council transport should receive a report within 2 seconds
-        let result = tokio::time::timeout(Duration::from_secs(2), council_transport.recv()).await;
+        // A report arrives after one interval (1 s); the bound is a hang
+        // guard, as 2 s failed on a busy host (#2955).
+        let result = tokio::time::timeout(Duration::from_secs(15), council_transport.recv()).await;
         assert!(result.is_ok(), "should receive a report");
 
         let (from, _, msg) = result.unwrap().unwrap();
