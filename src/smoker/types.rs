@@ -539,11 +539,30 @@ pub const KILL_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 /// of every replica counts as more than any service has), none otherwise.
 /// A network or resource fault leaves its replicas serving.
 pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
+    // Every variant is named, with no `_` arm, so a new fault type doesn't
+    // compile until someone decides whether it takes replicas out.
     match fault_type {
         FaultType::Pause => 1,
         FaultType::Kill { count: 0 } => KILL_ALL_REPLICAS,
         FaultType::Kill { count } => *count,
-        _ => 0,
+        // Traffic and resource faults slow or fail requests; the replicas
+        // stay up and keep serving.
+        FaultType::Delay { .. }
+        | FaultType::Drop { .. }
+        | FaultType::DnsNxdomain
+        | FaultType::Partition { .. }
+        | FaultType::Bandwidth { .. }
+        | FaultType::CpuStress { .. }
+        | FaultType::MemoryPressure { .. }
+        | FaultType::DiskIoThrottle { .. } => 0,
+        // A resume puts a paused replica back.
+        FaultType::Resume => 0,
+        // Node faults target a node, not a service's replicas, and aren't
+        // judged by this per-service rail.
+        FaultType::CouncilPartition { .. }
+        | FaultType::NodeDrain
+        | FaultType::NodeKill { .. }
+        | FaultType::NodePressure { .. } => 0,
     }
 }
 
@@ -1598,6 +1617,70 @@ mod tests {
         let mut lying = listed_kill(FaultType::Resume, 5);
         lying.fault_type = "kill 1".to_string();
         assert_eq!(SettlingKill::from_summary(&lying), None);
+    }
+
+    /// Only a pause and a kill take replicas out of service; every other
+    /// fault type counts none (#2353). The function names every variant, so
+    /// a new one is a compile error there until it's decided; this pins the
+    /// decisions already made.
+    #[test]
+    fn only_a_pause_and_a_kill_take_replicas_out_of_service() {
+        let cases = [
+            (FaultType::Pause, 1),
+            (FaultType::Kill { count: 3 }, 3),
+            (FaultType::Kill { count: 0 }, KILL_ALL_REPLICAS),
+            (
+                FaultType::Delay {
+                    delay_ns: 1,
+                    jitter_ns: 0,
+                    source_app: None,
+                },
+                0,
+            ),
+            (FaultType::Drop { probability: 100 }, 0),
+            (FaultType::DnsNxdomain, 0),
+            (FaultType::Partition { source_app: None }, 0),
+            (
+                FaultType::CouncilPartition {
+                    peers: vec!["node-2".to_string()],
+                },
+                0,
+            ),
+            (FaultType::Bandwidth { bytes_per_sec: 1 }, 0),
+            (
+                FaultType::CpuStress {
+                    percentage: 100,
+                    cores: None,
+                },
+                0,
+            ),
+            (FaultType::MemoryPressure { percentage: 100 }, 0),
+            (
+                FaultType::DiskIoThrottle {
+                    bytes_per_sec: 1,
+                    write_only: false,
+                },
+                0,
+            ),
+            (FaultType::Resume, 0),
+            (FaultType::NodeDrain, 0),
+            (
+                FaultType::NodeKill {
+                    kill_containers: true,
+                },
+                0,
+            ),
+            (
+                FaultType::NodePressure {
+                    cpu_percentage: 50,
+                    memory_percentage: 50,
+                },
+                0,
+            ),
+        ];
+        for (fault, out) in cases {
+            assert_eq!(replicas_out_of_service(&fault), out, "{fault:?}");
+        }
     }
 
     /// The fault's type crosses the wire as data, tagged like a

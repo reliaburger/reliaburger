@@ -2993,12 +2993,16 @@ pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
         FaultType::Pause => 1,
         FaultType::Kill { count: 0 } => KILL_ALL_REPLICAS,
         FaultType::Kill { count } => *count,
-        _ => 0,
+        FaultType::Delay { .. }
+        | FaultType::Drop { .. }
+        | FaultType::DnsNxdomain
+        // ... every other variant, by name ...
+        | FaultType::NodePressure { .. } => 0,
     }
 }
 ```
 
-Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
+Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. The first version ended in `_ => 0`, and a review of #2353 caught what that costs. `_` matches anything, including a variant nobody has written yet, so a future fault that does take replicas out of service, a "restart" say, would have compiled and quietly counted zero, and the rail would have let it take the last replica. With every variant named and no `_`, Rust's exhaustiveness check turns that into a compile error in this function: whoever adds a fault type has to decide here what it costs. `{ .. }` matches a variant whatever its fields hold, and `|` joins patterns that share an arm. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
 
 It wasn't visible enough. Checking the gym's `killed-instance` scenario, we killed one replica of a two-replica app, killed another a few seconds later, and got "replica minimum: gym-api has 2 replicas, only 0 would survive" while `relish apps` showed both replicas running. The rail was right: the first replica had restarted, but its kill still had six seconds to settle. The refusal just didn't say so, and a refusal that looks wrong teaches people (and agents) to distrust the rail. So the violation now carries the kills it counted (#2833):
 
