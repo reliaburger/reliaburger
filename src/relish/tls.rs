@@ -12,7 +12,7 @@ use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 /// certificates cannot use ordinary DNS-name verification; the node-id URI
 /// SAN stands in for the name (#2396).
 pub(super) fn cluster_config(roots: RootCertStore) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls_provider::ring());
     let verifier = ClusterCaVerifier {
         roots,
         algorithms: provider.signature_verification_algorithms,

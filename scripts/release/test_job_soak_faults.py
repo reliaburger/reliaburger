@@ -178,6 +178,13 @@ class Campaign(unittest.TestCase):
     def snapshot(self):
         return json.loads((self.directory / "snapshot.json").read_text())
 
+    def unsampled_task(self, key):
+        """A task of the run at `key` in a chunk its sampled check doesn't read."""
+        intent = self.campaign.state["active"][key]
+        tasks = self.campaign.body(intent)["definition"]["tasks"]
+        sampled = jobs.sampled_chunks(tasks["count"], tasks["chunk_size"], intent["name"])
+        return next(index for index in range(tasks["count"]) if index // tasks["chunk_size"] not in sampled)
+
     def strike(self, kind, now=102):
         target = jobs.job_fault_target(self.snapshot(), kind)
         self.assertIsNotNone(target)
@@ -207,10 +214,14 @@ class Campaign(unittest.TestCase):
 
     def test_a_problem_is_recorded_on_probation_not_raised(self):
         target = self.strike("kill")
-        # Task 5 is missing: no sampled chunk of this run need hold it, so
-        # only the faulted run's whole read finds it.
+        # One task is missing from a chunk no sampled check reads, so only the
+        # faulted run's whole read finds it. The sample is seeded by the run's
+        # name, which holds the campaign's random identity: a fixed task 5
+        # sat in a sampled chunk about once in 85 runs, the sampled check
+        # raised first and the problem was never recorded (#2744).
+        missing = self.unsampled_task("shared-runc:long")
         self.api.results = lambda identity, start, limit: dict(
-            rows=[row for row in rows(start, start + limit) if identity != target["id"] or row["index"] != 5])
+            rows=[row for row in rows(start, start + limit) if identity != target["id"] or row["index"] != missing])
         self.api.finished.add(target["id"])
         self.campaign.step(103)
         problems = self.campaign.state["totals"]["job_fault_problems"]

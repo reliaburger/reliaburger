@@ -69,6 +69,14 @@ it. One layer gets six minutes in all, or as long as it takes at 64 KiB/s
 if that's longer; past that the pull fails with `layer … did not arrive
 within N s`.
 
+A node copying a blob from a peer, for a deploy or for heal, has no
+deadline for the whole blob either. It gives up on that peer, and tries the
+blob's next holder, when the peer sends nothing for 30 seconds (`peer blob
+timed out: no bytes for 30s`) or when the transfer's average rate falls
+below 64 KiB/s after its first 30 seconds (`peer blob fell below the
+throughput floor`). A heal copy still has five minutes for all of an
+image's blobs, about 3 GB at 10 MB/s.
+
 Once a node has pulled and unpacked a digest-pinned image, it doesn't ask any
 registry about it again, nor the cluster's catalogue: a replica of a pushed
 or pull-through image restarts even while the cluster has no council
@@ -184,7 +192,8 @@ list for good.
 [images]
 redundancy = 2          # copies of every layer, the pushing node's included
 gc_retain_days = 7      # how long an untagged image is kept
-gc_interval_hours = 1   # how often expiry and GC run
+keep_tags = 50          # tags each repository keeps; 0 keeps them all
+gc_interval_hours = 1   # how often retention, expiry and GC run
 ```
 
 ### Deleting a tag
@@ -208,6 +217,23 @@ collected on every node. An image that an app or job pins
 long ago its tag moved. Expiry is what keeps the blob store bounded: without
 it, a CI job pushing `:latest` a few times a day would fill `max_storage`
 until every push and pull got a 413.
+
+### Old tags
+
+A CI job that tags every build `web:<git sha>` never moves or deletes a tag,
+so nothing would ever become untagged and nothing would expire. So each
+repository keeps its newest 50 tags (`keep_tags`), counted by when each tag
+was last pushed. Every hour the cluster untags the older ones, oldest first,
+and from then on they're ordinary untagged images: pullable by digest for
+`gc_retain_days`, then gone. Pushing `latest` again makes it new, however old
+its image is.
+
+A tag that an app, init container, sidecar, job or rollback target names
+(`web:v1`, `node1:5050/web:v1` or just `web`, which means `web:latest`) is
+never untagged, and neither is one whose image an app or job pins by digest,
+or one a rolling upgrade still needs. Those don't use up one of the 50 places
+either, so a repository can keep more than 50 tags. Set `keep_tags = 0` to keep
+every tag.
 
 ### Unpacked images
 
@@ -430,6 +456,12 @@ in one request, and we haven't found a setting in any of them that splits it.
 `relish build` uploads each blob in one request too. So keep every layer under
 512 MiB: split a large `COPY` or `RUN` into several steps.
 
+A client that does send chunks names each one's place in the layer with a
+`Content-Range` header. A chunk that doesn't start where the upload ends, such
+as one resent after its answer was lost, gets 416 and changes nothing. The
+answer's `Range` header says how many bytes the registry holds, so the client
+can carry on from there.
+
 At most four write requests run at once on a node. Clients push layers in
 parallel, so a fifth waits for a free slot, for up to 6 minutes, longer than
 an upload may take, and only then gets 429. Copies between nodes have slots of
@@ -620,11 +652,18 @@ container. Two gates stand in the way:
   resolved path it checked, not the path as written. A `source` of
   `/srv/import/current` that is a symlink to `/srv/import/releases/v2` mounts
   `/srv/import/releases/v2`, and swapping the link afterwards doesn't change
-  what's mounted, until the next deploy checks it again. One race remains:
-  runc mounts the resolved path by name, so anyone who can write under a
-  listed prefix can still replace a directory on that path with a symlink
-  between the check and the mount (or a later restart). Only list
-  directories whose contents you trust to that extent.
+  what's mounted, until the next deploy checks it again. Just before runc
+  starts each container, including on a restart, the node opens the
+  resolved path one component at a time without following any symlink, and
+  has runc mount the directory or file it opened rather than the name. If
+  someone who can write under a listed prefix has replaced a directory on
+  that path with a symlink since the check, the container fails to start,
+  with an error naming the path; it never gets what the symlink points at.
+  A new real directory at the same path is still under the prefix you
+  listed, so it's mounted. On a rootless node the node can't mount, so it
+  checks the path again a moment before runc mounts it by name, and a
+  symlink swapped into that last moment is still followed. List only
+  directories whose contents you're happy for the app to see.
 - **A token with a `[permission]` block needs `host-exec`** as well as
   `deploy` for an app with any `source` (see `security`).
 

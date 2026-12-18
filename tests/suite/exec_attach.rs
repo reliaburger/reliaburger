@@ -14,7 +14,7 @@ use reliaburger::grill::exec_stream::{
 };
 use reliaburger::grill::oci::{OciLinux, OciProcess, OciRoot, OciSpec, OciUser};
 use reliaburger::grill::process::ProcessGrill;
-use reliaburger::grill::{Grill, InstanceId};
+use reliaburger::grill::{Grill, InstanceId, StartFailure};
 
 /// Longest any one session in these tests may take.
 const SESSION_BOUND: Duration = Duration::from_secs(30);
@@ -190,7 +190,7 @@ async fn read_until(session: &mut ExecSession, wanted: &str) -> String {
 }
 
 fn exit(code: i32) -> Option<ExecEvent> {
-    Some(ExecEvent::Exit(ExecExit { code: Some(code) }))
+    Some(ExecEvent::Exit(ExecExit::exited(Some(code))))
 }
 
 #[tokio::test]
@@ -334,8 +334,10 @@ async fn ending_the_session_kills_the_command() {
     workload.stop().await;
 }
 
+/// A program that isn't there never starts, and the session says so with
+/// the `exec`'s errno, not as the command's own exit (#2830).
 #[tokio::test]
-async fn a_missing_program_fails_the_session_with_a_failed_exit() {
+async fn a_missing_program_ends_the_session_as_not_started_with_enoent() {
     let workload = Workload::start("attach-missing").await;
     let request = AttachRequest {
         command: vec!["/nonexistent/program".into()],
@@ -345,8 +347,66 @@ async fn a_missing_program_fails_the_session_with_a_failed_exit() {
     let mut session = workload.grill.attach(&workload.id, &request).await.unwrap();
     let transcript = finish(&mut session).await;
     match transcript.last {
-        Some(ExecEvent::Exit(ExecExit { code: Some(code) })) => assert_ne!(code, 0),
-        other => panic!("expected a failed exit, got {other:?}"),
+        Some(ExecEvent::Exit(ExecExit {
+            start_failure: Some(failure),
+            ..
+        })) => {
+            assert_eq!(failure, StartFailure::from_errno(nix::libc::ENOENT));
+            assert_eq!(failure.reason, "No such file or directory");
+            assert_eq!(failure.shell_exit_code(), 127);
+        }
+        other => panic!("expected a start failure, got {other:?}"),
     }
     workload.stop().await;
+}
+
+/// The one-shot exec reports a program that isn't there as a start
+/// failure too, with ENOENT, while a command that ran and failed has none
+/// (#2830).
+#[tokio::test]
+async fn a_one_shot_exec_of_a_missing_program_reports_enoent_not_an_exit() {
+    let workload = Workload::start("oneshot-missing").await;
+    let missing = workload
+        .grill
+        .exec(&workload.id, &["/nonexistent/program".to_string()])
+        .await
+        .unwrap();
+    let failed = workload
+        .grill
+        .exec(
+            &workload.id,
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "exit 1".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+    workload.stop().await;
+    assert_eq!(
+        missing.start_failure,
+        Some(StartFailure::from_errno(nix::libc::ENOENT)),
+        "{missing:?}"
+    );
+    assert_eq!(failed.exit_code, 1, "{failed:?}");
+    assert_eq!(failed.start_failure, None, "{failed:?}");
+}
+
+/// A file that's there but can't be executed is a start failure with
+/// EACCES, which a shell reports as 126 (#2830, #2816).
+#[tokio::test]
+async fn a_one_shot_exec_of_a_file_without_execute_permission_reports_eacces() {
+    let workload = Workload::start("oneshot-noexec").await;
+    let script = workload.scratch.join("not-executable");
+    std::fs::write(&script, "#!/bin/sh\necho ran\n").unwrap();
+    let answer = workload
+        .grill
+        .exec(&workload.id, &[script.to_str().unwrap().to_string()])
+        .await
+        .unwrap();
+    workload.stop().await;
+    let failure = answer.start_failure.expect("a start failure");
+    assert_eq!(failure.errno, Some(nix::libc::EACCES), "{failure:?}");
+    assert_eq!(failure.shell_exit_code(), 126);
 }

@@ -1,0 +1,84 @@
+# The health lifecycle (#634, work group 8 of the health lifecycle plan):
+# three small apps, one per node each, whose health checks the soak keeps
+# exercising through its faults. health.sh flips one of them once a cycle
+# and collects; soak_features/health.py checks.
+#
+# soak-health-cache   Redis with a `tcp` check: a service that can't answer
+#                     HTTP still has a check.
+# soak-health-db      a PostgreSQL-shaped slow starter: it listens only 20 s
+#                     after it starts, and its `exec` check (busybox wget of
+#                     its own /ready, the shape of `pg_isready`) has a
+#                     startup_timeout well past that. It must never be
+#                     restarted or given up while it starts.
+# soak-health-flip    an HTTP check on a file the harness removes and puts
+#                     back once a cycle, outside fault windows: the instance
+#                     must leave traffic everywhere and come back without a
+#                     restart. restart_after is longer than a flip. Its
+#                     route, flip.soak.localhost, answers /who with
+#                     `soak-health-flip ready`, except from the flipped
+#                     instance, which health.sh makes answer
+#                     `soak-health-flip flipped-CYCLE`: the host prober
+#                     through node 1's ingress counts any such answer as a
+#                     request served by a not-ready instance.
+#
+# The core applies this file at every generation; nothing in it changes
+# between them, so the applies don't restart anything. The memory requests
+# are small on purpose: a quickstart node's admission budget has about
+# 8 MiB to spare once the rest of the soak and a rolling surge are in
+# (test_soak_admission_budget.py), and the limits are what they use.
+
+[app.soak-health-cache]
+image = "public.ecr.aws/docker/library/redis@sha256:234c902a2db49461a129e2d4aeff85b28cf20187ed274a67f6e50995fa713c7b"
+replicas = "*"
+port = 6380
+command = ["redis-server", "--port", "6380", "--save", "", "--appendonly", "no"]
+cpu = "10m-200m"
+memory = "4Mi-64Mi"
+
+[app.soak-health-cache.health]
+protocol = "tcp"
+interval = 5
+timeout = 2
+
+[app.soak-health-db]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+replicas = "*"
+port = 5433
+cpu = "5m-100m"
+memory = "2Mi-16Mi"
+command = ["/bin/sh", "-c", """
+trap 'exit 0' TERM
+mkdir -p /srv/db
+sleep 20 &
+wait $!
+echo ok > /srv/db/ready
+httpd -f -p 5433 -h /srv/db &
+wait $!
+"""]
+
+[app.soak-health-db.health]
+protocol = "exec"
+command = ["wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:5433/ready"]
+interval = 5
+timeout = 3
+startup_timeout = 120
+
+[app.soak-health-flip]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+replicas = "*"
+port = 8091
+cpu = "5m-100m"
+memory = "2Mi-16Mi"
+command = ["/bin/sh", "-c", "trap 'exit 0' TERM; mkdir -p /srv/flip; echo 'soak-health-flip ready' > /srv/flip/who; echo ok > /srv/flip/health; httpd -f -p 8091 -h /srv/flip & wait $!"]
+
+[app.soak-health-flip.health]
+path = "/health"
+interval = 2
+timeout = 1
+threshold_unhealthy = 2
+threshold_healthy = 2
+restart_after = 600
+
+[app.soak-health-flip.ingress]
+host = "flip.soak.localhost"
+path = "/"

@@ -705,7 +705,7 @@ relish fault drop <app> <percent> --acknowledge         # Fail percentage of con
 relish fault partition <app> --from <app> --acknowledge # Block traffic between apps
 relish fault dns <app> nxdomain --acknowledge           # DNS resolution failure
 relish fault bandwidth <app> <rate> --acknowledge       # Reserved; rejected until TC ships
-relish fault cpu <app> <percent> --acknowledge          # Consume CPU allocation
+relish fault cpu <app> <percent> --acknowledge          # Cap CPU allocation
 relish fault memory <app> <percent> --acknowledge       # Push memory toward memory.high
 relish fault disk-io <app> <rate> --acknowledge         # Throttle disk I/O
 relish fault kill <instance> --acknowledge              # Kill specific instance
@@ -860,7 +860,7 @@ format, it exits with the agent envelope's code: 3 when it couldn't reach or
 authenticate to the cluster (refused connection, DNS, TLS, timeout, 401), 4
 when it was refused (403), 5 for anything else (a 500, an answer it couldn't
 parse). Human output says why on stderr; `-o json` and `-o yaml` print a
-failed envelope (#2013). `-o json` prints the agent envelope (`relish.agent/v1`, command
+failed envelope (#2013). `-o json` prints the agent envelope (`relish.agent/v2`, command
 `status`): `data.verdict`, `data.problems`, `data.lines`, `data.wtf` and
 `data.summary` (the summary endpoint's answer), with `next` steps.
 
@@ -1278,6 +1278,19 @@ names them. The detector is the one `relish agent report` uses, so the
 two agree on what an address is. The human `relish logs` and `relish
 timeline` show addresses unchanged.
 
+The envelope is `relish.agent/v2` (#2829). An `untrusted` wrapper is
+`{"origin", "lines"}`, plus `truncated: true` and `line_bytes_max` only
+when something was left out or cut; the item around it names the app,
+namespace and instance. The reminder that the text is data, not
+instructions, is the envelope's `untrusted_notice`, set once by rendering
+when `data` holds any wrapper. In `data` and `error`, an `Option` that's
+`None` is left out rather than `null`, and so is an empty list or map that
+annotates an item (a finding's `details`, `strands`, `events` and `next`, a
+timeline entry's `details`, a decision's `evidence` and `related`); a list
+that is the answer (`findings`, `entries`, `items`) is printed even when
+empty. v1 printed every wrapper whole: in the benchmark the wrappers were a
+third of the agent JSON, and 83% of each was repeated boilerplate.
+
 `--app <app>` scopes the check to a single app for deeper, faster diagnosis. `--watch` runs continuously with 30-second refresh -- useful during deploys or incidents.
 
 Exit codes: 0 (all observed checks OK), 1 (criticals found), 3 (warnings or
@@ -1401,7 +1414,12 @@ pointing at `relish apps APP --namespace NS`.
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
 with `{"output", "exit_code"}` whatever the code, and relish exits with that
-code (D34). Only failing to run the command is an HTTP error: `404` when this
+code (D34). A command the runtime couldn't start at all (a missing binary on
+an owned runtime, #2830) still answers `200`, with
+`"start_failure": {"errno": E, "reason": R}` beside the runtime's exit code;
+relish reports it as `ok: false` and exits `127` (ENOENT) or `126`. The field
+is absent for a command that ran. Otherwise only failing to run the command is an
+HTTP error: `404` when this
 node runs no running instance (the message names the node, then the nodes the
 app is placed on or that it's stopped, from its copy of the desired state,
 #2764), `504` when it outlives its limit, `500` otherwise. The
@@ -1438,12 +1456,13 @@ Once upgraded, the socket carries two kinds of message:
 | node → client | binary, first byte `1` | stdout bytes (the terminal's output with `tty`) |
 | node → client | binary, first byte `2` | stderr bytes (never with `tty`) |
 | node → client | text `{"type":"exit","code":C}` | the command exited, after all its output; `code` is `null` when a signal killed it |
+| node → client | text `{"type":"not_started","errno":E,"reason":R}` | the runtime couldn't start the command, so none of it ran (#2830): `errno` is the failed `exec`'s (`2` for ENOENT, `null` for a failure before `exec`) and `reason` its text; sent instead of `exit` |
 | node → client | text `{"type":"error","message":M}` | the session failed or the node ended it; the command has been killed |
 
 Control messages are a tagged serde enum (`bun::exec_wire::ClientControl`
 and `ServerControl`) that refuses unknown types and fields. The node sends
-`started`, then output as the command writes it, then exactly one `exit` or
-`error`, then closes. A client closing the socket, or going away, ends the
+`started`, then output as the command writes it, then exactly one `exit`,
+`not_started` or `error`, then closes. A client closing the socket, or going away, ends the
 session and the node kills the command. So do 30 minutes with no input and
 no output, and the token that opened the session being revoked or expiring
 (`error` says which). Every queue between the command and the socket is

@@ -7,6 +7,27 @@ use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 /// falling back to `limactl stop`. A clean shutdown takes a few seconds.
 pub const POWER_OFF_DEADLINE: Duration = Duration::from_secs(120);
 
+/// ssh's exit code when the connection itself fails or drops, as it does when
+/// the guest powers off under an open session.
+const SSH_CONNECTION_LOST: i32 = 255;
+
+/// A Lima command that ran and exited unsuccessfully.
+#[derive(Debug, thiserror::Error)]
+#[error("Lima command failed ({status}): {stderr}")]
+pub struct CommandFailed {
+    status: String,
+    /// The exit code, or `None` if a signal ended the command.
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// Whether `error` is a Lima SSH session that ended with ssh's own exit code.
+fn is_dropped_session(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailed>()
+        .is_some_and(|failed| failed.code == Some(SSH_CONNECTION_LOST))
+}
+
 /// Runs a selected Lima binary; command errors never include its argument list.
 #[derive(Clone)]
 pub struct Lima {
@@ -77,11 +98,12 @@ impl Lima {
             .context("Lima command exceeded its deadline")?
             .context("failed to execute Lima")?;
         if !output.status.success() {
-            bail!(
-                "Lima command failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
+            return Err(CommandFailed {
+                status: output.status.to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
+            .into());
         }
         String::from_utf8(output.stdout).context("Lima returned invalid UTF-8")
     }
@@ -240,10 +262,16 @@ impl Lima {
     pub async fn power_off(&self, name: &str, deadline: Duration) -> Result<()> {
         // `--no-block` queues the shutdown and returns, so the SSH session
         // ends before systemd takes the network down under it.
+        // Even so, the guest can go down before ssh has seen the session
+        // close, and ssh then exits 255 (#2935). That's the poweroff
+        // working, so wait for Stopped as on success. Any other failure means
+        // the request never reached systemd.
         let request = self
             .command(&["shell", name, "sudo", "systemctl", "poweroff", "--no-block"])
             .await;
-        if let Err(error) = request {
+        if let Err(error) = request
+            && !is_dropped_session(&error)
+        {
             eprintln!(
                 "could not power {name} off from inside ({error:#}); falling back to limactl stop"
             );
@@ -659,10 +687,10 @@ printf '%s\n' "$*" >> "$dir/calls.log"
 case "$1" in
   list) cat "$dir/list.json" ;;
   shell)
-    if [ -f "$dir/shell-fails" ]; then exit 1; fi
     if [ -f "$dir/guest-obeys" ]; then
       printf '{"name":"%s","status":"Stopped"}\n' "$2" > "$dir/list.json"
-    fi ;;
+    fi
+    if [ -f "$dir/shell-fails" ]; then exit "$(cat "$dir/shell-fails")"; fi ;;
 esac
 "#,
         )
@@ -719,7 +747,7 @@ esac
     #[tokio::test]
     async fn power_off_falls_back_to_limactl_stop_when_the_guest_shell_fails() {
         let (directory, lima) = power_off_fake("Running");
-        std::fs::write(directory.path().join("shell-fails"), "").unwrap();
+        std::fs::write(directory.path().join("shell-fails"), "1").unwrap();
 
         lima.power_off("rb-laptop-1", Duration::from_secs(5))
             .await
@@ -727,6 +755,45 @@ esac
         assert_eq!(
             power_off_actions(directory.path()),
             vec![POWER_OFF, "stop rb-laptop-1"]
+        );
+    }
+
+    /// The guest powering off takes the SSH session down with it, and ssh
+    /// then exits 255 (#2935). That's the request working, not failing: no
+    /// fallback, and so no "could not power off" message.
+    #[tokio::test]
+    async fn power_off_treats_a_dropped_session_as_the_guest_going_down() {
+        let (directory, lima) = power_off_fake("Running");
+        std::fs::write(directory.path().join("guest-obeys"), "").unwrap();
+        std::fs::write(directory.path().join("shell-fails"), "255").unwrap();
+
+        lima.power_off("rb-laptop-1", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(power_off_actions(directory.path()), vec![POWER_OFF]);
+    }
+
+    #[tokio::test]
+    async fn power_off_falls_back_when_the_session_drops_but_the_guest_keeps_running() {
+        let (directory, lima) = power_off_fake("Running");
+        std::fs::write(directory.path().join("shell-fails"), "255").unwrap();
+
+        lima.power_off("rb-laptop-1", Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert_eq!(
+            power_off_actions(directory.path()),
+            vec![POWER_OFF, "stop rb-laptop-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn command_failure_keeps_the_exit_code() {
+        let lima = Lima::new("/bin/sh".into(), Duration::from_secs(2));
+        let error = lima.command(&["-c", "exit 255"]).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CommandFailed>().and_then(|f| f.code),
+            Some(255)
         );
     }
 

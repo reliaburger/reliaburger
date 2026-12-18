@@ -677,7 +677,8 @@ promises more, each with its issue.
   page reviewed against the release, pages that can't go stale, a cloud
   walkthrough, 1.0 criteria and a place to talk. Its first wave has merged;
   the rest runs beside 0.4.0.
-- [ ] **0.4.0: "The front door"**
+- [x] **0.4.0: "The front door".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0)
+  on 18 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
   over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), and TCP and exec health checks
@@ -694,7 +695,14 @@ promises more, each with its issue.
   address that fails over hold that team back more than missing drain does.
   Interactive exec, port-forward, Compose import and the configuration
   export were planned here too; on 6 December 2026 they moved to 0.3.6 with
-  the rest of the train. In progress.
+  the rest of the train. The third candidate passed the full gate, with one
+  agent-loop turn over the 1 s budget accepted for 0.4.0 and fixed in 0.4.1
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012);
+  [closure](qualification/2026-12-17-v0.4.0-release-closure.md)), and the
+  failover address moved and failed over within its budgets on the Wyse
+  lab; #2109 stays open for the Wyse exit test. 0.4.0 moves the protocol
+  from 63 to 64 and the state format from 79 to 80, so a 0.3.6 cluster
+  starts afresh ([upgrading from 0.3.6](releasing.md#upgrading-from-036)).
 - [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [review](plans/2026-11-19-review-0.4.x.md),
@@ -847,13 +855,12 @@ What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
 
-- **Agent-loop turns that wait on the disk (0.3.6).** Under heavy write
-  load, a runtime worker can still block on the ext4 journal (closing an
-  executor's control socket, or faulting in cold code after a restart) and
-  hold one agent-loop turn past its 1 s budget
-  ([#2924](https://github.com/reliaburger/reliaburger/issues/2924),
-  [#2726](https://github.com/reliaburger/reliaburger/issues/2726), both
-  planned for 0.4.0).
+- **Agent-loop turns that wait on the disk (0.4.0).** The kernel's memory
+  compaction can split the page-cache folios Bun locked its code into and
+  drop their mappings, so a runtime worker can still fault on code and
+  hold one agent-loop turn past its 1 s budget under heavy write load
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012),
+  planned for 0.4.1).
 
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes

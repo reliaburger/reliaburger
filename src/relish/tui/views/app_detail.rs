@@ -101,7 +101,7 @@ pub fn lines(app: &TuiApp, height: usize) -> Vec<Line<'static>> {
         DetailTab::Overview => {
             let ready = instances
                 .iter()
-                .filter(|instance| instance.instance.state == "running")
+                .filter(|instance| instance.instance.is_ready())
                 .count();
             let restarts: u32 = instances
                 .iter()

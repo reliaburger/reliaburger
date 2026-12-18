@@ -360,7 +360,9 @@ mod tests {
     /// carry about 50 checkouts a second. At 20 rps p99 is about the
     /// queries' own 20 ms; at 60 rps the pool's queue grows every second,
     /// and p99 goes to hundreds of milliseconds. Same app, same numbers,
-    /// three times the traffic: that's the shape the labs calibrate.
+    /// three times the traffic: that's the shape the labs calibrate. The
+    /// checks compare the two loads within one run, never with a fixed
+    /// ceiling, so a slow host slows both sides of each comparison.
     #[tokio::test]
     async fn past_the_pools_capacity_p99_rises_sharply() {
         let shutdown = CancellationToken::new();
@@ -390,20 +392,34 @@ mod tests {
 
         let below = run_loadgen(&web_address, "20rps", Duration::from_secs(3)).await;
         let past = run_loadgen(&web_address, "60rps", Duration::from_secs(3)).await;
+        let (below_p50, past_p50) = (below.quantile(0.5).unwrap(), past.quantile(0.5).unwrap());
         let (below_p99, past_p99) = (below.quantile(0.99).unwrap(), past.quantile(0.99).unwrap());
+        let service = db.stats().service.take_window().quantile(0.99).unwrap();
         crate::diag!(
-            "knee: 20 rps p99 {} ms over {} requests; 60 rps p99 {} ms over {} requests",
+            "knee: 20 rps p50 {} p99 {} ms over {} requests; 60 rps p50 {} p99 {} ms over {} requests; db p99 {} ms",
+            stats::format_ms(Some(below_p50)),
             stats::format_ms(Some(below_p99)),
             below.count(),
+            stats::format_ms(Some(past_p50)),
             stats::format_ms(Some(past_p99)),
             past.count(),
+            stats::format_ms(Some(service)),
         );
-        assert!(below_p99 < Duration::from_millis(100), "{below_p99:?}");
+        // Every bound compares numbers from this one run, or is a floor
+        // that a slow host only raises. The p99 of 60 requests is the
+        // slowest of them, so a single scheduler stall sets the p99 below
+        // the knee: under coverage on a loaded CI runner it read 125 ms
+        // (docs/flakes.md). A fixed ceiling on it measured the runner.
         assert!(past_p99 > Duration::from_millis(250), "{past_p99:?}");
         assert!(past_p99 > below_p99 * 5, "{below_p99:?} -> {past_p99:?}");
-        // db wasn't the bottleneck: its own service time stayed flat.
-        let service = db.stats().service.take_window().quantile(0.99).unwrap();
-        assert!(service < Duration::from_millis(50), "{service:?}");
+        // A queue, not a slow tail: past the knee the median request waits
+        // longer than the slowest one below it, and five times the median
+        // below it.
+        assert!(past_p50 > below_p99, "{below_p99:?} -> median {past_p50:?}");
+        assert!(past_p50 > below_p50 * 5, "{below_p50:?} -> {past_p50:?}");
+        // db wasn't the bottleneck: its own service time stayed a small part
+        // of what web's callers waited.
+        assert!(service * 5 < past_p99, "{service:?} against {past_p99:?}");
         shutdown.cancel();
     }
 

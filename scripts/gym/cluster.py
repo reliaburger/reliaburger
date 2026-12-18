@@ -262,7 +262,7 @@ class LocalCluster:
         def running():
             ours = [i for i in self.instances()
                     if i["app"] == name and (not namespace or i["namespace"] == namespace)]
-            return bool(ours) and all(i["state"] == "running" for i in ours)
+            return bool(ours) and all(i["state"] == "ready" for i in ours)
 
         self._wait(f"{app} to run", running, timeout=180)
 
@@ -389,14 +389,18 @@ class LocalCluster:
             raise ClusterError(f"couldn't create the agent token {name}: {created.stderr.strip()}")
         return created.stdout.strip().splitlines()[-1].strip()
 
-    def newest_proposal(self, author):
-        """The number of the newest proposal `author` made, or None."""
-        return newest_proposal(self.relish_json(["proposal", "list"]), author)
+    def proposals(self, author):
+        """The ids of every proposal `author` made, oldest first."""
+        return proposals_by(self.relish_json(["proposal", "list"]), author)
 
     def audit(self, principal):
         """Every audit record, on every node, whose principal is `principal`."""
         records = self.relish_json(["audit", "--principal", principal, "--cluster", "--limit", "10000"])
         return audit_records(records)
+
+    def audit_all(self):
+        """Every audit record on every node, whoever wrote it."""
+        return audit_records(self.relish_json(["audit", "--cluster", "--limit", "10000"]))
 
     def solver_env(self, token):
         env = self.base_env()
@@ -516,7 +520,8 @@ def fixed_after(read, settle_seconds, sleep):
     before = read()
     sleep(FIXED_WATCH_SECONDS)
     after = read()
-    running = bool(after) and all(state == "running" for state, _ in after)
+    # Reliaburger calls a serving instance `ready` (#634), k3s `running`.
+    running = bool(after) and all(state in ("ready", "running") for state, _ in after)
     stable = sum(count for _, count in before) == sum(count for _, count in after)
     return {
         "fixed": running and stable and len(before) == len(after),
@@ -648,11 +653,16 @@ def council_voters(council):
     return ((council or {}).get("summary") or {}).get("voters_answering") or []
 
 
+def proposals_by(listing, author):
+    """The proposal ids by `author` in `relish proposal list -o json`, oldest first."""
+    rows = listing if isinstance(listing, list) else listing.get("proposals", [])
+    return sorted(row["id"] for row in rows if row.get("author") == author)
+
+
 def newest_proposal(listing, author):
     """The highest proposal id by `author` in `relish proposal list -o json`."""
-    rows = listing if isinstance(listing, list) else listing.get("proposals", [])
-    ids = [row["id"] for row in rows if row.get("author") == author]
-    return max(ids) if ids else None
+    ids = proposals_by(listing, author)
+    return ids[-1] if ids else None
 
 
 def audit_records(document):

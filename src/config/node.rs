@@ -383,6 +383,21 @@ pub struct IngressSection {
     pub max_open_connections: usize,
     /// TLS handshakes one client address may have in progress at once.
     pub max_tls_handshakes_per_source: usize,
+    /// The ACME directory `tls = "acme"` routes get certificates from
+    /// (#1667). Let's Encrypt production when unset. Seeds the cluster's
+    /// setting, with `acme_contact`; see [`IngressSection::acme_settings`].
+    pub acme_directory: Option<String>,
+    /// The email address the ACME CA may write to about the cluster's
+    /// account. Without one, the cluster has no account and refuses
+    /// `tls = "acme"` routes.
+    pub acme_contact: Option<String>,
+    /// A PEM file of extra roots to trust for the TLS connection to the
+    /// ACME directory, such as Pebble's. Public CAs need none.
+    pub acme_ca_root: Option<PathBuf>,
+    /// The interface a failover address goes on (#2109). Unset, the node
+    /// uses the interface with an address of its own on the failover
+    /// address's segment; set it only when that can't be found.
+    pub address_interface: Option<String>,
 }
 
 impl Default for IngressSection {
@@ -398,8 +413,25 @@ impl Default for IngressSection {
             request_body_budget_bytes: 256 * 1024 * 1024,
             max_open_connections: 32_768,
             max_tls_handshakes_per_source: 16,
+            acme_directory: None,
+            acme_contact: None,
+            acme_ca_root: None,
+            address_interface: None,
         }
     }
+}
+
+/// Whether `name` can be a Linux interface name, as `address_interface`
+/// must: it goes into a `/sys/class/net/` path and onto `ip`'s command line.
+fn is_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 impl IngressSection {
@@ -408,15 +440,93 @@ impl IngressSection {
     /// Supplying only one half would otherwise make Wrapper silently ignore
     /// it and generate its development certificate.
     pub fn validate(&self) -> Result<(), super::error::ConfigError> {
-        if self.tls_cert.is_some() == self.tls_key.is_some() {
-            Ok(())
-        } else {
-            Err(super::error::ConfigError::Validation {
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(super::error::ConfigError::Validation {
                 field: "tls_cert/tls_key".to_string(),
                 context: "ingress".to_string(),
                 reason: "must either both be set or both be omitted".to_string(),
-            })
+            });
         }
+        if let Some(interface) = &self.address_interface
+            && !is_interface_name(interface)
+        {
+            return Err(super::error::ConfigError::Validation {
+                field: "address_interface".to_string(),
+                context: "ingress".to_string(),
+                reason: format!(
+                    "{interface:?} isn't an interface name: 1 to 15 letters, digits, '.', '_' or '-'"
+                ),
+            });
+        }
+        if self.acme_contact.is_none()
+            && (self.acme_directory.is_some() || self.acme_ca_root.is_some())
+        {
+            return Err(super::error::ConfigError::Validation {
+                field: "acme_contact".to_string(),
+                context: "ingress".to_string(),
+                reason: "acme_directory and acme_ca_root need acme_contact, the email \
+                         address the ACME CA writes to"
+                    .to_string(),
+            });
+        }
+        // The root file is read when the settings are seeded; its contents
+        // are checked there, with the directory and the contact.
+        let settings = crate::wrapper::acme::AcmeSettings {
+            directory: self.acme_directory_or_default().to_string(),
+            contact: self.acme_contact.clone().unwrap_or_default(),
+            directory_roots_pem: None,
+        };
+        match &self.acme_contact {
+            Some(_) => {
+                settings
+                    .validate()
+                    .map_err(|reason| super::error::ConfigError::Validation {
+                        field: "acme_directory/acme_contact".to_string(),
+                        context: "ingress".to_string(),
+                        reason,
+                    })
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn acme_directory_or_default(&self) -> &str {
+        self.acme_directory
+            .as_deref()
+            .unwrap_or(crate::wrapper::acme::state::LETS_ENCRYPT_DIRECTORY)
+    }
+
+    /// The cluster ACME settings this section seeds, or `None` when it names
+    /// no `acme_contact`. Reads `acme_ca_root` from disk.
+    pub fn acme_settings(
+        &self,
+    ) -> Result<Option<crate::wrapper::acme::AcmeSettings>, super::error::ConfigError> {
+        let Some(contact) = &self.acme_contact else {
+            return Ok(None);
+        };
+        let refuse = |field: &str, reason: String| super::error::ConfigError::Validation {
+            field: field.to_string(),
+            context: "ingress".to_string(),
+            reason,
+        };
+        let directory_roots_pem = match &self.acme_ca_root {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|error| {
+                refuse(
+                    "acme_ca_root",
+                    format!("can't read {}: {error}", path.display()),
+                )
+            })?),
+            None => None,
+        };
+        let settings = crate::wrapper::acme::AcmeSettings {
+            directory: self.acme_directory_or_default().to_string(),
+            contact: contact.clone(),
+            directory_roots_pem,
+        };
+        settings
+            .validate()
+            .map_err(|reason| refuse("acme_directory/acme_contact/acme_ca_root", reason))?;
+        Ok(Some(settings))
     }
 
     /// Convert into the Wrapper subsystem's config type.
@@ -704,9 +814,10 @@ pub struct NodeSection {
     pub loop_stall_snapshot_ms: u64,
     /// Whether Bun locks its own code pages in memory at startup, so the
     /// kernel can't page them out under memory pressure and stall the agent
-    /// loop (#2726). Default true. It pins the code Bun has run, about
-    /// 100 MB on a busy node, which the kernel can't reclaim; a small node
-    /// may turn it off and accept slow turns under pressure instead (#2757).
+    /// loop (#2726). Default true. It pins all of Bun's code and its
+    /// libraries' code, about 120 MiB, which the kernel can't reclaim; a
+    /// small node may turn it off and accept slow turns under pressure
+    /// instead (#2757).
     /// A written node.toml leaves the default out.
     #[serde(skip_serializing_if = "is_true")]
     pub lock_code_in_memory: bool,
@@ -966,8 +1077,8 @@ pub enum NodeProfile {
     /// A node with 2 GiB of memory or more.
     #[default]
     Standard,
-    /// A node with 1 GiB of memory: coarse metrics and a smaller metrics
-    /// buffer.
+    /// A node with 1 GiB of memory: coarse metrics, a smaller metrics
+    /// buffer and a cap on the API's open connections.
     Lite,
 }
 
@@ -990,15 +1101,17 @@ impl NodeProfile {
     pub fn changes(self) -> &'static [&'static str] {
         match self {
             NodeProfile::Standard => &[],
-            NodeProfile::Lite => &[LITE_METRICS_BUFFER_CHANGE],
+            NodeProfile::Lite => &[LITE_METRICS_BUFFER_CHANGE, LITE_API_CONNECTIONS_CHANGE],
         }
     }
 
-    /// Buffered metric rows that bring a flush forward.
-    pub fn metrics_flush_rows(self) -> usize {
+    /// The most connections Bun's API listener holds open at once, or
+    /// `None` for no cap. A connection over the cap is closed as soon as it
+    /// is accepted.
+    pub fn api_max_connections(self) -> Option<usize> {
         match self {
-            NodeProfile::Standard => crate::mayo::flush_schedule::METRICS_FLUSH_ROWS,
-            NodeProfile::Lite => LITE_METRICS_FLUSH_ROWS,
+            NodeProfile::Standard => None,
+            NodeProfile::Lite => Some(LITE_API_MAX_CONNECTIONS),
         }
     }
 
@@ -1017,17 +1130,21 @@ impl std::fmt::Display for NodeProfile {
     }
 }
 
-/// A lite node flushes its metrics buffer at 10,000 rows (about 2 MB)
-/// rather than 50,000.
-pub const LITE_METRICS_FLUSH_ROWS: usize = 10_000;
-
 /// A lite node keeps at most 100,000 unflushed metric rows (about 20 MB)
 /// rather than 1,000,000, so a disk that refuses writes can't grow Bun by
 /// 200 MB.
 pub const LITE_METRICS_MAX_PENDING_ROWS: usize = 100_000;
 
-const LITE_METRICS_BUFFER_CHANGE: &str =
-    "metrics buffer flushed at 10,000 rows and capped at 100,000";
+const LITE_METRICS_BUFFER_CHANGE: &str = "metrics buffer capped at 100,000 rows";
+
+/// A lite node's API holds at most 256 connections open at once (#2561).
+/// An idle connection costs Bun about 32 KB and a busy one more, so an
+/// unbounded flood of clients could take a 1 GiB node's memory; 256 is
+/// several times what a small cluster's peers, `relish` and the dashboard
+/// hold between them.
+pub const LITE_API_MAX_CONNECTIONS: usize = 256;
+
+const LITE_API_CONNECTIONS_CHANGE: &str = "API connections capped at 256";
 
 /// Network configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1184,6 +1301,11 @@ pub struct ImagesSection {
     /// last tag moved or was deleted this long ago leaves the registry,
     /// unless an app or job pins it. GC then reclaims its layers.
     pub gc_retain_days: u32,
+    /// Tags each repository keeps: on every GC sweep the newest this many
+    /// stay, and older ones are untagged (then expire after
+    /// `gc_retain_days`), unless an app, job or upgrade pins them. `0`
+    /// keeps every tag.
+    pub keep_tags: u32,
     /// Hours between GC sweeps (and expiry checks).
     pub gc_interval_hours: u32,
     /// Port for the OCI Distribution API (Pickle registry).
@@ -1365,6 +1487,14 @@ impl TrustPolicySection {
     }
 }
 
+impl ImagesSection {
+    /// How many tags per repository retention keeps, or `None` when
+    /// `keep_tags = 0` turns it off.
+    pub fn tag_retention(&self) -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.keep_tags)
+    }
+}
+
 impl Default for ImagesSection {
     fn default() -> Self {
         Self {
@@ -1372,6 +1502,7 @@ impl Default for ImagesSection {
             max_files: 65_536,
             redundancy: 2,
             gc_retain_days: 7,
+            keep_tags: 50,
             gc_interval_hours: 1,
             registry_port: 5050,
             registry_bind: "127.0.0.1".to_string(),
@@ -1736,6 +1867,17 @@ mod tests {
         assert_eq!(raised.images.max_files, 1_000_000);
     }
 
+    /// #2539: a repository keeps its newest 50 tags unless the node says
+    /// otherwise, and `keep_tags = 0` turns retention off.
+    #[test]
+    fn images_keep_tags_defaults_to_50_and_zero_keeps_every_tag() {
+        let defaults = NodeConfig::parse("").unwrap().images;
+        assert_eq!(defaults.keep_tags, 50);
+        assert_eq!(defaults.tag_retention(), std::num::NonZeroU32::new(50));
+        let off = NodeConfig::parse("[images]\nkeep_tags = 0\n").unwrap();
+        assert_eq!(off.images.tag_retention(), None);
+    }
+
     #[test]
     fn logs_and_metrics_have_a_default_storage_cap() {
         let config = NodeConfig::parse("").unwrap();
@@ -2019,6 +2161,111 @@ mod tests {
         assert_eq!(wc.max_tls_handshakes_per_source, 4);
     }
 
+    /// #2109: `address_interface` is optional and names the interface a
+    /// failover address goes on.
+    #[test]
+    fn ingress_address_interface_is_optional() {
+        let none = NodeConfig::parse("[ingress]\nenabled = true").unwrap();
+        assert_eq!(none.ingress.address_interface, None);
+        let named =
+            NodeConfig::parse("[ingress]\nenabled = true\naddress_interface = \"enp1s0\"").unwrap();
+        assert_eq!(named.ingress.address_interface.as_deref(), Some("enp1s0"));
+        named.ingress.validate().unwrap();
+        for bad in [
+            "",
+            "..",
+            "eth0/../x",
+            "eth 0",
+            "a-name-longer-than-15",
+            "-o",
+        ] {
+            let mut config = named.clone();
+            config.ingress.address_interface = Some(bad.to_string());
+            // A leading '-' would read as a flag to `ip`.
+            assert!(config.ingress.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// #1667: the ACME keys default to Let's Encrypt and need a contact.
+    #[test]
+    fn ingress_acme_settings_default_to_lets_encrypt_and_need_a_contact() {
+        let none = NodeConfig::parse("[ingress]\nenabled = true").unwrap();
+        none.ingress.validate().unwrap();
+        assert_eq!(none.ingress.acme_settings().unwrap(), None);
+
+        let contact_only =
+            NodeConfig::parse("[ingress]\nacme_contact = \"ops@example.com\"").unwrap();
+        contact_only.ingress.validate().unwrap();
+        let settings = contact_only.ingress.acme_settings().unwrap().unwrap();
+        assert_eq!(
+            settings.directory,
+            crate::wrapper::acme::state::LETS_ENCRYPT_DIRECTORY
+        );
+        assert_eq!(settings.contact, "ops@example.com");
+        assert_eq!(settings.directory_roots_pem, None);
+
+        for toml in [
+            "[ingress]\nacme_directory = \"https://127.0.0.1:14000/dir\"",
+            "[ingress]\nacme_ca_root = \"/pebble.pem\"",
+        ] {
+            let error = NodeConfig::parse(toml)
+                .unwrap()
+                .ingress
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("acme_contact"), "{error}");
+        }
+        for toml in [
+            "[ingress]\nacme_contact = \"not-an-email\"",
+            "[ingress]\nacme_contact = \"ops@example.com\"\nacme_directory = \"http://plain/dir\"",
+        ] {
+            assert!(
+                NodeConfig::parse(toml).unwrap().ingress.validate().is_err(),
+                "{toml}"
+            );
+        }
+    }
+
+    /// #1667: a test CA's root comes from a file, so a node can talk to
+    /// Pebble; a file that isn't PEM is refused when the settings are read.
+    #[test]
+    fn ingress_acme_ca_root_is_read_from_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let path = directory.path().join("pebble.minica.pem");
+        std::fs::write(&path, root.cert.pem()).unwrap();
+        let toml = format!(
+            "[ingress]\nacme_contact = \"ops@example.com\"\nacme_directory = \"https://localhost:14000/dir\"\nacme_ca_root = {:?}",
+            path.display().to_string()
+        );
+        let settings = NodeConfig::parse(&toml)
+            .unwrap()
+            .ingress
+            .acme_settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.directory, "https://localhost:14000/dir");
+        assert_eq!(settings.directory_roots_pem, Some(root.cert.pem()));
+
+        std::fs::write(&path, "not pem").unwrap();
+        assert!(
+            NodeConfig::parse(&toml)
+                .unwrap()
+                .ingress
+                .acme_settings()
+                .is_err()
+        );
+        let missing = toml.replace("pebble.minica.pem", "missing.pem");
+        assert!(
+            NodeConfig::parse(&missing)
+                .unwrap()
+                .ingress
+                .acme_settings()
+                .is_err()
+        );
+    }
+
     #[test]
     fn ingress_rejects_incomplete_explicit_certificate_pair() {
         for toml in [
@@ -2161,6 +2408,27 @@ mod tests {
         let lite = NodeConfig::parse("[resources]\nprofile = \"lite\"\n").unwrap();
         assert_eq!(lite.resources.profile, NodeProfile::Lite);
         assert!(NodeConfig::parse("[resources]\nprofile = \"tiny\"\n").is_err());
+    }
+
+    /// #2561: a lite node caps the connections its API holds open, so a
+    /// flood of clients can't grow Bun past a 1 GiB node; a standard node
+    /// sets no cap, as before. `relish status` lists the cap.
+    #[test]
+    fn a_lite_node_caps_its_api_connections_and_says_so() {
+        assert_eq!(NodeProfile::Standard.api_max_connections(), None);
+        assert_eq!(
+            NodeProfile::Lite.api_max_connections(),
+            Some(LITE_API_MAX_CONNECTIONS)
+        );
+        assert!(
+            NodeProfile::Lite
+                .changes()
+                .iter()
+                .any(|change| change.contains("API") && change.contains("256")),
+            "{:?}",
+            NodeProfile::Lite.changes()
+        );
+        assert!(NodeProfile::Standard.changes().is_empty());
     }
 
     #[test]

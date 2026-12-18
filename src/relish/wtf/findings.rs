@@ -27,6 +27,9 @@ pub const CERTIFICATE_WARNING_SECONDS: u64 = 14 * 24 * 60 * 60;
 pub const DISK_WARNING_PERCENT: u64 = 85;
 /// `disk-high`: critical from this percentage full.
 pub const DISK_CRITICAL_PERCENT: u64 = 95;
+/// `acme-expiring`: critical with this little left before an ACME
+/// certificate expires.
+pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -54,6 +57,37 @@ pub const CPU_THROTTLING_WARNING_PERCENT: u64 = 25;
 /// `cpu-throttling`: fewer periods than this in a rate window (ten seconds
 /// of running at the 100 ms period) say too little to judge.
 pub const CPU_THROTTLING_MIN_PERIODS: u64 = 100;
+
+/// `latency-knee`: how far back the stored latency histograms are read,
+/// the same twenty minutes as the throttling counters, one
+/// `/v1/diagnostics` request for both.
+pub const LATENCY_KNEE_WINDOW_SECONDS: u64 = crate::bun::diagnostics::CPU_THROTTLE_WINDOW_SECONDS;
+/// `latency-knee`: the busiest rate band must hold this many whole
+/// minutes. One slow minute at the peak is a blip (a garbage collection, a
+/// cold cache); three is a load the app can't carry.
+pub const LATENCY_KNEE_MIN_MINUTES: usize = 3;
+/// `latency-knee`: p99 in the busiest band must be at least this many
+/// times the quieter half's. A p99 estimated from buckets moves by up to a
+/// bucket's width between minutes, and the default buckets grow by about
+/// 2.5x each, so less than 3x can be one bucket's rounding.
+pub const LATENCY_KNEE_RATIO: u64 = 3;
+/// `latency-knee`: and at least this many times what load alone predicts.
+/// If p99 doubled when the rate doubled, latency grows with load in a
+/// straight line, a trend to plan capacity by; a knee is latency growing
+/// much faster than the load that drives it.
+pub const LATENCY_KNEE_LOAD_MULTIPLE: u64 = 2;
+/// `latency-knee`: the busiest band's rate must be at least this percent
+/// of the quieter half's. Below it the load hardly moved, and a slower
+/// p99 has some other cause.
+pub const LATENCY_KNEE_MIN_LOAD_PERCENT: u64 = 150;
+/// `latency-knee`: p99 in the busiest band must reach this, in
+/// milliseconds. Going from 2 ms to 20 ms is a knee no user feels; 100 ms
+/// is about where people notice a wait. Histograms in seconds or
+/// milliseconds (by their name's unit) are judged; others aren't.
+pub const LATENCY_KNEE_FLOOR_MILLISECONDS: u64 = 100;
+/// `latency-knee`: each side must hold this many requests. A p99 needs a
+/// hundred observations to be more than the single slowest one.
+pub const LATENCY_KNEE_MIN_REQUESTS: u64 = 100;
 
 // The lookback must hold the oldest rate window the hold judges. A `const`
 // assertion makes a mismatch a compile error, not a finding that can never
@@ -353,6 +387,59 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "address-unheld",
+        severities: CRITICAL,
+        meaning: "no node holds a failover address, so nothing answers the router's port forward",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "address-conflict",
+        severities: CRITICAL,
+        meaning: "another device answers for a failover address, so the cluster won't take it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "address-intruder",
+        severities: CRITICAL,
+        meaning: "another device answers for a failover address a node holds, so clients may reach that device instead",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "address-unreachable",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "other nodes' plain HTTP requests to a held failover address got no answer from its holder",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-no-account",
+        severities: CRITICAL,
+        meaning: "the cluster's leader can't create or open its ACME account, so no tls = \"acme\" host gets a certificate",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-no-certificate",
+        severities: CRITICAL,
+        meaning: "a tls = \"acme\" host has no certificate from the CA and its last order failed, so clients are served the cluster CA's certificate and warn",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-renewal-overdue",
+        severities: WARNING,
+        meaning: "an ACME certificate passed its renewal point a third of its remaining life ago and hasn't been replaced",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "acme-expiring",
+        severities: CRITICAL,
+        meaning: "an ACME certificate is about to expire, or has, without a replacement",
+        thresholds: &[Threshold {
+            constant: "ACME_CRITICAL_SECONDS",
+            value: ACME_CRITICAL_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "time left before expiry that makes it critical",
+        }],
+    },
+    FindingKind {
         id: "backup-disabled",
         severities: CRITICAL,
         meaning: "a node has [cluster.backup] set but its backup loop can't run: no master key to seal with, or a destination the object store can't open",
@@ -425,6 +512,23 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "never-ready",
+        severities: WARNING,
+        meaning: "a node gave an instance up because it never passed its health check within its startup_timeout; it won't be restarted until the app is applied again",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "health-flapping",
+        severities: WARNING,
+        meaning: "an instance keeps flipping between ready and not ready without a restart, so its traffic comes and goes",
+        thresholds: &[Threshold {
+            constant: "FLAPPING_WITHDRAWALS_PER_HOUR",
+            value: crate::bun::health::FLAPPING_WITHDRAWALS_PER_HOUR as u64,
+            unit: Unit::Count,
+            meaning: "withdrawals in an hour that make it flapping",
+        }],
+    },
+    FindingKind {
         id: "launch-failed",
         severities: CRITICAL,
         meaning: "the runtime refused to launch an app's instances (a missing binary, say); waiting won't start them",
@@ -470,6 +574,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "rollout-failed",
         severities: WARNING,
         meaning: "an app's current spec failed to roll out on a node; the leader holds its other nodes on the previous spec",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "jobs-waiting-on-nodes",
+        severities: WARNING,
+        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, retired, or cordoned by an upgrade or OS rollout",
         thresholds: &[],
     },
     FindingKind {
@@ -523,6 +633,55 @@ pub const FINDINGS: &[FindingKind] = &[
                 value: CPU_THROTTLING_MIN_PERIODS,
                 unit: Unit::Count,
                 meaning: "periods in a rate window below which it isn't judged",
+            },
+        ],
+    },
+    FindingKind {
+        id: "latency-knee",
+        severities: WARNING,
+        meaning: "an app's p99 latency took off at its busiest request rates over the last twenty minutes, read from its stored latency histogram: its busiest rate band's p99 is several times the quieter half of its minutes', far more than the extra load explains, and above a floor people notice. Never critical",
+        thresholds: &[
+            Threshold {
+                constant: "LATENCY_KNEE_WINDOW_SECONDS",
+                value: LATENCY_KNEE_WINDOW_SECONDS,
+                unit: Unit::Seconds,
+                meaning: "how far back the stored histograms are read",
+            },
+            Threshold {
+                constant: "LATENCY_KNEE_MIN_MINUTES",
+                value: LATENCY_KNEE_MIN_MINUTES as u64,
+                unit: Unit::Count,
+                meaning: "whole minutes the busiest rate band must hold",
+            },
+            Threshold {
+                constant: "LATENCY_KNEE_RATIO",
+                value: LATENCY_KNEE_RATIO,
+                unit: Unit::Count,
+                meaning: "times the quieter half's p99 the busiest band's must reach",
+            },
+            Threshold {
+                constant: "LATENCY_KNEE_LOAD_MULTIPLE",
+                value: LATENCY_KNEE_LOAD_MULTIPLE,
+                unit: Unit::Count,
+                meaning: "times the rise in load the rise in p99 must reach",
+            },
+            Threshold {
+                constant: "LATENCY_KNEE_MIN_LOAD_PERCENT",
+                value: LATENCY_KNEE_MIN_LOAD_PERCENT,
+                unit: Unit::Percent,
+                meaning: "the busiest band's rate as a percent of the quieter half's, at least",
+            },
+            Threshold {
+                constant: "LATENCY_KNEE_FLOOR_MILLISECONDS",
+                value: LATENCY_KNEE_FLOOR_MILLISECONDS,
+                unit: Unit::Count,
+                meaning: "milliseconds of p99 below which the busiest band isn't a problem",
+            },
+            Threshold {
+                constant: "LATENCY_KNEE_MIN_REQUESTS",
+                value: LATENCY_KNEE_MIN_REQUESTS,
+                unit: Unit::Count,
+                meaning: "requests each side must hold to have a p99",
             },
         ],
     },

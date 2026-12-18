@@ -354,8 +354,8 @@ pub fn plan_heal<'a>(
 ) -> Vec<HealCandidate<'a>> {
     let mut candidates: Vec<HealCandidate<'a>> = catalog
         .manifests
-        .iter()
-        .filter_map(|(_, manifest)| {
+        .values()
+        .filter_map(|manifest| {
             let mut full_holders: Option<BTreeSet<u64>> = None;
             for digest in manifest.referenced_digests() {
                 let holders = catalog.effective_holders(digest.as_str(), live);
@@ -417,9 +417,11 @@ pub struct ReplicaRequest {
 
 /// The authenticated cluster HTTP client a node uses to copy blobs from
 /// its peers when the leader asks it to take a replica. Installed on the
-/// registry router as an axum extension.
+/// registry router as an axum extension. It hands out a client per copy, so
+/// a copy after a leaf renewal never reuses a connection opened with the old
+/// leaf (#2770).
 #[derive(Clone)]
-pub struct ReplicaClient(pub reqwest::Client);
+pub struct ReplicaClient(pub crate::cluster::ClusterHttp);
 
 /// How long one replica copy may take end to end, layers included.
 pub const REPLICA_TIMEOUT: Duration = Duration::from_secs(300);
@@ -545,7 +547,7 @@ impl super::api::PickleState {
                 repository: repository.to_string(),
                 tag: digest.to_string(),
             })?;
-        let timeout = Duration::from_secs(30);
+        let limits = super::pull::PeerTransferLimits::default();
         for blob in manifest.referenced_digests() {
             let mut copied = false;
             let mut last_error = None;
@@ -556,7 +558,7 @@ impl super::api::PickleState {
                         repository,
                         blob,
                         client,
-                        timeout,
+                        limits,
                         Some(access.clone()),
                     )
                     .await
@@ -780,7 +782,10 @@ mod tests {
             &digest,
             &store,
             &client,
-            timeout,
+            super::super::pull::PeerTransferLimits {
+                idle: timeout,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1039,7 +1044,7 @@ mod tests {
         let manifest_digest = heal_digest(30); // "three-copies", holders {1,2,3}
         catalog
             .layer_locations
-            .retain(|(d, _)| d != manifest_digest.as_str());
+            .retain(|d, _| d != manifest_digest.as_str());
 
         let candidates = plan_heal(&catalog, &all_live(), 3, 10);
         assert!(

@@ -64,11 +64,11 @@ app_states() {
     done <<<"${listing}"
 }
 
-# Whether app $1 in namespace $2 has a running instance.
+# Whether app $1 in namespace $2 has a ready instance.
 app_runs() {
     local states
     states="$(app_states "$1" "$2")" || return 1
-    [[ $'\n'"${states}"$'\n' == *$'\n'running$'\n'* ]]
+    [[ $'\n'"${states}"$'\n' == *$'\n'ready$'\n'* ]]
 }
 
 # Whether `relish apps --instances` no longer lists app $1 in namespace $2 at all.

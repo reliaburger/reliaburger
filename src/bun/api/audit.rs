@@ -159,6 +159,19 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/perimeter/admit", "perimeter.admitted", Operation),
     audited(Post, "/v1/cluster/elect", "council.elect", Operation),
     audited(Post, "/v1/cluster/export", "cluster.exported", Operation),
+    audited(Post, "/v1/acme/settings", "acme.configured", Operation),
+    audited(
+        Post,
+        "/v1/addresses/move",
+        "address.move_requested",
+        Operation,
+    ),
+    audited(
+        Post,
+        "/v1/addresses/{name}/delete",
+        "address.removed",
+        Operation,
+    ),
     audited(Post, "/v1/gitops/config", "gitops.configured", Operation),
     audited(
         Post,
@@ -306,6 +319,16 @@ pub(crate) const UNAUDITED_ROUTES: &[(RouteMethod, &str, &str)] = &[
         Post,
         "/v1/discovery/withdrawn",
         "node-to-node service discovery",
+    ),
+    (
+        Post,
+        "/v1/addresses/renew",
+        "node-to-node failover address renewal, once a second",
+    ),
+    (
+        Post,
+        "/v1/addresses/release",
+        "node-to-node failover address release, written to Raft",
     ),
     (
         Post,

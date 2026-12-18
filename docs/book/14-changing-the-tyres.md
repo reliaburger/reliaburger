@@ -1916,7 +1916,7 @@ Staging does the same with the store. `BinaryStore` is a directory path and a fi
 
 `upgrade::manager`'s `preparing_a_large_binary_leaves_the_runtime_free` runs `prepare` on a single-threaded runtime with a 96 MB candidate (a shell script that answers `--compatibility`, exits, and then carries 96 MB of padding it never reads). Beside it, a ticker task sleeps 5 ms at a time and records the longest gap between wake-ups. With one runtime thread, any work done in place stops the ticker for exactly as long as it takes. Before the change the longest gap was 489 ms of a 1.36 s `prepare`; the test allows 250 ms, a quarter of Raft's shortest election timeout.
 
-The cluster test's assertions stay as they were. (Its harness now strips local symbols as well as debug ones from the candidate it pushes: on the Mac the build had grown to 540 MB with debug symbols gone, past the registry's 512 MiB upload cap, and the suite couldn't start.) Its plan depends on who leads, and that dependence is what caught a bug that would otherwise only have shown up as a leader election per upgraded node in production logs. With the change, the leader-and-term poller showed term 1 and the same leader through all four voter swaps of two runs.
+The cluster test's assertions stay as they were. (Its harness began stripping local symbols as well as debug ones from the candidate it pushes: on the Mac the build had grown to 540 MB with debug symbols gone, past the registry's 512 MiB upload cap, and the suite couldn't start. In December the 0.4.0 train's Linux build reached 575 MB even so, because about half of an unoptimised binary is its symbol table, so the harness now strips every symbol: the fixture only has to run, and nobody reads a backtrace from it.) Its plan depends on who leads, and that dependence is what caught a bug that would otherwise only have shown up as a leader election per upgraded node in production logs. With the change, the leader-and-term poller showed term 1 and the same leader through all four voter swaps of two runs.
 
 ### What we decided not to do
 
@@ -2286,7 +2286,8 @@ know, naming both, and that's all the compatibility code there is.
 ### What goes in, and what's said to be left out
 
 The export holds apps, scheduled jobs, namespaces with their quotas,
-permissions and policies. Apps are grouped by namespace, one directory each,
+permissions, policies and, from 0.4.0, failover addresses (`[address.NAME]`,
+without who holds them, which is the new cluster's to decide). Apps are grouped by namespace, one directory each,
 because two namespaces may both have a `web`, and one TOML file can only hold
 one `[app.web]`. Jobs get a file of their own because `relish apply` refuses
 a manifest with both policies and jobs. Each app is written as it was

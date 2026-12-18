@@ -43,6 +43,8 @@ use super::agent::{AgentCommand, ApplyEvent, InstanceStatus};
 
 // One module per route group. `router_with_upgrade` wires their handlers;
 // the helpers at the bottom of this file are the ones several groups share.
+mod acme;
+mod addresses;
 pub(crate) mod apply;
 mod apps;
 pub(crate) mod audit;
@@ -77,6 +79,11 @@ mod ui;
 mod ui_proposals;
 mod upgrade;
 
+use acme::{acme_settings_handler, acme_status_handler};
+use addresses::{
+    address_delete_handler, address_move_handler, address_release_handler, address_renew_handler,
+    addresses_handler,
+};
 pub(crate) use apply::{
     LEADER_FORWARDED_HEADER, NoLeaderRoute, bind_images, leader_api_url, leader_to_forward_to,
     mark_leader_forwarded,
@@ -412,6 +419,17 @@ impl KnownMembers {
             .collect()
     }
 
+    /// Every remembered member, live or down, with its API endpoint and what
+    /// gossip last said about it.
+    pub async fn members(&self) -> Vec<(NodeMembershipInfo, crate::mustard::state::NodeState)> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .map(|known| (known.member.info.clone(), known.member.state))
+            .collect()
+    }
+
     /// Remembered members that are down: dead to gossip, or reaped by it.
     pub async fn down(&self) -> Vec<RosterMember> {
         self.0
@@ -554,6 +572,13 @@ pub struct ApiState {
     /// One permit per streaming exec session this node may run at once
     /// (#710).
     pub exec_sessions: Arc<tokio::sync::Semaphore>,
+    /// Held by a stored-spec change (`relish scale`, `relish set env`)
+    /// from its read of the spec to its Raft write, so two of them on the
+    /// leader take turns and neither writes back a spec the other already
+    /// replaced (#2872). They are short, and one lock for all apps keeps it
+    /// simple. A write that doesn't take it, an apply, is caught by the
+    /// revision fence instead.
+    pub stored_spec_changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Build the API router.
@@ -695,6 +720,7 @@ pub fn router_with_upgrade(
             crate::bun::audit::refusals::RefusalLimiter::new(),
         )),
         exec_sessions: Arc::new(tokio::sync::Semaphore::new(exec_session::MAX_EXEC_SESSIONS)),
+        stored_spec_changes: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     spawn_node_fault_reaper(state.clone());
@@ -953,6 +979,13 @@ pub fn router_with_upgrade(
         )
         .route("/v1/deploys/history/{app}", get(deploys_history_handler))
         .route("/v1/rollback/{app}/{namespace}", post(rollback_handler))
+        .route("/v1/addresses", get(addresses_handler))
+        .route("/v1/addresses/renew", post(address_renew_handler))
+        .route("/v1/addresses/release", post(address_release_handler))
+        .route("/v1/addresses/move", post(address_move_handler))
+        .route("/v1/addresses/{name}/delete", post(address_delete_handler))
+        .route("/v1/acme", get(acme_status_handler))
+        .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))
         .route("/v1/gitops/config", post(gitops_config_handler))
         .route("/v1/leases", get(leases_handler).post(lease_take_handler))
@@ -1621,6 +1654,8 @@ mod late_publication_tests;
 #[cfg(test)]
 mod permission_tests;
 
+#[cfg(test)]
+mod address_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]

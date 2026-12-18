@@ -45,7 +45,8 @@ pub struct ProposalView {
     pub approval: ApprovalView,
     /// The leases it holds while pending: `app:shop/web` targets.
     pub leases: Vec<String>,
-    /// Each app's revision before and after, the first 12 hex digits.
+    /// Each app's revision before and after, 12 hex digits of a hash over
+    /// the spec with its secrets taken out (#2865); empty once compacted.
     pub revisions: Vec<RevisionView>,
     /// When it was made, Unix milliseconds on the leader's clock.
     pub created_at_unix_ms: u64,
@@ -159,10 +160,6 @@ pub struct RejectRequest {
 }
 
 /// The first 12 hex digits of `revision`, as people read it.
-pub(super) fn short(revision: &str) -> String {
-    revision.chars().take(12).collect()
-}
-
 impl Proposal {
     /// How it looks to a reader at `now_unix_ms`.
     pub fn view(&self, now_unix_ms: u64) -> ProposalView {
@@ -259,8 +256,8 @@ impl Proposal {
                 .iter()
                 .map(|change| RevisionView {
                     app: change.app.to_string(),
-                    before: short(&change.before.revision),
-                    after: short(&change.after.revision),
+                    before: change.before.shown(),
+                    after: change.after.shown(),
                 })
                 .collect(),
             created_at_unix_ms: self.created_at_unix_ms,

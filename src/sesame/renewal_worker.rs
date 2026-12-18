@@ -243,9 +243,10 @@ impl NodeRenewalWorker {
 
     /// Follow a Node CA rotation from this node's replica of the council
     /// state: acknowledge the new trust set once this node has installed it
-    /// (Bun's security refresh installs it), and say whether it's this node's
-    /// turn to renew onto the new CA. A failed acknowledgement is logged once
-    /// and retried on the next check.
+    /// (Bun's security refresh installs it), acknowledge again once it holds
+    /// a leaf from a newer Node CA than the council knows (#2720), and say
+    /// whether it's this node's turn to renew onto the new CA. A failed
+    /// acknowledgement is logged once and retried on the next check.
     async fn follow_rotation(
         &self,
         council: &crate::council::CouncilNode,
@@ -254,8 +255,13 @@ impl NodeRenewalWorker {
     ) -> bool {
         let state = council.security_state().await;
         let current = self.identity.snapshot();
-        if super::ca_rotation::trust_acknowledgement_due(&state, &current.node_id, &current.trust)
-            .is_some()
+        if super::ca_rotation::trust_acknowledgement_due(
+            &state,
+            &current.node_id,
+            &current.trust,
+            current.ca_generation,
+        )
+        .is_some()
         {
             let acknowledged = tokio::time::timeout(
                 Duration::from_secs(15),

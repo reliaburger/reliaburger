@@ -28,6 +28,8 @@ fn server_config(
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             )]),
         )
@@ -62,13 +64,12 @@ async fn handshake(
             .await
             .unwrap()
     });
-    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client_config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(reliaburger::tls_provider::ring()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let result = tokio::time::timeout(

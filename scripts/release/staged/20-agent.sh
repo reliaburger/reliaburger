@@ -10,7 +10,7 @@
 #                  a deployer agent token can't write directly either; the
 #                  audit log names both refusals as an agent's
 #   relish agent   context, diagnose, logs, manual search and source grep
-#                  answer in the relish.agent/v1 envelope, inside the budget
+#                  answer in the relish.agent/v2 envelope, inside the budget
 #   relish mcp     a stdlib MCP client lists the tools and calls diagnose
 #                  under the token relish mcp made for itself; a propose
 #                  call with the read-only token is refused

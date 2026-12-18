@@ -235,6 +235,9 @@ pub(super) async fn node_security_view_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
     State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<
+        crate::sesame::security_view::SecurityViewQuery,
+    >,
 ) -> Response {
     use crate::sesame::renewal::RenewalError;
     if let Err(response) = crate::sesame::auth::require_system(auth.as_deref()) {
@@ -252,7 +255,7 @@ pub(super) async fn node_security_view_handler(
     };
     match tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        crate::sesame::security_view::issue_view(council, &peer),
+        crate::sesame::security_view::issue_view(council, &peer, &query),
     )
     .await
     {

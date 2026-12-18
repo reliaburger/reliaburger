@@ -35,6 +35,11 @@ impl CheckKind {
     }
 }
 
+/// Checks whose OK row is a note worth reading rather than a bare pass, so
+/// the default table shows it. `runc` gives a row only for a runc the exec
+/// helper has to work around (#2897).
+pub const NOTE_CHECKS: &[&str] = &["runc", "health"];
+
 /// Every check, in the order `wtf` runs them.
 pub const CHECKS: &[CheckKind] = &[
     CheckKind {
@@ -76,6 +81,18 @@ pub const CHECKS: &[CheckKind] = &[
                 OS versions, is a warning. Nodes that aren't appliances give no row.",
         docs: "17_appliance.md#updating-the-os",
         manual: "appliance",
+    },
+    CheckKind {
+        id: "runc",
+        findings: &[],
+        sources: &[],
+        tests: "Reads the runc version each node reports. A runc that can miss a fast \
+                `runc exec` command's exit (1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, runc#5208) \
+                gives an OK row that says so and names the releases that fix it: the exec \
+                helper answers for a missed exit, so nothing needs doing now. Nodes on any \
+                other runc, or none, give no row.",
+        docs: "07_diagnostics.md#a-runc-that-loses-exec-exits",
+        manual: "diagnostics",
     },
     CheckKind {
         id: "council",
@@ -204,6 +221,45 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "networking",
     },
     CheckKind {
+        id: "acme",
+        findings: &[
+            "acme-no-account",
+            "acme-no-certificate",
+            "acme-renewal-overdue",
+            "acme-expiring",
+        ],
+        sources: &["acme"],
+        tests: "Reads the cluster's ACME state from any node. An account the leader can't \
+                create or open is critical. A `tls = \"acme\"` host with \
+                no certificate whose last order failed is critical, and so is a \
+                certificate with seven days or less left. One that passed its renewal \
+                point a third of its remaining life ago is a warning. Without `acme` \
+                routes there's no row.",
+        docs: "03_networking.md#ingress",
+        manual: "networking",
+    },
+    CheckKind {
+        id: "addresses",
+        findings: &[
+            "address-unheld",
+            "address-conflict",
+            "address-intruder",
+            "address-unreachable",
+        ],
+        sources: &["addresses"],
+        tests: "Reads the cluster's failover addresses from the leader. An address no node \
+                holds is critical, with the leader's reason: no eligible node (each node's \
+                own reason, such as a rootless Bun or no interface on the segment), or \
+                another device answering for it, named by its MAC. Every 30 s each other \
+                ingress node probes a held address and sends it a plain HTTP request: a \
+                device other than the holder answering the probe is critical and named \
+                (`address-intruder`), \
+                and an address no node's request reaches is critical (a warning when \
+                only some can't). Without addresses there's no row.",
+        docs: "03_networking.md#an-address-that-moves",
+        manual: "networking",
+    },
+    CheckKind {
         id: "gitops",
         findings: &[
             "gitops-plaintext-secret",
@@ -283,6 +339,30 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "deploy-an-app",
     },
     CheckKind {
+        id: "jobs",
+        findings: &["jobs-waiting-on-nodes"],
+        sources: &["job_waits"],
+        tests: "Asks the leader which job runs wait because every node that could run \
+                them is withheld from new work: not ready, egress enforcement degraded, \
+                retired, or cordoned by a bun upgrade or OS rollout. Each such run is a \
+                warning naming the nodes and why. With none there's no row.",
+        docs: "14_batch-jobs.md#runs-waiting-for-a-node",
+        manual: "batch-jobs",
+    },
+    CheckKind {
+        id: "health",
+        findings: &["never-ready", "health-flapping"],
+        sources: &[],
+        tests: "Reads each instance's health phase from its node and the node's \
+                `restart.never_healthy` decisions. An instance given up as never ready \
+                within its `startup_timeout`, and still failed, is a warning; so is one \
+                withdrawn four times in an hour without a restart. One past half its \
+                startup window gives an OK row that says so. With none of those there's no \
+                row.",
+        docs: "07_diagnostics.md#relish-wtf-whats-broken-and-why",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "rollouts",
         findings: &["rollout-failed"],
         sources: &[],
@@ -319,6 +399,18 @@ pub const CHECKS: &[CheckKind] = &[
                 its periods over the last 5 minutes, and at every minute for 15, is a \
                 warning: the app wants more CPU than its limit. A CPU autoscaler with \
                 room makes it an OK row instead.",
+        docs: "07_diagnostics.md#every-finding",
+        manual: "diagnostics",
+    },
+    CheckKind {
+        id: "latency",
+        findings: &["latency-knee"],
+        sources: &["latency"],
+        tests: "Reads each instance's stored latency histogram over the last 20 minutes, \
+                adds them up per app minute by minute, and groups the minutes into five \
+                rate bands. A busiest band of 3 minutes or more whose p99 is 3 times the \
+                quieter half's, twice what the extra load explains and at least 100 ms is \
+                a warning: latency takes off at that rate.",
         docs: "07_diagnostics.md#every-finding",
         manual: "diagnostics",
     },

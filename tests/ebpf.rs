@@ -1720,6 +1720,63 @@ async fn egress_denied_by_default_allowed_when_listed() {
     ebpf.detach().unwrap();
 }
 
+/// #2685: an egress allowlist covers real addresses, not service VIPs. A
+/// caller whose allowlist names nothing still reaches a service in its own
+/// namespace through the VIP (isolation decides that path), but not the same
+/// backend at its real address. The manual and Chapter 10 promise both.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn egress_allowlist_exempts_vips_but_not_the_backends_real_address() {
+    use reliaburger::sesame::{egress, firewall};
+
+    let mut ebpf = load_ebpf();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let mut map = ServiceMap::new();
+    map.register_app("vip-exempt", "shop", 7791, None).unwrap();
+    let service = ServiceId::new("shop", "vip-exempt");
+    map.add_backend(
+        &service,
+        BackendInstance {
+            instance_id: "vip-exempt-0".to_string(),
+            node_ip: Ipv4Addr::LOCALHOST,
+            host_port: backend_port,
+            healthy: true,
+            local: true,
+        },
+    )
+    .unwrap();
+    let entry = map.resolve(&service).unwrap().clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let vip = SocketAddr::new(entry.vip.0.into(), entry.port);
+    let real = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), backend_port);
+
+    // A caller in the service's namespace whose allowlist is empty: the
+    // enforcement flag with no allow entries denies every real address.
+    let probe = ProbeCgroup::new("egress-vip-exempt");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, entry.namespace_id).unwrap();
+    egress::set_egress_enforced(&mut ebpf.bpf, probe.id).expect("enable egress enforcement");
+    assert_runner_cgroup_unrestricted(real);
+
+    let through_vip = probe.connect(vip);
+    let to_real_address = probe.connect(real);
+
+    egress::delete_cgroup_egress_state(&mut ebpf.bpf, probe.id).expect("scrub egress");
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, probe.id).unwrap();
+    ebpf.detach().unwrap();
+
+    assert!(
+        through_vip.is_ok(),
+        "the VIP should bypass the egress allowlist: {through_vip:?}"
+    );
+    assert!(
+        denied(&to_real_address),
+        "the backend's real address should meet the allowlist and be denied, got {to_real_address:?}"
+    );
+}
+
 /// NET6: clearing a cgroup's egress must delete its allow entries, not just
 /// flip the enable flag — otherwise a recycled cgroup id inherits a departed
 /// instance's destinations. This drives the exact map operations `clear_egress`
@@ -4836,7 +4893,7 @@ async fn agent_adoption_restores_durable_egress_ownership_before_live_checks() {
     let instances = status.await.unwrap();
     let running = instances
         .iter()
-        .any(|instance| instance.id == id.0 && instance.state == "running");
+        .any(|instance| instance.id == id.0 && instance.is_ready());
     let (response, retired) = oneshot::channel();
     commands
         .send(AgentCommand::Retire {
@@ -7493,9 +7550,13 @@ async fn refused_health_publication_prevents_restart_and_preserves_ownership() {
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("health-refusal", root.path());
     let id = InstanceId(format!("default__{name}-0"));
-    let exercise = tokio::time::timeout(Duration::from_secs(12), async {
+    // A hang guard: a quiet host deploys, fails a probe and watches the
+    // 2 s window in about 5 s. A loaded VM can take several times that to
+    // start the process and run its probes, so the guard is a minute, under
+    // nextest's 120 s kill (#2801).
+    let exercise = tokio::time::timeout(Duration::from_secs(60), async {
         let config = reliaburger::config::Config::parse(&format!(
-            "[app.{name}]\nscript = 'exec sleep 60'\nport = 8080\n[app.{name}.health]\npath = '/'\nport = {health_port}\ninterval = 1\ntimeout = 1\nthreshold_unhealthy = 1\nthreshold_healthy = 1\n"
+            "[app.{name}]\nscript = 'exec sleep 600'\nport = 8080\n[app.{name}.health]\npath = '/'\nport = {health_port}\ninterval = 1\ntimeout = 1\nthreshold_unhealthy = 1\nthreshold_healthy = 1\n"
         ))?;
         let (events, mut results) = mpsc::channel(64);
         commands.send(AgentCommand::Deploy { config, events }).await?;
@@ -7510,13 +7571,13 @@ async fn refused_health_publication_prevents_restart_and_preserves_ownership() {
             let instances = result.await?;
             let instance = instances.iter().find(|instance| instance.id == id.0)
                 .ok_or_else(|| anyhow::anyhow!("health owner disappeared"))?;
-            if !frozen && instance.state == "running" {
+            if !frozen && instance.is_ready() {
                 freeze_egress_map(&*ebpf.lock().await, "backend_map");
                 healthy.store(false, Ordering::SeqCst);
                 frozen = true;
             }
             anyhow::ensure!(instance.restart_count == 0, "restart began before kernel health withdrawal was confirmed: {instance:?}");
-            if frozen && instance.state == "unhealthy" {
+            if frozen && instance.state == "not-ready" {
                 let since = unhealthy_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= Duration::from_secs(2) { break; }
             }

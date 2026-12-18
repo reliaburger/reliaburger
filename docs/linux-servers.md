@@ -34,6 +34,11 @@ Every node must meet the following minimum specification:
 - **BPF filesystem**: `bpffs` mounted at `/sys/fs/bpf`.
 - **Resources**: At least 2 CPU cores, 2 GiB RAM, and 10 GiB available disk space per node.
 - **Required packages**: `runc`, `uidmap`, `iptables`, `iproute2`, `nftables`, `btrfs-progs`, and `curl`.
+  runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, Ubuntu 24.04's 1.3.4 among them, can
+  lose a fast `runc exec` command's exit
+  ([runc#5208](https://github.com/opencontainers/runc/issues/5208)). Bun works
+  around it and `relish wtf` notes it; take 1.3.6 or 1.4.2 when your
+  distribution ships them.
 - **Optional**: `buildah` on at least one node, for `relish build`. Nodes without it hand builds to one that has it.
 
 Install the required packages on all three nodes:
@@ -872,8 +877,9 @@ Reliaburger includes a built-in chaos engineering subsystem (Smoker) for injecti
 Faults can take down real traffic, so Bun enforces a server-side safety policy
 (the `[testing]` section in `node.toml`). The node configs above leave it out
 on purpose: with no `[testing]` section, the safety class is `unknown`, which
-is protected, and every fault is refused (`403: cluster policy does not allow
-this operation`).
+is protected, and every fault is refused (`403: fault injection is off on
+this cluster: inject_workload_faults isn't in [testing] allowed_operations
+...`).
 
 Only opt in on a test cluster you're happy to break. Add this to
 `/etc/reliaburger/node.toml` on every node, then restart the nodes one at a

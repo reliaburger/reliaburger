@@ -453,13 +453,14 @@ impl<T: MustardTransport> MustardNode<T> {
         let mut membership = MembershipTable::new();
         // Register ourselves
         membership.add_node(node_id.clone(), address, 1, BTreeMap::new(), Instant::now());
+        let stats = super::stats::GossipStats::default();
 
         Self {
             node_id,
             address,
             incarnation: 1,
             membership,
-            dissemination: DisseminationQueue::new(),
+            dissemination: DisseminationQueue::with_stats(stats.clone()),
             config,
             transport,
             membership_watch: None,
@@ -505,7 +506,7 @@ impl<T: MustardTransport> MustardNode<T> {
             send_failures: SendFailureLog::default(),
             implausible: ImplausibleLog::default(),
             oversize_extension_logged: false,
-            stats: super::stats::GossipStats::default(),
+            stats,
         }
     }
 

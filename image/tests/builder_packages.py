@@ -12,10 +12,11 @@ Recommends), and RemoveFiles= drops Buildah's test helpers.
 `manifest` reads the JSON manifests mkosi writes beside a built image, which
 list what was actually installed, dependencies included. It fails unless
 each has Buildah, its configuration (containers-common and
-containers-image), a network stack, a runtime and gpg, and fails if a
-recommend the node never uses came in: GnuPG's agents (libgpgme takes
+containers-image), a network stack and gpg, and fails if a recommend the
+node never uses came in: GnuPG's agents (libgpgme takes
 "gnupg | gpg"), fuse-overlayfs (the node builds with vfs), crun (it runs
-RUN steps with runc) or cpp.
+RUN steps with runc) or cpp. The runc it runs them with is the image's own
+build, not a package: runc_pin.py checks that one (#2909).
 """
 
 import json
@@ -26,7 +27,7 @@ from pathlib import Path
 # What mkosi.conf has to name: Buildah, and the recommends it can't build
 # without. netavark is containers-common's network stack; apt would
 # otherwise pick any provider of container-network-stack.
-NAMED = ("buildah", "netavark", "gpg", "runc", "uidmap")
+NAMED = ("buildah", "netavark", "gpg", "uidmap")
 # What a built image has to have: the above, and Buildah's configuration.
 INSTALLED = (*NAMED, "golang-github-containers-common", "golang-github-containers-image")
 UNWANTED = ("gnupg", "dirmngr", "gpg-agent", "gpgsm", "fuse-overlayfs", "crun", "cpp")

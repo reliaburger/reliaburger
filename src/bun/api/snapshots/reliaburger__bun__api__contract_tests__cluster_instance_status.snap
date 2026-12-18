@@ -8,7 +8,7 @@ expression: rows
     "id": "db-a-0",
     "app_name": "db-a",
     "namespace": "pg",
-    "state": "running",
+    "state": "ready",
     "restart_count": 0,
     "host_port": 31002,
     "pid": 4242,

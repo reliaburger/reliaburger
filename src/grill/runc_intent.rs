@@ -127,9 +127,20 @@ pub struct RuntimeIntent {
     pub roles: RuntimeRoles,
     /// Discovery ownership survives runtime exit independently of its launcher.
     pub network_reference: Option<NetworkReferenceState>,
+    /// The signal the image's `STOPSIGNAL` asks for (#1309), recorded once
+    /// the image is pulled, when the app names no signal of its own. The
+    /// original spec can't carry it: it's published before the pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_stop_signal: Option<super::stop::StopSignal>,
 }
 
 impl RuntimeIntent {
+    /// The signal a graceful stop sends this generation: the app's own,
+    /// else its image's, else SIGTERM.
+    pub fn stop_signal(&self) -> super::stop::StopSignal {
+        super::stop::StopPolicy::signal_with_image(self.spec.stop.as_ref(), self.image_stop_signal)
+    }
+
     /// Prove that this execution belongs to an earlier Linux kernel.
     pub async fn from_previous_boot(&self) -> io::Result<bool> {
         let original = self.boot_id.clone();
@@ -440,6 +451,7 @@ impl IntentClaim {
                 configuration: self.journal.configuration.clone(),
                 phase: IntentPhase::Owned,
                 network_reference: None,
+                image_stop_signal: None,
                 roles: RuntimeRoles {
                     launcher: None,
                     rootless_network: None,
@@ -524,6 +536,41 @@ impl IntentClaim {
         .map_err(io::Error::other)?
     }
 
+    /// Record the stop signal the image asks for (#1309), once it's pulled,
+    /// so every later stop sends it, after a Bun restart too. Only a live
+    /// generation can take one; recording the same signal twice is a no-op.
+    pub async fn record_image_stop_signal(
+        mut self,
+        signal: super::stop::StopSignal,
+    ) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let record = self
+                .record
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no runtime intent"))?;
+            if record.phase != IntentPhase::Owned {
+                return Err(io::Error::other(
+                    "a retired runtime intent takes no stop signal",
+                ));
+            }
+            if record.image_stop_signal == Some(signal) {
+                return Ok(self);
+            }
+            record.image_stop_signal = Some(signal);
+            persist(
+                &self
+                    .journal
+                    .directory
+                    .join("records")
+                    .join(&self.instance.0),
+                record,
+            )?;
+            Ok(self)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Save confirmed discovery withdrawal before the runtime may free its address.
     pub async fn release_network(mut self, reference: NetworkReference) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || {
@@ -581,6 +628,7 @@ impl IntentClaim {
                         "runtime exit evidence changed after retirement",
                     ));
                 }
+                remove_abandoned_writes(&self.journal, &self.instance)?;
                 return Ok(self);
             }
             record.phase = IntentPhase::Retired { exit_code };
@@ -596,6 +644,7 @@ impl IntentClaim {
                     .join(&self.instance.0),
                 record,
             )?;
+            remove_abandoned_writes(&self.journal, &self.instance)?;
             Ok(self)
         })
         .await
@@ -645,6 +694,16 @@ impl IntentClaim {
         .await
         .map_err(io::Error::other)?
     }
+}
+
+/// Remove the temporaries of intent writes a crash cut short (#2363).
+///
+/// Call only from a claim that is retiring its generation: the claim's lock
+/// excludes every other writer of the record.
+fn remove_abandoned_writes(journal: &IntentJournal, instance: &InstanceId) -> io::Result<()> {
+    crate::sesame::identity::remove_abandoned_atomic_writes(
+        &journal.directory.join("records").join(&instance.0),
+    )
 }
 
 fn persist(directory: &Path, record: &RuntimeIntent) -> io::Result<()> {
@@ -799,6 +858,37 @@ mod inventory_tests {
         let later = claim.record().unwrap().generation.clone();
         assert!(journal.generation_ended(&instance, &owned).await.unwrap());
         assert!(!journal.generation_ended(&instance, &later).await.unwrap());
+    }
+
+    /// A crash between an intent write and its rename leaves a temporary
+    /// beside `intent.json`. An owned generation keeps it, since a write may
+    /// be under way; retirement, and a retirement replayed by recovery,
+    /// removes it (#2363).
+    #[tokio::test]
+    async fn retirement_removes_abandoned_intent_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = journal(root.path());
+        let instance = InstanceId("default__web-0".into());
+        let claim = journal.claim(&instance, None).await.unwrap();
+        let claim = claim.publish(&spec()).await.unwrap();
+        let directory = journal.directory.join("records").join(&instance.0);
+        let abandoned = directory.join(".reliaburger-crashed");
+        std::fs::write(&abandoned, b"{").unwrap();
+        let claim = claim.retain_network(1).await.unwrap();
+        assert!(abandoned.exists());
+
+        let reference = match &claim.record().unwrap().network_reference {
+            Some(NetworkReferenceState::Held(reference)) => reference.clone(),
+            other => panic!("{other:?}"),
+        };
+        let claim = claim.release_network(reference).await.unwrap();
+        let claim = claim.retire(Some(0)).await.unwrap();
+        assert!(!abandoned.exists());
+
+        std::fs::write(&abandoned, b"{").unwrap();
+        claim.retire(Some(0)).await.unwrap();
+        assert!(!abandoned.exists());
+        assert!(directory.join("intent.json").exists());
     }
 
     #[tokio::test]

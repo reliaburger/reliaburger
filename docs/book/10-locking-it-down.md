@@ -261,16 +261,26 @@ Only the leader signs, and leaders come and go. In December 2026 the 0.3.6 eight
 
 The mTLS app does what the previous section recommends: it waits for `cert.pem` to appear before it does anything else, including opening its health port. So its probe was refused, again and again, while it waited. The rotation tick does retry a missing identity every 30 seconds, but it only did so for instances in `Running`, and this one was still in `HealthWait`, waiting for a first healthy probe it could never pass. Nothing asked the leader again. After 60 refused probes the startup grace from Chapter 1 ran out. That grace assumes a probe that never passes is a wrong path or port, which fails the same way every time, so the node stopped the instance and marked it `Failed` for good. Here the probe was fine. The certificate was missing.
 
-Two changes close the loop, one for each half. First, the rotation tick retries a missing identity for every started instance, `HealthWait` and `Unhealthy` as well as `Running`:
+Two changes close the loop, one for each half. First, the rotation tick retries a missing identity for every started instance, `HealthWait` and `Unhealthy` as well as `Running` (and, since #3005 below, `Starting`). The states it retries live in one small function with an exhaustive `match`, so a new `ContainerState` variant won't compile until someone decides whether it needs a certificate:
 
 ```rust
-if retry_missing
-    && matches!(
-        inst.state,
-        ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy
-    )
-{
+fn awaits_identity(state: ContainerState) -> bool {
+    match state {
+        ContainerState::Starting
+        | ContainerState::HealthWait
+        | ContainerState::Running
+        | ContainerState::Unhealthy => true,
+        ContainerState::Pending
+        | ContainerState::Preparing
+        | ContainerState::Initialising
+        | ContainerState::Stopping
+        | ContainerState::Stopped
+        | ContainerState::Failed => false,
+    }
+}
 ```
+
+`matches!` would be shorter, but it has an implicit "everything else is `false`", and that's exactly the arm that hid `Starting`.
 
 A leader that's back within the grace now signs in time, and the app comes up without a restart. Second, for an outage that outlasts the grace, the agent checks what was missing before it gives up. When the grace runs out on an instance with no identity, on a cluster that issues them, it names a different cause, `RestartCause::IdentityMissing`, and the instance is restarted under its restart policy instead of failed. The decision carries the probe and the failures in a row, as `restart.never_healthy` does, so `relish agent explain` shows which probe was waiting:
 
@@ -297,6 +307,14 @@ What if the leader never comes back? Then the replica restarts once per grace, f
 Adding the variant made the compiler stop us again, as it did when `NeverHealthy` arrived in Chapter 1: `retry_restart` matches on the cause to name the decision it records, so we had to say what an `IdentityMissing` restart is called. It's `restart.identity_missing`, and `relish agent explain` shows it.
 
 Two tests in `src/bun/agent/tests/` pin the fix against a "leader" that hangs up on every CSR. `missing_identity_is_retried_before_the_first_healthy_probe` deploys a health-checked app, lets its CSR fail, and checks that the next retry tick starts a new signing while the instance is still in `HealthWait`. `a_replica_never_healthy_without_its_identity_is_restarted_not_failed` refuses every probe until the grace runs out, and checks that the instance is killed and restarted once, with one `restart.identity_missing` decision, not `Failed`. Then the leader comes back: the retry tick asks again, the signature lands, the first healthy probe passes, and the replica is `Running`, all in the same agent, with no Bun restart. Its twin, `a_replica_never_healthy_with_its_identity_is_still_failed`, gives the instance a certificate first and checks that a probe that's really wrong still ends in `Failed`.
+
+### Identity before health, on every path
+
+A fresh instance gets its identity right after it launches, before anyone probes it. A rolling or blue-green replacement didn't. It was launched, registered, and then had to pass its deploy health check before the worker asked for its certificate. For most apps the order doesn't matter. For the mTLS app it's fatal: it waits for `cert.pem` before it listens, so the health check was refused until it timed out, the replacement was rolled back, and the next attempt did the same. The 0.4.0 gate's fast tier caught it ([#3005](https://github.com/reliaburger/reliaburger/issues/3005)). A Bun restart sent `soak-mtls-a` down the rolling path, and eleven replacements in a row failed with `ConnectionRefused` while the app ran a replica short for 28 minutes. The retry tick couldn't rescue them either, because a replacement stays `Starting` until it's healthy, and `Starting` wasn't on the list.
+
+So `start_replacement` and the blue-green loop now call `provision_identity` straight after `register_rolling_instance`, before the health wait, as the fresh path does. A signing that fails doesn't fail the replacement: `provision_identity` returns nothing to fail with, the health check decides as before, and the rotation tick, which now covers `Starting`, asks again. The wait is bounded by `WORKLOAD_SIGNING_TIMEOUT` and comes before the health clock starts, so it doesn't eat into `health_timeout`.
+
+`replacement_that_needs_its_certificate_to_be_healthy_is_rolled_out` runs both strategies against a real signing leader, with a health endpoint that answers 200 only once a replacement's identity directory holds `cert.pem`. Before the fix both rolled back. `missing_identity_is_retried_for_a_starting_replacement` checks that the retry tick asks for a `Starting` instance's identity.
 
 ### What we built
 
@@ -1651,6 +1669,8 @@ Without the guard, a stray finalise on a scope that only holds read-only keys wo
 
 The API mirrors the same fail-safe instinct: a malformed body to `/v1/secret/rotate` returns `400`, never a silent default rotation. Mutating cluster key state should take a deliberate request, not a typo.
 
+Only the council leader can write the new key, and the handler used to call `council.write` wherever the request landed. A soak in December 2026 (#2701) sent a rotation to node 1 just after a fault had moved the leader to node 2, and every rotate and finalise came back as a `500` "not the leader". The other cluster writes had long forwarded to the leader, so the fix is the same few lines they use: once the body parses, `council_to_forward_to` returns the council when this node doesn't lead, and `forward_to_leader` sends the request on with the caller's own token. The leader repeats every check, including the namespace's "has it opted in?" test, which a follower's replica could answer from stale state.
+
 ### Verify before you retire
 
 The three invariants keep the *window* safe. But the window still ended on trust: finalise deleted the old key as soon as an active replacement existed, taking the operator's word that every stored secret had been re-encrypted. Finalise early — before re-applying an app whose config still carries generation-N ciphertext — and that secret is bricked the moment the key is gone. A guard that trusts the operator isn't a guard.
@@ -1915,9 +1935,9 @@ pub struct NodeLeafRecord {
 
 Finalise for the Node CA is then a filter: any node whose latest leaf has the retiring generation (or an older one) and isn't decommissioned blocks it, by name. Workload and ingress leaves aren't recorded one by one (a workload renews every half hour, and ingress serials are random), so for those roles finalise waits for `until`. Once `until` passes, it doesn't matter what the records say: every leaf the old CA could have signed has expired.
 
-Is a record proof that the node *installed* its new leaf? No. A renewal whose answer is lost leaves a record that's newer than the leaf on disk. The node retries, because it still needs the leaf, and the operator-facing rotation (the plan's R4) adds an acknowledgement from every node before it finalises.
+Is a record proof that the node *installed* its new leaf? No. A renewal whose answer is lost leaves a record that's newer than the leaf on disk. The node retries, because it still needs the leaf, but finalise doesn't wait for the retry. We thought the acknowledgement in part three closed this. It didn't, and "Allocated isn't installed", at the end of part three, tells how we found out and what we changed.
 
-The tests in `ca_rotation.rs` pin each rule: the generation goes from 0 to 1, a retried begin is a no-op, a stacked rotation is refused and leaves the state untouched while another role rotates freely, a CA from a different root is refused, and finalise is refused while `node-b` still holds its old leaf, then passes once its renewal is allocated. `ca_rotation_through_the_log_waits_for_every_node_leaf` in the state machine drives the same story through real log entries.
+The tests in `ca_rotation.rs` pin each rule: the generation goes from 0 to 1, a retried begin is a no-op, a stacked rotation is refused and leaves the state untouched while another role rotates freely, a CA from a different root is refused, and finalise is refused while `node-b` still holds its old leaf, then passes once it has renewed and shown its new leaf (since #2720; before that, once its renewal was allocated). `ca_rotation_through_the_log_waits_for_every_node_leaf` in the state machine drives the same story through real log entries.
 
 ## Rotating a CA, part two: trusting both
 
@@ -2174,6 +2194,7 @@ enum Clients {
 struct LiveClient {
     identity: LiveNodeIdentity,
     crl: CrlHandle,
+    default_bearer: Option<String>,
     built: Mutex<(SerialNumber, Client)>,
 }
 
@@ -2182,7 +2203,11 @@ impl LiveClient {
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         let serial = self.identity.snapshot().serial;
         if built.0 != serial {
-            match build_live_cluster_http_client(&self.identity, self.crl.clone(), None) {
+            match build_live_cluster_http_client(
+                &self.identity,
+                self.crl.clone(),
+                self.default_bearer.as_deref(),
+            ) {
                 Ok(client) => built.1 = client,
                 Err(error) => diag!("cluster http: kept the previous client after a leaf renewal: {error}"),
             }
@@ -2201,7 +2226,44 @@ The catch is that a caller has to ask for the client per request. The placement 
 
 `no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal` in `tests/suite/node_renewal.rs` sends six polls at once before the renewal, after it and after finalise, through a live `ClusterHttp` and through a client built once, the way Bun's was. The live one must get six 200s every time. The one built once must get at least one 403 after finalise; if it didn't, the test's setup would have left no stale connection behind, and the first assertion would prove nothing. The cluster test now polls the leader from every node through `ClusterHttp::live`, four requests at a time, throughout the rotation, and fails if a single poll is refused.
 
+That left one pool with the old habit. Bun's registry client, which the Pickle peer-to-peer pulls, the replica copies the leader asks for and the heal loop all share, was built once at startup with `build_live_cluster_http_client` and kept for the life of the node (#2770). It never caused a 403. The Pickle router isn't behind `refuse_stale_tls_peer`, and it authorises node-to-node writes by the service token, not by the certificate. So after finalise its stale connections went on working, carrying a leaf that no trusted CA vouched for. Nothing failed, which is exactly why it had to change: once a rotation retires a CA, nothing in use should still depend on it.
+
+There were two ways to fix it. Put the Pickle router behind the same stale-peer check, so its stale connections get refused and replaced, or build the registry client from the live identity, so it drops its pool like the cluster client does. We took the second. The first would turn a quiet stale connection into a refused image pull or replica copy, which the caller would have to retry, and the cluster client had just shown how a pool full of them becomes six failures at once. The second never sends the old leaf at all, and it reuses `LiveClient` as it is.
+
+There was one wrinkle. The registry client sends the service token on every request as a default `Authorization` header, because the P2P code calls `reqwest` directly rather than going through `ClusterHttp::get`. A client rebuilt after a renewal with no header would have swapped a leaf problem for a 401. So `ClusterHttp::live_with_default_bearer` stores the token in `LiveClient` and builds every client, the first and each one after a renewal, with it. `ClusterHttp::live` is now that constructor with no token. `ClusterSource` and `ReplicaClient` hold the `ClusterHttp` and take a client per pull or copy, and the heal loop takes one per tick. `the_registry_client_drops_its_pool_when_the_node_renews` in `tests/suite/node_renewal.rs` polls through the client handed out, with no bearer of its own, six at a time. The placement route checks both the leaf and the token, so six 200s after finalise show the new pool carries the new leaf *and* the token. Built once, as before, the same client got six 403s.
+
 Four things went into the Raft log, the snapshot and a node-to-node body (`PendingIntermediate`, `trust_generation`, two `RaftRequest` variants and the acknowledgement), so the protocol and state generations in `src/compatibility.rs` went up by one each.
+
+### Allocated isn't installed
+
+Fixing #2713 meant reading finalise closely, and that turned up a second hole (#2720), one no run had hit yet. The council records a node as moved when it *allocates* the renewal's serial. `issue_renewal` writes `AllocateNodeSerial`, signs the leaf and sends it back, and only then does the node install it. If the answer is lost, or the node crashes before `LiveNodeIdentity::replace` saves the leaf, the record says "new CA" while the node holds only its old leaf. The trust acknowledgement doesn't help: it says which CAs the node *trusts*, not which one signed the leaf it *holds*. So finalise could pass, retire the old CA, and leave that node with a leaf nobody trusts. It couldn't connect, and it couldn't renew either, because renewal checks the leaf too.
+
+There were two ways out:
+
+1. **Finalise waits for proof.** The node shows the leader its new leaf, and finalise counts only the nodes that have.
+2. **A stranded node can still renew.** The renewal route accepts a leaf from the retired CA.
+
+The second one recovers more cases, a node that was switched off right through finalise among them. But a Node CA is rotated, among other reasons, because its key may have leaked. If renewal still accepted that CA's leaves, whoever held the leaked key could mint a leaf for any node and renew it onto the new CA, which defeats the point of rotating. We could pin the stranded node's exact old public key, but then the council keeps per-node state about old leaves *and* a retired CA it must never otherwise trust. That's as much new state as the first option, for a weaker guarantee.
+
+So we took the first. A node already proves things to the leader: its trust acknowledgement is an mTLS request, and the renewal worker's client opens a fresh connection for every request (`pool_max_idle_per_host(0)`), so the leaf on that handshake is the one the node holds now. The leader was already checking that leaf's chain. Now it also notes *which* trusted Node CA signed it, and carries that generation in the log entry:
+
+```rust
+AcknowledgeNodeTrust {
+    node_id: String,
+    generation: u64,
+    leaf_generation: u64,
+},
+```
+
+Applying it raises the node's new `NodeLeafRecord::installed_generation`, and never lowers it. Finalise's "who still depends on the old CA?" filter reads `installed_generation` now, not the allocation's `ca_generation`. On the node, `trust_acknowledgement_due` fires in one more case: the live leaf's generation is newer than the record's `installed_generation`, which is the case about five seconds after a renewal lands. A node whose answer was lost still holds an old leaf, so `early_renewal_due` stays true for it and it renews again. Nobody has to step in.
+
+The leader doesn't take the node's word for the generation, just as it doesn't for the trust set. `leaf_generation` comes from the certificate on the handshake, which only the holder of the leaf's private key can present. A node that's gone for good holds finalise up, as it already did for the trust acknowledgement, and the refusal says to decommission it. A node seen for the first time starts with `installed_generation` equal to the CA that signs its leaf: a join whose answer was lost leaves the node with no leaf at all, so there's nothing for finalise to strand.
+
+The ordering in `early_renewal_due` still reads the allocation, not the proof. Waiting for proof there would make each node wait one more acknowledgement for the node before it, and the ordering only exists so that not everyone moves at once. Finalise is where being wrong costs something.
+
+`finalise_is_refused_while_an_allocated_renewal_is_not_installed` in `ca_rotation.rs` and `a_lost_renewal_response_holds_finalise_until_the_node_presents_its_new_leaf` in `tests/suite/node_renewal.rs` both failed before the fix. The second uses a real council: the node renews, the test throws the answer away, and finalise passed. Now finalise is refused, naming the node; the node renews again, acknowledges with its new leaf, and finalise passes.
+
+The new field changes the Raft snapshot and the `AcknowledgeNodeTrust` entry. 0.4.0 had already bumped both generations for its first format change, so this one adds a line to that release's list in `src/compatibility.rs` and bumps nothing.
 
 ## Certificate revocation
 
@@ -2317,6 +2379,8 @@ The key difference from the sync version: it doesn't block the tokio runtime, so
 For a long time that resolution went nowhere. The parser worked, the async re-resolver worked, `egress_to_bpf_entries` built the map entries — but nothing wrote them to the kernel, so `[egress] allow = […]` was a comment. Wiring it in raises one genuinely new problem: **which cgroup?**
 
 The eBPF `connect4` hook, when it sees a non-VIP destination, asks `bpf_get_current_cgroup_id()` — the cgroup of whichever process is calling `connect()` — and looks that id up in `egress_enabled_map`. If enforcement is on for that cgroup, the destination must be present in `egress_map` or the connection is refused. So the userspace side has to know each instance's cgroup id, and it has to be *the same number the kernel will produce*.
+
+Notice the "non-VIP". A connect to a service VIP never reaches the egress check: `route_vip` applies the view lease, any Smoker fault and namespace isolation (with the service's `allow_from`), rewrites the address and returns. So an app with `allow = ["api.stripe.com:443"]` can still call `redis.internal` without listing it, as long as isolation lets it. Connect to one of Redis's instances at its container address, though, and the hook runs `real_destination_denied` and then the allowlist, which doesn't name it, so that connect fails with `EPERM`. That's on purpose. An allowlist answers "where may this app go outside the cluster's services?", and a service already has a policy saying who may call it. Making every caller list the services it uses would mean two lists to keep in step, and a container address on a list goes stale the next time the scheduler moves the instance. The cost is that an allowlist alone doesn't confine an app inside the cluster: what stops it calling a service is that service's namespace and `allow_from`. The manual didn't say so until the network soak (#2676) tripped over it and #2685 asked for the sentence.
 
 On cgroup v2 that number is the inode of the instance's cgroup directory. We read `/proc/<pid>/cgroup` — the `0::<path>` line is the v2 path — join it under `/sys/fs/cgroup`, and `stat` the directory. Its `st_ino` is exactly what `bpf_get_current_cgroup_id()` returns. (This is our first time reaching for `MetadataExt::ino()` — the Unix-specific extension trait that exposes the raw inode number that portable `std::fs::Metadata` hides.)
 

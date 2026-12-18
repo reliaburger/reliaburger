@@ -165,6 +165,7 @@ pub(super) async fn token_list_handler(
             crate::bun::cluster_view::TokenSummary {
                 name: token.name.clone(),
                 role: token.role.to_string(),
+                kind: token.kind,
                 scope: token.scope.clone(),
                 created_at: unix_seconds(token.created_at),
                 expires_at: token.expires_at.map(unix_seconds),

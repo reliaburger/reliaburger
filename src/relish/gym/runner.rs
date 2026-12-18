@@ -445,7 +445,7 @@ async fn wait_running(
             .map_err(error(&format!("read {app}'s instances")))?;
         let running = instances
             .iter()
-            .filter(|instance| instance.state == "running")
+            .filter(|instance| instance.state == "ready")
             .count();
         if running >= replicas as usize && running == instances.len() {
             return Ok(());

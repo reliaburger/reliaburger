@@ -310,12 +310,12 @@ admin token. Export from a cluster, not a standalone node: a standalone node
 keeps no cluster configuration, so keep and re-apply the files you gave it.
 
 The export holds apps, scheduled jobs, namespaces with their quotas,
-permissions and policies, in one directory per namespace:
+permissions, policies and failover addresses, in one directory per namespace:
 
 ```text
 prod-export/
   manifest.toml               export format, the secrets' key, what was left out
-  cluster.toml                namespaces, permissions, policies
+  cluster.toml                namespaces, permissions, policies, addresses
   namespaces/prod/apps.toml
   namespaces/prod/jobs.toml
 ```
@@ -540,13 +540,13 @@ without it Bun runs at 0 and can lose to any daemon that asked for less.
 
 ### Small devices
 
-Bun locks the code pages it has run into memory. Without the lock, a node
-short of memory has the kernel drop pages of Bun's own code and read them back
-from disk when they next run, and Bun's agent loop stalls while it waits. The
-lock costs memory the kernel can't reclaim: about 100 MB on a 2 GB node,
-measured in the 0.3.6 rehearsal, which is 5% of the machine.
+Bun reads all of its code, and the code of the libraries it links, into memory
+at startup and locks it there. Without the lock, a node short of memory has
+the kernel drop pages of Bun's own code and read them back from disk when they
+next run, and Bun's agent loop stalls while it waits. The lock costs memory
+the kernel can't reclaim: about 120 MiB, which is 6% of a 2 GB node.
 
-On a node where that 100 MB matters more than the stalls, turn the lock off:
+On a node where that 120 MiB matters more than the stalls, turn the lock off:
 
 ```toml
 [node]
@@ -622,7 +622,10 @@ can and records a partial result naming each refused one in the sync status.
 The applied commit doesn't move until everything applies, so the next poll
 retries the rest.
 
-GitOps reconciles apps, namespaces and permissions. Any `[job.*]` declaration,
+GitOps reconciles apps, namespaces, permissions, policies and failover
+addresses (`[address.NAME]`). An address removed from the repository is given
+up by its holder first, as `relish addresses remove` does; who holds an
+address is the cluster's business, not the repository's. Any `[job.*]` declaration,
 including a cron registration or a `run_before = ["app.web"]` migration, refuses
 the whole commit before desired-state writes. The failed sync names the jobs;
 the applied SHA stays at the previous successful commit. Use `relish apply`

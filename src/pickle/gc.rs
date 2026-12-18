@@ -120,7 +120,8 @@ pub fn gc_candidates(
         .collect();
 
     // Protect all layers from manifests that have tags or are actively deployed
-    for (digest_str, manifest) in &catalog.manifests {
+    for manifest in catalog.manifests.values() {
+        let digest_str = &manifest.digest.0;
         let is_tagged = manifest
             .tags
             .iter()
@@ -157,7 +158,6 @@ pub fn gc_candidates(
         }
     }
 
-    let holder_index = catalog.holder_index();
     let mut candidates: Vec<Digest> = Vec::new();
     for blob_digest in &local_blobs {
         if protected_digests.contains(blob_digest.as_str()) {
@@ -168,9 +168,8 @@ pub fn gc_candidates(
             continue;
         }
 
-        let holders = holder_index
-            .get(blob_digest.as_str())
-            .copied()
+        let holders = catalog
+            .holders(blob_digest.as_str())
             .filter(|holders| !holders.is_empty());
         let Some(holders) = holders else {
             // Untracked blob: an orphan, unless it's a push still in
@@ -208,7 +207,7 @@ pub fn gc_candidates(
 /// manifest's own bytes included), for the delete-time re-check.
 pub fn referenced_digests(catalog: &ManifestCatalog) -> HashSet<String> {
     let mut referenced = HashSet::new();
-    for (_, manifest) in &catalog.manifests {
+    for manifest in catalog.manifests.values() {
         for digest in manifest.referenced_digests() {
             referenced.insert(digest.0.clone());
         }
@@ -449,7 +448,7 @@ mod tests {
         // entry for the manifest blob, so it looks like an orphan.
         catalog
             .layer_locations
-            .retain(|(d, _)| d != manifest_digest.as_str());
+            .retain(|d, _| d != manifest_digest.as_str());
 
         let result = gc_candidates(&store, &catalog, &HashSet::new(), &default_config()).unwrap();
         assert!(
@@ -660,9 +659,10 @@ mod tests {
         }
 
         // A manifest that exists but has no tags and is recent.
-        catalog
-            .manifests
-            .push((manifest.digest.0.clone(), manifest.clone()));
+        catalog.manifests.insert(
+            format!("{}@{}", manifest.repository, manifest.digest.as_str()),
+            manifest.clone(),
+        );
 
         let config = GcConfig {
             retain_days: 7,

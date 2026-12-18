@@ -639,13 +639,13 @@ async fn qualify_registry_owner_crash(with_followers: bool) {
     assert!(
         catalogue
             .manifests
-            .iter()
-            .all(|(_, manifest)| manifest.repository != repository)
+            .values()
+            .all(|manifest| manifest.repository != repository)
     );
     assert!(
         catalogue
             .manifests
-            .iter()
-            .any(|(_, manifest)| manifest.repository == "ordinary")
+            .values()
+            .any(|manifest| manifest.repository == "ordinary")
     );
 }

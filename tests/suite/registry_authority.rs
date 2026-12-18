@@ -773,7 +773,7 @@ async fn worker_and_follower_pushes_commit_through_the_advertised_leader() {
             registry_port: 0,
             peer_scheme: "https".into(),
             concurrency: 2,
-            client: reqwest::Client::new(),
+            client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
             upstream: None,
             pull_through: false,
             cache_recheck_secs: 300,

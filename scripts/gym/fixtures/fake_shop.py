@@ -357,9 +357,8 @@ class FakeShopCluster:
     def create_staging_access(self, name, namespace):
         return "staging-token" if self.platform == "reliaburger" else None
 
-    def newest_proposal(self, author):
-        proposals = self.world.load()["proposals"]
-        return proposals[-1]["id"] if proposals else None
+    def proposals(self, author):
+        return [proposal["id"] for proposal in self.world.load()["proposals"]]
 
     def apply_proposal(self, text):
         found = re.search(r"deployment/(\w+) --replicas=(\d+)", text or "")

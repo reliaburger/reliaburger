@@ -234,6 +234,14 @@ struct SetupOptions {
         conflicts_with_all = ["quickstart", "advertise", "api_port", "ingress_port", "development_binaries", "release_mirror"]
     )]
     remove: bool,
+    /// Trust a --ssh machine's SSH host key the first time this computer
+    /// meets it, and record it in your known_hosts (OpenSSH's
+    /// StrictHostKeyChecking=accept-new). Only a machine with no recorded
+    /// key: a key that changed since it was recorded is still refused, and so
+    /// is a known machine's key of another type. The report lists each
+    /// fingerprint: compare them with the machines' consoles.
+    #[arg(long, requires = "ssh", conflicts_with = "quickstart")]
+    accept_new_host_keys: bool,
 
     /// Accept the default answer to every question (non-interactive).
     #[arg(long)]
@@ -444,6 +452,15 @@ struct MetricsOptions {
     /// How far back to look (e.g. "90s", "15m", "1h").
     #[arg(long, default_value = "15m")]
     since: String,
+    /// A histogram percentile to show, from 0 to 1 (0.99 is p99).
+    /// Repeat for several; the default is p50, p95 and p99.
+    #[arg(long = "quantile", value_name = "Q", value_parser = reliaburger::relish::metrics_cmd::parse_quantile)]
+    quantile: Vec<f64>,
+    /// Latency against load: the window's whole minutes grouped by request
+    /// rate, with p50 and p99 for each rate band, from the app's latency
+    /// histogram (or the one `--name` names).
+    #[arg(long)]
+    by_load: bool,
 }
 
 // `relish init`, boxed to keep the generated `Command` parser
@@ -626,9 +643,10 @@ struct FaultDiskIoArgs {
 struct FaultCpuArgs {
     /// Target service name.
     target: String,
-    /// CPU consumption percentage (e.g. "50%").
+    /// Share of the service's CPU to take away (e.g. "50%" leaves it half).
     percentage: String,
-    /// Number of cores to stress.
+    /// Cores the percentage is counted from (default: as many as the
+    /// service has).
     #[arg(long)]
     cores: Option<u32>,
     /// Fault duration (default: 10m).
@@ -808,7 +826,7 @@ enum Command {
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
+    /// Show every workload on every node, with its latest CPU, memory, CPU throttling and request rate beside p50 and p99.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///
@@ -1005,7 +1023,8 @@ enum Command {
         #[arg(long)]
         namespace: Option<String>,
     },
-    /// Show ingress routing table.
+    /// Show the ingress routing table as the answering node serves it,
+    /// with each route's request body limit there.
     Routes,
     /// Inject faults for chaos testing (Smoker).
     Fault {
@@ -1204,6 +1223,17 @@ enum Command {
         #[command(subcommand)]
         action: GitopsAction,
     },
+    /// Show the cluster's ACME directory, contact and account, and each
+    /// `tls = "acme"` host's certificate dates and last failure (no keys),
+    /// or change the settings: with --set, replace them from a TOML file's
+    /// `[ingress]` section (admin only).
+    Acme {
+        /// A TOML file with an `[ingress]` section naming `acme_contact`,
+        /// such as a node's `node.toml`. Its `acme_ca_root` is read here and
+        /// sent as PEM.
+        #[arg(long, value_name = "FILE")]
+        set: Option<PathBuf>,
+    },
     /// List, take, renew, release or break leases on apps and namespaces,
     /// which keep agents and people from changing the same thing at once.
     Lease {
@@ -1228,6 +1258,12 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
+    },
+    /// The cluster's failover addresses: who holds each, and moving or
+    /// removing one.
+    Addresses {
+        #[command(subcommand)]
+        action: Option<AddressesAction>,
     },
     /// Back up the cluster's root CA, check the backup, and rotate intermediates.
     Ca {
@@ -1292,9 +1328,16 @@ enum Command {
         /// spike-signing-key.pub.pem.
         #[arg(long, value_name = "PEM")]
         key: Option<PathBuf>,
-        /// Install again on machines that installed from here already.
+        /// Install again on machines that installed from here already,
+        /// once each in this run. A machine an earlier --reinstall run
+        /// installed in the last 24 hours gets exit instead, so starting
+        /// the same command again doesn't wipe and reinstall it twice.
         #[arg(long)]
         reinstall: bool,
+        /// With --reinstall, install again on the machines an earlier
+        /// --reinstall run installed in the last 24 hours too.
+        #[arg(long, requires = "reinstall")]
+        reinstall_again: bool,
         /// Wipe this machine's disk without asking if it isn't blank
         /// (repeat for more). Other used disks are wiped only after a yes
         /// at this terminal; with no terminal, they're left alone.
@@ -1713,9 +1756,9 @@ enum ClusterAction {
         #[arg(required = true, value_parser = parse_machine)]
         machines: Vec<(String, std::net::IpAddr)>,
     },
-    /// Write the cluster's apps, scheduled jobs, namespaces, permissions
-    /// and policies as `relish apply` TOML, to carry them to a fresh
-    /// cluster. Changes nothing on the cluster, and says what it left out.
+    /// Write the cluster's apps, scheduled jobs, namespaces, permissions,
+    /// policies and failover addresses as `relish apply` TOML, to carry
+    /// them to a fresh cluster. Changes nothing on the cluster, and says what it left out.
     ///
     /// It needs an Admin token for the whole cluster, and a cluster: a
     /// standalone node has nothing to export. To carry secrets, make a key
@@ -1970,6 +2013,7 @@ async fn netboot(
     duration: std::time::Duration,
     key: Option<PathBuf>,
     reinstall: bool,
+    reinstall_again: bool,
     wipe: Vec<reliaburger::relish::netboot::MacAddress>,
     ipxe: reliaburger::relish::netboot::IpxeBuild,
     dhcp: reliaburger::relish::netboot::DhcpSetup,
@@ -1992,6 +2036,7 @@ async fn netboot(
         duration,
         keys,
         reinstall,
+        reinstall_again,
         wipe,
         ipxe,
         dhcp,
@@ -2141,6 +2186,24 @@ enum GitopsAction {
     /// Turn GitOps off for the whole cluster (admin only; audited). What
     /// GitOps wrote stays in place.
     Disable,
+}
+
+#[derive(Subcommand)]
+enum AddressesAction {
+    /// Hand an address over to another node (admin only), gracefully:
+    /// the holder drains, gives it up, and the leader grants it on.
+    Move {
+        /// The address's name.
+        name: String,
+        /// The node to hand it to; the best eligible node when left out.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Remove an address (admin only). Its holder gives it up first.
+    Remove {
+        /// The address's name.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2713,7 +2776,7 @@ enum FaultAction {
         #[command(flatten)]
         targeting: reliaburger::relish::fault::FaultTargeting,
     },
-    /// Consume CPU in a service's cgroup.
+    /// Cap a service's CPU, so it gets less than it's entitled to.
     Cpu(Box<FaultCpuArgs>),
     /// Push memory usage toward a service's limit.
     Memory {
@@ -2854,7 +2917,8 @@ async fn main() -> ExitCode {
             Err(error) => Err(error),
             Ok(source) if wait => {
                 use reliaburger::relish::apply_wait;
-                let timeout = timeout.unwrap_or(apply_wait::DEFAULT_TIMEOUT);
+                // Without --timeout the wait outlives the slowest app's
+                // rollout (apply_wait::default_timeout).
                 // Like `status`: a failure exits 3, 4 or 5, never 1, which
                 // means "applied, not ready in time".
                 return match apply_wait::run(&source, cli.output, break_lease, timeout).await {
@@ -2961,12 +3025,16 @@ async fn main() -> ExitCode {
                 ref namespace,
                 ref name,
                 ref since,
+                ref quantile,
+                by_load,
             } = *options;
             reliaburger::relish::metrics_cmd::metrics(
                 app,
                 namespace,
                 name.as_deref(),
                 since,
+                quantile,
+                by_load,
                 cli.output,
             )
             .await
@@ -3631,6 +3699,8 @@ async fn main() -> ExitCode {
                 .map_err(Into::into)
                 .and_then(|report| reliaburger::relish::output::print_output(&report, cli.output)),
         },
+        Command::Acme { set: None } => commands::acme_status(cli.output).await,
+        Command::Acme { set: Some(path) } => commands::acme_set(&path, cli.output).await,
         Command::Gitops { action } => match &action {
             GitopsAction::Status => commands::gitops_status(cli.output).await,
             GitopsAction::Set { path } => commands::gitops_set(path, cli.output).await,
@@ -3670,6 +3740,16 @@ async fn main() -> ExitCode {
                 LeaseAction::Break { target } => lease_cmd::lease_break(target, cli.output).await,
             }
         }
+        Command::Addresses { action } => match &action {
+            None => reliaburger::relish::addresses_cmd::addresses_list(cli.output).await,
+            Some(AddressesAction::Move { name, to }) => {
+                reliaburger::relish::addresses_cmd::addresses_move(name, to.as_deref(), cli.output)
+                    .await
+            }
+            Some(AddressesAction::Remove { name }) => {
+                reliaburger::relish::addresses_cmd::addresses_remove(name, cli.output).await
+            }
+        },
         Command::Policy { action } => match &action {
             PolicyAction::List => reliaburger::relish::policy_cmd::policy_list(cli.output).await,
             PolicyAction::Audit => reliaburger::relish::policy_cmd::policy_audit(cli.output).await,
@@ -4012,6 +4092,7 @@ async fn main() -> ExitCode {
             duration,
             key,
             reinstall,
+            reinstall_again,
             wipe,
             ipxe,
             mode_dhcp_proxy,
@@ -4032,6 +4113,7 @@ async fn main() -> ExitCode {
                 duration,
                 key,
                 reinstall,
+                reinstall_again,
                 wipe,
                 ipxe,
                 dhcp,
@@ -4291,6 +4373,7 @@ async fn main() -> ExitCode {
                 timings,
                 profile,
                 remove,
+                accept_new_host_keys,
                 yes,
                 ref dir,
                 ref release_url,
@@ -4311,37 +4394,29 @@ async fn main() -> ExitCode {
                         name: name.unwrap_or_else(|| "servers".into()),
                         targets,
                         confirmed: yes,
+                        accept_new_host_keys,
                         output: cli.output,
                     })
                     .await,
                 );
             }
             if let Some(machines) = ssh {
-                let run = async {
-                    let targets = reliaburger::relish::quickstart::ssh::parse_targets(&machines)?;
-                    let advertise = advertise
-                        .iter()
-                        .flat_map(|list| list.split(','))
-                        .map(str::parse)
-                        .collect::<Result<Vec<std::net::Ipv4Addr>, _>>()?;
-                    reliaburger::relish::quickstart::server_runner::run(
-                        reliaburger::relish::quickstart::server_runner::Options {
-                            name: name.unwrap_or_else(|| "servers".into()),
-                            targets,
-                            advertise,
-                            api_port: api_port.unwrap_or(19117),
-                            ingress_port: ingress_port.unwrap_or(18080),
-                            development_binaries,
-                            release_mirror,
-                            profile: profile.into(),
-                            output: cli.output,
-                        },
-                    )
-                    .await
-                };
-                run.await.map_err(|error: anyhow::Error| {
-                    reliaburger::relish::RelishError::InitFailed(format!("{error:#}"))
-                })
+                use reliaburger::relish::quickstart::server_runner;
+                return finish_outcome(
+                    server_runner::run_command(server_runner::Request {
+                        machines,
+                        advertise: advertise.into_iter().collect(),
+                        name: name.unwrap_or_else(|| "servers".into()),
+                        api_port: api_port.unwrap_or(19117),
+                        ingress_port: ingress_port.unwrap_or(18080),
+                        development_binaries,
+                        release_mirror,
+                        profile: profile.into(),
+                        accept_new_host_keys,
+                        output: cli.output,
+                    })
+                    .await,
+                );
             } else if quickstart {
                 reliaburger::relish::quickstart::runner::run(
                     reliaburger::relish::quickstart::runner::Options {
@@ -4636,7 +4711,9 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::Images { .. }
         | Command::Batch { .. }
         | Command::Gitops { .. }
+        | Command::Acme { .. }
         | Command::Policy { .. }
+        | Command::Addresses { .. }
         | Command::Lease { .. }
         | Command::Proposal { .. }
         | Command::Undo { .. }
@@ -4854,6 +4931,8 @@ mod tests {
         "run",
         "secret",
         "gitops",
+        "acme",
+        "addresses",
         "policy",
         "lease",
         "ca",
@@ -6418,6 +6497,17 @@ mod tests {
     }
 
     #[test]
+    fn acme_shows_or_sets() {
+        let cli = parse(&["relish", "acme", "--set", "node.toml"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Acme { set: Some(ref path) } if path == std::path::Path::new("node.toml")
+        ));
+        let cli = parse(&["relish", "acme", "-o", "json"]).unwrap();
+        assert!(matches!(cli.command, Command::Acme { set: None }));
+    }
+
+    #[test]
     fn gitops_subcommands_parse() {
         let cli = parse(&["relish", "gitops", "set", "node.toml"]).unwrap();
         assert!(matches!(
@@ -6779,6 +6869,27 @@ mod tests {
             Command::Setup(ref options) if options.remove && options.yes
         ));
         assert!(parse(&["relish", "setup", "--remove"]).is_err());
+        // #2557, gap 1: trusting a new host key goes with --ssh, building
+        // or removing, and nothing else.
+        for args in [
+            &["relish", "setup", "--ssh", "u@a", "--accept-new-host-keys"][..],
+            &[
+                "relish",
+                "setup",
+                "--ssh",
+                "u@a",
+                "--remove",
+                "--accept-new-host-keys",
+            ],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Setup(ref options) if options.accept_new_host_keys
+            ));
+        }
+        assert!(parse(&["relish", "setup", "--quickstart", "--accept-new-host-keys"]).is_err());
+        assert!(parse(&["relish", "setup", "--accept-new-host-keys"]).is_err());
         assert!(parse(&["relish", "setup", "--quickstart", "--remove"]).is_err());
         for flag in [
             ["--advertise", "10.0.0.1"],
@@ -7486,6 +7597,7 @@ mod tests {
             duration,
             key,
             reinstall,
+            reinstall_again,
             wipe,
             ipxe,
             mode_dhcp_proxy,
@@ -7505,6 +7617,7 @@ mod tests {
         assert!(macs.is_empty());
         assert_eq!(duration, std::time::Duration::from_secs(3600));
         assert_eq!((key, reinstall, trust_key), (None, false, None));
+        assert!(!reinstall_again);
         assert!(wipe.is_empty());
         assert_eq!(ipxe, reliaburger::relish::netboot::IpxeBuild::Snp);
         assert!(
@@ -7647,6 +7760,30 @@ mod tests {
         assert_eq!(wipe, ["52:54:00:12:34:56", "6c:4b:90:00:00:01"]);
     }
 
+    /// #2885: --reinstall-again overrides --reinstall's hold on machines a
+    /// recent --reinstall run installed, so it means nothing alone.
+    #[test]
+    fn netboot_reinstall_again_needs_reinstall() {
+        assert!(parse(&["relish", "netboot", "os", "--reinstall-again"]).is_err());
+        let cli = parse(&[
+            "relish",
+            "netboot",
+            "os",
+            "--reinstall",
+            "--reinstall-again",
+        ])
+        .unwrap();
+        let Command::Netboot {
+            reinstall,
+            reinstall_again,
+            ..
+        } = cli.command
+        else {
+            panic!("expected netboot");
+        };
+        assert!(reinstall && reinstall_again);
+    }
+
     #[test]
     fn netboot_refuses_a_bad_mac_a_bad_duration_and_both_interface_flags() {
         assert!(parse(&["relish", "netboot", "os", "--mac", "nope"]).is_err());
@@ -7711,6 +7848,12 @@ mod tests {
                     && options.namespace == "default"
                     && options.name.is_none()
                     && options.since == "15m"
+                    && !options.by_load
+        ));
+        let cli = parse(&["relish", "metrics", "web", "--by-load"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Metrics(ref options) if options.by_load
         ));
         let cli = parse(&[
             "relish",

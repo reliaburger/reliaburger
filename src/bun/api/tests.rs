@@ -210,10 +210,32 @@ async fn test_setup_with_metrics(
     test_setup_with_timed_metrics(&timed).await
 }
 
+/// One stored sample: `(name, app label, instance, extra labels, time, value)`.
+type LabelledSample<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    u64,
+    f64,
+);
+
 /// Like [`test_setup_with_metrics`], with an explicit instance label
 /// and timestamp per sample: `(name, app label, instance, time, value)`.
 async fn test_setup_with_timed_metrics(
     samples: &[(&str, &str, &str, u64, f64)],
+) -> (Router, CancellationToken, tempfile::TempDir) {
+    let labelled: Vec<LabelledSample<'_>> = samples
+        .iter()
+        .map(|(name, app, instance, at, value)| (*name, *app, *instance, &[][..], *at, *value))
+        .collect();
+    test_setup_with_labelled_metrics(&labelled).await
+}
+
+/// [`test_setup_with_timed_metrics`], with extra labels per sample (a
+/// histogram bucket's `le`, say).
+async fn test_setup_with_labelled_metrics(
+    samples: &[LabelledSample<'_>],
 ) -> (Router, CancellationToken, tempfile::TempDir) {
     use crate::mayo::types::{MetricKey, Sample};
 
@@ -228,10 +250,13 @@ async fn test_setup_with_timed_metrics(
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = MayoStore::new(dir.path().to_path_buf());
-    for (name, app_filter, instance, timestamp, value) in samples {
+    for (name, app_filter, instance, extra, timestamp, value) in samples {
         let mut labels = std::collections::BTreeMap::new();
         labels.insert("app".to_string(), app_filter.to_string());
         labels.insert("instance".to_string(), instance.to_string());
+        for (label, label_value) in *extra {
+            labels.insert(label.to_string(), label_value.to_string());
+        }
         let key = MetricKey::with_labels(*name, labels);
         store.insert(&key, Sample::at(*timestamp, *value));
     }
@@ -1622,7 +1647,8 @@ async fn leased_apply_with_jobs_uses_the_common_job_lifecycle() {
         "the leased job is a common deployment"
     );
     // The run finishes through the executor before the lease is released.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    // The same path as the settlement checks, so the same bound (#2801).
+    tokio::time::timeout(SETTLEMENT_DEADLINE, async {
         loop {
             let arrays = council.desired_state().await.task_arrays;
             if arrays.jobs().runs().any(|(id, run)| {
@@ -1648,7 +1674,7 @@ async fn leased_apply_with_jobs_uses_the_common_job_lifecycle() {
     // A cancelled deployment owns its job until the leader settles it, so a
     // release can answer "pending" first; asking again finishes it, as the
     // lease reaper would.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(SETTLEMENT_DEADLINE, async {
         loop {
             let released = delete_authenticated(app.clone(), &path, &plaintext).await;
             match released {
@@ -2868,6 +2894,7 @@ const LEADER_ONLY_CALLS: &[(&str, &str, &str)] = &[
         r#"{"jobs":[{"name":"render","namespace":"default","spec":{"image":"x:1","command":["true"]}}]}"#,
     ),
     ("GET", "/v1/batch/1", ""),
+    ("GET", "/v1/batch/summaries", ""),
     (
         "POST",
         "/v1/upgrade/start",
@@ -2880,6 +2907,7 @@ const LEADER_ONLY_CALLS: &[(&str, &str, &str)] = &[
     ("POST", "/v1/batch/1/cancel", ""),
     ("GET", "/v1/batch/1/results", ""),
     ("GET", "/v1/batch/1/tasks/0/logs", ""),
+    ("POST", "/v1/secret/rotate", ""),
 ];
 
 /// A run's cancel, results and task logs: a node that doesn't hold the run
@@ -2941,6 +2969,43 @@ async fn a_follower_without_the_run_forwards_cancel_results_and_logs_to_the_lead
         seen.iter().all(|(_, bearer, marked, _)| *marked
             && bearer.as_deref() == Some(format!("Bearer {admin_key}").as_str())),
         "each forward carries the caller's token and the forwarded mark: {seen:?}"
+    );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #2763: why a run waits on withheld nodes is worked out at read time
+/// from what only the leader holds (the nodes' views and readiness
+/// reports), so a follower asks the leader for the run list rather than
+/// answering from its own replica.
+#[tokio::test]
+async fn a_follower_forwards_the_run_list_to_the_leader() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(admin).await;
+
+    let (status, reply) = send_bounded(
+        follower.clone(),
+        "GET",
+        "/v1/batch/summaries",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert!(reply.contains("recorded by the leader"), "{reply}");
+    let seen = seen.lock().await.clone();
+    assert_eq!(
+        seen.iter()
+            .map(|(path, ..)| path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/v1/batch/summaries"]
+    );
+    assert!(
+        seen.iter().all(|(_, bearer, marked, _)| *marked
+            && bearer.as_deref() == Some(format!("Bearer {admin_key}").as_str())),
+        "the forward carries the caller's token and the forwarded mark: {seen:?}"
     );
     for node in nodes {
         node.shutdown().await.unwrap();
@@ -3628,6 +3693,49 @@ async fn a_follower_marks_every_request_it_forwards_to_the_leader() {
         seen.iter().all(|(_, _, marked, _)| *marked),
         "every forwarded request carries {LEADER_FORWARDED_HEADER}: {seen:?}"
     );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #2701: a follower forwards a secret key rotation and its finalise to
+/// the leader, for the cluster key and a namespace's, instead of answering
+/// 500 "not the leader". The namespace check is the leader's too: this
+/// follower's replica has no namespace key, and it doesn't refuse on that.
+#[tokio::test]
+async fn a_follower_forwards_secret_rotation_to_the_leader() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(admin).await;
+
+    let bodies = [
+        "",
+        r#"{"finalize":true}"#,
+        r#"{"namespace":"payments"}"#,
+        r#"{"namespace":"payments","finalize":true}"#,
+    ];
+    for body in bodies {
+        let (status, reply) = send_bounded(
+            follower.clone(),
+            "POST",
+            "/v1/secret/rotate",
+            &admin_key,
+            body,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}: {reply}");
+    }
+    let seen = seen.lock().await.clone();
+    assert_eq!(seen.len(), bodies.len(), "{seen:?}");
+    for ((path, bearer, marked, forwarded), body) in seen.iter().zip(bodies) {
+        assert_eq!(path, "/v1/secret/rotate");
+        assert_eq!(
+            bearer.as_deref(),
+            Some(format!("Bearer {admin_key}").as_str())
+        );
+        assert!(*marked, "a forwarded rotation carries the forwarded mark");
+        assert_eq!(forwarded, body);
+    }
     for node in nodes {
         node.shutdown().await.unwrap();
     }
@@ -7676,7 +7784,7 @@ async fn relish_top_releases_the_metrics_store_before_it_queries() {
     store.set_query_gate(Arc::clone(&gate));
     let mayo = Arc::new(RwLock::new(store));
     let reader = Arc::clone(&mayo);
-    let query = tokio::spawn(async move { super::status::latest_local_usage(&reader, 0).await });
+    let query = tokio::spawn(async move { super::status::local_top_samples(&reader, 0).await });
     gate.entered.notified().await;
     let write = tokio::time::timeout(std::time::Duration::from_millis(200), mayo.write()).await;
     assert!(
@@ -7684,7 +7792,11 @@ async fn relish_top_releases_the_metrics_store_before_it_queries() {
         "a write waited for relish top's query to finish"
     );
     drop(write);
-    gate.release.notify_one();
+    // `top` runs a few queries on its snapshot (#2849): let each one through.
+    while !query.is_finished() {
+        gate.release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     query.await.unwrap();
 }
 
@@ -9031,7 +9143,7 @@ async fn cluster_status_refuses_to_report_success_when_a_member_is_unreachable()
 async fn namespace_scoped_token_sees_only_its_namespace_in_status() {
     let status = |id: &str, namespace: &str| -> InstanceStatus {
         serde_json::from_value(serde_json::json!({
-            "id": id, "app_name": "web", "namespace": namespace, "state": "running",
+            "id": id, "app_name": "web", "namespace": namespace, "state": "ready",
             "restart_count": 0, "host_port": null, "pid": null
         }))
         .unwrap()
@@ -9124,7 +9236,7 @@ async fn setup_two_tenant_dashboard(
 ) {
     let status = |id: &str, app: &str, namespace: &str| -> InstanceStatus {
         serde_json::from_value(serde_json::json!({
-            "id": id, "app_name": app, "namespace": namespace, "state": "running",
+            "id": id, "app_name": app, "namespace": namespace, "state": "ready",
             "restart_count": 0, "host_port": null, "pid": null
         }))
         .unwrap()
@@ -9371,8 +9483,8 @@ async fn namespace_scoped_token_lists_only_its_namespace_images() {
     let mut catalog = ManifestCatalog::default();
     for (index, repository) in ["team-a/web", "team-b/web", "web"].iter().enumerate() {
         let digest = Digest::from_sha256_hex(&format!("{index:064x}"));
-        catalog.manifests.push((
-            digest.as_str().to_string(),
+        catalog.manifests.insert(
+            format!("{repository}@{}", digest.as_str()),
             ImageManifest {
                 digest: digest.clone(),
                 config: LayerDescriptor {
@@ -9389,7 +9501,7 @@ async fn namespace_scoped_token_lists_only_its_namespace_images() {
                 pushed_by: 1,
                 signature: None,
             },
-        ));
+        );
     }
     let scoped = crate::sesame::token::create_token(
         "team-a-puller",
@@ -9535,6 +9647,25 @@ fn council_app_evidence_desires_the_autoscalers_count() {
 
     desired.autoscale_overrides.push((web.to_string(), 3));
     assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 3);
+}
+
+/// A stopped autoscaled app shows its file's `replicas` as its desired
+/// count, not the autoscaler's last target, which the council keeps
+/// (maintainer decision, 10 December 2026).
+#[test]
+fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let web = crate::meat::types::AppId::new("web", "prod");
+    let spec: crate::config::app::AppSpec = toml::from_str(
+        "image = \"x:1\"\nreplicas = 1\n[autoscale]\nmetric = \"cpu\"\n\
+         target = \"60%\"\nmin = 1\nmax = 3\n",
+    )
+    .unwrap();
+    desired.apps.insert(web.clone(), spec);
+    desired.autoscale_overrides.push((web.to_string(), 3));
+    desired.stopped_apps.insert(web);
+
+    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 1);
 }
 
 /// #423: a volume app whose home node is out of the cluster carries that
@@ -9709,7 +9840,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
 #[test]
 fn dashboard_states_come_from_the_shared_app_rollup() {
     let mut running: InstanceStatus = serde_json::from_value(serde_json::json!({
-        "id":"web-0", "app_name":"web", "namespace":"default", "state":"running",
+        "id":"web-0", "app_name":"web", "namespace":"default", "state":"ready",
         "restart_count":0,"host_port":null,"pid":null
     }))
     .unwrap();
@@ -10091,6 +10222,7 @@ async fn exec_answers_with_the_exit_code_and_distinct_failure_statuses() {
         Ok(crate::grill::ExecOutput {
             output: "boom\n".into(),
             exit_code: 3,
+            start_failure: None,
         }),
         Err(crate::bun::BunError::ExecTimeout {
             app_name: "web".into(),
@@ -10128,6 +10260,7 @@ async fn exec_passes_the_requested_timeout_to_the_agent_capped() {
                 let _ = response.send(Ok(crate::grill::ExecOutput {
                     output: String::new(),
                     exit_code: 0,
+                    start_failure: None,
                 }));
                 if timeouts.len() == 3 {
                     break;
@@ -10340,7 +10473,53 @@ async fn version_endpoint_reports_the_build_commit() {
     );
     // relish picks each node's release artefact by this, not by its own host.
     assert_eq!(json["platform"], crate::upgrade::metadata::platform_key());
+    // The test node runs no runc.
+    assert!(json.get("runc_version").is_none(), "{json}");
     shutdown.cancel();
+}
+
+/// #2897: a runc node says which runc it runs, so `relish wtf` can name one
+/// that misses a fast exec's exit.
+#[tokio::test]
+async fn version_endpoint_reports_the_runc_a_runc_node_runs() {
+    async fn version_with(runtime: &str) -> serde_json::Value {
+        let capabilities = crate::bun::capabilities::StaticCapabilities {
+            container_runtime: runtime.to_string(),
+            runtime_version: Some("runc version 1.3.4".to_string()),
+            ..Default::default()
+        };
+        let (app, shutdown) = setup_with_auth_readiness_and_leases(
+            Vec::new(),
+            None,
+            crate::bun::readiness::ReadinessTracker::new(),
+            capabilities,
+            None,
+        )
+        .await;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        shutdown.cancel();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+    assert_eq!(
+        version_with("runc").await["runc_version"],
+        "runc version 1.3.4"
+    );
+    assert_eq!(
+        version_with("runc+process").await["runc_version"],
+        "runc version 1.3.4"
+    );
+    // Another runtime's version line isn't runc's.
+    assert!(version_with("apple").await.get("runc_version").is_none());
 }
 
 #[tokio::test]
@@ -11289,6 +11468,210 @@ async fn the_chart_endpoint_draws_a_histogram_as_mean_latency() {
     shutdown.cancel();
 }
 
+/// #2848: a histogram's p99 per scrape interval, from its stored buckets.
+/// 100 requests in the interval: 90 within 100 ms, 99 within 500 ms, so
+/// rank 99 lands at the top of the 500 ms bucket. A `q` outside 0 to 1, or
+/// none, is a bad request.
+#[tokio::test]
+async fn the_chart_endpoint_draws_a_histogram_quantile_from_its_buckets() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples: Vec<LabelledSample<'_>> = Vec::new();
+    for (le, before, after) in [
+        (&[("le", "0.1")][..], 10.0, 100.0),
+        (&[("le", "0.5")][..], 10.0, 109.0),
+        (&[("le", "+Inf")][..], 10.0, 110.0),
+    ] {
+        samples.push((
+            "latency_seconds_bucket",
+            "default/web",
+            "web-0",
+            le,
+            now - 20,
+            before,
+        ));
+        samples.push((
+            "latency_seconds_bucket",
+            "default/web",
+            "web-0",
+            le,
+            now - 10,
+            after,
+        ));
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=latency_seconds&kind=quantile&q=0.99",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        chart["timestamps"],
+        serde_json::json!([now - 10]),
+        "{chart}"
+    );
+    assert_eq!(chart["series"][0]["label"], "web-0");
+    assert_eq!(chart["series"][0]["values"], serde_json::json!([0.5]));
+
+    let (status, body) = get(
+        app.clone(),
+        "/v1/metrics/app/web/default/chart?name=latency_seconds&kind=quantile&q=0.5",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let chart: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let p50 = chart["series"][0]["values"][0].as_f64().unwrap();
+    assert!((p50 - 0.1 * 50.0 / 90.0).abs() < 1e-12, "{chart}");
+
+    for query in ["kind=quantile", "kind=quantile&q=99", "kind=quantile&q=-1"] {
+        let (status, _) = get(
+            app.clone(),
+            &format!("/v1/metrics/app/web/default/chart?name=latency_seconds&{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    shutdown.cancel();
+}
+
+/// #2849: `/v1/diagnostics` sends each instance's latency histogram
+/// minute by minute, the app's latency histogram only, with its bounds as
+/// `le` labels (JSON has no infinity), for `relish wtf`'s knee finding.
+#[tokio::test]
+async fn diagnostics_carry_each_instances_latency_minutes() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples: Vec<LabelledSample<'_>> = Vec::new();
+    for (labels, before, after) in [
+        (&[("namespace", "default"), ("le", "0.1")][..], 10.0, 90.0),
+        (&[("namespace", "default"), ("le", "+Inf")][..], 10.0, 110.0),
+    ] {
+        for (name, at, value) in [
+            ("http_request_duration_seconds_bucket", now - 70, before),
+            ("http_request_duration_seconds_bucket", now - 10, after),
+            // A histogram that isn't latency stays out.
+            ("payload_bytes_bucket", now - 70, before),
+            ("payload_bytes_bucket", now - 10, after),
+        ] {
+            samples.push((name, "default/web", "web-0", labels, at, value));
+        }
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    let (status, body) = get(app, "/v1/diagnostics").await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: crate::bun::diagnostics::LocalDiagnosticSnapshot =
+        serde_json::from_slice(&body).unwrap();
+    let latency = snapshot.latency.value().expect("latency is available");
+    assert_eq!(latency.len(), 1, "{latency:?}");
+    let web = &latency[0];
+    assert_eq!(
+        (
+            web.app.as_str(),
+            web.namespace.as_str(),
+            web.instance.as_str()
+        ),
+        ("web", "default", "web-0")
+    );
+    assert_eq!(web.metric, "http_request_duration_seconds");
+    assert_eq!(web.bounds, vec!["0.1", "+Inf"]);
+    // The rise from one sample to the next: 80 fast requests of 100.
+    let counts: Vec<f64> = web.minutes.iter().map(|minute| minute.counts[1]).collect();
+    assert_eq!(counts.iter().sum::<f64>(), 100.0, "{web:?}");
+    assert_eq!(
+        web.minutes
+            .iter()
+            .map(|minute| minute.counts[0])
+            .sum::<f64>(),
+        80.0
+    );
+    shutdown.cancel();
+}
+
+/// #2849: `/v1/top` gives an instance of an app that exports a latency
+/// histogram its request rate beside p50 and p99, from the node's own
+/// store; before any buckets arrive, it has none.
+#[tokio::test]
+async fn top_rows_carry_each_instances_request_rate_and_latency() {
+    use crate::mayo::types::{MetricKey, Sample};
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mayo = Arc::new(RwLock::new(MayoStore::new(dir.path().to_path_buf())));
+    let app = router(
+        cmd_tx.clone(),
+        Some(Arc::clone(&mayo)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+    );
+    let config = crate::config::Config::parse("[app.web]\nimage = \"myapp:v1\"\n").unwrap();
+    let (events, mut events_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while events_rx.recv().await.is_some() {}
+
+    let web = |body: &[u8]| {
+        let rows: Vec<crate::bun::top::TopRow> = serde_json::from_slice(body).unwrap();
+        rows.into_iter()
+            .find(|row| row.instance.app_name == "web")
+            .expect("a row for web")
+    };
+    let (status, body) = get(app.clone(), "/v1/top").await;
+    assert_eq!(status, StatusCode::OK);
+    let before = web(&body);
+    assert_eq!(before.latency, None);
+
+    // 100 requests in each of the last two intervals, 90 of the first
+    // and all of the second under 100 ms: 10 requests a second.
+    let now = Sample::now(0.0).timestamp;
+    {
+        let mut store = mayo.write().await;
+        for (at, fast, all) in [
+            (now - 30, 0.0, 0.0),
+            (now - 20, 90.0, 100.0),
+            (now - 10, 190.0, 200.0),
+        ] {
+            for (le, value) in [("0.1", fast), ("+Inf", all)] {
+                let labels = std::collections::BTreeMap::from([
+                    ("app".to_string(), "default/web".to_string()),
+                    ("namespace".to_string(), "default".to_string()),
+                    ("instance".to_string(), before.instance.id.clone()),
+                    ("le".to_string(), le.to_string()),
+                ]);
+                let key = MetricKey::with_labels("http_request_duration_seconds_bucket", labels);
+                store.insert(&key, Sample::at(at, value));
+            }
+        }
+    }
+    let (_, body) = get(app, "/v1/top").await;
+    let latency = web(&body).latency.expect("latency once buckets arrive");
+    assert_eq!(latency.metric, "http_request_duration_seconds");
+    assert_eq!(latency.requests_per_second, 10.0);
+    assert!(latency.p50.is_some_and(|p50| p50 < 0.1), "{latency:?}");
+    shutdown.cancel();
+}
+
 /// #2847: the dashboard's throttling chart is computed at query time from
 /// the two stored period counters: 100 x rate(throttled) / rate(periods).
 #[tokio::test]
@@ -11356,6 +11739,7 @@ async fn the_app_page_charts_what_the_app_exposes() {
         ("http_requests_total", "default/web", 1.0),
         ("http_request_duration_seconds_sum", "default/web", 1.0),
         ("http_request_duration_seconds_count", "default/web", 1.0),
+        ("http_request_duration_seconds_bucket", "default/web", 1.0),
     ])
     .await;
     let (status, body) = get(app, "/ui/app/web/default").await;
@@ -11365,6 +11749,7 @@ async fn the_app_page_charts_what_the_app_exposes() {
         "chart?name=process_cpu_percent&amp;kind=gauge",
         "chart?name=http_requests_total&amp;kind=rate",
         "chart?name=http_request_duration_seconds&amp;kind=mean",
+        "chart?name=http_request_duration_seconds&amp;kind=quantile&amp;q=0.99",
     ] {
         assert!(html.contains(endpoint), "{endpoint} missing from {html}");
     }
@@ -12349,7 +12734,7 @@ async fn hung_failed_hook_settlement_is_bounded_and_preserves_the_exact_failure_
 /// refuse the plan with "admission revision changed" (#735, #1331), so the
 /// fixture plans again, as `tests/suite/admission_fixture.rs` does. Every
 /// other response is returned unchanged.
-async fn write_admission_fixture(
+pub(super) async fn write_admission_fixture(
     council: &crate::council::CouncilNode,
     request: crate::council::RaftRequest,
 ) -> Result<crate::council::CouncilResponse, crate::council::CouncilError> {
@@ -13905,7 +14290,9 @@ async fn console_node_on(
     cmd_tx
         .send(AgentCommand::Deploy {
             config: crate::config::Config::parse(
-                "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 2\n",
+                // No `port`: the console kills instances, and an app with one
+                // would wait for it to accept before it's ready (#634).
+                "[app.web]\nimage = \"web:v1\"\nreplicas = 2\n",
             )
             .unwrap(),
             events,

@@ -104,6 +104,30 @@ fn spread_offset(instance: &InstanceId, spread: std::time::Duration) -> std::tim
     std::time::Duration::from_millis(hasher.finish() % millis)
 }
 
+/// Whether an instance in `state` with no identity should have one
+/// provisioned by the rotation tick: it has started, or is starting, and
+/// hasn't begun to stop.
+///
+/// A rolling or blue-green replacement stays `Starting` until it passes its
+/// deploy health check (#3005), and an instance waiting for its first
+/// healthy probe is `HealthWait` (#2756): an app that reads its certificate
+/// before it serves its health check needs the identity in both.
+fn awaits_identity(state: crate::grill::state::ContainerState) -> bool {
+    use crate::grill::state::ContainerState;
+    match state {
+        ContainerState::Starting
+        | ContainerState::HealthWait
+        | ContainerState::Running
+        | ContainerState::Unhealthy => true,
+        ContainerState::Pending
+        | ContainerState::Preparing
+        | ContainerState::Initialising
+        | ContainerState::Stopping
+        | ContainerState::Stopped
+        | ContainerState::Failed => false,
+    }
+}
+
 impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// The per-instance identity directory (PKI7): keyed by instance id so
     /// replicas never share (or clobber) key material.
@@ -216,7 +240,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// probe: an app that reads its certificate before it serves its health
     /// check can't pass one until its identity arrives, so retrying only
     /// Running instances left it waiting until its startup grace ran out
-    /// (#2756).
+    /// (#2756). It includes a `Starting` rolling or blue-green replacement
+    /// too, for the same reason (#3005).
     ///
     /// `trust_bundle` is [`Self::workload_trust_bundle`]. An identity whose
     /// `ca.pem` isn't that bundle is renewed before its next rotation: a
@@ -240,14 +265,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         for inst in instances {
             let Some(ref identity) = inst.identity else {
-                if retry_missing
-                    && matches!(
-                        inst.state,
-                        crate::grill::state::ContainerState::HealthWait
-                            | crate::grill::state::ContainerState::Running
-                            | crate::grill::state::ContainerState::Unhealthy
-                    )
-                {
+                if retry_missing && awaits_identity(inst.state) {
                     needs_rotation.push((
                         inst.id.clone(),
                         inst.app_name.clone(),

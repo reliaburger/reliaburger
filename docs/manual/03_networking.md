@@ -211,6 +211,17 @@ An allowlist always lets the workload reach the node's DNS responder on port
 resolver yourself. An egress allowlist only works on rootful runc with eBPF,
 and Bun refuses to deploy an app with one anywhere else rather than run it
 unguarded. `allow_franchise` (cross-cluster egress) parses, but `relish apply` refuses it.
+
+The allowlist doesn't apply to service VIPs. When the app calls a service by
+its `.internal` name or its VIP, namespace isolation and the service's
+`allow_from` decide whether it gets through, as they do for an app with no
+allowlist, so you don't list the cluster's own services. The same instances at
+their container addresses, or at a node address and published host port, are a
+different matter: there the connection meets isolation and then the allowlist,
+so an app with an allowlist reaches them only if its list names them. Call
+services by name. That's the path the service's own policy covers, and it
+keeps working when the instances move to new addresses.
+
 Jobs take the same `[job.NAME.egress]` and `[job.NAME.firewall]` tables (see
 [Batch jobs](14_batch-jobs.md)).
 
@@ -323,6 +334,8 @@ tls = "cluster"           # or "explicit"; omit for plain HTTP
 websocket = true          # allow WebSocket upgrades (default false)
 rate_limit_rps = 100      # optional, per node, per client IP
 rate_limit_burst = 200
+idle_timeout = "60s"      # how long your app may send nothing (default 60s)
+max_request_body = "10Mi" # largest request body (default and ceiling: the node's)
 ```
 
 ```sh
@@ -342,9 +355,52 @@ and `explicit` wins if they disagree. A node missing what a route's mode needs
 self-signed fallback and logs a warning, rather than the other mode's
 certificate. A host whose routes are all plain HTTP, reached over HTTPS, gets
 the node's `tls_cert` pair if it has one and the self-signed fallback if not;
-it never gets a cluster certificate. There's no ACME: `relish apply` and `relish lint` refuse `auto` and
-`acme`, as they do any other unknown mode. The listener's self-signed fallback
-is for development, not a substitute for either mode.
+it never gets a cluster certificate. `relish apply` and `relish lint` refuse
+`auto` and any other unknown mode. The listener's self-signed fallback is for
+development, not a substitute for either mode.
+
+`tls = "acme"` gets a publicly trusted certificate from Let's Encrypt or
+another ACME CA (#1667, coming in 0.4.0). The cluster's leader orders one
+certificate per host, proves the name with an HTTP-01 challenge that every
+node answers on port 80, and stores the certificate in council state, so
+every node serves it. Until it's issued, and while orders fail, the host is
+served the cluster CA's certificate, so clients see a warning, not an outage.
+The host must be a DNS name whose address is one of your nodes, with
+port 80 reachable from the internet. The ingress listens on IPv4 only, so
+give the host no AAAA record, or one that points at your nodes, or a CA
+validating over IPv6 fails. CAs that need external account binding
+(ZeroSSL, Google) aren't supported yet.
+
+Set it up in the `[ingress]` section of the council nodes' `node.toml`,
+before the cluster starts; the leader copies it into the cluster once, and
+`relish acme --set` changes it after that:
+
+```toml
+[ingress]
+enabled = true
+acme_contact = "ops@example.com"
+# acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# acme_ca_root = "/etc/reliaburger/test-ca.pem"
+```
+
+Setting `acme_contact` agrees to the CA's terms of service for the
+cluster's account. `acme_directory` names a CA other than Let's Encrypt
+production, and `acme_ca_root` is a PEM file of extra roots to trust for
+that CA's directory, such as a test CA's. `relish apply` refuses an `acme`
+route until the cluster has a contact.
+
+```sh
+relish acme                     # directory, account, each host's dates and last failure
+relish acme --set node.toml     # replace the cluster's settings from an [ingress] section
+```
+
+The leader renews when the CA suggests, through ACME Renewal Information,
+and otherwise two-thirds of the way through a certificate's life; a CA that
+says it's rate-limiting is left alone for as long as it asks. `relish wtf`
+reports a host with no certificate whose orders fail, and a certificate
+that's overdue for renewal or close to expiry. The [ingress design](../design/ingress-wrapper.md)
+§5.3 says what works so far and how to try it against Pebble, Let's Encrypt's
+test CA.
 
 Several apps can share a host on different paths; the longest matching path
 wins. A host belongs to whoever serves it, though: a token scoped with
@@ -381,15 +437,32 @@ If the council has had no leader for 60 seconds, a node routes only to
 instances it runs itself and answers 503 for a route with none ([When the
 council has no leader](#when-the-council-has-no-leader)).
 
-A request body is read whole before the ingress contacts your app, so it can
-retry another instance if the first one can't be reached. Three limits guard
-that buffer. A body over `[ingress] max_request_body_bytes` (10 MiB) gets 413.
-A body that sends nothing for 30 seconds gets 408. And all the bodies a node is
-buffering share `[ingress] request_body_budget_bytes` (256 MiB): a request
-whose declared body won't fit in what's left gets 503 before any of it is
-read, so a crowd of slow uploads can't pin the node's memory. The node picks a
-backend only once the body has arrived, so a slow upload doesn't hold up a
-rollout.
+The ingress reads up to the first MiB of a request body before it contacts
+your app. A body that ends within that MiB is held whole, so the ingress can
+retry another instance if the first one can't be reached, and it picks that
+instance only once the body has arrived, so a slow small upload doesn't hold up
+a rollout. A longer body streams: the ingress sends the first MiB and passes
+the rest on as it arrives, so a 50 MiB prompt or image upload costs the node
+one MiB, not fifty. A streamed body can't be retried on another instance once
+it has started to leave.
+
+Three limits guard request bodies. A body over the route's `max_request_body`
+gets 413, whether its `Content-Length` says so up front or it grows past the
+limit while streaming. A route without one gets `[ingress]
+max_request_body_bytes` (10 MiB), and that node setting is also a ceiling: a
+route can lower its limit but not raise it past what the node allows. The
+node has the last word because each node sets its own `[ingress]` section and
+`relish apply` can't know them all, so a route asking for more is cut down
+where it runs. The node logs a warning event naming the route, its limit and
+the node's; `relish events --app <app>` shows it. `relish routes` shows the
+limit the answering node enforces in its BODY column, followed by
+`(asks ...)` when the node cut it down. Nodes can set different caps, so ask
+each node that serves the route (`relish --endpoint https://<node>:9117
+routes`). A body that sends nothing
+for 30 seconds gets 408. And the first MiBs all the requests on a node are
+holding share `[ingress] request_body_budget_bytes` (256 MiB): a request whose
+body won't fit in what's left gets 503 before any of it is read, so a crowd of
+slow uploads can't pin the node's memory.
 
 ```toml
 [ingress]
@@ -406,11 +479,40 @@ client address may have 16 TLS handshakes in progress
 client's address through, every client shares the balancer's address, so raise
 it there.
 
-Streaming responses pass through, and so do WebSockets on routes that allow
-them. A response is cut when your app sends nothing for 30 seconds, before
-its headers (the client gets 502) or in the middle of its body, so give a
-long-lived stream such as server-sent events a heartbeat. A quiet WebSocket
-is never cut for being idle. If your app refuses a WebSocket upgrade (a 401 for a missing token, say),
+Streaming responses pass through chunk by chunk, server-sent events included,
+and so do WebSockets on routes that allow them. A response is cut when your app
+sends nothing for the route's `idle_timeout` (60 seconds unless you set it),
+before its headers (the client gets 504) or in the middle of its body. The
+clock restarts at every byte, so a stream that keeps sending has no total
+lifetime, and the wait for the headers counts a long upload's chunks as
+activity too. A model that thinks for a minute before its first token, or
+pauses between tokens, needs a longer one:
+
+```toml
+[app.llm]
+image = "vllm/vllm-openai:v0.6.4"
+port = 8000
+
+[app.llm.ingress]
+host = "llm.example.com"
+idle_timeout = "10m"       # at most 1h
+max_request_body = "256Mi" # long contexts and images
+```
+
+The route's 256 MiB only applies on nodes that allow it, so raise the node
+setting on the nodes that serve it:
+
+```toml
+[ingress]
+enabled = true
+max_request_body_bytes = 268435456 # 256 MiB; only the first MiB is ever held
+```
+
+Keep ordinary apps at the default: a backend that hangs then frees its
+request in a minute rather than ten. A client that hangs up stops
+its request: the ingress closes its connection to your app at once, before
+the first byte or mid-stream, so an abandoned generation stops using the GPU.
+A quiet WebSocket is never cut for being idle. If your app refuses a WebSocket upgrade (a 401 for a missing token, say),
 the client gets your status, headers and up to 64 KiB of the body, not a 502. A stopping instance drains its connections before it goes. A WebSocket
 still open when the drain timeout ends gets a Close frame with code 1001
 (Going Away), so a well-behaved client reconnects to another instance rather
@@ -429,6 +531,133 @@ sets all five itself and drops any a client sent, so your app can trust them.
 Each request also carries an `X-Request-ID`: the client's own, or a new random
 one, for matching your app's logs to the client's. WebSocket upgrades get the
 same headers.
+
+## An address that moves
+
+Every node with `[ingress] enabled = true` serves the same routes, but your
+router's port forward names one LAN address, so it names one node. Switch that
+node off and the site is down, though two healthy nodes are still serving it.
+A failover address fixes that without a load balancer: one LAN address that
+the cluster keeps on exactly one ingress node at a time, and moves to another
+when that node stops or dies.
+
+Declare it like any other part of the cluster's configuration:
+
+```toml
+[address.front]
+network = "192.168.1.50/24"   # the address, and its segment's prefix
+serves = "ingress"            # the only purpose today
+```
+
+```sh
+relish apply -f front.toml
+relish addresses              # who holds each address, and why if nobody does
+```
+
+Then point the router's port forward for 80 and 443 at `192.168.1.50`, and
+your DNS name at the router's public address. IPv6 works the same way
+(`network = "2001:db8::50/64"`), and a cluster can declare up to eight
+addresses; the council spreads them over nodes where it can, so two addresses
+in DNS spread the load.
+
+Pick an address outside your router's DHCP pool. If another device already
+uses it, the node about to take it hears that device answer its probe, gives
+the address back, and `relish wtf` names the device's MAC. The cluster doesn't
+fight a device for an address; it tries again every 30 seconds.
+
+A device can also take the address after a node holds it. So every 30
+seconds each other ingress node on the segment probes the address, the same
+probe the holder ran, and the leader compares the hardware addresses that
+answered with the holder's own: any other is an `address-intruder` in
+`relish wtf` (for 30 seconds after a move, another cluster node's answer is
+the move settling, not an intruder), naming the device and the node that heard it. Each of those
+nodes also sends the address a plain HTTP request on the ingress port, and
+expects any answer, a 404 included. When none of them gets one, and at
+least two checked, `relish wtf` reports `address-unreachable` as critical;
+when only some don't, or the one node that checks doesn't, it's a warning: the holder renews with the leader but the address isn't arriving, on a
+network that ignores gratuitous ARP, say, or a node whose cluster traffic
+takes another network than its clients.
+
+Which nodes can hold it: a Linux node running Bun as root, with `[ingress]`
+enabled and an address of its own on the segment (`192.168.1.11/24`, say).
+When the interface can't be found that way, name it:
+
+```toml
+[ingress]
+enabled = true
+address_interface = "enp1s0"   # optional; default: the interface on the address's segment
+```
+
+If no ingress node has an address on the segment and none names its
+interface, `relish apply` still writes the address, since a node on that
+segment may join later, but warns that nobody can hold it yet:
+
+```text
+warning: address.front: 10.9.0.50/24 is outside every ingress node's network segment, so no node can hold it until a node with an address in 10.9.0.50/24 joins or one sets [ingress] address_interface
+```
+
+A typo in the address (`192.186.1.50` for `192.168.1.50`) usually shows up
+here first.
+
+What happens when things go wrong:
+
+| Event | What happens | Traffic moves after |
+|---|---|---|
+| The holder is switched off | The leader waits out its lease, then grants the address to another node, which announces it | about 8 to 10 s |
+| The holder was also the leader | A new leader is elected, waits the full lease from its election, then grants it | about 10 s |
+| Bun stops, upgrades or reboots | The holder closes kept-alive connections, drains requests in flight (up to 5 s), gives the address up, and the next node takes it without waiting out a lease | 2 to 3 s, after the drain |
+| The holder's ingress stops serving: its view of the cluster lapses | As a stop | 2 to 3 s |
+| The holder's agent loop is stuck in one turn for 10 s | Its Wrapper still serves, so the leader moves the address only when another node can take it, and offers the stuck node no address for 5 minutes | 2 to 3 s, or it stays |
+| Another device takes the address | The other nodes' probes hear it; `relish wtf` goes critical and names its MAC | it doesn't move |
+
+During a graceful handover the holder ends the connections clients keep
+open to that address between requests (connections to its other addresses,
+and to the node's own, stay): an HTTP/1 answer carries `Connection: close`, and an
+HTTP/2 connection gets `GOAWAY`. Clients then open a new connection for their
+next request, which reaches the next holder, instead of sending it down one
+the old holder is about to let go. Requests already in flight finish.
+
+A graceful handover takes 2 to 3 seconds: the leader grants the address on
+at its next pass, the next holder hears of it at its next renewal and probes
+before it takes it. A crashed holder takes about 9 seconds to replace, the
+lease and its margin, and one that was also the leader about 12, with an
+election first.
+
+An address doesn't move back when a node returns: every move breaks
+connections, and moving back would break them for nothing. To move one by
+hand, say before maintenance:
+
+```sh
+relish addresses move front --to wyse-2
+relish addresses remove front   # its holder gives it up first
+```
+
+Without `--to`, the leader picks the best node other than the one the
+address is leaving; it goes back there only if no other node can hold it.
+
+Moving or removing an address is for a person: an agent's token is refused,
+whatever its role, and gets the command to hand to you instead. Agent
+proposals cover changes to apps; the front door isn't one.
+
+The address answers on the ingress ports and nothing else: the perimeter
+drops everything else sent to it, the API and DNS included, from anyone. A
+node learns of a newly declared address at its next renewal, and its
+firewall follows on the agent's next pass, so for a second or two after
+`relish apply` the address isn't yet covered; nothing holds it that soon,
+since the holder probes first. A container's published host port reached
+through the address meets the forward chain's rule instead, which keeps it
+from anyone outside the cluster, as on the node's own address.
+
+A node that is suspended (a laptop lid, a paused VM) keeps its lease and the
+kernel's lifetime for the address paused with it, because both clocks stop
+while it sleeps. The leader's doesn't: by the time it wakes, the address has
+moved, and its first renewal tells it so and it lets go.
+
+Two limits. A client or router that ignores gratuitous ARP keeps sending to
+the old node until its ARP cache entry expires, which can be minutes; modern
+Linux, macOS and Windows, and most home routers, update at once. And most VPS
+networks ignore gratuitous ARP altogether, so on a VPS the address won't
+arrive: use a provider's floating IP, or several DNS records, instead.
 
 ## Fault injection lives nearby
 

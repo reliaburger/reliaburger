@@ -4,7 +4,7 @@
     "exit": 1
   },
   "apps --instances -o json": {
-    "stdout": "[\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-g1-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"running\",\n    \"restart_count\": 5,\n    \"host_port\": 31404,\n    \"pid\": 16273,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 119\n  }\n]\n",
+    "stdout": "[\n  {\n    \"node\": \"gym-1\",\n    \"id\": \"default__web-g1-0\",\n    \"app_name\": \"web\",\n    \"namespace\": \"default\",\n    \"state\": \"ready\",\n    \"restart_count\": 5,\n    \"host_port\": 31404,\n    \"pid\": 16273,\n    \"status_age_ms\": 1,\n    \"age_seconds\": 119\n  }\n]\n",
     "exit": 0
   },
   "logs web --tail 20": {

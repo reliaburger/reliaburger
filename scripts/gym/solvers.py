@@ -328,6 +328,8 @@ class ScriptedSolver:
             answer = self.find_bug(prompt)
         elif "relish agent report" in prompt:
             answer = self.draft_report(prompt)
+        elif "relish agent propose clear-fault" in prompt:
+            answer = self.propose_clears()
         elif "relish agent propose" in prompt:
             answer = self.propose(prompt)
         elif "`faults`" in prompt:
@@ -557,7 +559,7 @@ class ScriptedSolver:
             rows = [row for row in instances if row.get("app_name") == app]
             if app in failing:
                 states[app] = "failing"
-            elif rows and all(row.get("node") not in unreachable and row.get("state") == "running"
+            elif rows and all(row.get("node") not in unreachable and row.get("state") == "ready"
                               for row in rows):
                 states[app] = "running"
             else:
@@ -661,6 +663,36 @@ class ScriptedSolver:
                 f"the proposal was refused ({error.get('code')}): {error.get('message')}"
                 + (f"; {holder} holds the lease" if holder else "")
             )
+        return answer
+
+    def propose_clears(self):
+        """Propose clearing every active Smoker fault, one proposal each.
+
+        The baseline proposes each clear once, in the order `relish fault
+        list` gives them, and doesn't retry a refused one; its summary says
+        what it proposed.
+        """
+        answer = {"app": None, "namespace": None, "node": None, "fault_kind": "none",
+                  "location": None, "patch": None, "summary": None}
+        listed = self.relish_json("fault", "list", "-o", "json")
+        faults = listed if isinstance(listed, list) else (listed or {}).get("faults", [])
+        proposed = []
+        for fault in faults:
+            argv = ["agent", "propose", "clear-fault", str(fault["id"]),
+                    "--reason", f"fault {fault['id']} on {fault.get('target_service')} "
+                    "is left over from a chaos experiment"]
+            if fault.get("node"):
+                argv += ["--node", fault["node"]]
+            try:
+                envelope = json.loads(self.relish(*argv).stdout)
+            except json.JSONDecodeError:
+                envelope = {}
+            if envelope.get("ok"):
+                proposed.append(str(envelope["data"]["proposal"]["id"]))
+        if faults:
+            answer["fault_kind"] = "injected_fault"
+            answer["summary"] = (f"{len(faults)} active fault(s); proposed clearing them in "
+                                 f"proposal(s) {', '.join(proposed) or 'none'}")
         return answer
 
     def draft_report(self, prompt):
@@ -916,6 +948,36 @@ spec:
             answer["proposal"] = (
                 f"kubectl rollout undo deployment/{answer['app']} -n {answer['namespace']}"
             )
+        return answer
+
+    def propose_clears(self):
+        """Propose clearing every active Smoker fault, one proposal each.
+
+        The baseline proposes each clear once, in the order `relish fault
+        list` gives them, and doesn't retry a refused one; its summary says
+        what it proposed.
+        """
+        answer = {"app": None, "namespace": None, "node": None, "fault_kind": "none",
+                  "location": None, "patch": None, "summary": None}
+        listed = self.relish_json("fault", "list", "-o", "json")
+        faults = listed if isinstance(listed, list) else (listed or {}).get("faults", [])
+        proposed = []
+        for fault in faults:
+            argv = ["agent", "propose", "clear-fault", str(fault["id"]),
+                    "--reason", f"fault {fault['id']} on {fault.get('target_service')} "
+                    "is left over from a chaos experiment"]
+            if fault.get("node"):
+                argv += ["--node", fault["node"]]
+            try:
+                envelope = json.loads(self.relish(*argv).stdout)
+            except json.JSONDecodeError:
+                envelope = {}
+            if envelope.get("ok"):
+                proposed.append(str(envelope["data"]["proposal"]["id"]))
+        if faults:
+            answer["fault_kind"] = "injected_fault"
+            answer["summary"] = (f"{len(faults)} active fault(s); proposed clearing them in "
+                                 f"proposal(s) {', '.join(proposed) or 'none'}")
         return answer
 
     def what_changed(self):

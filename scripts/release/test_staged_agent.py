@@ -43,7 +43,7 @@ def run_check(*arguments):
 
 
 def answer(command, data=None, **extra):
-    value = {"schema": "relish.agent/v1", "command": command, "ok": True,
+    value = {"schema": "relish.agent/v2", "command": command, "ok": True,
              "relish": {"version": "0.0.0"}, "data": data or {}, "truncated": False,
              "next": [], "warnings": []}
     value.update(extra)
@@ -81,7 +81,7 @@ FAKE_SERVER = textwrap.dedent("""\
             result = {"tools": [{"name": "version"}, {"name": "diagnose"}]}
         else:
             name = message["params"]["name"]
-            envelope = {"schema": "relish.agent/v1", "command": name,
+            envelope = {"schema": "relish.agent/v2", "command": name,
                         "ok": name != "fails", "arguments": message["params"]["arguments"]}
             result = {"isError": name == "fails", "content": [{"type": "text", "text": json.dumps(envelope)}]}
             if mode != "text-only":
@@ -212,7 +212,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(run_check("envelope", good, "--command", "context")[0], 0)
         cases = {
             "2 lines on stdout": json.dumps(answer("context")) + "\n{}\n",
-            "ok is not true": json.dumps({"schema": "relish.agent/v1", "command": "context", "ok": False,
+            "ok is not true": json.dumps({"schema": "relish.agent/v2", "command": "context", "ok": False,
                                   "error": {"code": "forbidden", "message": "no"}}),
             "the answer has no next": json.dumps({k: v for k, v in answer("context").items() if k != "next"}),
             "schema": json.dumps(dict(answer("context"), schema="other")),

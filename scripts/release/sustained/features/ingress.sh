@@ -182,8 +182,8 @@ ingress_bg_settled() {
     until instances_json 2> /dev/null | python3 -c '
 import json, sys
 mine = [i for i in json.load(sys.stdin) if i.get("app_name") == "soak-bluegreen"]
-sys.exit(0 if sum(1 for i in mine if i.get("state") == "running") == 2
-         and all(i.get("state") in ("running", "stopped", "failed") for i in mine) else 1)'; do
+sys.exit(0 if sum(1 for i in mine if i.get("state") == "ready") == 2
+         and all(i.get("state") in ("ready", "stopped", "failed") for i in mine) else 1)'; do
         [ "$(date +%s)" -lt "$deadline" ] || return 1
         sleep 2
     done

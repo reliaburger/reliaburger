@@ -226,6 +226,9 @@ pub struct NetbootOptions {
     pub keys: Vec<PublicKey>,
     /// Install again on machines that installed already.
     pub reinstall: bool,
+    /// With `reinstall`, install again even on machines an earlier
+    /// `--reinstall` run installed in the last day (`--reinstall-again`).
+    pub reinstall_again: bool,
     /// Machines whose used disk is wiped without asking (`--wipe`).
     pub wipe: Vec<MacAddress>,
     /// The iPXE build PXE firmware gets.

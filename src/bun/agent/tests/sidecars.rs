@@ -19,7 +19,7 @@ fn id(value: &str) -> InstanceId {
 
 /// `web` with an init container and two sidecars, in that order.
 fn web_with_sidecars(image: &str) -> Config {
-    Config::parse(&format!(
+    Config::parse(&listening(&format!(
         r#"
         [app.web]
         image = "{image}"
@@ -36,7 +36,7 @@ fn web_with_sidecars(image: &str) -> Config {
         name = "logs"
         command = ["/bin/ship-logs"]
         "#
-    ))
+    )))
     .unwrap()
 }
 
@@ -209,7 +209,7 @@ async fn a_sidecar_that_crashes_mid_rollout_comes_back_from_its_own_instances_sp
     with_finished_init(&grill, WEB);
     expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
     let (proxy, logs) = (id(PROXY), id(LOGS));
-    let next = Config::parse(
+    let next = Config::parse(&listening(
         r#"
         [app.web]
         image = "myapp:v2"
@@ -223,7 +223,7 @@ async fn a_sidecar_that_crashes_mid_rollout_comes_back_from_its_own_instances_sp
         name = "metrics"
         image = "exporter:1"
         "#,
-    )
+    ))
     .unwrap();
     // What the deploy worker's store_deployed_spec does as the rollout begins.
     agent.deployed_specs.insert(
@@ -419,7 +419,7 @@ async fn an_adopted_instance_gets_its_sidecars_started_again() {
 #[tokio::test]
 async fn a_sidecar_restarting_when_its_instance_is_given_up_does_not_survive() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         r#"
         [app.web]
         image = "myapp:v1"
@@ -432,7 +432,7 @@ async fn a_sidecar_restarting_when_its_instance_is_given_up_does_not_survive() {
         name = "proxy"
         image = "envoy:1.31"
         "#,
-    )
+    ))
     .unwrap();
     let (deploy_events, _receiver) = mpsc::channel(64);
     agent.deploy(config, &deploy_events).await;
@@ -458,6 +458,7 @@ async fn a_sidecar_restarting_when_its_instance_is_given_up_does_not_survive() {
     // Meanwhile the startup grace runs out, and the cleanup stops the
     // instance and its sidecars.
     let created_at = agent.supervisor.get_instance(&web).unwrap().created_at;
+    super::age_startup_window(&mut agent, &web);
     while agent.supervisor.get_instance(&web).unwrap().state == ContainerState::HealthWait {
         agent
             .complete_health_probe(
@@ -609,7 +610,7 @@ async fn a_bun_restart_adopts_running_sidecars_instead_of_restarting_them() {
 /// `web` and its two sidecars with `PROVIDER[...]` variables: one on the
 /// app, which both sidecars inherit, and one on the proxy alone.
 fn web_with_provider_secrets() -> Config {
-    Config::parse(
+    Config::parse(&listening(
         r#"
         [app.web]
         image = "myapp:v1"
@@ -633,7 +634,7 @@ fn web_with_provider_secrets() -> Config {
         name = "logs"
         command = ["/bin/ship-logs"]
         "#,
-    )
+    ))
     .unwrap()
 }
 

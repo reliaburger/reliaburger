@@ -448,3 +448,104 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
     assert_eq!((nodes.cordoned, nodes.cordoned_by_os_rollout), (1, 1));
     shutdown.cancel();
 }
+
+/// `relish batch submit` with profiles registers a manifest whose arrays
+/// aren't job runs. `relish jobs` lists it, so `relish status` counts it:
+/// one run, finished when its last profile finishes (#2557, gap 12).
+#[test]
+fn a_finished_batch_manifest_counts_as_one_run_in_the_summary() {
+    use crate::config::job::{JobRuntime, JobSpec};
+    use crate::meat::index_set::IndexRangeSet;
+    use crate::meat::task_array::{ChunkId, TaskArraySpec};
+    use crate::meat::task_array_state::ChunkResult;
+    use crate::meat::task_array_store::{ManifestCohort, TaskArrayWrite, TaskArrays};
+
+    let template = JobSpec {
+        pids: None,
+        runtime: JobRuntime::Process,
+        image: None,
+        command: None,
+        schedule: None,
+        run_before: Vec::new(),
+        memory: None,
+        cpu: None,
+        env: Default::default(),
+        namespace: None,
+        exec: Some("/usr/bin/true".into()),
+        script: None,
+        firewall: None,
+        egress: None,
+        max_attempts: None,
+        task_timeout_secs: None,
+        overlap: None,
+        replay_unknown: false,
+        provenance: None,
+    };
+    let cohort = |name: &str| ManifestCohort {
+        name: name.into(),
+        spec: TaskArraySpec {
+            chunk_size: 1,
+            ..TaskArraySpec::with_count(1)
+        },
+        template: template.clone(),
+    };
+    let mut arrays = TaskArrays::default();
+    let mut next = 0;
+    arrays
+        .apply(
+            &TaskArrayWrite::RegisterManifest {
+                name: "cook-patties".into(),
+                namespace: "default".into(),
+                request_id: "tour-1".into(),
+                cohorts: vec![cohort("small"), cohort("large")],
+                submitted_at_epoch_secs: 1_000,
+            },
+            || {
+                next += 1;
+                next
+            },
+        )
+        .unwrap();
+    let node = NodeId::new("node-1");
+    let run_one = |arrays: &mut TaskArrays, batch_id: u64, at: u64| {
+        let grant = TaskArrayWrite::Sync {
+            now_epoch_secs: at,
+            batch_id,
+            results: Vec::new(),
+            grants: vec![(node.clone(), IndexRangeSet::from_range(0..=0))],
+        };
+        arrays.apply(&grant, || unreachable!()).unwrap();
+        let finished = ChunkResult {
+            duration_counts: [0; 16],
+            chunk: ChunkId(0),
+            attempt: 1,
+            succeeded: 1,
+            failed_count: 0,
+            failed_indices: IndexRangeSet::new(),
+            not_run: 0,
+            retried: 0,
+            retry_causes: Default::default(),
+        };
+        let done = TaskArrayWrite::Sync {
+            now_epoch_secs: at,
+            batch_id,
+            results: vec![(node.clone(), finished)],
+            grants: Vec::new(),
+        };
+        arrays.apply(&done, || unreachable!()).unwrap();
+    };
+    let (_, manifest) = arrays.manifests().next().unwrap();
+    let profiles: Vec<u64> = manifest.cohorts.iter().map(|(_, id)| *id).collect();
+
+    run_one(&mut arrays, profiles[0], 1_010);
+    let runs = super::summary::job_runs_in(&arrays);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].name, "cook-patties");
+    assert_eq!(runs[0].state, crate::bun::summary::JobRunState::Running);
+
+    run_one(&mut arrays, profiles[1], 1_020);
+    let runs = super::summary::job_runs_in(&arrays);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].state, crate::bun::summary::JobRunState::Succeeded);
+    assert_eq!(runs[0].finished_at_unix_seconds, Some(1_020));
+}

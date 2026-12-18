@@ -12,8 +12,8 @@ expression: output
 │desired 2 · [+] scale up  [-] scale down                                                                              │
 │                                                                                                                      │
 │NODE         ID                       STATE         RESTARTS  HOST PORT  PID      IMAGE                               │
-│node-1       web-0                    running              0       8000  1000     registry.example/web:v1             │
-│node-2       web-1                    running              0       8000  1001     registry.example/web:v1             │
+│node-1       web-0                    ready                0       8000  1000     registry.example/web:v1             │
+│node-2       web-1                    ready                0       8000  1001     registry.example/web:v1             │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │

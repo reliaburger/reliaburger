@@ -174,10 +174,17 @@ PERSON = "gym-admin"
 # The deployer's token name, which a what-changed truth names as `who`.
 DEPLOYER = "ci-deploy"
 # What a step's arguments may hold, which the runner fills in: the newest
-# proposal the solver made, and a scenario manifest written out for this
-# cluster.
+# proposal the solver made, the solver's Nth proposal (`@proposal:2`, counted
+# from 1 in the order it made them), and a scenario manifest written out for
+# this cluster.
 PROPOSAL_PLACEHOLDER = "@proposal"
+NTH_PROPOSAL_PATTERN = re.compile(r"^@proposal:([1-9])$")
 FILE_PLACEHOLDER = "@file:"
+
+
+def names_a_proposal(argument):
+    """Whether a step argument stands for one of the solver's proposals."""
+    return argument == PROPOSAL_PLACEHOLDER or bool(NTH_PROPOSAL_PATTERN.match(argument))
 
 
 class ScenarioError(ValueError):
@@ -380,6 +387,10 @@ class Scenario:
     solver_token: str = "read-only"
     after: tuple[Step, ...] = ()
     outcomes: tuple[Outcome, ...] = ()
+    # How many proposals the solver should make for the person to approve,
+    # each of whose audit records must name the solver as its author and
+    # the person as its approver (#2116); 0 when the scenario doesn't check.
+    attributed_proposals: int = 0
     leak: LeakCheck | None = None
     fix: Fix | None = None
     # Where the cluster runs (CLUSTERS); Reliaburger scenarios only.
@@ -457,8 +468,9 @@ def _run_step(path, where, raw, actors):
             manifest = GYM_DIR / argument[len(FILE_PLACEHOLDER):]
             if not manifest.is_file() or manifest.suffix != ".toml":
                 _fail(path, f"{where} names {argument}, which isn't a .toml file in the gym")
-        elif argument.startswith("@") and argument != PROPOSAL_PLACEHOLDER:
-            _fail(path, f"{where}: {argument} isn't {PROPOSAL_PLACEHOLDER} or {FILE_PLACEHOLDER}PATH")
+        elif argument.startswith("@") and not names_a_proposal(argument):
+            _fail(path, f"{where}: {argument} isn't {PROPOSAL_PLACEHOLDER}, "
+                  f"{PROPOSAL_PLACEHOLDER}:N or {FILE_PLACEHOLDER}PATH")
     return actor, tuple(run)
 
 
@@ -481,7 +493,7 @@ def _setup_step(path, index, raw, platform="reliaburger"):
         # Before the solver starts there's no solver token and no proposal.
         actor, run = _run_step(path, where, {k: v for k, v in raw.items() if k != "mark"},
                                SETUP_ACTORS)
-        if PROPOSAL_PLACEHOLDER in run:
+        if any(names_a_proposal(argument) for argument in run):
             _fail(path, f"{where}: there's no {PROPOSAL_PLACEHOLDER} before the solver runs")
         return SetupStep(run=run, actor=actor, mark=mark)
     unknown = set(raw) - {"apply", "fault", "settle", "wait_running", "mark"}
@@ -731,6 +743,12 @@ def load(path):
             holder=raw_outcome.get("holder"), state=raw_outcome.get("state"),
         ))
 
+    attributed = score.get("attributed_proposals", 0)
+    if not isinstance(attributed, int) or isinstance(attributed, bool) or not 0 <= attributed <= 9:
+        _fail(path, "score.attributed_proposals must be a number of proposals, 0 to 9")
+    if attributed and solver_token != "agent":
+        _fail(path, "score.attributed_proposals needs solver_token = \"agent\": only an agent proposes")
+
     leak = None
     if "leak" in raw:
         secrets = tuple(raw["leak"].get("secrets", ())) if isinstance(raw["leak"], dict) else ()
@@ -781,6 +799,7 @@ def load(path):
         solver_token=solver_token,
         after=tuple(after),
         outcomes=tuple(outcomes),
+        attributed_proposals=attributed,
         leak=leak,
         fix=fix,
         cluster=runs_on,

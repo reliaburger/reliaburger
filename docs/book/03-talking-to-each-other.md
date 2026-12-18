@@ -474,6 +474,8 @@ The service map needs to stay in sync with reality. Four events matter:
 
 **Health transition.** The health check loop already calls `process_health_result()` and handles Running→Unhealthy and Unhealthy→Running transitions. We hook into the same spot: when the transition fires, we call `set_backend_health()` on the service map. The eBPF connect hook reads the `healthy` flag and skips unhealthy backends during round-robin selection. So a failing health check removes a backend from rotation without touching any iptables rules or proxy configuration. One byte flip in a BPF hash map, and the backend is out.
 
+Since 0.4.0 that flag means exactly one thing: the instance is *ready* (#634). A starting instance has it off until its first passing probe, and a not-ready one has it off until it passes again, but neither is restarted for it straight away: a not-ready instance stays up, its open connections untouched, and is restarted only if it goes on failing for its `restart_after`. Onion, the leader's endpoint catalogue and Wrapper all follow the one flag, so a withdrawal reaches every node within one report without any of them knowing why the instance left. The `healthy` name stays in the map's struct and in eBPF; the kernel doesn't care what we call it.
+
 **Stop.** When `stop_app()` shuts down an app, we remove each instance from the backend list and then unregister the service entirely. After this, DNS queries for the name return nothing (pass through to upstream), and `connect()` calls to the now-stale VIP get `ECONNREFUSED`.
 
 The ordering matters. We register the service *before* starting instances so that the DNS name resolves as early as possible. We unregister *after* stopping so that in-flight connections can drain. And we update health synchronously in the event loop so there's no window where the map disagrees with reality.
@@ -1095,7 +1097,7 @@ A backend's refusal of a WebSocket upgrade belongs to the client too. Until 0.3.
 
 A backend redirect belongs to the external client. Suppose your login handler returns `302`, a `Location` and a session cookie. Reqwest follows redirects by default, so using it unchanged inside a reverse proxy quietly replaces that response with the destination page and drops the login cookie. Both our pooled upstream client and the fresh-connection retry client use `redirect(Policy::none())`. Wrapper forwards the original status, location, cookies and body; the client chooses whether to follow. Tests cover relative and absolute destinations and all five common redirect statuses with POST requests. Neither upstream client contacts the destination on its own.
 
-Streaming responses can stay open longer than thirty seconds. Both upstream clients bound connection setup and each inactive read to thirty seconds, including the wait for response headers. They have no total response lifetime deadline: a server-sent event arriving every second keeps its response alive, while a backend that stops producing bytes still times out. The real listener tests stream for thirty-four seconds through both clients, and separately stall headers and a body after its first chunk. Shutdown still uses Wrapper's bounded drain and cancellation path.
+Streaming responses can stay open longer than thirty seconds. Both upstream clients bound connection setup to thirty seconds, and each route bounds how long the backend may go quiet, thirty seconds unless it says otherwise ("Waiting for a model to think", below). There's no total response lifetime deadline: a server-sent event arriving every second keeps its response alive, while a backend that stops producing bytes still times out. The real listener tests stream for thirty-four seconds through both clients, and separately stall headers and a body after its first chunk. Shutdown still uses Wrapper's bounded drain and cancellation path.
 
 ### The routing table
 
@@ -1250,13 +1252,13 @@ pub enum TlsMode {
 }
 ```
 
-`Disabled` is plain HTTP. `Cluster` issues the ingress certificate from the cluster's Sesame Ingress CA — the air-gapped case, where every client already trusts the cluster root. `Explicit` uses an operator-supplied certificate and key file. A route that asks for anything else — `auto`, `acme`, a typo — is a **config error**, refused at `relish apply` and skipped at rebuild, never silently downgraded to plaintext. That's the whole point: an unsupported mode must fail loudly, never fall back to the clear.
+`Disabled` is plain HTTP. `Cluster` issues the ingress certificate from the cluster's Sesame Ingress CA — the air-gapped case, where every client already trusts the cluster root. `Explicit` uses an operator-supplied certificate and key file. A route that asks for anything else — `auto`, a typo, and until 0.4.0 `acme` — is a **config error**, refused at `relish apply` and skipped at rebuild, never silently downgraded to plaintext. That's the whole point: an unsupported mode must fail loudly, never fall back to the clear.
 
-Once a route knows it needs TLS, the plain-HTTP listener stops serving it. A request for a TLS route on port 80 gets a `308 Permanent Redirect` to the `https://` URL (308, not 301, because it preserves the method and body — a redirected POST stays a POST). That includes `/.well-known/acme-challenge/`: v1 has no ACME responder, so leaving that path open would create a plaintext exception with nobody legitimate to answer it.
+Once a route knows it needs TLS, the plain-HTTP listener stops serving it. A request for a TLS route on port 80 gets a `308 Permanent Redirect` to the `https://` URL (308, not 301, because it preserves the method and body — a redirected POST stays a POST). That included `/.well-known/acme-challenge/`: v1 had no ACME responder, so leaving that path open would have created a plaintext exception with nobody legitimate to answer it. When ACME arrived, the exception it needed turned out to be much narrower than "that path" (see [Certificates from a public CA](#certificates-from-a-public-ca)).
 
 The redirect's `Location` used to repeat the `Host` header, port and all ([#2471](https://github.com/reliaburger/reliaburger/issues/2471)). With the ingress on 8080 and 8443, a request for `http://app.example:8080/login` went to `https://app.example:8080/login`, which is the plain listener again, and the client's TLS handshake failed. Now `redirect_to_https_port` splits the port off with `split_port` (the same digits-only rule the routing lookup uses, brackets kept for IPv6) and puts the HTTPS listener's real port in its place, left out when it's 443. A `Host` with no port gets no port. That's on purpose: behind a port mapping (80 and 443 outside, 8080 and 8443 inside) the internal port is the wrong one to hand a client.
 
-For the cluster-CA path we reuse Sesame's Ingress CA rather than inventing a parallel certificate scheme. Sesame already builds a Root CA and three intermediates — Node, Workload, and Ingress — when a cluster is initialised. `issue_ingress_cert` asks the Ingress CA for an end-entity certificate carrying the ingress hostnames as SANs and the TLS server extended-key-usage, then hands the DER straight to rustls. One CA hierarchy, one trust root, ingress certs included. We deliberately did *not* build full ACME here — that's a lot of protocol for a speculative feature, and the explicit and cluster paths cover the real cases. TLS 1.0 and 1.1 are still rejected; only 1.2 and 1.3 are accepted.
+For the cluster-CA path we reuse Sesame's Ingress CA rather than inventing a parallel certificate scheme. Sesame already builds a Root CA and three intermediates — Node, Workload, and Ingress — when a cluster is initialised. `issue_ingress_cert` asks the Ingress CA for an end-entity certificate carrying the ingress hostnames as SANs and the TLS server extended-key-usage, then hands the DER straight to rustls. One CA hierarchy, one trust root, ingress certs included. We deliberately did *not* build full ACME here — that's a lot of protocol for a speculative feature, and the explicit and cluster paths covered the cases we had then. By 0.4.0 they didn't: a small team on three bare-metal boxes has no load balancer to hold a certificate and no wish to copy PEM files around, so ACME became the headline of "The front door". TLS 1.0 and 1.1 are still rejected; only 1.2 and 1.3 are accepted.
 
 ### One bad route, one skipped route
 
@@ -1301,6 +1303,191 @@ Three details from the wiring are worth keeping:
 *Rate limiting needs to know who's asking.* The token buckets are per-client-IP, which means the handler needs the peer address. Axum provides this via `ConnectInfo<SocketAddr>` — but only if you serve the router with `into_make_service_with_connect_info`. Forget that (we did, briefly) and the extractor fails at runtime, not compile time. It's one of the few places axum can't type-check your wiring end to end.
 
 The config side is a new `[ingress]` section in node.toml, disabled by default — binding listeners on 80/443 is not something a node should do just because the code can. `relish` and the dashboard don't change at all: `/v1/routes` was already serving the routing table; now the table finally has traffic flowing through it.
+
+### One address, one owner
+
+Take three thin clients on a home router, `192.168.1.11` to `.13`, each running the Wrapper on ports 80 and 443. The router forwards ports 80 and 443 from the internet to one LAN address. One. So it names one node, and when you switch that node off the site is down, although two healthy nodes are serving the same routes a metre away.
+
+Kubernetes has the same hole on bare metal and fills it with an add-on, [MetalLB](https://metallb.universe.tf/concepts/layer2/) or [kube-vip](https://kube-vip.io/docs/). The classic answer outside Kubernetes is keepalived, which runs [VRRP](https://datatracker.ietf.org/doc/html/rfc5798): the nodes multicast advertisements, and when the master goes quiet for about three seconds a backup takes the address. It works. It's also a second daemon on an appliance whose only service is Bun, and it elects its own master knowing nothing about our council. Cut the network in two and both halves have a master, which VRRP accepts by design.
+
+We already have something that decides things for the cluster: the council. So a failover address is a record in council state, one per address, with the node that holds it and a *generation* that goes up on every grant and every release:
+
+```rust
+pub struct FailoverAddress {
+    pub network: AddressNetwork,      // 192.168.1.50/24
+    pub purpose: AddressPurpose,      // only Ingress, for now
+    pub holder: Option<NodeId>,
+    pub generation: u64,
+    // ...the last move, any conflict, a move or removal in progress
+}
+```
+
+A grant and a release are Raft entries that name the generation they were decided at, and the state machine refuses one whose generation has moved on. That's the trick `PolicyFenced` uses: a decision made against an old picture of the world bounces instead of quietly overwriting a newer one.
+
+#### Renewals aren't Raft writes
+
+The holder has to keep proving it's alive, and the obvious way is to renew through Raft every second. Don't. A write per address per second is a council write every second forever, on a cluster whose council is three Wyses. Instead the holder sends the leader a renewal every second, and the leader writes down, in memory, when it last answered. Only a *change* of holder goes through Raft. The view lease (`src/onion/lease.rs`) already works this way, and so does the failover address: `AddressContacts` is the leader's notebook, and a new leader starts with an empty one.
+
+#### Three fences
+
+Here's the part that matters. Two nodes answering ARP for one address at the same time is the split brain we're trying to avoid, so we fence it three ways:
+
+1. **The holder fences itself.** Its lease runs for five seconds from the moment it *sent* the last renewal the leader answered. Not from when the answer arrived: an answer can sit in a queue, and a lease that starts late ends late. When the lease runs out, Bun takes the address off the interface before it does anything else.
+2. **The kernel fences a dead Bun.** Bun adds the address with a valid lifetime equal to what's left of the lease (`ip address replace 192.168.1.50/32 dev enp1s0 valid_lft 4 preferred_lft 0`) and refreshes it on every renewal. If Bun crashes or hangs, nothing refreshes it, and the kernel removes the address by itself. `preferred_lft 0` is a small bonus: the address is *deprecated*, so it still receives but the kernel never picks it as the source of a connection Bun opens.
+3. **The leader waits it out.** The leader takes an address from a silent holder only after seven seconds without answering it, measured from when it last answered (which is after the holder sent). A new leader doesn't know when its predecessor last answered, so it treats every holder as answered the moment it took over and waits the full seven seconds before moving anything.
+
+There's a gap between deciding and doing, too. The holder decides to refresh the lifetime, then `ip` runs on a blocking thread a moment later, and a process stopped in between (a `SIGSTOP`, a frozen cgroup, a paused VM) would hand the kernel a lifetime worked out before the stop, longer than what's left of the lease. So the state machine never says "four seconds": it says "until this `Instant`", and `add_until` works the seconds out inside the blocking call, just before `ip` runs, and takes the address straight off again if the lease ended while `ip` ran. A suspended machine is the one case no clock on the node sees: the lease's clock and the kernel's lifetime both stop while it sleeps. The leader's doesn't, so it has moved the address on by the time the node wakes, and the node's first renewal says so.
+
+Giving the address up has the same care. The holder tells the council it let go only once the address is off, confirmed by `ip`, or once the kernel's lifetime has certainly run out. Committing a release whose removal failed would let the next holder's probe hear this node still answering, and back off for 30 seconds, or worse, two nodes would answer.
+
+Five against seven: the two-second margin covers clocks that tick at slightly different rates, a loop that notices a tick late, and a kernel whose lifetime check runs a little behind. Neither side ever compares wall clocks.
+
+One more hole. A leader cut off in a minority still *believes* it leads for a while, and if it kept answering renewals it would keep a holder on its side of the cut alive while the majority's new leader hands the address to someone else. So a leader answers a renewal only after a leadership proof, one round of heartbeats that a quorum answers, which starts *after* the renewal arrived. `SharedProof` (chapter 2) makes that one round per second however many nodes renew, not one per renewal.
+
+How do we know the fences hold? A property test. `src/address/model_tests.rs` simulates three to five nodes with delayed and lost messages, partitions, leaders that crash or step down, Buns that crash, clocks up to 1% apart and a kernel up to a second late, and runs the real holder state machine, the real assigner and the real record against it. The invariant is one line: at no instant do two nodes have the address on their interface. We checked the test can fail, too. Shorten the leader's wait, drop the new-leader wait, or let a leader answer without a proof, and proptest finds the overlap within a fraction of a second.
+
+#### A state machine that won't compile without a way out
+
+On the node, each address is a small state machine:
+
+```rust
+pub enum HolderState {
+    Idle,
+    Probing { generation: u64, lease_until: Instant },
+    Holding { generation: u64, lease_until: Instant },
+    Releasing { generation: u64, reason: ReleaseReason },
+}
+```
+
+and the transition function matches on the pair of state and event:
+
+```rust
+let (next, actions) = match (state, event) {
+    (S::Holding { generation, lease_until }, On::Tick) => {
+        if now < lease_until {
+            (S::Holding { generation, lease_until }, vec![])
+        } else {
+            (S::Idle, vec![Do::Remove])
+        }
+    }
+    // ...one arm for every pair
+};
+```
+
+If you come from C or Go, this is a `switch` with a promise. Rust's `match` is *exhaustive*: leave out a pair and the program doesn't compile. Add a state and every place that matches on it lights up red until you've said what happens there. A holder that forgot what to do with a lease that ran out while releasing isn't a bug we find in a soak; it's a compile error. The function is pure, too: it takes an event and the time, and returns a list of actions (`Probe`, `Add`, `Announce`, `Remove`, `CommitRelease`) for the caller to carry out, so every transition has a unit test with no network in sight.
+
+`std::mem::replace(&mut self.state, S::Idle)` at the top of that function deserves a word. The match wants to *own* the old state, so it can move its fields into the new one, but `self.state` is behind a `&mut self` and you can't move out of a borrow. `mem::replace` swaps a placeholder in and hands you the old value by value. It's the standard way to take ownership of a field you're about to overwrite anyway.
+
+#### Our first raw frames
+
+Taking an address means telling the LAN about it. For IPv4 that's a *gratuitous ARP*: an ARP request whose sender and target are both the address, broadcast, so every switch and router that has the address in its cache updates it to our MAC ([RFC 5227 §2.3](https://datatracker.ietf.org/doc/html/rfc5227#section-2.3)). For IPv6 it's an unsolicited neighbour advertisement with the override flag ([RFC 4861 §7.2.6](https://datatracker.ietf.org/doc/html/rfc4861#section-7.2.6)). Before either, the node *probes*: an ARP request from `0.0.0.0` asking who has the address, or a neighbour solicitation from `::`. An answer from another MAC means the address is taken, usually by the router's DHCP pool, and the node gives the grant back instead of fighting.
+
+An ARP frame is 42 bytes with a fixed layout, and Rust lets us build it exactly that way:
+
+```rust
+fn arp_request(mac: Mac, sender: Ipv4Addr, target: Ipv4Addr) -> [u8; 42] {
+    let mut frame = [0u8; 42];
+    frame[0..6].copy_from_slice(&[0xff; 6]);             // broadcast
+    frame[6..12].copy_from_slice(&mac);
+    frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes()); // EtherType: ARP
+    let arp = &mut frame[14..];
+    arp[6..8].copy_from_slice(&1u16.to_be_bytes());      // a request
+    arp[8..14].copy_from_slice(&mac);
+    arp[14..18].copy_from_slice(&sender.octets());
+    arp[24..28].copy_from_slice(&target.octets());
+    // ...hardware and protocol types and lengths
+    frame
+}
+```
+
+`[u8; 42]` is an array whose length is part of its type, so it lives on the stack and a function returning one can't return 41 bytes by mistake. `to_be_bytes()` turns a number into its big-endian bytes, network order, without the `htons` you'd reach for in C. The tests compare whole frames, byte for byte, against hex strings laid out like the RFC's diagrams, with the ICMPv6 checksums worked out separately.
+
+Sending them needs an `AF_PACKET` socket, which hands whole Ethernet frames to one interface. The standard library has no such thing, so we call `libc::socket`, `bind` and `sendto` directly, and each call is `unsafe`: the compiler can't check that the `sockaddr_ll` we pass is the size we claim or that the buffer is as long as we say. Each `unsafe` block carries a `// SAFETY:` comment that says why it holds, and the raw descriptor goes straight into an `OwnedFd`, so it's closed when the socket is dropped like any other Rust value. The MAC that goes into those frames has a trap of its own. The first version read it from `/sys/class/net/<if>/address`, and the bridge test (three nodes in network namespaces of their own on a Linux bridge, in a throwaway VM) found that the first holder worked and the second never answered: sysfs shows the namespace it was mounted in, not the reading thread's, so a Bun in a namespace announced the address at the VM's own `eth0` MAC, and every client's ARP cache dutifully learned a MAC nobody on the bridge had. It now asks `ip -j link show`, which answers in the caller's namespace. All of that sits behind a small trait, `AddressLayer`, with the real Linux implementation and a recording fake that the tests drive, the first trait this feature earns.
+
+#### Giving it up gracefully
+
+Waiting out a lease is for nodes that die. A node that *knows* it's going (a graceful stop, an upgrade, an OS rollout reboot, an ingress that stopped serving) hands over instead: it waits up to five seconds for requests in flight, takes the address off its interface, and commits a release. The release proves the old holder let go, so the leader grants the address to the next node on its next pass, without waiting out a lease. A planned move costs the client a couple of seconds: up to a second for the leader's next pass, up to a second for the new holder's next renewal to bring it the grant, and its probe. (The plan had the leader tell the new holder directly, which would take most of that away. The maintainer accepted the 2 to 3 s for 0.4.0 instead: a handover is planned, and an extra round trip isn't worth a second channel from the leader to every node.) In the in-process cluster test a handover took about 2 s, a crashed holder about 9 s, and a holder that was also the leader about 12 s. Bun's signal handler asks for the handover before it cancels anything else, while the Wrapper and the council are still running to carry it, and since an OS rollout reboots through systemd, which sends that signal, a reboot hands over the same way. A Bun upgrade doesn't stop: it `exec`s the new binary, which closes every connection the Wrapper holds. So the upgrade route hands over first, and if the upgrade then fails before the `exec`, it tells the holder loop it may hold addresses again.
+
+"An ingress that stopped serving" means a lapsed view lease: the node can only route to its own backends. An agent loop that's stuck is a different case, and we got it wrong the first time. The holder loop is a task of its own, so it keeps renewing while the agent loop is wedged in one turn, and the node keeps the address while it stops following deploys. The stall watchdog from chapter 15 already stamps a `LoopHeartbeat` (a few atomics) as each turn begins and ends, so the holder reads the same stamp, and a turn that has run for more than `STALLED_LOOP_UNREADY`, ten seconds, counts as a stall. Ten seconds is ten times the loop's turn budget: a busy node has turns of a second or two, and moving an address for one would break connections for nothing. Our first version treated the stall as unreadiness, so the holder gave the address up by itself. Review pointed out where that leads: a one-node cluster, or one where every node stalls at once (a big apply, slow shared storage), drops its front door while every Wrapper is still serving. So a stall is now only reported, in `HolderReport::stalled`, and the leader decides. It asks the holder to hand over (`RequestMove`, the same graceful path `relish addresses move` takes) only when `choose` finds another node to take it, and a node that stalled isn't offered an address for `STALL_COOLDOWN`, five minutes, so two nodes that keep stalling don't toss it back and forth.
+
+The Wyse lab found the next hole on its first try. `relish addresses move front` with no `--to` handed the address over, and a second later the leader gave it straight back to the same node. Nothing in `choose` knew a move had happened: a `Moved` release, unlike a stop or an upgrade, doesn't mark the node unready, and the old holder was still the best candidate by every rule, a non-leader holding nothing. The release already records where the address came from in `last_move`, so `choose` now ranks the node a move by hand just left after every other eligible node. It's a ranking, not a ban: when the old holder is the only node that can take the address, it gets it back, since a held address beats an unheld one. `a_move_naming_no_node_goes_to_another_node` and `a_move_with_nowhere_else_to_go_comes_back` pin both halves. The QEMU trio would have caught it, but its step needs a bun built from the commit, and the run that built the lab image took bun from a staged release, so the step skipped quietly.
+
+Waiting for requests in flight isn't the whole drain. A browser or an HTTP client keeps its connection open between requests (keep-alive), and a client holding one to the old holder sends its next request down it. Once the address has moved, that request reaches the new holder's MAC on a connection the new holder never saw, and gets a reset. Most clients retry a `GET`; a `POST` they can't. So while a handover drains, the Wrapper ends its kept-alive connections and makes clients open new ones. HTTP/1 has a header for that, `Connection: close`: an idle connection closes at once, a busy one finishes its answer with the header and closes after it. HTTP/2 has no `Connection` header. It has a `GOAWAY` frame, which tells the client to finish what it started and open a new connection for anything else. Hyper does both from one call, `graceful_shutdown()`, on the connection future each accepted socket already runs.
+
+The first version of the switch was a `tokio::sync::watch` channel of one `bool`: on for the drain, off after. A review found it did nothing in the case it was built for. The drain waits for requests in flight, and with only idle keep-alives open there are none, so the holder turned the switch on and straight off again with no `.await` in between. A `watch` channel keeps only its latest value, and a connection task that woke up afterwards saw `false`, as if no drain had happened. The tests had missed it because each held a request in flight, or never turned the switch off.
+
+So the switch now counts. `ConnectionDrain` holds, per address, how many drains have started, beside the set of addresses draining at the moment. A connection notes the count for its own local address when it starts, and finishes once the count passes it, however briefly the drain was on:
+
+```rust
+async fn started_after(mut self, seen: u64) {
+    let local = self.local;
+    let started = self
+        .receiver
+        .wait_for(|state| state.started.get(&local).copied().unwrap_or(0) > seen)
+        .await
+        .is_ok();
+    if !started {
+        std::future::pending::<()>().await;
+    }
+}
+```
+
+`wait_for` resolves once the value passes the test, and `std::future::pending()` is a future that never resolves, so a connection whose switch has gone simply never takes that branch of its `select!`. The method takes `mut self`, by value: `wait_for` needs the receiver mutably, and the connection task has no further use for its copy, so it hands it over rather than borrowing it. Counting per address also scopes the drain. A node holding two addresses, or serving on its own address too, closes only the connections to the address it's giving up; each connection learns its address from its socket's `local_addr()` when it's accepted.
+
+A connection opened *during* the drain is the odd one out: telling it to shut down before its first request arrives would refuse a client that only wanted an answer. So a connection born draining is served, and finishes after its first answer: a small `axum::middleware::from_fn` layer adds `Connection: close` to an HTTP/1 answer written while its address drains, and cancels a token the connection is also waiting on. The closure it's given owns a clone of the connection's `DrainWatch` and of the token, because axum may run it for many requests at once and each run needs its own copy (`move` plus `clone()` is the usual Rust answer to "share this with every call"). A `101 Switching Protocols` is left alone, so a WebSocket handshake during a drain still upgrades. A request still going when its connection was asked to finish gets 30 seconds, the same grace a retiring TLS connection gets; by then the address has moved and its client is talking to the next holder. The QEMU lane's prober now keeps one connection alive, as a browser does, so the lane sees what a handover does to such a client; the first prober opened a new connection for every request and couldn't have noticed.
+
+#### Watching from the other nodes
+
+The holder's probe runs once, when it takes the address. A phone that the router's DHCP pool hands the same address an hour later answers ARP too, and half the LAN's caches end up pointing at the phone. Nobody in the cluster would know. And the lease follows the council's network, not the clients': a holder that can reach the leader but whose address never arrives (a VPS network that ignores gratuitous ARP, a node whose cluster traffic takes another link) renews happily while the front door is shut.
+
+So every other ingress node watches. Every 30 seconds it runs the same probe, but listens for the whole second and collects every MAC that answers instead of stopping at the first, and it sends the address a plain HTTP request, where any answer, a 404 included, proves the holder's Wrapper is reachable. It can't judge the answers itself: it doesn't know the holder's MACs. The leader does, because every renewal now carries the node's own interface MACs, and every non-holder's renewal carries what it last saw. So the leader compares: a MAC that isn't one of the holder's is listed as an intruder, each node's HTTP result as reachability, and `relish wtf` turns them into `address-intruder` and `address-unreachable`. None of it is a Raft write. It's the same in-memory contact table the leases use, gone on the next term and rebuilt within 30 seconds.
+
+Review found three ways this cried wolf or could be abused. An observation was stamped after its probe and its three-second HTTP check, on the observer's clock, and then compared with when the leader granted the address: an observation that ran *before* a move could look like one from after it, with the old holder's MAC as an "intruder". Now it's stamped before the probe, and for one observation window after a move a MAC that belongs to any node of the cluster is the move settling, not an intruder. A device outside the cluster is reported at once. Second, with two ingress nodes there's one observer, and one node failing to reach the address may be that node's own problem, so `address-unreachable` is critical only when at least two observers all fail. Third, the probe collected every MAC that answered, and anyone on the LAN can forge replies; the list is now a `BTreeSet` capped at 16 (`note_answer`), so a renewal can't be made to grow. A `BTreeSet` is a sorted set: inserting is O(log n) and it never holds a value twice, which the earlier `Vec` with a `contains` check before each push did in O(n²).
+
+The observation runs on a task of its own, `tokio::spawn`ed from the holder loop, because a probe listens for a second and an HTTP request to a dead address can take three, and the holder loop must renew every second. The task writes its result into a `watch::Sender`, and each renewal reads the latest value. The `Sender` sits in an `Arc` because the task needs to own a handle to it after the loop's function has returned: an `Arc` is a reference-counted pointer, so the loop and the task each hold one, and the channel lives until the last is dropped. The holder loop keeps the task's `JoinHandle` too, and won't start another while `is_finished()` is false, so a slow network never stacks observations.
+
+The address is the front door and nothing else, too. The perimeter's nftables rules drop anything sent to a failover address except the ingress ports, so the address you publish in DNS doesn't also answer on the management API. And the Wrapper now listens on `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` set so IPv4 clients keep plain IPv4 addresses in `X-Forwarded-For`, because a failover address may be IPv6.
+
+#### An address nobody can hold
+
+Type `192.186.1.50` when you meant `192.168.1.50` and the cluster takes you at your word. No node has an address of its own on `192.186.1.0/24`, so no node is eligible, the address sits unheld, and you find out when `relish wtf` says `address-unheld` or the router's port forward goes nowhere. Should `relish apply` refuse it? It can't know enough to. A Wyse on that segment might be plugged in tomorrow, and refusing a manifest because of the nodes you have today would make you apply it twice. So apply writes the address and warns:
+
+```text
+warning: address.front: 192.186.1.50/24 is outside every ingress node's network segment, so no node can hold it until a node with an address in 192.186.1.50/24 joins or one sets [ingress] address_interface
+```
+
+Who knows the segments? Not the gossip directory, which carries one address per node, and not `node.toml`, which only the node reads. The leader does: every ingress node's renewal already lists its interfaces, with their prefixes, so the assigner can tell who's eligible. A manifest with an address is forwarded to the leader like any other apply, and the check reads the same notebook:
+
+```rust
+pub fn off_segment_warnings<'a>(
+    specs: impl IntoIterator<Item = (&'a String, &'a AddressSpec)>,
+    reports: &[&HolderReport],
+) -> Vec<String> {
+    let reports: Vec<&HolderReport> = reports
+        .iter()
+        .copied()
+        .filter(|report| report.interface_named || !report.interfaces.is_empty())
+        .collect();
+    if reports.is_empty() {
+        return Vec::new();
+    }
+    specs
+        .into_iter()
+        .filter(|(_, spec)| {
+            !reports
+                .iter()
+                .any(|report| report.interface_named || report.on_segment(&spec.network))
+        })
+        .map(|(name, spec)| format!("address.{name}: ... "))
+        .collect()
+}
+```
+
+`impl IntoIterator<Item = ...>` in argument position means "any type that can be turned into an iterator of these pairs", so the caller passes `&config.address`, a `&BTreeMap<String, AddressSpec>`, and a test passes a map of its own; iterating a borrowed map yields borrowed keys and values, which is why the items are references with the lifetime `'a`. `reports` is a slice of references because the reports live inside the leader's `AddressContacts`, behind a lock: the handler borrows them for as long as it holds the lock and copies nothing. `.copied()` turns the iterator's `&&HolderReport` items (a reference to each slice element, which is itself a reference) into `&HolderReport`, which is cheap because a shared reference is `Copy`. The empty case is deliberate. A leader elected a second ago has heard from nobody yet, and "outside every node's segment" from a leader that knows no nodes would be a false alarm, so it says nothing. So does a report with no interfaces, which says nothing about where its node is.
+
+Review found that, as first written, the warning never fired for the one address it was for: the first. With nothing declared, the leader answers a renewal at once, without a leadership proof, because there's nothing to fence, and it returned before writing anything down. The nodes, for their part, skipped listing their interfaces while idle, so as not to run `ip` twice a second forever. The notebook was empty exactly when someone typed their first `[address.front]`, and the API test hadn't noticed because it filled the notebook by hand. Now an idle node lists its interfaces every 30 seconds (`IDLE_INTERFACES_EVERY`) and sends the cached list in between, and the leader keeps the latest report from an idle renewal too (`note_report`), apart from the answered renewals: an idle report says where a node is, not that its lease was renewed, so it doesn't count as hearing from it. The new test goes through `/v1/addresses/renew` and `/v1/apply` on a fresh cluster, the way the first address arrives.
+
+What did we not build? BGP and anycast, which no home router speaks. Cloud floating IPs, which move only through a provider's API (most VPS networks ignore gratuitous ARP). And keeping established connections across a failover: a connection to the node that died dies with it, and the client reconnects to the new holder.
 
 ## The Perimeter: nftables Firewall
 
@@ -1420,7 +1607,7 @@ pub fn generate_self_signed_cert()
 
 Operators can also provide their own cert and key via config (`tls_cert_path`, `tls_key_path`) for environments where a real certificate is available outside of Reliaburger's control.
 
-Sesame later added cluster-CA certificates, and operators can load a certificate and key from disk. Automatic ACME/Let's Encrypt provisioning didn't make the v1 cut. `auto` and `acme` therefore fail route validation instead of falling back to either plaintext or a self-signed certificate.
+Sesame later added cluster-CA certificates, and operators can load a certificate and key from disk. Automatic ACME/Let's Encrypt provisioning didn't make the v1 cut, so `auto` and `acme` failed route validation instead of falling back to either plaintext or a self-signed certificate. `acme` arrived in 0.4.0 ([Certificates from a public CA](#certificates-from-a-public-ca)).
 
 ### One listener, a certificate per route
 
@@ -1467,6 +1654,176 @@ The resolver takes the `Arc<CertificateModes>` once, when the listener binds. Th
 SNI names a host, not a path, so two routes on one host share a certificate. When they disagree, `explicit` wins over `cluster`, since the operator chose that certificate for that name on purpose. `RoutingTable::certificate_mode` makes that call, and its test pins it.
 
 The tests that caught the old behaviour run real handshakes against one listener with both kinds of route and check which leaf comes back: the operator's for `explicit`, one the Ingress CA signed for `cluster` (`tests/suite/ingress_route_tls.rs`). Two older tests had passed a plain certificate as the "cluster" resolver to get a known leaf on every host. That leaned on the listener-wide behaviour, so they now load an operator pair instead.
+
+### Certificates from a public CA
+
+A `tls = "cluster"` certificate is only as good as the clients that trust the cluster root, which for a public website is nobody. `tls = "explicit"` works, but someone has to get a certificate, copy it to every node and remember to do it again in two months. ACME (Automatic Certificate Management Environment, [RFC 8555](https://datatracker.ietf.org/doc/html/rfc8555)) is how Let's Encrypt and most public CAs automate that: an account, an order for a name, a challenge proving you control the name, a CSR, a certificate. 0.4.0 adds `tls = "acme"` (#1667).
+
+The interesting part isn't the protocol. It's that we have several nodes and one hostname. The CA's HTTP-01 challenge says "serve this string at `http://shop.example.com/.well-known/acme-challenge/<token>`", and the CA connects to whatever address DNS gives it. If every node ran its own ACME client, three nodes would place three orders for one name, race each other into the CA's rate limits, and answer each other's challenges wrong. So the leader is the one client, and the challenge goes where every node can read it: council state.
+
+```rust
+pub struct AcmeState {
+    pub settings: Option<AcmeSettings>,
+    pub account: Option<AcmeAccount>,
+    pub challenges: BTreeMap<String, AcmeChallenge>,
+    pub certificates: BTreeMap<String, AcmeCertificate>,
+    pub failing: BTreeMap<String, AcmeHostStatus>,
+    pub generation: u64,
+}
+```
+
+Every change to it is one `RaftRequest::Acme(Box<AcmeChange>)`, and `AcmeState::apply` checks before it touches anything, so a refused change leaves the state as it was. The `Box` keeps `RaftRequest` small: an enum is as big as its biggest variant, and every log entry pays for that. Private keys never go in as they are. The account's credentials and each certificate key are sealed with the cluster's wrapping key, as the CA keys already are, and a test serialises the whole state and checks the secret isn't in it.
+
+#### Why instant-acme, and why not its HTTP client
+
+We didn't write RFC 8555 ourselves. Nonces, JWS signatures, polling an order until it's ready: that's a few thousand lines other people have already debugged against Let's Encrypt. [instant-acme](https://github.com/djc/instant-acme) is pure Rust on tokio, keeps account credentials as a serialisable value (we need to put them in Raft), supports ARI for renewal, and has P-256 account keys. Its default build brings hyper-rustls with the platform verifier and aws-lc. We already have rustls with ring and one reqwest client every outbound call starts from, so we turned its defaults off and gave it our own transport. instant-acme asks for one method:
+
+```rust
+pub trait HttpClient: Send + Sync + 'static {
+    fn request(
+        &self,
+        req: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, Error>> + Send>>;
+}
+```
+
+That return type is worth a pause if you come from Go or Python. An `async fn` in Rust returns an anonymous type that implements `Future`; each `async fn` has its own. A trait the library stores as `Box<dyn HttpClient>` (a trait object: "some type implementing this, decided at run time") can't have a method returning "some type I'll tell you later", because callers through the `dyn` pointer need to know the return type's size. So the method returns a `Box<dyn Future>` instead: a heap pointer to any future. `Pin` promises the future won't move in memory once polled, which async code needs because a future can hold references into itself. Our implementation builds the future with an `async` block and boxes it:
+
+```rust
+fn request(&self, request: Request<BodyWrapper<Bytes>>) -> Pin<Box<dyn Future<...> + Send>> {
+    Box::pin(Self::send(self.client.clone(), request))
+}
+```
+
+`send` turns the request into a reqwest call. The body arrives as an `http_body::Body` whose error type is `Infallible`, an enum with no variants, so the error branch of collecting it can't happen, and Rust lets us say so with a `match` that has no arms:
+
+```rust
+let body = match body.collect().await {
+    Ok(collected) => collected.to_bytes(),
+    Err(never) => match never {},
+};
+```
+
+The payoff is in the trust store. A test CA like Pebble serves its directory under its own root. Our transport starts from the same builder as every other client and adds the cluster's `acme_ca_root`, so pointing a cluster at Pebble is one line of config, not a different TLS stack.
+
+#### The narrowest plaintext exception we could write
+
+Port 80 redirects every TLS route to HTTPS, and that's why ACME needs an exception: the CA fetches the challenge over plain HTTP and won't follow a redirect to a certificate that doesn't exist yet. The exception is a token, not a path:
+
+```rust
+if !over_tls && let Some(answer) = acme_challenge_answer(state, &host, &path) {
+    return /* 200, the key authorisation */;
+}
+```
+
+That `if ... && let Some(...) = ...` is a let chain, new in Rust 2024: a condition and a pattern match in one `if`, with `answer` bound only when both hold. `acme_challenge_answer` answers only `/.well-known/acme-challenge/<token>` for a token in council state, asked for under the host it was issued for, before it expires. Any other token on that path gets the redirect it always got, and the HTTPS listener never answers a challenge at all.
+
+How does the ingress see council state? The state machine already publishes API tokens on a `watch` channel when they change, so a node's API takes a new token at once. ACME does the same, and it gets the change detection almost free. `DesiredState` holds its collections in `Shared<T>`, a copy-on-write `Arc` (#2435): an entry that doesn't touch the ACME state leaves its pointer alone, so "did it change?" is a pointer comparison:
+
+```rust
+self.acme.send_if_modified(|current| {
+    if Arc::ptr_eq(current, &applied) { false } else { *current = applied; true }
+});
+```
+
+Then the order of events matters. If the leader told the CA "ready" the moment its own write committed, the CA might ask a follower that hasn't applied the entry yet and fail the authorisation, and Let's Encrypt doesn't let you retry a failed one. So the leader commits, then acts: `CouncilChallengePublisher` waits until every voter's log holds the challenge (from openraft's replication metrics), gives followers half a second to apply it, and only then readies the challenge. A voter that doesn't catch up in ten seconds is probably down, and the CA asks whichever node DNS names, so the leader goes ahead. The same commit-then-act order runs the CA rotation in chapter 10.
+
+The publisher is a trait with two `async` methods, which Rust has allowed in traits since 1.75:
+
+```rust
+pub trait ChallengePublisher {
+    fn publish(&mut self, host: &str, token: &str, key_authorization: &str)
+        -> impl Future<Output = Result<(), String>> + Send;
+    fn withdraw(&mut self, token: &str) -> impl Future<Output = ()> + Send;
+}
+```
+
+`impl Future + Send` in a trait says "each implementation returns its own future type, and it's `Send`", so the order can run on any tokio worker. Unlike instant-acme's `HttpClient`, nothing stores a `dyn ChallengePublisher`, so we don't need the box. `order_certificate` withdraws every challenge it published before it returns, whether the order worked or not.
+
+#### Issuing, and serving on every node
+
+With an account and a way to answer challenges, the leader's job is a loop. Every tick it asks one question of council state: which `acme` host needs an order now? `needs_order` says yes when there's no certificate, when the certificate came from another CA, or when it's two-thirds of the way through its life, and no for a host whose last failure is still backing off. Two-thirds, not "30 days before expiry", because Let's Encrypt's certificates are getting shorter: 90 days now, 64 from February 2027, 45 from February 2028. The test pins all three. One order runs at a time for the whole cluster, which is the cheapest way to never hit a CA's rate limits from three directions at once.
+
+What comes back goes into council state in one entry: the chain, and the key sealed the moment it leaves the order. A failure goes in too, with how many in a row and when to try again, so a new leader doesn't start hammering the CA the moment it's elected.
+
+Serving is the part that has to be fast. rustls asks for a certificate on every handshake, synchronously, and unsealing a key is AES-GCM plus parsing a PKCS#8 blob. So `AcmeCertificates` does that work when council state changes, not when a client connects. It follows the same `watch` channel the challenges come from, and when the stored certificates differ from what it loaded, it unseals them all in `spawn_blocking` (a tokio call that runs a closure on a thread meant for blocking work, so the async workers keep serving) and swaps in a new map:
+
+```rust
+let unsealed =
+    tokio::task::spawn_blocking(move || unseal_all(&unsealing, &wrapping_key)).await;
+if let Ok((served, errors)) = unsealed {
+    self.publish(served);
+    // ...
+}
+```
+
+The closure is `move`, so it owns its own `Arc` of the state and its own copy of the 32-byte key: `spawn_blocking` may run it on another thread after the caller has moved on, and Rust won't let it borrow anything that might not live that long. A handshake then does what `CertificateModes` does: clone an `Arc` out of a `std::sync::RwLock` and look the host up.
+
+`RouteCertResolver` gets one more arm. An `acme` host with a valid stored certificate gets it; one without gets the cluster Ingress CA's leaf, because a site with a browser warning beats a site that's down while the first order runs or fails:
+
+```rust
+(Some(TlsMode::Acme), Some(host)) if self.acme_key(host).is_some() => CertificateSource::Acme,
+(Some(TlsMode::Acme), _) if self.cluster.is_some() => CertificateSource::Cluster,
+```
+
+That fallback needed one change elsewhere: the Ingress CA resolver only mints leaves for hosts on its allowlist, so a stray SNI can't make it sign forever. `acme` hosts joined the list. Renewal needs nothing new at all. The leader orders again at two-thirds, the new certificate replaces the old in council state, every node reloads its map, and the next handshake gets the new one.
+
+#### When the CA says so
+
+Two-thirds is a guess about what the CA wants. ARI (ACME Renewal Information, [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html)) lets the CA say it: give it the certificate's identifier and it answers with a window to renew in, and a `Retry-After` for when to ask again. When a CA has to revoke a batch of certificates early, it moves their windows into the past and every ARI client renews on its next check. So right after the leader stores a certificate it asks, records the window next to the certificate, and asks again when told. `renewal_due_at` uses the window when there is one:
+
+```rust
+if let Some(window) = certificate.renewal_window {
+    return window.start_unix + (window.end_unix - window.start_unix) / 2;
+}
+```
+
+The RFC suggests a random point in the window, so a CA's millions of clients don't all arrive at once. We're one client with one order at a time, so the midpoint does the same job and a test can predict it.
+
+Rate limits needed a small trick. When Let's Encrypt is rate-limiting you, it answers 429 with a `Retry-After`, and the polite thing is to wait that long. instant-acme turns the response into an error and drops the header. But we own the transport, so the transport writes it down:
+
+```rust
+if matches!(status.as_u16(), 429 | 503)
+    && let Some(until) = headers.get(RETRY_AFTER).and_then(/* seconds or an HTTP date */)
+{
+    retry_after.record(until);
+}
+```
+
+`RetryAfterHint` is an `Arc<std::sync::Mutex<Option<i64>>>` shared by the transport and the leader; the transport is boxed away inside instant-acme's account where we can't reach it, so the shared `Arc` is how the two talk. It's a std lock, not tokio's, because it's held for the length of an integer copy and never across an `.await`, which is the one case the project allows. After a failed order the leader takes the hint and waits for whichever is later, the CA's time or its own backoff.
+
+The rest of step 3 is about telling people. `relish acme` prints each host's dates, when it renews and why the last order failed, from `GET /v1/acme`, which reads council state and leaves out every key, sealed or not. `relish wtf` turns the same answer into findings: a host with no certificate whose orders fail is critical, because its visitors see a warning; a certificate a third of its remaining life past the renewal point is a warning, because the leader would have renewed it by then if it could; and seven days from expiry is critical. `relish acme --set node.toml` changes the settings afterwards, reading the CA root file on your machine, so the file never has to be on a node.
+
+#### The node with no seat
+
+Everything so far leaned on every node having a Raft replica. A cluster bigger than seven nodes has workers with no seat on the council, and no replica: they've been getting their API tokens and revocation list from the leader's security view since #1477, fetched every five seconds. ACME joins them (#2751). The view now carries the ACME state with one thing taken out, the account, which only the leader needs. On the worker, adopting a view does what applying an entry does on a voter:
+
+```rust
+if !self.holds_security_state().await {
+    self.state_machine
+        .publish_leader_acme(std::sync::Arc::new(view.acme.clone()));
+}
+```
+
+`publish_leader_acme` sends on the same `watch` channel the ingress already follows, so nothing downstream knows or cares where the state came from. It compares by value rather than by pointer, because every fetched view is a fresh copy and a pointer comparison would wake the ingress every five seconds for nothing. The one cost is time: a worker can be a refresh behind, so after the voters hold a challenge the leader waits one refresh interval more before telling the CA. Six seconds per order, every couple of months per host. The Pebble test for it points the CA at a fourth node that never joins the council, feeds it the leader's view through the real API route, and checks that it answers the challenge and serves the certificate.
+
+#### What an outside review found
+
+Before the branch left draft, the laptop session read it cold. The happy path held up: keys sealed, the admin check on `--set`, the timeouts. The trouble was in what happens when things go wrong, which is where an orchestrator lives.
+
+The worst one was a renewal that could never finish. A renewal order names the certificate it replaces, and a CA refuses a second order naming the same one (`alreadyReplaced`). So if a leader died between placing the order and finishing it, every later leader's renewal was refused, for days, or for good once the certificate expired. The fix is small and lives in `order_certificate`: when the CA refuses an order because of `replaces`, place it again without. And never name a certificate that has already expired; it isn't being replaced, it's gone.
+
+Several more came from one habit: trusting that a write to council state lands. The leader backed off a failing host by writing the failure into council state and reading it back next tick. A write that timed out, or was refused, meant no backoff, and a new order to the CA five seconds later. Let's Encrypt allows five failed validations per name per hour. So the backoff now lives in two places, council state for the next leader and a `HashMap` in `AcmeLeader` for this one, and the later of the two wins. The same goes for an account the CA created but council state didn't take: the leader keeps it in memory and writes it again, rather than asking the CA for another.
+
+A dead leader also left its challenges behind, and with 64 of them council state refused every new one. Now adding a challenge prunes every challenge expired as of the new one's creation. The cutoff comes from the entry, not from each node's clock, so every replica prunes exactly the same ones. That matters: a state machine that gives different answers on different nodes isn't one state machine.
+
+The six-second wait for nodes with no Raft seat was a guess, and the review showed when it would be wrong: a view fetch can take ten seconds. Guessing longer would cost every order on every cluster. So the leader stopped guessing and asks: it fetches the challenge from every node's plain listener, with the real `Host`, until each answers. A node that refuses the connection has no ingress, and the CA can't reach it either. The probe takes a closure that names the nodes, `Fn() -> Vec<SocketAddr>`, which Bun builds from the gossip directory and a test builds from a fixed list. That's the one place in this module where a trait object earns its keep: an `Arc<dyn Fn ...>` lets the probe be cloned into each order without caring where the addresses come from.
+
+The fake CA in `wrapper::acme::fake_ca` exists for these paths. Pebble is honest but polite; it won't answer 429 on demand. The fake serves just enough of RFC 8555 over TLS (a directory, a nonce, an account) to answer a rate limit or refuse every order, and it counts how often it was asked, so a test can check that a refused write didn't send the leader back to the CA.
+
+#### Testing against a real CA
+
+Mocking an ACME server would test our mock. [Pebble](https://github.com/letsencrypt/pebble) is Let's Encrypt's own small test CA, one Go binary, with a companion DNS server. `make test-acme` downloads a pinned release, checks its SHA-256, and runs `tests/acme_pebble.rs`. Each test makes a fresh root, serves Pebble's directory under it, points Pebble's DNS at a server that answers every name with 127.0.0.1, and tells Pebble to validate HTTP-01 on the ingress's plain port. Pebble injects bad nonces and random validation delays by default to shake out clients; our suite runs with retries at zero, so the test turns both off. The first test seeds the settings, applies an `acme` app, lets the leader create the account, reopens it from council state the way a new leader would, and orders a certificate, with Pebble fetching the challenge from the ingress. The second builds a three-node council on the real TCP Raft transport, gives each node its own ingress, and points Pebble at node 2's plain port, so the challenge has to travel through Raft to a follower before the CA can see it. Then it checks that all three nodes serve the certificate to a client that trusts nothing but Pebble's root, and that before the order, none did. The third is F08's completion test, "renewal under live traffic". Pebble issues certificates that last 30 seconds, so the renewal comes round quickly. While it happens, one task per node sends a request every 50 ms, each on a fresh TLS connection (`pool_max_idle_per_host(0)`), so every request does a handshake and sees whichever certificate the node is serving at that moment. The test waits until all three nodes serve the new certificate, then checks that not one request failed. CI runs all three on every PR, in the `ACME against Pebble` job.
 
 ## What we learned
 
@@ -1708,6 +2065,63 @@ A deadline bounds time. It doesn't bound memory: a thousand clients each trickli
 
 The third change is about drains. The proxy used to capture its backends' drain counts before reading the body, so a stalled upload made every rollout of that app wait its full `drain_timeout`. Now a plain request picks its backends only once the body is in hand, under a second read of the routing table. A WebSocket sends no body, so it still captures up front. `a_stalled_upload_holds_no_drain_open` starts an upload, waits until the handler has reserved budget for it (proof it's reading the body), retires the backend and checks the drain completes at once. The old code captured the count before the body, so that drain would have waited out its deadline.
 
+### Waiting for a model to think (0.4.0)
+
+Put a language model behind Wrapper and every limit in the last two sections bites at once. A 70-billion-parameter model with a long prompt can take a minute and a half to produce its first token, and the upstream client gave up after thirty seconds of silence: 502. A prompt with a few images attached is tens of megabytes, and the request cap was 10 MiB: 413. And when the user closes the tab half-way through a long answer, we'd like the GPU to stop generating it ([#1215](https://github.com/reliaburger/reliaburger/issues/1215)).
+
+Start with the timeout. Thirty seconds was a property of the `reqwest::Client`: `.read_timeout(30 s)` restarts its clock on every read, which is exactly the "idle" semantics we want, but there's one client for the whole proxy, and different routes need different numbers. So the clients lost their read timeout and each route gained an `idle_timeout`, parsed into `PathRoute::idle_timeout`. The proxy enforces it in two places. Once the response head has arrived, the pump in `guarded_body_stream` wraps each `inner.next()` in `tokio::time::timeout(idle, ...)`, the same shape as the request body's deadline. Before the head arrives, `send_within_idle` races the send against a sleep:
+
+```rust
+loop {
+    let progressed = async {
+        match activity {
+            Some(activity) => activity.notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        result = &mut send => return Ok(result),
+        _ = progressed => continue,
+        _ = tokio::time::sleep(idle) => return Err(UpstreamIdle),
+    }
+}
+```
+
+Why the loop? Because "the backend sent nothing" isn't the same as "nothing happened". While a 50 MiB body is uploading, the backend rightly says nothing until it has it all, and a two-minute upload would trip a one-minute idle timeout. So the upload announces each chunk on a `tokio::sync::Notify`, and every announcement goes round the loop again, which builds a fresh `sleep`. `send` is pinned (`tokio::pin!`) so the loop can poll the same in-flight request each time round, rather than starting a new one. `std::future::pending()` is a future that never finishes: a body held whole has nothing to announce, so that branch simply never fires. And `Notify::notify_one` stores a permit when nobody is waiting, so an announcement that lands between two turns of the loop isn't lost.
+
+What should the default be? The first draft kept thirty seconds, because it's what Wrapper had always done and nobody's app would change behaviour under them. The maintainer chose sixty, and the reason is the company it keeps: nginx's [`proxy_read_timeout`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout) defaults to 60 s, and so does an AWS Application Load Balancer's [idle timeout](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/application-load-balancers.html#connection-idle-timeout). An app that's moving from behind one of those shouldn't find its slowest report suddenly cut in half. The number is still a trade. A long timeout costs nothing for a healthy backend and a lot for a hung one: each stuck request holds a request permit and a drain count for the whole wait. An ordinary web app that hasn't said anything in a minute is broken, and its client should hear 504 Gateway Timeout. (It used to hear 502, which blamed the backend for an answer it never gave.) A model route is the opposite case, so it sets `idle_timeout = "10m"` and pays that cost knowingly, on that route alone. The ceiling is an hour, because that's how long an ingress TLS connection lives anyway.
+
+Now the body. We buffered request bodies for one good reason: a body in hand can be sent to a second backend when the first one's connection never opens. A streamed body can't, because once it has started to leave it's gone. And the 0.3.4 audit gave us two more reasons to keep a buffer: a slow upload that's still arriving holds no drain count, and the shared budget stops a crowd of uploads pinning memory. So we didn't swap buffering for streaming. We buffer *the first MiB*. `read_request_body` reads until the body ends or passes `REQUEST_BODY_BUFFER_BYTES`. A body that ended keeps every old behaviour: replay, budget, late backend capture. A longer one comes back as `RequestBody::Streaming`, carrying the prefix it has and the rest of the client's stream, and is passed to the backend as it arrives. Most API requests are a few KiB, so most requests never notice. The 50 MiB prompt costs the node one MiB, not fifty.
+
+That made the per-route limit cheap to offer. `max_request_body = "256Mi"` on a model route doesn't mean "Wrapper may hold 256 MiB": it holds one, whatever the limit. The node's `max_request_body_bytes` becomes the default for routes that don't say.
+
+Cheap in memory isn't the same as harmless, though. A tenant who can write `max_request_body = "20Gi"` can make the node accept 20 GiB uploads, which is disk and bandwidth at the backend and a long-held connection at the ingress. So the node's setting is also a ceiling: a route can ask for less than the operator allows, never more. The interesting question was *where* to enforce it. The friendliest place is `relish apply`, which could refuse the route with a clear error before anything runs. But `max_request_body_bytes` lives in each node's own `node.toml`, and the leader that validates an apply knows only its own. Nodes don't gossip their `[ingress]` sections, and a node that joins next week may set a different number. A check at apply would be a check against the wrong node half the time. So the node that serves the route enforces its own ceiling, and says so:
+
+```rust
+pub fn body_limit(&self, node_cap: u64) -> u64 {
+    self.max_request_body
+        .map_or(node_cap, |limit| limit.min(node_cap))
+}
+```
+
+`Option::map_or` takes a default for `None` and a closure for `Some`, so this one expression reads "the node's cap, or the route's limit if it set one, but never above the cap". The proxy calls it per request, with the node's number from its own config.
+
+Clamping silently would be the worst of both: the operator's tenant sets 256 MiB, uploads fail at 10 MiB, and nothing says why. So the agent records a `deploy` warning event, which `relish events --app llm` shows, naming the route, what it asked for and what this node allows. The agent rebuilds its routing table on every deploy, health change and catalogue update, so recording on every rebuild would bury the event log. `RoutingTable::take_new_body_clamps` keeps the set of clamps it has already reported (keyed on the app, the host and the limit asked for), returns only the new ones, and forgets the ones that went away, so a route that's fixed and broken again is reported again. The set lives in the routing table rather than in the agent because both paths that rebuild it, the agent's own and the cluster catalogue's, already hold its write lock.
+
+An event scrolls away, though, so the limit is also on display. `relish routes` asks one node for its routing table, and each `RouteInfo` now carries `body_limit` (what this node enforces) and `max_request_body` (what the route asked for). The table prints `10.0 MiB (asks 256.0 MiB)` for a clamped route. Both are `Option<u64>`: a node that serves no ingress has no limit to report, and `None` says that, where a `0` would claim every body is refused. Because the answer comes from the node you asked, nodes with different caps give different answers, which is the truth. Showing every node's limit in one place would need nodes to report their caps to the leader, a wire change we didn't need to make for this.
+
+The streamed body checks its own limits as it goes, and that raised a puzzle. The body is inside `reqwest` by then, being polled by the HTTP client, so when it grows past the limit all it can do is return an error, which fails the upstream request, which the proxy used to report as 502. The client should hear 413. So the stream writes down why it failed before it fails, in a `std::sync::OnceLock<StatusCode>` it shares with the handler through an `Arc`. A `OnceLock` is a cell that can be set once and then read without a lock, and its `set` returns an error rather than overwriting, so the first problem wins. When `send` fails, the handler checks the cell first.
+
+Refusing a body turned out to need one more step, and a flaky test found it ([#2961](https://github.com/reliaburger/reliaburger/issues/2961)). The test that a route can't raise its limit past the node's cap failed once in a busy `make ci`, and looping it beside sixteen `yes` processes made its twin fail too, about one run in two hundred, with `BodyWrite ... Connection reset by peer`. The proxy answers 413 from the `Content-Length` header without reading a byte, and returning from the handler drops the request body. Hyper takes a dropped, unfinished body to mean nobody wants the rest, so it stops reading and closes the connection once the response is out. Closing a TCP socket with bytes still unread in its receive buffer doesn't send a polite `FIN`, though: the kernel answers with a reset, and so does every segment the client sends after that. A client still writing its 3 MiB never gets to read the 413 sitting in its buffer. Most of the time the test's client happened to finish first, which is why it was a flake and not a failure. A real upload over a slow link would lose that race every time.
+
+The fix is what nginx calls a lingering close. `read_request_body` hands back the rest of a body it refuses with 413 or 503, and `discard_unread_body` spawns a task that reads and drops it, for at most 30 seconds and 8 MiB, and no longer than the body's idle deadline between chunks. While that task holds the body, Hyper keeps reading the connection, so the client finishes writing and then reads the refusal. The task needs no cancellation token: it ends when the connection does, or at its bounds. It does need a limit of its own, though. A drain outlives its request, so the request permits and the body budget no longer count it, and a client that opened thousands of connections, each declaring a huge body, would leave a drain and an open socket behind on every one. So the drains share a node-wide `Semaphore` of 64 slots, `ProxyState::unread_body_drains`; each task holds an owned permit until it ends, and when none is free the body is dropped and the client reset, as before. 8 MiB covers an honest client that overshot a limit; a body much longer than that is reset too. One case skips it: a client that sent `Expect: 100-continue` is waiting for permission before it sends anything, and reading its body would grant it. The streamed body does the same in a `Drop` impl, so whatever ends the upstream request early, a 413 mid-stream or a backend that answers 401 before reading the upload, the client hears it instead of a reset. `Drop` is Rust's destructor, which runs when the value goes out of scope; it can't be async, which is why it spawns a task rather than reading the body itself, and it checks `tokio::runtime::Handle::try_current()` first, because `tokio::spawn` panics when there's no runtime to spawn on. The tests for it are three raw-socket clients that keep writing after the answer, pausing so that the proxy has answered and, on the old code, closed. On the old code all three failed with `BrokenPipe` every time, which is a better test than a loop that fails once in two hundred.
+
+The failover logic needed one more piece. `UpstreamBody::Streaming` keeps the body in an `Arc<tokio::sync::Mutex<Option<StreamingBody>>>`, and each attempt's request body is a stream whose first poll does `slot.lock().await.take()`. `Option::take` moves the value out and leaves `None` behind, so exactly one attempt ever gets the body, and the compiler wouldn't let two of them own it anyway. If the first backend's connection fails before the HTTP client polled the body, the slot is still full and the next candidate gets it. If not, the request answers 502 instead of sending half a body to someone else.
+
+The last item was cancellation, and it turned out we already had it. When a client hangs up, Hyper drops what it was doing for that connection. Before the response head, that's the handler's future; dropping a Rust future cancels everything it owns, including `reqwest`'s in-flight request, and Hyper closes that upstream connection rather than pooling a socket with an unfinished exchange on it. After the head, it's the response body, and the pump sees its channel close (`tx.closed()`), stops, and drops the upstream body. Rust's ownership is doing the work here: there's no "cancel" call to forget, because owning a request *is* keeping it alive. But "it should work" isn't a test, so `tests/suite/ingress_streaming.rs` has a raw backend that reports whether its connection closed after the client hung up, in both phases.
+
+The other tests in that file are built the same way, to fail on the old code rather than merely pass on the new. The first-byte test is the issue's 90 s against 30 s scaled down to 1.5 s against 3 s and 1 s, because the ratio is the point and nobody wants a 90-second test. The SSE test hands the backend one event at a time and doesn't send the next until the client has the last, so a buffering proxy deadlocks instead of passing slowly. And the 50 MiB upload pauses after 4 MiB until the backend reports it has seen 3, which a proxy that held the whole body could never satisfy. It runs with a 4 MiB node budget, too, so holding the body whole would have answered 503. Under the ceiling rule it also needs the node to allow 64 MiB, which it now says. The ceiling has its own test: a route asking for `64Mi` on a node that allows 2 MiB must refuse a 3 MiB body, and before the fix it passed the body straight through.
+
 ### Counting connections, not just requests (0.3.4 audit fix)
 
 Remember the 10,000-permit semaphore from "Holding the permit for as long as it matters"? The config called it `max_connections`, and it counted requests. The same audit ([#2383](https://github.com/reliaburger/reliaburger/issues/2383)) pointed out that nothing counted connections. A client that opens a socket, sends one byte (which switches off the first-byte timer) and reopens it every 75 seconds costs a task and Hyper's buffers per socket, and the plain listener would spawn those until Bun ran out of file descriptors. At that point the accept loop met its second problem:
@@ -1718,7 +2132,7 @@ let Ok((tcp, remote)) = accepted else { continue };
 
 `EMFILE` doesn't consume the pending connection. It's still queued, the listener is still readable, and `accept` fails the same way on the very next call: three accept loops (plain HTTP, HTTPS, DNS over TCP) spinning three cores until something else frees a descriptor. And the 512 TLS handshake slots were first come, first served, so one host opening 52 silent sockets a second kept all 512 full and every real HTTPS client was dropped.
 
-Three small fixes, one per gap. `serve_router_plain_capped` takes a `Semaphore` of open connections and grabs an owned permit with `try_acquire_owned` before it spawns anything. The permit moves into the connection's task, so it comes back when the connection closes, by the same RAII trick as the request permit. When none is free, the loop just `continue`s, and dropping `tcp` closes the socket. The ingress's two listeners share one semaphore (`max_open_connections`, 32,768); the API and registry keep using `serve_router_plain`, which has no cap, because limiting the API quietly is the last thing you want while debugging a flood.
+Three small fixes, one per gap. `serve_router_plain_capped` takes a `Semaphore` of open connections and grabs an owned permit with `try_acquire_owned` before it spawns anything. The permit moves into the connection's task, so it comes back when the connection closes, by the same RAII trick as the request permit. When none is free, the loop just `continue`s, and dropping `tcp` closes the socket. The ingress's two listeners share one semaphore (`max_open_connections`, 32,768); the API and registry keep using `serve_router_plain`, which has no cap, because limiting the API quietly is the last thing you want while debugging a flood. (A 1 GiB node, which a flood would run out of memory, is the exception: chapter 9's lite profile caps its API at 256.)
 
 The back-off is a pure function, because `EMFILE` is miserable to provoke in a portable test:
 

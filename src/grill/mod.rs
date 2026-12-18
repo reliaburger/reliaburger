@@ -11,6 +11,9 @@ pub mod capture;
 pub mod cgroup;
 pub mod command;
 pub mod exec_stream;
+// Only runc stages host paths; the unit tests run everywhere.
+#[cfg(any(target_os = "linux", test))]
+pub mod host_mounts;
 pub mod image;
 pub mod image_config;
 mod inventory;
@@ -48,6 +51,7 @@ pub mod rootless;
 #[cfg(target_os = "linux")]
 pub mod runc;
 pub mod runc_intent;
+pub mod runc_version;
 pub mod seccomp;
 pub mod snapshot;
 pub mod state;
@@ -223,8 +227,50 @@ impl fmt::Display for InstanceIdentity {
 pub struct ExecOutput {
     /// Standard output, then standard error.
     pub output: String,
-    /// The command's own exit code.
+    /// The command's own exit code. When `start_failure` is set, the code
+    /// is the runtime's, not the command's: the command never ran.
     pub exit_code: i32,
+    /// Why the command never started, when the runtime couldn't run it
+    /// (#2830). Absent for a command that ran, whatever its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failure: Option<StartFailure>,
+}
+
+/// Why an exec's command never started: the runtime's `exec` of it failed,
+/// so nothing of the command ran (#2830).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartFailure {
+    /// The OS error `exec` returned (`ENOENT`, `EACCES`, ...), or `None`
+    /// when the runtime failed before it got to `exec`.
+    #[serde(default)]
+    pub errno: Option<i32>,
+    /// What went wrong, for a person: the error's own text, such as
+    /// "No such file or directory" for `ENOENT`.
+    pub reason: String,
+}
+
+impl StartFailure {
+    /// A failure whose `exec` returned `errno`, with the system's text for
+    /// it as the reason.
+    pub fn from_errno(errno: i32) -> Self {
+        StartFailure {
+            errno: Some(errno),
+            reason: nix::errno::Errno::from_raw(errno).desc().to_string(),
+        }
+    }
+
+    /// Whether the command wasn't there: no such file at its path or on
+    /// `PATH` (`ENOENT`, or `ENOTDIR` for a path through a file).
+    pub fn not_found(&self) -> bool {
+        matches!(self.errno, Some(nix::libc::ENOENT | nix::libc::ENOTDIR))
+    }
+
+    /// The code a shell exits with for this failure: 127 for a command it
+    /// can't find, 126 for one it found but couldn't run.
+    pub fn shell_exit_code(&self) -> u8 {
+        if self.not_found() { 127 } else { 126 }
+    }
 }
 
 /// Errors from Grill operations.
@@ -426,9 +472,9 @@ pub struct RuntimeLaunch {
     pub generation: RuntimeGeneration,
     /// Canonical workload identity.
     pub instance_id: InstanceId,
-    /// Specification committed for this generation. A retired Runc generation
-    /// keeps environment variable names only, so compare it with
-    /// [`RuntimeLaunch::launched`], never `==`.
+    /// Specification committed for this generation. A retired generation,
+    /// runc or process, keeps environment variable names only, so compare it
+    /// with [`RuntimeLaunch::launched`], never `==`.
     pub spec: OciSpec,
     /// Original address hold or release receipt from the same durable runtime intent.
     /// Process runtimes have no reusable container address and return None.
@@ -856,6 +902,19 @@ pub enum AnyGrill {
 }
 
 impl AnyGrill {
+    /// Remove what a crash or power loss left under the process runtime's
+    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes. A
+    /// runtime without process owners has nothing to tidy.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        match self {
+            Self::Process(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => runtime.host().remove_owner_leftovers().await,
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn runc_runtime(&self) -> Option<&runc::RuncGrill> {
         match self {

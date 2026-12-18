@@ -367,6 +367,26 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         .unwrap_or_else(|error| panic!("cannot start wired node {name}: {error}"))
 }
 
+/// Stand in for an app listening on `port` on this host: accept every
+/// connection to `127.0.0.1:port`, and close it at once, for the rest of
+/// the test process.
+///
+/// An app with a `port` and no `[health]` is routed only once that port
+/// accepts a connection (#634). The in-process cluster's nodes share one
+/// host, so every replica's check probes the same `127.0.0.1:port`, and one
+/// listener answers for all of them. Calling it again for the same port, or
+/// for a port something else already listens on, changes nothing.
+pub fn listen_on(port: u16) {
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+}
+
 /// Whether a node failed to start only because a port in its block was
 /// taken. The node hasn't started, so a fixture whose node no one has been
 /// told about yet may lease a fresh block and try again.
@@ -623,6 +643,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         reliaburger::cluster::orchestrate::spawn_autoscaler(
             Arc::clone(&council),
             Arc::clone(&rollup_store),
+            aggregated_rx.clone(),
             Duration::from_millis(500),
             Some(Arc::clone(&event_store)),
             shutdown.clone(),

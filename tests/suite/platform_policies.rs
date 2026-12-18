@@ -17,6 +17,8 @@ const SOAK_JOBS: &str = include_str!("../../scripts/release/sustained/soak-jobs.
 /// The capacity soak feature's workloads (#2646, chunk A2), which the harness
 /// appends to the soak's own.
 const SOAK_CAPACITY: &str = include_str!("../../scripts/release/sustained/features/capacity.toml");
+/// The health lifecycle feature's workloads (#634), appended the same way.
+const SOAK_HEALTH: &str = include_str!("../../scripts/release/sustained/features/health.toml");
 
 /// Judge `workloads` under the policies in `policies`, as an admin's apply.
 fn judge(policies: &str, workloads: &str) -> Evaluation {
@@ -234,5 +236,24 @@ fn the_capacity_feature_validates_and_the_soak_policies_admit_it() {
     assert_eq!(
         config.app["soak-quota-fits"].namespace.as_deref(),
         Some("soak-quota")
+    );
+}
+
+#[test]
+fn the_health_feature_validates_and_the_soak_policies_admit_it() {
+    let file = format!("{SOAK_WORKLOADS}\n{SOAK_HEALTH}");
+    let config = Config::parse(&file).unwrap();
+    config.validate().unwrap();
+    let evaluation = judge(&file, &file);
+    assert!(
+        evaluation.verdict.is_allowed(),
+        "a soak policy refuses a health workload: {:?}",
+        evaluation.verdict.denials
+    );
+    // The host prober reaches the flip app through node 1's ingress (#634).
+    let flip = &config.app["soak-health-flip"];
+    assert_eq!(
+        flip.ingress.as_ref().map(|ingress| ingress.host.as_str()),
+        Some("flip.soak.localhost")
     );
 }

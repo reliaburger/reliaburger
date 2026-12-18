@@ -598,6 +598,7 @@ pub(super) async fn rollback_handler(
             None,
             binder,
             auth.map(|extension| extension.0),
+            None,
         )
         .await;
         return crate::sesame::auth::end_with_credential(

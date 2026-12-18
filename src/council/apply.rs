@@ -67,6 +67,19 @@ pub fn config_to_desired_writes(config: &Config) -> Vec<RaftRequest> {
         });
     }
 
+    // Names were checked by `Config::validate`; one that doesn't parse
+    // can't reach here, and is skipped rather than written.
+    for (name, spec) in &config.address {
+        if let Ok(name) = name.parse() {
+            writes.push(RaftRequest::Address(Box::new(
+                crate::address::AddressChange::Declare {
+                    name,
+                    spec: spec.clone(),
+                },
+            )));
+        }
+    }
+
     writes
 }
 
@@ -119,6 +132,12 @@ pub fn config_to_leased_writes(
             name: name.clone(),
         });
     }
+    if let Some(name) = config.address.keys().next() {
+        return Err(LeasedConfigError::UnsupportedKind {
+            kind: "address",
+            name: name.clone(),
+        });
+    }
     if let Some(name) = config.job.keys().next() {
         return Err(LeasedConfigError::UnsupportedKind {
             kind: "job",
@@ -164,6 +183,41 @@ mod tests {
     #[test]
     fn empty_config_produces_no_writes() {
         assert!(config_to_desired_writes(&Config::default()).is_empty());
+    }
+
+    #[test]
+    fn an_address_table_becomes_a_declare_write() {
+        let config = parse(
+            r#"
+            [address.front]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+        "#,
+        );
+        let writes = config_to_desired_writes(&config);
+        assert!(matches!(
+            writes.as_slice(),
+            [RaftRequest::Address(change)]
+                if matches!(change.as_ref(), crate::address::AddressChange::Declare { name, .. } if name.as_str() == "front")
+        ));
+    }
+
+    #[test]
+    fn a_leased_apply_cannot_declare_an_address() {
+        let config = parse(
+            r#"
+            [address.front]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+        "#,
+        );
+        assert!(matches!(
+            config_to_leased_writes(&config, "lease", 0),
+            Err(LeasedConfigError::UnsupportedKind {
+                kind: "address",
+                ..
+            })
+        ));
     }
 
     #[test]

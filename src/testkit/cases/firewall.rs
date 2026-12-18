@@ -414,7 +414,7 @@ async fn nodes_running(
             .map_err(|error| format!("could not inspect node {node_id}: {error}"))?;
         if statuses
             .iter()
-            .any(|i| i.app_name == app && i.namespace == ctx.namespace && i.state == "running")
+            .any(|i| i.app_name == app && i.namespace == ctx.namespace && i.is_ready())
         {
             hosting.insert(node_id.clone());
         }
@@ -597,7 +597,7 @@ mod tests {
         ]);
         let running = serde_json::json!([{
             "id": format!("{NAMESPACE}__fw-allowed-0"), "app_name": "fw-allowed",
-            "namespace": NAMESPACE, "state": "running", "restart_count": 0,
+            "namespace": NAMESPACE, "state": "ready", "restart_count": 0,
             "host_port": null, "pid": 42
         }]);
         axum::Router::new()

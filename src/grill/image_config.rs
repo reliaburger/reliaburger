@@ -10,13 +10,17 @@
 //! - app `args` replaces `Cmd`;
 //! - image `Env` sits under the app's env (the app wins on a clash);
 //! - image `WorkingDir` applies unless the app sets one;
-//! - image `User` applies unless the app sets `run_as_user`/`run_as_group`.
+//! - image `User` applies unless the app sets `run_as_user`/`run_as_group`;
+//! - image `StopSignal` is what a stop sends unless the app sets
+//!   `stop_signal` (#1309). The runtime records it beside the instance's
+//!   intent, since the stop happens long after this resolution.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::oci::{OciProcess, OciUser};
+use super::stop::{StopPolicy, StopSettingError, StopSignal};
 
 /// The `PATH` Docker and containerd give a container whose image sets none.
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -37,6 +41,10 @@ pub struct ImageConfig {
     pub working_dir: Option<String>,
     /// `config.User` (`uid`, `uid:gid`, `name`, `name:group`, ...), when set.
     pub user: Option<String>,
+    /// `config.StopSignal` (a Dockerfile's `STOPSIGNAL`), as the image
+    /// spells it, when set. [`StopSignal::from_image`](super::stop::StopSignal::from_image)
+    /// reads it; an app's own `stop_signal` overrides it (#1309).
+    pub stop_signal: Option<String>,
 }
 
 /// Why an image config couldn't be read or applied.
@@ -79,6 +87,8 @@ struct RawProcessConfig {
     working_dir: Option<String>,
     #[serde(default)]
     user: Option<String>,
+    #[serde(default)]
+    stop_signal: Option<String>,
 }
 
 impl ImageConfig {
@@ -98,7 +108,29 @@ impl ImageConfig {
             env: config.env.unwrap_or_default(),
             working_dir: config.working_dir.filter(|dir| !dir.is_empty()),
             user: config.user.filter(|user| !user.is_empty()),
+            stop_signal: config.stop_signal.filter(|signal| !signal.is_empty()),
         })
+    }
+}
+
+impl ImageConfig {
+    /// The image's stop signal for a workload whose app declared `policy`
+    /// (#1309), when there's one to record: `None` when the app names its
+    /// own signal, or the image names none or SIGTERM. An error when the
+    /// image asks for a signal Reliaburger can't send; the caller warns,
+    /// and the stop sends SIGTERM.
+    pub fn stop_signal_for(
+        &self,
+        policy: Option<&StopPolicy>,
+    ) -> Result<Option<StopSignal>, StopSettingError> {
+        if policy.is_some_and(|policy| policy.signal.is_some()) {
+            return Ok(None);
+        }
+        let Some(value) = self.stop_signal.as_deref() else {
+            return Ok(None);
+        };
+        let signal = StopSignal::from_image(value)?;
+        Ok((signal != StopSignal::Term).then_some(signal))
     }
 }
 
@@ -446,10 +478,67 @@ mod tests {
     #[test]
     fn null_and_empty_fields_parse_as_absent() {
         let config = image(
-            r#"{"config":{"Entrypoint":null,"Cmd":null,"Env":null,"WorkingDir":"","User":""}}"#,
+            r#"{"config":{"Entrypoint":null,"Cmd":null,"Env":null,"WorkingDir":"","User":"","StopSignal":null}}"#,
         );
         assert_eq!(config, ImageConfig::default());
         assert_eq!(image(r#"{"os":"linux"}"#), ImageConfig::default());
+    }
+
+    #[test]
+    fn the_images_stop_signal_is_recorded_only_when_the_app_names_none() {
+        use crate::grill::stop::{StopPolicy, StopSignal};
+        let nginx = ImageConfig {
+            stop_signal: Some("SIGQUIT".into()),
+            ..ImageConfig::default()
+        };
+        assert_eq!(nginx.stop_signal_for(None), Ok(Some(StopSignal::Quit)));
+        let grace_only = StopPolicy {
+            signal: None,
+            grace: Some(std::time::Duration::from_secs(30)),
+            pre_stop: None,
+        };
+        assert_eq!(
+            nginx.stop_signal_for(Some(&grace_only)),
+            Ok(Some(StopSignal::Quit)),
+            "a stop_grace alone leaves the signal to the image"
+        );
+        let own = StopPolicy {
+            signal: Some(StopSignal::Int),
+            ..grace_only
+        };
+        assert_eq!(nginx.stop_signal_for(Some(&own)), Ok(None));
+        assert_eq!(ImageConfig::default().stop_signal_for(None), Ok(None));
+        let term = ImageConfig {
+            stop_signal: Some("15".into()),
+            ..ImageConfig::default()
+        };
+        assert_eq!(
+            term.stop_signal_for(None),
+            Ok(None),
+            "SIGTERM is the default, so there's nothing to record"
+        );
+    }
+
+    #[test]
+    fn an_image_stop_signal_reliaburger_cant_send_is_an_error_naming_it() {
+        let systemd = ImageConfig {
+            stop_signal: Some("SIGRTMIN+3".into()),
+            ..ImageConfig::default()
+        };
+        let error = systemd.stop_signal_for(None).unwrap_err().to_string();
+        assert!(error.contains("SIGRTMIN+3"), "{error}");
+    }
+
+    /// #1309: nginx's image asks for SIGQUIT, its graceful shutdown.
+    #[test]
+    fn parses_the_images_stop_signal() {
+        let config = image(r#"{"config":{"Cmd":["nginx"],"StopSignal":"SIGQUIT"}}"#);
+        assert_eq!(config.stop_signal.as_deref(), Some("SIGQUIT"));
+        assert_eq!(
+            image(r#"{"config":{"StopSignal":""}}"#).stop_signal,
+            None,
+            "an empty StopSignal is no StopSignal"
+        );
     }
 
     #[test]
