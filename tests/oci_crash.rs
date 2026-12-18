@@ -1147,7 +1147,11 @@ fn a_fixed_api_port_stays_out_of_reach_of_other_tests_while_bun_is_offline() {
     assert_eq!(listen.port(), reservation.base);
     // Linux hands out ephemeral ports from 32768 up.
     assert!(listen.port() < 32768, "{listen} is an ephemeral port");
-    assert!(PortBlockReservation::try_reserve(listen.port(), 1).is_none());
+    assert!(
+        PortBlockReservation::try_reserve(listen.port(), 1)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(feature = "ebpf")]
