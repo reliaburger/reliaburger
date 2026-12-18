@@ -2374,6 +2374,10 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    /// How long a test waits for something that takes milliseconds here
+    /// and, when it's broken, never happens: only that hang fails (#2955).
+    const PICKLE_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
     #[tokio::test]
     async fn copy_confirmation_rehashes_all_blobs_and_persists_without_replaying_tags() {
         let (mut state, directory) = test_state();
@@ -2497,7 +2501,9 @@ mod tests {
         tx.send(Ok(axum::body::Bytes::from_static(b"first")))
             .await
             .unwrap();
-        let reached_disk = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // The rest of the body is held back, so a buffering handler never
+        // writes: the bound only catches that hang (#2955).
+        let reached_disk = tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if let Ok(mut entries) = tokio::fs::read_dir(dir.path().join("uploads")).await {
                     while let Some(entry) = entries.next_entry().await.unwrap() {
@@ -2537,8 +2543,9 @@ mod tests {
             .uri("/v2/web/blobs/uploads/")
             .body(body)
             .unwrap();
-        let response =
-            tokio::time::timeout(std::time::Duration::from_millis(200), app.oneshot(request)).await;
+        // The body never arrives, so a handler that read it first never
+        // answers: the bound only catches that hang (#2955).
+        let response = tokio::time::timeout(PICKLE_HANG_GUARD, app.oneshot(request)).await;
         assert_eq!(
             response
                 .expect("auth must precede body consumption")
@@ -2764,12 +2771,15 @@ mod tests {
                     "ordinary",
                     &compute_sha256(b"valid"),
                     &reqwest::Client::new(),
-                    idle_limits(std::time::Duration::from_secs(2)),
+                    // Registration is paused while the test swaps the file,
+                    // so the idle limit has to outlast a busy host's swap
+                    // (#2955).
+                    idle_limits(PICKLE_HANG_GUARD),
                 )
                 .await
         });
         let uploads = directory.path().join("uploads");
-        let file = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let file = tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if let Ok(entries) = std::fs::read_dir(&uploads)
                     && let Some(entry) = entries.flatten().next()
@@ -2904,8 +2914,10 @@ mod tests {
             }],
             unavailable: vec![],
         };
+        // A pull stuck behind the queued cleanup never finishes: hang guards
+        // only, on the test and on the peer's idle limit (#2955).
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            PICKLE_HANG_GUARD,
             super::super::p2p::pull_layers_parallel(
                 plan,
                 repository,
@@ -2915,7 +2927,7 @@ mod tests {
                 &access,
                 &reqwest::Client::new(),
                 1,
-                idle_limits(std::time::Duration::from_secs(1)),
+                idle_limits(PICKLE_HANG_GUARD),
             ),
         )
         .await
@@ -3154,12 +3166,13 @@ mod tests {
                     "ordinary",
                     &requested,
                     &reqwest::Client::new(),
-                    idle_limits(std::time::Duration::from_secs(5)),
+                    // The body is held until the test releases it (#2955).
+                    idle_limits(PICKLE_HANG_GUARD),
                 )
                 .await
         });
         let uploads = directory.path().join("uploads");
-        let id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let id = tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if let Ok(entries) = std::fs::read_dir(&uploads) {
                     for entry in entries.flatten() {
@@ -3183,7 +3196,7 @@ mod tests {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(PICKLE_HANG_GUARD, async {
             while !state.store.has_blob(&digest)
                 || state
                     .sessions
@@ -3602,7 +3615,7 @@ mod tests {
             .await
         });
         let uploads = directory.path().join("uploads");
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if uploads.exists() && std::fs::read_dir(&uploads).unwrap().count() == 1 {
                     break;
@@ -3626,7 +3639,7 @@ mod tests {
             "unregistered creation still holds repository ownership"
         );
         drop(paused);
-        tokio::time::timeout(std::time::Duration::from_secs(3), cleanup)
+        tokio::time::timeout(PICKLE_HANG_GUARD, cleanup)
             .await
             .unwrap()
             .unwrap();
@@ -3958,13 +3971,7 @@ mod tests {
             )]))
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !council.is_leader().await {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::council::wait_until_leading(&council).await;
         assert_eq!(
             put_manifest(&app, "/v2/ordinary/manifests/latest", body)
                 .await
@@ -4146,7 +4153,7 @@ mod tests {
                 record_commit(&publisher, manifest, "latest".into()).await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), proposed.notified())
+        tokio::time::timeout(PICKLE_HANG_GUARD, proposed.notified())
             .await
             .unwrap();
         assert!(
@@ -4160,10 +4167,9 @@ mod tests {
             "a disconnected publisher must not release its pending transaction"
         );
         release.notify_one();
-        let completed =
-            tokio::time::timeout(std::time::Duration::from_secs(2), state.catalog.read())
-                .await
-                .unwrap();
+        let completed = tokio::time::timeout(PICKLE_HANG_GUARD, state.catalog.read())
+            .await
+            .unwrap();
         assert!(
             completed
                 .get_manifest_by_tag("ordinary", "latest")
@@ -4375,7 +4381,7 @@ mod tests {
             "GC must not request approval while another transaction owns its catalogue"
         );
         drop(gate);
-        tokio::time::timeout(std::time::Duration::from_secs(2), proposed.notified())
+        tokio::time::timeout(PICKLE_HANG_GUARD, proposed.notified())
             .await
             .unwrap();
         assert!(state.catalog.try_write().is_err());
@@ -4386,10 +4392,9 @@ mod tests {
             "cancelling the caller must not release physical transaction ownership"
         );
         release.notify_one();
-        let _finished =
-            tokio::time::timeout(std::time::Duration::from_secs(2), state.catalog.write())
-                .await
-                .unwrap();
+        let _finished = tokio::time::timeout(PICKLE_HANG_GUARD, state.catalog.write())
+            .await
+            .unwrap();
         assert!(!state.store.has_blob(&digest));
         server.abort();
         let _ = server.await;
@@ -4484,7 +4489,7 @@ mod tests {
             tokio::spawn(
                 async move { put_manifest(&app, "/v2/myapp/manifests/latest", body).await },
             );
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(PICKLE_HANG_GUARD, async {
             while !state.store.has_blob(&manifest) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -4798,13 +4803,7 @@ mod tests {
             )]))
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !council.is_leader().await {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::council::wait_until_leading(&council).await;
         council
     }
 
@@ -4855,23 +4854,38 @@ mod tests {
         council.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    /// The test counts the hashes, not the time: a 100 ms bound stood in
+    /// for "didn't hash", and a busy host's slow router failed it (#2955).
+    /// The runtime is single-threaded, so every check runs on this thread.
+    #[tokio::test(flavor = "current_thread")]
     async fn malformed_registry_credentials_are_refused_before_hashing() {
         let (state, _dir, _deployer, _reader) = standard_client_state().await;
         let app = test_router(state);
+        let hashes_before = crate::sesame::token::digests_on_this_thread();
         for authorization in ["Bearer invalid".to_string(), basic("ci", "invalid")] {
             for (method, uri) in [("GET", "/v2/"), ("POST", "/v2/team/api/blobs/uploads/")] {
-                let response = tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    app.clone()
-                        .oneshot(client_request(method, uri, Some(&authorization), true)),
-                )
-                .await
-                .expect("malformed credentials should be refused before hashing")
-                .unwrap();
+                let response = app
+                    .clone()
+                    .oneshot(client_request(method, uri, Some(&authorization), true))
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             }
         }
+        assert_eq!(
+            crate::sesame::token::digests_on_this_thread(),
+            hashes_before,
+            "malformed credentials were hashed before they were refused"
+        );
+        // The control: a well-formed token nobody holds is hashed, on this
+        // thread, so the count above can see a hash.
+        let unknown = format!("Bearer rbrg_{}", "0".repeat(64));
+        let response = app
+            .oneshot(client_request("GET", "/v2/", Some(&unknown), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(crate::sesame::token::digests_on_this_thread() > hashes_before);
     }
 
     /// `docker login` probes `GET /v2/` with the stored credential; a

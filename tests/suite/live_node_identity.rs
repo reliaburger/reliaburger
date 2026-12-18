@@ -52,7 +52,9 @@ async fn handshake(
 ) -> (Vec<u8>, Vec<u8>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A hang guard on a loopback TLS handshake, which takes milliseconds
+    // (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         let server = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = tokio_rustls::TlsAcceptor::from(server)
@@ -283,7 +285,7 @@ async fn existing_internal_http_client_presents_replacement_and_keeps_service_to
         let request = async {
             assert_eq!(
                 http.get(&url)
-                    .timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(30))
                     .send()
                     .await
                     .unwrap()
@@ -295,7 +297,8 @@ async fn existing_internal_http_client_presents_replacement_and_keeps_service_to
                 "ok"
             );
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // Hang guards on a loopback request, which takes milliseconds (#2955).
+        tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(serve, request);
         })
         .await

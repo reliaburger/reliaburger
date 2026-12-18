@@ -3397,6 +3397,24 @@ mod tests {
         sock
     }
 
+    /// Sweep `drains` until a drain finishes, for up to `bound`, and return
+    /// what finished. A drain's release runs on a spawned task, so it can
+    /// take a few sweeps, and a busy host more: a fixed count of 10 ms sweeps
+    /// failed a correct drain when that task ran late (#2955).
+    async fn completions_within(
+        drains: &crate::wrapper::draining::SharedDrains,
+        bound: std::time::Duration,
+    ) -> Vec<String> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let completed = drains.check_completions().await;
+            if !completed.is_empty() || started.elapsed() >= bound {
+                return completed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Poll until `condition` holds, for up to five seconds.
     async fn eventually(mut condition: impl FnMut() -> bool) -> bool {
         for _ in 0..250 {
@@ -3584,14 +3602,8 @@ mod tests {
                 timeout: Duration::from_secs(30),
             })
             .await;
-        let mut completed = Vec::new();
-        for _ in 0..30 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Held open, the drain would last its 30 s deadline (#2955).
+        let completed = completions_within(&drains, Duration::from_secs(10)).await;
         assert_eq!(
             completed,
             vec!["default__web-0".to_string()],
@@ -3822,8 +3834,9 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         // Long enough that the refused request below lands well inside it,
-        // even on a loaded runner.
-        const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
+        // even on a loaded runner: at 2 s, a busy host's request came after
+        // the deadline had reclaimed the slots (#2955).
+        const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 
         let routing_table = Arc::new(RwLock::new(RoutingTable::new()));
         let shutdown = CancellationToken::new();
@@ -3845,6 +3858,17 @@ mod tests {
             bound.serve().await.ok();
         });
 
+        // The proxy serves a self-signed `localhost` certificate. The client
+        // is built before the stalled sockets start the deadline's clock:
+        // building a rustls client is slow under coverage (#2955).
+        let client = crate::http_client::builder()
+            .danger_accept_invalid_certs(true)
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{https_port}/");
+
         // The listener accepts in arrival order, so these two take both slots
         // before the real client below connects.
         let mut stalled = Vec::new();
@@ -3855,15 +3879,6 @@ mod tests {
                     .unwrap(),
             );
         }
-
-        // The proxy serves a self-signed `localhost` certificate.
-        let client = crate::http_client::builder()
-            .danger_accept_invalid_certs(true)
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let url = format!("https://127.0.0.1:{https_port}/");
 
         let refused = client.get(&url).header("host", "web.test").send().await;
         assert!(
@@ -4160,8 +4175,10 @@ mod tests {
         // Close the WebSocket; the permit frees and a new request succeeds
         // (404 because /other has no backend body, but not 503).
         drop(ws);
+        // A hang guard: the permit frees or never does (#2955).
         let mut ok = None;
-        for _ in 0..50 {
+        let freed_by = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < freed_by {
             tokio::time::sleep(Duration::from_millis(20)).await;
             if let Ok(resp) = client.get(&url).header("host", "ws.test").send().await {
                 let code = resp.status().as_u16();
@@ -4327,23 +4344,21 @@ mod tests {
         };
 
         // Retire the candidate the stream never used, with a short deadline.
+        // The deadline is what a drain that waited on the other backend
+        // would finish at; the sweep stops a second short of it, which
+        // leaves a busy host room to run the release task (#2955).
+        let deadline = Duration::from_secs(3);
+        let drain_started = tokio::time::Instant::now();
         drains
             .start_drain(&DrainCommand {
                 app_name: "web".to_string(),
                 instance_id: unused.to_string(),
-                timeout: Duration::from_millis(600),
+                timeout: deadline,
             })
             .await;
         // Its drain has nothing in flight, so it finishes within a few sweeps
         // (the release runs on a spawned task), well before its deadline.
-        let mut completed = Vec::new();
-        for _ in 0..30 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let completed = completions_within(&drains, deadline - Duration::from_secs(1)).await;
         assert_eq!(
             completed,
             vec![unused.to_string()],
@@ -4351,7 +4366,7 @@ mod tests {
         );
 
         // Past that deadline, the healthy stream still completes in full.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep_until(drain_started + deadline + Duration::from_millis(100)).await;
         assert!(drains.check_completions().await.is_empty());
         finish.notify_waiters();
         let body = tokio::time::timeout(Duration::from_secs(2), response.bytes())
@@ -4433,28 +4448,26 @@ mod tests {
             "default__web-a"
         };
 
+        // The deadline is what a drain that waited on the other backend
+        // would finish at; the sweep stops a second short of it, which
+        // leaves a busy host room to run the release task (#2955).
+        let deadline = Duration::from_secs(3);
+        let drain_started = tokio::time::Instant::now();
         drains
             .start_drain(&DrainCommand {
                 app_name: "web".to_string(),
                 instance_id: unused.to_string(),
-                timeout: Duration::from_millis(600),
+                timeout: deadline,
             })
             .await;
-        let mut completed = Vec::new();
-        for _ in 0..30 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let completed = completions_within(&drains, deadline - Duration::from_secs(1)).await;
         assert_eq!(
             completed,
             vec![unused.to_string()],
             "an unused failover candidate's drain waited on a request to another backend"
         );
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep_until(drain_started + deadline + Duration::from_millis(100)).await;
         drains.check_completions().await;
         finish.notify_waiters();
         let response = tokio::time::timeout(Duration::from_secs(5), request)
@@ -4634,14 +4647,8 @@ mod tests {
         release_backend.notify_one();
         // Poll: the proxy's decrement runs on a spawned task after the guard
         // drops, so give it a moment.
-        let mut completed = Vec::new();
-        for _ in 0..50 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // A hang guard: the drain completes or never does (#2955).
+        let completed = completions_within(&drains, Duration::from_secs(10)).await;
         assert_eq!(
             completed,
             vec!["default__web-0".to_string()],
@@ -4983,7 +4990,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");
-        let body = tokio::time::timeout(Duration::from_secs(40), response.text())
+        // A hang guard over 34 s of real one-second beats, inside nextest's
+        // 60 s kill: 40 s left a busy host's timer overshoot 6 s (#2955).
+        let body = tokio::time::timeout(Duration::from_secs(55), response.text())
             .await
             .unwrap()
             .expect("healthy stream was aborted");

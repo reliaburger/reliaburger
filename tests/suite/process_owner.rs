@@ -244,8 +244,10 @@ fn owner_retires_children_after_the_foreground_parent_exits() {
     let marker = crate::root_processes::tempdir_in("/tmp");
     let path = marker.path().join("child.pid");
     let release = marker.path().join("exit-parent");
+    // The child would live for 300 s, so a bound of 20 s tells killing it
+    // from waiting for it, with room for a busy host (#2955).
     let mut owner = Owner::start(&format!(
-        "sleep 30 & echo $! > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 9",
+        "sleep 300 & echo $! > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 9",
         path.display(),
         release.display()
     ));
@@ -254,7 +256,7 @@ fn owner_retires_children_after_the_foreground_parent_exits() {
     std::fs::write(release, "exit").unwrap();
     let record = owner.wait_phase("retired");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(20),
         "cleanup waited for natural child exit"
     );
     assert_eq!(record["phase"]["exit_code"], 9);
@@ -528,15 +530,19 @@ fn owner_reaps_orphaned_descendants_while_the_workload_runs() {
         release.display()
     ));
     owner.wait_phase("running");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut worst = 0;
-    while Instant::now() < deadline {
-        worst = worst.max(zombie_children(owner.child.id()));
+    // Let dozens of orphans exit, then require the owner to bring the
+    // zombies back down while the workload keeps making more. A zombie can
+    // exist for one owner tick before it is reaped; an owner that never
+    // reaps only ever has more. How many pile up first depends on how often
+    // a busy host runs the owner, so that isn't the verdict (#2955).
+    std::thread::sleep(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut zombies = zombie_children(owner.child.id());
+    while zombies > 3 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
+        zombies = zombie_children(owner.child.id());
     }
-    // A zombie can exist for one owner tick before it is reaped. Dozens of
-    // orphans exit in two seconds, so an owner that never reaps fails here.
-    assert!(worst <= 3, "{worst} zombies piled up under the owner");
+    assert!(zombies <= 3, "{zombies} zombies piled up under the owner");
     std::fs::write(release, "exit").unwrap();
     let record = owner.wait_phase("retired");
     assert_eq!(

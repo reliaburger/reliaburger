@@ -13,6 +13,7 @@ import textwrap
 import threading
 import time
 import unittest
+import unittest.mock
 
 import soak_slo
 import sustained_check as checker
@@ -2718,13 +2719,16 @@ class CapturedState(Evidence):
         self.assertEqual(json.loads(out.read_text())[0]["failure_state"], self.STATE)
 
     def test_the_journal_window_never_shrinks_below_fifteen_minutes(self):
+        # The checker's clock is fixed: read twice, a busy host could put
+        # more than the old 5 s of slack between the reads (#2955).
+        now = 1_795_148_235
         report = self.evidence / "pulse.json"
-        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
         report.write_text(self.report().replace("2026-11-20T04:17:43Z", recent))
-        before = int(time.time())
-        name, since = checker.write_test_states(report, self.evidence / "captured-state.json").split()
+        with unittest.mock.patch.object(checker.time, "time", return_value=now):
+            name, since = checker.write_test_states(report, self.evidence / "captured-state.json").split()
         self.assertEqual(name, "captured-state.json")
-        self.assertLessEqual(int(since.lstrip("@")), before - 900 + 5)
+        self.assertEqual(since, f"@{now - 900}")
 
     def test_a_report_without_captures_writes_nothing(self):
         report = self.evidence / "pulse.json"

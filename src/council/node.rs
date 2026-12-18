@@ -150,6 +150,12 @@ pub struct CouncilNode {
     /// Test hook: leadership proofs running now, and the most ever at once.
     #[cfg(test)]
     proofs_in_flight: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    /// Test hook: how many times a request has had to wait on the quorum,
+    /// either a round [`Self::confirm_leadership`] failed and will retry or
+    /// a write handed to Raft, so a test can heal a partition once a
+    /// request is really waiting on it (#2955).
+    #[cfg(test)]
+    quorum_waits: watch::Sender<u64>,
 }
 
 /// Test hook: counts a leadership proof while it runs, including one a
@@ -263,6 +269,8 @@ impl CouncilNode {
             leadership_proofs: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             proofs_in_flight: Default::default(),
+            #[cfg(test)]
+            quorum_waits: watch::Sender::new(0),
         })
     }
 
@@ -317,6 +325,12 @@ impl CouncilNode {
                 epoch: snapshot.epoch,
                 newer_epoch,
             })
+    }
+
+    /// Test hook: watch how many times a request has waited on the quorum.
+    #[cfg(test)]
+    pub(crate) fn quorum_waits(&self) -> watch::Receiver<u64> {
+        self.quorum_waits.subscribe()
     }
 
     /// Test hook: from now on every write and linearizable read hangs.
@@ -416,6 +430,8 @@ impl CouncilNode {
         if let Some(error) = self.fenced_error() {
             return Err(error);
         }
+        #[cfg(test)]
+        self.quorum_waits.send_modify(|waits| *waits += 1);
         // An entry no AppendEntries frame can carry would never replicate,
         // and every later commit would wait behind it (#2370).
         let bytes = super::types::json_len(&request);
@@ -499,6 +515,8 @@ impl CouncilNode {
             if !believes_it_leads || tokio::time::Instant::now() + retry_pause >= deadline {
                 return false;
             }
+            #[cfg(test)]
+            self.quorum_waits.send_modify(|waits| *waits += 1);
             tokio::time::sleep(retry_pause).await;
         }
     }

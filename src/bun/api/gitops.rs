@@ -3,7 +3,7 @@
 use super::*;
 
 const WEBHOOK_FORWARDED_HEADER: &str = "x-reliaburger-webhook-forwarded";
-const WEBHOOK_ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const WEBHOOK_ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn webhook_unavailable(message: impl ToString) -> Response {
     (

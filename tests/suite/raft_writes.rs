@@ -42,6 +42,31 @@ pub(crate) async fn last_index(log: &MemLogStore) -> u64 {
         .map_or(0, |entry| entry.log_id.index)
 }
 
+/// The index of the newest entry in `log` once no entry has landed for
+/// `quiet`: what a test reads before checking that nothing more is written,
+/// so startup's or an earlier request's late writes can't count, however
+/// slowly a busy host makes them (#2955). Panics if the log never settles
+/// within a minute.
+pub(crate) async fn settled_last_index(log: &MemLogStore, quiet: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut index = last_index(log).await;
+    let mut since = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = last_index(log).await;
+        if now != index {
+            index = now;
+            since = tokio::time::Instant::now();
+        } else if since.elapsed() >= quiet {
+            return index;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the council log never went quiet for {quiet:?}"
+        );
+    }
+}
+
 /// Every entry in `log` past `index`, except the cron clock's, each named
 /// by its log id and payload so a failing assertion says what was written.
 pub(crate) async fn writes_after(log: &MemLogStore, index: u64) -> Vec<String> {
@@ -135,13 +160,7 @@ async fn leader_with_log() -> (Arc<CouncilNode>, MemLogStore) {
     )]))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !node.is_leader().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&node).await;
     (Arc::new(node), log)
 }
 

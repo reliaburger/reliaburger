@@ -2647,6 +2647,12 @@ mod tests {
         }
     }
 
+    /// How long a growth test drives ticks before it calls the council
+    /// stuck. A hang guard, not a speed check: in-memory Raft on a busy
+    /// host takes many times its quiet-host time, and 10-15 s failed
+    /// healthy runs (#2955). Inside nextest's 60 s kill.
+    const COUNCIL_GROWTH_HANG_GUARD: Duration = Duration::from_secs(40);
+
     /// Reconciler config with zero hysteresis so in-memory growth tests run
     /// fast; the windows themselves are covered by the planner unit tests.
     fn fast_reconciler_config() -> CouncilReconcilerConfig {
@@ -2710,7 +2716,7 @@ mod tests {
         let mut candidates = ReconcilerCandidates::default();
         let no_pressure = BTreeSet::new();
         let expected: BTreeSet<u64> = names.iter().map(|n| raft_id_from_name(n)).collect();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + COUNCIL_GROWTH_HANG_GUARD;
         loop {
             reconcile_council_once(
                 &nodes[0],
@@ -2807,7 +2813,7 @@ mod tests {
             let all: BTreeSet<u64> = membership.nodes().map(|(id, _)| *id).collect();
             (voters, all)
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + COUNCIL_GROWTH_HANG_GUARD;
         let mut settled_ticks = 0;
         while settled_ticks < 10 {
             reconcile_council_once(
@@ -2909,7 +2915,7 @@ mod tests {
         let pressured_id = raft_id_from_name("node-2");
         let spare_id = raft_id_from_name("node-4");
         let mut pressure = BTreeSet::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + COUNCIL_GROWTH_HANG_GUARD;
         loop {
             reconcile_council_once(
                 &nodes[0],

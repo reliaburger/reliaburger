@@ -4658,7 +4658,10 @@ mod tests {
         .unwrap();
         let grace = Duration::from_millis(1500);
         let (commands, mut received) = mpsc::channel(8);
-        let reconciler = reconciler_with_retire_deadline(address, root.path(), commands, grace * 2);
+        // Ten graces, not two: a busy host queues the stand-in's stops, and
+        // the overlap below is what tells side by side from serial (#2955).
+        let reconciler =
+            reconciler_with_retire_deadline(address, root.path(), commands, grace * 10);
         // A stand-in agent whose every stop waits out the grace, concurrently,
         // recording when each stop starts and ends.
         let retirements = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4738,6 +4741,9 @@ mod tests {
     struct ScriptedLeader {
         assignments: Arc<std::sync::Mutex<NodeAssignments>>,
         acknowledgements: Arc<std::sync::atomic::AtomicUsize>,
+        /// Every placement poll a node made: one per reconcile cycle while
+        /// nothing deploys, so a test can wait out cycles, not seconds.
+        polls: Arc<std::sync::atomic::AtomicUsize>,
         /// Every `/v1/rollouts/failed` report a node posted.
         rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
         address: std::net::SocketAddr,
@@ -4752,6 +4758,8 @@ mod tests {
             let counted = acknowledgements.clone();
             let rollout_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let reported = rollout_failures.clone();
+            let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let polled = polls.clone();
             let router = axum::Router::new()
                 .route(
                     "/v1/rollouts/failed",
@@ -4763,6 +4771,7 @@ mod tests {
                 .route(
                     "/v1/placements/worker",
                     axum::routing::get(move || {
+                        polled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let current = served.lock().unwrap().clone();
                         async move { axum::Json(current) }
                     }),
@@ -4780,6 +4789,7 @@ mod tests {
             Self {
                 assignments,
                 acknowledgements,
+                polls,
                 rollout_failures,
                 address,
                 server,
@@ -4794,7 +4804,38 @@ mod tests {
             self.acknowledgements
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn polled(&self) -> usize {
+            self.polls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Wait until `done` holds or the node has polled `cycles` more
+        /// times, whichever is first, and say whether `done` held. A busy
+        /// host stretches the cycles, not the verdict (#2955); the hang
+        /// guard is for a reconciler that stopped polling.
+        async fn within_cycles(&self, cycles: usize, mut done: impl FnMut() -> bool) -> bool {
+            let until = self.polled() + cycles;
+            tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+                loop {
+                    if done() {
+                        return true;
+                    }
+                    if self.polled() >= until {
+                        return done();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the reconciler stopped polling")
+        }
     }
+
+    /// How long a reconciler test waits for something a cycle or two should
+    /// do. It's a hang guard, inside nextest's 60 s kill: a busy host makes
+    /// a 2 s cycle take many seconds, and a fixed few cycles' worth of wall
+    /// time failed healthy runs (#2955).
+    const RECONCILE_HANG_GUARD: Duration = Duration::from_secs(45);
 
     /// Answer the reconciler's inventory and discovery requests as a healthy
     /// agent does, and hand every other command back to the test.
@@ -5012,11 +5053,12 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(RECONCILE_INTERVAL * 3, deployed(1))
+        tokio::time::timeout(RECONCILE_HANG_GUARD, deployed(1))
             .await
             .expect("the scale-up never deployed");
+        let first_deploy = tokio::time::Instant::now();
         // The deploy settles once its stream closes.
-        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+        let settled = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let entry = crate::cluster::applied::load(&checkpoint)
                     .unwrap()
@@ -5030,27 +5072,25 @@ mod tests {
         })
         .await
         .unwrap_or(Some(AssignmentState::Pending));
-        let retried_at_capacity_pace = tokio::time::timeout(
-            crate::cluster::deploy_backoff::CAPACITY_RETRY + RECONCILE_INTERVAL * 3,
-            deployed(2),
-        )
-        .await
-        .is_ok();
+        // The ordinary backoff retries a minute after the first deploy, so
+        // a retry within 45 s of it can only be the capacity pace, however
+        // busy the host (#2955).
+        let retried_at_capacity_pace =
+            tokio::time::timeout_at(first_deploy + Duration::from_secs(45), deployed(2))
+                .await
+                .is_ok();
         // Let the retry settle, then give the share back.
         tokio::time::sleep(Duration::from_millis(500)).await;
         leader.assign(assignment(vec![0]));
-        let redeployed_the_old_share = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
-            while !deploys
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|ordinals| ordinals == &[0])
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .is_ok();
+        let redeployed_the_old_share = leader
+            .within_cycles(4, || {
+                deploys
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|ordinals| ordinals == &[0])
+            })
+            .await;
         reconciler.abort();
         let _ = reconciler.await;
         agent.abort();
@@ -5245,12 +5285,9 @@ mod tests {
                 drop(events);
             }
         });
-        let _ = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
-            while deploys.lock().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        leader
+            .within_cycles(4, || !deploys.lock().unwrap().is_empty())
+            .await;
         reconciler.abort();
         let _ = reconciler.await;
         agent.abort();
@@ -5321,10 +5358,12 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
 
-        // The deploy never reaches a terminal event while the test runs.
+        // The deploy never reaches a terminal event while the test runs. A
+        // retirement behind it would wait the deploy's five minutes, so the
+        // hang guard still tells the two apart on a busy host (#2955).
         let mut held_deploys = Vec::new();
         let mut order = Vec::new();
-        let observed = tokio::time::timeout(Duration::from_secs(4), async {
+        let observed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let Some(command) = answer_housekeeping(received.recv().await.unwrap()) else {
                     continue;
@@ -5346,7 +5385,7 @@ mod tests {
             }
         })
         .await;
-        let retired = tokio::time::timeout(Duration::from_secs(2), async {
+        let retired = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while crate::cluster::applied::load(&checkpoint)
                 .unwrap()
                 .keys()
@@ -5418,8 +5457,10 @@ mod tests {
             }
         });
 
-        // Two full reconcile cycles with the allocation still missing.
-        tokio::time::sleep(RECONCILE_INTERVAL * 2 + Duration::from_millis(500)).await;
+        // Two full reconcile cycles with the allocation still missing: the
+        // third poll starts after the second cycle ended, however long the
+        // host made it (#2955).
+        leader.within_cycles(3, || false).await;
         let early = deploys.load(std::sync::atomic::Ordering::SeqCst);
 
         let service = crate::onion::service_id::ServiceId::new("default", "web");
@@ -5432,7 +5473,7 @@ mod tests {
             endpoint_catalog: catalog,
             ..Default::default()
         });
-        let deployed = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
+        let deployed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while deploys.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -5468,7 +5509,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
-        let deployed = tokio::time::timeout(RECONCILE_INTERVAL * 3, async {
+        let deployed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let Some(command) = answer_housekeeping(received.recv().await.unwrap()) else {
                     continue;
@@ -5516,7 +5557,9 @@ mod tests {
 
         let mut held_deploys = Vec::new();
         let mut released_at = None;
-        let retired = tokio::time::timeout(Duration::from_secs(10), async {
+        // The deploy is held for good, so a retirement queued behind it never
+        // comes: hang guards only (#2955).
+        let retired = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let Some(command) = answer_housekeeping(received.recv().await.unwrap()) else {
                     continue;
@@ -5559,7 +5602,7 @@ mod tests {
             }
         })
         .await;
-        let acknowledged = tokio::time::timeout(Duration::from_secs(4), async {
+        let acknowledged = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while leader.acknowledged() == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -5612,7 +5655,8 @@ mod tests {
         let writer: Arc<std::sync::Mutex<Option<&'static str>>> =
             Arc::new(std::sync::Mutex::new(None));
         let mut history = Vec::new();
-        let finished = tokio::time::timeout(Duration::from_secs(15), async {
+        // A hang guard: the app comes back or never does (#2955).
+        let finished = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let Some(command) = answer_housekeeping(received.recv().await.unwrap()) else {
                     continue;
@@ -5792,7 +5836,8 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
 
-        let redeployed = tokio::time::timeout(Duration::from_secs(10), async {
+        // A hang guard: the redeploy comes or never does (#2955).
+        let redeployed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Status { response } => {
@@ -5876,7 +5921,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
-        let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        let pending = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     command @ AgentCommand::SyncClusterConsumer { .. } => break command,
@@ -5913,7 +5958,7 @@ mod tests {
             )))
             .unwrap();
         for accept in [false, true] {
-            let response = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
                 loop {
                     match received.recv().await.unwrap() {
                         AgentCommand::SyncClusterConsumer { response, .. } => break response,
@@ -5941,7 +5986,7 @@ mod tests {
                 drop(response);
             }
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Deploy { .. } => break,
@@ -5989,7 +6034,7 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
         let mut deployment = None;
-        let outcome = tokio::time::timeout(Duration::from_secs(6), async {
+        let outcome = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Status { response } => {
@@ -6183,11 +6228,12 @@ mod tests {
             panic!("expected recovery inventory");
         };
         response.send(vec![]).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), observed.recv())
+        // Hang guards: the polls come or never do (#2955).
+        tokio::time::timeout(RECONCILE_HANG_GUARD, observed.recv())
             .await
             .unwrap()
             .unwrap();
-        let retried = tokio::time::timeout(Duration::from_secs(12), observed.recv()).await;
+        let retried = tokio::time::timeout(RECONCILE_HANG_GUARD, observed.recv()).await;
         reconciler.abort();
         let _ = reconciler.await;
         server.abort();
@@ -6222,7 +6268,8 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
         let mut withheld = None;
-        let progressed = tokio::time::timeout(Duration::from_secs(12), async {
+        // A hang guard: the cycle moves on or never does (#2955).
+        let progressed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Status { response } => {
@@ -6325,8 +6372,13 @@ command = ["false"]
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
         );
+        // Watch two more polls after the first deploy: the next poll of the
+        // old code redeployed, and the backoff holds off for a minute. The
+        // polls count the cycles, so a busy host can't end the watch before
+        // the first deploy (#2955).
         let mut deploys = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_millis(4500), async {
+        let mut polls_since_deploy = 0;
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while let Some(command) = received.recv().await {
                 match command {
                     AgentCommand::Status { response } => {
@@ -6338,6 +6390,12 @@ command = ["false"]
                             receipts: vec![],
                             requires_allocations: false,
                         }));
+                        if !deploys.is_empty() {
+                            polls_since_deploy += 1;
+                            if polls_since_deploy > 2 {
+                                break;
+                            }
+                        }
                     }
                     AgentCommand::Deploy { events, .. } => {
                         deploys.push(std::time::Instant::now());
@@ -6353,7 +6411,8 @@ command = ["false"]
                 }
             }
         })
-        .await;
+        .await
+        .expect("the reconciler stopped polling");
         shutdown.cancel();
         reconciler.await.unwrap();
         server.abort();
@@ -6447,9 +6506,12 @@ image = "busybox:latest"
             health: None,
             runtime_state: None,
         };
+        // Watch two more polls after the agent was asked: a redeploy would
+        // follow the question in the same cycle (#2955).
         let mut asked = Vec::new();
         let mut deploys = 0;
-        let _ = tokio::time::timeout(Duration::from_millis(4500), async {
+        let mut polls_since_asked = 0;
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while let Some(command) = received.recv().await {
                 match command {
                     AgentCommand::Status { response } => {
@@ -6461,6 +6523,12 @@ image = "busybox:latest"
                             receipts: vec![],
                             requires_allocations: false,
                         }));
+                        if !asked.is_empty() {
+                            polls_since_asked += 1;
+                            if polls_since_asked > 2 {
+                                break;
+                            }
+                        }
                     }
                     AgentCommand::AdoptedPlacementMatches {
                         app_name,
@@ -6476,7 +6544,8 @@ image = "busybox:latest"
                 }
             }
         })
-        .await;
+        .await
+        .expect("the reconciler stopped polling");
         shutdown.cancel();
         reconciler.await.unwrap();
         server.abort();
@@ -6565,7 +6634,7 @@ namespace = "rbtest-interrupted"
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
         );
-        let (observed, events) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (observed, events) = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Status { response } => {
@@ -6612,7 +6681,7 @@ namespace = "rbtest-interrupted"
         );
         // Model a lost cleanup reply before allowing confirmed retirement.
         for attempt in 0..2 {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(RECONCILE_HANG_GUARD, async {
                 loop {
                     match received.recv().await.unwrap() {
                         AgentCommand::Status { response } => {
@@ -6650,7 +6719,7 @@ namespace = "rbtest-interrupted"
             .await
             .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while !crate::cluster::applied::load(&checkpoint)
                 .unwrap()
                 .is_empty()
@@ -6680,7 +6749,7 @@ namespace = "rbtest-interrupted"
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
         );
-        tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             let mut polls = 0;
             while polls < 2 {
                 match received.recv().await.unwrap() {
@@ -8465,60 +8534,42 @@ image = "web:v1"
 
     /// The same through the store: a rollup stamped the way a node stamps
     /// the minute that just ended is in a one-minute window.
+    ///
+    /// The leader's clock is a fixed instant, 30 s into a minute: read from
+    /// the wall clock, a run that crossed a minute boundary between stamping
+    /// the rollup and reading it moved the window off it (#2955, as #2767).
     #[tokio::test]
     async fn a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up() {
-        use crate::mayo::rollup::{NodeRollup, RollupAggregate, RollupEntry};
         use crate::mayo::rollup_store::RollupStore;
 
         let dir = tempfile::tempdir().unwrap();
         let store = tokio::sync::RwLock::new(RollupStore::new(dir.path().to_path_buf()));
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = 1_796_846_760 + 30; // a minute boundary, plus 30 s
         // `RollupGenerator` stamps the previous complete minute with its start.
         let newest_minute = now - now % 60 - 60;
+        // A minute before the window at ten times the load: read in, it
+        // would move the average far off 100% (the window check that
+        // `MayoStore::query_avg`'s test made for a path nothing used).
+        let mut stale = burner_rollup("n1", newest_minute - 120);
+        stale.entries[0].aggregate.sum = 50.0;
         {
             let mut w = store.write().await;
-            w.ingest(&NodeRollup {
-                node_id: NodeId::new("n1"),
-                // One more minute back if the clock is about to cross into
-                // the next one: the test must not depend on when it runs.
-                timestamp: if now % 60 >= 58 {
-                    newest_minute + 60
-                } else {
-                    newest_minute
-                },
-                part: 0,
-                entries: vec![RollupEntry {
-                    metric_name: "process_cpu_percent".to_string(),
-                    labels: BTreeMap::from([("app".to_string(), "default/burner".to_string())]),
-                    aggregate: RollupAggregate {
-                        min: 5.0,
-                        max: 5.0,
-                        sum: 5.0,
-                        count: 1,
-                    },
-                }],
-            });
+            w.ingest(&stale);
+            w.ingest(&burner_rollup("n1", newest_minute));
             w.flush().await.unwrap();
         }
-        let spec = crate::config::app::AutoscaleSpec {
-            metric: "cpu".to_string(),
-            target: "60%".to_string(),
-            min: 1,
-            max: 3,
-            evaluation_window: Some("60s".to_string()),
-            cooldown: Some("60s".to_string()),
-            scale_down_threshold: None,
-        };
-        // The soak's soak-autoscale: 50m, pinned at its limit.
-        let cpu = Some(crate::config::types::ResourceRange {
-            request: 50,
-            limit: 50,
-        });
-        let config = crate::meat::autoscaler::AutoscaleConfig::from_spec(&spec, cpu, None).unwrap();
-        let value = one_app_utilisation(&store, &config, &AppId::new("burner", "default")).await;
+        // The soak's soak-autoscale: 50m, pinned at its limit, over 60 s.
+        let config = soak_autoscale_config();
+        let app = AppId::new("burner", "default");
+        let reading = apps_metric_utilisation_at(
+            &store,
+            &[(&app, &config)],
+            now,
+            &StartingInstances::default(),
+        )
+        .await;
+        assert!(reading.error.is_none(), "{reading:?}");
+        let value = reading.values.get(&app).copied();
         assert!(
             value.is_some_and(|v| (v - 1.0).abs() < 1e-9),
             "a 50m app at 5% of a core is 100% of its request, read {value:?}"

@@ -338,6 +338,10 @@ pub fn find_valid_token<'a>(
     plaintext: &str,
     tokens: &'a [ApiToken],
 ) -> Result<(&'a ApiToken, MatchedSecret), TokenError> {
+    // Counted below the module's constants: `relish agent` reads a file's
+    // source only up to its first `#[cfg(test)]` line.
+    #[cfg(test)]
+    DIGESTS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
     let candidate = digest(plaintext);
     let now = SystemTime::now();
     for token in tokens {
@@ -348,6 +352,21 @@ pub fn find_valid_token<'a>(
         }
     }
     Err(TokenError::ValidationFailed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bearers this thread has hashed to look up, so a test can
+    /// check that a request was refused before any hashing. Per thread, so
+    /// tests running side by side in one process don't count each other's
+    /// (#2955).
+    static DIGESTS_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many bearers this thread has hashed to look up so far.
+#[cfg(test)]
+pub(crate) fn digests_on_this_thread() -> usize {
+    DIGESTS_ON_THIS_THREAD.with(std::cell::Cell::get)
 }
 
 /// How long a token stays in the store after it expires, before the expiry
@@ -681,8 +700,10 @@ mod tests {
         for _ in 0..1_000 {
             find_valid_token(last, &store).unwrap();
         }
+        // Argon2id took minutes here; 30 s leaves a coverage build on a busy
+        // host room and still fails it (#2955).
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(30),
             "1000 verifications took {:?}",
             start.elapsed()
         );

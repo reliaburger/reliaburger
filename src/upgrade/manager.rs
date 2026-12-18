@@ -2505,7 +2505,10 @@ mod tests {
         assert!(message.contains("launched as pid "), "{message}");
         assert!(message.contains("no output"), "{message}");
         assert!(message.contains("still running"), "{message}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        // Real time: well short of the minute a real deadline would take,
+        // with room for a busy Mac's first assessment of the new script
+        // (#2955).
+        assert!(started.elapsed() < std::time::Duration::from_secs(45));
         assert!(!fixture.manager.upgrade_in_flight());
         assert!(!fixture.manager.store().binary_path(&v("0.2.0")).exists());
     }

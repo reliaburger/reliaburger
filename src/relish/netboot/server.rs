@@ -972,7 +972,9 @@ mod tests {
     ) -> Network {
         let lan = fake_lan(replies).await;
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        probe(&socket, lan, OWN, Duration::from_millis(300))
+        // The probe listens for the whole window, so a reply after it is
+        // lost: 300 ms was close for a busy host's fake LAN (#2955).
+        probe(&socket, lan, OWN, Duration::from_secs(2))
             .await
             .unwrap()
     }

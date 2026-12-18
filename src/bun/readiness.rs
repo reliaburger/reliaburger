@@ -516,7 +516,9 @@ mod tests {
             RestartBudget {
                 max_restarts: 2,
                 retry_delay: Duration::from_millis(1),
-                recovery_deadline: Duration::from_secs(1),
+                // Microseconds of work, but a busy host can take a second to
+                // run the retry (#2955).
+                recovery_deadline: Duration::from_secs(10),
                 shutdown_deadline: Duration::from_millis(50),
             },
             move |_attempt_shutdown, ready| {
@@ -532,7 +534,7 @@ mod tests {
             },
         );
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = evidence.snapshot().await;
                 if attempts.load(Ordering::SeqCst) == 2

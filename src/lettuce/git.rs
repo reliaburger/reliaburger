@@ -1036,8 +1036,11 @@ mod tests {
         let pid_file = dir.path().join("upload-pack.pid");
         make_fetch_hang(&clone_path, &pid_file);
 
+        // Five seconds, so git has spawned the hook's shell, and written its
+        // pid, before the deadline kills it: at 1.5 s a busy host often
+        // hadn't, and the pid never appeared (#2955).
         let budget = CommandBudget {
-            timeout: std::time::Duration::from_millis(1500),
+            timeout: std::time::Duration::from_secs(5),
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         let repo = GitRepo::clone_or_open_with_budget(&url, &clone_path, "main", budget).unwrap();
@@ -1045,7 +1048,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = repo.fetch();
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < std::time::Duration::from_secs(20),
             "the fetch outlived its deadline: {:?}",
             started.elapsed()
         );

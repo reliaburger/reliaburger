@@ -11248,6 +11248,125 @@ both instances are `Stopping` at once, which serial stops never are.
 And where everything the test waits on is a tokio timer, it runs on a
 paused clock, so "the status read took no time" means exactly that.
 
+The sweep's second tier (#2955) was the same bets at better odds, and
+mostly the same three routes. Every loop-harness scenario that asks "was
+status answered within the 1 s budget, and did no turn take longer?"
+now starts a `HostLateness` probe with the agent and adds its worst
+overrun to the budget. The slow work in those scenarios lasts 2.5 s, so
+on a quiet host the verdict is the 1 s it always was. Where a count says
+what the clock was standing in for, the test counts instead. A snapshot
+request has to jump a queue of twenty slow statuses: it now counts how
+many were answered while it waited, not how long it took. An abandoned
+snapshot request mustn't be built: the mock runtime now counts inventory
+reads, and one is allowed. A restart tick mustn't wait for a kill: the
+mock holds every kill until the tick is over, so a tick that waits never
+ends. And a test that read the wall clock for a minute's window, the
+autoscaler's, now takes a fixed instant. Run at the wrong moment, the
+minute turned between writing the sample and reading the window.
+
+Its neighbour in Mayo had the same flaw and a stranger one.
+`MayoStore::query_avg` read the clock itself, and its design doc said the
+autoscaler used it. Nothing did: the autoscaler reads the rollup store.
+So the function went, and the one thing its test checked that the real
+path's tests didn't, that a minute before the window stays out, moved to
+the autoscaler's test. A test of code nobody calls only proves that code
+works.
+
+The second batch, the grill, the cluster code and everything else,
+leaned on counting even harder. A reconciler test that waited "three
+cycles" waited six seconds, and a busy host's cycles are longer than
+two. The stand-in leader now counts its placement polls, one per cycle,
+so the test waits out cycles, however long they take. A refused-client
+test counts the clients its turn served: each takes at least 100 ms, so
+no more than three fit in a 250 ms budget, and a loaded host only makes
+that fewer. A registry test that wanted "refused before hashing" used to
+read that off a 100 ms deadline; the token code now counts the hashes on
+its thread, and the test asserts there were none. A slow close mustn't
+hold the runtime: the test checks that a 20 ms timer fired while the
+5 s close was still going, not how late it was. And a fake blob store
+that stalled for 1.5 s, racing a 0.3 s stall detector, now stays silent
+until the test lets it go.
+
+One budget doesn't use the wall clock at all.
+`a_large_consumer_view_change_takes_each_turn_well_within_the_budget`
+counts the CPU a turn uses (#1140), which a busy host can't inflate.
+Line coverage can: it adds a counter to every branch. A build
+instrumented with `cargo llvm-cov` runs its tests with
+`LLVM_PROFILE_FILE` set, so in that build the budget is the whole
+second instead of half of it. The worst turn ever measured used
+116 ms, and the mutant that adds 2 s of CPU still fails.
+
+The third batch, the API's tests, found that a fixed sleep is often a
+signal nobody wired up. Six tests check that a settled leader serves a
+request after its followers miss one heartbeat round. They used to heal
+the partition after 300 ms and hope that landed inside the request's 3 s
+budget, and after its first round. On a quiet host it usually landed
+before that round, so the test passed without ever missing one. Now the
+council node counts, under `#[cfg(test)]`, each time a request waits on
+the quorum: a round `confirm_leadership` has to retry, or a write handed
+to Raft. The test heals once that count moves. The first version counted
+only retried rounds, and the CA finalise route, which just writes,
+never moved it: the stress run hung there at once. A revoked token's event stream
+works the same way: the test reads until the stream's own warning frame,
+then records the event that mustn't arrive, instead of sleeping three
+re-check intervals. A host-path check that stalled for 300 ms, racing a
+20 ms timeout, now waits at a gate the test opens; the gate opens on drop
+too, so a failing test can't leave a blocking thread stuck. A token that
+lived 2 s is made after the three-node council is elected, not before.
+And two wall-clock budgets went. Assembling a 1,000-app summary had to
+take under 250 ms of CPU, which measures the build and the host, not the
+code; `make test-hollow` already holds a real summary to its 1 s budget.
+A refused peer had to cost under a second, but the peer timeout is
+700 ms, so that bound couldn't tell a refusal from a stall anyway.
+
+The summary's peer timeout had no test of its own, and the one test near
+it used a peer that refused at once, which never needs a timeout. The new
+peer accepts the connection and then says nothing. The cluster client has
+no overall request timeout, so `SUMMARY_PEER_TIMEOUT` is all that stops
+the summary waiting on it. With the timeout set to an hour, the test hits
+its 30 s hang guard; with it in place, the summary comes back partial,
+naming the peer, in under a second.
+
+The third tier was lower risk: about ninety entries whose bounds were
+already five to fifty times the work. For each, the first question was
+whether a busy host could fail it at all. A health probe loop on a
+listener bound before the server starts can't: connections queue in the
+backlog. Nor can a check that something does *not* happen within a short
+window, since a slow host only makes that easier. The rest were the
+familiar shapes. Where the failure is "never", a deploy held until the test
+releases it or a council that never elects, the bound became a hang guard
+of 10 to 60 s. Eight copies of a single-voter "wait for leader" loop fell
+through silently after two seconds and let a later write fail for no
+visible reason; they now share `wait_until_leading`, which panics with a
+clear message after a minute. Where the bound tells two outcomes apart,
+we moved the thing it's compared with rather than the bound. A stop must
+take the app's grace, not the default, so the default went from 30 s to
+120 s and the bound to 60. A future CA window that opened 30 s out now
+opens a day out. A relayed leader hint a second short of its 60 s expiry
+now has thirty seconds to spare. And a 600 ms stalled read that a timer
+had to beat by half became a 3 s read that the timer only has to beat.
+
+The second half of the tier went the same way, with a few new twists.
+Twenty-odd copies of "wait for the council to elect" now share one
+`ELECTION_HANG_GUARD`, and the single-voter ones call
+`council::wait_until_leading`, the unit-test twin of the suite's helper.
+Two tests had a timer standing in for an event. One healed a network
+partition 300 ms after it started, hoping the lease write landed inside
+that window; it now heals when the leader has the lease. The other swept
+a drain thirty times, 10 ms apart, and called it stuck if nothing
+finished, when the stuck drain only finishes at its 600 ms deadline. The
+deadline is now 3 s and the sweep runs until a second before it. The disk
+wipe's guard, which ignores a "y" typed within 300 ms of the question,
+now runs on paused time: the operator's clock only moves when nothing is
+runnable, so a busy host can't make an early answer look late. A reusable
+executor's cold start, cancelled while it waited for its helper to
+connect, had to end within 5 s. A start that ignored the cancellation
+waits out the 10 s accept timeout, and a timer never fires early, so the
+accept timeout itself is now the bound. And a
+Python test that read the wall clock twice now fixes the checker's
+clock with `unittest.mock`, so it can assert the exact `--since` it
+expects.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone

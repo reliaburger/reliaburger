@@ -1814,10 +1814,12 @@ mod tests {
             .create(socket.parent().unwrap())
             .unwrap();
         let listener = UnixListener::bind(&socket).unwrap();
-        // Accept, then hold the connection open without a word.
+        // Accept, then hold the connection open without a word, for far
+        // longer than the bound below: a request without a timeout waits
+        // for good, and a busy host can't blur the two (#2955).
         let _mute = std::thread::spawn(move || {
             let (connection, _) = listener.accept().unwrap();
-            std::thread::sleep(OWNER_REQUEST_TIMEOUT * 2);
+            std::thread::sleep(Duration::from_secs(60));
             drop(connection);
         });
         let started = Instant::now();
@@ -1826,7 +1828,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < OWNER_REQUEST_TIMEOUT * 2);
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     /// A command identity that pruning accepts: `command-` and 32 hex digits.
