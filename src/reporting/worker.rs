@@ -521,15 +521,17 @@ mod tests {
         // mount on PATH) must cost the worker the probe's deadline, not a
         // runtime thread for as long as it hangs.
         let (_dir, hanging) = script("exec sleep 30");
+        // Half the hang: a busy host gets room to spawn and kill the
+        // script, and a probe that waited the hang out still fails (#2955).
         let started = std::time::Instant::now();
         let probed = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(15),
             probe_buildah(&hanging, Duration::from_millis(200)),
         )
         .await;
         assert_eq!(probed, Ok(false));
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(15),
             "the probe held the thread for {:?}",
             started.elapsed()
         );

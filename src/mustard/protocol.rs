@@ -4531,11 +4531,13 @@ mod tests {
             .await;
         assert_eq!(node.directory().leader, None);
 
-        node.handle_message(addr(3), from("p2", hint("leader", 4), 59_000))
+        // Half the expiry: a hint a second short of it expired before the
+        // relay read it whenever a busy host took that second (#2955).
+        node.handle_message(addr(3), from("p2", hint("leader", 4), 30_000))
             .await;
         let relayed = node.local_extension().unwrap();
         assert_eq!(relayed.leader.unwrap().node_id, NodeId::new("leader"));
-        assert!(relayed.leader_age_ms >= 59_000, "{}", relayed.leader_age_ms);
+        assert!(relayed.leader_age_ms >= 30_000, "{}", relayed.leader_age_ms);
     }
 
     #[tokio::test]

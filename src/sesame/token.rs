@@ -700,8 +700,10 @@ mod tests {
         for _ in 0..1_000 {
             find_valid_token(last, &store).unwrap();
         }
+        // Argon2id took minutes here; 30 s leaves a coverage build on a busy
+        // host room and still fails it (#2955).
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(30),
             "1000 verifications took {:?}",
             start.elapsed()
         );

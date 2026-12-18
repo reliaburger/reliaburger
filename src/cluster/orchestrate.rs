@@ -5557,7 +5557,9 @@ mod tests {
 
         let mut held_deploys = Vec::new();
         let mut released_at = None;
-        let retired = tokio::time::timeout(Duration::from_secs(10), async {
+        // The deploy is held for good, so a retirement queued behind it never
+        // comes: hang guards only (#2955).
+        let retired = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let Some(command) = answer_housekeeping(received.recv().await.unwrap()) else {
                     continue;
@@ -5600,7 +5602,7 @@ mod tests {
             }
         })
         .await;
-        let acknowledged = tokio::time::timeout(Duration::from_secs(4), async {
+        let acknowledged = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             while leader.acknowledged() == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -5653,7 +5655,8 @@ mod tests {
         let writer: Arc<std::sync::Mutex<Option<&'static str>>> =
             Arc::new(std::sync::Mutex::new(None));
         let mut history = Vec::new();
-        let finished = tokio::time::timeout(Duration::from_secs(15), async {
+        // A hang guard: the app comes back or never does (#2955).
+        let finished = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 let Some(command) = answer_housekeeping(received.recv().await.unwrap()) else {
                     continue;
@@ -5833,7 +5836,8 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
 
-        let redeployed = tokio::time::timeout(Duration::from_secs(10), async {
+        // A hang guard: the redeploy comes or never does (#2955).
+        let redeployed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Status { response } => {
@@ -6224,11 +6228,12 @@ mod tests {
             panic!("expected recovery inventory");
         };
         response.send(vec![]).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), observed.recv())
+        // Hang guards: the polls come or never do (#2955).
+        tokio::time::timeout(RECONCILE_HANG_GUARD, observed.recv())
             .await
             .unwrap()
             .unwrap();
-        let retried = tokio::time::timeout(Duration::from_secs(12), observed.recv()).await;
+        let retried = tokio::time::timeout(RECONCILE_HANG_GUARD, observed.recv()).await;
         reconciler.abort();
         let _ = reconciler.await;
         server.abort();
@@ -6263,7 +6268,8 @@ mod tests {
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
         let mut withheld = None;
-        let progressed = tokio::time::timeout(Duration::from_secs(12), async {
+        // A hang guard: the cycle moves on or never does (#2955).
+        let progressed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
                 match received.recv().await.unwrap() {
                     AgentCommand::Status { response } => {

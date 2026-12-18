@@ -1847,8 +1847,10 @@ mod tests {
         // or a second pull of it would.
         let lock = store.generation_lock(&generation).await;
         let _busy = lock.lock().await;
+        // The lock is held for good, so an unpack that waited for it never
+        // returns: the bound only catches that hang (#2955).
         let again = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             store.unpack_to(vec![layer], tag_root),
         )
         .await;
