@@ -227,9 +227,12 @@ async fn a_peer_that_does_not_answer_makes_the_summary_partial_and_names_it() {
         },
         &shutdown,
     );
-    let started = std::time::Instant::now();
-    let summary = summary(&app, None).await;
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // A hang guard only. Each peer gets `SUMMARY_PEER_TIMEOUT` whether it
+    // refuses or stalls, so a 1 s bound couldn't tell the two apart, and
+    // on a busy host the local sections alone can come near it (#2955).
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(10), summary(&app, None))
+        .await
+        .expect("the summary waited on a peer that refused");
     assert_eq!(summary.apps.source, Source::Partial);
     let coverage = summary.apps.coverage.unwrap();
     assert_eq!((coverage.answered, coverage.asked), (1, 2));
