@@ -5864,9 +5864,29 @@ applications that already have enough timestamped restart events to be
 crashloop candidates. It caps the number of candidates and lines, and accepts
 stderr or structured error levels rather than matching an alarming word in a
 perfectly ordinary sentence. The restart and terminal deploy stores remain
-bounded and process-local. Even an empty response therefore arrives as
-`Degraded`, because restarting Bun can erase relevant history. Honest, if a
-little annoying. That's better than green.
+bounded and process-local, because restarting Bun can erase relevant history.
+A clean collection therefore arrives as `AvailableWithCaveat`: the checks
+still judge it, and the caveat says what the stores can't promise.
+
+Bounded has a second edge. Relish asks each node for its newest 1,024 events,
+which is all the ring holds, and a full answer means older events have gone.
+At first `wtf` treated any full answer as possibly incomplete, so `restarts`
+went unknown, and `crashloops` with it. On a node running one job a minute
+that took about a day (#3004). But the crash-loop check only counts restarts
+from the last 15 minutes. If the oldest event a full ring returns is older
+than that, every event inside the window came back, and nothing the check
+counts is missing. Only a ring that filled up inside the window may have
+dropped a restart that matters, and only that one still makes `restarts`
+unknown, keeping the restarts it did see. An oldest event exactly at the
+window's start counts as inside: timestamps are whole seconds, so dropped
+events could share that second.
+
+We could have asked Bun for restart events only, or for events since the
+window's start. `/v1/events` filters by app and severity, not by kind or
+time, so that would have meant a new query on the agent, and a second request
+per node, since the same list also feeds the replica check's "gave up on this
+instance" decisions. The answer we already get says whether it reaches far
+enough.
 
 Finally, the shell contract is small enough to remember. `relish wtf` returns
 0 only when every selected source was observed and healthy, 1 for a critical
