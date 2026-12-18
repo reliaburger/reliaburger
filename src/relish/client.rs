@@ -35,6 +35,10 @@ pub struct TokenSummary {
     /// `None` when no node has seen it used since that node started.
     #[serde(default)]
     pub last_used: Option<u64>,
+    /// An agent token's grant to inject and clear workload faults (#2845),
+    /// naming the person who made it; `None` for every other token.
+    #[serde(default)]
+    pub fault_grant: Option<crate::sesame::types::FaultGrant>,
 }
 
 /// A token's confinement; `None` for either list means no restriction.

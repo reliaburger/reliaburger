@@ -170,6 +170,7 @@ pub(super) async fn token_list_handler(
                 created_at: unix_seconds(token.created_at),
                 expires_at: token.expires_at.map(unix_seconds),
                 last_used: last_used.get(&principal).copied(),
+                fault_grant: token.fault_grant.clone(),
                 principal,
             }
         })

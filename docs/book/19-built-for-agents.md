@@ -11750,6 +11750,14 @@ relish token create --name holmes-chaos --agent --role deployer \
   --namespaces shop-staging --faults --ttl 2h
 ```
 
+A grant nobody can see is a grant nobody remembers to revoke, so `relish
+token list` gains a `FAULTS` column: `granted by operator` on this token,
+`-` on every other. The listing copies `ApiToken::fault_grant` as it is, an
+`Option<FaultGrant>`, so `-o json` prints `null` or the sponsor's name and
+credential id with no extra code. The field also has `#[serde(default)]`:
+when the JSON has no `fault_grant` key at all, serde fills in the type's
+`Default`, which for an `Option` is `None`, instead of failing the parse.
+
 ### Rule 1, amended
 
 The rule from "The token is the boundary" was "an agent never changes the

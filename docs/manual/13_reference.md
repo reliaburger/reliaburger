@@ -809,7 +809,7 @@ See [security and access](10_security.md).
 
 - `relish token`: Manage API tokens
   - `relish token create --name <NAME>`: Create a new API token
-  - `relish token list`: List all API tokens with their scope, expiry and last use
+  - `relish token list`: List all API tokens with their scope, expiry, last use and fault grant
   - `relish token revoke <NAME>`: Revoke an API token by name
   - `relish token rotate <NAME>`: Give a token a new secret under the same name. The old secret keeps working for the grace period, then stops
 - `relish secret`: Manage secrets (encrypt values for use in app configs)

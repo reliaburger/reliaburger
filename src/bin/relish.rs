@@ -1687,7 +1687,7 @@ enum TokenAction {
         #[arg(long, requires_all = ["agent", "namespaces"])]
         faults: bool,
     },
-    /// List all API tokens with their scope, expiry and last use.
+    /// List all API tokens with their scope, expiry, last use and fault grant.
     List,
     /// Revoke an API token by name.
     Revoke {

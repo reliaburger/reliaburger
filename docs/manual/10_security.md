@@ -142,7 +142,7 @@ bootstrap_peers = ["192.168.0.101", "192.168.0.102", "192.168.0.0/24"]
 
 ```sh
 relish token create --name ci-deploy --role deployer --namespaces shop
-relish token list      # name, role, times (UTC), last use and scope
+relish token list      # name, role, times (UTC), last use, scope and fault grant
 relish token rotate ci-deploy
 relish token revoke ci-deploy
 ```
@@ -294,11 +294,14 @@ caller and the end of the grace period.
 
 `relish token list` shows, for each token, its role, when it was created, when
 it expires (`never`, `(in 30d)` or `(expired)`), when it was **last used** and
-its **scope** (`all`, or `apps=… namespaces=…`). New columns are added on the
+its **scope** (`all`, or `apps=… namespaces=…`). The `FAULTS` column says
+`granted by <name>` for an agent token made with `--faults`, naming the person
+who made it, and `-` for every other token. New columns are added on the
 right, so a script that cuts the older ones out keeps working;
 `relish -o json token list` gives the same fields (`scope`, `expires_at`, `last_used` in Unix seconds, `null` for
-never) plus a `principal` id that matches the `principal` of that token's audit
-events.
+never; `fault_grant` with its `sponsor` and `sponsor_principal`, `null` without
+the grant) plus a `principal` id that matches the `principal` of that token's
+audit events.
 
 Last use is kept in memory on each node, not in the cluster's replicated state,
 so it's cheap. The node you ask collects every node's answer and shows the
@@ -492,7 +495,8 @@ held to rails no flag overrides: workload faults only, no safety-rail
 overrides, the node's `inject_agent_workload_faults` operation, a lease on
 the app or namespace, and at most 15 minutes, never past the token's
 expiry. Revoking the token clears every fault it injected, on every node
-(`fault.cleared-on-revoke`). `chaos` has the whole list.
+(`fault.cleared-on-revoke`). `relish token list` shows the grant and its
+sponsor in its `FAULTS` column. `chaos` has the whole list.
 
 A proposal is a question for a person. The cluster writes everything you read
 about it from its own state, not the agent's words: a plain-language summary,
