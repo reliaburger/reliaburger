@@ -1429,6 +1429,12 @@
   },
   {
     "source": "tests/owned_network.rs",
+    "function": "a_batch_that_fails_part_way_is_torn_down_like_single_commands",
+    "binary": "reliaburger::owned_network",
+    "test": "a_batch_that_fails_part_way_is_torn_down_like_single_commands"
+  },
+  {
+    "source": "tests/owned_network.rs",
     "function": "a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it",
     "binary": "reliaburger::owned_network",
     "test": "a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it"
