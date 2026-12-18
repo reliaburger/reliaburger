@@ -2459,14 +2459,32 @@ pub(super) fn fault_visible_to(
     fault: &crate::smoker::types::FaultSummary,
     permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
 ) -> bool {
+    fault_target_visible_to(
+        auth,
+        &fault.target_service,
+        fault.namespace.as_deref(),
+        permissions,
+    )
+}
+
+/// [`fault_visible_to`] for a fault known only by its target: `service` in
+/// `namespace` for a workload fault, no namespace or no service for a node
+/// fault. The cluster summary's fault lines carry no more than that, and
+/// pass the same check (#3019).
+pub(super) fn fault_target_visible_to(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    service: &str,
+    namespace: Option<&str>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) -> bool {
     let action = crate::config::PermissionAction::Fault;
-    match fault.namespace.as_deref() {
-        Some(namespace) if !fault.target_service.is_empty() => {
-            crate::sesame::auth::authorize_scoped(auth, &fault.target_service, namespace).is_ok()
+    match namespace {
+        Some(namespace) if !service.is_empty() => {
+            crate::sesame::auth::authorize_scoped(auth, service, namespace).is_ok()
                 && crate::sesame::auth::authorize_permission(
                     auth,
                     action,
-                    &fault.target_service,
+                    service,
                     namespace,
                     permissions,
                 )
