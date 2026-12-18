@@ -374,7 +374,9 @@ async fn consumer_reconciler_retries_lost_receipts_after_tls_leader_change() {
         Some(root.path().join("placements")),
         reliaburger::config::node::RuntimeSection::default().stop_confirmation_timeout(),
     );
-    tokio::time::timeout(Duration::from_secs(15), async {
+    // A hang guard under nextest's 60 s kill, not a verdict: mTLS, journal
+    // retries and the leader switch are slow on a busy host (#2955).
+    tokio::time::timeout(Duration::from_secs(45), async {
         while observed[0].load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

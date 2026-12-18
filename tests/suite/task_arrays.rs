@@ -384,7 +384,7 @@ async fn an_empty_leader_snapshot_still_reconciles_old_worker_files() {
     })
     .await;
     let orphan = harness._data.path().join("task-arrays/999");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while orphan.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -758,7 +758,9 @@ impl GossipPair {
     }
 
     /// Whether the leader has heard the peer advertising `peer`, and lists
-    /// itself and the peer as members.
+    /// itself and the peer as members, the peer as alive. A probe slower
+    /// than the 50 ms timeout makes it suspect for a while on a busy host,
+    /// and only alive members are published (#2955).
     fn heard(&self, peer: &JobCapabilities) -> bool {
         let node = reliaburger::meat::NodeId::new(PEER);
         let directory = self.directory.borrow();
@@ -766,17 +768,16 @@ impl GossipPair {
             && directory
                 .jobs
                 .contains_key(&reliaburger::meat::NodeId::new(NODE))
-            && self
-                .membership
-                .borrow()
-                .iter()
-                .any(|member| member.node_id == node)
+            && self.membership.borrow().iter().any(|member| {
+                member.node_id == node
+                    && member.state == reliaburger::mustard::state::NodeState::Alive
+            })
     }
 
     /// Wait until the leader's directory has learned the peer advertising
     /// `peer`, then publish the live members to `members` as `bun` does.
     async fn publish_once_peer_advertises(&self, peer: JobCapabilities, members: &Members) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !self.heard(&peer) {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -1255,9 +1256,8 @@ async fn an_idle_leader_with_no_schedules_writes_no_raft_entries() {
     let harness = Harness::start_with_cron_clock(Options::processes(true), clock.clone()).await;
     let council = harness.council.as_ref().unwrap();
     let log = harness.council_log.clone().unwrap();
-    // A few leader ticks (50 ms each) to settle whatever startup writes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = raft_writes::last_index(&log).await;
+    // Ten quiet leader ticks (50 ms each) settle whatever startup writes.
+    let before = raft_writes::settled_last_index(&log, Duration::from_millis(500)).await;
 
     for minute in 1..=5 {
         clock.set(start + minute * 60);
@@ -1375,9 +1375,9 @@ async fn a_schedule_added_after_an_idle_spell_never_fires_an_observed_minute() {
         .unwrap();
     assert_eq!(response.status(), 202);
 
-    // Idle minutes go by without a Raft write.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = raft_writes::last_index(&log).await;
+    // Idle minutes go by without a Raft write, once the stop's own writes
+    // and the run's have landed.
+    let before = raft_writes::settled_last_index(&log, Duration::from_millis(500)).await;
     for minute in 11..=15 {
         clock.set(start + minute * 60);
         tokio::time::sleep(Duration::from_millis(200)).await;

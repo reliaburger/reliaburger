@@ -567,7 +567,9 @@ async fn leased_token_creation_requires_the_exact_authenticated_owner() {
 async fn leased_token_is_atomically_owned_expiry_bounded_and_reaped_without_a_client() {
     use reliaburger::testkit::lease::spawn_cluster_lease_reaper;
     let (council, router) = api().await;
-    let lease = lease(&council, Duration::from_secs(2)).await;
+    // Long enough that a busy host still creates the token before the
+    // lease runs out, short enough to wait out (#2955).
+    let lease = lease(&council, Duration::from_secs(5)).await;
     let response = create_leased(
         router,
         Some(owner()),
@@ -588,7 +590,8 @@ async fn leased_token_is_atomically_owned_expiry_bounded_and_reaped_without_a_cl
     );
     let shutdown = tokio_util::sync::CancellationToken::new();
     let reaper = spawn_cluster_lease_reaper(council.clone(), shutdown.clone());
-    tokio::time::timeout(Duration::from_secs(6), async {
+    // A hang guard: an unreaped lease stays forever.
+    tokio::time::timeout(Duration::from_secs(45), async {
         while council
             .desired_state()
             .await

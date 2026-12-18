@@ -7,6 +7,7 @@
 //! `std::thread`, so it sees the stall while the worker is still stuck, and
 //! must write exactly one snapshot naming that thread.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,10 +23,15 @@ fn a_blocked_worker_gets_exactly_one_snapshot_naming_its_thread() {
     let heartbeat = Arc::new(LoopHeartbeat::new());
     let blocks = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink_blocks = Arc::clone(&blocks);
+    let snapshotted = Arc::new(AtomicBool::new(false));
+    let sink_snapshotted = Arc::clone(&snapshotted);
     let watchdog = LoopWatchdog::spawn(
         Arc::clone(&heartbeat),
         WatchdogSettings::with_threshold(Duration::from_millis(750)),
-        move |block| sink_blocks.lock().unwrap().push(block.to_string()),
+        move |block| {
+            sink_blocks.lock().unwrap().push(block.to_string());
+            sink_snapshotted.store(true, Ordering::SeqCst);
+        },
     )
     .unwrap();
 
@@ -36,11 +42,20 @@ fn a_blocked_worker_gets_exactly_one_snapshot_naming_its_thread() {
         .build()
         .unwrap();
     let turn_heartbeat = Arc::clone(&heartbeat);
+    let worker_snapshotted = Arc::clone(&snapshotted);
     runtime.block_on(async move {
         tokio::spawn(async move {
             turn_heartbeat.begin(LoopBranch::FollowUp, Some("consumer_sync/journal"));
-            // Deliberately blocks the worker, as the bug under hunt does.
-            std::thread::sleep(Duration::from_millis(1_500));
+            // Deliberately blocks the worker, as the bug under hunt does,
+            // until the watchdog has taken its snapshot: a fixed block could
+            // end before a starved watchdog looked (#2955). It sleeps in
+            // short steps, so the snapshot finds it in `nanosleep`, and the
+            // 60 s only catches a watchdog that never looks.
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !worker_snapshotted.load(Ordering::SeqCst) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             turn_heartbeat.finish();
         })
         .await

@@ -1077,10 +1077,12 @@ async fn assert_cluster_prerequisite_gate(exit_code: i32, overlap: bool) {
         [&reliaburger::meat::AppId::new("api", "default")]
         .image
         .clone();
+    // The refusal is the verdict; the bound only catches a hang, since an
+    // apply over HTTP and Raft can take seconds on a busy host (#2955).
     let overlapping_result = if overlap {
         Some(
             tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(30),
                 harness
                     .client
                     .apply(&Config::parse("[app.api]\nimage='competing'\n").unwrap()),
@@ -1394,11 +1396,13 @@ async fn assert_handover_keeps_an_uncertain_prerequisite_claim(mode: &str) {
     // A conservative hook's lost holder is an unknown outcome, so the same
     // operation first stays pending and then reports that outcome (#774).
     // Wait well past the silence so "same" checks the settled answer instead
-    // of racing it; a conflicting claim must still refuse promptly.
+    // of racing it. A conflicting claim refuses whether or not the silence
+    // has run out, so its bound only catches a hang: an apply over HTTP and
+    // Raft can take seconds on a busy host (#2955).
     let window = if mode == "same" {
-        Duration::from_secs(15)
+        Duration::from_secs(45)
     } else {
-        Duration::from_secs(3)
+        Duration::from_secs(30)
     };
     let retry = tokio::time::timeout(window, new_leader.client.apply(&config)).await;
     // Release before assertions so even unchanged production's erroneous

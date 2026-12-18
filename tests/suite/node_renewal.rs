@@ -992,7 +992,8 @@ impl WorkerFixture {
 }
 
 async fn wait_for_condition(mut condition: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    // A hang guard: a busy host only slows the worker (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1097,11 +1098,14 @@ async fn worker_renews_a_short_override_leaf_at_its_midpoint() {
     let mut fixture =
         WorkerFixture::with_leader_lifetime(&hierarchy, false, Some(override_lifetime)).await;
     // Exactly the window a 600 s override signs (600 s plus the 300 s
-    // backdate), issued long enough ago that its midpoint is 8 s away.
+    // backdate), issued long enough ago that its midpoint is 15 s away:
+    // room for a coverage build on a busy host to finish the setup below
+    // before it (#2955). X.509 keeps whole seconds, so the leaf's validity
+    // can't run on a test clock.
     fixture
         .live
         .replace(
-            windowed_identity(&hierarchy, 20, -442, 458),
+            windowed_identity(&hierarchy, 20, -435, 465),
             &reliaburger::sesame::trust::TrustSet::from_state(
                 &*fixture.council.security_state().await,
             )
@@ -1111,7 +1115,7 @@ async fn worker_renews_a_short_override_leaf_at_its_midpoint() {
         .unwrap();
     let monitor = fixture.start_with_ceiling(Some(override_lifetime));
     // The midpoint the worker computes, from the leaf as signed: X.509
-    // keeps whole seconds, so it isn't exactly 8 s after the call above.
+    // keeps whole seconds, so it isn't exactly 15 s after the call above.
     let installed = fixture.live.snapshot();
     let midpoint = installed.not_before
         + installed

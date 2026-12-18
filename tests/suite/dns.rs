@@ -49,14 +49,42 @@ impl DnsHarness {
         .await
     }
 
+    /// Start a responder that tries `upstreams` in order and gives each
+    /// `upstream_timeout` to answer.
+    async fn start_with_upstream_timeout(
+        upstreams: Vec<std::net::SocketAddr>,
+        upstream_timeout: Duration,
+    ) -> Self {
+        Self::serve_config_with_timeout(
+            DnsConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                upstreams,
+                ..DnsConfig::default()
+            },
+            ServiceMap::new(),
+            upstream_timeout,
+        )
+        .await
+    }
+
     /// Serve `config` with a short upstream timeout and loopback clients
     /// bound to the default namespace.
-    async fn serve_config(mut config: DnsConfig, map: ServiceMap) -> Self {
+    async fn serve_config(config: DnsConfig, map: ServiceMap) -> Self {
+        Self::serve_config_with_timeout(config, map, Duration::from_millis(400)).await
+    }
+
+    /// Serve `config` with `upstream_timeout` and loopback clients bound to
+    /// the default namespace.
+    async fn serve_config_with_timeout(
+        mut config: DnsConfig,
+        map: ServiceMap,
+        upstream_timeout: Duration,
+    ) -> Self {
         let (map_tx, map_rx) = watch::channel(map);
         let (fault_tx, fault_rx) = watch::channel(DnsFaultState::default());
         let shutdown = CancellationToken::new();
 
-        config.upstream_timeout = Duration::from_millis(400);
+        config.upstream_timeout = upstream_timeout;
         config.source_namespaces = watch::channel(DnsSourceNamespaces::from_bindings([(
             "127.0.0.1".parse().unwrap(),
             "default".into(),
@@ -352,17 +380,29 @@ async fn a_dead_upstream_is_skipped_on_the_next_lookup() {
         .await
         .expect("the second resolver should have answered");
     assert_eq!(rcode(&first), 0);
+    // The silent resolver got the first query. Read it off, so the check
+    // below sees only what the second lookup sent.
+    let mut buf = [0u8; 1500];
+    let mut asked_first = 0;
+    while silent.try_recv_from(&mut buf).is_ok() {
+        asked_first += 1;
+    }
+    assert!(
+        asked_first > 0,
+        "the first lookup never asked the dead resolver"
+    );
 
-    let started = std::time::Instant::now();
+    // Whether the dead resolver was asked again is what counts, not how
+    // long the answer took, which a busy host stretches (#2955). Had it been
+    // asked first, its datagram would have arrived before the live answer.
     let second = harness
         .query(&build_query("example.org", QTYPE_A))
         .await
         .expect("the live resolver should have answered");
-    let took = started.elapsed();
     assert_eq!(rcode(&second), 0);
     assert!(
-        took < Duration::from_millis(200),
-        "the dead resolver was asked again first: {took:?}"
+        silent.try_recv_from(&mut buf).is_err(),
+        "the dead resolver was asked again"
     );
     drop(silent);
 }
@@ -395,13 +435,18 @@ async fn first_answer(client: &UdpSocket, wait: Duration) -> Option<Vec<u8>> {
 #[tokio::test]
 async fn one_source_gets_servfail_past_its_share_of_forward_slots() {
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let harness =
-        DnsHarness::start_with_upstreams(vec![silent.local_addr().unwrap()], ServiceMap::new())
-            .await;
+    // The forwarded queries' own SERVFAILs come only after the upstream
+    // timeout, far past the wait below, so the first answer can only be the
+    // immediate refusal, however slowly a busy host sends it (#2955).
+    let harness = DnsHarness::start_with_upstream_timeout(
+        vec![silent.local_addr().unwrap()],
+        Duration::from_secs(60),
+    )
+    .await;
     let noisy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     send_distinct_queries(&noisy, harness.addr, 17).await;
 
-    let answer = first_answer(&noisy, Duration::from_millis(200))
+    let answer = first_answer(&noisy, Duration::from_secs(20))
         .await
         .expect("the query past this source's share should fail at once");
     assert_eq!(rcode(&answer), 2, "SERVFAIL");
