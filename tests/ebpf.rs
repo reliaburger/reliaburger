@@ -861,8 +861,10 @@ async fn agent_deploy_populates_backend_map() {
     // Let the instance reach Running and register its backend.
     let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
     let bpf = BpfServiceMap::new();
+    // A hang guard, not a budget: deploy, health and publish take about a
+    // second, but a busy host can stretch them many times over (#2955).
     let populated = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut ok = false;
         while tokio::time::Instant::now() < deadline {
             let has_backend = {
@@ -1182,7 +1184,10 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
     let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
     let bpf = BpfServiceMap::new();
     // Wait for the backend to register so the VIP resolves to a real entry.
-    for _ in 0..25 {
+    // Without one, the control below proves nothing, so a wait that runs out
+    // fails here rather than carrying on with half a setup (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
         let has = {
             let mut e = ebpf.lock().await;
             bpf.read_backends(&mut e, vip, service_port)
@@ -1192,6 +1197,10 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
         if has {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the agent never mirrored the faulty app's backend into backend_map"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
@@ -3200,7 +3209,7 @@ async fn dns_responder_resolves_internal_name() {
 
     // Use a high port to avoid needing root for port 53
     let config = reliaburger::onion::dns::DnsConfig {
-        listen_addr: "127.0.0.1:15353".parse().unwrap(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
         upstreams: vec!["192.0.2.1:53".parse().unwrap()],
         upstream_timeout: Duration::from_secs(2),
         source_namespaces: tokio::sync::watch::channel(
@@ -3215,23 +3224,25 @@ async fn dns_responder_resolves_internal_name() {
 
     let (_fault_tx, fault_rx) =
         tokio::sync::watch::channel(reliaburger::onion::dns::DnsFaultState::default());
+    // Bind before spawning, so the socket is listening before the query goes
+    // out, however long the spawned task takes to be scheduled (#2955).
+    let responder = reliaburger::onion::dns::BoundDnsResponder::bind(config)
+        .await
+        .unwrap();
+    let address = responder.local_addr().unwrap();
     let shutdown_clone = shutdown.clone();
     tokio::spawn(async move {
-        let _ =
-            reliaburger::onion::dns::run_dns_responder(config, map_rx, fault_rx, shutdown_clone)
-                .await;
+        responder.run(map_rx, fault_rx, shutdown_clone).await;
     });
-
-    // Give the responder a moment to bind
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Send a DNS query for redis.internal
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let query = build_dns_query("redis.internal");
-    socket.send_to(&query, "127.0.0.1:15353").await.unwrap();
+    socket.send_to(&query, address).await.unwrap();
 
+    // A hang guard: the answer comes from the service map, with no upstream.
     let mut buf = [0u8; 512];
-    let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+    let (len, _) = tokio::time::timeout(Duration::from_secs(30), socket.recv_from(&mut buf))
         .await
         .expect("DNS response timed out")
         .expect("recv failed");
@@ -3264,7 +3275,7 @@ async fn dns_responder_non_internal_times_out() {
     // even for TEST-NET addresses, so an external address cannot prove timeout.
     let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let config = reliaburger::onion::dns::DnsConfig {
-        listen_addr: "127.0.0.1:15354".parse().unwrap(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
         upstreams: vec![upstream.local_addr().unwrap()],
         upstream_timeout: Duration::from_millis(500),
         source_namespaces: tokio::sync::watch::channel(
@@ -3279,21 +3290,25 @@ async fn dns_responder_non_internal_times_out() {
 
     let (_fault_tx, fault_rx) =
         tokio::sync::watch::channel(reliaburger::onion::dns::DnsFaultState::default());
+    // Bind before spawning, so the socket is listening before the query goes
+    // out, however long the spawned task takes to be scheduled (#2955).
+    let responder = reliaburger::onion::dns::BoundDnsResponder::bind(config)
+        .await
+        .unwrap();
+    let address = responder.local_addr().unwrap();
     let shutdown_clone = shutdown.clone();
     tokio::spawn(async move {
-        let _ =
-            reliaburger::onion::dns::run_dns_responder(config, map_rx, fault_rx, shutdown_clone)
-                .await;
+        responder.run(map_rx, fault_rx, shutdown_clone).await;
     });
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let query = build_dns_query("example.com");
-    socket.send_to(&query, "127.0.0.1:15354").await.unwrap();
+    socket.send_to(&query, address).await.unwrap();
 
+    // The SERVFAIL comes once the 500 ms upstream timeout runs out. Silence
+    // lasts for ever, so a hang guard far past that still tells them apart.
     let mut buf = [0u8; 512];
-    let (len, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+    let (len, _) = tokio::time::timeout(Duration::from_secs(30), socket.recv_from(&mut buf))
         .await
         .expect("expected a SERVFAIL response, not silence")
         .expect("recv failed");
@@ -3839,7 +3854,9 @@ async fn live_egress_hook_loss_stops_protected_workload() {
             .can_enforce_allowlist()
     );
     ebpf.lock().await.detach().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    // A hang guard: the agent notices on its next sync tick, which a busy
+    // host can delay well past a few ticks' worth of seconds (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if grill
                 .calls()
@@ -6135,7 +6152,9 @@ async fn source_namespace_loss_fences_a_live_workload() {
     let path = reliaburger::grill::cgroup::cgroup_path("default", name, 0);
     let cgroup = egress::cgroup_id_of_path(&path).unwrap();
     firewall::delete_cgroup_namespace_entry(&mut fixture.ebpf.lock().await.bpf, cgroup).unwrap();
-    let stopped = tokio::time::timeout(Duration::from_secs(4), async {
+    // A hang guard: the agent fences on its next sync tick, which a busy
+    // host can delay well past a few ticks' worth of seconds (#2955).
+    let stopped = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if reliaburger::grill::Grill::state(&fixture.grill, &id)
                 .await
@@ -7129,7 +7148,9 @@ async fn refused_backend_publication_cannot_report_a_completed_deployment() {
         .send(AgentCommand::Deploy { config, events })
         .await
         .unwrap();
-    let observation = tokio::time::timeout(Duration::from_secs(5), async {
+    // A hang guard on the whole deploy's event stream: the refusal comes in
+    // about a second, but a busy host can stretch that (#2955).
+    let observation = tokio::time::timeout(Duration::from_secs(60), async {
         let mut completed = false;
         let mut failed = false;
         while let Some(event) = results.recv().await {

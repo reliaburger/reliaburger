@@ -1322,9 +1322,16 @@ mod tests {
 
             let begun = std::time::Instant::now();
             grill.stop(&id).await.map_err(|e| e.to_string())?;
-            let signalled = begun.elapsed();
-            if signalled > std::time::Duration::from_secs(3) {
-                return Err(format!("stop waited {signalled:?}: it must only signal"));
+            // The trap takes 10 s to finish, and `container stop` would kill
+            // it at 5 s. So a stop that only signalled returns with the
+            // workload still running; one that waited returns with it gone,
+            // killed or finished. That's the check, not how long the stop
+            // took, which a busy host stretches (#2955).
+            if grill.state(&id).await.ok() == Some(ContainerState::Stopped) {
+                return Err(format!(
+                    "stop waited {:?}, until the workload had gone: it must only signal",
+                    begun.elapsed()
+                ));
             }
             // Bun's side of a 30 s grace: wait for the exit, then look.
             let deadline = begun + std::time::Duration::from_secs(30);

@@ -4485,6 +4485,11 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         .clear_fault(summary.id, Some(&target.name), true)
         .await
         .unwrap();
+    // The kill on the leader has to outlast the election, the new leader's
+    // inheritance and the refusal check below, since its expiry frees the
+    // capacity those check. At 12 s a busy host's election and checks
+    // could run past it (#2955); its expiry is still what ends the test.
+    const LEADER_KILL: Duration = Duration::from_secs(45);
     let (old_leader, sender) = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let leader = nodes[wait_for_fault_admission_views(&nodes).await];
@@ -4495,7 +4500,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
                 .unwrap();
             match sender
                 .client
-                .inject_fault(&request(leader, Duration::from_secs(12)))
+                .inject_fault(&request(leader, LEADER_KILL))
                 .await
             {
                 Ok(_) => break (leader, sender),
@@ -4512,7 +4517,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
     .await
     .expect("leader fault admission did not converge");
     let mut inherited = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline {
         for node in nodes.iter().filter(|node| node.name != old_leader.name) {
             if *node.thinks_leader.borrow() {
@@ -4550,7 +4555,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         "leader change must not free fault capacity"
     );
     assert!(sender.client.list_faults().await.unwrap().is_empty());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let deadline = tokio::time::Instant::now() + LEADER_KILL + Duration::from_secs(40);
     loop {
         let current = nodes
             .iter()

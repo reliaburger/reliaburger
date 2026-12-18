@@ -168,6 +168,18 @@ pub fn fast_council_config() -> CouncilConfig {
     }
 }
 
+/// Raft timings for a test that asserts no election happens. A heartbeat
+/// starved for a few hundred milliseconds on a busy or instrumented host
+/// ends a sub-second election timeout, and the election it starts is
+/// legitimate; one to two seconds leaves room for that (#2801, #2955).
+pub fn stable_council_config() -> CouncilConfig {
+    CouncilConfig {
+        election_timeout_min_ms: 1000,
+        election_timeout_max_ms: 2000,
+        ..fast_council_config()
+    }
+}
+
 /// Sub-second hysteresis so the acceptance tests finish in seconds.
 pub fn heal_reconciler_config() -> CouncilReconcilerConfig {
     CouncilReconcilerConfig {

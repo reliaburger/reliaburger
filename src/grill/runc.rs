@@ -2601,6 +2601,21 @@ mod tests {
                 .find(|m| m.key.name.as_str() == "process_cpu_percent")
                 .map(|m| m.value)
         };
+        // The kernel's own count of the cgroup's CPU time, read around the
+        // collector's window: what the spinner really got. A spinning shell
+        // gets a core on a quiet host and only its share on a busy one, so
+        // a fixed "over 50%" failed there whatever the collector read
+        // (#2955). The reading has to match the kernel's instead.
+        let used = || -> (std::time::Instant, u64) {
+            let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap();
+            let usage = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("usage_usec "))
+                .and_then(|value| value.trim().parse().ok())
+                .expect("cpu.stat has usage_usec");
+            (std::time::Instant::now(), usage)
+        };
+        let first = used();
         collector.refresh();
         collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2608,13 +2623,24 @@ mod tests {
         let by_cgroup =
             cpu(&collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups));
         let by_pid = cpu(&collector.collect_process_metrics(pid, "default/spinner"));
+        let last = used();
 
         grill.kill(&id).await.unwrap();
         let _ = std::fs::remove_dir("/sys/fs/cgroup/reliaburger-test");
 
-        // One spinning shell is about one core, 100%; the launcher about 0.
+        let window = last.0.duration_since(first.0).as_micros() as f64;
+        let spun = (last.1 - first.1) as f64 / window * 100.0;
+        // Even a crowded host gives a spinner some of a core; this only
+        // makes sure there was a spin to see.
+        assert!(spun > 5.0, "the spinner got only {spun}% of a core");
+        // The kernel's window is a little wider than the collector's, so
+        // half of it is the floor. Reading the launcher, as #2722 did, saw
+        // about none of it.
         let by_cgroup = by_cgroup.expect("the cgroup gave a CPU reading");
-        assert!(by_cgroup > 50.0, "the container read as {by_cgroup}% busy");
+        assert!(
+            by_cgroup > spun / 2.0,
+            "the container read as {by_cgroup}% busy while it used {spun}% of a core"
+        );
         let by_pid = by_pid.expect("the launcher is a live process");
         assert!(by_pid < 20.0, "the launcher itself read as {by_pid}% busy");
     }

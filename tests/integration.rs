@@ -50,8 +50,10 @@ async fn health_check_healthy_app_transitions_to_running() {
     let config = TestHarness::config_for_test_app(test_app.port());
     harness.client.apply(&config).await.unwrap();
 
+    // A hang guard: the first probe passes about a second after the start,
+    // but a busy or instrumented host can stretch that (#2955).
     let status = harness
-        .wait_for_instance("testapp", Duration::from_secs(6), |status| {
+        .wait_for_instance("testapp", Duration::from_secs(30), |status| {
             status.is_ready()
         })
         .await;
