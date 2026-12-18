@@ -11326,6 +11326,23 @@ opens a day out. A relayed leader hint a second short of its 60 s expiry
 now has thirty seconds to spare. And a 600 ms stalled read that a timer
 had to beat by half became a 3 s read that the timer only has to beat.
 
+The second half of the tier went the same way, with a few new twists.
+Twenty-odd copies of "wait for the council to elect" now share one
+`ELECTION_HANG_GUARD`, and the single-voter ones call
+`council::wait_until_leading`, the unit-test twin of the suite's helper.
+Two tests had a timer standing in for an event. One healed a network
+partition 300 ms after it started, hoping the lease write landed inside
+that window; it now heals when the leader has the lease. The other swept
+a drain thirty times, 10 ms apart, and called it stuck if nothing
+finished, when the stuck drain only finishes at its 600 ms deadline. The
+deadline is now 3 s and the sweep runs until a second before it. The disk
+wipe's guard, which ignores a "y" typed within 300 ms of the question,
+now runs on paused time: the operator's clock only moves when nothing is
+runnable, so a busy host can't make an early answer look late. And a
+Python test that read the wall clock twice now fixes the checker's
+clock with `unittest.mock`, so it can assert the exact `--since` it
+expects.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone
