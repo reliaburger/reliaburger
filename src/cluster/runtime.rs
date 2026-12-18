@@ -92,6 +92,8 @@ pub struct ClusterRuntime {
     /// kept current by the runtime. A seatless node's security-view fetch
     /// asks only its voters (#2406).
     pub expected_council: crate::council::admission::ExpectedCouncil,
+    /// The council's clean stop, which Bun waits for before it exits (#3017).
+    pub council_stop: CouncilStop,
 }
 
 /// Configuration for starting the cluster runtime, derived from node config.
@@ -487,19 +489,8 @@ pub async fn start(
     .with_recovery_fence(fence.clone());
     let council = Arc::new(council);
     node.set_recovery_fence_watch(fence.subscribe());
-    let shutdown_council = Arc::clone(&council);
-    let council_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        council_shutdown.cancelled().await;
-        if let Err(error) = shutdown_council.shutdown().await {
-            crate::diag!("cluster: council shutdown failed: {error}");
-        }
-        // The committed pointer rides on the next append (#2437); a clean
-        // stop writes the last one, so recovery replays every committed write.
-        if let Err(error) = committed_flusher.flush().await {
-            crate::diag!("cluster: could not write the committed pointer: {error}");
-        }
-    });
+    let council_stop =
+        spawn_council_stop(Arc::clone(&council), committed_flusher, shutdown.clone());
 
     // On restart (no configured seeds, but a populated durable store), seed
     // gossip from the RESTORED Raft membership. A restarted seeds-empty node
@@ -852,8 +843,62 @@ pub async fn start(
             gossip_stats,
             backup_rx,
             expected_council,
+            council_stop,
         },
     ))
+}
+
+/// The council's clean stop, which starts when the node's shutdown token is
+/// cancelled: Raft shuts down, and then the committed pointer is written.
+///
+/// Bun waits for it before it returns from its agent (#3017). Its runtime's
+/// teardown is bounded, and a pointer write cut off there is a crash as far
+/// as `relish council recover` can tell: it replays one batch short.
+pub struct CouncilStop(Option<tokio::task::JoinHandle<()>>);
+
+impl CouncilStop {
+    /// Wait up to `patience` for the council to stop and its committed
+    /// pointer to reach disk. `false` means it didn't finish in time; the
+    /// stop goes on, and a later wait can still see it finish.
+    pub async fn wait(&mut self, patience: Duration) -> bool {
+        // Awaiting a `JoinHandle` through `&mut` leaves it here when the
+        // timeout wins. Once it has finished it's taken, because a finished
+        // handle mustn't be polled again.
+        let Some(stop) = &mut self.0 else {
+            return true;
+        };
+        if tokio::time::timeout(patience, stop).await.is_err() {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+
+/// Stop `council` once `shutdown` is cancelled, then write its waiting
+/// committed pointer.
+///
+/// The Raft log store's handles live in openraft's core and replication
+/// tasks, so `shutdown` is what lets go of them; the store's `Drop` would
+/// write the pointer too, but only when the last of those tasks is dropped,
+/// which can be during the runtime's teardown. The flush writes it here.
+fn spawn_council_stop(
+    council: Arc<CouncilNode>,
+    committed_flusher: crate::council::durable_log::CommittedFlusher,
+    shutdown: CancellationToken,
+) -> CouncilStop {
+    CouncilStop(Some(tokio::spawn(async move {
+        shutdown.cancelled().await;
+        if let Err(error) = council.shutdown().await {
+            crate::diag!("cluster: council shutdown failed: {error}");
+        }
+        drop(council);
+        // The committed pointer rides on the next append (#2437); a clean
+        // stop writes the last one, so recovery replays every committed write.
+        if let Err(error) = committed_flusher.flush().await {
+            crate::diag!("cluster: could not write the committed pointer: {error}");
+        }
+    })))
 }
 
 /// Spawn a long-lived subsystem task and log loudly if it exits while the
@@ -2098,6 +2143,76 @@ mod tests {
             Some(crate::council::CouncilSize::APPLIANCE)
         );
         council.shutdown().await.unwrap();
+    }
+
+    /// #3017: Bun's runtime teardown is bounded, and on a slow eMMC a
+    /// pointer write takes seconds. Waiting for the council's stop must
+    /// leave the newest committed pointer on disk, before that teardown
+    /// can cut anything off.
+    #[test]
+    fn a_waited_council_stop_leaves_the_committed_pointer_on_disk_when_writes_are_slow() {
+        use crate::council::durable_log::DurableLogStore;
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        use openraft::storage::RaftLogStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.redb");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (applied, finished) = runtime.block_on(async {
+            let store = DurableLogStore::open(&path).unwrap();
+            let flusher = store.committed_flusher();
+            let router = InMemoryRaftRouter::new();
+            let council = CouncilNode::new(
+                1,
+                CouncilConfig::default(),
+                InMemoryRaftNetworkFactory::new(1, router.clone()),
+                store.clone(),
+                CouncilStateMachine::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            router.register(1, &council).await;
+            let members = BTreeMap::from([(1, info("bootstrap", 9444))]);
+            initialise_bootstrap(&council, members, None, None)
+                .await
+                .unwrap();
+            council
+                .write(crate::council::types::RaftRequest::Noop)
+                .await
+                .unwrap();
+            let applied = council.metrics().borrow().last_applied;
+            // Slow from here on: the stop's own pointer write is what's timed.
+            store.slow_pointer_writes(Duration::from_secs(2));
+            drop(store);
+            let shutdown = CancellationToken::new();
+            let mut stop = spawn_council_stop(Arc::new(council), flusher, shutdown.clone());
+            shutdown.cancel();
+            let finished = stop.wait(Duration::from_secs(30)).await;
+            (applied, finished)
+        });
+        assert!(finished, "the council's stop did not finish in time");
+        // What Bun's main does next: a bounded teardown, which leaves a
+        // write still in flight unfinished.
+        runtime.shutdown_timeout(Duration::from_millis(100));
+
+        let mut reopened = DurableLogStore::open(&path)
+            .expect("the log store is closed once the council's stop is done");
+        let (on_disk, last) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let on_disk = reopened.read_committed().await.unwrap();
+                let last = reopened.get_log_state().await.unwrap().last_log_id;
+                (on_disk, last)
+            });
+        // A lone voter commits every entry it appends, so the newest pointer
+        // names the log's last entry, at or past the write that was applied.
+        assert!(on_disk >= applied, "{on_disk:?} is behind {applied:?}");
+        assert_eq!(on_disk, last, "the newest committed pointer is on disk");
     }
 
     async fn bootstrapped_council(

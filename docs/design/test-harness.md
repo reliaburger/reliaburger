@@ -641,7 +641,11 @@ the gap:
   `slow-timeout`. So `make test` ends with
   [`scripts/ci/leftover_processes.py`](../../scripts/ci/leftover_processes.py): any
   process still running a binary from the run's target directory that started during the
-  run is named, stopped and fails the target. Each agent has its own target directory, so
-  the check never touches another run's processes. A workload that isn't one of our
+  run, and whose command line names the run's own `TMPDIR` (which `make test` sets to a
+  fresh `/tmp/rbt.XXXXXX`), is named, stopped and fails the target. A process from the same
+  target directory that doesn't name it, a hand-started `target/debug/bun` or a concurrent
+  `make test-cluster` in the same checkout, is only reported. Descent from nextest would
+  prove a process the run's too, but by the time the check runs nextest has exited and a
+  leftover's parent is PID 1. A workload that isn't one of our
   binaries, a `/bin/sh` loop say, isn't attributed, but its owner is, and stopping the
   owner stops it.

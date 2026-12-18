@@ -1,6 +1,8 @@
 """leftover_processes.py finds the test run's own processes that outlived it (#3017)."""
 from pathlib import Path
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -74,33 +76,96 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.select([shell]), [])
 
 
+class AttributionTests(unittest.TestCase):
+    RUN = "/tmp/rbt.abc123"
+
+    def attribute(self, found):
+        return leftover_processes.attribute(found, [self.RUN])
+
+    def test_an_owner_under_the_run_tmpdir_is_the_runs(self):
+        owner = (7, 1, 60, f"{UNDER}/debug/bun __process-owner --directory {self.RUN}/.tmpX/data")
+        self.assertEqual(self.attribute([owner]), ([owner], []))
+
+    def test_a_bun_whose_config_is_under_the_run_tmpdir_is_the_runs(self):
+        bun = (8, 1, 60, f"{UNDER}/debug/bun --config {self.RUN}/.tmpY/node.toml")
+        self.assertEqual(self.attribute([bun]), ([bun], []))
+
+    def test_a_hand_started_bun_is_not_the_runs(self):
+        bun = (9, 1, 60, f"{UNDER}/debug/bun --config examples/node/process-runtime.toml")
+        self.assertEqual(self.attribute([bun]), ([], [bun]))
+
+    def test_another_runs_tmpdir_is_not_this_runs(self):
+        other = (10, 1, 60, f"{UNDER}/debug/bun --config {self.RUN}9/.tmpZ/node.toml")
+        self.assertEqual(self.attribute([other]), ([], [other]))
+
+    def test_with_no_run_tmpdir_nothing_is_the_runs(self):
+        owner = (11, 1, 60, f"{UNDER}/debug/bun __process-owner --directory {self.RUN}/x")
+        self.assertEqual(leftover_processes.attribute([owner], []), ([], [owner]))
+
+
 class EndToEndTests(unittest.TestCase):
-    def run_check(self, since, under):
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), "--since", str(since), "--under", str(under),
-             "--grace", "1"],
-            capture_output=True, text=True, timeout=60,
-        )
+    def run_check(self, since, under, run_tmpdir=None):
+        command = [sys.executable, str(SCRIPT), "--since", str(since), "--under", str(under),
+                   "--grace", "1"]
+        if run_tmpdir is not None:
+            command += ["--run-tmpdir", str(run_tmpdir)]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+    @staticmethod
+    def stop_group(process):
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
     def test_a_leftover_from_the_run_is_named_stopped_and_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "target"
             (target / "debug").mkdir(parents=True)
-            # A link to `sleep` stands in for a leaked test app. A copy
-            # would wait for macOS to assess a new binary first.
+            run_tmpdir = Path(directory) / "run-tmp"
+            run_tmpdir.mkdir()
+            # A link to `sh` stands in for a leaked test app whose command
+            # line names the run's TMPDIR, as a test Bun's config does. A
+            # copy would wait for macOS to assess a new binary first. The
+            # `; :` keeps the shell from exec'ing `sleep` in its place.
             binary = target / "debug" / "testapp"
-            binary.symlink_to(shutil.which("sleep"))
+            binary.symlink_to(shutil.which("sh"))
             since = int(time.time())
-            leaked = subprocess.Popen([str(binary), "300"], start_new_session=True)
+            leaked = subprocess.Popen(
+                [str(binary), "-c", "sleep 300; :", f"{run_tmpdir}/node.toml"],
+                start_new_session=True,
+            )
             try:
-                result = self.run_check(since, target)
+                result = self.run_check(since, target, run_tmpdir)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(f"pid {leaked.pid} ", result.stderr)
                 self.assertIsNotNone(leaked.wait(timeout=10), "the leftover was not stopped")
             finally:
-                if leaked.poll() is None:
-                    leaked.kill()
-                    leaked.wait()
+                self.stop_group(leaked)
+
+    def test_a_hand_started_bun_from_the_same_target_dir_is_reported_not_killed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            (target / "debug").mkdir(parents=True)
+            run_tmpdir = Path(directory) / "run-tmp"
+            run_tmpdir.mkdir()
+            # A developer's own `target/debug/bun`, started while the run
+            # was going: same target directory, but nothing of the run's.
+            binary = target / "debug" / "bun"
+            binary.symlink_to(shutil.which("sleep"))
+            since = int(time.time())
+            mine = subprocess.Popen([str(binary), "300"], start_new_session=True)
+            try:
+                result = self.run_check(since, target, run_tmpdir)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"pid {mine.pid} ", result.stderr)
+                self.assertIn("left running", result.stderr)
+                self.assertIsNone(mine.poll(), "the developer's own bun was stopped")
+            finally:
+                self.stop_group(mine)
 
     def test_a_clean_run_passes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,13 +173,15 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
 
-    def test_the_start_can_come_from_a_file(self):
+    def test_the_start_and_the_run_tmpdir_can_come_from_files(self):
         with tempfile.TemporaryDirectory() as directory:
             started = Path(directory) / "test-run-started"
             started.write_text(f"{int(time.time())}\n")
+            run_tmpdir = Path(directory) / "test-run-tmpdir"
+            run_tmpdir.write_text(f"{directory}/rbt.abc123\n")
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--since-file", str(started),
-                 "--under", directory, "--grace", "1"],
+                 "--under", directory, "--run-tmpdir-file", str(run_tmpdir), "--grace", "1"],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(result.returncode, 0, result.stderr)

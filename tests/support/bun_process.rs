@@ -158,6 +158,17 @@ fn keep_host_awake_while_running(pid: u32) {
 /// Dropping it also stops whatever still runs under its data directory: the
 /// process owners Bun launched, which outlive a Bun that was killed rather
 /// than stopped, and with them their workloads (#3017).
+///
+/// To restart Bun on the same data directory, drop the old handle before
+/// spawning the new one. A reassignment, `bun = BunProcess::spawn(..)`,
+/// spawns the new Bun first and drops the old handle after, so that drop's
+/// sweep finds the new Bun's owners under the shared directory and sends
+/// them SIGTERM:
+///
+/// ```ignore
+/// drop(bun);
+/// let bun = BunProcess::spawn(&config, address, clustered, log_path);
+/// ```
 pub struct BunProcess {
     pub child: Child,
     pub log_path: PathBuf,

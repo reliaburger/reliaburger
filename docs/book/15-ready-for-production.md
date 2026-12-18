@@ -15175,9 +15175,23 @@ A `Drop` can't help a test that is killed, though, and that's the case
 nextest's timeout produces. So `make test` ends with
 `scripts/ci/leftover_processes.py`. It lists every process still running a
 binary from the run's cargo target directory that started after the run
-began, gives them ten seconds to finish on their own, then names them, stops
-them and fails the target. Every agent on the host builds into a target
-directory of its own, so the check can't touch anyone else's run.
+began, and gives them ten seconds to finish on their own.
+
+Which of those may it kill? The first version killed them all, and a review
+caught the problem: "from this target directory, started during the run"
+also describes a `target/debug/bun` the developer started by hand to try
+something, or a `make test-cluster` running beside the suite in the same
+checkout. Both would have taken SIGTERM, then SIGKILL, and failed `make test`
+for good measure. The check needs proof that a process is the run's. Being a
+descendant of nextest would be proof, but it can't be seen afterwards: a
+leftover's parent died with its test, and init adopted it. So `make test`
+gives the suite a temporary directory of its own, `TMPDIR=/tmp/rbt.XXXXXX`
+(short, because an owner's Unix socket lives under it and macOS caps socket
+paths at 104 bytes). Every `tempfile` a test makes lands under it, and with it
+every test Bun's config and data directory, which Bun's and its owners'
+command lines name. The check stops, and fails on, only the processes whose
+command line names that directory. Anything else it reports and leaves
+alone.
 
 The SIGTERM that was ignored has several candidates, and we couldn't tell
 which one it was. A workload that Smoker's `pause` fault stopped with
@@ -15195,3 +15209,50 @@ would have kept a Bun that had said `shutdown complete` running for good.
 had to leave work behind. Unlike `drop`, which every type has,
 `shutdown_timeout` takes the runtime by value (`self`, not `&self`), so the
 compiler guarantees nothing touches the runtime after it.
+
+A bound on the teardown is also a bound on everything still running in it,
+and the review found one thing that mustn't be cut off. On a clean stop the
+council writes Raft's committed pointer, the mark `relish council recover`
+replays up to (#2437). That write ran in a task the cluster runtime spawned
+when shutdown was cancelled, and nothing waited for it: if it hadn't
+finished, it finished during the runtime's teardown, or, now, didn't. On a
+slow eMMC, where one fsync can take seconds, ten seconds isn't a promise.
+Nothing gets corrupted when the write is lost. The next recovery just
+replays one batch short, which is exactly the loss #2437 was written to
+prevent.
+
+So the spawned task's `JoinHandle` now comes back to Bun, wrapped in a
+`CouncilStop` on the `ClusterRuntime`, and `run_agent` waits for it before
+it returns, beside the rollup store's final flush:
+
+```rust
+pub struct CouncilStop(Option<tokio::task::JoinHandle<()>>);
+
+impl CouncilStop {
+    pub async fn wait(&mut self, patience: Duration) -> bool {
+        let Some(stop) = &mut self.0 else {
+            return true;
+        };
+        if tokio::time::timeout(patience, stop).await.is_err() {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+```
+
+`timeout` takes the future by value, and passing `stop`, a `&mut
+JoinHandle`, works because a mutable reference to a future is a future too.
+When the timeout wins, only the reference is dropped, and the task keeps
+running. The `Option` is there because polling a `JoinHandle` again after
+it has finished panics, so a finished one is taken out. The task itself
+shuts Raft down, which ends openraft's core and replication tasks, the
+holders of the log store's handles, and then writes the pointer through the
+store's `CommittedFlusher`. The test gives the store a slow pointer write (a
+`#[cfg(test)]` hook that sleeps two seconds before the commit), waits for
+the stop, then shuts the runtime down with 100 ms of patience, as `main`
+would, and reopens the log. Without the wait, the reopen fails because the
+slow write still holds the file; with it, the pointer names the log's last
+entry. The wait has a bound of its own, twenty seconds, so the ten-second
+teardown is left only with work that is genuinely wedged.

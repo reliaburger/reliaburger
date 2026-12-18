@@ -1,4 +1,4 @@
-"""Report, then stop, test processes that outlived the test run (#3017).
+"""Report test processes that outlived the test run, and stop the run's own (#3017).
 
 A test that starts `bun`, a process owner or a test app can leave it behind:
 the test is killed before its fixture's `Drop` runs (a nextest timeout, an
@@ -10,14 +10,22 @@ leaked one keeps its ports, files and CPU for days.
 
 After a run, this lists every process still running a binary from the run's
 cargo target directory (other than a build script) that started after the
-run began. Those are the run's
-own: every other agent and checkout on the host builds into a target
-directory of its own. It waits a few seconds for them to exit on their own,
-then names each one, stops it (SIGTERM, then SIGKILL) and exits 1. A process
-owner that gets SIGTERM stops its workload too.
+run began, and waits a few seconds for them to exit on their own. That alone
+doesn't make a process the run's: a developer's hand-started
+`target/debug/bun`, or a `make test-cluster` beside the run in the same
+checkout, matches it too. So only a process whose command line names the
+run's own temporary directory (`--run-tmpdir`, the `TMPDIR` `make test` gives
+nextest, which a test's Bun config, data directory and owners all live under)
+is the run's: the check names it, stops it (SIGTERM, then SIGKILL) and exits
+1. A process owner that gets SIGTERM stops its workload too. Any other match
+is reported and left running, and doesn't fail the check.
+
+Descent from nextest would be proof as well, but it can't be seen here: the
+check runs after nextest has exited, and a leftover's parent is PID 1 by then.
 
 Usage: leftover_processes.py (--since EPOCH_SECONDS | --since-file FILE)
-                             --under TARGET_DIR [--grace SECONDS]
+                             --under TARGET_DIR [--run-tmpdir DIR]...
+                             [--run-tmpdir-file FILE] [--grace SECONDS]
 """
 import argparse
 import os
@@ -98,6 +106,25 @@ def leftovers(processes, since, now, under, spare, resolve=executable):
     return found
 
 
+def names_any(command, directories):
+    """Whether `command` names a path inside one of `directories`, each
+    given as the path itself or with its links resolved."""
+    for directory in directories:
+        for spelling in {os.path.abspath(directory), os.path.realpath(directory)}:
+            if spelling.rstrip("/") + "/" in command or command.endswith(spelling):
+                return True
+    return False
+
+
+def attribute(found, run_directories):
+    """Split `found` into the run's own processes, the ones whose command
+    line names one of `run_directories`, and the rest."""
+    owned, unattributed = [], []
+    for process in found:
+        (owned if names_any(process[3], run_directories) else unattributed).append(process)
+    return owned, unattributed
+
+
 def ancestors():
     """This process and every process it descends from."""
     spare = {os.getpid()}
@@ -156,10 +183,20 @@ def main(argv=None):
                        help="a file holding --since, as `date +%%s` writes it")
     parser.add_argument("--under", type=Path, required=True,
                         help="the run's cargo target directory")
+    parser.add_argument("--run-tmpdir", type=Path, action="append", default=[],
+                        help="a directory only this run's processes name, such as its "
+                             "TMPDIR; a process naming none is reported, not stopped")
+    parser.add_argument("--run-tmpdir-file", type=Path,
+                        help="a file naming one more --run-tmpdir, as `mktemp -d` prints it")
     parser.add_argument("--grace", type=float, default=GRACE_SECONDS,
                         help="seconds the run's processes get to exit on their own")
     arguments = parser.parse_args(argv)
     under = str(arguments.under)
+    run_directories = [str(directory) for directory in arguments.run_tmpdir]
+    if arguments.run_tmpdir_file is not None:
+        named = arguments.run_tmpdir_file.read_text().strip()
+        if named:
+            run_directories.append(named)
     if arguments.since_file is not None:
         arguments.since = int(arguments.since_file.read_text().strip())
     spare = ancestors()
@@ -170,13 +207,20 @@ def main(argv=None):
         if not found or time.monotonic() >= deadline:
             break
         time.sleep(0.5)
-    if not found:
+    owned, unattributed = attribute(found, run_directories)
+    if unattributed:
+        print(f"leftover_processes: {len(unattributed)} process(es) from this target "
+              "directory started during the run but name none of its temporary "
+              "directories, so they may be yours; left running (#3017):", file=sys.stderr)
+        for pid, ppid, elapsed, command in unattributed:
+            print(f"  pid {pid} ppid {ppid} up {elapsed}s: {command}", file=sys.stderr)
+    if not owned:
         return 0
-    print(f"leftover_processes: {len(found)} process(es) from this test run outlived it "
+    print(f"leftover_processes: {len(owned)} process(es) from this test run outlived it "
           "(#3017); stopping them:", file=sys.stderr)
-    for pid, ppid, elapsed, command in found:
+    for pid, ppid, elapsed, command in owned:
         print(f"  pid {pid} ppid {ppid} up {elapsed}s: {command}", file=sys.stderr)
-    stop([pid for pid, _, _, _ in found])
+    stop([pid for pid, _, _, _ in owned])
     return 1
 
 

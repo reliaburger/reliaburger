@@ -66,12 +66,17 @@ disclaims responsibility (`posix_spawn` with
 `responsibility_spawnattrs_setdisclaim`); the measurements are in the book's
 [Chapter 14](book/14-changing-the-tyres.md#the-deadline-was-timing-macos-not-the-candidate).
 
-After the suite, `make test` runs
+`make test` runs the suite with a `TMPDIR` of its own (`/tmp/rbt.XXXXXX`,
+short so an owner's socket path fits), and after it runs
 [`leftover_processes.py`](../scripts/ci/leftover_processes.py). Any process
 still running a binary from the run's target directory (`bun`, a process
 owner, `testapp`, `relish`) that started during the run gets ten seconds to
-exit. Then the check names it, stops it and fails the target
-([#3017](https://github.com/reliaburger/reliaburger/issues/3017)). Bun's
+exit. Then, if its command line names the run's `TMPDIR`, as a test Bun's
+config and its owners' directories do, the check names it, stops it and
+fails the target
+([#3017](https://github.com/reliaburger/reliaburger/issues/3017)). Any other
+one, such as a `target/debug/bun` you started by hand or a `make
+test-cluster` beside the run, is only reported and left running. Bun's
 process owners lead process groups of their own and write to their own files,
 so neither nextest's group kill on a timeout nor its leak check sees them. A
 fixture that starts Bun, or runs owners itself, stops what it started on
