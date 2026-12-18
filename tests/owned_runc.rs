@@ -664,7 +664,7 @@ async fn runc_owned_cancelled_preparation_keeps_its_worker_until_queued_cleanup(
     let ready = root.path().join("prepare-ready");
     let release = root.path().join("release-preparation");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = netns ] && [ \"$2\" = add ]; then\n  touch {}\n  i=0\n  while [ ! -f {} ]; do i=$((i+1)); if [ \"$i\" -gt 1000 ]; then exit 90; fi; sleep 0.02; done\nfi\nexec {} \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = -batch ]; then\n  touch {}\n  i=0\n  while [ ! -f {} ]; do i=$((i+1)); if [ \"$i\" -gt 1000 ]; then exit 90; fi; sleep 0.02; done\nfi\nexec {} \"$@\"\n",
         quote(&ready),
         quote(&release),
         quote(&real_ip)

@@ -126,7 +126,12 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
     })
     .await
     .unwrap();
+    // A prefix of the batch ran: the namespace and the veth, but not the
+    // host end's address.
     assert!(planned.namespace_path.exists());
+    let veth = Path::new("/sys/class/net").join(&planned.host_veth);
+    assert!(veth.exists());
+    assert!(!ip_output(&["-4", "address", "show", "dev", &planned.host_veth]).contains("inet"));
     child.kill().await.unwrap();
     child.wait().await.unwrap();
     let journal = journal(root.path());
@@ -151,6 +156,61 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
     assert_eq!(
         journal.inventory().await.unwrap()[0].phase,
         IntentPhase::Retired { exit_code: None }
+    );
+}
+
+/// What `ip args…` prints.
+fn ip_output(args: &[&str]) -> String {
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A batch that fails part way leaves its prefix, as a sequence of single
+/// commands that failed at the same step did (#2621). Here a link already
+/// holds the veth's name, so the batch makes the namespace and stops at the
+/// veth. Teardown deletes both by name, and nothing is left.
+#[tokio::test]
+#[ignore = "requires root and ip; mutates isolated owned namespaces; run with make test-linux"]
+async fn a_batch_that_fails_part_way_is_torn_down_like_single_commands() {
+    assert!(nix::unistd::geteuid().is_root());
+    let root = tempfile::tempdir().unwrap();
+    let id = InstanceId(format!("rbtest-partial-net-{}", std::process::id()));
+    let _namespaces = TestNamespaces::instance(&id);
+    let planned = netns::planned_container_network(&id, NODE_INDEX, CONTAINER_INDEX).unwrap();
+    ip(&["link", "add", &planned.host_veth, "type", "dummy"]);
+    let executor = create_executor(root.path(), &id).await;
+    let error = netns::setup_container_network_with_commands(
+        &executor,
+        &id,
+        NODE_INDEX,
+        CONTAINER_INDEX,
+        false,
+    )
+    .await
+    .err()
+    .expect("a taken veth name fails the setup");
+    assert!(error.to_string().contains("veth pair"), "{error}");
+    assert!(
+        planned.namespace_path.exists(),
+        "the batch's first line ran"
+    );
+    assert!(
+        !ip_output(&["-n", &format!("rb-{}", id.0), "link", "show", "eth0"]).contains("eth0"),
+        "the batch went past the line that failed"
+    );
+    let cleanup = executor.seal(Duration::from_secs(30)).await.unwrap();
+    netns::teardown_container_network_with_commands(&cleanup, &planned)
+        .await
+        .unwrap();
+    cleanup.finish(None).await.unwrap();
+    assert!(!planned.namespace_path.exists());
+    assert!(
+        !Path::new("/sys/class/net")
+            .join(&planned.host_veth)
+            .exists()
     );
 }
 
@@ -220,19 +280,22 @@ fn a_sweep_releases_the_namespace_of_a_test_that_died() {
     );
 }
 
-struct DelayedVeth {
+/// Runs the host side's `ip -batch` only part way, as a crash inside the
+/// batch leaves it (#2621): its first two lines, the namespace and the veth
+/// pair, and then, once the test releases it, the whole file.
+struct PartlyAppliedBatch {
     executor: ClaimedCommandExecutor,
     root: std::path::PathBuf,
 }
 
-impl RuntimeCommandExecutor for DelayedVeth {
+impl RuntimeCommandExecutor for PartlyAppliedBatch {
     async fn output(&self, program: &str, arguments: &[&str]) -> std::io::Result<CommandOutput> {
-        if program == "ip" && arguments.starts_with(&["link", "add"]) {
+        if program == "ip" && arguments.first() == Some(&"-batch") {
             let ready = self.root.join("ready");
             let release = self.root.join("release");
             let mut gated = vec![
                 "-c",
-                "ready=$1; release=$2; shift 2; touch \"$ready\"; attempts=0; while [ ! -f \"$release\" ]; do attempts=$((attempts+1)); [ \"$attempts\" -le 1000 ] || exit 1; sleep 0.02; done; exec ip \"$@\"",
+                "ready=$1; release=$2; file=$4; shift 2; head -n 2 \"$file\" | ip -batch - || exit 1; touch \"$ready\"; attempts=0; while [ ! -f \"$release\" ]; do attempts=$((attempts+1)); [ \"$attempts\" -le 1000 ] || exit 1; sleep 0.02; done; exec ip \"$@\"",
                 "fixture",
                 ready.to_str().unwrap(),
                 release.to_str().unwrap(),
@@ -253,7 +316,7 @@ async fn owned_network_fixture() {
     };
     let root = std::path::PathBuf::from(root);
     let id = InstanceId(std::env::var("RELIABURGER_NETWORK_ID").unwrap());
-    let executor = DelayedVeth {
+    let executor = PartlyAppliedBatch {
         executor: create_executor(&root, &id).await,
         root,
     };

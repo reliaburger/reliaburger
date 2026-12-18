@@ -8895,6 +8895,33 @@
       ]
     },
     {
+      "id": "issue-2621-legacy-oci-owned_network-a_batch_that_fails_part_way_is_torn_down_like_single_commands",
+      "issue": 2621,
+      "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",
+      "supported_paths": [
+        "Exact original ignored test identity and declared Make owner."
+      ],
+      "refused_paths": [
+        "No generic aliases or success from another test or owner."
+      ],
+      "boundaries": [
+        "Source binding only; real isolated Linux OCI execution and current receipt are required."
+      ],
+      "cases": [
+        {
+          "id": "legacy-oci-owned_network-a_batch_that_fails_part_way_is_torn_down_like_single_commands",
+          "binary": "reliaburger::owned_network",
+          "test": "a_batch_that_fails_part_way_is_torn_down_like_single_commands",
+          "requires": [
+            "oci-interruptions"
+          ],
+          "sources": [
+            "tests/owned_network.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2332-legacy-oci-owned_network-a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it",
       "issue": 2332,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",

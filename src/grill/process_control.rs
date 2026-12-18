@@ -968,7 +968,7 @@ fn create_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Flush a directory's entries to disk. Blocking I/O.
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub(in crate::grill) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     record_flush(path);
     File::open(path)?.sync_all()
@@ -989,7 +989,7 @@ fn record_flush(path: &Path) {
 
 /// How many directory flushes there have been under `root`.
 #[cfg(test)]
-fn flushes_under(root: &Path) -> usize {
+pub(in crate::grill) fn flushes_under(root: &Path) -> usize {
     FLUSHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1861,10 +1861,13 @@ mod tests {
         assert_eq!(flushes_under(root.path()), before);
     }
 
-    /// #2628: a pruned command costs the two flushes that make it leave the
-    /// inventory, not a third for deleting its garbage.
+    /// #2628: pruning flushes nothing at all. A crash that undoes a prune
+    /// only brings back a finished command, which the next prune removes
+    /// again, and the next command's publication flushes the same
+    /// directory before anything runs. On btrfs the garbage directory's
+    /// flush was a full filesystem commit, about a dozen per cold run.
     #[tokio::test]
-    async fn pruning_a_retired_command_flushes_only_its_removal_from_the_inventory() {
+    async fn pruning_retired_commands_flushes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let control =
             ProcessControl::new(root.path().join("commands"), PathBuf::from("/bin/false"));
@@ -1875,7 +1878,7 @@ mod tests {
         retired_command(&control, 3).await;
         let before = flushes_under(root.path());
         assert_eq!(control.prune_retired_commands().await.unwrap(), 2);
-        assert_eq!(flushes_under(root.path()) - before, 2 * 2);
+        assert_eq!(flushes_under(root.path()), before);
         assert!(control.inventory().await.unwrap().is_empty());
         let garbage = root.path().join("retired-commands");
         assert!(std::fs::read_dir(garbage).unwrap().next().is_none());
@@ -1906,6 +1909,36 @@ mod tests {
         assert!(restarted.inventory().await.unwrap().is_empty());
     }
 
+    /// The crash pruning's missing flush allows: the rename out of the
+    /// inventory is lost, so a finished command is back in it after a
+    /// restart. It is exactly what the inventory held before that prune:
+    /// it can't start again, and the next prune removes it once more.
+    #[tokio::test]
+    async fn a_pruned_command_a_crash_brings_back_is_finished_and_pruned_again() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let control = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = retired_command(&control, 6).await;
+        let kept = root.path().join("kept");
+        copy_tree(&control.directory(&id).unwrap(), &kept);
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        // The rename out of the inventory never reached the disk.
+        std::fs::rename(&kept, commands.join(&id.0)).unwrap();
+
+        let restarted = ProcessControl::new(commands, PathBuf::from("/bin/false"));
+        let inventory = restarted.inventory().await.unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].instance_id, id);
+        assert!(matches!(
+            restarted.record(&id).await.unwrap().phase,
+            OwnerPhase::Cancelled
+        ));
+        assert!(restarted.start(&id).await.is_err());
+        retired_command(&restarted, 7).await;
+        assert_eq!(restarted.prune_retired_commands().await.unwrap(), 2);
+        assert!(restarted.inventory().await.unwrap().is_empty());
+    }
+
     /// #2628: an executor pool forgets each executor's process generation
     /// when it retires it, every run. Deleting the generation once it is out
     /// of the inventory needs no flush, and an empty garbage directory needs
@@ -1923,8 +1956,9 @@ mod tests {
         control.forget_retired(&first, None).await.unwrap();
         let before = flushes_under(root.path());
         control.forget_retired(&second, None).await.unwrap();
-        // The owners' directory and the garbage, after the rename.
-        assert_eq!(flushes_under(root.path()) - before, 2);
+        // Only the owners' directory, after the rename: the garbage holds
+        // nothing a crash could lose.
+        assert_eq!(flushes_under(root.path()) - before, 1);
         assert_eq!(control.generation(&second).await.unwrap(), None);
         let garbage = root.path().join("forgotten-process-owners");
         assert!(std::fs::read_dir(garbage).unwrap().next().is_none());
