@@ -107,7 +107,9 @@ async fn trace_runs_fixed_dns_and_tcp_probes_from_the_source_workload() {
     })
     .await
     .unwrap();
-    let statuses = tokio::time::timeout(std::time::Duration::from_secs(1), status_receiver)
+    // The exec is held until the test releases it, so a blocked loop never
+    // answers: the bound only catches that hang (#2955).
+    let statuses = tokio::time::timeout(std::time::Duration::from_secs(30), status_receiver)
         .await
         .expect("a workload trace must not block the agent command loop")
         .unwrap();
@@ -331,7 +333,9 @@ async fn trace_concurrency_is_bounded_without_queueing_more_workload_processes()
     })
     .await
     .unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+    // The other traces are held, so a queued trace never answers: the bound
+    // only catches that hang (#2955).
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
         .await
         .expect("the excess trace must be refused without joining a queue")
         .unwrap()
@@ -384,7 +388,9 @@ async fn shutdown_cancels_an_in_flight_workload_trace() {
     grill.wait_for_execs(1).await;
 
     shutdown.cancel();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+    // The exec is held for good, so only cancellation ends the trace: the
+    // bound only catches a hang (#2955).
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
         .await
         .expect("shutdown must cancel the trace probe")
         .unwrap()
@@ -3524,7 +3530,9 @@ async fn explicit_stop_waits_for_captured_ingress_before_runtime_retirement() {
     });
     tokio::select! {
         result = &mut task => panic!("stop returned before captured request release: {:?}", result.unwrap().1),
-        result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // The captured request is never released here, so a stop that doesn't
+        // drain hangs: the bounds only catch that (#2955).
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !drains.is_draining(&id.0).await { tokio::task::yield_now().await; }
         }) => result.expect("stop did not start an ingress drain"),
     }
@@ -3537,7 +3545,7 @@ async fn explicit_stop_waits_for_captured_ingress_before_runtime_retirement() {
         "runtime retired before ingress request release"
     );
     drains.decrement_connections(&id.0).await;
-    let (_agent, result) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+    let (_agent, result) = tokio::time::timeout(std::time::Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap();
@@ -3553,8 +3561,10 @@ async fn automatic_restart_defers_runtime_retirement_until_captured_ingress_rele
         .capture_requests(std::slice::from_ref(&id.0), false)
         .await
         .unwrap();
+    // The captured request is still held, so a restart that waited for it
+    // would never return: the bound only catches that hang (#2955).
     tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(30),
         agent.drive_pending_restarts_to_completion(),
     )
     .await
@@ -7212,7 +7222,9 @@ async fn health_tick_runs_while_status_queries_keep_the_queue_busy() {
     let id = InstanceId("default__web-0".to_string());
     grill.set_state(&id, ContainerState::Stopped);
     grill.set_exit_code(&id, Some(1));
-    let restarted = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    // A hang guard only: the failure is a tick that never runs, and a busy host
+    // stretches the restart backoff and the polls (#2955).
+    let restarted = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while starts(&grill) == starts_before {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -7222,7 +7234,7 @@ async fn health_tick_runs_while_status_queries_keep_the_queue_busy() {
 
     assert!(
         restarted.is_ok(),
-        "no health tick ran for 15 s while status queries kept the command \
+        "no health tick ran for 30 s while status queries kept the command \
              queue busy: the dead replica was never restarted"
     );
 }
@@ -7291,9 +7303,14 @@ async fn cancellation_waits_for_in_flight_create_before_releasing_ownership() {
     let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
         panic!("no ID")
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), grill.wait_for_creates(1))
-        .await
-        .unwrap();
+    // The create is held until the test releases it, so these bounds only
+    // catch a hang (#2955).
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        grill.wait_for_creates(1),
+    )
+    .await
+    .unwrap();
     let (response, result) = oneshot::channel();
     tx.send(AgentCommand::CancelDeploy {
         operation_id: operation_id.clone().into(),
@@ -7309,7 +7326,7 @@ async fn cancellation_waits_for_in_flight_create_before_releasing_ownership() {
         |event| matches!(event, ApplyEvent::Error { message, .. } if message.contains(&operation_id))
     ));
     grill.release_creates(1);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while stream.recv().await.is_some() {}
     })
     .await
@@ -7351,7 +7368,9 @@ async fn cancellation_interrupts_health_wait_and_holds_ownership_through_rollbac
             panic!("no ID")
         };
         let canary = crate::grill::InstanceIdentity::canary("default", "web", 1, 0).instance_id();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Hang guards only (#2955), except the kill's: an uninterrupted health
+        // wait kills at its 30 s timeout, so that bound stays under it.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !grill
                 .calls()
                 .iter()
@@ -7378,7 +7397,7 @@ async fn cancellation_interrupts_health_wait_and_holds_ownership_through_rollbac
                 .cancellation_requested_at
                 .is_some()
         );
-        tokio::time::timeout(std::time::Duration::from_secs(2), grill.wait_for_kills(1))
+        tokio::time::timeout(std::time::Duration::from_secs(15), grill.wait_for_kills(1))
             .await
             .expect("cancellation did not interrupt the 30-second health wait");
         let (response, result) = oneshot::channel();
@@ -7393,7 +7412,7 @@ async fn cancellation_interrupts_health_wait_and_holds_ownership_through_rollbac
                 .iter()
                 .any(|op| op.id.as_str() == operation_id)
         );
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while stream.recv().await.is_some() {}
         })
         .await
@@ -7494,7 +7513,9 @@ async fn stalled_event_consumer_cannot_pin_deployment_ownership() {
     })
     .await
     .unwrap();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // Nobody reads the event queue, so backpressure would pin the deploy for
+    // good: the bound only catches that hang (#2955).
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let (response, result) = oneshot::channel();
             tx.send(AgentCommand::DeployOperations { response })
@@ -10185,7 +10206,9 @@ async fn rollout_retirement_fences_the_crash_restart_driver() {
         let config = Config::parse(&listening(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = {replicas}\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\n"))).unwrap();
         let (events, mut stream) = mpsc::channel(64);
         agent.begin_deploy(config, events).await;
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Kills are held until released, so both bounds only catch a hang
+        // (#2955).
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 tokio::select! {
                     Some(op) = agent.deploy_ops_rx.recv() => agent.handle_deploy_op(op).await,
@@ -10211,7 +10234,7 @@ async fn rollout_retirement_fences_the_crash_restart_driver() {
         // Blue-green retires all of blue at once (#1440), so every old
         // replica's kill may be held here, not just the first.
         grill.release_kills(replicas as usize);
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut events = Vec::new();
             loop {
                 tokio::select! {
@@ -10522,7 +10545,10 @@ async fn blue_green_publishes_green_before_stopping_blue() {
     // Wait until the green backend is published (the service-map watch
     // publishes on every rebuild).
     let green_id = crate::grill::InstanceIdentity::canary("default", "web", 1, 0).instance_id();
-    let published = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // The publish and the finished redeploy are hang guards (#2955). The
+    // status bound stays under blue's 30 s drain timeout, which would free a
+    // blocked loop.
+    let published = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let map = service_maps.borrow_and_update().clone();
             let has_green = map
@@ -10555,14 +10581,14 @@ async fn blue_green_publishes_green_before_stopping_blue() {
     tx.send(AgentCommand::Status { response: resp_tx })
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), resp_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx)
         .await
         .expect("command loop was blocked during the blue drain")
         .unwrap();
 
     // The request finishes; the cut-over completes and blue is stopped.
     drains.decrement_connections(&blue_id.0).await;
-    let events = tokio::time::timeout(std::time::Duration::from_secs(5), redeploy)
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), redeploy)
         .await
         .expect("redeploy did not complete after the drain released")
         .unwrap();
@@ -11472,7 +11498,9 @@ async fn cancelling_a_deploy_ends_its_init_container_wait() {
     let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
         panic!("no ID")
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // The init container never reports, and its wait times out only after 300
+    // s, so these bounds only catch a hang (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !grill
             .calls()
             .iter()
@@ -11499,7 +11527,7 @@ async fn cancelling_a_deploy_ends_its_init_container_wait() {
             .is_some()
     );
     let mut rest = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while let Some(event) = stream.recv().await {
             rest.push(event);
         }
@@ -12599,9 +12627,11 @@ pub(super) fn process_is_stopped(pid: u32) -> bool {
         .starts_with('T')
 }
 
-/// Wait up to five seconds for `pid` to be stopped, or running.
+/// Wait up to thirty seconds for `pid` to be stopped, or running. The state
+/// comes from `ps`, which a busy host runs slowly, and the failure is a
+/// state that never comes (#2955).
 pub(super) async fn wait_for_stopped(pid: u32, stopped: bool) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while process_is_stopped(pid) != stopped {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -14441,9 +14471,10 @@ async fn expired_fault_records_fault_expired() {
         .expect("expiry is in the event ring");
     assert_eq!(expired.principal.as_deref(), Some("system"));
     assert_eq!(expired.details.get("fault_id"), Some(&rule.id.to_string()));
+    // A hang guard: the failure is a record that never lands (#2955).
     // The agent loop doesn't wait for the disk, so the durable copy lands
     // shortly after.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let filter = crate::bun::audit::AuditFilter {
             action: Some("fault.expired".to_string()),
@@ -14839,9 +14870,13 @@ async fn application_restart_retires_predecessor_artifacts_before_successor_crea
     let task = tokio::spawn(async move {
         agent.drive_pending_restarts_to_completion().await;
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), grill.wait_for_creates(1))
-        .await
-        .unwrap();
+    // Creates are held until released: a hang guard only (#2955).
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        grill.wait_for_creates(1),
+    )
+    .await
+    .unwrap();
     let predecessor_record_retired = !record.exists();
     let logical_identity_retained = identity.join("old-generation").exists();
     let successor_identity_prepared = identity.is_dir();
@@ -16425,8 +16460,9 @@ async fn refused_reference_record_hands_the_runtime_hold_back() {
         agent.discovery_ownership,
         DiscoveryOwnership::Ready(_)
     ));
+    // A hang guard: the failure is a hold that's never handed back (#2955).
     // The hand-back runs in a task; nothing on the loop waits for it.
-    let handed_back = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let handed_back = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while grill
             .network_reference(&reference.instance_id)
             .await
@@ -16695,8 +16731,10 @@ fn provision_op(instance: &str) -> (DeployOp, oneshot::Receiver<()>) {
 async fn follower_csr_to_a_silent_leader_does_not_hold_the_command_loop() {
     let mut agent = follower_agent(true).await;
     let (op, mut answered) = provision_op("default__web-0");
+    // The CSR's own limit is 10 s, so a loop that ran it inline takes 10 s; 5
+    // s tells the two apart with room for a busy host (#2955).
     tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
         agent.handle_deploy_op(op),
     )
     .await
@@ -16725,7 +16763,9 @@ async fn identity_rotation_does_not_wait_for_the_leader() {
     let id = agent.supervisor.list_instances()[0].id.clone();
     agent.supervisor.get_instance_mut(&id).unwrap().identity = None;
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    // The CSR's own limit is 10 s; 5 s tells a tick that waits from one that
+    // doesn't, with room for a busy host (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
         agent.check_identity_rotation(None);
     })
     .await

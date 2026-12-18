@@ -323,7 +323,9 @@ async fn a_published_green_instance_is_starting_while_blue_drains() {
     let redeploy = tokio::spawn(async move { send_deploy(&redeploy_tx, bg_config()).await });
 
     let green = green_id();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Hang guards: green's publish and the switch either happen or never do
+    // (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let published = service_maps
                 .borrow_and_update()
@@ -354,7 +356,7 @@ async fn a_published_green_instance_is_starting_while_blue_drains() {
     );
 
     drains.decrement_connections(&blue_id().0).await;
-    let events = tokio::time::timeout(std::time::Duration::from_secs(5), redeploy)
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), redeploy)
         .await
         .expect("the switch finished")
         .unwrap();
