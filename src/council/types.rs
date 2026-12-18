@@ -409,6 +409,23 @@ pub enum RaftRequest {
     },
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
+    /// Cordon a node for `reason`, set by `set_by` (#2106): it takes no new
+    /// work until every reason it holds is cleared. Only a reason
+    /// [`crate::cluster::cordon::CordonReason::set_directly`] allows is
+    /// accepted; the bun upgrade, the OS rollout and the node-drain fault
+    /// write their own marks. Refused for a retired node.
+    Cordon {
+        node_id: String,
+        reason: crate::cluster::cordon::CordonReason,
+        set_by: String,
+    },
+    /// Clear one reason from a node's cordon. The node stays cordoned while
+    /// it holds any other. Clearing a reason it doesn't hold changes
+    /// nothing.
+    Uncordon {
+        node_id: String,
+        reason: crate::cluster::cordon::CordonReason,
+    },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
     /// security state, so every later leader's reconciler reads the same
@@ -996,6 +1013,12 @@ pub struct DesiredState {
     /// Finished OS rollouts, newest last (bounded to 20).
     #[serde(default)]
     pub os_rollout_history: Vec<crate::os::rollout::OsRollout>,
+    /// Every cordoned node and each reason it's cordoned for, with who set
+    /// it (#2106). The bun upgrade, the OS rollout and the node-drain fault
+    /// write their marks in the entry that moves their own state; an
+    /// operator's goes through [`RaftRequest::Cordon`]. No serde default: a
+    /// snapshot that lost it would put work back on every cordoned node.
+    pub cordons: crate::cluster::cordon::Cordons,
     /// The id counter task arrays, job runs and manifests share, so a new
     /// leader never hands out an id twice.
     pub batch_ids: crate::meat::batch_ids::BatchIds,

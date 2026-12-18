@@ -110,6 +110,17 @@ pub enum OsNodePhase {
 }
 
 impl OsRollout {
+    /// The nodes a running rollout holds cordoned: those draining or
+    /// updating. The council writes them into the cordon record in the
+    /// entry that changes the rollout (#2106).
+    pub fn cordoned_nodes(&self) -> std::collections::BTreeSet<String> {
+        self.nodes
+            .iter()
+            .filter(|node| self.is_node_cordoned(&node.node_id))
+            .map(|node| node.node_id.clone())
+            .collect()
+    }
+
     /// Whether the scheduler should keep workloads off `node_id`: it's
     /// draining or updating.
     pub fn is_node_cordoned(&self, node_id: &str) -> bool {

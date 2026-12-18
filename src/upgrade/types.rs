@@ -143,6 +143,17 @@ impl ClusterUpgradeState {
             .collect()
     }
 
+    /// The nodes this run holds cordoned: those swapping their binary
+    /// (`Directed` or `Verifying`). The council writes them into the
+    /// cordon record in the entry that changes the run (#2106).
+    pub fn cordoned_nodes(&self) -> std::collections::BTreeSet<String> {
+        self.nodes
+            .iter()
+            .filter(|record| self.is_node_cordoned(&record.node_id))
+            .map(|record| record.node_id.clone())
+            .collect()
+    }
+
     /// Should the scheduler avoid placing new work on this node right now?
     pub fn is_node_cordoned(&self, node_id: &str) -> bool {
         self.nodes.iter().any(|record| {
