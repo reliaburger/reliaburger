@@ -296,6 +296,9 @@ pub(super) async fn fault_inject_handler(
         .as_deref()
         .map(|auth| auth.token_name.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());
+    // Before the reservation: a node fault's grant must match the request
+    // the agent applies exactly, and `apply_fault_locally` sets this too.
+    request.author = super::agent_faults::fault_author(&state, auth.as_deref()).await;
     let reservation = if request.fault_type.is_node_targeted() {
         match prepare_and_reserve_node_fault(&state, request.clone()).await {
             Ok(grant) => {
