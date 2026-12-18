@@ -2627,7 +2627,8 @@ impl std::fmt::Display for Rollback<'_> {
 /// Validate a config file without deploying.
 ///
 /// Warnings go to stderr whatever the format, and also into the JSON and
-/// YAML report.
+/// YAML report. Advice is only in the report: printed, it would be a line
+/// for nearly every app with a port (#2971).
 pub fn lint(path: &Path, output: OutputFormat) -> Result<(), RelishError> {
     let report = lint_report(path)?;
     for warning in &report.warnings {
@@ -2645,6 +2646,9 @@ pub struct LintReport {
     pub jobs: usize,
     /// Things that are allowed but probably not meant.
     pub warnings: Vec<String>,
+    /// Things that are probably meant but worth knowing, such as an app
+    /// that gets the implicit health check.
+    pub advice: Vec<String>,
 }
 
 impl std::fmt::Display for LintReport {
@@ -2688,6 +2692,7 @@ fn lint_report(path: &Path) -> Result<LintReport, RelishError> {
         apps: config.app.len(),
         jobs: config.job.len(),
         warnings,
+        advice: config.advice(),
     })
 }
 
@@ -7447,6 +7452,12 @@ spec:
             image = "myapp:v1"
             port = 8080
 
+            [app.api]
+            image = "api:v1"
+            port = 9090
+            [app.api.health]
+            path = "/health/deps"
+
             [app.worker]
             exec = "/usr/bin/python3"
             command = ["worker.py"]
@@ -7459,7 +7470,7 @@ spec:
         );
         let report = lint_report(f.path()).unwrap();
         insta::assert_snapshot!(format_output(&report, OutputFormat::Json).unwrap());
-        assert_eq!(report.to_string(), "config valid: 2 app(s), 1 job(s)\n");
+        assert_eq!(report.to_string(), "config valid: 3 app(s), 1 job(s)\n");
     }
 
     #[test]

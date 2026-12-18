@@ -89,7 +89,7 @@ On your machine:
 
 | Command | What `-o json` prints |
 |---|---|
-| `lint` | `apps`, `jobs` and `warnings` |
+| `lint` | `apps`, `jobs`, `warnings` and `advice` |
 | `compile` | the `files` merged, the `warnings`, and the merged `config` |
 | `diff` | `added`, `modified` and `removed`, each with its `field_changes` |
 | `fmt` | the `path` and the `result` (`formatted`, or `ok` with `--check`) |
