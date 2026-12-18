@@ -11338,7 +11338,11 @@ finished, when the stuck drain only finishes at its 600 ms deadline. The
 deadline is now 3 s and the sweep runs until a second before it. The disk
 wipe's guard, which ignores a "y" typed within 300 ms of the question,
 now runs on paused time: the operator's clock only moves when nothing is
-runnable, so a busy host can't make an early answer look late. And a
+runnable, so a busy host can't make an early answer look late. A reusable
+executor's cold start, cancelled while it waited for its helper to
+connect, had to end within 5 s. A start that ignored the cancellation
+waits out the 10 s accept timeout, and a timer never fires early, so the
+accept timeout itself is now the bound. And a
 Python test that read the wall clock twice now fixes the checker's
 clock with `unittest.mock`, so it can assert the exact `--since` it
 expects.
