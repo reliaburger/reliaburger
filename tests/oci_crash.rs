@@ -513,6 +513,15 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 phase=$(cat "$root/phase")
 arguments=" $* "
+# Network setup and teardown run as `ip [options] -batch FILE` (#2621), so
+# the commands the phases wait for are that file's lines, not the argv.
+if [[ '{program}' == ip ]]; then
+    previous=''
+    for argument in "$@"; do
+        if [[ $previous == -batch ]]; then arguments+=" $(tr '\n' ' ' < "$argument") "; fi
+        previous=$argument
+    done
+fi
 if [[ '{program}' == runc && "$arguments" == *' run '* ]]; then
     previous=''
     for argument in "$@"; do
