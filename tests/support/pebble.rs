@@ -16,7 +16,6 @@
 // Each test binary that includes this uses part of it.
 #![allow(dead_code)]
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -52,17 +51,6 @@ pub struct Pebble {
     // Held until both children are gone, so no other test leases a port
     // they bind.
     _lease: Option<PortBlockReservation>,
-}
-
-/// A free loopback port from the kernel. Another process can take it before
-/// the caller binds it; Pebble's own ports come from [`PebblePorts::fresh`]
-/// instead (#3026).
-pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The directory with the Pebble binaries, or `None` when the test should
