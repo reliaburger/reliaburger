@@ -33,6 +33,9 @@ RELISH="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 for binary in "${BUN}" "${RELISH}"; do
     [[ -x "${binary}" ]] || { echo "smoke-release-bun: ${binary} isn't an executable" >&2; exit 2; }
 done
+# Bun's segments must be 2 MiB-aligned, or part of its locked code isn't
+# counted as locked (#3012; build.rs says why).
+python3 "$(dirname "$0")/elf_alignment.py" "${BUN}"
 # The app runs `sleep`; lib.sh puts TESTAPP in the node's allowed_binaries.
 TESTAPP="$(command -v sleep)"
 export BUN RELISH TESTAPP

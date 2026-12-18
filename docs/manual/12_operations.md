@@ -546,6 +546,13 @@ the kernel drop pages of Bun's own code and read them back from disk when they
 next run, and Bun's agent loop stalls while it waits. The lock costs memory
 the kernel can't reclaim: about 120 MiB, which is 6% of a 2 GB node.
 
+The lock holds only if the kernel's memory compaction leaves locked pages
+alone, which takes `vm.compact_unevictable_allowed = 0`. The appliance and the
+quickstart's VMs set it; on a server you set up yourself, add it to
+`/etc/sysctl.d/` (the Linux servers guide shows how). Bun warns at startup
+while it's `1`, the kernel's default: compaction can then unmap the locked
+code under memory pressure, and the stalls come back.
+
 On a node where that 120 MiB matters more than the stalls, turn the lock off:
 
 ```toml
