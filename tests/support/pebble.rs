@@ -45,8 +45,9 @@ pub struct Pebble {
     _work: tempfile::TempDir,
 }
 
-/// A free loopback port. Another process could take it before the caller
-/// binds it; the tests run in their own binary, so that's rare.
+/// A free loopback port. Another process can take it before the caller
+/// binds it, so [`Pebble::start_with_ports`] retries a start that lost one
+/// (#3026).
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -61,20 +62,86 @@ pub fn pebble_dir() -> Option<PathBuf> {
     std::env::var_os(PEBBLE_DIR_ENV).map(PathBuf::from)
 }
 
+/// The loopback ports one start of Pebble and its DNS server binds.
+#[derive(Debug, Clone, Copy)]
+pub struct PebblePorts {
+    /// The ACME directory's listener.
+    pub listen: u16,
+    /// Pebble's management API.
+    pub management: u16,
+    /// challtestsrv's DNS server.
+    pub dns: u16,
+    /// challtestsrv's management API.
+    pub dns_management: u16,
+    /// The TLS-ALPN-01 port Pebble validates against (it connects, never
+    /// binds, but it must not clash with anything).
+    pub tls: u16,
+}
+
+impl PebblePorts {
+    /// Five free loopback ports, each racing every other process on the
+    /// host until a child binds it (#3026).
+    pub fn fresh() -> PebblePorts {
+        PebblePorts {
+            listen: free_port(),
+            management: free_port(),
+            dns: free_port(),
+            dns_management: free_port(),
+            tls: free_port(),
+        }
+    }
+}
+
+/// How many times [`Pebble::start`] picks fresh ports after a child lost
+/// one, before it gives up.
+const START_ATTEMPTS: usize = 3;
+
 impl Pebble {
     /// Start Pebble and its DNS server from the binaries in `bin`, and wait
     /// until the directory answers.
     pub async fn start(bin: &Path, options: PebbleOptions) -> Pebble {
+        Pebble::start_with_ports(bin, options, PebblePorts::fresh).await
+    }
+
+    /// Like [`Pebble::start`], with each attempt's ports from `ports`. When
+    /// a child exits before the directory answers, or reports `address
+    /// already in use`, another process took one of its ports between
+    /// [`free_port`] and the bind: both children are killed and the next
+    /// attempt starts on the next ports (#3026).
+    pub async fn start_with_ports(
+        bin: &Path,
+        options: PebbleOptions,
+        mut ports: impl FnMut() -> PebblePorts,
+    ) -> Pebble {
+        let mut lost = Vec::new();
+        for _ in 0..START_ATTEMPTS {
+            let mut started = Pebble::spawn(bin, &options, ports());
+            match started.wait_for_directory().await {
+                Ok(()) => return started,
+                // Dropping `started` kills and reaps both children.
+                Err(logs) => lost.push(logs),
+            }
+        }
+        panic!(
+            "Pebble lost its ports on all {START_ATTEMPTS} attempts; logs:\n{}",
+            lost.join("\n=== next attempt\n")
+        );
+    }
+
+    fn spawn(bin: &Path, options: &PebbleOptions, ports: PebblePorts) -> Pebble {
         let work = tempfile::tempdir().unwrap();
         let (root_pem, cert_pem, key_pem) = directory_certificate();
         std::fs::write(work.path().join("root.pem"), &root_pem).unwrap();
         std::fs::write(work.path().join("cert.pem"), &cert_pem).unwrap();
         std::fs::write(work.path().join("key.pem"), &key_pem).unwrap();
 
-        let dns_port = free_port();
-        let dns_management_port = free_port();
-        let listen_port = free_port();
-        let management_port = free_port();
+        let PebblePorts {
+            listen: listen_port,
+            management: management_port,
+            dns: dns_port,
+            dns_management: dns_management_port,
+            tls: tls_port,
+        } = ports;
         let config = serde_json::json!({
             "pebble": {
                 "listenAddress": format!("127.0.0.1:{listen_port}"),
@@ -82,7 +149,7 @@ impl Pebble {
                 "certificate": work.path().join("cert.pem"),
                 "privateKey": work.path().join("key.pem"),
                 "httpPort": options.http_port,
-                "tlsPort": free_port(),
+                "tlsPort": tls_port,
                 "ocspResponderURL": "",
                 "externalAccountBindingRequired": false,
                 "retryAfter": { "authz": 1, "order": 1 },
@@ -139,7 +206,7 @@ impl Pebble {
             .spawn()
             .expect("start pebble");
 
-        let started = Pebble {
+        Pebble {
             directory: format!("https://127.0.0.1:{listen_port}/dir"),
             directory_root_pem: root_pem,
             management: format!("https://127.0.0.1:{management_port}"),
@@ -147,9 +214,7 @@ impl Pebble {
             pebble,
             dns,
             _work: work,
-        };
-        started.wait_for_directory().await;
-        started
+        }
     }
 
     /// A client that trusts the directory's root.
@@ -166,12 +231,24 @@ impl Pebble {
             .unwrap()
     }
 
-    async fn wait_for_directory(&self) {
+    /// Wait until the directory answers. `Err` carries the logs when a
+    /// child lost a port: it exited, or says `address already in use`. A
+    /// directory that stays silent for 20 s with both children up panics.
+    async fn wait_for_directory(&mut self) -> Result<(), String> {
         let client = self.client();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let last = match client.get(&self.directory).send().await {
-                Ok(response) if response.status().is_success() => return,
+            // A short per-request timeout: when another process holds the
+            // directory's port, the request can hang rather than fail.
+            let request = client.get(&self.directory).timeout(Duration::from_secs(2));
+            let last = match request.send().await {
+                Ok(response) if response.status().is_success() => {
+                    // challtestsrv's DNS bind can fail while Pebble serves.
+                    if self.lost_a_port() {
+                        return Err(self.logs());
+                    }
+                    return Ok(());
+                }
                 Ok(response) => format!(
                     "status {}: {}",
                     response.status(),
@@ -179,6 +256,9 @@ impl Pebble {
                 ),
                 Err(error) => format!("{error:?}"),
             };
+            if self.lost_a_port() {
+                return Err(self.logs());
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "Pebble's directory never answered ({last}); logs:\n{}",
@@ -186,6 +266,25 @@ impl Pebble {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Whether either child has exited or failed to bind one of its ports.
+    fn lost_a_port(&mut self) -> bool {
+        let exited = |child: &mut Child| !matches!(child.try_wait(), Ok(None));
+        if exited(&mut self.pebble) || exited(&mut self.dns) {
+            return true;
+        }
+        [
+            "pebble.err.log",
+            "challtestsrv.err.log",
+            "pebble.log",
+            "challtestsrv.log",
+        ]
+        .iter()
+        .any(|name| {
+            std::fs::read_to_string(self.log_dir.join(name))
+                .is_ok_and(|text| text.contains("address already in use"))
+        })
     }
 
     /// The root Pebble issues certificates under, as PEM. A client that
