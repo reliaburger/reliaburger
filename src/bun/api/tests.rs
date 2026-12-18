@@ -335,8 +335,9 @@ async fn seeded_council_with_init(
     let init = crate::sesame::init::initialize_cluster("apitest", "node-1").unwrap();
     drop(dir);
 
-    // Retry while leadership settles after initialize.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // Retry while leadership settles after initialize: milliseconds, but
+    // the bound only catches a council that never elects (#2955).
+    let deadline = tokio::time::Instant::now() + crate::council::ELECTION_HANG_GUARD;
     loop {
         let req = RaftRequest::SecurityStateInit(Box::new(init.security_state.clone()));
         if node.write(req).await.is_ok() {
@@ -1847,7 +1848,7 @@ async fn lease_reads_forward_user_authority_and_refuse_an_isolated_leader() {
         nodes.push(node);
     }
     nodes[0].initialize(members).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -1911,7 +1912,7 @@ async fn lease_reads_forward_user_authority_and_refuse_an_isolated_leader() {
         }));
         stops.push(stop);
     }
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while nodes[1].current_leader().await != Some(1) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2070,7 +2071,7 @@ async fn council_and_network_keyed(
         nodes.push(node);
     }
     nodes[0].initialize(members).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while nodes[0].current_leader().await.is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2275,7 +2276,7 @@ async fn three_council_nodes() -> Vec<Arc<crate::council::CouncilNode>> {
         nodes.push(node);
     }
     nodes[0].initialize(members).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while nodes[1].current_leader().await != Some(1) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2822,7 +2823,7 @@ async fn router_of_a_leader_without_quorum(
         nodes.push(node);
     }
     nodes[0].initialize(members).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2831,7 +2832,7 @@ async fn router_of_a_leader_without_quorum(
     .unwrap();
     network.partition(1, 2).await;
     network.partition(1, 3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -3053,7 +3054,7 @@ async fn a_node_with_no_leader_or_a_closed_fence_answers_run_calls_503_not_404()
             node.initialize(std::collections::BTreeMap::from([(1, info)]))
                 .await
                 .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
                 while !node.is_leader().await {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -3133,7 +3134,7 @@ const JOB_SUBMISSIONS: &[Submission] = &[
 async fn a_settled_leader_accepts_job_submissions_after_its_quorum_misses_a_heartbeat_round() {
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let (nodes, network) = council_and_network(3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -3251,7 +3252,7 @@ async fn send_while_heartbeats_lag(
 async fn a_settled_leader_applies_stops_and_deletes_an_app_after_a_missed_heartbeat_round() {
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let (nodes, network) = council_and_network(3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -3287,7 +3288,7 @@ async fn a_settled_leader_serves_test_leases_tokens_and_build_signs_after_a_miss
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let service = "lagging-service-secret";
     let (nodes, network) = council_and_network(3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -3375,7 +3376,7 @@ async fn a_settled_leader_prepares_begins_and_finalises_a_ca_rotation_after_a_mi
     let hierarchy = crate::sesame::ca::generate_ca_hierarchy("lagging", &IKM).unwrap();
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let (nodes, network) = council_and_network_keyed(3, Some(IKM)).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -3471,7 +3472,7 @@ async fn a_settled_leader_rotates_the_signing_key_after_a_missed_heartbeat_round
     const IKM: [u8; 32] = [9; 32];
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let (nodes, network) = council_and_network_keyed(3, Some(IKM)).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -3519,7 +3520,7 @@ async fn a_settled_leader_serves_batch_apply_replay_disable_and_stop_after_a_mis
  {
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let (nodes, network) = council_and_network(3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -4033,7 +4034,7 @@ async fn lease_created_through_a_lagging_follower_is_in_its_replica_when_returne
         }));
         stops.push(stop);
     }
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await || nodes[2].current_leader().await != Some(1) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -4041,13 +4042,18 @@ async fn lease_created_through_a_lagging_follower_is_in_its_replica_when_returne
     .await
     .unwrap();
 
-    // Node 3 misses replication for well under an election timeout, so
-    // the leader and node 2 commit the lease without it.
+    // Node 3 misses replication until the leader and node 2 have committed
+    // the lease without it. It heals on that commit, not on a timer: a
+    // fixed 300 ms could pass before the lease was written, or a starved
+    // healer outlast the follower's replica wait (#2955).
     network.partition(1, 3).await;
     let healer = {
         let network = network.clone();
+        let leader = nodes[0].clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            while leader.desired_state().await.test_leases.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             network.heal().await;
         })
     };
@@ -5322,8 +5328,9 @@ async fn seeded_council_with_ikm(tag: &str) -> Arc<crate::council::CouncilNode> 
     );
     node.initialize(members).await.unwrap();
 
-    // Retry while leadership settles after initialize.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // Retry while leadership settles after initialize: milliseconds, but
+    // the bound only catches a council that never elects (#2955).
+    let deadline = tokio::time::Instant::now() + crate::council::ELECTION_HANG_GUARD;
     loop {
         let req = RaftRequest::SecurityStateInit(Box::new(init.security_state.clone()));
         if node.write(req).await.is_ok() {
@@ -11131,8 +11138,10 @@ async fn webhook_full_queue_is_bounded_and_delivery_can_be_retried() {
             StatusCode::ACCEPTED
         );
     }
+    // A full queue that blocked would never answer: the bound only catches
+    // that hang (#2955).
     let status = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(10),
         post_webhook(&app, &body(4), &headers(4)),
     )
     .await
@@ -12602,7 +12611,14 @@ async fn assert_hung_operator_write_has_a_bounded_error(boundary: HungOperatorWr
     }
     let before = council.desired_state().await;
     council.hang_writes();
-    let (app, mut commands) = hung_write_router(council.clone(), None);
+    // A one-second write timeout, as the stalled-settlement tests use: the
+    // production 10 s left the 15 s bound below 5 s of slack on a timer
+    // (#2955).
+    let service = Arc::new(
+        crate::bun::task_array_leader::TaskArrayService::new(None)
+            .with_write_timeout(std::time::Duration::from_secs(1)),
+    );
+    let (app, mut commands) = hung_write_router(council.clone(), Some(service));
     let request = if matches!(boundary, HungOperatorWrite::Begin) {
         axum::http::Request::post("/v1/apply")
             .body(Body::from(HUNG_DEPLOYMENT_MANIFEST))
@@ -12927,7 +12943,7 @@ async fn a_follower_forwards_the_signed_webhook_and_handover_keeps_its_admitted_
     }
     nodes[0].initialize(members).await.unwrap();
     let mut metrics = nodes[0].metrics();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         loop {
             if nodes[0].is_leader().await {
                 break;
@@ -12939,7 +12955,7 @@ async fn a_follower_forwards_the_signed_webhook_and_handover_keeps_its_admitted_
     .unwrap();
     for node in nodes.iter().skip(1) {
         let mut replicated = node.metrics();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
             loop {
                 if node.current_leader().await == Some(1) {
                     break;
@@ -13001,7 +13017,7 @@ async fn a_follower_forwards_the_signed_webhook_and_handover_keeps_its_admitted_
     handover.await.unwrap();
     servers[0].abort();
     let mut following = nodes[1].metrics();
-    let leader_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let leader_id = tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         loop {
             if let Some(id) = nodes[1].current_leader().await
                 && id != 1
@@ -13312,7 +13328,7 @@ async fn whole_webhook_budget_bounds_held_follower_metadata_and_restores_reserva
     nodes[0].initialize(members).await.unwrap();
     for node in &nodes {
         let mut metrics = node.metrics();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
             while node.current_leader().await != Some(1) {
                 metrics.changed().await.unwrap();
             }
@@ -13488,7 +13504,7 @@ async fn rotating_the_signing_key_publishes_both_keys_and_is_audited() {
 #[tokio::test]
 async fn a_signing_key_rotation_reaches_every_node() {
     let (nodes, _network) = council_and_network(3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -13538,7 +13554,7 @@ async fn a_signing_key_rotation_reaches_every_node() {
     };
     let (old_token, new_token) = (token(&old), token(&new));
     for follower in &nodes[1..] {
-        let replicated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let replicated = tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
             loop {
                 let state = follower.security_state().await;
                 if state.oidc_signing_config.as_ref() == Some(&new) {
@@ -13571,7 +13587,7 @@ async fn a_signing_key_rotation_reaches_every_node() {
 async fn rotating_the_signing_key_is_refused_on_a_follower() {
     let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
     let (nodes, _network) = council_and_network(3).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
         while !nodes[0].is_leader().await {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

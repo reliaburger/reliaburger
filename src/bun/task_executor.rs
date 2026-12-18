@@ -1426,8 +1426,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             trigger.cancel();
         });
+        // Ignoring the cancel, the attempt would last the child's 30 s
+        // (#2955).
         let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(20),
             runner.run(
                 &invocation("/bin/sh", &["-c", "exec sleep 30"]),
                 Duration::ZERO,
@@ -1451,13 +1453,16 @@ mod tests {
             )
             .await;
         assert_eq!(attempt.outcome, AttemptOutcome::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // Unkilled, the attempt would last the child's 30 s (#2955).
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]
     async fn process_runner_terminates_on_cancel() {
+        // A grace far longer than the bound below: a runner that waited it
+        // out instead of sending SIGTERM can't pass on a busy host (#2955).
         let runner = ProcessRunner {
-            cancel_grace: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(60),
         };
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
@@ -1474,8 +1479,9 @@ mod tests {
             )
             .await;
         assert_eq!(attempt.outcome, AttemptOutcome::Cancelled);
-        // SIGTERM ends `sleep` at once; no need to wait for the grace.
-        assert!(started.elapsed() < Duration::from_secs(4));
+        // SIGTERM ends `sleep` at once; no need to wait for the grace, or
+        // for the child's 30 s.
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]

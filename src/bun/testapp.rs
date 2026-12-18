@@ -519,8 +519,9 @@ mod tests {
         let address = format!("127.0.0.1:{}", app.port());
         fetch(&address, "/").await;
         fetch(&address, "/healthz").await;
-        // Recording happens after the write; give the task a moment.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Recording happens after the write; give the task a moment, and a
+        // busy host more (#2955).
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let body = fetch(&address, "/metrics").await;
             if body.contains("http_requests_total 2\n") {
