@@ -193,6 +193,34 @@ enum ApplianceCommand {
     Console,
 }
 
+/// Warn about pins another Bun left under bpffs, next to this Bun's `own`
+/// pin directory. Their hooks stay attached and act on every connect, and
+/// one whose data directory was deleted has no owner that will ever remove
+/// them (#3025).
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+fn warn_about_foreign_pins(own: &std::path::Path) {
+    let Some(bpffs) = own.parent() else {
+        return;
+    };
+    match reliaburger::onion::ebpf::loader::foreign_pin_directories(bpffs, own) {
+        Ok(foreign) => {
+            for path in foreign {
+                reliaburger::diag!(
+                    "bun: warning: {} holds eBPF hooks another Bun pinned; they stay attached \
+                     and see every connect on this host. If no other Bun runs here, nothing \
+                     owns them: remove them with `sudo rm -r {}`",
+                    path.display(),
+                    path.display()
+                );
+            }
+        }
+        Err(error) => reliaburger::diag!(
+            "bun: cannot look for other Buns' eBPF pins under {}: {error}",
+            bpffs.display()
+        ),
+    }
+}
+
 /// The address `[network] advertise_address` names, as an address or the
 /// address part of `address:port`.
 fn advertised_ip(config: &NodeConfig) -> Option<std::net::IpAddr> {
@@ -1866,8 +1894,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 // BLOCKING-OK: startup, before the agent loop or any workload runs
                 let directory = std::fs::canonicalize(&data_base)?;
                 let identity = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-                let pins =
-                    PathBuf::from(format!("/sys/fs/bpf/reliaburger-{}", hex::encode(identity)));
+                let pins = PathBuf::from(format!(
+                    "/sys/fs/bpf/{}{}",
+                    reliaburger::onion::ebpf::loader::PIN_DIRECTORY_PREFIX,
+                    hex::encode(identity)
+                ));
+                // BLOCKING-OK: startup, one directory listing on bpffs
+                warn_about_foreign_pins(&pins);
                 let cgroup = config.ebpf.cgroup_path.clone();
                 let program = config.ebpf.resolve_program_dir();
                 tokio::task::spawn_blocking(move || {

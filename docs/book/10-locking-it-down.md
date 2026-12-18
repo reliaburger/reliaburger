@@ -2539,6 +2539,8 @@ Keeping the kernel state alive is half the job. After a restart Bun also has to 
 
 On recovery, a surviving workload keeps running only if its original cgroup, boot id, hooks and enforcement flag all check out. Anything that doesn't match is refused rather than swept. We'd rather stop a workload than guess who owns a kernel entry.
 
+Pins outliving Bun has a cost, and it bit us in December 2026 (#3025). Stopping Bun cleanly leaves its pins in place on purpose: that's how the next start finds its policy. The manifest that says who owns them lives in the data directory. So a Bun whose data directory is deleted afterwards, as a test or a reinstall does, leaves hooks on the root cgroup that nothing owns, and they keep seeing every connect on the host. The pin directory's name is a hash of the data directory, so Bun can't work back from the name to the owner and check that it's gone. What it can do is notice. At start-up it lists `/sys/fs/bpf` and warns about every `reliaburger-*` directory that isn't its own, with the command to remove it. One Bun per host is the normal case, so a foreign set is almost always an orphan. But a test host can run two, so Bun warns and leaves the pins alone. Removing the directory drops the pinned links' last reference, and the kernel detaches the hooks. `foreign_pin_directories` is the testable part, a plain directory listing, so its unit tests use a temporary directory, not bpffs.
+
 These tests need a real kernel, so they run in the Lima VM: frozen maps, a loader killed mid-connection, real Runc stepping through two init containers. They cover the interruptions we could stage, not a power cut at every possible instant.
 
 ## What we learned
