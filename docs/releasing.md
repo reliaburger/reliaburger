@@ -1773,6 +1773,31 @@ gate moves its nightlies and its freeze check with it
 ([#1428](https://github.com/reliaburger/reliaburger/issues/1428)). 0.2.4
 needs the full gate: it moves `CURRENT` and the agent loop.
 
+### The hardware lane
+
+Every minor release (`vX.Y.0`) also runs the hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/run-lab.sh), on real machines: the
+Wyse lab's three Dell Wyse 3040s today. It reinstalls them over netboot from
+a lab build of the candidate (or of the train tip it came from), claims
+them, and runs what QEMU can't show: the chaos suite after a cold boot, the
+OS fallback cases, a cable pull, an OS update with a stalled download, ten
+warm reboots, the drills, a power pull, a network cut, the #2109 failover
+address, and the start of a soak whose sampler measures eMMC writes
+([#2628](https://github.com/reliaburger/reliaburger/issues/2628)). Its
+last step writes `docs/qualification/DATE-vX.Y.Z-hardware.md`, and a lane
+with a passed record counts as the gate, like a CI lane (maintainer
+decision, 5 December 2026,
+[#2655](https://github.com/reliaburger/reliaburger/issues/2655)).
+
+The lab's machines, router and smart plugs are named in `image/lab/lab.toml`,
+which is never committed; [`image/lab/README.md`](../image/lab/README.md#9-the-hardware-lane)
+has the schema and a run. With plugs and a Mac that routes the lab, the
+power pull, the cable pull and the network cut run by themselves. Starting
+and stopping netboot, confirming the wipe, and the optional console check
+still need a person, so the lane is an afternoon with someone nearby, not a
+night. It doesn't need the quiet Studio: the machines are its own, and only
+the laptop that routes them is busy.
+
 ### Code freeze
 
 The release checklist around a freeze:

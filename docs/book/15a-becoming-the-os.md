@@ -1800,6 +1800,36 @@ One idea went without ever being built: `relish netboot --node`, a node serving 
 
 Deleting code is easy; keeping it deleted takes a test. `image/tests/test_retired_tools.py` walks the repository and fails if anything but the history (this book, the plans and the qualification records) still names a retired script, so a stale README line or a lab script reaching for `image/tools/` breaks the build rather than a lab day.
 
+### From a run sheet to a lane
+
+The QEMU lab proves what it can, and then three real Wyses prove the rest. For the first month that was a shell script on the maintainer's laptop, `~/wyse-lab/run-lab.sh`: reinstall the units, claim them, then chaos, the fallback cases, a cable pull, an OS update, reboots, drills, a power pull, a network cut and a soak. It worked, but seven of its steps stopped and waited for a person to pull a plug or type a `pfctl` command, and its findings stayed in a results folder until someone wrote them up. Every release cost an afternoon of the maintainer standing next to a switch.
+
+In 0.4.1 it moved into the repository as `image/lab/run-lab.sh`, the release gate's hardware lane (#2656). Three things changed.
+
+First, the lab's own facts left the script. The MACs, addresses, the router and the adapter's name used to be literals; now they're in `lab.toml`, which git ignores, with a committed `lab.example.toml` beside it. Bash can't read TOML, so a small Python helper, `hardware/labconf.py`, checks the file and prints shell assignments that the script `eval`s:
+
+```bash
+conf=$("$PY" -I "$HW/labconf.py" shell "$CONFIG") || exit 2
+eval "$conf"     # NAMES=(wyse-1 wyse-2 wyse-3), IPS=(...), POWER_PLUGS=(...)
+```
+
+`eval` on generated text sounds risky, so every value goes through Python's `shlex.quote`, and a test feeds it a `$(touch pwned)` to prove nothing runs. The helper refuses a missing, partial or misspelled file and lists every problem at once, before any step touches a machine.
+
+Second, the hands came out of the loop where they could. A cheap Tuya smart plug on each unit's power, switched over the LAN with its local key, does the power pull. A second plug on a little switch between one unit and the lab's switch does the cable pull, or, on a router that can do it, a port going down. The network cut was always a `pfctl` command the person typed; now the script runs it, in an anchor of its own, and hands pf's reference back with `pfctl -X` afterwards. If the lane stops half way, an `EXIT` trap switches the plugs back on and lifts the cut. Where `lab.toml` names no plug, the step asks a person as before. Starting netboot (it wants sudo in a terminal of its own) and looking at the console still need someone.
+
+Third, it writes its own record. Each check appends a `pass` or `fail` line to `results/verdicts.tsv`, and the last step turns those, and the step markers, into `docs/qualification/DATE-vX.Y.Z-hardware.md`. A lane with a record counts as the gate (the maintainer's decision of 5 December 2026), so the hardware now gets the same treatment as a CI job.
+
+The script also keeps three lessons from its first full runs. A fresh appliance keeps SSH off until it's claimed, so "did the install finish?" is answered by `relish machines` listing the unit, not by SSH. Boot logs are matched from a line count taken before each action, never by clock time. And no check pipes into `grep -q`:
+
+```bash
+set -o pipefail
+relish nodes | grep -q "wyse-1 .* alive"   # can fail on a match
+```
+
+`grep -q` exits as soon as it finds a match. If `relish` is still writing, its next write hits a closed pipe and it dies of `SIGPIPE`, and with `pipefail` the whole pipeline reports that failure. The check fails because it succeeded. Capturing the output first (`out=$(relish nodes)`, then `grep -q ... <<<"$out"`) removes the race.
+
+The one step that can do real damage is the install, which wipes every disk it netboots. On 5 December a restarted netboot, from a script written for the morning's install, wiped the council's leader in the afternoon. So only the install step writes the wiping script, only after `LAB_CONFIRM_WIPE` names the lab or someone types `wipe <lab name>`, and both the step and the script refuse once the lab is marked installed. A test reads the run sheet and fails if any other function asks for a wipe.
+
 ## What bit us
 
 Most of the spike's time went into bugs that no amount of documentation would have predicted.
