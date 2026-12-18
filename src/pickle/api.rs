@@ -2983,37 +2983,37 @@ mod tests {
         }
     }
 
-    /// Short limits standing in for the production 30 s idle timeout, so
-    /// the timing tests run in about a second.
-    fn quick_limits() -> super::super::pull::PeerTransferLimits {
-        super::super::pull::PeerTransferLimits {
-            idle: std::time::Duration::from_millis(250),
-            min_bytes_per_second: 2_000,
-            floor_grace: std::time::Duration::from_millis(250),
-        }
-    }
+    // The paced-peer tests keep the peer's gaps small against a much longer
+    // limit, so a host that stalls a test for a second can't fail it: each
+    // test's verdict only flips if the limit it guards stops working
+    // (#2955; these used 50 ms gaps against a 250 ms idle limit).
 
     #[tokio::test]
     async fn steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout() {
         // #2773: a pull used to have to finish the whole blob inside one
-        // fixed deadline. Here the transfer takes about four idle windows
-        // but bytes never stop, so it must complete.
+        // fixed deadline. Here the transfer takes one and a half idle
+        // windows, but bytes never stop for longer than a 20 ms gap, so it
+        // must complete. The production floor's 30 s grace keeps the floor
+        // out of it.
         let (state, _directory) = test_state();
-        let chunks: Vec<axum::body::Bytes> = (0..20u8)
+        let chunks: Vec<axum::body::Bytes> = (0..150u8)
             .map(|index| axum::body::Bytes::from(vec![index; 4096]))
             .collect();
         let whole: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
         let digest = compute_sha256(&whole);
         let (peer, server) =
-            serve_paced_peer(chunks, std::time::Duration::from_millis(50), false).await;
-        let limits = quick_limits();
+            serve_paced_peer(chunks, std::time::Duration::from_millis(20), false).await;
+        let limits = idle_limits(std::time::Duration::from_secs(2));
         let started = std::time::Instant::now();
-        state
-            .pull_peer_blob(&peer, "ordinary", &digest, &reqwest::Client::new(), limits)
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            PICKLE_HANG_GUARD,
+            state.pull_peer_blob(&peer, "ordinary", &digest, &reqwest::Client::new(), limits),
+        )
+        .await
+        .expect("the pull finished")
+        .unwrap();
         assert!(
-            started.elapsed() > limits.idle * 3,
+            started.elapsed() > limits.idle,
             "the transfer must outlast the idle timeout to prove anything: {:?}",
             started.elapsed()
         );
@@ -3024,26 +3024,31 @@ mod tests {
 
     #[tokio::test]
     async fn peer_that_stalls_mid_blob_fails_within_the_idle_timeout() {
+        // The production floor's 30 s grace keeps the floor out of it, so
+        // only the idle limit can end this pull before the hang guard.
         let (state, directory) = test_state();
         let chunks = vec![axum::body::Bytes::from(vec![7u8; 4096]); 2];
         let (peer, server) =
             serve_paced_peer(chunks, std::time::Duration::from_millis(10), true).await;
-        let limits = quick_limits();
+        let limits = idle_limits(std::time::Duration::from_secs(1));
         let started = std::time::Instant::now();
-        let error = state
-            .pull_peer_blob(
+        let error = tokio::time::timeout(
+            PICKLE_HANG_GUARD,
+            state.pull_peer_blob(
                 &peer,
                 "ordinary",
                 &compute_sha256(b"never arrives"),
                 &reqwest::Client::new(),
                 limits,
-            )
-            .await
-            .unwrap_err();
+            ),
+        )
+        .await
+        .expect("the stalled pull gave up before the hang guard")
+        .unwrap_err();
         let elapsed = started.elapsed();
         assert!(error.to_string().contains("no bytes for"), "{error}");
         assert!(elapsed >= limits.idle, "{elapsed:?}");
-        assert!(elapsed < limits.idle * 4, "{elapsed:?}");
+        assert!(elapsed < limits.idle * 10, "{elapsed:?}");
         assert_eq!(
             std::fs::read_dir(directory.path().join("uploads"))
                 .unwrap()
@@ -3056,28 +3061,40 @@ mod tests {
 
     #[tokio::test]
     async fn peer_trickling_below_the_throughput_floor_fails() {
-        // One byte every 50 ms never trips the idle timeout, but at 20 B/s
-        // it is far below the 2,000 B/s floor, so the pull gives up soon
-        // after the grace period instead of holding a fetch slot for ever.
+        // One byte every 20 ms never trips the 30 s idle timeout, but at
+        // 50 B/s it is far below the 2,000 B/s floor, so the pull gives up
+        // soon after the half-second grace instead of holding a fetch slot
+        // for ever. The peer would take 20 s to send everything.
         let (state, directory) = test_state();
         let chunks = vec![axum::body::Bytes::from_static(b"x"); 1_000];
         let (peer, server) =
-            serve_paced_peer(chunks, std::time::Duration::from_millis(50), false).await;
-        let limits = quick_limits();
+            serve_paced_peer(chunks, std::time::Duration::from_millis(20), false).await;
+        let limits = super::super::pull::PeerTransferLimits {
+            idle: std::time::Duration::from_secs(30),
+            min_bytes_per_second: 2_000,
+            floor_grace: std::time::Duration::from_millis(500),
+        };
         let started = std::time::Instant::now();
-        let error = state
-            .pull_peer_blob(
+        let error = tokio::time::timeout(
+            PICKLE_HANG_GUARD,
+            state.pull_peer_blob(
                 &peer,
                 "ordinary",
                 &compute_sha256(b"never arrives"),
                 &reqwest::Client::new(),
                 limits,
-            )
-            .await
-            .unwrap_err();
+            ),
+        )
+        .await
+        .expect("the trickle was cut before the hang guard")
+        .unwrap_err();
         let elapsed = started.elapsed();
         assert!(error.to_string().contains("throughput floor"), "{error}");
-        assert!(elapsed < limits.floor_grace * 4, "{elapsed:?}");
+        assert!(elapsed >= limits.floor_grace, "{elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "the floor, not the end of the body, stopped it: {elapsed:?}"
+        );
         assert_eq!(
             std::fs::read_dir(directory.path().join("uploads"))
                 .unwrap()
@@ -6839,15 +6856,18 @@ mod tests {
     }
 
     /// REG4: hashing a large blob runs off the async runtime, so it doesn't
-    /// stall other requests. We push a sizable monolithic blob while a
-    /// cheap request runs concurrently; the cheap one must not be blocked.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// stall other requests. The runtime has one thread, and the upload's
+    /// hash is held until the test releases it, as a long hash would run.
+    /// A hash on the async thread would block that thread, the cheap
+    /// request could only run after it, and the hold would time out instead
+    /// of being released (#2955: two workers let the second answer anyway).
+    #[tokio::test(flavor = "current_thread")]
     async fn large_blob_hash_does_not_block_other_requests() {
         let (state, _dir) = test_state();
+        let hold = state.store.hold_upload_hashes();
         let app = test_router(state);
 
-        // 16 MiB monolithic blob → real hashing work.
-        let big = vec![0xABu8; 16 * 1024 * 1024];
+        let big = vec![0xABu8; 1024 * 1024];
         let digest = compute_sha256(&big);
         let push_app = app.clone();
         let push = tokio::spawn(async move {
@@ -6864,19 +6884,26 @@ mod tests {
                 .status()
         });
 
-        // A cheap GET /v2/ must complete promptly even while the hash runs.
-        let cheap = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            app.oneshot(
+        tokio::time::timeout(PICKLE_HANG_GUARD, hold.started())
+            .await
+            .expect("the upload reached its hash");
+        assert!(
+            !hold.passed(),
+            "the hash held the only async thread until it gave up waiting"
+        );
+        let cheap = app
+            .oneshot(
                 axum::http::Request::builder()
                     .uri("/v2/")
                     .body(Body::empty())
                     .unwrap(),
-            ),
-        )
-        .await;
-        assert!(cheap.is_ok(), "cheap request blocked by hashing");
-        assert_eq!(cheap.unwrap().unwrap().status(), StatusCode::OK);
+            )
+            .await
+            .unwrap();
+        assert_eq!(cheap.status(), StatusCode::OK);
+        assert!(!hold.passed(), "the cheap request answered mid-hash");
+        hold.release();
         assert_eq!(push.await.unwrap(), StatusCode::CREATED);
+        assert!(hold.released_in_time());
     }
 }
