@@ -1,0 +1,102 @@
+# 0.4.0 freeze: the issues the train resolves
+#
+# Collected on 17 December 2026 from `git log origin/main..origin/release-0-4-0`
+# (332 commits, the train tip a03f68ebd, the qualified candidate 3) and the
+# train's merged PRs, then checked against each issue open in the 0.4.0
+# milestone on GitHub (docs/releasing.md, "Every issue closes itself"), and
+# rechecked on 18 December. Paste the "Fixes" block into the gate PR's body
+# when it's rebuilt. Lines that start with "#" are notes, not part of the
+# block.
+#
+# The train's commits mostly say "Part of #N", so the gate PR's body is what
+# closes these. Every issue in the block is open in the 0.4.0 milestone.
+# #3001, #3002 and #3005 are the gate's own finds on candidates 1 and 2,
+# fixed by #3003 and #3006 before candidate 3.
+
+# --- Fixes: the train resolves these; each is open in the 0.4.0 milestone ---
+
+Fixes #2961
+Fixes #2935
+Fixes #2928
+Fixes #2926
+Fixes #2925
+Fixes #2924
+Fixes #2923
+Fixes #2909
+Fixes #2897
+Fixes #2888
+Fixes #2885
+Fixes #2873
+Fixes #2872
+Fixes #2867
+Fixes #2865
+Fixes #2849
+Fixes #2848
+Fixes #2836
+Fixes #2833
+Fixes #2830
+Fixes #2829
+Fixes #2819
+Fixes #2816
+Fixes #2802
+Fixes #2801
+Fixes #2787
+Fixes #2786
+Fixes #2773
+Fixes #2770
+Fixes #2763
+Fixes #2751
+Fixes #2744
+Fixes #2743
+Fixes #2741
+Fixes #2726
+Fixes #2720
+Fixes #2701
+Fixes #2699
+Fixes #2685
+Fixes #2684
+Fixes #2683
+Fixes #2682
+Fixes #2680
+Fixes #2679
+Fixes #2663
+Fixes #2646
+Fixes #2644
+Fixes #2643
+Fixes #2624
+Fixes #2619
+Fixes #2605
+Fixes #2568
+Fixes #2539
+Fixes #2363
+Fixes #1667
+Fixes #1366
+Fixes #1309
+Fixes #1215
+Fixes #634
+Fixes #3001
+Fixes #3002
+Fixes #3005
+
+# --- Part of: the train works on these, and they stay open on purpose ---
+#
+# #2109  The failover ingress address ships in 0.4.0 and passed on the Wyse
+#        lab (moves 2.8-3.2 s, failover 8.2-9.4 s, 3 of 3 rounds); the
+#        issue stays open for the Wyse exit test.
+# #2116  The proposals half of #1093's exit test: Part B is still to come.
+# #2557  Agent-guided setup over SSH: the train has what an agent-guided
+#        session found (#2938); the cloud run is still to come.
+# #2561  The lite profile: a 1 GB cloud run is still to come.
+# #2946  The soak's malloc point before leak-rss is on the train (#2974);
+#        the harness miscount and the residual growth stay open.
+# #3012  One 778 ms agent-loop stall in the V02 fast tier on an instruction
+#        fetch outside the eager code lock: accepted for 0.4.0 (maintainer,
+#        17 Dec); the fix (vm.compact_unevictable_allowed=0, 2 MiB code
+#        alignment) goes in 0.4.1.
+#
+# --- Stay open, nothing to close on the train: move at release ---
+#
+# #1679  The agent-versus-Kubernetes benchmark.
+# #2583  The appliance's journal on disk earlier, and the warm-reboot link
+#        failure.
+# #2980  A flake (502 instead of 401 under load), fixed on a 0.4.1 branch.

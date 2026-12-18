@@ -1088,6 +1088,61 @@ Three things to check before you start the fresh cluster:
   and `[alerts.thresholds]` sets the four built-in rules per node
   ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
 
+### Upgrading from 0.3.6
+
+0.4.0 can't roll onto a 0.3.6 cluster, which speaks protocol 63 and state
+format 79. The release makes one bump for all its changes: the protocol
+moves from 63 to 64 and the state format from 79 to 80. Among other things,
+council state now holds the cluster's ACME account and certificates
+([#1667](https://github.com/reliaburger/reliaburger/issues/1667)) and its
+failover addresses
+([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), a health
+check can have no `path` and a `tcp` or `exec` protocol
+([#634](https://github.com/reliaburger/reliaburger/issues/634)), and each
+worker keeps one reporting connection open to the leader
+([#2605](https://github.com/reliaburger/reliaburger/issues/2605)); the full
+list is in `src/compatibility.rs`. Nodes refuse 63/79 peers and data
+directories, and a 0.3.6 leader refuses `relish upgrade start v0.4.0`
+before it records a run.
+
+The move is a fresh cluster, as [from 0.2.0](#upgrading-from-020), with the
+same losses, but it's the first that doesn't need your manifests: 0.3.6 has
+`relish cluster export`
+([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). Export
+from the 0.3.6 cluster, start the 0.4.0 one, and import, as the manual's
+[Upgrades chapter](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)
+shows; the export's `manifest.toml` lists what it left out (tokens, history,
+volume data and the rest). 0.4.0's gate didn't run this crossing
+([closure](qualification/2026-12-17-v0.4.0-release-closure.md#not-run-in-this-gate)),
+so check every app comes up healthy before you throw the old cluster's data
+directories away.
+
+Four things to check before you start the fresh cluster:
+
+- **Appliance clusters.** Reinstall the machines on the 0.4.0 OS image with
+  `relish netboot` and `relish machines claim`. 0.3.6's `relish os upgrade`
+  refuses an image whose Bun speaks other formats than the cluster
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)), so
+  it refuses 0.4.0's.
+- **Apps with a `port` and no `[health]`.** They now get a TCP check on
+  that port, and take traffic only once it accepts. An app that declares a
+  `port` it never listens on never becomes ready, and is given up after
+  five minutes as `never-ready`: fix the `port`, or remove it
+  ([#634](https://github.com/reliaburger/reliaburger/issues/634)).
+- **Health restarts.** A failing check withdraws an instance from traffic
+  at once and restarts it only after `restart_after` seconds (60 by
+  default) still failing; 0.3.6 restarted it after `threshold_unhealthy`
+  failures. Set `restart_after` lower for an app that should restart
+  sooner, or `restart = false` for one that never should. Scripts that read
+  instance states see `starting`, `ready` and `not-ready` where they saw
+  `health-wait`, `running` and `unhealthy`.
+- **Agents.** The envelope is `relish.agent/v2`
+  ([#2829](https://github.com/reliaburger/reliaburger/issues/2829)): an
+  agent that parses the old one's `untrusted` objects, or expects `null`
+  fields, needs updating. `relish agent guide` prints a core with an index,
+  and `--section NAME` fetches the rest
+  ([#2819](https://github.com/reliaburger/reliaburger/issues/2819)).
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub
