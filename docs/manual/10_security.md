@@ -476,6 +476,24 @@ It can't apply, stop, delete or roll back anything itself. That's the
 boundary the cluster enforces: an agent using your admin token is you, as far
 as the cluster can tell.
 
+One exception, which you grant by name: `--faults` lets a deployer agent
+token scoped to `--namespaces` inject and clear workload faults there, for
+a game day, and nothing else:
+
+```sh
+relish token create --name holmes-chaos --agent --role deployer \
+  --namespaces shop-staging --faults --ttl 2h
+```
+
+You're its **sponsor**: the token records who made it, and every `fault.*`
+audit record from it carries `author_kind = "agent"` and `sponsor`, your
+token's name (and `sponsor_principal`, its credential id). The faults are
+held to rails no flag overrides: workload faults only, no safety-rail
+overrides, the node's `inject_agent_workload_faults` operation, a lease on
+the app or namespace, and at most 15 minutes, never past the token's
+expiry. Revoking the token clears every fault it injected, on every node
+(`fault.cleared-on-revoke`). `chaos` has the whole list.
+
 A proposal is a question for a person. The cluster writes everything you read
 about it from its own state, not the agent's words: a plain-language summary,
 the field diff, the blast radius (apps, nodes, instances replaced, started

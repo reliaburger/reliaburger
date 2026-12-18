@@ -6901,6 +6901,17 @@
           "sources": [
             "tests/cluster_failover.rs"
           ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
+          "binary": "reliaburger::cluster_failover",
+          "test": "revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
         }
       ]
     },

@@ -735,3 +735,61 @@ async fn the_grant_opens_the_fault_routes_and_no_other_write_route() {
     }
     assert!(differ.is_empty(), "the grant changed: {differ:#?}");
 }
+
+/// `relish agent fault inject` and `clear` over real HTTP (#2845): the
+/// granted agent injects under its lease and cleans up after itself; the
+/// same command with an agent token without the grant is `forbidden`.
+#[tokio::test]
+async fn the_agent_fault_commands_inject_and_clear_over_http() {
+    use crate::relish::agent::fault::{ClearArgs, InjectArgs, InjectKind, clear, inject};
+    let day = game_day("agent-fault-commands", agent_chaos_policy()).await;
+    day.lease_staging(&day.chaos).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = day.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let args = InjectArgs {
+        // DNS, because a delay needs Linux traffic control, which this
+        // portable test hasn't got.
+        kind: InjectKind::Dns,
+        app: "api".to_string(),
+        namespace: "shop-staging".to_string(),
+        value: None,
+        from: None,
+        instance: None,
+        count: None,
+        duration: None,
+        reason: "does checkout hold its SLO with a slow api?".to_string(),
+    };
+    let plain = crate::relish::client::BunClient::new_with_token(&url, Some(&day.plain));
+    let refused = inject(&plain, &args).await.unwrap_err();
+    assert_eq!(
+        refused.code,
+        crate::relish::agent::ErrorCode::Forbidden,
+        "{refused:?}"
+    );
+
+    let chaos = crate::relish::client::BunClient::new_with_token(&url, Some(&day.chaos));
+    let injected = inject(&chaos, &args).await.unwrap();
+    assert_eq!(injected.data.fault.injected_by, "holmes-chaos");
+    assert_eq!(injected.data.fault.duration_seconds, Some(300));
+    assert_eq!(day.faults().await.len(), 1);
+
+    let cleared = clear(
+        &chaos,
+        &ClearArgs {
+            id: None,
+            namespace: Some("shop-staging".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!cleared.data.cleared.is_empty());
+    assert!(day.faults().await.is_empty());
+}
