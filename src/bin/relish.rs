@@ -6933,10 +6933,10 @@ mod tests {
         );
     }
 
-    /// Every `relish ...` command quoted in backticks in `source`'s
-    /// non-test half, cut before its first argument placeholder or flag.
+    /// Every `relish ...` command quoted in backticks in `source`, outside
+    /// its `#[cfg(test)]` items, cut before its first argument placeholder or flag.
     fn quoted_relish_commands(source: &str) -> Vec<Vec<String>> {
-        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let code = reliaburger::relish::agent::source::production_lines(source).join("\n");
         code.match_indices("`relish ")
             .map(|(start, opening)| {
                 let rest = &code[start + opening.len()..];

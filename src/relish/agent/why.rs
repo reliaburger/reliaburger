@@ -23,7 +23,7 @@ use super::diagnose::{
     ExplainData, ManualPointer, SourceSite, load_bundle, manual_pointer, show_step,
 };
 use super::envelope::{AgentError, BuildInfo, CommandName, ErrorCode, NextStep};
-use super::source::{Answer, Bundle, ItemKind, enclosing_items, render_answer};
+use super::source::{Answer, Bundle, ItemKind, enclosing_items, production_lines, render_answer};
 use super::timeline::{self, Scope, SourceState, TimelineEntry, Window};
 use super::untrusted::Untrusted;
 use crate::bun::decisions::{self, DecisionKind, RULES};
@@ -430,7 +430,8 @@ pub fn rule_sites(bundle: &Bundle, id: &str) -> Vec<SourceSite> {
     let needle = format!("\"{id}\"");
     bundle
         .texts()
-        .filter(|(path, _)| is_production_source(path))
+        // Only a file that names it is worth reading as Rust.
+        .filter(|(path, text)| is_production_source(path) && text.contains(&needle))
         .flat_map(|(path, text)| {
             let lines = production_lines(text);
             lines
@@ -454,20 +455,6 @@ pub fn rule_sites(bundle: &Bundle, id: &str) -> Vec<SourceSite> {
                 .collect::<Vec<_>>()
         })
         .collect()
-}
-
-/// The lines of `text` before its test module. Unlike the finding search,
-/// a `#[cfg(test)]` on a single helper doesn't end the file: only one on a
-/// `mod`.
-fn production_lines(text: &str) -> Vec<&str> {
-    let lines: Vec<&str> = text.lines().collect();
-    let end = lines
-        .windows(2)
-        .position(|pair| {
-            pair[0].trim() == "#[cfg(test)]" && pair[1].trim_start().starts_with("mod ")
-        })
-        .unwrap_or(lines.len());
-    lines[..end].to_vec()
 }
 
 /// Whether `path` is Rust that ships: under `src/`, not the catalogue and

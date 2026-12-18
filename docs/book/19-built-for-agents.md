@@ -1375,10 +1375,32 @@ a table is stale the next time anyone edits `diagnose.rs`, so `explain`
 doesn't keep one. It reads `src/relish/wtf/diagnose.rs` out of the source
 bundle compiled into `relish` (the bundle `relish agent source` reads, which
 we'll get to shortly), searches it for the id as a string literal
-(`"crashloop"`, quotes included, so `"crashloops"` doesn't match), stops at
-the file's `#[cfg(test)]`, and names the function around the line with
+(`"crashloop"`, quotes included, so `"crashloops"` doesn't match), skips the
+file's `#[cfg(test)]` items, and names the function around the line with
 `enclosing_items`, the same scan `source show` uses. The answer is right for the binary that gave
 it, by construction.
+
+Skipping the test items took two tries. The first version simply stopped
+reading at the first line that said `#[cfg(test)]`, on the theory that a
+file's tests sit in one `mod tests` at the bottom. They don't always. A
+test-only counter or fault hook can sit between production items, and
+everything below it vanished from the search. That's how #3024 turned up: a
+test counter added above a threshold constant in `src/sesame/token.rs`, and
+the check that every threshold constant is defined once said the constant
+didn't exist. Now `source::production_lines` reads the file as Rust tokens
+and blanks only what each `#[cfg(test)]` applies to: a `mod tests { ... }`, a
+`fn`, a `use`, a `const`, a struct field or a statement. Each line keeps its
+place, so line numbers still match the file.
+
+It's a small tokeniser, not a parser. The parser most Rust tools use, `syn`,
+is already in our dev-dependencies, but in `relish` itself it would link a
+whole Rust parser into the binary for one search. Most of the tokeniser's work is staying out of the
+places a brace doesn't count: strings, raw strings like `r#"}"#`, char
+literals like `'{'`, nested `/* */` comments, and lifetimes. A lifetime
+starts with a quote too: `'a` is a lifetime and `'a'` is a char, and the
+only way to tell is whether another quote follows the letter. The same
+`production_lines` serves `relish agent why`'s rule search, which had its own
+copy that stopped at the first `#[cfg(test)]` followed by a `mod`.
 
 That only works if every id has exactly one home. A test over the real
 bundle checks it both ways. Every id in the catalogue must appear in
