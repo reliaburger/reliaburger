@@ -712,7 +712,7 @@ pub async fn retire_address_forwarding_with_commands(
         address: Ipv4Addr,
     ) -> Result<Vec<u16>, String> {
         let output = executor
-            .output("nft", &["-j", "list", "ruleset"])
+            .query("nft", &["-j", "list", "ruleset"])
             .await
             .map_err(|error| format!("cannot inspect address forwarding: {error}"))?;
         if output.exit_code != Some(0) {
@@ -936,7 +936,7 @@ async fn ensure_nft_table(executor: &impl RuntimeCommandExecutor) -> Result<(), 
 /// one-shot rules.
 async fn list_chain(executor: &impl RuntimeCommandExecutor, chain: &str) -> Result<String, String> {
     let output = executor
-        .output("nft", &["-a", "list", "chain", "ip", "reliaburger", chain])
+        .query("nft", &["-a", "list", "chain", "ip", "reliaburger", chain])
         .await
         .map_err(|e| format!("failed to list chain {chain}: {e}"))?;
 
