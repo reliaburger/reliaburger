@@ -266,6 +266,14 @@ pub(super) async fn token_revoke_handler(
         return Json(serde_json::json!({ "message": message })).into_response();
     }
 
+    // An agent token's faults go with it (#2845): read whether it had the
+    // grant before the revoke takes it out of the store.
+    let had_fault_grant = council
+        .security_state()
+        .await
+        .api_tokens
+        .iter()
+        .any(|token| token.name == req.name && token.fault_grant.is_some());
     match council
         .write(crate::council::RaftRequest::RevokeApiToken {
             name: req.name.clone(),
@@ -279,7 +287,13 @@ pub(super) async fn token_revoke_handler(
         )
             .into_response(),
         Ok(_) => {
-            let message = drop_revoked_token(&state, council, &req.name).await;
+            let mut message = drop_revoked_token(&state, council, &req.name).await;
+            if had_fault_grant {
+                message.push_str(
+                    &clear_revoked_agents_faults(&state, auth.as_deref(), &headers, &req.name)
+                        .await,
+                );
+            }
             record_caller_audit(
                 &state,
                 auth.as_deref(),
@@ -296,6 +310,29 @@ pub(super) async fn token_revoke_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// Clear every fault the revoked agent token `name` injected, on every
+/// node, as the person revoking it (#2845), and say how that went. A node
+/// that can't be reached keeps its copy until it expires, which an agent's
+/// fault does within 15 minutes.
+async fn clear_revoked_agents_faults(
+    state: &ApiState,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    headers: &HeaderMap,
+    name: &str,
+) -> String {
+    let params = std::collections::HashMap::from([("agent_token".to_string(), name.to_string())]);
+    let answer = super::faults::clear_faults_in_scope(state, auth, headers, &params).await;
+    if answer.status().is_success() {
+        "; cleared the faults it injected".to_string()
+    } else {
+        format!(
+            "; couldn't clear the faults it injected ({}): `relish fault list` shows them, and \
+             they expire within 15 minutes",
+            answer.status()
+        )
     }
 }
 
@@ -347,6 +384,10 @@ pub(super) async fn token_create_handler(
         /// `admin`, short-lived (#1682).
         #[serde(default)]
         agent: bool,
+        /// An agent token's grant to inject and clear workload faults in
+        /// its namespaces (#2845): needs `agent`, `deployer` and namespaces.
+        #[serde(default)]
+        faults: bool,
         /// No expiry, overriding the node's default lifetime.
         #[serde(default)]
         no_expiry: bool,
@@ -515,13 +556,34 @@ pub(super) async fn token_create_handler(
         req.ttl_days,
         req.ttl_seconds,
         req.no_expiry,
-    ) {
+    )
+    .or_else(|| fault_grant_refusal(&req.role, req.agent, req.faults, &scope))
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": refusal })),
         )
             .into_response();
     }
+    // The person minting the grant is its sponsor, named on every fault the
+    // agent injects. A cluster with no token yet has nobody to name.
+    let fault_grant = match (req.faults, auth.as_deref()) {
+        (false, _) => None,
+        (true, Some(sponsor)) => Some(crate::sesame::types::FaultGrant {
+            sponsor: sponsor.token_name.clone(),
+            sponsor_principal: sponsor.principal_id.clone(),
+        }),
+        (true, None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "a fault grant names the person who made it: create an admin \
+                              token first and mint the agent's with it"
+                })),
+            )
+                .into_response();
+        }
+    };
     let ttl_days = req.ttl_days;
     let ttl_seconds = req
         .ttl_seconds
@@ -583,6 +645,7 @@ pub(super) async fn token_create_handler(
             if req.agent {
                 created.token.kind = crate::sesame::types::TokenKind::Agent;
             }
+            created.token.fault_grant = fault_grant.clone();
             created
         }
         Err(e) => {
@@ -625,6 +688,9 @@ pub(super) async fn token_create_handler(
     if let Some(namespaces) = &req.namespaces {
         details.insert("namespaces".to_string(), namespaces.join(","));
     }
+    if fault_grant.is_some() {
+        details.insert("faults".to_string(), "true".to_string());
+    }
     record_caller_audit(
         &state,
         auth.as_deref(),
@@ -638,6 +704,7 @@ pub(super) async fn token_create_handler(
         "name": req.name,
         "role": req.role,
         "kind": if req.agent { "agent" } else { "human" },
+        "faults": req.faults,
         "token": created.plaintext,
         "expires_at": expires_unix,
     }))
@@ -1405,6 +1472,42 @@ pub(crate) const DEFAULT_AGENT_TOKEN_TTL_SECONDS: u64 = 8 * 60 * 60;
 
 /// The longest agent token: 7 days.
 pub(crate) const MAX_AGENT_TOKEN_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Why a request for a fault grant (#2845) can't have one, if it can't: the
+/// grant is for an agent token, with the `deployer` role it's judged with
+/// on the fault routes, confined to namespaces it names.
+fn fault_grant_refusal(
+    role: &str,
+    agent: bool,
+    faults: bool,
+    scope: &crate::sesame::types::TokenScope,
+) -> Option<String> {
+    if !faults {
+        return None;
+    }
+    if !agent {
+        return Some(
+            "faults is a grant for an agent token (--agent); a person's deployer token \
+             already injects faults"
+                .to_string(),
+        );
+    }
+    if role != "deployer" {
+        return Some("an agent token with the fault grant needs --role deployer".to_string());
+    }
+    if scope
+        .namespaces
+        .as_ref()
+        .is_none_or(|namespaces| namespaces.is_empty())
+    {
+        return Some(
+            "an agent token with the fault grant needs --namespaces: it injects faults only \
+             in the namespaces it names"
+                .to_string(),
+        );
+    }
+    None
+}
 
 /// Why a token request breaks the agent token rules, or the lifetime
 /// rules every token shares, if it does.

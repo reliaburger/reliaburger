@@ -808,6 +808,7 @@ pub(super) fn workload_fault_static_capabilities() -> crate::bun::capabilities::
 
 fn workload_fault_body(acknowledged: bool, injected_by: &str) -> String {
     serde_json::to_string(&crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::DnsNxdomain,
@@ -827,6 +828,7 @@ fn workload_fault_body(acknowledged: bool, injected_by: &str) -> String {
 
 fn council_partition_body(acknowledged: bool) -> String {
     serde_json::to_string(&crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::CouncilPartition {
@@ -848,6 +850,7 @@ fn council_partition_body(acknowledged: bool) -> String {
 
 fn node_kill_body(acknowledged: bool) -> String {
     serde_json::to_string(&crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::NodeKill {
@@ -869,6 +872,7 @@ fn node_kill_body(acknowledged: bool) -> String {
 
 fn node_pressure_body(acknowledged: bool) -> String {
     serde_json::to_string(&crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::NodePressure {

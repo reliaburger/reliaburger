@@ -425,6 +425,7 @@ pub async fn obtain(
         // An agent's MCP connection carries an agent token (#1682): the
         // audit log names it as one, and a deployer one only proposes.
         agent: true,
+        faults: false,
     };
     let issued = bounded(admin.token_create(&request)).await?;
     let fresh = StoredToken {

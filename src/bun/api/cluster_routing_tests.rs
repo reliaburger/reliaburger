@@ -110,6 +110,7 @@ fn summary_of(fault: &FakeFault) -> FaultSummary {
 
 fn request_summary(id: u64, request: &FaultRequest) -> FaultSummary {
     FaultSummary {
+        author: None,
         task_index: None,
         id,
         fault_type: request.fault_type.to_string(),
@@ -549,6 +550,7 @@ async fn start_cluster_with_desired(
 
 fn kill(count: u32) -> FaultRequest {
     FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count },

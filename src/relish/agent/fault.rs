@@ -170,6 +170,7 @@ mod tests {
         nodes: &[&str],
     ) -> FaultSummary {
         FaultSummary {
+            author: None,
             id,
             fault_type: fault_type.to_string(),
             target_service: service.to_string(),

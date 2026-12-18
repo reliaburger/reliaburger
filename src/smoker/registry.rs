@@ -50,6 +50,7 @@ impl FaultRegistry {
         rule.task_index = request.task_index;
         rule.target_node = request.target_node.clone();
         rule.reason = request.reason.clone();
+        rule.author = request.author.clone();
         if matches!(rule.fault_type, FaultType::Kill { .. }) {
             // A kill is instantaneous, but stays listed while its replicas
             // count as out (`KILL_SETTLE`).
@@ -303,6 +304,7 @@ mod tests {
 
     fn delay_request(service: &str, duration_secs: u64) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Delay {
@@ -325,6 +327,7 @@ mod tests {
 
     fn kill_request(service: &str) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Kill { count: 1 },

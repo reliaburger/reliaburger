@@ -144,6 +144,18 @@ pub(super) async fn fault_inject_handler(
         }
         *context = crate::sesame::auth::console_kill_context();
     }
+    // An agent token with the fault grant (#2845): its own rails, then the
+    // granted role for this request only, as the console's above.
+    if let Some(axum::Extension(context)) = auth.as_mut()
+        && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+    {
+        match super::agent_faults::admit_agent_injection(&state, context, &token, &mut request)
+            .await
+        {
+            Ok(admitted) => *context = admitted,
+            Err(response) => return response,
+        }
+    }
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
         crate::sesame::types::ApiRole::Deployer,
@@ -334,6 +346,7 @@ pub(super) async fn apply_fault_locally(
     request.injected_by = auth
         .map(|auth| auth.token_name.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());
+    request.author = super::agent_faults::fault_author(state, auth).await;
     let audit_principal = auth
         .map(|auth| auth.principal_id.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());
@@ -447,8 +460,11 @@ pub(super) struct FaultAudit<'a> {
 pub(super) async fn record_fault_audit(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
-    audit: FaultAudit<'_>,
+    mut audit: FaultAudit<'_>,
 ) {
+    audit
+        .details
+        .extend(super::agent_faults::agent_audit_details(state, auth).await);
     record_caller_action(
         state,
         auth,
@@ -1509,6 +1525,16 @@ pub(super) async fn fault_clear_handler(
     Path(id): Path<u64>,
     Query(query): Query<FaultClearQuery>,
 ) -> Response {
+    let mut auth = auth;
+    if let Some(axum::Extension(context)) = auth.as_mut()
+        && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+    {
+        match super::agent_faults::admit_agent_clear(&state, context, &token, query.node.is_some())
+        {
+            Ok(admitted) => *context = admitted,
+            Err(response) => return response,
+        }
+    }
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
         crate::sesame::types::ApiRole::Deployer,
@@ -1898,6 +1924,15 @@ pub(super) async fn fault_clear_all_handler(
     headers: HeaderMap,
     Query(mut params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    let mut auth = auth;
+    if let Some(axum::Extension(context)) = auth.as_mut()
+        && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+    {
+        match super::agent_faults::admit_agent_clear(&state, context, &token, false) {
+            Ok(admitted) => *context = admitted,
+            Err(response) => return response,
+        }
+    }
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
         crate::sesame::types::ApiRole::Deployer,
@@ -1915,7 +1950,7 @@ pub(super) async fn fault_clear_all_handler(
         }
         params.insert("local".to_string(), "true".to_string());
     }
-    if params.contains_key("injection_node") {
+    if params.contains_key("injection_node") || params.contains_key("agent_token") {
         return clear_faults_in_scope(&state, auth.as_deref(), &headers, &params).await;
     }
     // `?service=NAME` clears only that service's faults; no query clears all
@@ -2134,7 +2169,7 @@ pub(super) fn fault_ids_in_clear_scope(
 /// Each peer gets the caller's own credential and repeats every check, so
 /// none clears more than the caller's scope. Audited on each node with the
 /// ids it cleared.
-async fn clear_faults_in_scope(
+pub(super) async fn clear_faults_in_scope(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
     headers: &HeaderMap,
@@ -2169,6 +2204,18 @@ async fn clear_faults_in_scope(
     if let Some(injection) = &injection {
         let here = local_node_name(state);
         faults.retain(|fault| fault.injection_on(&here) == *injection);
+    }
+    // `?agent_token=NAME`: only the faults that agent token injected, as a
+    // revoke clears them (#2845).
+    let revoked = params.get("agent_token").filter(|name| !name.is_empty());
+    if let Some(name) = revoked {
+        faults.retain(|fault| {
+            fault.injected_by == *name
+                && fault
+                    .author
+                    .as_ref()
+                    .is_some_and(crate::smoker::types::FaultAuthor::is_agent)
+        });
     }
     let permissions = permission_map(state).await;
     let ids = fault_ids_in_clear_scope(auth, &faults, namespace.as_deref(), &permissions);
@@ -2212,11 +2259,16 @@ async fn clear_faults_in_scope(
             format!("{}/{}", injection.node, injection.id),
         );
     }
+    if let Some(name) = revoked {
+        details.insert("revoked_token".to_string(), name.clone());
+    }
     record_fault_audit(
         state,
         auth,
         FaultAudit {
-            action: if injection.is_some() {
+            action: if revoked.is_some() {
+                "fault.cleared-on-revoke"
+            } else if injection.is_some() {
                 "fault.cleared-copies"
             } else {
                 "fault.cleared-in-scope"
@@ -2357,7 +2409,7 @@ async fn send_peer_clear(
         .filter(|(key, _)| {
             matches!(
                 key.as_str(),
-                "service" | "namespace" | "injection_node" | "injection_id"
+                "service" | "namespace" | "injection_node" | "injection_id" | "agent_token"
             )
         })
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -2474,6 +2526,7 @@ mod tests {
         namespace: Option<&str>,
     ) -> crate::smoker::types::FaultSummary {
         crate::smoker::types::FaultSummary {
+            author: None,
             id,
             fault_type: "pause".to_string(),
             target_service: service.to_string(),

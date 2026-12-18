@@ -92,6 +92,7 @@ async fn partition(
     inject_node_fault_once_council_settles(
         node,
         &reliaburger::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: reliaburger::smoker::types::FaultType::CouncilPartition {
@@ -2779,6 +2780,7 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
         .copied()
         .expect("follower exists");
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -2942,6 +2944,7 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
 
     // c3 dies: its cluster transports close and its containers go.
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -3384,6 +3387,7 @@ async fn a_killed_worker_has_its_replica_rescheduled_on_the_survivors() {
     let summary = inject_node_fault_once_council_settles(
         entry,
         &FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::NodeKill {
@@ -3525,6 +3529,7 @@ async fn a_kill_sent_to_one_node_kills_a_replica_on_another() {
     let (bystander_pid, _) = web_process(bystander).await.expect("bystander runs web");
 
     let kill = |count, node: Option<&str>| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count },
@@ -3618,6 +3623,7 @@ async fn a_network_fault_sent_to_one_node_is_installed_where_every_caller_runs()
     let summary = entry
         .client
         .inject_fault(&FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::DnsNxdomain,
@@ -4429,6 +4435,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         .copied()
         .collect();
     let request = |target: &Node, duration| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {

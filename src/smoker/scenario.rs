@@ -185,6 +185,7 @@ pub fn step_to_fault_request(
     };
 
     Ok(FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type,

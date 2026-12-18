@@ -90,6 +90,9 @@ pub struct TokenRequest {
     pub inherit_permissions: bool,
     /// An agent token (#1682): read-only unless `deployer`, never `admin`.
     pub agent: bool,
+    /// An agent token's fault grant (#2845): it may inject and clear
+    /// workload faults in its namespaces.
+    pub faults: bool,
 }
 
 /// A secret the cluster just issued, shown once.
@@ -3458,7 +3461,7 @@ impl BunClient {
                 "name": request.name, "role": request.role, "apps": request.apps,
                 "namespaces": request.namespaces, "ttl_days": ttl_days,
                 "ttl_seconds": ttl_seconds, "agent": request.agent,
-                "no_expiry": no_expiry, "inherit_permissions": request.inherit_permissions,
+                "faults": request.faults, "no_expiry": no_expiry, "inherit_permissions": request.inherit_permissions,
             }),
         )
         .await
@@ -4812,6 +4815,7 @@ mod tests {
             lifetime: TokenLifetime::Default,
             inherit_permissions: false,
             agent: false,
+            faults: false,
         };
         let refused = client.token_create(&request).await.unwrap_err();
         // A body that isn't JSON comes through as it was.

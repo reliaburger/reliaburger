@@ -474,6 +474,7 @@ fn fault_request(
     duration: Duration,
 ) -> FaultRequest {
     FaultRequest {
+        author: None,
         fault_type,
         target_service: app.to_string(),
         namespace: Some(config.namespace.clone()),

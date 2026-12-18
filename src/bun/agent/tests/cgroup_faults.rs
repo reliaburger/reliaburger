@@ -115,6 +115,7 @@ async fn inject(
     let rule = agent
         .fault_registry
         .insert(&crate::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type,

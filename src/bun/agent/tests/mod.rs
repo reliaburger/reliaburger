@@ -151,6 +151,7 @@ async fn a_trace_lists_only_the_faults_that_act_on_its_own_path() {
         agent
             .fault_registry
             .insert(&FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type,
@@ -13965,6 +13966,7 @@ fn register_fault(
     agent
         .fault_registry
         .insert(&crate::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type,
@@ -13993,6 +13995,7 @@ async fn dns_fault_refuses_unknown_namespace_or_instance_scope_without_recording
                 replica_evidence: None,
                 injection: None,
                 request: crate::smoker::types::FaultRequest {
+                    author: None,
                     workload: Default::default(),
                     task_index: None,
                     fault_type: crate::smoker::types::FaultType::DnsNxdomain,
@@ -14025,6 +14028,7 @@ async fn workload_fault_without_a_namespace_is_refused_before_recording() {
             replica_evidence: None,
             injection: None,
             request: crate::smoker::types::FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: crate::smoker::types::FaultType::Pause,
@@ -14091,6 +14095,7 @@ async fn dns_fault_keeps_its_namespace_and_each_owner_until_clear() {
                 replica_evidence: None,
                 injection: None,
                 request: crate::smoker::types::FaultRequest {
+                    author: None,
                     workload: Default::default(),
                     task_index: None,
                     fault_type: crate::smoker::types::FaultType::DnsNxdomain,
@@ -14142,6 +14147,7 @@ async fn node_fault_fence_reverses_before_acknowledging_and_blocks_late_activati
     };
     let (mut agent, gate, _) = test_cluster_fault_agent().await;
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -14223,6 +14229,7 @@ async fn clearing_a_reserved_node_fault_reports_its_reservation_until_fenced() {
     };
     let (mut agent, gate, _) = test_cluster_fault_agent().await;
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -14632,6 +14639,7 @@ async fn kill_all_is_refused_for_the_last_replica_without_a_cluster() {
     // `--count 0` means "all replicas"; killing all of a single-replica
     // service leaves zero survivors.
     let request = crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::Kill { count: 0 },
@@ -14673,6 +14681,7 @@ async fn a_local_replica_refusal_names_the_recent_kill() {
     while ev_rx.recv().await.is_some() {}
 
     let request = crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::Kill { count: 1 },
@@ -14721,6 +14730,7 @@ async fn cluster_replica_evidence_replaces_the_local_count() {
     while ev_rx.recv().await.is_some() {}
 
     let request = crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::Kill { count: 1 },

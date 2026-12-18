@@ -3907,6 +3907,7 @@ async fn the_dashboard_clears_a_fault_another_node_holds() {
 
     // A fault on web that the follower holds.
     let request = reliaburger::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: reliaburger::smoker::types::FaultType::DnsNxdomain,
