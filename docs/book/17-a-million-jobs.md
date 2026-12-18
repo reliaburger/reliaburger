@@ -3637,6 +3637,19 @@ empty. There's a cost. A command that leaves a silent daemon holding its
 stdout now gets the line too, even if the daemon never writes again. The
 helper can't tell those two cases apart, so it warns in both.
 
+The same test failed again in December, with 52 bytes of output and an
+empty tail ([#3029](https://github.com/reliaburger/reliaburger/issues/3029)).
+The 52 bytes were exactly the line: on a loaded VM, `yes` hadn't written
+anything in the 0.2 s before the command exited, so the helper stopped after
+10 ms of silence and said so, as promised. The test was what broke.
+`CapturedOutput` keeps the first 2,048 bytes in `head` and starts filling
+`tail` only once `head` is full, so an output as short as the line lives
+entirely in `head`. The test looked for it in `tail`. It now checks the end of
+`head` and `tail` taken together, and a second case starts a writer that
+sleeps for 2 s before it writes anything, which made the old check fail on
+every run. Bun was never wrong here: it stores `head` and `tail` together, so
+the line was in the task's output all along.
+
 None of this keeps a *model* loaded. Each command is still a new process that
 loads whatever it loads. Keeping a model resident between requests is a
 separate piece of work, #641.
