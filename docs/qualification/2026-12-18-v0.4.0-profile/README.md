@@ -4,8 +4,9 @@ The release profile of v0.4.0, measured beside v0.3.3 in the same VM, in alterna
 
 ## Answer
 
-<!-- Where the time goes in this release, and what changed: a short paragraph, and one line for the release log. -->
-*To be written by whoever qualifies the release.*
+**0.4.0 runs host jobs at 0.3.3's rate, and its idle Bun uses less CPU.** In the same VM, in alternating rounds, host jobs ran at 15,500 a second in both versions (ratio 1.000, interval 0.983–1.000), with the same start lag (p50 1 ms, p99 4 ms). Shared containers measured 7.2% lower (10,316.7 a second against 11,116.7, interval 0.913–0.971). But the raw-process calibration, which runs no Reliaburger code, fell 9.9% in the same rounds. Against its own raw rate, 0.4.0's shared-container scenario did slightly better (0.307 against 0.298), so the verdict is no clear change; the p99 start lag in that scenario went from 4 to 8 ms. No window failed a task. Under host jobs the time goes where it went in 0.3.3: the VM is about 60% busy, Bun's task-array leader tick and node sync take 10.6% of it and the async runtime 1.2%, and the helpers and BusyBox tasks take nearly all the rest. No host category moved more than 0.5 points. Idle, Bun used 1.33% of a core against 1.63%, switched context 288 times a second against 312, and held 15.3 MiB more (193.3 MiB against 178.0 MiB). The rules flag three lines, and none is a regression. All three come from the idle profile, where Bun had only about 120 samples in 0.3.3 and about 100 in 0.4.0, so each point is about one sample. They move a few samples between categories while Bun's idle CPU went down.
+
+Release log: on the same VM, 0.4.0 runs host jobs at 0.3.3's rate and shared containers level against the VM's own baseline; an idle Bun uses 1.3% of a core, down from 1.6%, and 15 MiB more memory.
 
 ## Compared with v0.3.3
 
@@ -74,9 +75,9 @@ Category shifts, idle cluster, share of Bun (`perfcpu-idle`):
 
 The rules don't gate a release yet (maintainer decision, 26 October 2026). Each line below needs a sentence saying why, in place of its *Explanation*.
 
-- **explain**, category-move: Bun: Raft core and log (idle cluster, share of Bun). 11.5% to 2.9%, -8.6 points. *Explanation: to be written.*
-- **explain**, category-move: Bun: API server (idle cluster, share of Bun). 8.2% to 14.6%, +6.4 points. *Explanation: to be written.*
-- **explain**, category-move: Bun: other Reliaburger code (idle cluster, share of Bun). 14.8% to 6.8%, -8.0 points. *Explanation: to be written.*
+- **explain**, category-move: Bun: Raft core and log (idle cluster, share of Bun). 11.5% to 2.9%, -8.6 points. *Explanation: about 14 samples to 3 in a profile of roughly 120 and 100. A single-node idle cluster has no Raft traffic beyond its own ticks, and Bun's idle CPU fell overall (1.63% to 1.33% of a core). This is sampling noise or less idle Raft work, not a cost anywhere else.*
+- **explain**, category-move: Bun: API server (idle cluster, share of Bun). 8.2% to 14.6%, +6.4 points. *Explanation: about 10 samples to 15, which the profile can't tell from noise. In absolute terms it's under 0.2% of one core: Bun's whole idle CPU went down.*
+- **explain**, category-move: Bun: other Reliaburger code (idle cluster, share of Bun). 14.8% to 6.8%, -8.0 points. *Explanation: about 18 samples to 7. This is the catch-all category, and 0.4.0's code moved between modules, so some frames now land in named categories (gossip, Onion, uncategorised each gained one sample). No cost was added: Bun's idle CPU went down.*
 
 ## Rates
 
