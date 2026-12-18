@@ -18,7 +18,7 @@
 /// - **Root mode**: nftables DNAT rules (kernel-level, zero overhead).
 /// - **Rootless mode**: Rust TCP proxy via tokio (userspace forwarding).
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
@@ -242,8 +242,14 @@ pub async fn setup_container_network(
     container_index: u16,
     rootless: bool,
 ) -> Result<ContainerNetwork, NetnsError> {
+    let batch_directory =
+        private_temporary_directory().map_err(|error| NetnsError::SetupFailed {
+            instance: instance_id.0.clone(),
+            reason: format!("cannot make a directory for ip batch files: {error}"),
+        })?;
     setup_container_network_with_commands(
         &DirectCommandExecutor,
+        batch_directory.path(),
         instance_id,
         node_index,
         container_index,
@@ -255,6 +261,7 @@ pub async fn setup_container_network(
 /// Prepare networking through the caller's exclusively owned command executor.
 pub async fn setup_container_network_with_commands(
     executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
     instance_id: &InstanceId,
     node_index: u16,
     container_index: u16,
@@ -290,6 +297,7 @@ pub async fn setup_container_network_with_commands(
     let gw_str = gw_ip.to_string();
     run_ip_batch(
         executor,
+        batch_directory,
         &[],
         &[
             vec!["netns", "add", &ns_name],
@@ -311,6 +319,7 @@ pub async fn setup_container_network_with_commands(
     // through the host.
     run_ip_batch(
         executor,
+        batch_directory,
         &["-n", &ns_name],
         &[
             vec!["address", "add", &c_cidr, "dev", &c_veth],
@@ -617,12 +626,23 @@ pub async fn retire_address_forwarding_with_commands(
 
 /// Remove a network namespace, veth pair, and clean up.
 pub async fn teardown_container_network(network: &ContainerNetwork) -> Result<(), NetnsError> {
-    teardown_container_network_with_commands(&DirectCommandExecutor, network).await
+    let batch_directory =
+        private_temporary_directory().map_err(|error| NetnsError::TeardownFailed {
+            instance: network.host_veth.clone(),
+            reason: format!("cannot make a directory for ip batch files: {error}"),
+        })?;
+    teardown_container_network_with_commands(
+        &DirectCommandExecutor,
+        batch_directory.path(),
+        network,
+    )
+    .await
 }
 
 /// Remove networking through a sealed executor and verify kernel resource absence.
 pub async fn teardown_container_network_with_commands(
     executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
     network: &ContainerNetwork,
 ) -> Result<(), NetnsError> {
     let ns_name = network
@@ -639,6 +659,7 @@ pub async fn teardown_container_network_with_commands(
     // deletion able to hit reuse.
     run_ip_batch_output(
         executor,
+        batch_directory,
         &["-force"],
         &[
             vec!["link", "del", network.host_veth.as_str()],
@@ -650,24 +671,53 @@ pub async fn teardown_container_network_with_commands(
         instance: ns_name.into(),
         reason: format!("cannot confirm deletion command retirement: {error}"),
     })?;
-    for path in [
-        network.namespace_path.clone(),
-        PathBuf::from("/sys/class/net").join(&network.host_veth),
-    ] {
-        match tokio::fs::try_exists(&path).await {
-            Ok(false) => {}
-            result => {
-                return Err(NetnsError::TeardownFailed {
-                    instance: ns_name.into(),
-                    reason: format!(
-                        "cannot confirm resource removal at {}: {result:?}",
-                        path.display()
-                    ),
-                });
-            }
+    let path = &network.namespace_path;
+    match tokio::fs::try_exists(path).await {
+        Ok(false) => {}
+        result => {
+            return Err(NetnsError::TeardownFailed {
+                instance: ns_name.into(),
+                reason: format!(
+                    "cannot confirm resource removal at {}: {result:?}",
+                    path.display()
+                ),
+            });
         }
     }
-    Ok(())
+    confirm_link_absent(executor, &network.host_veth)
+        .await
+        .map_err(|reason| NetnsError::TeardownFailed {
+            instance: ns_name.into(),
+            reason,
+        })
+}
+
+/// Confirm that no link named `name` exists in the caller's network
+/// namespace, by asking `ip`.
+///
+/// Not `/sys/class/net`: sysfs lists the links of the namespace that
+/// mounted it, not the caller's, so under `unshare --net` (as the OCI
+/// interruption gate runs Bun) a link that survived looked gone. `ip link
+/// show` answers for the caller's namespace. Only its "does not exist"
+/// proves the link gone; a link it shows, or any other failure, is an error.
+async fn confirm_link_absent(
+    executor: &impl RuntimeCommandExecutor,
+    name: &str,
+) -> Result<(), String> {
+    let output = executor
+        .query("ip", &["link", "show", "dev", name])
+        .await
+        .map_err(|error| format!("cannot confirm that {name} is gone: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.exit_code {
+        Some(0) => Err(format!("{name} is still present after its deletion")),
+        Some(_) if stderr.contains("does not exist") => Ok(()),
+        _ => Err(format!(
+            "cannot confirm that {name} is gone: ip link show exited {:?}: {}",
+            output.exit_code,
+            stderr.trim()
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -912,11 +962,12 @@ async fn run_nft(executor: &impl RuntimeCommandExecutor, args: &[String]) -> Res
 /// failure or a crash leaves a prefix of the lines applied.
 async fn run_ip_batch(
     executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
     options: &[&str],
     lines: &[Vec<&str>],
     description: &str,
 ) -> Result<(), String> {
-    let output = run_ip_batch_output(executor, options, lines)
+    let output = run_ip_batch_output(executor, batch_directory, options, lines)
         .await
         .map_err(|error| format!("{description}: failed to execute ip: {error}"))?;
     if output.exit_code != Some(0) {
@@ -930,20 +981,29 @@ async fn run_ip_batch(
 
 /// Run `ip [options] -batch FILE` and return what it did, whatever its exit.
 ///
-/// The file is private to this call: a fresh temporary file, made with
-/// `O_EXCL` and mode 0600, so no other user can swap what root runs. It
-/// lives until the command has retired and is never fsynced, so it costs
-/// no durable write. A command never runs again after a crash (recovery
+/// The file is private to this call: a fresh temporary file in
+/// `batch_directory`, made with `O_EXCL` and mode 0600, so no other user can
+/// swap what root runs. The directory is the node's own, made 0700 here
+/// when missing and refused when other users can open it. The file lives
+/// until the command has retired and is never fsynced, so it costs no
+/// durable write. A command never runs again after a crash (recovery
 /// retires or cancels it), so the file needn't outlive this call either.
+/// A killed Bun can't unlink it, so Bun clears the directory at startup
+/// ([`remove_ip_batch_leftovers`]).
 async fn run_ip_batch_output(
     executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
     options: &[&str],
     lines: &[Vec<&str>],
 ) -> std::io::Result<super::command::CommandOutput> {
     let text = ip_batch_text(lines)?;
+    let directory = batch_directory.to_path_buf();
     let file = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::TempPath> {
         use std::io::Write;
-        let mut file = tempfile::Builder::new().prefix("rb-ip-batch-").tempfile()?;
+        private_batch_directory(&directory)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("rb-ip-batch-")
+            .tempfile_in(&directory)?;
         file.write_all(text.as_bytes())?;
         Ok(file.into_temp_path())
     })
@@ -961,6 +1021,51 @@ async fn run_ip_batch_output(
         .await
         .map_err(std::io::Error::other)??;
     output
+}
+
+/// A fresh temporary directory only its owner can open, for callers
+/// without a node directory. `tempfile` makes one with the process's umask
+/// otherwise, often 0775.
+fn private_temporary_directory() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+/// Make `directory` if it's missing, readable by its owner only, and
+/// refuse one that isn't a directory this process's user owns alone.
+fn private_batch_directory(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(directory)?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err(std::io::Error::other(format!(
+            "{} is not private to this node's user; refusing to write an ip batch there",
+            directory.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Delete `directory`, the node's `ip -batch` files, with whatever a killed
+/// Bun left in it (#2621). A missing directory is fine.
+///
+/// Only for Bun's startup, before recovery and any network setup: a live
+/// command's file must outlive its command.
+pub fn remove_ip_batch_leftovers(directory: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The text of an `ip -batch` file, one command per line.
@@ -1181,13 +1286,17 @@ mod tests {
     }
 
     /// Answers every command with success, except that it refuses to enable
-    /// IP forwarding, and records each durable command as `program argv…`
-    /// (an `ip -batch` file's lines after its argv, joined by ` | `) and
-    /// each read apart.
+    /// IP forwarding and answers `ip link show` with `link_show` (by default
+    /// "does not exist"). It records each durable command as `program argv…`
+    /// (an `ip -batch` file's lines after its argv, joined by ` | `), each
+    /// read apart, and each batch file's path with its mode and its
+    /// directory's mode while its command ran.
     #[derive(Default)]
     struct RecordingCommands {
         calls: std::sync::Mutex<Vec<String>>,
         queries: std::sync::Mutex<Vec<String>>,
+        batch_files: std::sync::Mutex<Vec<(PathBuf, u32, u32)>>,
+        link_show: Option<(i32, &'static str)>,
     }
 
     impl RecordingCommands {
@@ -1205,7 +1314,17 @@ mod tests {
             let call = match arguments.iter().position(|a| *a == "-batch") {
                 Some(position) => {
                     // The file exists while its command runs, and goes after.
-                    let lines = std::fs::read_to_string(arguments[position + 1]).unwrap();
+                    let path = PathBuf::from(arguments[position + 1]);
+                    let lines = std::fs::read_to_string(&path).unwrap();
+                    let mode = |path: &std::path::Path| {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+                    };
+                    let modes = (mode(&path), mode(path.parent().unwrap()));
+                    self.batch_files
+                        .lock()
+                        .unwrap()
+                        .push((path, modes.0, modes.1));
                     let argv: Vec<&str> = std::iter::once(program)
                         .chain(arguments[..position].iter().copied())
                         .collect();
@@ -1237,6 +1356,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{program} {}", arguments.join(" ")));
+            if program == "ip" && arguments.starts_with(&["link", "show"]) {
+                let (code, stderr) = self
+                    .link_show
+                    .unwrap_or((1, "Device \"veth\" does not exist.\n"));
+                return Ok(crate::grill::command::CommandOutput {
+                    exit_code: Some(code),
+                    stdout: Vec::new(),
+                    stderr: stderr.as_bytes().to_vec(),
+                });
+            }
             self.output(program, arguments).await
         }
     }
@@ -1265,13 +1394,21 @@ mod tests {
     #[tokio::test]
     async fn network_setup_runs_five_durable_commands_and_no_reads() {
         let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
         let instance = InstanceId("default__worker-0".into());
         // Refusing IP forwarding stops setup before the iptables FORWARD
         // step, which runs outside the executor against the real host.
-        let error = setup_container_network_with_commands(&commands, &instance, 1, 0, false)
-            .await
-            .err()
-            .unwrap();
+        let error = setup_container_network_with_commands(
+            &commands,
+            &tmp.path().join(".ip-batch"),
+            &instance,
+            1,
+            0,
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(
             error.to_string().contains("enable IP forwarding"),
             "{error}"
@@ -1300,24 +1437,36 @@ mod tests {
         assert!(commands.queries.lock().unwrap().is_empty());
     }
 
-    /// Teardown mirrors setup: one `ip -force -batch` deletes the veth and
-    /// the namespace, and `-force` still deletes the namespace when the
-    /// veth was already gone.
-    #[tokio::test]
-    async fn network_teardown_runs_one_durable_command() {
-        let commands = RecordingCommands::default();
-        let tmp = tempfile::tempdir().unwrap();
-        let network = ContainerNetwork {
-            namespace_path: tmp.path().join("rb-default__worker-0"),
+    /// A network that teardown can be asked to delete, with its namespace
+    /// file under `directory` and a veth name no real link has.
+    fn torn_down_network(directory: &std::path::Path) -> ContainerNetwork {
+        ContainerNetwork {
+            namespace_path: directory.join("rb-default__worker-0"),
             container_ip: Ipv4Addr::new(10, 0, 2, 2),
             gateway_ip: Ipv4Addr::new(10, 0, 2, 1),
             host_veth: format!("rbtest{}", std::process::id()),
             container_veth: "eth0".into(),
             rootless: false,
-        };
-        teardown_container_network_with_commands(&commands, &network)
-            .await
-            .unwrap();
+        }
+    }
+
+    /// Teardown mirrors setup: one `ip -force -batch` deletes the veth and
+    /// the namespace, and `-force` still deletes the namespace when the
+    /// veth was already gone. It then asks `ip`, which answers for the
+    /// caller's network namespace, whether the veth is gone: a read, so no
+    /// durable command.
+    #[tokio::test]
+    async fn network_teardown_runs_one_durable_command() {
+        let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let network = torn_down_network(tmp.path());
+        teardown_container_network_with_commands(
+            &commands,
+            &tmp.path().join(".ip-batch"),
+            &network,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             commands.calls(),
             vec![format!(
@@ -1325,6 +1474,103 @@ mod tests {
                 network.host_veth
             )]
         );
+        assert_eq!(
+            *commands.queries.lock().unwrap(),
+            vec![format!("ip link show dev {}", network.host_veth)]
+        );
+    }
+
+    /// `/sys/class/net` lists the links of the network namespace that
+    /// mounted sysfs. Under `unshare --net`, as the OCI interruption gate
+    /// runs Bun, that isn't the namespace `ip` deleted the veth from, so a
+    /// veth that survived looked gone. Only `ip` saying the device doesn't
+    /// exist proves it gone; a link it shows, or an answer it can't give,
+    /// fails the teardown.
+    #[tokio::test]
+    async fn teardown_fails_unless_ip_says_the_veth_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let network = torn_down_network(tmp.path());
+        for (answer, expected) in [
+            ((0, ""), "still present"),
+            (
+                (255, "Cannot open netlink socket: Permission denied\n"),
+                "cannot confirm",
+            ),
+        ] {
+            let commands = RecordingCommands {
+                link_show: Some(answer),
+                ..Default::default()
+            };
+            let error = teardown_container_network_with_commands(
+                &commands,
+                &tmp.path().join(".ip-batch"),
+                &network,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&network.host_veth), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// An `ip -batch` file lives in the node's own directory, which only its
+    /// owner can open (#2621): Bun clears that directory at startup, so a
+    /// file whose writer was killed mid-command doesn't stay forever, as it
+    /// did in the shared temporary directory. The file itself is still made
+    /// with `O_EXCL` and mode 0600, and goes once its command has retired.
+    #[tokio::test]
+    async fn an_ip_batch_file_is_private_to_the_node_and_goes_after_its_command() {
+        let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join(".ip-batch");
+        teardown_container_network_with_commands(
+            &commands,
+            &directory,
+            &torn_down_network(tmp.path()),
+        )
+        .await
+        .unwrap();
+        let files = commands.batch_files.lock().unwrap().clone();
+        assert_eq!(files.len(), 1);
+        let (path, file_mode, directory_mode) = &files[0];
+        assert_eq!(path.parent(), Some(directory.as_path()));
+        assert_eq!((*file_mode, *directory_mode), (0o600, 0o700));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    /// A batch directory that other users can open isn't private, and a
+    /// batch file in it could be swapped before root runs it.
+    #[tokio::test]
+    async fn an_ip_batch_refuses_a_directory_other_users_can_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join(".ip-batch");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = teardown_container_network_with_commands(
+            &commands,
+            &directory,
+            &torn_down_network(tmp.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("not private"), "{error}");
+        assert!(commands.calls().is_empty());
+    }
+
+    /// What Bun clears at startup: every batch file a killed Bun left, and
+    /// nothing at all when no directory was ever made.
+    #[test]
+    fn the_startup_sweep_removes_the_batch_files_a_crash_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join(".ip-batch");
+        remove_ip_batch_leftovers(&directory).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("rb-ip-batch-left"), "netns add rb-a\n").unwrap();
+        remove_ip_batch_leftovers(&directory).unwrap();
+        assert!(!directory.exists());
     }
 
     /// One nft invocation is one transaction: the chains are never seen

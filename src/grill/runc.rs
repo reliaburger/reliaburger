@@ -256,6 +256,24 @@ impl RuncGrill {
         self.bundle_base.join(".executors")
     }
 
+    /// The node's private directory for `ip -batch` files (#2621).
+    fn ip_batch_directory(&self) -> PathBuf {
+        self.bundle_base.join(".ip-batch")
+    }
+
+    /// Remove what a killed Bun left for this runtime: the `ip -batch`
+    /// files whose commands were running when it died (#2621). Bun calls it
+    /// once at startup, before recovery and before any network setup, while
+    /// it holds the node's data directory alone. A command never runs again
+    /// after a crash (recovery retires or cancels it), and an `ip` already
+    /// running has its file open, so nothing still needs one.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        let directory = self.ip_batch_directory();
+        tokio::task::spawn_blocking(move || netns::remove_ip_batch_leftovers(&directory))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
     pub fn image_store(&self) -> &ImageStore {
         &self.image_store
     }
@@ -343,6 +361,7 @@ impl RuncGrill {
 
             match netns::setup_container_network_with_commands(
                 commands,
+                &self.ip_batch_directory(),
                 instance,
                 self.node_index,
                 container_index,
@@ -1251,6 +1270,31 @@ mod tests {
                 .join("bundles/rootless-writable/rootfs-lower")
                 .exists()
         );
+    }
+
+    /// Bun's startup housekeeping clears the node's `ip -batch` directory
+    /// before any network setup (#2621). A Bun killed while `ip` ran left
+    /// its batch file there; no command ever reads it again.
+    #[tokio::test]
+    async fn startup_housekeeping_clears_the_ip_batch_files_a_crash_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_base = tmp.path().join("bundles");
+        let grill = RuncGrill::new(
+            bundle_base.clone(),
+            pinned_image_store(tmp.path()),
+            false,
+            tmp.path().join("state"),
+            test_owner(),
+        )
+        .unwrap();
+        let leftover = bundle_base.join(".ip-batch").join("rb-ip-batch-left");
+        std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+        std::fs::write(&leftover, "netns add rb-a\n").unwrap();
+        crate::grill::AnyGrill::Runc(grill)
+            .remove_owner_leftovers()
+            .await
+            .unwrap();
+        assert!(!leftover.exists());
     }
 
     #[tokio::test]

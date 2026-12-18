@@ -1398,7 +1398,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     .await?;
     // Housekeeping before recovery: a failure leaves files, never a workload.
     if let Err(error) = runtime.remove_owner_leftovers().await {
-        reliaburger::diag!("bun: cannot tidy process owner leftovers: {error}");
+        reliaburger::diag!("bun: cannot tidy runtime owner leftovers: {error}");
     }
     #[cfg(target_os = "linux")]
     let (durable_discovery, durable_kernel) = match &runtime {

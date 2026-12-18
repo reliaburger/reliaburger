@@ -711,9 +711,13 @@ impl RuncGrill {
             netns::retire_address_forwarding_with_commands(&cleanup, network.container_ip)
                 .await
                 .map_err(io::Error::other)?;
-            netns::teardown_container_network_with_commands(&cleanup, &network)
-                .await
-                .map_err(io::Error::other)?;
+            netns::teardown_container_network_with_commands(
+                &cleanup,
+                &self.ip_batch_directory(),
+                &network,
+            )
+            .await
+            .map_err(io::Error::other)?;
         } else if !self.rootless
             && (tokio::fs::try_exists(netns::namespace_path(id)).await?
                 || tokio::fs::try_exists(

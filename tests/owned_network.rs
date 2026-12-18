@@ -64,6 +64,7 @@ async fn owned_network_setup_and_forwarding_retire_through_the_generation() {
     let executor = create_executor(root.path(), &id).await;
     let network = netns::setup_container_network_with_commands(
         &executor,
+        &batch_directory(root.path()),
         &id,
         NODE_INDEX,
         CONTAINER_INDEX,
@@ -81,9 +82,13 @@ async fn owned_network_setup_and_forwarding_retire_through_the_generation() {
     netns::retire_address_forwarding_with_commands(&cleanup, network.container_ip)
         .await
         .unwrap();
-    netns::teardown_container_network_with_commands(&cleanup, &network)
-        .await
-        .unwrap();
+    netns::teardown_container_network_with_commands(
+        &cleanup,
+        &batch_directory(root.path()),
+        &network,
+    )
+    .await
+    .unwrap();
     cleanup.finish(None).await.unwrap();
     assert!(!network.namespace_path.exists());
     assert!(!link_exists(&network.host_veth));
@@ -133,6 +138,14 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
     assert!(!ip_output(&["-4", "address", "show", "dev", &planned.host_veth]).contains("inet"));
     child.kill().await.unwrap();
     child.wait().await.unwrap();
+    // The killed caller never unlinked its batch file. It stays in the
+    // node's own directory, which Bun clears at startup, not in /tmp.
+    let leftovers = std::fs::read_dir(batch_directory(root.path()))
+        .unwrap()
+        .count();
+    assert_eq!(leftovers, 1);
+    netns::remove_ip_batch_leftovers(&batch_directory(root.path())).unwrap();
+    assert!(!batch_directory(root.path()).exists());
     let journal = journal(root.path());
     let claim = journal
         .claim(&id, journal.observe(&id).await.unwrap())
@@ -144,9 +157,13 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
             .unwrap(),
     );
     let cleanup = executor.seal(Duration::from_secs(15)).await.unwrap();
-    netns::teardown_container_network_with_commands(&cleanup, &planned)
-        .await
-        .unwrap();
+    netns::teardown_container_network_with_commands(
+        &cleanup,
+        &batch_directory(root.path()),
+        &planned,
+    )
+    .await
+    .unwrap();
     cleanup.finish(None).await.unwrap();
     std::fs::write(root.path().join("release"), "continue").unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -165,6 +182,12 @@ fn ip_output(args: &[&str]) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The node's private directory for `ip -batch` files, as a runc node
+/// keeps it beside its bundles.
+fn batch_directory(root: &Path) -> std::path::PathBuf {
+    root.join(".ip-batch")
 }
 
 /// Whether a link named `name` exists in this process's network namespace.
@@ -199,6 +222,7 @@ async fn a_batch_that_fails_part_way_is_torn_down_like_single_commands() {
     let executor = create_executor(root.path(), &id).await;
     let error = netns::setup_container_network_with_commands(
         &executor,
+        &batch_directory(root.path()),
         &id,
         NODE_INDEX,
         CONTAINER_INDEX,
@@ -217,9 +241,13 @@ async fn a_batch_that_fails_part_way_is_torn_down_like_single_commands() {
         "the batch went past the line that failed"
     );
     let cleanup = executor.seal(Duration::from_secs(30)).await.unwrap();
-    netns::teardown_container_network_with_commands(&cleanup, &planned)
-        .await
-        .unwrap();
+    netns::teardown_container_network_with_commands(
+        &cleanup,
+        &batch_directory(root.path()),
+        &planned,
+    )
+    .await
+    .unwrap();
     cleanup.finish(None).await.unwrap();
     assert!(!planned.namespace_path.exists());
     assert!(!link_exists(&planned.host_veth));
@@ -327,12 +355,14 @@ async fn owned_network_fixture() {
     };
     let root = std::path::PathBuf::from(root);
     let id = InstanceId(std::env::var("RELIABURGER_NETWORK_ID").unwrap());
+    let batch_directory = batch_directory(&root);
     let executor = PartlyAppliedBatch {
         executor: create_executor(&root, &id).await,
         root,
     };
     netns::setup_container_network_with_commands(
         &executor,
+        &batch_directory,
         &id,
         NODE_INDEX,
         CONTAINER_INDEX,
@@ -387,10 +417,15 @@ async fn teardown_refuses_unknown_deletion_even_when_resources_currently_appear_
     };
     let network =
         netns::planned_container_network(&InstanceId("no-kernel-effects".into()), 1, 1).unwrap();
+    let root = tempfile::tempdir().unwrap();
     assert!(
-        netns::teardown_container_network_with_commands(&executor, &network)
-            .await
-            .is_err()
+        netns::teardown_container_network_with_commands(
+            &executor,
+            &batch_directory(root.path()),
+            &network
+        )
+        .await
+        .is_err()
     );
 }
 
