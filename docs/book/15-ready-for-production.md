@@ -710,6 +710,14 @@ envelope from five commands; `relish mcp` through a client; a bug report drafted
 undone; a Smoker kill that the timeline has to explain; and one gym scenario with the
 scripted baseline. No model runs, and nothing costs money.
 
+The setup check once asked for an entry whose command was exactly `relish`. That was right
+until #2557 taught `relish agent setup` to write the absolute path of the binary that ran
+it, so that an upgrade which deletes a versioned file doesn't strand the agent's config.
+The check didn't hear about it, and refused a correct config in both of 0.4.0's staged
+installs (#3021). It now takes the staged `relish` as `--relish` and wants an absolute
+path to that same file, by whatever link, which is what setup promises. A bare `relish`
+fails, because setup no longer writes one and `PATH` could find any binary by that name.
+
 Two choices there are worth a sentence each. The MCP client is a page of standard-library
 Python (`staged_mcp_client.py`), not an SDK: MCP over stdio is JSON-RPC with one message a
 line, and a client we wrote ourselves can't paper over a protocol slip the way a forgiving
@@ -1272,6 +1280,8 @@ The "never two" check had its own trap. It read the three guests one after anoth
 Why not a `systemctl stop` for the "stop" case? A graceful stop is exactly what the handover's drain is for, but the soak's own notes say a graceful restart can wedge a node whose retirement it interrupts, so the lane leaves stops to the soak's own graceful-stop special and moves by hand instead, which runs the same drain.
 
 The staged install's step is the same idea in five minutes: declare `staged-front`, see a node take it and answer a `curl` from the other VM, `relish addresses move` it, see the next one answer, and remove it, so a soak bootstrapped from that install starts clean. Both are on probation for 0.4.0, and the tests in `test_soak_feature_front_address.py` source the hooks and the step against stand-ins for `relish`, `limactl`, the guests and a clock that only `sleep` moves, so the step's two-minute waits run out at once.
+
+The stand-ins were too polite, though. In the 0.4.0 gate the step failed both staged installs before declaring anything: it had found a node address on one VM only. The step reads the nodes from the cluster's `state.json` in a `while read` loop and asks each guest for its interfaces with `limactl shell`, and `limactl shell` is ssh underneath, which forwards its stdin to the guest. Inside the loop its stdin was the rest of the node list, so the first guest swallowed the other two names and the loop ended after one VM. It's the oldest trap in shell scripting, and the fake `limactl` never read its stdin, so the tests couldn't fall into it. Now the guest call gets `< /dev/null`, and the fake drains its stdin as the real one does, so the tests fail the way the gate did if anyone takes the redirect out (#3022).
 
 ### The third fast pass: the budget nobody added up
 
