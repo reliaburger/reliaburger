@@ -49,7 +49,7 @@ pub struct StatusArgs {
 /// `data` for `relish status -o json`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct StatusData {
-    /// `healthy`, `degraded` or `down`.
+    /// The cluster's verdict.
     pub verdict: Verdict,
     /// How many lines are problems.
     pub problems: usize,
@@ -446,6 +446,7 @@ mod tests {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 
@@ -630,6 +631,7 @@ mod tests {
             tasks_queued: 340,
             succeeded_last_hour: 9,
             failed_last_hour: 3,
+            last_hour_at_least: false,
             scheduled: 0,
         });
         let data = status_data(summary, checked(1, 1));
@@ -854,6 +856,47 @@ mod tests {
         assert_eq!(gitops.text, "synced at a1b2c3d, 3 m ago");
     }
 
+    /// #2109: the front door shows who holds each failover address, and an
+    /// address nobody holds is a problem, because nothing then answers the
+    /// router's port forward.
+    #[test]
+    fn the_front_door_names_each_holder_and_an_unheld_address_is_a_problem() {
+        let data = status_data(healthy(), WtfCheck::Skipped);
+        assert!(!data.lines.iter().any(|l| l.section == "front door"));
+        let mut summary = healthy();
+        summary.front_door = Section::complete(FrontDoorSection {
+            addresses: vec![FrontDoorAddress {
+                name: "front".to_string(),
+                address: "192.168.1.50".to_string(),
+                holder: Some("wyse-1".to_string()),
+            }],
+        });
+        let data = status_data(summary.clone(), WtfCheck::Skipped);
+        let line = data
+            .lines
+            .iter()
+            .find(|l| l.section == "front door")
+            .unwrap();
+        assert_eq!(line.text, "192.168.1.50 on wyse-1");
+        assert_eq!(line.mark, Mark::Quiet);
+        summary.front_door = Section::complete(FrontDoorSection {
+            addresses: vec![FrontDoorAddress {
+                name: "front".to_string(),
+                address: "192.168.1.50".to_string(),
+                holder: None,
+            }],
+        });
+        let data = status_data(summary, WtfCheck::Skipped);
+        let line = data
+            .lines
+            .iter()
+            .find(|l| l.section == "front door")
+            .unwrap();
+        assert_eq!(line.text, "192.168.1.50 on no node");
+        assert_eq!(line.mark, Mark::Problem);
+        assert_eq!(line.next.as_deref(), Some("relish addresses"));
+    }
+
     #[test]
     fn the_screen_is_the_same_height_however_many_apps_there_are() {
         let small = render(&status_data(healthy(), WtfCheck::Skipped), false);
@@ -895,7 +938,7 @@ mod tests {
         });
         let data = status_data(summary, WtfCheck::Skipped);
         let value = serde_json::to_value(envelope(&data)).unwrap();
-        assert_eq!(value["schema"], "relish.agent/v1");
+        assert_eq!(value["schema"], "relish.agent/v2");
         assert_eq!(value["command"], "status");
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["verdict"], "degraded");
@@ -913,6 +956,19 @@ mod tests {
         let schema = crate::relish::agent::data_schema(CommandName::Status).unwrap();
         assert!(schema["properties"]["verdict"].is_object(), "{schema}");
         assert!(CommandName::ANSWERING.contains(&CommandName::Status));
+    }
+
+    #[test]
+    fn status_enums_are_described_once_not_per_variant() {
+        // A doc comment per variant makes schemars write a `oneOf` with a
+        // description each, which took `schema status` over its budget.
+        let schema = crate::relish::agent::data_schema(CommandName::Status).unwrap();
+        for name in ["Verdict", "Mark", "AppState", "Source"] {
+            let definition = &schema["$defs"][name];
+            assert!(definition["enum"].is_array(), "{name}: {definition}");
+            assert!(definition.get("oneOf").is_none(), "{name}: {definition}");
+            assert!(definition["description"].is_string(), "{name}");
+        }
     }
 
     #[test]
@@ -1026,6 +1082,7 @@ mod tests {
             tasks_queued: 340,
             succeeded_last_hour: 9,
             failed_last_hour: 3,
+            last_hour_at_least: false,
             scheduled: 2,
         });
         assert_eq!(
@@ -1044,6 +1101,17 @@ mod tests {
             ..JobsSection::default()
         });
         assert_eq!(failed_only.text, "1 failed in the last hour");
+        // #2643: counts the cluster may have trimmed say so.
+        let trimmed = jobs_line(&JobsSection {
+            succeeded_last_hour: 20,
+            failed_last_hour: 2,
+            last_hour_at_least: true,
+            ..JobsSection::default()
+        });
+        assert_eq!(
+            trimmed.text,
+            "2 or more failed and 20 or more succeeded in the last hour"
+        );
     }
 
     /// Every next command starts in the same column, however long a line's
@@ -1172,6 +1240,7 @@ mod tests {
             tasks_queued: 340,
             succeeded_last_hour: 9,
             failed_last_hour: 3,
+            last_hour_at_least: false,
             scheduled: 2,
         });
         problems.faults = Section::complete(FaultsSection {

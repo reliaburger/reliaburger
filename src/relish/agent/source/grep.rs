@@ -58,6 +58,7 @@ pub struct GrepData {
     /// The regular expression.
     pub pattern: String,
     /// The `--path` glob, if one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Whether case was ignored.
     pub ignore_case: bool,
@@ -87,6 +88,7 @@ pub struct GrepMatch {
     pub after: Vec<String>,
     /// GitHub link to the line at the build's commit, when the build is
     /// clean.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 

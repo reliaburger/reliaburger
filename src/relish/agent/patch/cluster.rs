@@ -120,6 +120,7 @@ pub struct TryData {
     /// Setup's full output.
     pub log: String,
     /// The end of setup's output, when it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub log_tail: Option<String>,
     /// How long setup took.
     pub seconds: f64,
@@ -354,6 +355,7 @@ pub struct DestroyedCluster {
     /// Whether its VMs and home are gone.
     pub removed: bool,
     /// Why not, when they aren't. The home stays, so destroy can try again.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 

@@ -179,11 +179,11 @@ title = "Running apps"
 name = "Apps, replicas and health checks"
 status = "ready"
 since = "0.1.0"
-summary = "An `[app.*]` block gives an image, replicas, resources, environment, config files and HTTP or HTTPS health checks."
+summary = "An `[app.*]` block gives an image, replicas, resources, environment, config files and HTTP, HTTPS, TCP or exec health checks (exec runs a command such as `pg_isready` inside the instance, at most four at once per node). From 0.4.0 one check tells startup, readiness and restart apart: a slow starter gets its `startup_timeout`, a failing instance leaves traffic at once, and it is restarted only after `restart_after` without a return to ready. An app with a `port` and no `[health]` gets a TCP check on that port, which holds its traffic until the port accepts and never restarts it. `relish apps`, the dashboard and `apply --wait` show `starting`, `ready` and `not-ready` with how long and why, and `relish wtf` flags an instance given up as never ready or flapping between ready and not ready."
 restrictions = "GPU requests above zero are refused until GPU support lands."
 issues = []
 docs = ["docs/manual/01_deploy-an-app.md", "docs/manual/01_deploy-an-app.md#health-checks"]
-evidence = "The gate's soak runs six apps with health checks (scripts/release/sustained/soak-workloads.toml); the staged install applies the burger demo. GPU refusal: manual 01 'What a field can't do'."
+evidence = "The gate's soak runs six apps with health checks (scripts/release/sustained/soak-workloads.toml) and, from 0.4.0, the health lane (scripts/release/sustained/features/health.*, soak_features/health.py): a tcp, an exec and an http check on every node, one withdrawn and restored without a restart each cycle; the staged install applies the burger demo. GPU refusal: manual 01 'What a field can't do'."
 
 [[group.feature]]
 name = "Rolling deploys with automatic rollback"
@@ -250,8 +250,8 @@ name = "Stop signals, grace and pre-stop commands"
 status = "ready"
 since = "0.2.4"
 summary = "Each app picks its stop signal, its grace after the signal and a command to run inside it first."
-restrictions = "Bun's own shutdown, an image's STOPSIGNAL and the retirement deadline don't use them yet (#1309)."
-issues = [1309]
+restrictions = "None known: since 0.4.0 an app that names no `stop_signal` gets its image's `STOPSIGNAL`, and a retirement waits out the pre-stop time and its sidecars' stops."
+issues = []
 docs = ["docs/manual/01_deploy-an-app.md#stopping-gracefully"]
 evidence = "Gate from 0.3.6: scripts/release/soak_features/kitchen.py rolls an app with `pre_stop` and `stop_signal = \"SIGUSR1\"` and checks the order on every stop, and a FAIL fails the run. It passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.3.6's candidate (qualification/2026-12-11-v0.3.6-sustained-v02-fast.md, qualification/2026-12-11-v0.3.6-jobs-fast.md and qualification/2026-12-11-v0.3.6-jobs-final.md, 'Feature coverage (gated)'), and the earlier final on 0f2d947a8. In the 0.3.6 final: 24 stops, 0 missing. Ready from the 0.3.6 review."
 
@@ -290,8 +290,8 @@ name = "Run a command in an instance"
 status = "ready"
 since = "0.1.0"
 summary = "`relish exec` runs a command inside a running instance and exits with its exit code; from 0.3.6 its output streams, `-i` sends stdin, `-t` gives it a terminal and `--instance` picks one instance."
-restrictions = "`-o json` is the one-shot form agents use. Streaming isn't on Apple Container, the idle timeout and the per-node session limit are fixed, and a command killed by a signal makes relish exit 1. Without `--instance` it runs on the lowest-named node with an instance, whichever node's API it was given (#2682)."
-issues = [2682]
+restrictions = "`-o json` is the one-shot form agents use. Streaming isn't on Apple Container, the idle timeout and the per-node session limit are fixed, and a command killed by a signal makes relish exit 1. Without `--instance` it runs on the lowest-named node with an instance, whichever node's API it was given; the manual says so since 0.4.0."
+issues = []
 docs = ["docs/manual/01_deploy-an-app.md#the-everyday-loop"]
 evidence = "Gate: each soak's heavy check reads soak-identity's certificate through `relish exec` into identity-*.txt (scripts/release/qualify-sustained.sh), and the workload-identity rotation gate in scripts/release/sustained_check.py counts each node's renewals from those files and fails the tier below the expected count, so a broken exec fails the release. The soak's other exec reads (the writer's sequence file, Redis's lists) end in `|| true` or `rm -f`, and the checker skips a missing file, so they don't gate it. The 0.3.6 acceptance tier, the 8-hour jobs final (qualify-jobs-sustained.sh --tier final), passed that gate with 29 rotations per node against 22 needed (qualification/2026-12-11-v0.3.6-jobs-final.md; its accepted failures are in qualification/2026-12-11-v0.3.6-release-closure.md). Interactive exec shipped in 0.3.6 (#710), with runc and relay tests; the gate doesn't drive an interactive session yet."
 
@@ -493,10 +493,10 @@ name = "Egress allowlists"
 status = "beta"
 since = "0.2.0"
 summary = "Apps and jobs can be held to the hosts and networks they list."
-restrictions = "Sidecars don't get them yet. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes, cause not yet known."
+restrictions = "An app with an egress allowlist can't have sidecars: config refuses the pair until sidecars get allowlists of their own (#1315). Service VIPs are exempt and left to namespace isolation (manual 03). In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes, cause not yet known."
 issues = [1315]
 docs = ["docs/manual/03_networking.md#who-may-connect"]
-evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie; sidecar egress is in #1315. Gate from 0.3.6, on probation: scripts/release/soak_features/network.py. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes outside fault windows (qualification/2026-12-11-v0.3.6-jobs-final.md), so the probation check failed and the row stays Beta until that's understood."
+evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie and, since 0.4.0, the VIP exemption (#2685); config refuses a sidecar beside an egress allowlist; sidecar egress itself is in #1315, which blocks Ready. Gate from 0.3.6, on probation: scripts/release/soak_features/network.py. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes outside fault windows (qualification/2026-12-11-v0.3.6-jobs-final.md), so the probation check failed and the row stays Beta until that's understood."
 
 # --- Ingress and TLS ---------------------------------------------------------
 
@@ -537,13 +537,22 @@ evidence = "Gate from 0.3.6: scripts/release/soak_features/ingress.py echoes ove
 [[group.feature]]
 name = "ACME certificates"
 status = "planned"
-milestone = "0.4.0"
+milestone = "0.4.1"
 summary = "Certificates obtained and renewed automatically for ingress hosts."
-restrictions = ""
-issues = [1667]
+restrictions = "Shipped in 0.4.0 and tested against Pebble only; the row stays Planned until it renews against Let's Encrypt staging and on the Wyses (#2979)."
+issues = [2979]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "#1667 is in milestone 0.4.0."
-needs_maintainer = "The roadmap's 0.3.0 entry and the whitepaper still promise ACME under F08 (#369), but #1667 sits in 0.4.0. Which is it?"
+evidence = "`make test-acme` issues and renews against Pebble in CI (tests/acme_pebble.rs). The maintainer decided (15 December 2026) that #1667 closes with 0.4.0 and the row leaves Planned after #2979, in milestone 0.4.1."
+
+[[group.feature]]
+name = "Failover ingress address"
+status = "planned"
+milestone = "0.4.0"
+summary = "One LAN address that the council keeps on exactly one ingress node and moves when that node stops or dies, so a router's port forward needs no load balancer."
+restrictions = "Layer 2 only: no BGP, and most VPS networks ignore gratuitous ARP. Linux, rootful Bun."
+issues = [2109]
+docs = ["docs/manual/03_networking.md#an-address-that-moves", "docs/design/ingress-wrapper.md"]
+evidence = "Built on the release-0-4-0 train (#2109): unit, property, in-process cluster, network-namespace and bridge tests, and the QEMU appliance trio. The soak moves it every cycle and the staged install moves it once, both on probation. Planned until a gate exercises it and the Wyse exit test passes."
 
 # --- Security and identity ---------------------------------------------------
 
@@ -699,10 +708,10 @@ name = "Host-path volumes"
 status = "beta"
 since = "0.1.0"
 summary = "A volume can mount a host directory that the node's `allowed_host_paths` covers."
-restrictions = "Refused by default. Anyone who can write under a listed prefix can still swap a directory for a symlink between the check and the mount (#2644)."
-issues = [2644]
+restrictions = "Refused by default. Rootless Bun can't mount, so it re-opens each path without following links just before `runc run` and runc mounts it by name: a narrow window remains there. Rootful Bun mounts what it opened, so a path swapped for a symlink fails the start."
+issues = []
 docs = ["docs/manual/11_images-and-volumes.md#host-paths"]
-evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Manual describes the remaining race. Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a node token through a host path in every instance, and it passed in every 0.3.6 soak (401 reads, 0 wrong, in qualification/2026-12-11-v0.3.6-jobs-final.md). The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak; the soak part is done, the race (#2644) isn't."
+evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Since 0.4.0 rootful Bun bind-mounts the descriptor it opened with O_NOFOLLOW, and `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` reproduces the old race on real runc (#2644). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a node token through a host path in every instance, and it passed in every 0.3.6 soak (401 reads, 0 wrong, in qualification/2026-12-11-v0.3.6-jobs-final.md). The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak: the soak part is done, and Ready waits on clean 0.4.0 gate evidence."
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
@@ -1327,13 +1336,13 @@ evidence = "docs/README 'Scope and limits'; F02 #360 in Later. The gated suite `
 
 [[group.feature]]
 name = "Process runtime"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "`bun --runtime process` supervises allowlisted host binaries with no container runtime, on macOS or Linux."
-restrictions = "Foreground processes only, no isolation, and no images. A cooperative supervision contract, not a security boundary, by design: it isn't a flaw that will be fixed."
-issues = [360, 2646]
+restrictions = "No isolation, by design: a cooperative supervision contract, not a security boundary, and not a flaw that will be fixed. Foreground processes only, and no images. Volumes, config files, `allow_from`, ingress routes and workload certificates are tested only on container runtimes."
+issues = [360]
 docs = ["docs/README.md#processgrill-built-in-fallback", "docs/manual/00_getting-started.md#from-source-without-containers"]
-evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, so the row is Beta (5 December 2026) and can be Ready once the release gate runs a node with `--runtime process` (the soaks run runc nodes; their process jobs are host jobs, not this runtime; #2646)."
+evidence = "docs/README 'ProcessGrill (built-in fallback)'. The maintainer decided (4 December 2026) that no containment is the design, not a gap, and (5 December) that the row is Ready once the release gate runs the whole process-grill profile, multi-node cases included. From 0.3.6 the process-runtime lane does: on x86_64 and arm64, one node took an exec app through a restart, a roll and an image refusal, and three nodes in network namespaces passed the profile with no required case skipped (docs/qualification/2026-12-12-v0.3.6-process-runtime.md, #2646)."
 
 [[group.feature]]
 name = "Apple Container"

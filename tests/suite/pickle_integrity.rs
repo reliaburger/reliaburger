@@ -54,7 +54,9 @@ impl Registry {
         let addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
         let app = router(state.clone()).layer(axum::Extension(
-            reliaburger::pickle::replication::ReplicaClient(reqwest::Client::new()),
+            reliaburger::pickle::replication::ReplicaClient(
+                reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
+            ),
         ));
         let serve_shutdown = shutdown.clone();
         tokio::spawn(async move {
@@ -185,7 +187,7 @@ fn cluster_source_for(registry: &Registry) -> reliaburger::pickle::p2p::ClusterS
         registry_port: 0,
         peer_scheme: "http".to_string(),
         concurrency: 4,
-        client: reqwest::Client::new(),
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         upstream: None,
         pull_through: false,
         cache_recheck_secs: 3600,
@@ -262,8 +264,8 @@ async fn old_catalogue_without_manifest_holders_is_healed_not_collected() {
     let old_format = {
         let catalog = node1.state.catalog.read().await;
         let mut value = serde_json::to_value(&*catalog).unwrap();
-        let locations = value["layer_locations"].as_array_mut().unwrap();
-        locations.retain(|entry| entry[0] != manifest_digest.as_str());
+        let locations = value["layer_locations"].as_object_mut().unwrap();
+        locations.remove(manifest_digest.as_str());
         value
     };
     let fixture_path = node1.dir.path().join("old-catalog.json");

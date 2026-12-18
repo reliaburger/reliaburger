@@ -204,6 +204,15 @@ impl AppRevision {
         }
     }
 
+    /// The revision readers see ([`super::revision::shown_revision`]), or
+    /// empty once a compacted proposal has dropped the spec it came from.
+    pub fn shown(&self) -> String {
+        if self.spec.is_none() && self.exists() {
+            return String::new();
+        }
+        super::revision::shown_revision(self.spec.as_deref(), self.stopped)
+    }
+
     /// Whether the app exists in this revision.
     pub fn exists(&self) -> bool {
         self.revision != super::revision::absent_revision()

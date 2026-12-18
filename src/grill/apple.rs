@@ -569,6 +569,7 @@ impl super::Grill for AppleContainerGrill {
             // `container exec` passes the command's status through; a
             // signal-killed command has none, so report a plain failure.
             exit_code: output.status.code().unwrap_or(1),
+            start_failure: None,
         })
     }
 

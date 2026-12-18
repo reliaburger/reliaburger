@@ -59,6 +59,9 @@ pub const READ_ONLY_AGENT_COMMANDS: &[&str] = &[
     "context",
     "diagnose",
     "explain",
+    // TODO(#2845): `fault inject` arrives with the agent fault grant; then
+    // the `fault` family isn't read-only and the hint mustn't call it so.
+    "fault",
     "guide",
     "help",
     "logs",

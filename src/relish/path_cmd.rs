@@ -140,13 +140,18 @@ async fn find_source_client(
     app: &str,
     namespace: &str,
 ) -> Result<BunClient, RelishError> {
-    super::node_choice::choose_node(entry, app, namespace, |_| true)
-        .await?
-        .map(|chosen| chosen.client)
-        .ok_or_else(|| RelishError::ApiError {
-            status: 404,
-            body: format!("no running instance of {namespace}/{app} was found on a reachable node"),
-        })
+    super::node_choice::choose_node(
+        entry,
+        app,
+        namespace,
+        crate::bun::agent::InstanceStatus::is_ready,
+    )
+    .await?
+    .map(|chosen| chosen.client)
+    .ok_or_else(|| RelishError::ApiError {
+        status: 404,
+        body: format!("no running instance of {namespace}/{app} was found on a reachable node"),
+    })
 }
 
 fn outcome(verdict: &TraceVerdict) -> CommandOutcome {

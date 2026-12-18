@@ -9,7 +9,7 @@
 # (mTLS, as every cluster has) and starts Bun on the process runtime with an
 # `allowed_binaries` list. Then, on that node:
 #
-#   - an `exec` app (python3's HTTP server) comes up healthy;
+#   - an `exec` app (python3's HTTP server) comes up ready;
 #   - killed, it's restarted;
 #   - applied with a new command, it rolls to it;
 #   - an app with an image is refused (#914);
@@ -166,8 +166,12 @@ within() {
 
 sha256() { sha256sum "$1" | awk '{print $1}'; }
 web() { "$relish" apps web -o json | "$python" -c "import json,sys; i=json.load(sys.stdin)[0]; print(i['$1'])"; }
-running() { [ "$(web state)" = running ]; }
-restarted() { [ "$(web restart_count)" -ge 1 ] && running; }
+# An instance whose check passes is `ready` (#634), whatever the runtime says.
+# A pull request that changes this lane runs it against the latest published
+# release (process-runtime.yml), and releases before 0.4.0 still call it
+# `running`, so both words count until 0.4.0 is the latest release.
+ready() { case "$(web state)" in ready | running) return 0 ;; *) return 1 ;; esac; }
+restarted() { [ "$(web restart_count)" -ge 1 ] && ready; }
 serves() { [ "$(curl -fsS --max-time 2 http://127.0.0.1:18080/version 2>/dev/null)" = "$1" ]; }
 
 fetch() {
@@ -242,7 +246,7 @@ deploy() {
     within 60 serves v1
     # A cluster places the app after apply returns, and an instance that
     # already answers can still be waiting for its first health check.
-    within 30 running
+    within 30 ready
 }
 
 restart() {
@@ -405,7 +409,7 @@ if [ "$nodes" = 3 ]; then
     step "three-node cluster on the process runtime" make_three_nodes
 else
     step "one-node cluster on the process runtime" make_cluster
-    step "exec app healthy" deploy
+    step "exec app ready" deploy
     step "restart after a kill" restart
     step "roll to a new command" roll
     step "image app refused" refuse_image

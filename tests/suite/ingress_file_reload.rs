@@ -16,13 +16,12 @@ async fn connect(
     address: std::net::SocketAddr,
     roots: &rustls::RootCertStore,
 ) -> TlsStream<TcpStream> {
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots.clone())
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(reliaburger::tls_provider::ring()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
     tokio::time::timeout(Duration::from_secs(3), async {
         TlsConnector::from(Arc::new(config))
             .connect(

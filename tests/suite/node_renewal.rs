@@ -1844,3 +1844,178 @@ async fn no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal()
     );
     fixture.council.shutdown().await.unwrap();
 }
+
+/// Send [`CONCURRENT_REQUESTS`] placement polls at once through the client
+/// `http` hands out now, with no bearer of its own: the client's default
+/// `Authorization` header has to carry the service token, as the registry
+/// client's does.
+async fn poll_with_default_bearer(
+    http: &reliaburger::cluster::ClusterHttp,
+    url: &str,
+) -> Vec<StatusCode> {
+    let client = http.client();
+    futures_util::future::join_all(
+        (0..CONCURRENT_REQUESTS).map(|_| async { client.get(url).send().await.unwrap().status() }),
+    )
+    .await
+}
+
+/// #2770: Bun's registry client, which the Pickle P2P pulls, the replica
+/// copies and the heal loop share, was built once with the service token as
+/// a default header, so its pool outlived every renewal and kept presenting
+/// the retired leaf after finalise. Built from the live identity, it starts
+/// a new pool when the leaf is renewed, and the new client still carries
+/// the token.
+///
+/// The placement route refuses a connection with a retired leaf (#2719) and
+/// a request without the token, so it shows both. The Pickle router checks
+/// neither the leaf's CA after the handshake nor anything but the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_registry_client_drops_its_pool_when_the_node_renews() {
+    use reliaburger::{cluster::ClusterHttp, sesame::mtls};
+    let mut fixture = RotationFixture::start().await;
+    let token = Some("internal-token");
+    let registry = ClusterHttp::live_with_default_bearer(
+        fixture.follower.clone(),
+        mtls::CrlHandle::default(),
+        token,
+    )
+    .unwrap();
+    // How Bun built it before: one client for the life of the node.
+    let built_once = ClusterHttp::secure(
+        mtls::build_live_cluster_http_client(&fixture.follower, mtls::CrlHandle::default(), token)
+            .unwrap(),
+    );
+    for http in [&registry, &built_once] {
+        assert_eq!(
+            poll_with_default_bearer(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.renew_both().await;
+    for http in [&registry, &built_once] {
+        assert_eq!(
+            poll_with_default_bearer(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.finalise().await;
+    assert_eq!(
+        poll_with_default_bearer(&registry, &fixture.url).await,
+        vec![StatusCode::OK; CONCURRENT_REQUESTS],
+        "the registry client sent a request with the retired leaf, or without its token"
+    );
+    let stale = poll_with_default_bearer(&built_once, &fixture.url).await;
+    assert!(
+        stale.contains(&StatusCode::FORBIDDEN),
+        "the client built once kept no stale connection, so this test shows nothing: {stale:?}"
+    );
+    fixture.council.shutdown().await.unwrap();
+}
+
+/// #2720: the council allocates a renewal's serial before the node installs
+/// the leaf. When the response is lost (or the node crashes in between), the
+/// node still holds only its old-CA leaf, so finalise must wait until the
+/// node proves it holds a new one, by authenticating with it.
+#[tokio::test]
+async fn a_lost_renewal_response_holds_finalise_until_the_node_presents_its_new_leaf() {
+    let hierarchy = ca::generate_ca_hierarchy("lost-renewal", &IKM).unwrap();
+    let council = council(&hierarchy, true).await;
+    // The node joined under the first Node CA.
+    council
+        .write(RaftRequest::AllocateNodeSerial {
+            node_id: "node".into(),
+        })
+        .await
+        .unwrap();
+    let old_leaf = peer(&hierarchy, 100);
+
+    let successor = ca::generate_intermediate_ca(
+        CaRole::Node,
+        "lost-renewal",
+        SerialNumber(50),
+        hierarchy.root.ca.serial,
+        &hierarchy.root.signing_keypair,
+        &hierarchy.root.certificate_params,
+        &IKM,
+    )
+    .unwrap();
+    council
+        .write(RaftRequest::CaRotationBegin {
+            role: CaRole::Node,
+            ca: Box::new(reliaburger::sesame::types::CertificateAuthority {
+                generation: 1,
+                ..successor.ca.clone()
+            }),
+        })
+        .await
+        .unwrap();
+    let acknowledgement = |state: &SecurityState| renewal::TrustAcknowledgement {
+        compatibility: reliaburger::compatibility::CURRENT,
+        node_ca_fingerprints: state
+            .trusted_cas(CaRole::Node)
+            .iter()
+            .map(|ca| reliaburger::sesame::identity_store::root_ca_fingerprint(&ca.certificate_der))
+            .collect(),
+    };
+    let state = council.security_state().await.clone();
+    renewal::acknowledge_trust(&council, &old_leaf, &acknowledgement(&state))
+        .await
+        .unwrap();
+
+    // The node renews; the council allocates and signs, but the response
+    // never reaches the node, which keeps its old leaf.
+    let (lost, _) = request("node");
+    renewal::issue_renewal(&council, &old_leaf, &lost, ca::NODE_LEAF_LIFETIME, None)
+        .await
+        .unwrap();
+    let finalise = || async {
+        let now_unix_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        council
+            .write(RaftRequest::CaRotationFinalize {
+                role: CaRole::Node,
+                now_unix_ms,
+            })
+            .await
+            .unwrap()
+    };
+    let early = finalise().await;
+    assert!(
+        matches!(
+            &early,
+            reliaburger::council::CouncilResponse::Refused { reason } if reason.contains("node")
+        ),
+        "finalise passed while the node holds only its old-CA leaf: {early:?}"
+    );
+
+    // The node is still due to renew, so it does, and this time installs the
+    // leaf. Its next acknowledgement authenticates with the new leaf, which
+    // proves it holds one.
+    let (retry, _) = request("node");
+    renewal::issue_renewal(&council, &old_leaf, &retry, ca::NODE_LEAF_LIFETIME, None)
+        .await
+        .unwrap();
+    let (new_leaf, _, _) = ca::issue_node_cert(
+        "node",
+        SerialNumber(102),
+        &successor.signing_keypair,
+        &successor.certificate_params,
+    )
+    .unwrap();
+    let new_leaf = TlsPeerCertificate(new_leaf.into());
+    let state = council.security_state().await.clone();
+    renewal::acknowledge_trust(&council, &new_leaf, &acknowledgement(&state))
+        .await
+        .unwrap();
+    let done = finalise().await;
+    assert!(
+        !matches!(done, reliaburger::council::CouncilResponse::Refused { .. }),
+        "{done:?}"
+    );
+    council.shutdown().await.unwrap();
+}

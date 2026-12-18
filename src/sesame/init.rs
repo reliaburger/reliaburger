@@ -150,6 +150,7 @@ pub fn initialize_cluster(cluster_name: &str, node_id: &str) -> Result<InitResul
                 serial,
                 ca_generation: 0,
                 trust_generation: 0,
+                installed_generation: 0,
             },
         )]),
         pending_intermediates: Vec::new(),
@@ -238,6 +239,7 @@ mod tests {
                 serial: result.node_certificate.serial,
                 ca_generation: 0,
                 trust_generation: 0,
+                installed_generation: 0,
             }
         );
     }

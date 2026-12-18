@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::{
     security,
-    ssh::{Ssh, SshTarget},
+    ssh::{HostKey, RunAs, Ssh, SshTarget, host_key_hint, host_key_problem},
     state::Operation,
 };
 use crate::relish::agent::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, NextStep};
@@ -132,6 +132,9 @@ pub struct Options {
     pub targets: Vec<SshTarget>,
     /// `--yes`: remove without asking.
     pub confirmed: bool,
+    /// `--accept-new-host-keys`: record a machine's unknown SSH host key on
+    /// first contact; a changed one is still refused.
+    pub accept_new_host_keys: bool,
     /// Lines for people, or an agent envelope.
     pub output: OutputFormat,
 }
@@ -164,6 +167,10 @@ pub struct MachineRemoval {
     pub found: Vec<String>,
     /// Why it failed, for `failed`.
     pub error: Option<String>,
+    /// The machine's SSH host key as this computer has it recorded, and
+    /// whether this run accepted it (`--accept-new-host-keys`): compare a
+    /// newly accepted one with the machine's console (#2938).
+    pub host_key: HostKey,
 }
 
 impl fmt::Display for MachineRemoval {
@@ -187,8 +194,8 @@ impl fmt::Display for MachineRemoval {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalResult {
-    /// The state directory's contents, the root backup's identity and the
-    /// cluster's saved context are gone.
+    /// The state directory, the root backup's identity and the cluster's
+    /// saved context are gone.
     Deleted,
     /// Kept, because nothing was confirmed or a machine failed: run the
     /// command again.
@@ -238,8 +245,17 @@ impl fmt::Display for RemoveData {
         for machine in &self.machines {
             writeln!(f, "{machine}")?;
         }
+        write_host_keys(f, &self.machines)?;
         write_local(f, &self.local)
     }
+}
+
+/// Each machine's host key, a line each, as setup's report lists them.
+fn write_host_keys(f: &mut impl fmt::Write, machines: &[MachineRemoval]) -> fmt::Result {
+    for machine in machines {
+        writeln!(f, "{}", machine.host_key.line(&machine.ssh))?;
+    }
+    Ok(())
 }
 
 fn write_local(f: &mut impl fmt::Write, local: &LocalState) -> fmt::Result {
@@ -289,7 +305,7 @@ fn ask_terminal() -> Result<bool> {
 /// was confirmed.
 pub async fn run(options: Options) -> Result<CommandOutcome, RelishError> {
     let root = local_context::root_directory()?;
-    let ssh = Ssh::new(MACHINE_DEADLINE);
+    let ssh = Ssh::new(MACHINE_DEADLINE).accepting_new_host_keys(options.accept_new_host_keys);
     let narrate = options.output == OutputFormat::Human;
     let outcome = remove(&ssh, &root, &options, narrate, &mut ask_terminal).await;
     if narrate {
@@ -320,7 +336,16 @@ pub async fn run(options: Options) -> Result<CommandOutcome, RelishError> {
             (answered(&options, data)?, code)
         }
         Err(refusal) => {
-            let error = AgentError::new(refusal.code, format!("{:#}", refusal.error));
+            let mut error = AgentError::new(refusal.code, format!("{:#}", refusal.error));
+            match refusal.code {
+                ErrorCode::HostKeyUnknown => {
+                    error = error.with_hint(super::server_runner::HOST_KEY_UNKNOWN_HINT);
+                }
+                ErrorCode::HostKeyChanged => {
+                    error = error.with_hint(super::server_runner::HOST_KEY_CHANGED_HINT);
+                }
+                _ => {}
+            }
             let envelope =
                 Envelope::<()>::failed(CommandName::SetupRemove, BuildInfo::current(), error);
             let code = envelope.exit_status().code();
@@ -330,17 +355,26 @@ pub async fn run(options: Options) -> Result<CommandOutcome, RelishError> {
             )
         }
     };
-    match options.output {
+    print_envelope(&envelope, options.output)?;
+    Ok(CommandOutcome::Exited(code))
+}
+
+/// Print an envelope as YAML for `yaml`, and pretty JSON otherwise.
+pub(super) fn print_envelope(
+    envelope: &serde_json::Value,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    match output {
         OutputFormat::Yaml => print!(
             "{}",
-            yaml_serde::to_string(&envelope).map_err(RelishError::SerialiseYaml)?
+            yaml_serde::to_string(envelope).map_err(RelishError::SerialiseYaml)?
         ),
         _ => println!(
             "{}",
-            serde_json::to_string_pretty(&envelope).map_err(RelishError::SerialiseJson)?
+            serde_json::to_string_pretty(envelope).map_err(RelishError::SerialiseJson)?
         ),
     }
-    Ok(CommandOutcome::Exited(code))
+    Ok(())
 }
 
 /// The envelope for an answer, as a JSON value so success and failure print
@@ -381,13 +415,22 @@ async fn remove(
     let state_directory = root.join("clusters").join(&options.name);
     let mut plan = Vec::with_capacity(options.targets.len());
     for target in &options.targets {
-        let output = ssh
-            .root_script(target, MACHINE_SCRIPT, &["check", ssh.root()])
+        let (output, host_key) = ssh
+            .first_contact(target, MACHINE_SCRIPT, &["check", ssh.root()], RunAs::Root)
             .await
-            .and_then(|output| parse_found(&output))
+            .and_then(|(output, host_key)| Ok((parse_found(&output)?, host_key)))
             .map_err(|error| {
+                // A refused host key isn't an unreachable machine: it gets
+                // its own code, and the hint names the flag (#2557, gap 1).
+                let (code, error) = match host_key_problem(&error) {
+                    Some(problem) => (
+                        super::server_runner::host_key_code(problem),
+                        error.context(host_key_hint(problem, target)),
+                    ),
+                    None => (ErrorCode::Unreachable, error),
+                };
                 Refusal::new(
-                    ErrorCode::Unreachable,
+                    code,
                     error.context("a machine failed its check, so nothing changed on any of them"),
                 )
             })?;
@@ -401,6 +444,7 @@ async fn remove(
             result,
             found: output,
             error: None,
+            host_key,
         });
     }
     let local = |result| LocalState {
@@ -411,10 +455,17 @@ async fn remove(
             result
         },
     };
-    if narrate && !options.confirmed {
-        for machine in &plan {
-            println!("{machine}");
+    if narrate {
+        if !options.confirmed {
+            for machine in &plan {
+                println!("{machine}");
+            }
         }
+        // Before the question, so the person compares a newly accepted key
+        // with the console before saying yes.
+        let mut keys = String::new();
+        let _ = write_host_keys(&mut keys, &plan);
+        print!("{keys}");
     }
     let confirmed = options.confirmed
         || (narrate && confirm().map_err(|error| Refusal::new(ErrorCode::Internal, error))?);
@@ -505,16 +556,23 @@ async fn load_operation(
 }
 
 /// Forget the cluster here: its saved context, if it's the active one, the
-/// identity that opens its root backup, and its state directory but the lock.
+/// identity that opens its root backup, and its whole state directory, the
+/// lock file last (#2557, gap 13).
 async fn forget(root: &Path, operation: Operation) -> Result<()> {
     let context = root.join("context.json");
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let identity = security::existing(&operation)
+        if let Some(identity) = security::existing(&operation)
             .ok()
             .and_then(|bootstrap| bootstrap.root_backup)
-            .map(|files| files.identity);
+            .map(|files| files.identity)
+            && let Err(error) = std::fs::remove_file(&identity)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         LocalContext::remove_owned(&context, &operation.state.id)?;
-        super::lifecycle::forget_cluster_files(&operation.directory, identity.as_deref())
+        operation.remove()?;
+        Ok(())
     })
     .await?
 }

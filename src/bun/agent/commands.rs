@@ -734,7 +734,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // long command (`relish exec app -- sleep 3600`) stall health
                 // checks, restarts and every other command — the exact reason
                 // Trace was moved off the loop.
-                match self.resolve_running_instance(&app_name, &namespace, instance.as_deref()) {
+                match self.resolve_exec_target(&app_name, &namespace, instance.as_deref()) {
                     Ok(instance_id) => {
                         let grill = self.supervisor.grill().clone();
                         tokio::spawn(async move {
@@ -763,7 +763,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // As exec: resolve on the loop, start the session off it. Only
                 // the start is bounded; the session runs as long as its caller
                 // keeps it.
-                match self.resolve_running_instance(&app_name, &namespace, instance.as_deref()) {
+                match self.resolve_exec_target(&app_name, &namespace, instance.as_deref()) {
                     Ok(instance_id) => {
                         let grill = self.supervisor.grill().clone();
                         tokio::spawn(async move {
@@ -1334,7 +1334,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             AgentCommand::Routes { response } => {
                 let table = self.routing_table.read().await;
-                let _ = response.send(table.list_routes());
+                let _ = response.send(table.list_routes(self.ingress_body_cap));
             }
             AgentCommand::SignImage {
                 submission,

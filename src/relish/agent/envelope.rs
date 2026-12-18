@@ -1,4 +1,4 @@
-//! The `relish.agent/v1` envelope every `relish agent` command prints.
+//! The `relish.agent/v2` envelope every `relish agent` command prints.
 //!
 //! One shape for every command, success or failure, so an agent learns it
 //! once: which command answered, which build of `relish` answered it, and
@@ -12,12 +12,15 @@ use serde::Serialize;
 use crate::relish::{RelishError, UnreachableCause};
 
 /// The envelope's version tag. One variant, so the schema says exactly which
-/// string to expect; a `v2` would be a new variant and a deliberate change.
+/// string to expect; a new version replaces it, as a deliberate change.
+// v1 became v2 with the compact envelope (#2829): one `untrusted_notice`
+// per answer instead of one per wrapper, and no null fields. Before 1.0
+// there's no compatibility to keep, so v1 is gone, not kept beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub enum SchemaVersion {
-    /// The first version, `relish.agent/v1`.
-    #[serde(rename = "relish.agent/v1")]
-    V1,
+    /// The second version, `relish.agent/v2`.
+    #[serde(rename = "relish.agent/v2")]
+    V2,
 }
 
 /// Every `relish agent` command, by the name the envelope's `command` field
@@ -74,6 +77,10 @@ pub enum CommandName {
     Explain,
     /// `relish agent timeline`.
     Timeline,
+    /// `relish agent fault list`.
+    #[serde(rename = "fault list")]
+    #[value(name = "fault-list")]
+    FaultList,
     /// `relish agent upgrade-check`.
     #[serde(rename = "upgrade-check")]
     UpgradeCheck,
@@ -145,6 +152,11 @@ pub enum CommandName {
     #[serde(rename = "setup remove")]
     #[value(name = "setup-remove")]
     SetupRemove,
+    /// `relish setup --ssh MACHINES -o json`: outside `relish agent`, in
+    /// the same envelope, failures too (#2557).
+    #[serde(rename = "setup ssh")]
+    #[value(name = "setup-ssh")]
+    SetupSsh,
     /// `relish local status -o json`, when there's no such cluster: the
     /// failure is an envelope, so an agent can match `not_found` (#2577).
     #[serde(rename = "local status")]
@@ -186,6 +198,7 @@ impl CommandName {
             CommandName::Diagnose => "diagnose",
             CommandName::Explain => "explain",
             CommandName::Timeline => "timeline",
+            CommandName::FaultList => "fault list",
             CommandName::UpgradeCheck => "upgrade-check",
             CommandName::Verify => "verify",
             CommandName::Report => "report",
@@ -208,6 +221,7 @@ impl CommandName {
             CommandName::Apply => "apply",
             CommandName::Exec => "exec",
             CommandName::SetupRemove => "setup remove",
+            CommandName::SetupSsh => "setup ssh",
             CommandName::LocalStatus => "local status",
             CommandName::LocalStart => "local start",
             CommandName::LocalStop => "local stop",
@@ -234,6 +248,7 @@ impl CommandName {
         CommandName::Diagnose,
         CommandName::Explain,
         CommandName::Timeline,
+        CommandName::FaultList,
         CommandName::UpgradeCheck,
         CommandName::Verify,
         CommandName::Report,
@@ -256,23 +271,27 @@ impl CommandName {
         CommandName::Apply,
         CommandName::Exec,
         CommandName::SetupRemove,
+        CommandName::SetupSsh,
     ];
 }
 
 /// Which `relish` produced the answer.
 ///
-/// Every field is always present; a value the build doesn't know is `null`.
+/// A value the build doesn't know is left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BuildInfo {
     /// The Cargo package version, e.g. `0.2.7`.
     pub version: String,
     /// The full git commit the binary was built from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Whether the checkout had uncommitted changes in the bundled paths,
     /// when git could say.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dirty: Option<bool>,
     /// `sha256:` digest of the source bundle, as `relish agent source
     /// version` reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest: Option<String>,
 }
 
@@ -281,7 +300,7 @@ impl BuildInfo {
     ///
     /// A release build reads `dirty` and `source_digest` from what it
     /// embedded, for free. A dev build packs its checkout to work them out,
-    /// and says `null` when the checkout has gone.
+    /// and leaves them out when the checkout has gone.
     pub fn current() -> Self {
         use crate::relish::source_bundle;
         // BLOCKING-OK: relish CLI: read once per command, before any long-lived work; a release build reads what it embedded
@@ -351,6 +370,21 @@ pub enum ErrorCode {
     Stale,
     /// A policy or built-in rule refused the proposal.
     Guardrail,
+    /// `relish exec`'s command isn't in the instance, so nothing of it ran
+    /// (a shell's exit 127).
+    CommandNotFound,
+    /// `relish setup --ssh` stopped before the cluster was up; `message`
+    /// says on which machine and why. Running the same command again
+    /// resumes from its checkpoints.
+    SetupStopped,
+    /// `relish setup --ssh` (or its `--remove`) met a machine whose SSH host
+    /// key this computer has never recorded. A human compares the
+    /// fingerprint, then the command runs again with
+    /// `--accept-new-host-keys`.
+    HostKeyUnknown,
+    /// A machine's SSH host key isn't the one this computer recorded for
+    /// it. No flag accepts that: a human checks the machine.
+    HostKeyChanged,
 }
 
 /// The process exit status of a `relish agent` command.
@@ -396,9 +430,11 @@ impl ErrorCode {
             | ErrorCode::TlsUntrusted
             | ErrorCode::Timeout
             | ErrorCode::Unauthenticated => ExitStatus::Unreachable,
-            ErrorCode::Forbidden | ErrorCode::LeaseHeld | ErrorCode::Guardrail => {
-                ExitStatus::Refused
-            }
+            ErrorCode::Forbidden
+            | ErrorCode::LeaseHeld
+            | ErrorCode::Guardrail
+            | ErrorCode::HostKeyUnknown
+            | ErrorCode::HostKeyChanged => ExitStatus::Refused,
             ErrorCode::NotFound
             | ErrorCode::Conflict
             | ErrorCode::Stale
@@ -406,7 +442,9 @@ impl ErrorCode {
             | ErrorCode::SourceMismatch
             | ErrorCode::BuildFailed
             | ErrorCode::UnsupportedPlatform
-            | ErrorCode::Internal => ExitStatus::Failed,
+            | ErrorCode::Internal
+            | ErrorCode::CommandNotFound
+            | ErrorCode::SetupStopped => ExitStatus::Failed,
         }
     }
 }
@@ -419,11 +457,14 @@ pub struct AgentError {
     /// One line saying what happened.
     pub message: String,
     /// The cluster endpoint the command tried, when it tried one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     /// The HTTP status the API answered with, for `api` and the codes that
     /// come from a status.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     /// What to do about it, when we know.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     /// The lease in the way, for `lease_held`; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -565,7 +606,8 @@ impl From<&RelishError> for AgentError {
 /// `untagged` means serde writes the variant's fields with no wrapper
 /// naming the variant, and `flatten` on [`Envelope::outcome`] lifts them
 /// into the envelope itself: an answer adds `data`, `truncated`, `next` and
-/// `warnings`; a failure adds `error`.
+/// `warnings`, and `untrusted_notice` when `data` carries untrusted text; a
+/// failure adds `error`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Outcome<T> {
@@ -579,6 +621,12 @@ pub enum Outcome<T> {
         next: Vec<NextStep>,
         /// Things the agent should know that aren't the answer.
         warnings: Vec<String>,
+        /// Present when `data` holds text Reliaburger didn't write: said
+        /// once here, it covers every `untrusted` object in `data`.
+        // Rendering fills it in from the serialised `data`, which is where
+        // the wrappers can be seen whatever `T` is; see `budget::render`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        untrusted_notice: Option<super::untrusted::UntrustedNotice>,
     },
     /// The command couldn't answer.
     Failed {
@@ -587,7 +635,7 @@ pub enum Outcome<T> {
     },
 }
 
-/// The `relish.agent/v1` envelope every `relish agent` command prints:
+/// The `relish.agent/v2` envelope every `relish agent` command prints:
 /// `data` when `ok` is `true`, `error` when it's `false`.
 // The doc comments on these types become the schema's descriptions, so they
 // speak to the agent reading the schema. For the Rust reader: the fields are
@@ -595,7 +643,7 @@ pub enum Outcome<T> {
 // to build one, and they keep `ok` and the outcome in step.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Envelope<T> {
-    /// Always `relish.agent/v1`.
+    /// Always `relish.agent/v2`.
     schema: SchemaVersion,
     /// The command that answered.
     command: CommandName,
@@ -612,7 +660,7 @@ impl<T> Envelope<T> {
     /// A command's answer.
     pub fn answered(command: CommandName, relish: BuildInfo, data: T) -> Self {
         Envelope {
-            schema: SchemaVersion::V1,
+            schema: SchemaVersion::V2,
             command,
             ok: true,
             relish,
@@ -621,6 +669,7 @@ impl<T> Envelope<T> {
                 truncated: false,
                 next: Vec::new(),
                 warnings: Vec::new(),
+                untrusted_notice: None,
             },
         }
     }
@@ -628,7 +677,7 @@ impl<T> Envelope<T> {
     /// A command that couldn't answer.
     pub fn failed(command: CommandName, relish: BuildInfo, error: AgentError) -> Self {
         Envelope {
-            schema: SchemaVersion::V1,
+            schema: SchemaVersion::V2,
             command,
             ok: false,
             relish,
@@ -726,6 +775,7 @@ mod tests {
             ErrorCode::BuildFailed,
             ErrorCode::UnsupportedPlatform,
             ErrorCode::Internal,
+            ErrorCode::CommandNotFound,
         ];
         let names: Vec<String> = codes
             .iter()
@@ -755,8 +805,57 @@ mod tests {
                 "build_failed",
                 "unsupported_platform",
                 "internal",
+                "command_not_found",
             ]
         );
+    }
+
+    /// Every error code, from the envelope's own schema, is in the agent
+    /// chapter's list of codes, which `relish agent guide` prints: an agent
+    /// that reads the guide knows every code it can get (#2830).
+    #[test]
+    fn the_agent_chapter_lists_every_error_code() {
+        let schema = serde_json::to_value(schemars::schema_for!(ErrorCode)).unwrap();
+        let mut codes = Vec::new();
+        collect_strings(&schema, &mut codes);
+        assert!(codes.contains(&"command_not_found".to_string()), "{schema}");
+        let chapters = crate::relish::manual::assets::chapters();
+        let chapter = chapters
+            .iter()
+            .find(|chapter| chapter.file == "16_working-with-an-ai-agent.md")
+            .expect("the agent chapter is in the manual");
+        let start = chapter
+            .markdown
+            .find("`code` is one of a fixed list:")
+            .expect("the agent chapter lists the error codes");
+        let list = &chapter.markdown[start..];
+        let list = &list[..list.find("\n\n").unwrap_or(list.len())];
+        for code in codes {
+            assert!(
+                list.contains(&format!("`{code}`")),
+                "{code} isn't in: {list}"
+            );
+        }
+    }
+
+    /// The `const` and `enum` strings in a schema: an enum's variant names.
+    fn collect_strings(schema: &serde_json::Value, names: &mut Vec<String>) {
+        match schema {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    match (key.as_str(), value) {
+                        ("const", serde_json::Value::String(name)) => names.push(name.clone()),
+                        ("enum", serde_json::Value::Array(values)) => names
+                            .extend(values.iter().filter_map(|v| v.as_str().map(str::to_string))),
+                        _ => collect_strings(value, names),
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => values
+                .iter()
+                .for_each(|value| collect_strings(value, names)),
+            _ => {}
+        }
     }
 
     #[test]
@@ -783,6 +882,7 @@ mod tests {
             (ErrorCode::BuildFailed, 5),
             (ErrorCode::UnsupportedPlatform, 5),
             (ErrorCode::Internal, 5),
+            (ErrorCode::CommandNotFound, 5),
         ];
         for (code, exit) in cases {
             let failed: Envelope<()> = Envelope::failed(

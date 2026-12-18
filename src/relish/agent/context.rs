@@ -21,6 +21,11 @@
 //! "every other app (N) running", says why the unknowns are unknown, and
 //! notes when each finding already names its cause, so `next` only
 //! confirms it.
+//!
+//! "Slow at peak" needs latency beside load (#2849): `latency` gives each
+//! app that exports a latency histogram its request rate beside p50 and
+//! p99 in its last complete minute, and `wtf`'s `latency-knee` warning
+//! names the rate at which p99 took off.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -47,8 +52,8 @@ use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 use crate::relish::status_cmd::wtf_check;
 use crate::relish::wtf::{
-    self, CorrelatedEvent, Evidence, FaultObservation, ReplicaObservation, WtfCause, WtfFinding,
-    WtfInputs, WtfReport,
+    self, CorrelatedEvent, Evidence, FaultObservation, LatencyObservation, ReplicaObservation,
+    WtfCause, WtfFinding, WtfInputs, WtfReport,
 };
 
 /// How many events `--events` asks for unless told otherwise. Ten, not
@@ -105,6 +110,10 @@ pub const CONTEXT_PROPOSALS_MAX: usize = 20;
 /// points at `relish apps --unhealthy`; it still closes with how many run.
 pub const BRIEF_APPS_MAX: usize = 50;
 
+/// The most apps `latency` lists, busiest first. `relish top` has every
+/// instance.
+pub const LATENCY_APPS_MAX: usize = 10;
+
 /// What `brief.causes` says when each finding names its cause.
 const CAUSES_NAMED: &str = "each finding names its cause; the steps in `next` only confirm it";
 
@@ -139,6 +148,8 @@ pub struct ContextData {
     pub warnings: Vec<FindingLine>,
     /// Checks whose evidence couldn't be read. Unknown is never OK.
     pub unknown: Vec<UnknownLine>,
+    /// Request rate beside p50 and p99 per app, busiest first (#2849).
+    pub latency: Section<LatencyLine>,
     /// Smoker faults injected now, with who injected them: what you see
     /// may be a drill.
     pub faults: FaultList,
@@ -204,6 +215,7 @@ pub struct Section<T> {
     /// Whether `items` is everything.
     pub state: SectionState,
     /// Why it's partial or unknown, or a limit on what it can show.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// What was seen. Empty and `unknown` means "couldn't look", not "none".
     pub items: Vec<T>,
@@ -238,9 +250,11 @@ pub struct FaultList {
     /// Whether `active` and `items` cover every node.
     pub state: SectionState,
     /// Why it's partial or unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// How many faults are active, on the nodes that answered. `null`
+    /// How many faults are active, on the nodes that answered. Absent
     /// when none could be read: unknown, never zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<usize>,
     /// The ones that expire soonest, at most ten. `relish fault list` has
     /// the rest.
@@ -256,14 +270,16 @@ pub struct FaultLine {
     pub kind: String,
     /// What it targets, and the nodes it's on.
     pub target: String,
-    /// Every node the fault is on. One injection is one line however many
-    /// nodes hold a copy, and `relish fault clear ID` clears them all
+    /// Every node the fault is on; `relish fault clear ID` clears them all
     /// (#2876).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
     /// The target app's namespace; left out for a node fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// The one caller a delay or partition is limited to (`--from`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// Who injected it.
     pub injected_by: String,
     /// When it started, in Unix seconds.
@@ -331,23 +347,31 @@ impl FaultList {
             items: soonest
                 .into_iter()
                 .take(FAULTS_MAX)
-                .map(|fault| FaultLine {
-                    id: fault.id,
-                    kind: fault.fault_type.clone(),
-                    target: fault.target.clone(),
-                    nodes: fault.nodes.clone(),
-                    namespace: fault.namespace.clone(),
-                    injected_by: fault.injected_by.clone(),
-                    started_at: fault.started_at,
-                    duration_seconds: fault.duration_seconds,
-                    remaining_seconds: fault.remaining_seconds,
-                    reason: fault
-                        .reason
-                        .as_deref()
-                        .filter(|reason| !reason.is_empty())
-                        .map(|reason| Untrusted::new(Origin::FaultReason, [reason])),
-                })
+                .map(FaultLine::of)
                 .collect(),
+        }
+    }
+}
+
+impl FaultLine {
+    /// The line for one observed injection.
+    pub(crate) fn of(fault: &FaultObservation) -> Self {
+        FaultLine {
+            id: fault.id,
+            kind: fault.fault_type.clone(),
+            target: fault.target.clone(),
+            nodes: fault.nodes.clone(),
+            namespace: fault.namespace.clone(),
+            from: fault.source_app.clone(),
+            injected_by: fault.injected_by.clone(),
+            started_at: fault.started_at,
+            duration_seconds: fault.duration_seconds,
+            remaining_seconds: fault.remaining_seconds,
+            reason: fault
+                .reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| Untrusted::new(Origin::FaultReason, [reason])),
         }
     }
 }
@@ -362,6 +386,7 @@ pub struct FindingLine {
     /// What it's about.
     pub resource: String,
     /// The finding causing this one; start there (#2809).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<WtfCause>,
     /// The nodes it's on: the node itself, or where the app's replicas are
     /// placed. Left out when it's about neither.
@@ -379,6 +404,25 @@ pub struct FindingLine {
     pub detail: Option<String>,
 }
 
+/// An app's last complete minute, from its latency histogram (#2849).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LatencyLine {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The histogram.
+    pub metric: String,
+    /// Requests per second.
+    pub requests_per_second: f64,
+    /// Median latency; absent with no requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p50: Option<String>,
+    /// p99 latency; absent with no requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p99: Option<String>,
+}
+
 /// One cluster event.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TimelineEntry {
@@ -389,10 +433,13 @@ pub struct TimelineEntry {
     /// `info`, `warning` or `critical`.
     pub severity: String,
     /// The app it's about.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// The node it happened on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// The event's message, which can quote an app.
     pub message: Untrusted,
@@ -402,15 +449,15 @@ pub struct TimelineEntry {
 pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered {
     let client = BunClient::local().await;
     let (collected, summary, events, leases, proposals, nodes) = tokio::join!(
-        wtf::collect(&client, None),
+        wtf::collect_with_latency(&client, None),
         tokio::time::timeout(SUMMARY_TIMEOUT, client.cluster_summary()),
         tokio::time::timeout(EVENTS_TIMEOUT, client.events(args.events)),
         tokio::time::timeout(EVENTS_TIMEOUT, client.leases()),
         tokio::time::timeout(EVENTS_TIMEOUT, client.proposals()),
         NodeAddresses::fetch(&client),
     );
-    let inputs = match collected {
-        Ok(inputs) => inputs,
+    let (inputs, latency) = match collected {
+        Ok(collected) => collected,
         Err(error) => {
             return render_answer::<()>(
                 CommandName::Context,
@@ -426,7 +473,8 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
     let events = events.unwrap_or(Err(RelishError::RequestTimeout));
     let leases = leases.unwrap_or(Err(RelishError::RequestTimeout));
     let proposals = proposals.unwrap_or(Err(RelishError::RequestTimeout));
-    let report = wtf::diagnose(&inputs);
+    let mut report = wtf::diagnose(&inputs);
+    wtf::check_latency(&mut report, &inputs, &latency);
     render_answer_expendable(
         CommandName::Context,
         BuildInfo::current(),
@@ -439,6 +487,7 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
             proposals,
             args.events,
             nodes,
+            &latency,
         )),
         &[],
         max_bytes,
@@ -449,7 +498,8 @@ pub async fn run(args: &ContextArgs, max_bytes: usize, rerun: &str) -> Rendered 
 
 /// The context of a cluster from what `wtf` collected and diagnosed, the
 /// cluster summary and the newest `limit` events, `nodes`' addresses named
-/// in their messages. Pure, so the tests run it over fixtures.
+/// in their messages, and each app's `latency` histogram. Pure, so the
+/// tests run it over fixtures.
 // For the Rust reader: clippy counts arguments, and past seven it asks for
 // a struct. Each of these is a separate source the caller fetched, and a
 // struct holding them would only be built here.
@@ -463,6 +513,7 @@ pub fn context(
     proposals: Result<ProposalListing, RelishError>,
     limit: usize,
     nodes: NodeAddresses,
+    latency: &Evidence<Vec<LatencyObservation>>,
 ) -> Answer<ContextData> {
     // The first error lines and the events' messages share one redactor,
     // so an address gets the same alias in both.
@@ -501,6 +552,7 @@ pub fn context(
         critical,
         warnings,
         unknown: unknown_lines(report),
+        latency: latency_section(inputs, latency),
         faults: FaultList::from_evidence(&inputs.cluster.faults, &unreachable, live_faults),
         leases: lease_section(leases),
         proposals: proposal_section(proposals),
@@ -515,10 +567,81 @@ pub fn context(
     }
 }
 
+/// The minute `latency` reports, by its start: the second-newest whole
+/// minute at `collected_at`. The newest one can still be missing a scrape
+/// that hasn't landed, or be cut short by the client's clock running ahead
+/// of the nodes'; a minute that ended a minute ago has room for both.
+fn latency_minute(collected_at: u64) -> u64 {
+    let minute = crate::mayo::load::MINUTE_SECONDS;
+    (collected_at - collected_at % minute).saturating_sub(2 * minute)
+}
+
+/// Each app's request rate and p50 and p99 in [`latency_minute`], busiest
+/// first, at most [`LATENCY_APPS_MAX`] (#2849). An app with no data in that
+/// minute is left out.
+fn latency_section(
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+) -> Section<LatencyLine> {
+    let (state, reason, observations) = match latency {
+        Evidence::Available { value, .. } => (SectionState::Known, None, value),
+        Evidence::AvailableWithCaveat { value, caveat, .. } => {
+            (SectionState::Known, Some(caveat.clone()), value)
+        }
+        Evidence::Degraded { value, reason, .. } => {
+            (SectionState::Partial, Some(reason.clone()), value)
+        }
+        Evidence::Unavailable { reason } | Evidence::Unsupported { reason } => {
+            return Section::unknown(reason.clone());
+        }
+    };
+    let minute = latency_minute(inputs.collected_at);
+    let mut items: Vec<LatencyLine> = wtf::app_latencies(inputs, observations)
+        .into_iter()
+        .filter_map(|app| {
+            // An app with nothing in that minute has stopped, or stopped
+            // being scraped: an older minute isn't "now".
+            let newest = app.minutes.iter().find(|item| item.minute == minute)?;
+            let observation = |q: f64| {
+                crate::mayo::series::histogram_quantile(q, &newest.buckets)
+                    .map(|value| crate::relish::metrics_cmd::format_observation(app.metric, value))
+            };
+            Some(LatencyLine {
+                app: app.app.to_string(),
+                namespace: app.namespace.to_string(),
+                metric: app.metric.to_string(),
+                requests_per_second: (newest.requests_per_second() * 100.0).round() / 100.0,
+                p50: observation(0.5),
+                p99: observation(0.99),
+            })
+        })
+        .collect();
+    items.sort_by(|left, right| {
+        right
+            .requests_per_second
+            .total_cmp(&left.requests_per_second)
+    });
+    let reason = match items.len().checked_sub(LATENCY_APPS_MAX) {
+        Some(more) if more > 0 => {
+            items.truncate(LATENCY_APPS_MAX);
+            let trimmed = format!("{more} quieter apps left out; `relish top` has every instance");
+            Some(match reason {
+                Some(reason) => format!("{reason}; {trimmed}"),
+                None => trimmed,
+            })
+        }
+        _ => reason,
+    };
+    Section {
+        state,
+        reason,
+        items,
+    }
+}
+
 /// `finding` in one line, with its nodes and, for a crash loop, the app's
 /// first error line.
 fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redactor) -> FindingLine {
-    let app = app_of(&finding.affected_resource);
     // `wtf` puts the app's first error line in the finding's events as a
     // `log` event; it's the app's own text, so it travels as untrusted.
     let first_error = first_error_event(finding).map(|event| {
@@ -527,10 +650,7 @@ fn finding_line(inputs: &WtfInputs, finding: &WtfFinding, redactor: &mut Redacto
             [event.message.as_str()],
             FIRST_ERROR_BYTES_MAX,
         );
-        let mut line = match app {
-            Some((name, namespace)) => line.for_app(name, namespace),
-            None => line,
-        };
+        let mut line = line;
         // The app's own line can name an address, like any log line
         // (#2810).
         line.redact_addresses(redactor);
@@ -902,6 +1022,11 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             format!("relish agent spec {app}{namespace_flag}"),
             "its settings, required labels and resources, secrets left out",
         ),
+        // #2849: p50 and p99 per request-rate band show where it bends.
+        "latency-knee" => (
+            format!("relish metrics {app} --by-load{namespace_flag}"),
+            "p50 and p99 per request-rate band: the rate at which latency takes off",
+        ),
         "rollout-failed" | "deploy-stuck" => (
             format!("relish agent timeline --app {app}{namespace_flag}"),
             "the deploys and events that led here",
@@ -1073,7 +1198,9 @@ fn rank(id: &str) -> Rank {
         // Throttling is what load looks like from outside, as an alert is
         // (#2880): a warning that an app can be healthy under, so it never
         // hides another finding's step, and a crash loop's step answers it.
-        "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling" => Rank::AppSymptom,
+        // A knee, like throttling, is load seen from outside (#2849).
+        "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling"
+        | "latency-knee" => Rank::AppSymptom,
         "node-dead" | "unreachable-nodes" => Rank::Node,
         "namespace-isolation"
         | "registry-needs-mtls"
@@ -1207,6 +1334,7 @@ pub struct ProposalLine {
     /// The cluster's summary.
     pub summary: String,
     /// Its undo command.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub undo: Option<String>,
     /// The author's reason.
     pub reason: Untrusted,
@@ -1290,14 +1418,11 @@ fn timeline_entry(event: &ClusterEvent) -> TimelineEntry {
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default()
     };
-    let mut message = Untrusted::with_line_bytes_max(
+    let message = Untrusted::with_line_bytes_max(
         Origin::EventMessage,
         [event.message.as_str()],
         EVENT_LINE_BYTES_MAX,
     );
-    if let Some(app) = &event.app {
-        message = message.for_app(app, event.namespace.as_deref().unwrap_or("default"));
-    }
     TimelineEntry {
         timestamp: event.timestamp,
         kind: word(serde_json::to_value(event.kind)),
@@ -1322,8 +1447,8 @@ mod tests {
     use crate::relish::agent::{BuildInfo, DEFAULT_MAX_BYTES, Rendered};
     use crate::relish::wtf::{
         AlertObservation, ApplicationEvidence, ClusterEvidence, CouncilObservation, Evidence,
-        FaultObservation, GitOpsObservation, IsolationObservation, LogObservation, NodeObservation,
-        ReplicaObservation, RestartObservation, WtfInputs,
+        FaultObservation, GitOpsObservation, IsolationObservation, LatencyObservation,
+        LogObservation, NodeObservation, ReplicaObservation, RestartObservation, WtfInputs,
     };
     use serde_json::Value;
 
@@ -1346,6 +1471,8 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }
@@ -1413,8 +1540,11 @@ mod tests {
                     nodes: Vec::new(),
                 }),
                 gitops: available(GitOpsObservation::default()),
+                acme: available(Default::default()),
+                addresses: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(Vec::new()),
+                job_waits: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(vec![
@@ -1537,6 +1667,7 @@ mod tests {
                 synced_at_unix_seconds: None,
                 error: None,
             }),
+            front_door: SummarySection::complete(Default::default()),
             agents: SummarySection::complete(AgentsSection {
                 leases: 1,
                 first_leases: vec![LeaseBrief {
@@ -1705,6 +1836,7 @@ mod tests {
             Ok(ProposalListing::default()),
             DEFAULT_EVENTS,
             NodeAddresses::default(),
+            &available(Vec::new()),
         );
         answer.next.into_iter().map(|step| step.run).collect()
     }
@@ -1750,6 +1882,149 @@ mod tests {
             runs.iter()
                 .any(|run| run == "relish metrics web --name process_cpu_throttled_percent"),
             "{runs:?}"
+        );
+    }
+
+    /// One instance of `app` over the last nineteen whole minutes, each
+    /// at `rate_and_latency(index)` requests a second and seconds per
+    /// request (#2849).
+    fn latency(app: &str, rate_and_latency: impl Fn(u64) -> (f64, f64)) -> LatencyObservation {
+        let now_minute = NOW - NOW % 60;
+        let minutes: Vec<crate::mayo::load::LoadMinute> = (0..19)
+            .map(|index| {
+                let (rate, latency) = rate_and_latency(index);
+                crate::mayo::load::tests::minute_at(0, rate, latency)
+            })
+            .collect();
+        LatencyObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            instance: format!("default__{app}-0"),
+            node: "node-1".to_string(),
+            metric: "http_request_duration_seconds".to_string(),
+            bounds: minutes[0]
+                .buckets
+                .iter()
+                .map(|bucket| match bucket.upper_bound {
+                    bound if bound.is_infinite() => "+Inf".to_string(),
+                    bound => bound.to_string(),
+                })
+                .collect(),
+            minutes: (0..19)
+                .zip(&minutes)
+                .map(|(index, minute)| crate::bun::diagnostics::LatencyMinute {
+                    minute: now_minute - (19 - index) * 60,
+                    counts: minute.buckets.iter().map(|bucket| bucket.count).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// #2849: each app's request rate sits beside its p50 and p99, the
+    /// busiest app first; a knee is a warning on the app, and its step is
+    /// the table of p99 by request rate.
+    #[test]
+    fn latency_puts_each_apps_request_rate_beside_its_percentiles() {
+        let mut inputs = inputs();
+        inputs.cluster.faults = available(Vec::new());
+        // Its minutes stop at index 10: it stopped nine minutes ago, so it
+        // has no "now" to show.
+        let mut gone = latency("gone", |_| (500.0, 0.004));
+        gone.minutes.truncate(11);
+        let evidence = available(vec![
+            // 20 ms up to 80 req/s, 800 ms past it.
+            latency("web", |index| {
+                let rate = 10.0 + 5.0 * index as f64;
+                (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+            }),
+            latency("api", |_| (2.5, 0.004)),
+            gone,
+        ]);
+        let mut report = wtf::diagnose(&inputs);
+        wtf::check_latency(&mut report, &inputs, &evidence);
+        let answer = context(
+            &inputs,
+            &report,
+            Ok(summary()),
+            Ok(events(0)),
+            Ok(leases()),
+            Ok(ProposalListing::default()),
+            DEFAULT_EVENTS,
+            NodeAddresses::default(),
+            &evidence,
+        );
+
+        let latency = &answer.data.latency;
+        assert_eq!(latency.state, SectionState::Known);
+        let apps: Vec<(&str, f64)> = latency
+            .items
+            .iter()
+            .map(|line| (line.app.as_str(), line.requests_per_second))
+            .collect();
+        // The second-newest whole minute, index 17: 95 req/s for web.
+        assert_eq!(apps, [("web", 95.0), ("api", 2.5)]);
+        assert_eq!(latency.items[0].p99.as_deref(), Some("995.0ms"));
+        assert_eq!(latency.items[1].p50.as_deref(), Some("2.5ms"));
+
+        let knee = answer
+            .data
+            .warnings
+            .iter()
+            .find(|line| line.id == "latency-knee")
+            .expect("a knee");
+        assert_eq!(knee.resource, "app.web/default");
+        assert!(
+            knee.title.contains("at 85.00 req/s and up"),
+            "{}",
+            knee.title
+        );
+        // Alone, the knee's step is the table of p99 by request rate.
+        let mut alone = report.clone();
+        alone.critical.clear();
+        alone
+            .warnings
+            .retain(|finding| finding.id == "latency-knee");
+        let runs = next_for(&alone);
+        assert_eq!(runs[0], "relish metrics web --by-load", "{runs:?}");
+
+        // Unread latency is unknown, never an empty list.
+        let unread = latency_section(
+            &inputs,
+            &Evidence::Unavailable {
+                reason: "node node-1: timed out".to_string(),
+            },
+        );
+        assert_eq!(unread.state, SectionState::Unknown);
+    }
+
+    /// #2849: past ten apps the quieter ones are cut, and a partial view
+    /// keeps saying why it's partial.
+    #[test]
+    fn a_partial_latency_list_cut_to_ten_keeps_both_reasons() {
+        let apps = (0..12)
+            .map(|index| {
+                latency(&format!("app-{index}"), move |_| {
+                    (index as f64 + 1.0, 0.004)
+                })
+            })
+            .collect();
+        let section = latency_section(
+            &inputs(),
+            &Evidence::Degraded {
+                observed_at: NOW,
+                value: apps,
+                reason: "node node-3: timed out".to_string(),
+            },
+        );
+        assert_eq!(section.state, SectionState::Partial);
+        assert_eq!(section.items.len(), LATENCY_APPS_MAX);
+        assert_eq!(section.items[0].app, "app-11");
+        assert_eq!(
+            section.reason.as_deref(),
+            Some(
+                "node node-3: timed out; 2 quieter apps left out; `relish top` has every \
+                 instance"
+            )
         );
     }
 
@@ -1827,6 +2102,7 @@ mod tests {
             Ok(ProposalListing::default()),
             DEFAULT_EVENTS,
             NodeAddresses::from_pairs([("node-3".to_string(), "10.0.0.3:9443".to_string())]),
+            &available(Vec::new()),
         );
         let crashloop = answer
             .data
@@ -1888,6 +2164,7 @@ mod tests {
             Ok(ProposalListing::default()),
             DEFAULT_EVENTS,
             NodeAddresses::default(),
+            &available(Vec::new()),
         );
         let ids: Vec<&str> = answer
             .data
@@ -1908,7 +2185,27 @@ mod tests {
         limit: usize,
         max_bytes: usize,
     ) -> (Rendered, Value) {
-        let report = wtf::diagnose(inputs);
+        rendered_with_latency(
+            inputs,
+            summary,
+            events,
+            limit,
+            max_bytes,
+            &available(Vec::new()),
+        )
+    }
+
+    /// [`rendered`], with the latency evidence `run` would have collected.
+    fn rendered_with_latency(
+        inputs: &WtfInputs,
+        summary: Result<ClusterSummary, RelishError>,
+        events: Result<ClusterEvents, RelishError>,
+        limit: usize,
+        max_bytes: usize,
+        latency: &Evidence<Vec<LatencyObservation>>,
+    ) -> (Rendered, Value) {
+        let mut report = wtf::diagnose(inputs);
+        wtf::check_latency(&mut report, inputs, latency);
         let answer = context(
             inputs,
             &report,
@@ -1918,6 +2215,7 @@ mod tests {
             Ok(ProposalListing::default()),
             limit,
             NodeAddresses::default(),
+            latency,
         );
         let rendered = render_answer_expendable(
             CommandName::Context,
@@ -2019,7 +2317,9 @@ mod tests {
         assert_eq!(crashloop["nodes"], serde_json::json!(["node-1"]));
         let untrusted = &crashloop["first_error"]["untrusted"];
         assert_eq!(untrusted["origin"], "workload_log");
-        assert_eq!(untrusted["app"], "web");
+        // v2 (#2829): the finding names the app; the wrapper doesn't repeat it.
+        assert!(untrusted.get("app").is_none(), "{untrusted}");
+        assert_eq!(crashloop["resource"], "app.web/default");
         assert_eq!(
             untrusted["lines"],
             serde_json::json!(["config file /etc/web/web.toml not found"])
@@ -2589,6 +2889,8 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }
@@ -2741,12 +3043,19 @@ mod tests {
 
     /// `context` over a node-loss cluster, with ten events.
     fn node_loss_context(ledger: bool) -> (Rendered, Value) {
-        rendered(
+        // gym-3's latency histograms are as unreadable as the rest of its
+        // evidence, so the list is partial (#2849).
+        rendered_with_latency(
             &node_loss_inputs(ledger),
             Ok(node_loss_summary(ledger)),
             Ok(events(DEFAULT_EVENTS as u64)),
             DEFAULT_EVENTS,
             DEFAULT_MAX_BYTES,
+            &Evidence::Degraded {
+                observed_at: NOW,
+                value: Vec::new(),
+                reason: gym_3_refuses("diagnostics"),
+            },
         )
     }
 

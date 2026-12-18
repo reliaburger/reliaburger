@@ -730,9 +730,12 @@ async fn runc_a_deadline_interrupts_a_slow_cold_pull() {
     .await
     .expect("the deadline did not interrupt the cold pull");
     let elapsed = started.elapsed();
+    // At SLOW_PULL_RATE the uninterrupted pull takes about 30 s, so ending
+    // by 20 s proves the deadline cut it short, with seconds to spare for a
+    // busy host's cleanup (#2801).
     assert!(
         elapsed >= Duration::from_secs(u64::from(DEADLINE_SECS))
-            && elapsed < Duration::from_secs(u64::from(DEADLINE_SECS) + 5),
+            && elapsed < Duration::from_secs(20),
         "the attempt ended after {elapsed:?}, not at its {DEADLINE_SECS}s deadline"
     );
     assert!(
@@ -2593,13 +2596,25 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         let task = task.clone();
         async move { runner.run(&task, Duration::from_secs(30), &cancel).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while runner.active_commands(42, Some(&template)).await != Some(1) {
-            tokio::time::sleep(Duration::from_millis(10)).await
+    // Wait until the first command runs, or its attempt ends without ever
+    // running. No wall-clock budget of its own: a 10 s one timed out on a
+    // loaded runner while the container was still starting (#2679). The
+    // attempt's own 30 s deadline bounds this wait, and an attempt that
+    // ended can't become active, so its outcome is the failure to report.
+    let launched = std::time::Instant::now();
+    loop {
+        if runner.active_commands(42, Some(&template)).await == Some(1) {
+            eprintln!("first command active after {:?}", launched.elapsed());
+            break;
         }
-    })
-    .await
-    .unwrap();
+        if active.is_finished() {
+            panic!(
+                "the first command's attempt ended before it ran: {:?}",
+                active.await.unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await
+    }
     task.index = 1;
     task.args = vec![
         "/bin/sh".into(),
@@ -3710,8 +3725,15 @@ async fn cgroup_host_executor_adds_no_drain_wait_to_quiet_commands() {
         )
         .await;
     assert!(warm.outcome.succeeded(), "{warm:?}");
-    let started = std::time::Instant::now();
+    // The drain wait was a 10 ms `poll` timeout on every command, so with
+    // it no command can finish in under 10 ms; without it a quiet command
+    // takes about a millisecond. A busy host slows some commands past
+    // 10 ms, never all of them, so the test counts the fast ones instead of
+    // timing the whole run (#2801).
+    const DRAIN_WAIT: Duration = Duration::from_millis(10);
+    let mut took = Vec::with_capacity(200);
     for index in 1..=200 {
+        let started = std::time::Instant::now();
         let outcome = runner
             .run(
                 &shell_task(&template, index, "true"),
@@ -3719,12 +3741,22 @@ async fn cgroup_host_executor_adds_no_drain_wait_to_quiet_commands() {
                 &cancel,
             )
             .await;
+        took.push(started.elapsed());
         assert!(outcome.outcome.succeeded(), "{outcome:?}");
     }
-    let elapsed = started.elapsed();
-    eprintln!("200 sequential quiet commands took {elapsed:?}");
-    // A 10 ms wait per command alone would take 2 seconds.
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    took.sort();
+    let fast = took.iter().filter(|took| **took < DRAIN_WAIT).count();
+    eprintln!(
+        "200 sequential quiet commands: {fast} under {DRAIN_WAIT:?}, fastest {:?}, median {:?}, total {:?}",
+        took[0],
+        took[100],
+        took.iter().sum::<Duration>()
+    );
+    assert!(
+        fast >= 20,
+        "only {fast} of 200 quiet commands beat the {DRAIN_WAIT:?} drain wait; median {:?}",
+        took[100]
+    );
     wait_until("the executor retires", || {
         budget.available() == budget.capacity()
     })

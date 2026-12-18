@@ -2,7 +2,7 @@
 //!
 //! `relish cluster export` asks `POST /v1/cluster/export` for everything a
 //! person declared: apps, scheduled jobs, namespaces with their quotas,
-//! permissions and policies, each as the spec `relish apply` takes. It's a
+//! permissions, policies and failover addresses, each as the spec `relish apply` takes. It's a
 //! logical export, not a copy of Raft state, so a fresh cluster on a newer
 //! release can apply it whatever its own formats are.
 //!
@@ -42,6 +42,9 @@ pub struct ClusterExport {
     pub permissions: BTreeMap<String, PermissionSpec>,
     /// Declared policies.
     pub policies: BTreeMap<String, PolicySpec>,
+    /// Declared failover addresses, without who holds them (#2109).
+    #[serde(default)]
+    pub addresses: BTreeMap<String, crate::address::AddressSpec>,
     /// Apps by namespace, then name, each as it was declared.
     pub apps: BTreeMap<String, BTreeMap<String, AppSpec>>,
     /// Scheduled jobs by namespace, then name, each as it was declared.
@@ -187,6 +190,7 @@ pub fn export_from<'a>(
         namespaces: desired.namespaces.clone(),
         permissions: desired.permissions.clone(),
         policies: desired.policies.clone(),
+        addresses: desired.addresses.specs(),
         ..ClusterExport::default()
     };
     for (id, stored) in desired.apps.iter() {
@@ -459,6 +463,52 @@ mod tests {
         );
     }
 
+    /// #2109: failover addresses are cluster facts `relish apply` takes,
+    /// so they go in; who holds one doesn't, and one being removed is
+    /// already gone as far as the operator is concerned.
+    #[test]
+    fn failover_addresses_go_in_without_their_holders() {
+        use crate::address::{AddressChange, AddressSpec};
+        let mut desired = DesiredState::default();
+        for (name, network) in [("front", "192.168.1.50/24"), ("old", "192.168.1.60/24")] {
+            desired
+                .addresses
+                .apply(&AddressChange::Declare {
+                    name: name.parse().unwrap(),
+                    spec: AddressSpec {
+                        network: network.parse().unwrap(),
+                        serves: crate::address::AddressPurpose::Ingress,
+                    },
+                })
+                .unwrap();
+        }
+        desired
+            .addresses
+            .apply(&AddressChange::Grant {
+                name: "old".parse().unwrap(),
+                node: crate::meat::NodeId("n1".into()),
+                generation: 0,
+                at_unix_ms: 0,
+            })
+            .unwrap();
+        desired
+            .addresses
+            .apply(&AddressChange::Remove {
+                name: "old".parse().unwrap(),
+            })
+            .unwrap();
+        let export = export(&desired, &[]);
+        assert_eq!(
+            export.addresses.keys().collect::<Vec<_>>(),
+            ["front"],
+            "an address being removed was exported"
+        );
+        assert_eq!(
+            export.addresses["front"].network.to_string(),
+            "192.168.1.50/24"
+        );
+    }
+
     #[test]
     fn an_app_is_exported_as_declared_not_as_the_cluster_filled_it_in() {
         let mut desired = desired_with("[app.web]\nimage = 'web:v1'\n");
@@ -542,7 +592,7 @@ mod tests {
 
     #[test]
     fn without_a_key_every_secret_is_dropped_and_named_and_the_rest_stays() {
-        let cluster = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
         let desired = sealed_app_state(&cluster.to_public().to_string());
         let export = seal_secrets(export(&desired, &[]), &Sealing::LeaveOut).unwrap();
         let api = &export.apps["prod"]["api"];
@@ -565,8 +615,8 @@ mod tests {
 
     #[test]
     fn with_a_key_every_secret_is_sealed_to_it_and_no_plaintext_is_in_the_answer() {
-        let cluster = age::x25519::Identity::generate();
-        let operator = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
+        let operator = crate::sesame::age_classic::generate_identity();
         let operator_key = operator.to_public().to_string();
         let desired = sealed_app_state(&cluster.to_public().to_string());
         let identities = BTreeMap::from([("prod".to_string(), vec![cluster])]);
@@ -594,12 +644,14 @@ mod tests {
 
     #[test]
     fn a_secret_no_key_opens_is_named_as_unreadable() {
-        let lost = age::x25519::Identity::generate();
-        let operator = age::x25519::Identity::generate();
+        let lost = crate::sesame::age_classic::generate_identity();
+        let operator = crate::sesame::age_classic::generate_identity();
         let operator_key = operator.to_public().to_string();
         let desired = sealed_app_state(&lost.to_public().to_string());
-        let identities =
-            BTreeMap::from([("prod".to_string(), vec![age::x25519::Identity::generate()])]);
+        let identities = BTreeMap::from([(
+            "prod".to_string(),
+            vec![crate::sesame::age_classic::generate_identity()],
+        )]);
         let export = seal_secrets(
             export(&desired, &[]),
             &Sealing::SealTo {
@@ -617,8 +669,8 @@ mod tests {
 
     #[test]
     fn a_scheduled_jobs_secret_is_sealed_too() {
-        let cluster = age::x25519::Identity::generate();
-        let operator = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
+        let operator = crate::sesame::age_classic::generate_identity();
         let operator_key = operator.to_public().to_string();
         let sealed = encrypt_secret(SECRET, &cluster.to_public().to_string()).unwrap();
         let jobs = definitions(&format!(

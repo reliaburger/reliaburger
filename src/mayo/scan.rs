@@ -795,7 +795,7 @@ impl TableProvider for ParquetTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -804,7 +804,7 @@ impl TableProvider for ParquetTable {
             bounds.raise_since(floor);
         }
         let indices: Vec<usize> = match projection {
-            Some(indices) => indices.clone(),
+            Some(indices) => indices.to_vec(),
             None => (0..self.schema.fields().len()).collect(),
         };
         let schema = Arc::new(self.schema.project(&indices)?);

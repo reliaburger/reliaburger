@@ -271,9 +271,9 @@ pub(super) enum CallerNow {
 /// Decide what a failed delay program means for one caller.
 ///
 /// Thousands of job attempts start and finish an hour, so one can lose its
-/// interface while `tc` runs (#1291). A caller that has gone drops out, and an
-/// attempt without its namespace or `eth0` waits for the next tick; any other
-/// failure, and every failure on an app instance, refuses.
+/// interface while `tc` runs (#1291, #3002). A caller that has gone drops
+/// out, and an attempt without its namespace or `eth0` waits for the next
+/// tick; any other failure, and every failure on an app instance, refuses.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn delay_program_failure(
     caller: CallerNow,
@@ -282,7 +282,12 @@ pub(super) fn delay_program_failure(
     use crate::smoker::network::NetnsCommandError;
     let interface_missing = match error {
         NetnsCommandError::NoNamespace { .. } => true,
-        NetnsCommandError::Failed { stderr, .. } => stderr.contains("Cannot find device"),
+        // `tc` names the device when it can't look it up, and says only
+        // that the kernel has none when the veth goes mid-program.
+        NetnsCommandError::Failed { stderr, .. } => {
+            stderr.contains("Cannot find device")
+                || stderr.contains("RTNETLINK answers: No such device")
+        }
         _ => false,
     };
     match caller {
@@ -461,6 +466,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let target_service_faulted_replicas = self
             .fault_registry
             .count_out_of_service(request.namespace.as_deref(), &request.target_service);
+        // This node's own recent kills: with cluster-wide evidence the API
+        // already named every node's, and this is what a refusal here can add.
+        let settling_kills = self
+            .fault_registry
+            .settling_kills(request.namespace.as_deref(), &request.target_service);
 
         // Cluster-derived fields, or zeros when this node has no council. A
         // zero `council_size`/`total_nodes` makes the quorum, leader, and
@@ -510,6 +520,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             nodes_with_active_faults: active_node_faults,
             target_service_replicas,
             target_service_faulted_replicas,
+            settling_kills,
         }
     }
 

@@ -416,7 +416,7 @@ async fn local_app_instances(state: &ApiState) -> Vec<AppInstances> {
                 running: 0,
                 not_running: 0,
             });
-        if status.state == "running" {
+        if status.is_ready() {
             entry.running += 1;
         } else {
             entry.not_running += 1;
@@ -533,7 +533,9 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
                 synced_at_unix_seconds: None,
                 error: None,
             },
+            front_door: crate::bun::summary::FrontDoorSection::default(),
             jobs: job_runs(state).await,
+            jobs_trimmed: jobs_trimmed(state).await,
             leases: Vec::new(),
             proposals: Vec::new(),
         });
@@ -586,7 +588,9 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
         apps,
         upgrade_in_progress: desired.active_upgrade.is_some(),
         gitops,
+        front_door: crate::bun::summary::FrontDoorSection::of(&desired.addresses),
         jobs: job_runs(state).await,
+        jobs_trimmed: jobs_trimmed(state).await,
         leases: desired
             .agent_leases
             .live(now)
@@ -639,24 +643,37 @@ pub(super) fn capacity_from_reports(
 
 /// Every job run and scheduled definition the cluster keeps.
 async fn job_runs(state: &ApiState) -> Vec<JobRun> {
-    use crate::meat::task_array_state::TaskArrayStatus;
     let arrays = crate::bun::task_array_leader::read_task_arrays(state).await;
-    let mut runs = Vec::new();
-    for (id, run) in arrays.jobs().runs() {
-        let Some(record) = arrays.get(id) else {
+    job_runs_in(&arrays)
+}
+
+/// The runs in `arrays`, counted as `relish jobs` lists them: a manifest
+/// (`relish batch submit` with profiles) is one run, whatever its profiles;
+/// every other array (a job's run, or `relish run --batch`) is one; and
+/// every cron definition is a schedule. Counting only job runs left a
+/// finished batch out of `relish status` (#2557, gap 12).
+pub(super) fn job_runs_in(arrays: &crate::meat::task_array_store::TaskArrays) -> Vec<JobRun> {
+    let children: HashSet<u64> = arrays
+        .manifests()
+        .flat_map(|(_, manifest)| manifest.cohorts.iter().map(|(_, id)| *id))
+        .collect();
+    let mut runs: Vec<JobRun> = arrays
+        .manifests()
+        .map(|(_, manifest)| manifest_run(manifest, arrays))
+        .collect();
+    for (id, record) in arrays.iter() {
+        if children.contains(&id) {
             continue;
-        };
+        }
+        let name = arrays
+            .jobs()
+            .run(id)
+            .map_or_else(|| record.name.clone(), |run| run.name.clone());
         let summary = record.state.summary();
-        let state = match summary.status {
-            TaskArrayStatus::Running | TaskArrayStatus::Stopping => JobRunState::Running,
-            TaskArrayStatus::Succeeded => JobRunState::Succeeded,
-            TaskArrayStatus::Failed | TaskArrayStatus::CompletedWithFailures => JobRunState::Failed,
-            TaskArrayStatus::Cancelled => JobRunState::Cancelled,
-        };
         runs.push(JobRun {
-            name: run.name.clone(),
-            namespace: run.namespace.clone(),
-            state,
+            name,
+            namespace: record.namespace.clone(),
+            state: run_state(summary.status),
             tasks_queued: summary.queued,
             tasks_running: summary.held,
             finished_at_unix_seconds: record.terminal_at_epoch_secs,
@@ -679,6 +696,77 @@ async fn job_runs(state: &ApiState) -> Vec<JobRun> {
         });
     }
     runs
+}
+
+fn run_state(status: crate::meat::task_array_state::TaskArrayStatus) -> JobRunState {
+    use crate::meat::task_array_state::TaskArrayStatus;
+    match status {
+        TaskArrayStatus::Running | TaskArrayStatus::Stopping => JobRunState::Running,
+        TaskArrayStatus::Succeeded => JobRunState::Succeeded,
+        TaskArrayStatus::Failed | TaskArrayStatus::CompletedWithFailures => JobRunState::Failed,
+        TaskArrayStatus::Cancelled => JobRunState::Cancelled,
+    }
+}
+
+/// A manifest as one run: running while any profile runs, finished when
+/// the last one does, failed if any failed, cancelled only if all were.
+fn manifest_run(
+    manifest: &crate::meat::task_array_store::TaskManifest,
+    arrays: &crate::meat::task_array_store::TaskArrays,
+) -> JobRun {
+    let mut run = JobRun {
+        name: manifest.name.clone(),
+        namespace: manifest.namespace.clone(),
+        state: JobRunState::Succeeded,
+        tasks_queued: 0,
+        tasks_running: 0,
+        finished_at_unix_seconds: None,
+    };
+    let mut running = false;
+    let mut failed = false;
+    let mut cancelled = true;
+    let mut finished_at = Some(0);
+    for (_, id) in &manifest.cohorts {
+        let Some(record) = arrays.get(*id) else {
+            // A profile not registered yet hasn't finished.
+            running = true;
+            continue;
+        };
+        let summary = record.state.summary();
+        run.tasks_queued += summary.queued;
+        run.tasks_running += summary.held;
+        let state = run_state(summary.status);
+        running |= state == JobRunState::Running;
+        failed |= state == JobRunState::Failed;
+        cancelled &= state == JobRunState::Cancelled;
+        finished_at = finished_at
+            .zip(record.terminal_at_epoch_secs)
+            .map(|(latest, at)| latest.max(at));
+    }
+    run.state = if running {
+        JobRunState::Running
+    } else if failed {
+        JobRunState::Failed
+    } else if cancelled {
+        JobRunState::Cancelled
+    } else {
+        JobRunState::Succeeded
+    };
+    if !running {
+        run.finished_at_unix_seconds = finished_at;
+    }
+    run
+}
+
+/// The namespaces whose runs finished in the last hour may outnumber the
+/// finished runs the store keeps (#2643).
+async fn jobs_trimmed(state: &ApiState) -> Vec<String> {
+    let arrays = crate::bun::task_array_leader::read_task_arrays(state).await;
+    let now = crate::meat::batch_ids::epoch_now_secs();
+    arrays
+        .namespaces_trimmed_since(now.saturating_sub(crate::bun::summary::LAST_HOUR_SECONDS))
+        .into_iter()
+        .collect()
 }
 
 /// Trim the leader's view to what `auth` may see.

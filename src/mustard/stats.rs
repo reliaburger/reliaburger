@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// A shared handle on one node's gossip counters. Cloning it shares them.
 #[derive(Debug, Clone, Default)]
@@ -31,6 +32,98 @@ struct Counters {
     directory_publishes: AtomicU64,
     /// Probes this node gave up on and turned into a suspicion.
     suspicions: AtomicU64,
+    /// `Dead` and `Left` rumours through the dissemination queue (#2605).
+    down_rumours: RumourCounters,
+    /// `Suspect` rumours through the dissemination queue (#2605).
+    suspect_rumours: RumourCounters,
+    /// Datagrams that drew piggybacked updates from the queue (#2605).
+    piggyback_datagrams: AtomicU64,
+    /// Updates those datagrams carried.
+    piggyback_updates: AtomicU64,
+    /// Datagrams that ran out of slots or bytes with updates still queued.
+    piggyback_full: AtomicU64,
+    /// The queue's length as each of those datagrams was built, summed, so
+    /// the mean backlog is this over `piggyback_datagrams`.
+    queue_depth_total: AtomicU64,
+}
+
+/// What happened to one class of failure rumour in the dissemination
+/// queue (#2605).
+#[derive(Debug, Default)]
+struct RumourCounters {
+    queued: AtomicU64,
+    first_sends: AtomicU64,
+    first_send_wait_ms_total: AtomicU64,
+    first_send_wait_ms_max: AtomicU64,
+    waited_over_1s: AtomicU64,
+    waited_over_5s: AtomicU64,
+    sends: AtomicU64,
+    spent: AtomicU64,
+    superseded: AtomicU64,
+}
+
+impl RumourCounters {
+    fn snapshot(&self) -> RumourCounts {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        RumourCounts {
+            queued: load(&self.queued),
+            first_sends: load(&self.first_sends),
+            first_send_wait_ms_total: load(&self.first_send_wait_ms_total),
+            first_send_wait_ms_max: load(&self.first_send_wait_ms_max),
+            waited_over_1s: load(&self.waited_over_1s),
+            waited_over_5s: load(&self.waited_over_5s),
+            sends: load(&self.sends),
+            spent: load(&self.spent),
+            superseded: load(&self.superseded),
+        }
+    }
+}
+
+/// Which failure rumours a counter is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RumourClass {
+    /// `Dead` or `Left`.
+    Down,
+    /// `Suspect`.
+    Suspect,
+}
+
+/// A copy of one class's rumour counters (#2605). A rumour is one queued
+/// update about one member; it goes out on up to `3 * ceil(log2(N))`
+/// datagrams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RumourCounts {
+    /// Rumours the queue took (a rumour it already outranked is not one).
+    pub queued: u64,
+    /// Rumours that went out at least once.
+    pub first_sends: u64,
+    /// Milliseconds from queued to first send, summed over `first_sends`.
+    pub first_send_wait_ms_total: u64,
+    /// The longest of those waits.
+    pub first_send_wait_ms_max: u64,
+    /// First sends that waited over 1 s, and over 5 s.
+    pub waited_over_1s: u64,
+    pub waited_over_5s: u64,
+    /// Datagram slots these rumours took.
+    pub sends: u64,
+    /// Rumours retired after their last broadcast.
+    pub spent: u64,
+    /// Rumours discarded because a newer one about the member outranked
+    /// them, sent or not.
+    pub superseded: u64,
+}
+
+/// A copy of the piggyback counters (#2605).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PiggybackCounts {
+    /// Datagrams that drew updates from the queue.
+    pub datagrams: u64,
+    /// Updates they carried.
+    pub updates: u64,
+    /// Datagrams that ran out of room with updates still queued.
+    pub full: u64,
+    /// The queue's length as each datagram was built, summed.
+    pub queue_depth_total: u64,
 }
 
 impl GossipStats {
@@ -74,6 +167,89 @@ impl GossipStats {
     /// Count one suspicion this node raised about a peer.
     pub fn record_suspicion(&self) {
         self.inner.suspicions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn rumours(&self, class: RumourClass) -> &RumourCounters {
+        match class {
+            RumourClass::Down => &self.inner.down_rumours,
+            RumourClass::Suspect => &self.inner.suspect_rumours,
+        }
+    }
+
+    /// Count one failure rumour the dissemination queue took.
+    pub fn record_rumour_queued(&self, class: RumourClass) {
+        self.rumours(class).queued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one send of a failure rumour; `first_wait` is how long it
+    /// waited in the queue if this is its first send.
+    pub fn record_rumour_sent(&self, class: RumourClass, first_wait: Option<Duration>) {
+        let counters = self.rumours(class);
+        counters.sends.fetch_add(1, Ordering::Relaxed);
+        let Some(wait) = first_wait else {
+            return;
+        };
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        counters.first_sends.fetch_add(1, Ordering::Relaxed);
+        counters
+            .first_send_wait_ms_total
+            .fetch_add(wait_ms, Ordering::Relaxed);
+        counters
+            .first_send_wait_ms_max
+            .fetch_max(wait_ms, Ordering::Relaxed);
+        if wait > Duration::from_secs(1) {
+            counters.waited_over_1s.fetch_add(1, Ordering::Relaxed);
+        }
+        if wait > Duration::from_secs(5) {
+            counters.waited_over_5s.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one failure rumour retired after its last broadcast.
+    pub fn record_rumour_spent(&self, class: RumourClass) {
+        self.rumours(class).spent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failure rumour a newer one about its member replaced.
+    pub fn record_rumour_superseded(&self, class: RumourClass) {
+        self.rumours(class)
+            .superseded
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one datagram's draw from the queue: `depth` updates queued as
+    /// it started, `updates` taken, and whether it ran out of room with
+    /// some left behind.
+    pub fn record_piggyback(&self, depth: usize, updates: usize, full: bool) {
+        let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let counters = &self.inner;
+        counters.piggyback_datagrams.fetch_add(1, Ordering::Relaxed);
+        counters
+            .piggyback_updates
+            .fetch_add(to_u64(updates), Ordering::Relaxed);
+        counters
+            .queue_depth_total
+            .fetch_add(to_u64(depth), Ordering::Relaxed);
+        if full {
+            counters.piggyback_full.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The rumour counters for `class` since the node started (#2605).
+    pub fn rumour_counts(&self, class: RumourClass) -> RumourCounts {
+        self.rumours(class).snapshot()
+    }
+
+    /// The piggyback counters since the node started (#2605).
+    pub fn piggyback_counts(&self) -> PiggybackCounts {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let counters = &self.inner;
+        PiggybackCounts {
+            datagrams: load(&counters.piggyback_datagrams),
+            updates: load(&counters.piggyback_updates),
+            full: load(&counters.piggyback_full),
+            queue_depth_total: load(&counters.queue_depth_total),
+        }
     }
 
     /// Snapshots published to the live-membership watch since the node

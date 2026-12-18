@@ -135,6 +135,10 @@ pub struct BuildObservation {
     /// The node's OS update in progress, or how the last one ended.
     #[serde(default)]
     pub os_update: crate::os::rollout::OsUpdateState,
+    /// The first line of the node's `runc --version`; `None` on a node
+    /// without runc, or one too old to say (#2897).
+    #[serde(default)]
+    pub runc_version: Option<String>,
 }
 
 /// Current council composition and liveness.
@@ -244,10 +248,30 @@ pub struct ReplicaObservation {
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_sidecars: Vec<LaunchFailureObservation>,
+    /// Instances whose health is worth a look (#634): starting, not
+    /// ready, or withdrawn at least once in the last hour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<HealthObservation>,
+    /// Instances a node gave up on because they never passed their health
+    /// check within their `startup_timeout`, and that haven't run since,
+    /// with the node's `restart.never_healthy` message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_ready: Vec<LaunchFailureObservation>,
     /// The app's CPU autoscaler: the replicas it wants and its maximum
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+}
+
+/// One instance's health as its node reports it (#634).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthObservation {
+    /// Node that reported the instance.
+    pub node: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// Its phase, timings and check.
+    pub health: crate::bun::health::InstanceHealth,
 }
 
 /// One instance the runtime refused to launch, such as for a missing binary.
@@ -387,6 +411,27 @@ pub struct CpuThrottleObservation {
     pub minutes: Vec<crate::bun::diagnostics::CpuThrottleMinute>,
 }
 
+/// One instance's latency histogram over a window of its stored history,
+/// minute by minute (#2849): each bucket's increase per minute, so `wtf`
+/// can add up an app's instances and relate its latency to its load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyObservation {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// Node that runs it.
+    pub node: String,
+    /// The histogram read, by its base name.
+    pub metric: String,
+    /// The buckets' `le` labels, lowest first, `+Inf` last.
+    pub bounds: Vec<String>,
+    /// Bucket increases minute by minute, oldest first.
+    pub minutes: Vec<crate::bun::diagnostics::LatencyMinute>,
+}
+
 /// Public certificate lifecycle metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertificateObservation {
@@ -476,12 +521,37 @@ pub struct ClusterEvidence {
     pub isolation: Evidence<IsolationObservation>,
     /// GitOps warnings and each node's view of the cluster's configuration.
     pub gitops: Evidence<GitOpsObservation>,
+    /// The cluster's ACME settings and each `acme` host's certificate
+    /// (#1667). No key material.
+    pub acme: Evidence<crate::wrapper::acme::status::AcmeStatus>,
+    /// The failover addresses, their holders and, from the leader, why an
+    /// unheld one is unheld (#2109).
+    pub addresses: Evidence<crate::address::status::AddressListing>,
     /// What the policies in force would now say about every committed app
     /// and job (#1119), the report `relish policy audit` prints.
     pub policies: Evidence<crate::policy::audit::PolicyAudit>,
     /// Each node's council backup loop (#2016). Empty on a standalone node,
     /// which has no council to back up.
     pub backups: Evidence<Vec<BackupObservation>>,
+    /// Job runs waiting because every node that could run them is withheld
+    /// from new work (#2763).
+    pub job_waits: Evidence<Vec<JobWaitObservation>>,
+}
+
+/// A job run waiting because every node that could run it is withheld,
+/// from the leader's run list (#2763).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobWaitObservation {
+    /// The run's id.
+    pub batch_id: u64,
+    /// The run's name.
+    pub name: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The leader's reason, naming each node and why it's withheld.
+    pub reason: String,
+    /// The withheld nodes, as `node (cause)`.
+    pub nodes: Vec<String>,
 }
 
 /// One node's council backup loop, from its `GET /v1/diagnostics` (#2016).
@@ -553,6 +623,9 @@ pub struct TokenObservation {
     pub name: String,
     /// `admin`, `deployer` or `read-only`.
     pub role: String,
+    /// A person's token or an agent's.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// When its current secret was issued, Unix seconds.
     pub created_at: u64,
     /// When it expires, Unix seconds; `None` for never.

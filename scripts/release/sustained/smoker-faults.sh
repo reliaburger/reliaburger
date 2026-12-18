@@ -152,10 +152,13 @@ smoker_hold() {
             detail=$(smoker_seen "$kind" "$node") || verdict=fail ;;
     esac
     until=$(( smoker_injected_at + hold ))
-    while [ "$(date +%s)" -lt "$until" ]; do
+    # Watch at least once: the hold ends on a whole second, so a clock tick right after the
+    # injection could otherwise end it before the first look ("no listing").
+    while :; do
         next=$(( $(date +%s) + 5 ))
         wait_until $(( next < until ? next : until ))
         smoker_watch "$kind" "$node"
+        [ "$(date +%s)" -lt "$until" ] || break
     done
     case $kind in
         node-kill)

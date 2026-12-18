@@ -476,7 +476,7 @@ fn instance(app: &str) -> InstanceStatus {
         id: format!("{NAMESPACE}/{app}-0"),
         app_name: app.to_string(),
         namespace: NAMESPACE.to_string(),
-        state: "running".to_string(),
+        state: "ready".to_string(),
         restart_count: 0,
         host_port: None,
         exit_code: None,
@@ -488,6 +488,8 @@ fn instance(app: &str) -> InstanceStatus {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
+        runtime_state: None,
     }
 }
 
@@ -541,6 +543,8 @@ fn ingress_route(app: &str, namespace: &str) -> crate::wrapper::types::RouteInfo
         healthy_backends: 0,
         total_backends: 0,
         websocket: false,
+        body_limit: None,
+        max_request_body: None,
     }
 }
 
@@ -1450,6 +1454,11 @@ fn principal_body(path: &str) -> Option<&'static str> {
         "/v1/logs/export" => r#"{"destination":"/nonexistent/reliaburger-export"}"#,
         "/v1/nodes/decommission" => r#"{"node_id":"","workloads_stopped":true,"reason":"test"}"#,
         "/v1/batch/run" => r#"{"batch_id":1,"callback_base_url":null,"jobs":[]}"#,
+        "/v1/addresses/renew" => r#"{"node_id":"node-1","report":{}}"#,
+        "/v1/addresses/release" => {
+            r#"{"node_id":"node-1","name":"front","generation":1,"reason":{"reason":"stopping"}}"#
+        }
+        "/v1/addresses/move" => r#"{"name":"front"}"#,
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }

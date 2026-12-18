@@ -334,7 +334,7 @@ async fn an_encrypted_secret_that_looks_like_a_reference_reaches_the_workload_un
         ),
     );
     let providers = vault(&provider, PATIENT);
-    let identity = age::x25519::Identity::generate();
+    let identity = crate::sesame::age_classic::generate_identity();
     let lookalike = "PROVIDER[vault:secret/db#password]";
     let sealed =
         crate::sesame::secret::encrypt_secret(lookalike, &identity.to_public().to_string())

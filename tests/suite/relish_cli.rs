@@ -24,6 +24,18 @@ fn version_reports_the_compiled_binary() {
     assert!(output.stderr.is_empty());
 }
 
+/// #2683: a CPU fault lowers the app's `cpu.max`, so the app gets less CPU.
+/// Help that says it "consumes" CPU sends anyone testing an autoscaler the
+/// wrong way: the autoscaler sees less usage, not more.
+#[test]
+fn fault_cpu_help_says_it_caps_the_apps_cpu() {
+    let output = run(&["fault", "cpu", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Cap a service's CPU"), "{help}");
+    assert!(!help.to_lowercase().contains("consum"), "{help}");
+}
+
 /// Run `relish` the way an agent's shell does: no terminal on stdin or
 /// stdout. Gives up after 20 s, so a reader that hangs fails the test
 /// instead of the run.
@@ -1107,7 +1119,7 @@ fn agent_envelope(output: &Output) -> serde_json::Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.matches('\n').count(), 1, "one line: {stdout}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON");
-    assert_eq!(value["schema"], "relish.agent/v1");
+    assert_eq!(value["schema"], "relish.agent/v2");
     value
 }
 
@@ -1969,7 +1981,7 @@ async fn stub_bun_for_exec(
             "id": "default__web-0",
             "app_name": "web",
             "namespace": "default",
-            "state": "running",
+            "state": "ready",
             "restart_count": 0,
             "host_port": null,
             "pid": null
@@ -2004,7 +2016,7 @@ async fn stub_bun_for_exec(
 fn exec_envelope(output: &Output) -> serde_json::Value {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("stdout isn't JSON ({error}): {output:?}"));
-    assert_eq!(value["schema"], "relish.agent/v1", "{value}");
+    assert_eq!(value["schema"], "relish.agent/v2", "{value}");
     assert_eq!(value["command"], "exec", "{value}");
     value
 }

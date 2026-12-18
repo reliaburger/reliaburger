@@ -30,6 +30,8 @@ pub const APP_LIST_HINT: &str = "relish apps";
 pub const JOBS_HINT: &str = "relish jobs";
 pub const FAULTS_HINT: &str = "relish fault list";
 pub const GITOPS_HINT: &str = "relish gitops status";
+/// Where `relish status` sends a reader about an unheld failover address.
+pub const ADDRESSES_HINT: &str = "relish addresses";
 pub const PROPOSALS_HINT: &str = "relish proposal list";
 pub const LEASES_HINT: &str = "relish lease list";
 pub const WTF_HINT: &str = "relish wtf";
@@ -45,20 +47,24 @@ pub const HINTS: &[&str] = &[
     JOBS_HINT,
     FAULTS_HINT,
     GITOPS_HINT,
+    ADDRESSES_HINT,
     PROPOSALS_HINT,
     LEASES_HINT,
     WTF_HINT,
 ];
 
-/// The cluster's verdict, worst last.
+/// The cluster's verdict: `healthy`, `degraded` (something needs looking
+/// at, and the cluster still serves) or `down` (the council lost its quorum
+/// or its leader: nothing can change).
+// `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Nothing needs looking at.
+    // Nothing needs looking at.
     Healthy,
-    /// Something needs looking at, and the cluster still serves.
+    // Something needs looking at, and the cluster still serves.
     Degraded,
-    /// The council lost its quorum or its leader: nothing can change.
+    // The council lost its quorum or its leader: nothing can change.
     Down,
 }
 
@@ -111,18 +117,20 @@ pub enum WtfCheck {
     },
 }
 
-/// How much one line of the screen needs attention.
+/// How much one line of the screen needs attention: `quiet`, `note` (worth
+/// knowing, not a problem), `problem` (the cluster is degraded) or `down`.
+// `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mark {
-    /// All is well.
+    // All is well.
     Quiet,
-    /// Worth knowing, not a problem: an upgrade running, a fault injected
-    /// on purpose.
+    // Worth knowing, not a problem: an upgrade running, a fault injected
+    // on purpose.
     Note,
-    /// A problem: the cluster is degraded.
+    // A problem: the cluster is degraded.
     Problem,
-    /// The cluster is down.
+    // The cluster is down.
     Down,
 }
 
@@ -135,7 +143,9 @@ pub struct Line {
     pub text: String,
     /// How much it needs attention.
     pub mark: Mark,
-    /// The command that shows the detail, on a line that needs attention.
+    /// The command that shows the detail, on a line that needs attention;
+    /// absent on the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
 
@@ -239,7 +249,44 @@ pub fn section_lines(summary: &ClusterSummary) -> Vec<Line> {
         summary.scoped,
         agents_line,
     ));
+    // The front door gets a line only where an address is declared (#2109).
+    let front_door_declared = summary
+        .front_door
+        .value
+        .as_ref()
+        .is_none_or(|front_door| !front_door.addresses.is_empty());
+    if front_door_declared {
+        lines.push(section_line(
+            "front door",
+            &summary.front_door,
+            summary.scoped,
+            front_door_line,
+        ));
+    }
     lines
+}
+
+/// `192.168.1.50 on wyse-1`; a problem when an address has no holder,
+/// because then nothing answers the router's port forward.
+fn front_door_line(front_door: &crate::bun::summary::FrontDoorSection) -> Line {
+    let mut unheld = 0;
+    let parts: Vec<String> = front_door
+        .addresses
+        .iter()
+        .map(|address| match &address.holder {
+            Some(holder) => format!("{} on {holder}", address.address),
+            None => {
+                unheld += 1;
+                format!("{} on no node", address.address)
+            }
+        })
+        .collect();
+    let text = parts.join(", ");
+    if unheld > 0 {
+        flagged("front door", text, Mark::Problem, Some(ADDRESSES_HINT))
+    } else {
+        quiet("front door", text)
+    }
 }
 
 fn quiet(section: &'static str, text: impl Into<String>) -> Line {
@@ -541,13 +588,23 @@ pub(crate) fn jobs_line(jobs: &crate::bun::summary::JobsSection) -> Line {
     if jobs.tasks_queued > 0 {
         parts.push(format!("{} tasks queued", grouped(jobs.tasks_queued)));
     }
+    // The cluster keeps only each namespace's newest finished runs, so a
+    // busy namespace's counts may be short (#2643).
+    let at_least = if jobs.last_hour_at_least {
+        " or more"
+    } else {
+        ""
+    };
     let mut hour = Vec::new();
     if jobs.failed_last_hour > 0 {
-        hour.push(format!("{} failed", grouped(jobs.failed_last_hour.into())));
+        hour.push(format!(
+            "{}{at_least} failed",
+            grouped(jobs.failed_last_hour.into())
+        ));
     }
     if jobs.succeeded_last_hour > 0 {
         hour.push(format!(
-            "{} succeeded",
+            "{}{at_least} succeeded",
             grouped(jobs.succeeded_last_hour.into())
         ));
     }

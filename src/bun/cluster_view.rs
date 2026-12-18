@@ -78,6 +78,10 @@ pub struct TokenSummary {
     pub principal: String,
     /// The role the token grants (`admin`, `deployer`, `read-only`).
     pub role: String,
+    /// A person's token or an agent's (#1682), so `relish wtf` can leave an
+    /// agent token's short life alone.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// The apps and namespaces the token is confined to; `None` for each
     /// means no restriction.
     pub scope: crate::sesame::types::TokenScope,

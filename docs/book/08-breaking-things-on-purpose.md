@@ -186,6 +186,8 @@ pub fn cpu_stress_quota(percentage: u8) -> String {
 
 The `.max(1)` is a deliberate floor: 100% would wedge the process entirely, and a process that can't run at all is a Kill, not a stress. Before we write the cap we *read* the current `cpu.max` and save it. That saved string is the reversal — clear or expire the fault and the original quota goes straight back.
 
+Notice what "stress" means here: the app gets *less* CPU, so its usage falls. For a long time the manual said the fault would "burn CPU in the cgroup" and `relish fault cpu --help` said it would "consume" it, which is what the dropped burn-loop design did, not what this one does. Someone testing an autoscaler reads that as a load generator, and gets the opposite: the autoscaler sees a throttled app using less and has no reason to scale up. The soak's autoscaling check ran into it (#2683). Both now say the fault caps the app's CPU, and `fault_cpu_help_says_it_caps_the_apps_cpu` keeps the help text from drifting back. To make an app busier, you have to make the app itself do more work.
+
 **Memory pressure** squeezes `memory.high`, the soft limit. The kernel forces a workload into reclaim (and, past its working set, allocation stalls) as it approaches `memory.high`, without the outright OOM kill a lowered `memory.max` would cause. We set it to a percentage of the hard `memory.max`, so 90% pressure leaves a 10% headroom band, and we save the previous soft limit to restore later. A cgroup with no hard limit can't be squeezed this way, so the fault is refused rather than pretending. There's no OOM variant: a kill genuinely isn't reversible, and a Kill fault is the honest way to test the OOM/restart path.
 
 **Disk I/O throttle** writes cgroupv2's `io.max`, the kernel's native per-device throttle:
@@ -810,6 +812,17 @@ it removed and their count. An unscoped token with no namespace still takes
 the old road, clearing every workload fault and recording
 `fault.cleared-all-workload`, so an operator's habits don't change.
 
+The same filter answers an agent. `relish agent fault list`, and the
+`fault_list` tool `relish mcp` derives from it, ask for the cluster-wide
+list and get exactly what the token may see, so an agent with a read-only
+token scoped to `payments` can do the team's last check for it. It can't do
+the rest of the game day yet: an agent token never injects, and the grant
+that would let it is planned for 0.4.1 (#2845). Until then the manual's
+recipe (`chaos#letting-an-agent-run-a-game-day`) is a person's Deployer
+token scoped to the namespace and narrowed by a `[permission]` block to
+`fault`, `logs` and `metrics`, with a person approving each command the
+agent runs. Chapter 19 has the command.
+
 ### One injection, one id
 
 The agent benchmark (#1679) found the next hole. Its "slow under load"
@@ -1041,7 +1054,11 @@ reconcile asks again after programming what each failed caller is, as a
 drops a `Gone` caller, treats an `Attempt` without its namespace or `eth0` as
 `Pending`, and leaves an app instance's failures as they were. Here the text
 match on `tc`'s stderr is the only signal we have, but it's contained in one
-function, and only an attempt's failure can be softened by it.
+function, and only an attempt's failure can be softened by it. The 0.4.0
+gate's V02 soak found a second wording for the same race (#3002): when the
+attempt's veth goes while `tc` is talking to the kernel, `tc` says
+`RTNETLINK answers: No such device`, without naming a device. An attempt
+with that answer waits for the next tick too; an app instance still refuses.
 
 The first soak on the Mac Studio found the same race one step earlier
 (#1587). `run_in_instance_netns` checks that the namespace exists, then runs
@@ -2310,6 +2327,120 @@ image nginx:1.27, and this node's runtime is process`, and the instance shows
 scheduler keeps image apps off such nodes in the first place (see "Finding
 Friends").
 
+### The same report, for `relish exec`
+
+`relish exec` runs its command through the workload's owner too: the owner
+starts a helper, the helper's gate `exec`s the command, and the helper
+answers with the output and the exit code. Until 0.4.0 that answer threw the
+gate's report away. A missing command came back as the gate's own exit `1`,
+with `Error: No such file or directory (os error 2)` in the output, and
+nobody could tell it from a command that ran and exited `1` (#2830). An
+agent reading `relish exec -o json` got `ok: true`, which is wrong: the
+command never ran, so there's no answer of its own to report.
+
+The helper's durable record already held the `gate` field, so the fix is
+mostly plumbing. When the helper retires, it turns a failed gate into a
+`StartFailure`:
+
+```rust
+pub fn start_failure(&self) -> Option<super::StartFailure> {
+    match self {
+        GateReport::Failed {
+            errno: Some(errno), ..
+        } => Some(super::StartFailure::from_errno(*errno)),
+        GateReport::Failed {
+            errno: None,
+            reason,
+        } => Some(super::StartFailure {
+            errno: None,
+            reason: reason.clone(),
+        }),
+        GateReport::Closed | GateReport::Unanswered => None,
+    }
+}
+```
+
+The first arm's `..` ignores the fields it doesn't name, and `*errno`
+copies the `i32` out of the borrow: `self` is a reference, so the pattern
+binds references to its fields. `StartFailure::from_errno` takes its
+readable reason from `nix::errno::Errno::desc`, the same text `strerror`
+gives in C, so ENOENT reads "No such file or directory" without the
+`(os error 2)` that Rust's `io::Error` adds.
+
+The failure travels as an optional field. The one-shot answer,
+`ExecOutput`, gains `start_failure`, marked `#[serde(default,
+skip_serializing_if = "Option::is_none")]`: a command that ran serialises
+exactly as before, and a reader that's never heard of the field gets
+`None`. The streaming session's last message is a new `not_started`
+control message instead of `exit`, because a code there would be the
+gate's, not the command's.
+
+`relish` then does what a shell does. A command that isn't there exits
+`127` with `relish: command not found in the instance: nosuchcmd`; one
+that's there but can't be executed exits `126`; and under `-o json` either
+is `ok: false`, with `error.code` `command_not_found` for the first and
+`api` for the second (#2816). Chapter 19 says why a missing command got a
+code of its own rather than sharing `not_found` with a missing instance. The tests start a real owner and ask it to run
+`/nonexistent/program`, one-shot and streaming, and check for ENOENT, then a
+file without its execute bit, for EACCES. A runc instance isn't covered:
+its gate `exec`s `runc exec`, which is always there, and runc reports the
+missing command as its own exit code.
+
+### Sweeping up after a crash
+
+An owner directory holds more than `owner.json`. Every `relish exec` gets an
+`exec-*` directory with its helper's own record, lock and output. Every record
+write goes through `atomic_write_mode`, which writes a `.reliaburger-*`
+temporary and renames it over the old file. And a brand-new instance is staged
+in a `.preparing-*` directory beside the others, then renamed into place. On a
+good day each of these is gone a moment later. Pull the plug at the wrong
+instant and it isn't. Nothing removed an `exec-*` directory whose owner died
+before tidying it, a temporary that never got its rename, or a staging
+directory that was never published, so they piled up until the instance was
+forgotten ([#2363](https://github.com/reliaburger/reliaburger/issues/2363)).
+Inventory already skipped them, so nothing went wrong. It was just untidy.
+
+The hard part is knowing what's safe to delete, and the owner's state machine
+already answers that. Once a launch is `Retiring`, `Retired` or `Cancelled`,
+only the holder of its owner lock writes its record, and no new helper can
+start under it. So
+`process_owner::remove_leftovers` runs only on a finished launch, holding its
+owner lock, and goes through the directory:
+
+- Every `.reliaburger-*` file is a temporary nobody can still be writing, so it
+  goes. This is the same `remove_abandoned_atomic_writes` that runc already
+  calls on its bundles.
+- Each `exec-*` directory is a helper, and a helper can outlive its parent. A
+  dead parent owner doesn't take its exec helpers with it, since they lead
+  their own process groups. So a helper whose owner still holds its own lock,
+  or whose recorded command still has a process group, keeps its directory.
+  Any other is removed: one never started, finished or cancelled, one whose
+  command has gone or whose boot has passed, and one whose parent crashed
+  before writing its record.
+
+`complete_retirement` calls it just before it publishes `Retired`, so
+whichever process finishes the retirement, the owner itself or a Bun that
+found it dead, also tidies, and whoever reads `Retired` finds the directory
+tidy. Our first version tidied just after, and the integration test below
+caught Bun reading `Retired` before the owner had finished. A failure is only
+logged: the launch retires either way. Bun also calls `ProcessGrill::remove_owner_leftovers` once
+at startup, before recovery, which covers a launch that retired before the
+crash, and removes any `.preparing-*` directory older than ten minutes whose
+operation lock it can take. Publication renames a staging directory away, so a
+staging name that's still there never granted anything permission to run.
+
+The tests build each leftover by hand, the way a crash leaves it, and check
+that a sweep removes it. They also check that a live owner's lock, a prepared
+or running launch, or an exec helper with a running command keep every file.
+One integration test, `retirement_and_startup_remove_what_a_crash_left_behind`,
+does the whole thing with real owners: it starts a workload and an exec, adds
+the leftovers, shows that a startup sweep leaves them alone while the launch
+runs, kills the launch and watches retirement remove them, then adds them again
+and lets a fresh runtime's startup sweep finish the job.
+
+Runc's intent records had the same temporaries, written by the same helper, so
+`IntentClaim::retire` now removes them from the record's directory too.
+
 ## Batch scheduling
 
 The allocator below explains the original finite-batch design. Public jobs now
@@ -2868,6 +2999,45 @@ pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
 ```
 
 Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP and recovers the type from its displayed form. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
+
+It wasn't visible enough. Checking the gym's `killed-instance` scenario, we killed one replica of a two-replica app, killed another a few seconds later, and got "replica minimum: gym-api has 2 replicas, only 0 would survive" while `relish apps` showed both replicas running. The rail was right: the first replica had restarted, but its kill still had six seconds to settle. The refusal just didn't say so, and a refusal that looks wrong teaches people (and agents) to distrust the rail. So the violation now carries the kills it counted (#2833):
+
+```rust
+pub struct SettlingKill {
+    pub fault_id: u64,
+    pub node: Option<String>,
+    pub instance: Option<String>,
+    /// The replicas it counts as out; `None` for a kill of every replica.
+    pub replicas: Option<u32>,
+    pub ago_secs: u64,
+    pub settles_in_secs: u64,
+}
+
+impl SettlingKill {
+    pub fn from_summary(fault: &FaultSummary) -> Option<Self> {
+        let FaultType::Kill { count } = parse_listed_signal_fault(&fault.fault_type)? else {
+            return None;
+        };
+        let settles_in_secs = fault.remaining_secs.saturating_add(1);
+        Some(SettlingKill {
+            fault_id: fault.id,
+            node: fault.node.clone(),
+            instance: fault.target_instance.clone(),
+            replicas: (count > 0).then_some(count),
+            ago_secs: KILL_SETTLE.as_secs().saturating_sub(settles_in_secs),
+            settles_in_secs,
+        })
+    }
+}
+```
+
+The first line does two jobs. The `?` after `parse_listed_signal_fault(...)` works on `Option` as it does on `Result`: a `None` (the entry isn't a pause or a kill) returns `None` from the whole function. What's left is a `FaultType`, and the let-else keeps only a kill, so a pause falls into the `else` and returns `None` too. A pause isn't listed: a paused replica doesn't read as healthy, and its fault stays on the list for as long as it lasts, so nobody wonders why it counts.
+
+Both the node's own registry and the cluster-wide evidence build these from the same `FaultSummary` a fault list shows, so they can't disagree. That summary's `remaining_secs` is rounded down, which means the true wait is up to a second longer; `settles_in_secs` adds the second, so "retry in 6s" never sends anyone back early. It can make the age a second short, which is the error we'd rather have.
+
+The rail itself didn't change. `check_replica_minimum` copies `context.settling_kills` into the violation, and `Display` appends each kill and the longest wait: "fault 1 killed 1 replica on node-1 4s ago and counts 1 replica as out until it settles in 6s; retry in 6s". The API's 400 adds the same as fields, `code: "replica_minimum"`, the `settling` list and `retry_after_secs`, plus a `Retry-After` header, because a script shouldn't have to parse an English sentence to learn how long to wait. A refusal no kill contributed to gets no wait at all: telling someone to retry a kill of a single-replica app's last replica would be a lie.
+
+What it doesn't name, for a kill of a count, is which instance went: the node picks those when it signals, and the fault records only what was asked for. A kill with `--instance` names it; a kill of `--count 1` says "1 replica on node-1", which is enough to find it in the fault list.
 
 The game keeps a rule of its own as well: in kill mode it holds fire while a kill is out. That isn't the protection any more; the server is. It's about what the screen says. The console gives bun ten seconds, and the server's path can take longer (a leader read, the cluster-wide evidence, the signal), so a timeout doesn't mean the kill failed. Only a 4xx is a clear no, which brings the invader back. A timeout, a dropped connection or a 5xx is `KillAnswer::Unknown`: the game says so, and holds fire until the workload list shows the instance has left `running` or restarted (its restart count moved), or 30 seconds have passed, by which time the server's own window has closed too.
 

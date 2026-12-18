@@ -16,7 +16,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      #### Zero to hero with Claude: a Reliaburger workshop
 
-     New workshop for 0.3.6 · Mark Pawlikowski · 17 slides
+     New workshop for 0.3.6 · Mark Pawlikowski · 19 slides
 
      [SLIDES](https://reliaburger.com/assets/media/zero-to-hero-with-claude/) [PDF - LAPTOP](https://reliaburger.com/assets/media/zero-to-hero-with-claude/zero-to-hero-with-claude.pdf) [PDF - PHONE](https://reliaburger.com/assets/media/zero-to-hero-with-claude/zero-to-hero-with-claude-split.pdf)
 

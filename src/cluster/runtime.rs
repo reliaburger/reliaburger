@@ -754,6 +754,9 @@ pub async fn start(
         raft_acceptor.clone(),
         raft_connector.clone(),
         node_gate.clone(),
+        // A worker's connection outlives its handshake (#2605), so every
+        // report on it is checked against the live CRL.
+        Some(crl_handle.clone()),
     )
     .await
     .map_err(|e| std::io::Error::other(format!("reporting bind failed: {e}")))?;
@@ -784,7 +787,8 @@ pub async fn start(
     );
 
     // Worker: snapshots this node's state (via the agent) and sends it to the
-    // leader. It has no listener: replies are not part of this protocol.
+    // leader over one connection it keeps open (#2605). It has no listener:
+    // replies are not part of this protocol.
     let (snapshot_tx, snapshot_rx) = mpsc::channel(16);
     let worker_transport = TcpReportingSender::new(raft_connector.clone(), node_gate.clone());
     let rollup_council_rx = council_rx.clone();

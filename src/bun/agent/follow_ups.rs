@@ -471,6 +471,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             "bun: {what} exec failed, still on {}: {error}",
             manager.running_version()
         );
+        // The upgrade route handed this node's failover addresses over
+        // before the exec; still here, the node may hold them again (#2109).
+        if let Some(handover) = &self.address_handover {
+            handover.resume_now();
+        }
     }
 
     /// Apply `ruleset` for `inputs` with `nft`, off the loop. A test

@@ -83,6 +83,9 @@ WTF_WARNING_LIMIT = 600
 # are recorded, not gated. `memory_high` stays gated: it is a leak signal.
 UNGATED_ALERTS = {"cpu_throttle"}
 NO_LEADER_LIMIT = 30
+# How long a log tail may leave a node out (`warning: no logs from node`)
+# before a dip in it counts again (#2926).
+PARTIAL_LOG_VIEW_GRACE = 300
 RSS_WARMUP = 3600
 RSS_GROWTH = 1.25
 # leak-rss's warm sample outside a final (#1417). Bun's malloc grows with
@@ -306,11 +309,15 @@ def view_end(runs):
     return max((values[-1] for values in runs.values() if values), default=None)
 
 
-def sequence_findings(check, runs, highest, source, target=None):
+def sequence_findings(check, runs, highest, source, target=None, missing=()):
     """Log-view ordering: the writer's ACKs and redis INCRs, as `relish logs`
     returns them, must keep rising within each run (see `parse_runs`). Still
     failures, but about the order the log view shows, not what was stored;
-    `source` says what decides that."""
+    `source` says what decides that.
+
+    `missing` names the nodes the view left out, still within their grace
+    period: the newest lines may be on one of them, so ending below is
+    `info` (#2926). Going backwards within a run fails either way."""
     findings = []
     for label, values in runs.items():
         run = f" in run {label}" if label else ""
@@ -319,8 +326,20 @@ def sequence_findings(check, runs, highest, source, target=None):
                 findings.append(finding(check, "fail", f"log view went backwards from {before} to {after}{run} ({source})", target))
     end = view_end(runs)
     if end is not None and highest is not None and end < highest:
-        findings.append(finding(check, "fail", f"log view ends at {end}, below the {highest} an earlier check saw ({source})", target))
+        detail = f"log view ends at {end}, below the {highest} an earlier check saw ({source})"
+        if missing:
+            findings.append(finding(check, "info", detail + "; a partial view, with no logs from node "
+                                    + ", ".join(missing) + ", judged again once every node answers", target))
+        else:
+            findings.append(finding(check, "fail", detail, target))
     return findings
+
+
+def missing_log_nodes(text):
+    """The nodes a `relish logs` answer says it has no logs from: it prints
+    `warning: no logs from node NAME: reason` for each node of the fan-out
+    that didn't answer."""
+    return sorted(set(re.findall(r"^warning: no logs from node (\S+?):", text, re.MULTILINE)))
 
 
 def writer_file_findings(text, highest_ack):
@@ -503,11 +522,18 @@ def sidecar_owner(container):
 
 
 def leak_findings(baseline, current, baseline_instances, current_instances, node, job_inventory=None,
-                  lingering=()):
+                  lingering=(), later_instances=None):
     """Resources beyond the baseline plus the node's current instances.
 
     A live job owner's temporary setup peer (`vtc-<hash>`) is excused, unless
-    it is in `lingering`: present in the previous inventory too (#944)."""
+    it is in `lingering`: present in the previous inventory too (#944).
+
+    `current_instances` is the instance list read before the node's
+    inventory and `later_instances` the one read after it. An instance
+    placed between the two reads owns resources the first list doesn't name
+    (#2925), so an owner in either list counts, and the veth and cgroup
+    allowance comes from the longer list. A resource whose owner is in
+    neither is still a leak."""
     findings = []
     if job_inventory is not None:
         owned = job_soak_inventory.exemptions(job_inventory)
@@ -515,13 +541,15 @@ def leak_findings(baseline, current, baseline_instances, current_instances, node
         # Compare the reconciled kernel snapshot with exact live owner proofs.
         current = dict(current, **{kind:[v for v in values if v not in owned[kind]]
                                   for kind,values in job_inventory["resources"].items()})
-    instances = set(current_instances)
+    before = set(current_instances)
+    after = set(later_instances) if later_instances is not None else before
+    instances = before | after
     for kind, prefix in (("runc", ""), ("netns", "rb-"), ("lease", "")):
         for value in current.get(kind, []):
             owner = sidecar_owner(value) if kind == "runc" else value[len(prefix):]
             if not value.startswith(prefix) or owner not in instances:
                 findings.append(finding("leak-" + kind, "fail", f"{value} has no instance", node))
-    extra_instances = len(instances) - len(set(baseline_instances))
+    extra_instances = max(len(before), len(after)) - len(set(baseline_instances))
     for kind in ("veth", "cgroup"):
         allowed = len(baseline.get(kind, [])) + extra_instances
         if len(current.get(kind, [])) > allowed:
@@ -1064,6 +1092,7 @@ def evaluate(evidence, snapshot):
     now = meta.get("ts", int(time.time()))
     fault_window = bool(state.get("window"))
     expected_nodes = state.get("nodes", [])
+    metadata = read_json(evidence, "metadata.json") or {}
     findings = []
 
     forwards = read_json(snapshot, "forwards.json")
@@ -1107,7 +1136,19 @@ def evaluate(evidence, snapshot):
         runs = parse_runs(text, prefix)
         end = view_end(runs)
         baseline = baselines.get(check, state.get(check))
-        order = sequence_findings(order_check, runs, baseline, source)
+        # A view that left a node out may lack the newest lines; it is
+        # excused for PARTIAL_LOG_VIEW_GRACE, so a node that never comes
+        # back into the fan-out still fails (#2926).
+        missing = missing_log_nodes(text)
+        partial_since = state.setdefault("partial-log-view", {})
+        if missing:
+            since = partial_since.setdefault(check, now)
+        else:
+            partial_since.pop(check, None)
+        if missing and now - since > PARTIAL_LOG_VIEW_GRACE:
+            missing = []
+        partial_dip = bool(missing) and end is not None and baseline is not None and end < baseline
+        order = sequence_findings(order_check, runs, baseline, source, missing=missing)
         if state.get("power_cut") and end is not None and baseline is not None and end < baseline:
             # A powered-off node loses the stdout it hadn't synced yet, as any
             # log does; the tail may end below what an earlier check saw. Only
@@ -1124,6 +1165,10 @@ def evaluate(evidence, snapshot):
             # unchanged baseline, so a dip that never recovers still fails.
             order = [dict(item, severity="info", detail=item["detail"] + "; inside a fault window, judged again once it settles")
                      if "below the" in item["detail"] else item for item in order]
+        elif partial_dip:
+            # Like a fault window: the baseline stays, and the next complete
+            # view is judged against it.
+            pass
         elif end is not None:
             advanced = advanced or baseline is None or end > baseline
             baselines[check] = max(end, baseline or 0)
@@ -1132,7 +1177,8 @@ def evaluate(evidence, snapshot):
             if end == state.get(check) and not fault_window:
                 findings.append(finding(check, "warn", f"not advancing at {end}"))
             state[check] = max(end, state.get(check, 0))
-            state.setdefault("progress", {})[check] = end
+            if not partial_dip:
+                state.setdefault("progress", {})[check] = end
     if state.get("power_cut") and not fault_window and advanced and not power_cut_excused:
         state.pop("power_cut")
 
@@ -1154,7 +1200,9 @@ def evaluate(evidence, snapshot):
         findings += regression_findings(raise_highest(state, "redis", None), regressions)
 
     report = read_json(snapshot, "wtf.json")
+    feature_wtf = None
     if report is not None:
+        report, feature_wtf = feature_wtf_entries(report, metadata)
         report, notes = excuse_expected_restarts(report, workload_restart_expectations(evidence), now)
         findings += notes
         findings += wtf_findings(state, report, now, fault_window)
@@ -1176,9 +1224,11 @@ def evaluate(evidence, snapshot):
 
     status = read_json(snapshot, "status.json")
     by_node = instances_by_node(status) if isinstance(status, list) else None
+    # The same list read again after the per-node inventories (#2925).
+    status_after = read_json(snapshot, "status-after.json")
+    by_node_after = instances_by_node(status_after) if isinstance(status_after, list) else None
     baseline = state.get("baseline", {})
     leaks = []
-    metadata = read_json(evidence, "metadata.json") or {}
     jobs_enabled = metadata.get("job_soak") is True
     job_found=job_findings(evidence,snapshot,now,fault_window,state)
     findings += job_found
@@ -1235,8 +1285,10 @@ def evaluate(evidence, snapshot):
                 # A setup peer lasts milliseconds; one seen by two inventories leaked.
                 state.setdefault("setup_peers",{})[node]=sorted(v for v in owned["resources"].get("veth",[]) if v.startswith("vtc-"))
             if by_node is not None and node in baseline:
+                later = by_node_after.get(node, []) if by_node_after is not None else None
                 leaks += leak_findings(baseline[node]["inventory"], inventory,
-                                       baseline[node]["instances"], by_node.get(node, []), node,owned,lingering)
+                                       baseline[node]["instances"], by_node.get(node, []), node,owned,lingering,
+                                       later)
         elif jobs_enabled and not fault_window and meta.get("kind") in INVENTORY_KINDS:
             # Light snapshots don't collect guest inventories (#943).
             problem=finding("job-inventory","fail","kernel/storage inventory missing",node)
@@ -1269,7 +1321,7 @@ def evaluate(evidence, snapshot):
         for problem in registry.get("unavailable", []):
             findings.append(finding("registry", "info" if fault_window else "fail", problem))
 
-    findings += feature_findings(state, metadata, snapshot, now, fault_window)
+    findings += feature_findings(state, metadata, snapshot, now, fault_window, feature_wtf)
 
     clean = None
     if meta.get("kind") in ("settle", "heavy"):
@@ -1386,9 +1438,37 @@ def on_probation(module, item=None):
     return bool((item or {}).get("probation", default))
 
 
-def feature_findings(state, metadata, snapshot, now, fault_window):
-    """Each listed feature's findings for SNAPSHOT. A failure on probation is
-    kept in state (feature_probation) and reported as a warning."""
+def feature_wtf_entries(report, metadata):
+    """Take each listed feature's own `relish wtf` entries out of REPORT.
+
+    A feature whose module names `WTF_RESOURCES` (affected_resource values,
+    such as `address.soak-front`) owns what the product says about them: on
+    probation they mustn't fail a settle or the run. Returns the report
+    without them, which the soak gates on, and {feature: {"critical": [...],
+    "warnings": [...]}}, which feature_findings hands to that feature's
+    `wtf_findings`."""
+    owned = {resource: name for name, module in active_features(metadata)
+             for resource in getattr(module, "WTF_RESOURCES", ())}
+    if not owned:
+        return report, {}
+    trimmed, taken = dict(report), {}
+    for key in ("critical", "warnings"):
+        kept = []
+        for entry in report.get(key, []):
+            name = owned.get(entry.get("affected_resource"))
+            if name is None:
+                kept.append(entry)
+            else:
+                taken.setdefault(name, {"critical": [], "warnings": []})[key].append(entry)
+        trimmed[key] = kept
+    return trimmed, taken
+
+
+def feature_findings(state, metadata, snapshot, now, fault_window, wtf=None):
+    """Each listed feature's findings for SNAPSHOT, and, when WTF (from
+    feature_wtf_entries) is given, its `wtf_findings` for its own entries. A
+    failure on probation is kept in state (feature_probation) and reported
+    as a warning."""
     result = []
     dropped = dropped_features(metadata)
     for name, module in active_features(metadata):
@@ -1397,6 +1477,9 @@ def feature_findings(state, metadata, snapshot, now, fault_window):
         own = state.setdefault("features", {}).setdefault(name, {})
         try:
             found = list(module.findings(own, Path(snapshot), now, fault_window))
+            if wtf is not None and hasattr(module, "wtf_findings"):
+                entries = wtf.get(name, {"critical": [], "warnings": []})
+                found += module.wtf_findings(own, entries, now, fault_window)
         except Exception as error:  # a broken check fails the check, not every check after it
             found = [finding(f"feature:{name}", "fail", f"the {name} feature's findings raised {error!r}")]
         for item in found:
@@ -2976,7 +3059,9 @@ def main(argv=None):
     point = commands.add_parser("malloc-point", help="keep one node's malloc_stats/malloc_trim report in malloc.jsonl (#1417)")
     point.add_argument("evidence")
     point.add_argument("--node", required=True)
-    point.add_argument("--hour", required=True, type=int)
+    when = point.add_mutually_exclusive_group(required=True)
+    when.add_argument("--hour", type=int)
+    when.add_argument("--after", help="the fault the point follows, such as node-slow-fsync-3 (#2946)")
     point.add_argument("--report", required=True)
     due = commands.add_parser("malloc-due", help="print the soak hour whose malloc point is due now, if any (#1417)")
     due.add_argument("evidence")
@@ -3120,15 +3205,19 @@ def main(argv=None):
         print(choose(args.evidence, args.what, args.low, args.high))
         return 0
     if args.command == "malloc-point":
-        entry = malloc_points.row(args.node, args.hour, Path(args.report).read_text(errors="replace"))
+        entry = malloc_points.row(args.node, args.hour, Path(args.report).read_text(errors="replace"), args.after)
         malloc_points.append(args.evidence, entry)
         start, end = entry["attach_start"], entry["attach_end"]
         timed = isinstance(start, float) and isinstance(end, float)
         append_event(args.evidence, phase="diagnostic:malloc-trim", target=args.node,
                      ts=int(start) if timed else None, duration=math.ceil(end - start) if timed else None,
-                     exit=entry["gdb_exit"],
-                     detail=f"hour {args.hour}: RSS {entry['before'].get('rss_kb')} kB before the trim, "
+                     exit=entry["exit"],
+                     detail=f"{malloc_points.label(entry)} ({entry['via']}): RSS {entry['before'].get('rss_kb')} kB before the trim, "
                             f"{entry['after'].get('rss_kb')} kB after; malloc in use {entry['in_use_bytes']} B")
+        # A failed post-hold point leaves leak-rss judging an untrimmed node (#2946).
+        reason = malloc_points.failed(entry)
+        if reason:
+            append_event(args.evidence, phase="harness-error", target="malloc-point", detail=reason)
         return 0
     if args.command == "malloc-due":
         metadata_path = Path(args.evidence) / "metadata.json"

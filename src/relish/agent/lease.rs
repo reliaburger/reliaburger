@@ -148,16 +148,14 @@ pub struct LeaseLine {
     /// Seconds left.
     pub expires_in_seconds: u64,
     /// The proposal that pins it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proposal: Option<u64>,
 }
 
 impl LeaseLine {
     /// The agent's view of a lease the cluster listed.
     pub fn of(view: &LeaseView) -> Self {
-        let mut purpose = Untrusted::new(Origin::LeasePurpose, [view.purpose.as_str()]);
-        if let Some(app) = &view.app {
-            purpose = purpose.for_app(app, &view.namespace);
-        }
+        let purpose = Untrusted::new(Origin::LeasePurpose, [view.purpose.as_str()]);
         LeaseLine {
             target: view.target.clone(),
             holder: view.holder.clone(),

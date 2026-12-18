@@ -21,8 +21,10 @@ NOT_NEXTEST = {"test-doc", "test-images", "test-ci-scripts"}
 # every evidence mode is a fixed set of owners, so the final gate checks its
 # job's result instead of binding its two tests. `make test-linux` runs
 # directly only in `linux-next`, the Ubuntu 26.04 parity leg (#1559); the
-# `linux` job still owns its evidence.
-UNBOUND_SUITES = {"test-s3", "test-linux"}
+# `linux` job still owns its evidence. `make test-acme` runs Pebble against
+# the ACME tests in its own job (#1667); like test-s3, the final gate checks
+# that job's result.
+UNBOUND_SUITES = {"test-s3", "test-linux", "test-acme"}
 
 # The no-op job a closed pull request's run starts instead of CI.
 CLOSED_JOB = "closed-pull-request"
@@ -1358,11 +1360,13 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         # A swap file on / once spent 5 GB of a disk that ran out (run
         # 44293229949), so the step kept to /mnt. On 24.04 /mnt is on /,
         # which left 3 GiB of swap, and the job lost its runner four times
-        # on 3 Dec 2026 with / still 34 GB free (#2622). Now /mnt when it
-        # is separate, else /; give-swap uses zram on device-mapper.
+        # on 3 Dec 2026 with / still 34 GB free (#2622). Back on /, the
+        # 0.4.0 train's tests left 8.6 GiB of it, under the headroom floor
+        # (12 Dec 2026). Now /mnt when it is separate, else zram.
         self.assertIn("if mountpoint -q /mnt; then", self.steps[swap])
         self.assertIn("scripts/ci/give-swap 8388608 /mnt", self.steps[swap])
-        self.assertIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
+        self.assertIn("scripts/ci/give-swap 8388608 zram\n", self.steps[swap])
+        self.assertNotIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
 
     def test_headroom_is_watched_from_before_the_run_and_reported_and_kept_after_it(self):
         watch = self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')
@@ -1391,6 +1395,21 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         self.assertIn('nohup scripts/ci/free-runner-disk > "$RUNNER_TEMP/free-runner-disk.log"', self.steps[free])
         report = self.steps[self.step('kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")"')]
         self.assertIn('cat "$RUNNER_TEMP/free-runner-disk.log"', report)
+
+    # On 14 and 15 Dec 2026 the 0.4.0 train's queue runs (49413127303,
+    # 49422481817) bottomed at 9.5 and 10.0 GiB free: 90 to 100 GB of
+    # profiles, against 26 GiB free on main. A profile is mostly zero
+    # counters and compresses about 3.7 to 1.
+    def test_the_target_directory_is_compressed_before_the_cache_fills_it(self):
+        compress = self.step("scripts/ci/compress-target")
+        self.assertGreater(compress, self.step("actions/checkout@"))
+        self.assertLess(compress, self.step("Swatinem/rust-cache"))
+        self.assertLess(compress, self.producer())
+        self.assertNotIn("if: always()", self.steps[compress])
+        self.assertIn('compress-target target "$RUNNER_TEMP/target.btrfs" 140G', self.steps[compress])
+        report = self.steps[self.step('kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")"')]
+        self.assertIn('du -sh --apparent-size target', report)
+        self.assertIn('du -sh "$RUNNER_TEMP/target.btrfs"', report)
 
     def test_the_watcher_stops_the_tests_before_a_full_disk_takes_the_runner(self):
         watch = self.steps[self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')]

@@ -127,6 +127,15 @@ builds on the spot and still owns, and the quickstart lends one to a constant
 baked into the binary (its type is `&'static str`, a borrow that lasts the
 whole program). Neither copies anything into the function.
 
+`relish setup --ssh` then repeated the mistake: it shares the quickstart's
+`security::prepare`, so a cluster on servers had a `laptop-admin` too, and
+an agent-guided session found it in the timeline (#2557). `prepare` now
+asks a small function for the name: `laptop-admin` when the cluster has no
+SSH machines, and `format!("{}-admin", spec.name)`, such as
+`servers-admin`, when it has. That one returns an owned `String`, because
+one of its answers is built on the spot, and `prepare` lends it to
+`prepare_in` with `&`.
+
 The first mTLS dev cluster formed a healthy council and then failed every
 linearizable read on the leader. Pulls failed, and `relish wtf` said the leader
 wasn't the leader. The cause was a timing budget. Our Raft transport opens a
@@ -385,6 +394,18 @@ and `a_recipient_backup_sealed_by_age_0_10_still_opens` open and verify them on
 every build. A round-trip test can't catch this: it seals and opens with the
 same version, so a format change on both sides passes. The same fixtures pin
 the `ENC[AGE:...]` secrets apps carry in their config.
+
+We did it again before 0.4.0's move from `age` 0.11.5 to 0.13
+([#2568](https://github.com/reliaburger/reliaburger/issues/2568)). The 0.11.5
+build sealed a second set under `tests/fixtures/age/0.11/`, this time with the
+operator key file `relish secret keygen` writes, and the tests that open them
+(`..._sealed_by_age_0_11_still_opens` and friends) passed on 0.11.5 before the
+bump and on 0.13 after it. The other direction matters too: a node or an
+operator's tools may still run the old build. A test checks that whatever we
+seal today is plain age v1 with one `X25519` stanza in its header, which every
+release since 0.10 reads. (age sometimes adds a stanza tagged `...-grease`
+with random contents. It's there to keep readers honest about skipping stanza
+types they don't know, so the test skips it too.)
 
 ### Verifying without a cluster
 

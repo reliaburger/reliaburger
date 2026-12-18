@@ -370,6 +370,24 @@ that redb 4.2.0 had already fixed, while we still locked 2.6.3
    and bump them one crate per PR, security-relevant crates first. A bump
    that changes a wire or durable format bumps `protocol` or `state` in
    `CURRENT` (`src/compatibility.rs`).
+7. Check the appliance's runc. The image builds runc from the upstream
+   release `RUNC_VERSION` and `RUNC_SHA256` pin in `image/mkosi.conf`
+   ([#2909](https://github.com/reliaburger/reliaburger/issues/2909)), so no
+   Ubuntu update moves it. This fails when a newer patch release of the
+   pinned series is out, and names any newer series:
+
+   ```sh
+   python3 image/tests/runc_pin.py newer image \
+     $(gh release list -R opencontainers/runc --limit 50 --exclude-pre-releases --json tagName --jq '.[].tagName')
+   ```
+
+   A bump is one PR: the version, and the SHA-256 of the release's
+   `runc.tar.xz`, which `gh release view v<version> -R opencontainers/runc
+   --json assets` lists as its `digest` and the release's signed
+   `runc.sha256sum` lists too. The image job's next build, and its seeded
+   pair, check what it built. Read the release notes for security fixes
+   between trains too: the weekly OS build ships a bump on its own, without
+   a Reliaburger release.
 
 Between releases, [Dependabot](../.github/dependabot.yml) opens one grouped
 PR a week per ecosystem. Its Cargo PR is lockfile-only, the same `cargo
@@ -1069,6 +1087,61 @@ Three things to check before you start the fresh cluster:
   false` gives that back at the cost of slower turns under memory pressure,
   and `[alerts.thresholds]` sets the four built-in rules per node
   ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)).
+
+### Upgrading from 0.3.6
+
+0.4.0 can't roll onto a 0.3.6 cluster, which speaks protocol 63 and state
+format 79. The release makes one bump for all its changes: the protocol
+moves from 63 to 64 and the state format from 79 to 80. Among other things,
+council state now holds the cluster's ACME account and certificates
+([#1667](https://github.com/reliaburger/reliaburger/issues/1667)) and its
+failover addresses
+([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), a health
+check can have no `path` and a `tcp` or `exec` protocol
+([#634](https://github.com/reliaburger/reliaburger/issues/634)), and each
+worker keeps one reporting connection open to the leader
+([#2605](https://github.com/reliaburger/reliaburger/issues/2605)); the full
+list is in `src/compatibility.rs`. Nodes refuse 63/79 peers and data
+directories, and a 0.3.6 leader refuses `relish upgrade start v0.4.0`
+before it records a run.
+
+The move is a fresh cluster, as [from 0.2.0](#upgrading-from-020), with the
+same losses, but it's the first that doesn't need your manifests: 0.3.6 has
+`relish cluster export`
+([#2108](https://github.com/reliaburger/reliaburger/issues/2108)). Export
+from the 0.3.6 cluster, start the 0.4.0 one, and import, as the manual's
+[Upgrades chapter](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)
+shows; the export's `manifest.toml` lists what it left out (tokens, history,
+volume data and the rest). 0.4.0's gate didn't run this crossing
+([closure](qualification/2026-12-17-v0.4.0-release-closure.md#not-run-in-this-gate)),
+so check every app comes up healthy before you throw the old cluster's data
+directories away.
+
+Four things to check before you start the fresh cluster:
+
+- **Appliance clusters.** Reinstall the machines on the 0.4.0 OS image with
+  `relish netboot` and `relish machines claim`. 0.3.6's `relish os upgrade`
+  refuses an image whose Bun speaks other formats than the cluster
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)), so
+  it refuses 0.4.0's.
+- **Apps with a `port` and no `[health]`.** They now get a TCP check on
+  that port, and take traffic only once it accepts. An app that declares a
+  `port` it never listens on never becomes ready, and is given up after
+  five minutes as `never-ready`: fix the `port`, or remove it
+  ([#634](https://github.com/reliaburger/reliaburger/issues/634)).
+- **Health restarts.** A failing check withdraws an instance from traffic
+  at once and restarts it only after `restart_after` seconds (60 by
+  default) still failing; 0.3.6 restarted it after `threshold_unhealthy`
+  failures. Set `restart_after` lower for an app that should restart
+  sooner, or `restart = false` for one that never should. Scripts that read
+  instance states see `starting`, `ready` and `not-ready` where they saw
+  `health-wait`, `running` and `unhealthy`.
+- **Agents.** The envelope is `relish.agent/v2`
+  ([#2829](https://github.com/reliaburger/reliaburger/issues/2829)): an
+  agent that parses the old one's `untrusted` objects, or expects `null`
+  fields, needs updating. `relish agent guide` prints a core with an index,
+  and `--section NAME` fetches the rest
+  ([#2819](https://github.com/reliaburger/reliaburger/issues/2819)).
 
 ## Signing identity
 
@@ -1946,6 +2019,15 @@ the real `curl … | sh` install against it on every host we advertise.
 
    `scripts/release/staged_ui.py` holds its checks.
 
+   `40-front-address.sh` (#2109, on probation for 0.4.0) declares
+   `staged-front`, a failover address 200 hosts into the VMs' own segment,
+   and checks that a node takes it and answers a `curl` from another VM
+   within 90 s, that `relish addresses move` hands it to another node that
+   answers within 30 s, and that `relish addresses remove` takes it away, so
+   a soak bootstrapped from the install starts without it. The VMs' segment
+   is Lima's `user-v2` network, which carries ARP between guests but not to
+   the host, so every request comes from a guest.
+
    Run it at least twice for V04: once with nothing cached (the script
    always starts empty) and again for repeatability.
 
@@ -1986,8 +2068,10 @@ the real `curl … | sh` install against it on every host we advertise.
    Node 1 comes from `relish init` and carries a node label. Nodes 2 and 3
    enrol with join tokens against the pinned root CA. Then it runs the
    profile, and a required case that's skipped fails the run. The process
-   runtime's row needs the three-node run to pass before it can be Ready
-   (maintainer decision, 5 December 2026, #2646).
+   runtime's row is Ready because the three-node run passes (maintainer
+   decision, 5 December 2026, #2646; first passed on v0.3.6,
+   [2026-12-12-v0.3.6-process-runtime.md](qualification/2026-12-12-v0.3.6-process-runtime.md)).
+   If a candidate's lane fails, the row goes back to Beta until it passes.
 
    The per-case timeout is longer than the default because a probe that
    hangs from the start takes about three minutes to give up on. Each
@@ -2155,7 +2239,18 @@ the real `curl … | sh` install against it on every host we advertise.
    node's writes at 20 IOPS, that node's agent-loop turns over the 1 s budget
    are recorded as info, not failures: a turn that journals there is slow by
    construction (#972). Every other node's turns, and that node's once the
-   window closes, still fail the tier.
+   window closes, still fail the tier. Once the throttle is lifted, and
+   before the settle's checks judge that node's RSS, the harness sends its
+   Bun `SIGUSR2`: Bun prints `malloc_stats()` to its journal and calls
+   `malloc_trim(0)`, so `leak-rss` reads the memory Bun holds, not the
+   pages glibc kept from the queues that filled behind the stalled disk
+   ([#2946](https://github.com/reliaburger/reliaburger/issues/2946)). The
+   report goes in `malloc/after-node-slow-fsync-N/` and a `malloc.jsonl`
+   row, which the record tables beside any day-tier points, and the
+   record's deviations say the harness trims after each hold. Nothing stops,
+   so no failure is excused, and a Bun that doesn't catch `SIGUSR2` (its
+   `SigCgt` mask says) isn't sent it. A point that fails any other way is a
+   `harness-error` event, since `leak-rss` then judged an untrimmed node.
    The soak VMs use Lima's default gRPC port forwarder, the one quickstart
    users run; the harness unsets `LIMA_SSH_PORT_FORWARDER` so a caller's
    shell can't switch it. 0.2.0's soaks forwarded over SSH instead, because
@@ -2350,6 +2445,40 @@ the real `curl … | sh` install against it on every host we advertise.
    restart), Templates (every apply succeeded and every instance runs its
    generation), Init containers and Host-path volumes. The last two stay
    Beta until #2293 and #2644 land.
+
+   The `health` feature (#634, on probation in 0.4.0) runs three small
+   apps on every node: `soak-health-cache` (Redis with a `tcp` check),
+   `soak-health-db` (a slow starter that listens 20 s after it starts, with
+   an `exec` check and `startup_timeout = 120`) and `soak-health-flip` (an
+   HTTP check on a file). Each cycle's slot, outside fault windows, removes
+   the file in one node's `soak-health-flip` through that node's
+   `/v1/exec`, waits for it to go `unhealthy` and for every node's
+   `/v1/resolve` to stop routing to it, puts the file back and waits for it
+   to return; its restart count must not move (inventory item
+   `feature:health:flip`, owed every other cycle). Settle and heavy checks
+   fail on a `soak-health-db` given up or still starting past its window,
+   and on more than one probe process in it (a leaked exec probe). Rows:
+   Health lifecycle (withdrawn and restored without a restart, no route to
+   a not-ready instance), Exec health checks and TCP health checks.
+
+   The `front_address` feature (#2109, on probation in 0.4.0) declares
+   `soak-front` at setup on the VMs' own segment and waits for a holder
+   that answers. Each cycle's slot moves it: on even cycles with `relish
+   addresses move`, on odd ones by a SIGKILL of the holder's Bun inside a
+   fault window the soak settles (inventory items
+   `feature:front_address:move` and `feature:front_address:kill`, each owed
+   on half the cycles that try it). A guest that doesn't hold the address
+   sends it a plain HTTP request every 250 ms for 40 s throughout, and the
+   longest gap between answers must be at most 10 s after a move by hand
+   and 15 s after a kill, with one node holding it after. Settle and heavy
+   checks fail on no holder or another device answering outside fault
+   windows, and on two nodes with the address on an interface at any time
+   (the three nodes are read at once, and two holders are read again 2 s
+   later before they count). The product's own `relish wtf` findings about
+   `address.soak-front` are taken out of the report the soak gates on and
+   judged by the lane (`WTF_RESOURCES`), so on probation they're warnings,
+   and the kill's settle times out on probation too. Rows: Failover ingress
+   address (moves; one holder, never two).
 
    The `capacity` feature (namespace quotas and autoscaling, on probation
    in 0.4.0) runs two probes in each cycle's slot. The quota probe applies

@@ -54,6 +54,9 @@ pub struct MockGrill {
     cgroup_paths: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     rootless_network: Arc<Mutex<Option<crate::grill::records::RootlessNetworkRecord>>>,
     exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Whole answers for successive `exec()` calls, taken before
+    /// `exec_outputs`: an exit code and a start failure as well as output.
+    exec_results: Arc<Mutex<std::collections::VecDeque<super::ExecOutput>>>,
     /// Deterministic gate for tests that need `exec()` to remain in flight.
     block_exec: Arc<AtomicBool>,
     block_network_release: Arc<AtomicBool>,
@@ -177,6 +180,7 @@ impl Default for MockGrill {
             cgroup_paths: Arc::default(),
             rootless_network: Arc::default(),
             exec_outputs: Arc::default(),
+            exec_results: Arc::default(),
             block_exec: Arc::new(AtomicBool::new(false)),
             block_network_release: Arc::new(AtomicBool::new(false)),
             network_release_started: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -470,6 +474,12 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_exec_outputs(&self, outputs: impl IntoIterator<Item = String>) {
         *self.exec_outputs.lock().unwrap() = outputs.into_iter().collect();
+    }
+
+    /// Queue a whole answer, exit code included, for the next `exec()` call
+    /// that finds none queued before it.
+    pub fn push_exec_result(&self, result: super::ExecOutput) {
+        self.exec_results.lock().unwrap().push_back(result);
     }
 
     /// Hold future `exec()` calls until [`Self::release_execs`] is called.
@@ -1215,6 +1225,9 @@ impl super::Grill for MockGrill {
             let permit = self.exec_release.acquire().await.expect("exec gate closed");
             permit.forget();
         }
+        if let Some(result) = self.exec_results.lock().unwrap().pop_front() {
+            return Ok(result);
+        }
         self.exec_outputs
             .lock()
             .unwrap()
@@ -1222,6 +1235,7 @@ impl super::Grill for MockGrill {
             .map(|output| super::ExecOutput {
                 output,
                 exit_code: 0,
+                start_failure: None,
             })
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
@@ -1258,7 +1272,7 @@ impl super::Grill for MockGrill {
                 }
             }
             let _ = events_tx
-                .send(ExecEvent::Exit(ExecExit { code: Some(0) }))
+                .send(ExecEvent::Exit(ExecExit::exited(Some(0))))
                 .await;
         });
         Ok(super::exec_stream::ExecSession::from_channels(
@@ -1318,4 +1332,28 @@ impl super::Grill for MockGrill {
         }
         Ok(adopted)
     }
+}
+
+/// A port on 127.0.0.1 that accepts every connection, for test fixtures
+/// whose app declares a `port`.
+///
+/// An app with a `port` and no `[health]` is ready only once that port
+/// accepts a connection (#634, decision 6), and the probe is a real TCP
+/// connect even when the runtime is this mock. A fixture that declares this
+/// port is an app that listens; one that declares a port nothing listens on
+/// is an app that never becomes ready. One listener serves the whole test
+/// process: a thread accepts each connection and closes it at once.
+#[cfg(test)]
+pub fn listening_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    })
 }

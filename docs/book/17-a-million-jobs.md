@@ -2108,9 +2108,11 @@ upgrade or OS rollout had cordoned. The scheduler's filter checks all five,
 and the task-array leader checked none.
 
 The fix puts the job path on the scheduler's terms. Each tick the leader
-works out `withheld_nodes`: the nodes whose latest readiness report says not
+works out the withheld nodes: the nodes whose latest readiness report says not
 ready or whose capability report says egress is degraded (`unready_in`), plus
-the retired and cordoned ones from the desired state. A review caught the
+the retired and cordoned ones from the desired state. That function started
+as `withheld_nodes` in the leader; it's now `withheld_causes` in
+`src/bun/withheld.rs`, for a reason the next section gives. A review caught the
 egress one: our first version only read the readiness report, and the app
 scheduler reads both. It hands
 them to `plan_tick` in `TickInputs::withheld`, which plans each of their
@@ -2163,11 +2165,102 @@ first by name gets it, and once that node is withheld the other one does.
 `a_drained_node_keeps_its_chunks_and_its_results_count` cover the other two
 edges, and
 `withheld_nodes_are_the_unready_the_retired_and_the_cordoned` and
-`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` cover the
-reasons. On a real three-node cluster,
+`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` in
+`src/bun/withheld.rs` cover the reasons. On a real three-node cluster,
 `a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node`
 degrades `common0`'s readiness the way Smoker does, fires a cron occurrence
 and checks that the run's one chunk was accepted from another node.
+
+### A wait that says why
+
+The review of that fix found the next problem (#2763). With every node
+withheld, the run waits, and that's right. But the wait was silent. A quota
+wait records `quota_blocked`, and `relish batch-status` prints `waiting for
+quota: …`. A run waiting on withheld nodes printed nothing. On a one-node
+cluster whose node stayed unready, every job sat in the queue until its
+deadline, or for ever without one, and `relish` gave the operator no hint.
+
+Where should the reason live? The quota reason is stored: the leader writes
+it into the run's record through Raft. We could have done the same, but the
+withheld set changes whenever a readiness report does, so the leader would
+write to the log every time a node blinked, and the record's format would
+change, which means bumping the state version in `src/compatibility.rs`. The
+other way is to work the reason out when someone asks. Status reads already
+go to the leader (`GET /v1/batch/{id}` forwards there), and the leader holds
+everything the reason needs. The maintainer picked that: a leader round trip
+per status read, nothing new stored.
+
+So the decision moved out of the tick into its own module,
+`src/bun/withheld.rs`, and now says *why* as well as *who*. `withheld_causes`
+returns a `BTreeMap<NodeId, WithheldCause>` instead of a set, and the tick
+keeps only the keys:
+
+```rust
+withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+    .into_keys()
+    .collect(),
+```
+
+`into_keys()` consumes the map and yields its keys, already sorted, so
+`collect()` builds the `BTreeSet` the tick wanted all along. The tick and the
+status read call the same function, so what `relish` says is what the leader
+did. `WithheldCause` is a plain enum (not ready, egress degraded, retired,
+cordoned by the upgrade, cordoned by the OS rollout) with `#[serde(rename_all
+= "snake_case")]`, so the JSON says `not_ready` and the terminal says "not
+ready" through its `Display`. A node withheld for two reasons gets the more
+lasting one: a node an OS rollout is restarting is also unready, but "cordoned
+by the OS rollout" tells you when it ends.
+
+When does a run count as waiting on withheld nodes? `WithheldView::waiting`
+answers:
+
+```rust
+let mut nodes = Vec::new();
+for node in self.targets.iter().filter(|node| !refused.contains(node)) {
+    let cause = *self.causes.get(node)?;
+    nodes.push(WithheldNode {
+        node: node.clone(),
+        cause,
+    });
+}
+```
+
+The function returns `Option<WithheldWait>`, and `?` works on an `Option` the
+way it does on a `Result`: if `get` finds no cause for a node, the whole
+function returns `None` right there. One node free to take work means the run
+isn't waiting on withheld nodes, so that early return is exactly the rule. A
+node that refused the run (a host array on a node with `mount_isolation`,
+say) is left out first: it can't run the run whether it's withheld or not.
+Before the loop, the function returns `None` for a run with nothing queued, a
+finished or stopping run, one already refused as unrunnable, and one waiting
+on its quota. The quota reason stands; nobody needs two reasons at once.
+
+`GET /v1/batch/{id}` and `GET /v1/batch/summaries` add `withheld_reason` and
+`withheld_nodes` to each run. The run list used to answer from whichever node
+you asked, and the per-node views and rates it shows only exist on the
+leader, so a follower's list had them empty. It forwards to the leader now,
+like the single-run read. `relish batch-status` prints `waiting for a node:
+every node that could run it is withheld from new work: node-1 (not ready)`,
+`relish jobs` adds `| waiting: …` to the run's line, and `relish wtf` raises a
+`jobs-waiting-on-nodes` warning for each such run. `wtf` asks the node it
+talks to for the list and lets that node forward it. It first went through
+the node relay to the leader, but the relay carries only per-node reads, so
+whenever the entry node wasn't the leader the check came back unknown and
+`wtf` exited 3. Like the rollouts check,
+it has no OK row when nothing waits: most clusters run no jobs, and a row
+saying so would be noise.
+
+The unit tests in `src/bun/withheld.rs` cover each cause, a mix of causes, a
+node that refused the run, a run waiting on its quota, and the cut-off at
+eight named nodes. `a_run_waiting_on_an_unready_node_says_so_until_it_is_ready`
+in `tests/suite/task_arrays.rs` runs a one-node council whose aggregated
+reports say the node isn't ready: the run's status and the run list both name
+it, and once the report flips, the run finishes and the reason goes.
+`a_follower_forwards_the_run_list_to_the_leader` in `src/bun/api/tests.rs`
+checks the round trip itself. On the three-node cluster,
+`a_run_waiting_on_drained_nodes_names_them_from_any_node` drains every node,
+reads the reason through a follower, then readies one node and watches the
+run finish.
 
 ## Short jobs without fresh containers
 
@@ -3517,7 +3610,14 @@ harmless, but a `busybox true` takes well under one, so every command now cost
 about 11 ms. Host jobs fell from the roughly 4,000 a second we'd measured
 before to 1,233 a second, the same in every round. The check now runs before
 polling. A gated test times 200 quiet commands on one warm executor: 2.35
-seconds with the bug, 0.17 seconds without, against a two-second limit.
+seconds with the bug, 0.17 seconds without. It used to hold the whole run to
+two seconds, which a busy host could break with no bug at all, since every
+command it slows counts against the total ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)).
+Now it times each command and counts those under 10 ms. The bug was a `poll`
+timeout, and a `poll` with nothing to read never returns before its timeout,
+so with the bug not one command can beat 10 ms. Without it most take about a
+millisecond, and a loaded host slows some of them, never all. The test asks
+for 20 of the 200.
 
 The third bug showed up once on a CI runner (#715). The gated test runs
 `yes & sleep 0.2; exit 0` and expects the truncation line after 16 MiB. One
@@ -4859,6 +4959,78 @@ and refuses to start until each guest shows them off. A soak's guests are
 part of the experiment, and anything on them that runs on its own clock is
 a fault you didn't schedule.
 
+The ten-minute clock caused trouble of its own a few releases later
+([#2946](https://github.com/reliaburger/reliaburger/issues/2946)). A soak
+throttles one node's disk for up to three minutes (`node-slow-fsync`, which
+[Finding Friends](02-finding-friends.md) has more on), and queues fill
+behind the stuck writes and empty once the disk catches up. glibc keeps
+the freed pages until the next trim, but the soak's `leak-rss` check looked
+at the node again within a minute of the hold, so it measured where the
+allocator's high-water mark happened to be. Whether that read as a leak
+depended on where in its ten minutes the trim clock stood. The day tier's
+gdb attach would have settled it, but the gate tiers deliberately never stop
+Bun with a debugger. So Bun now takes the same malloc point itself when
+asked: `SIGUSR2` makes it call `malloc_stats()` and `malloc_trim(0)` and log
+one line saying how long the trim took. After every slow-disk hold the soak
+sends that signal to the node it throttled, then reads the node's memory
+(`malloc_point_after` in `qualify-sustained.sh`), so `leak-rss` judges what
+Bun holds rather than what glibc kept. Anyone else can do the same with
+`kill -USR2`.
+
+```rust
+#[cfg(unix)]
+pub fn listen_for_points() -> Option<tokio::signal::unix::Signal> {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::user_defined2()) {
+        Ok(requests) => Some(requests),
+        Err(error) => {
+            crate::diag!("bun: failed to install the SIGUSR2 malloc point handler: {error}");
+            None
+        }
+    }
+}
+```
+
+In C you'd install the handler with `sigaction` and then be careful: a
+signal handler may run between any two instructions of any thread, so it
+may call only async-signal-safe functions, and `malloc_stats` and
+`malloc_trim` are not among them. They take malloc's own locks, which the
+interrupted thread might be holding. Tokio does the careful part for us.
+`signal(SignalKind::user_defined2())` installs a tiny handler that only
+records that the signal arrived and wakes the runtime, and hands back a
+`Signal`, a stream whose `recv().await` completes once for each delivery
+(several deliveries close together may arrive as one). `run_point_loop`
+waits on that stream and runs each point later, as ordinary code, on the
+blocking pool like the timer's trim, timing only the trim. `use` inside a
+function body is allowed in Rust and keeps the Unix-only imports next to
+the only code that needs them, and `#[cfg(unix)]` leaves the whole function
+out of a build for any other platform.
+
+The handler is installed everywhere, glibc or not, for a reason that's easy
+to miss: `SIGUSR2`'s default action is to end the process. A Bun on macOS,
+where there is nothing to trim, logs that there's no glibc to ask instead of
+dying. That's also why installing the handler and running the loop are two
+steps. `run_agent` calls `listen_for_points` on its first line that's about
+being an agent, before it reads its config, and starts `run_point_loop`
+much later, once the shutdown token it needs exists. The review of the first
+version caught that it did both at the later spot, so a `SIGUSR2` sent in
+the seconds while Bun opened its stores killed it. Now a signal in between
+waits in the stream, and `a_signal_before_the_loop_starts_waits_for_it`
+raises one before the loop exists and expects its point once it runs.
+
+The same default is why the soak checks before it signals. An older Bun, say
+one mid upgrade walk, has no handler, so the script reads the `SigCgt` line
+of `/proc/PID/status`, the bitmask of signals the process catches, and sends
+nothing unless bit 11 (signal 12, `SIGUSR2`) is set. The Rust tests raise a
+real `SIGUSR2` in the test process, through `nix`'s safe `raise` wrapper.
+That's only safe because the `Signal` stream exists before the first
+`raise`; the other way round, the test runner would die. The script's own
+tests run it with `systemctl`, `journalctl`, `kill` and `date` replaced by
+shell functions and a fake `/proc`: a Bun that doesn't catch the signal
+isn't sent it, and a Bun that never logs its line gives up with exit 124.
+A point that fails is a harness error in the record, because `leak-rss`
+then judged a node nobody trimmed.
+
 Both 0.2.8 day runs still ended in FAIL, for a reason that had nothing to do
 with memory: "missing coverage: hook". The job campaign never saw the
 `shared-runc` and `process` deploy hooks finish. They had run, and they had
@@ -5585,6 +5757,19 @@ passes `Display` straight through to the wrapped error. One method,
 `LaunchError::outcome(authorised)`, then picks `Unknown` once the command was
 authorised (it may have run), `Refused` for a refusal or a spec the runtime
 won't accept, and `LaunchFailed` for the rest.
+
+The runc test that proves the revocation refusal,
+`runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_secrets`,
+needs one command running before it queues a second behind it. It used to
+give the first command 10 s to show as active, and on a loaded CI runner
+starting the container took longer (#2679). Freezing the executor's cgroup
+for 12 s, by writing `1` to its `cgroup.freeze`, fails it the same way every
+time. A longer budget would only move the line. The wait now ends on one of
+two events: the command shows as active, or its attempt ends, which it must
+by the attempt's own 30 s deadline. An attempt that ended can't become
+active, so the test then fails with that attempt's outcome, which says why.
+`JoinHandle::is_finished` asks a spawned task whether it has finished
+without waiting for it, so the loop can check it between polls.
 
 The reusable pools already had `ExecutorError::is_transient` for their own
 cold-start retry. Two changes made it agree. A runtime error now asks
@@ -6392,6 +6577,20 @@ the worker by hand, answering its ops themselves:
 the paused clock and answers yielding, yielding, full, and
 `a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim` checks
 the claim goes and leaves no cooldown behind.
+
+The issue had one loose end. The same soak refused a brand-new app,
+`soak-secret-thief-ns`, with "RolloutFailed ... node capacity cannot admit
+cpu=0m mem=4Mi". A first deploy is a fresh placement, and fresh placement
+claims, so had a path slipped past `claim_for_app`? Tracing it said no. The
+soak applied that app once, and it's meant to fail: it asks for a secret from
+another namespace, so its start can't decrypt it. The failed start left the
+replica owned by the node, and the placement reconciler's retry found it
+there. A deploy that finds owned replicas rolls over them, so the retry went
+down the rolling path, the one that refused in full. Every way a replica gets
+room (fresh, added beside running ones, rolled or swapped blue-green) now
+reaches `claim_for_app`. `a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield`
+pins down that route: a first start fails, job work takes all the room, and
+the retry has to wait for it and finish rather than roll back.
 
 The lesson is about comments that state rules. "Always a full one" was a
 fact about the caller, written as if it were a fact about the world. When the

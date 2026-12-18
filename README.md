@@ -108,7 +108,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over.
 - **Clustering without etcd:** SWIM gossip finds nodes, and a Raft council inside the agent holds the state.
 - **Service discovery in the kernel:** a virtual IP and `.internal` name per app, routed by an eBPF connect hook.
-- **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining.
+- **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining, and (coming in 0.4.0) a LAN address that fails over between ingress nodes without a load balancer.
 - **Security on by default:** mTLS between nodes, join tokens, encrypted secrets, scoped API tokens and signed images.
 - **Tenants kept apart:** namespaces can't reach each other unless you let them, and egress has allowlists.
 - **A way in for operators:** `relish exec` runs a command in an instance, and `relish port-forward` tunnels a local port to one instance's port over the API, with exec's authorisation and an audit record.

@@ -135,9 +135,10 @@ pub async fn locate(
     port: u16,
 ) -> Result<Located, RelishError> {
     let chosen = super::node_choice::choose_node(entry, &spec.app, &spec.namespace, |instance| {
-        spec.instance
-            .as_deref()
-            .is_none_or(|wanted| names_instance(&instance.id, &spec.app, &spec.namespace, wanted))
+        instance.is_ready()
+            && spec.instance.as_deref().is_none_or(|wanted| {
+                names_instance(&instance.id, &spec.app, &spec.namespace, wanted)
+            })
     })
     .await?;
     let Some((instance, node, client)) = chosen.and_then(|chosen| {

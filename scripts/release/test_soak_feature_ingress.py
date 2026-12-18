@@ -635,7 +635,7 @@ meta_get() {{ cat "$evidence/meta/$1" 2> /dev/null || true; }}
 feature_done() {{ echo "done $*" >> "$LOG"; }}
 rel() {{ echo "rel $*" >> "$LOG"; rel_status "$@"; }}
 rel_status() {{ return 0; }}
-instances_json() {{ echo '[{{"app_name": "soak-bluegreen", "state": "running"}}, {{"app_name": "soak-bluegreen", "state": "running"}}]'; }}
+instances_json() {{ echo '[{{"app_name": "soak-bluegreen", "state": "ready"}}, {{"app_name": "soak-bluegreen", "state": "ready"}}]'; }}
 ingress_probe() {{
     echo "probe $*" >> "$LOG"
     case $1 in

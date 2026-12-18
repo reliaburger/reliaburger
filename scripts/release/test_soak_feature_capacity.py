@@ -81,7 +81,7 @@ def instances(autoscale=1, fits=1, over=0, node="rb-a-1"):
     rows = []
     for app, namespace, count in (("soak-autoscale", "default", autoscale), ("soak-quota-fits", "soak-quota", fits),
                                   ("soak-quota-over", "soak-quota", over)):
-        rows += [dict(node=node, id=f"{app}-{index}", app_name=app, namespace=namespace, state="running")
+        rows += [dict(node=node, id=f"{app}-{index}", app_name=app, namespace=namespace, state="ready")
                  for index in range(count)]
     return rows
 
@@ -293,13 +293,16 @@ class Numbers(unittest.TestCase):
 
     def test_the_burn_runs_in_the_main_shell_and_ends(self):
         # The command under the host's sh, with /tmp/burn in a temporary
-        # directory and the burn shortened to 2 s: it spins in its own PID
-        # (no child is running the loop) and stops.
+        # directory and the burn shortened to 4 s: it spins in its own PID
+        # (no child is running the loop) and stops. The burn counts whole
+        # seconds of `date +%s`, so "+ 4" lasts at least 3 s; at "+ 2" it
+        # could end after just over 1 s and leave the loop's `sleep 1` as the
+        # child the check below saw (the 0.4.0 merge queue, 16 December 2026).
         command = self.workloads["app"]["soak-autoscale"]["command"][2]
         self.assertIn(f"+ {capacity.BURN_SECONDS} ))", command)
         with tempfile.TemporaryDirectory() as directory:
             script = command.replace("/tmp/burn", f"{directory}/burn").replace(
-                f"+ {capacity.BURN_SECONDS} ))", "+ 2 ))")
+                f"+ {capacity.BURN_SECONDS} ))", "+ 4 ))")
             Path(directory, "burn").touch()
             process = subprocess.Popen(["/bin/sh", "-c", script], stdout=subprocess.PIPE, text=True)
             try:
@@ -308,7 +311,7 @@ class Numbers(unittest.TestCase):
                 children = subprocess.run(["pgrep", "-l", "-P", str(process.pid)], capture_output=True, text=True)
                 spinners = [line for line in children.stdout.splitlines() if not line.endswith(" date")]
                 self.assertEqual(spinners, [], "the spin must not run in a child process")
-                time.sleep(3)
+                time.sleep(5)
             finally:
                 process.terminate()
                 output, _ = process.communicate(timeout=10)
@@ -377,7 +380,7 @@ api_get() {
     esac
     printf '[%s%s]\n' "$fits" "$over"
 }
-instances_json() { echo '[{"node": "rb-a-1", "id": "f-0", "app_name": "soak-quota-fits", "namespace": "soak-quota", "state": "running"}]'; }
+instances_json() { echo '[{"node": "rb-a-1", "id": "f-0", "app_name": "soak-quota-fits", "namespace": "soak-quota", "state": "ready"}]'; }
 """
 
 

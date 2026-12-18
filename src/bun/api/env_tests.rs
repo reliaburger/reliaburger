@@ -725,3 +725,36 @@ async fn a_knob_or_host_path_app_needs_the_host_exec_permission() {
     }
     assert!(cluster.records("app.env_changed").await.is_empty());
 }
+
+/// Two changes to different keys of one app at the same time both land
+/// (#2872). Each reads the stored spec and writes back the whole of it, so
+/// without anything ordering them the later write put back the spec the
+/// earlier one replaced, and its key was lost.
+#[tokio::test]
+async fn concurrent_changes_to_different_keys_all_land() {
+    let cluster = cluster("env-concurrent").await;
+    cluster.apply(WEB).await;
+
+    let keys = ["A", "B", "C", "D", "E", "F"];
+    let changes = keys.iter().map(|key| {
+        let body = format!(r#"{{"set":{{"{key}":"1"}}}}"#);
+        let cluster = &cluster;
+        async move {
+            cluster
+                .set_env(&cluster.deployer, "/v1/env/web/shop", &body)
+                .await
+        }
+    });
+    for (status, body) in futures_util::future::join_all(changes).await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("committed"), "{body}");
+    }
+    let env = cluster.env().await;
+    for key in keys {
+        assert!(
+            env.iter().any(|(name, value)| name == key && value == "1"),
+            "{key} was lost: {env:?}"
+        );
+    }
+    assert!(env.iter().any(|(name, _)| name == "POOL_SIZE"), "{env:?}");
+}

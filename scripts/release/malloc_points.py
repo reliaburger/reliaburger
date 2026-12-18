@@ -19,6 +19,14 @@ malloc's high-water mark.
 The attach stops every Bun thread for a moment, so a check that fails inside
 an attach window is put down to the attach in the record. The checks
 themselves don't change.
+
+Every tier also takes a point on a node right after a `node-slow-fsync` hold
+on it (#2946), before leak-rss judges the node again. During the hold
+Bun's Raft and job queues fill behind the throttled disk and are freed once
+it catches up, but glibc keeps the freed pages until Bun's ten-minute trim,
+so leak-rss used to read a high-water mark as a leak. That point uses no
+debugger: Bun takes it itself on `SIGUSR2` (`src/bun/malloc_trim.rs`), so
+nothing stops and no failure is excused.
 """
 import json
 import re
@@ -39,6 +47,8 @@ WARM_WAIT = 30 * 60
 # still the attach's.
 EXCUSE_AFTER = 180
 # The memory kinds kept before and after the trim, from bun-memory.awk.
+# malloc-point.sh's exit for a Bun that doesn't catch SIGUSR2.
+NOT_SENT = 3
 KINDS = ("rss_kb", "anonymous_kb", "heap_kb", "arena_kb", "other_anon_kb")
 
 _FIELD = re.compile(r"(system bytes|in use bytes|max mmap regions|max mmap bytes)\s*=\s*(\d+)\s*$")
@@ -106,15 +116,16 @@ def _memory(text):
     return {kind: _number(values, "bun_mem_" + kind) for kind in KINDS}
 
 
-def row(node, hour, report):
-    """One malloc.jsonl row from a node's malloc-point report."""
+def row(node, hour, report, after_fault=None):
+    """One malloc.jsonl row from a node's malloc-point report: an hour
+    point, or one taken after the fault `after_fault` (hour None)."""
     parts = sections(report)
     attach = _values(parts.get("attach", ""))
     before = _values(parts.get("before", ""))
     stats = parse_stats(parts.get("stats", "")) or {}
-    return dict(node=node, hour=hour, pid=_number(before, "bun_pid"),
+    return dict(node=node, hour=hour, after_fault=after_fault, via=attach.get("via"), pid=_number(before, "bun_pid"),
                 attach_start=_number(attach, "start", float), attach_end=_number(attach, "end", float),
-                gdb_exit=_number(attach, "gdb_exit"),
+                exit=_number(attach, "exit"),
                 before=_memory(parts.get("before", "")), after=_memory(parts.get("after", "")),
                 arenas=stats.get("arenas", []), system_bytes=stats.get("system_bytes"),
                 in_use_bytes=stats.get("in_use_bytes"), mmap_regions=stats.get("mmap_regions"),
@@ -159,10 +170,25 @@ def due(rows, state, started, now):
     return None
 
 
+def failed(entry):
+    """Why a SIGUSR2 point that should have trimmed its node didn't, or None.
+    A Bun that doesn't catch SIGUSR2 (NOT_SENT) is skipped by design."""
+    if entry.get("via") != "signal" or entry.get("exit") in (0, NOT_SENT):
+        return None
+    return (f"{entry['node']} {label(entry)}: the SIGUSR2 malloc point exited {entry.get('exit')}, "
+            "so leak-rss judged this node untrimmed")
+
+
+def label(entry):
+    """When a point ran, for the record: `hour 6` or `after node-slow-fsync-3`."""
+    return f"hour {entry['hour']}" if entry.get("hour") is not None else f"after {entry.get('after_fault')}"
+
+
 def windows(rows):
-    """(start, end, row) for every attach whose times are known."""
+    """(start, end, row) for every gdb attach whose times are known. A
+    SIGUSR2 point stops nothing, so it excuses nothing."""
     return [(entry["attach_start"], entry["attach_end"] + EXCUSE_AFTER, entry) for entry in rows
-            if isinstance(entry.get("attach_start"), (int, float)) and isinstance(entry.get("attach_end"), (int, float))]
+            if entry.get("via") == "gdb" and isinstance(entry.get("attach_start"), (int, float)) and isinstance(entry.get("attach_end"), (int, float))]
 
 
 def excuse(failures, rows):
@@ -178,7 +204,7 @@ def excuse(failures, rows):
             result.append(failure)
             continue
         result.append(dict(failure, disposition="attach", **{"class": "diagnostic"},
-                           cause=f"malloc_stats/malloc_trim attach on {hit['node']} at hour {hit['hour']} paused Bun",
+                           cause=f"malloc_stats/malloc_trim attach on {hit['node']} at {label(hit)} paused Bun",
                            action="none: diagnostic, not counted against the run"))
     return result
 
@@ -201,30 +227,35 @@ def section(evidence):
     if not rows:
         return []
     lines = ["## malloc_stats and malloc_trim", "",
-             "At hours 6, 12, 18 and 24 the harness attached gdb to each node's Bun and called glibc's "
-             "`malloc_stats()` and `malloc_trim(0)` (`malloc.jsonl`, #1417). In use is what Bun's allocations "
-             "held; system is what malloc had taken from the kernel. RSS and the heap and arena split are from "
-             "smaps just before the attach and about 5 s after the trim. Sizes in MiB; times UTC. Pause is the "
-             "whole gdb run, attach and symbol loading included.", "",
-             "| Node | Hour | Pid | Attach | Pause | RSS before | RSS after | Given back | Heap | Arenas | In use | System |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "Each point had Bun call glibc's `malloc_stats()` and `malloc_trim(0)` (`malloc.jsonl`). At hours "
+             "6, 12, 18 and 24 of the day tier the harness attached gdb to each node's Bun (#1417); after each "
+             "`node-slow-fsync` hold it sent that node's Bun `SIGUSR2`, before leak-rss judged it again (#2946). "
+             "In use is what Bun's allocations held; system is what malloc had taken from the kernel. RSS and "
+             "the heap and arena split are from smaps just before the point and about 5 s after the trim. Sizes "
+             "in MiB; times UTC. Took is the whole gdb run, attach and symbol loading included, or the signal "
+             "until Bun's line in the journal; only a gdb attach stops Bun.", "",
+             "| Node | When | Via | Pid | Start | Took | RSS before | RSS after | Given back | Heap | Arenas | In use | System |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     notes = []
-    for entry in sorted(rows, key=lambda item: (item["hour"], item["node"])):
+    for entry in sorted(rows, key=lambda item: (item.get("attach_start") or 0, item["node"])):
         start, end = entry.get("attach_start"), entry.get("attach_end")
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start)) if isinstance(start, (int, float)) else "n/a"
         pause = f"{end - start:.1f} s" if isinstance(start, (int, float)) and isinstance(end, (int, float)) else "n/a"
         before, after = entry["before"].get("rss_kb"), entry["after"].get("rss_kb")
         given = _mib(before - after) if isinstance(before, int) and isinstance(after, int) else "n/a"
-        lines.append(f"| {entry['node']} | {entry['hour']} | {entry.get('pid')} | {when} | {pause} | {_mib(before)} | "
+        lines.append(f"| {entry['node']} | {label(entry)} | {entry.get('via')} | {entry.get('pid')} | {when} | {pause} | "
+                     f"{_mib(before)} | "
                      f"{_mib(after)} | {given} | {_change(entry, 'heap_kb')} | {_change(entry, 'arena_kb')} | "
                      f"{_mib_bytes(entry.get('in_use_bytes'))} | {_mib_bytes(entry.get('system_bytes'))} |")
-        if entry.get("gdb_exit") != 0:
-            notes.append(f"- {entry['node']}, hour {entry['hour']}: gdb exited {entry.get('gdb_exit')}; "
+        if entry.get("via") == "signal" and entry.get("exit") == NOT_SENT:
+            notes.append(f"- {entry['node']}, {label(entry)}: Bun doesn't catch SIGUSR2, so no point was taken.")
+        elif entry.get("exit") != 0:
+            notes.append(f"- {entry['node']}, {label(entry)}: {entry.get('via')} exited {entry.get('exit')}; "
                          "see malloc/ in the evidence.")
         elif entry.get("arenas"):
-            notes.append(f"- {entry['node']}, hour {entry['hour']}: " + "; ".join(
+            notes.append(f"- {entry['node']}, {label(entry)}: " + "; ".join(
                 f"arena {arena['arena']} {_mib_bytes(arena.get('in_use_bytes'))} of "
                 f"{_mib_bytes(arena.get('system_bytes'))} MiB in use" for arena in entry["arenas"]))
         else:
-            notes.append(f"- {entry['node']}, hour {entry['hour']}: no malloc_stats output in Bun's journal.")
+            notes.append(f"- {entry['node']}, {label(entry)}: no malloc_stats output in Bun's journal.")
     return lines + [""] + notes + [""]

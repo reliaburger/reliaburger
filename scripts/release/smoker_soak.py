@@ -54,7 +54,7 @@ def instances(text):
 def app_node(listing, app):
     """The node of APP's first running instance, by id, or None."""
     running = sorted((item["id"], item["node"]) for item in listing
-                     if item.get("app_name") == app and item.get("state") == "running")
+                     if item.get("app_name") == app and item.get("state") == "ready")
     return running[0][1] if running else None
 
 

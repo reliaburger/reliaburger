@@ -130,7 +130,7 @@ async fn job_pid(client: &BunClient, log: &Path) -> u32 {
     loop {
         let last_observed = match client.status().await {
             Ok(statuses) => match statuses.first() {
-                Some(status) if status.state == "running" && !status.runtime_unknown => {
+                Some(status) if status.is_ready() && !status.runtime_unknown => {
                     return status
                         .pid
                         .unwrap_or_else(|| panic!("a running job had no pid: {status:?}"));
@@ -188,7 +188,7 @@ registry_port = 0
     ];
     let mut node = Node::start(&config_path, &log).await;
     node.client.apply(&config).await.unwrap();
-    wait_app_state(&node.client, "running").await;
+    wait_app_state(&node.client, "ready").await;
     let main_pid = job_pid(&node.client, &log).await;
     let marker = root.path().join("exec-pid");
     let client = BunClient::new(&node.endpoint);
@@ -221,7 +221,7 @@ registry_port = 0
     request.abort();
     let _ = request.await;
     let mut recovered = Node::start(&config_path, &log).await;
-    wait_app_state(&recovered.client, "running").await;
+    wait_app_state(&recovered.client, "ready").await;
     assert_eq!(job_pid(&recovered.client, &log).await, main_pid);
     std::fs::write(release, "release").unwrap();
     recovered.client.stop("work", "default").await.unwrap();
@@ -533,7 +533,7 @@ fn pid_status(state: &str, pid: Option<u32>, unknown: bool) -> serde_json::Value
 async fn pid_wait_accepts_a_pending_retry_before_its_running_process() {
     let fixture = PidStatusFixture::start(vec![
         pid_status("pending", None, false),
-        pid_status("running", Some(123), false),
+        pid_status("ready", Some(123), false),
     ])
     .await;
     assert_eq!(job_pid(&fixture.client, Path::new("")).await, 123);
@@ -542,8 +542,8 @@ async fn pid_wait_accepts_a_pending_retry_before_its_running_process() {
 #[tokio::test]
 async fn pid_wait_keeps_unknown_runtime_evidence_pending() {
     let fixture = PidStatusFixture::start(vec![
-        pid_status("running", None, true),
-        pid_status("running", Some(123), false),
+        pid_status("ready", None, true),
+        pid_status("ready", Some(123), false),
     ])
     .await;
     assert_eq!(job_pid(&fixture.client, Path::new("")).await, 123);
@@ -552,6 +552,6 @@ async fn pid_wait_keeps_unknown_runtime_evidence_pending() {
 #[tokio::test]
 #[should_panic(expected = "a running job had no pid")]
 async fn pid_wait_still_refuses_a_known_running_process_without_a_pid() {
-    let fixture = PidStatusFixture::start(vec![pid_status("running", None, false)]).await;
+    let fixture = PidStatusFixture::start(vec![pid_status("ready", None, false)]).await;
     job_pid(&fixture.client, Path::new("")).await;
 }

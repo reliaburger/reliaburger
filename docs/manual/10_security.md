@@ -705,7 +705,8 @@ The cluster checks a policy when you apply it, and refuses one that:
 - has a name that isn't a lowercase DNS label;
 - has an empty `deny` or `match`, or one over 1024 bytes, or a `message` over
   512 bytes;
-- isn't valid CEL;
+- isn't valid CEL, which includes a chain of more than 96 operators such as
+  `1 + 1 + 1 + …`;
 - nests brackets and `? :` conditionals more than 32 deep;
 - nests `all`, `exists`, `exists_one`, `map` or `filter` more than two deep
   (`app.args.all(a, app.args.exists_one(b, a == b))` is as deep as it goes),
@@ -1270,7 +1271,9 @@ public key, while the old one keeps decrypting. Re-encrypt your values with the
 new key, re-apply, then run `relish secret rotate --finalize`. It refuses, and
 names the offenders, while any stored secret still needs the old key. Plain
 `secret pubkey` follows the rotation; the offline form reads the file from
-`init`, which still holds the original key.
+`init`, which still holds the original key. Either step works through any
+node: a node that isn't the council leader passes it on to the leader, which
+checks your token again and makes the change.
 
 Finalising retires every old key. Nothing else is sealed to them: the root CA
 backup is sealed to you, not to a cluster key (see "The root CA backup").
@@ -1551,8 +1554,9 @@ relish ca rotate --role node --finalize
 ```
 
 For the Node CA that's refused until every node has acknowledged the new
-trust set and holds a certificate from the new CA, and the refusal names the
-nodes still waiting. Decommission a node that's gone for good, or it holds the
+trust set and has shown the leader its certificate from the new CA, and the
+refusal names the nodes still waiting. A node does both on its own within
+seconds of renewing. Decommission a node that's gone for good, or it holds the
 rotation up. For the Workload and Ingress CAs, finalise waits until every
 certificate the old CA could have signed has expired: an hour for workloads,
 90 days for ingress. One rotation per CA at a time: finalise before starting

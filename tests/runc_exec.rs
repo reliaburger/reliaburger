@@ -148,7 +148,7 @@ async fn runc_exec_with_tty_reports_a_terminal() {
     assert!(output.contains("/dev/pts/"), "{output:?}");
     assert!(output.contains("30 90"), "{output:?}");
     assert!(output.contains("term=xterm"), "{output:?}");
-    assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(6) })));
+    assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(6)))));
     runtime.kill(&id).await.unwrap();
 }
 
@@ -191,7 +191,7 @@ async fn runc_exec_resize_reaches_the_container() {
         .unwrap();
     read_until(&mut session, "44 132").await;
     let (_, last) = finish(&mut session).await;
-    assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(0) })));
+    assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
     runtime.kill(&id).await.unwrap();
 }
 
@@ -217,7 +217,7 @@ async fn runc_exec_pipes_stdin_and_passes_the_exit_code() {
     let (output, last) = finish(&mut session).await;
     assert!(output.contains("INTO THE CONTAINER\n"), "{output:?}");
     assert!(output.contains("oops\n"), "{output:?}");
-    assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(4) })));
+    assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(4)))));
     runtime.kill(&id).await.unwrap();
 }
 

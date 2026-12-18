@@ -439,23 +439,23 @@ fn every_real_tool_is_read_only_closed_world_and_not_excluded() {
         );
         assert_eq!(annotations.open_world_hint, Some(false), "{}", spec.command);
     }
-    // `report` (#2794) is the fifteenth.
+    // `report` (#2794) is the fifteenth, and `fault_list` (#2846) the
+    // sixteenth: an agent running a game day needs the whole list to check
+    // it left nothing behind, and no tool here is one it could do without.
     assert!(
-        tools.len() <= 15,
-        "MCP clients slow down past about 15 tools"
+        tools.len() <= 16,
+        "MCP clients slow down past about 15 tools; 16 is the deliberate ceiling"
     );
 }
 
+/// Every tool's command defaults to 24 KiB, `guide` too since its answer
+/// became the chapter's core (#2819).
 #[test]
 fn each_tool_advertises_its_own_default_budget() {
     for spec in real_tools() {
         let schema = Value::Object((*spec.tool.input_schema).clone());
-        let expected = match spec.command.as_str() {
-            "guide" => 81920,
-            _ => 24576,
-        };
         assert_eq!(
-            schema["properties"]["max_bytes"]["default"], expected,
+            schema["properties"]["max_bytes"]["default"], 24576,
             "{}",
             spec.command
         );
@@ -527,7 +527,12 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 /// 15 back under 10 KiB: `max_bytes` described once in the instructions,
 /// `schema` no longer a tool and shorter descriptions. A new tool or a
 /// longer description has to fit under this, or raise it deliberately.
-const MODEL_FACING_CEILING: usize = 10 * 1024;
+/// Raised to 10.5 KiB for `fault_list` (#2846), 437 bytes with its
+/// `namespace` and `node` filters: the list was 10,207 bytes without it,
+/// trimming four argument descriptions that repeated their output schema
+/// or the manual took it to 10,097, and the 10,534 with it needed cuts to
+/// descriptions that tell a model how to call a tool.
+const MODEL_FACING_CEILING: usize = 10 * 1024 + 512;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
@@ -538,8 +543,17 @@ const MODEL_FACING_CEILING: usize = 10 * 1024;
 /// bytes. Raised to 104 KiB when #2837's `spec` tool met the train's
 /// `exec` (77 bytes over) and the fault and throttling findings (#2842,
 /// #2843, #2847) gave `context`'s faults their namespace, start, duration
-/// and reason, and causes their `fault` relation: about 1.3 KiB.
-const TOOLS_LIST_CEILING: usize = 104 * 1024;
+/// and reason, and causes their `fault` relation: about 1.3 KiB. Back to
+/// 96 KiB with `relish.agent/v2` (#2829): 101,258 bytes became 96,816 once
+/// the `untrusted` wrapper lost its per-item keys and `Origin` was described
+/// once instead of per variant. Raised to 97 KiB for `context`'s `latency`
+/// section (#2849), request rate beside p50 and p99 per app: 98,465 bytes,
+/// most of it the schema of a `Section` of a new item type, with its
+/// descriptions already cut to a line each. Raised to 101 KiB for
+/// `fault_list` (#2846): 103,337 bytes, about 4.3 KiB of it the new tool's
+/// output schema, most of that the fault row and the `untrusted` wrapper
+/// every tool that quotes outside text carries.
+const TOOLS_LIST_CEILING: usize = 101 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
@@ -622,6 +636,16 @@ fn the_instructions_say_an_unlisted_app_is_running_and_next_only_confirms() {
     }
 }
 
+/// Both sets of instructions say the guide comes as a core and sections,
+/// and how to fetch a section (#2819).
+#[test]
+fn the_instructions_say_the_guide_is_a_core_and_sections() {
+    assert!(GUIDE_CORE.contains("`section`"), "{GUIDE_CORE}");
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.ends_with(GUIDE_CORE), "{instructions}");
+    }
+}
+
 #[test]
 fn snapshot_of_the_instructions() {
     insta::assert_snapshot!(format!(
@@ -644,6 +668,52 @@ fn the_spec_tool_is_offered_read_only() {
     assert!(
         !names(&tools).contains(&"schema".to_string()),
         "tools/list already holds every schema"
+    );
+}
+
+/// #2846: an agent running a game day reads every fault it may see, so it
+/// can check it left nothing behind. The tool only reads; a fault's reason
+/// is someone's own words, so `--no-logs` drops it, and `--namespace` pins
+/// its namespace like every other tool's.
+#[test]
+fn the_fault_list_tool_is_offered_read_only() {
+    let tools = real_tools();
+    let fault_list = find(&tools, "fault_list");
+    assert_eq!(fault_list.command, "fault list");
+    assert_eq!(fault_list.toolset, "fault");
+    let annotations = fault_list.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert_eq!(annotations.destructive_hint, Some(false));
+    assert!(fault_list.returns_workload_text);
+    let schema = Value::Object((*fault_list.tool.input_schema).clone());
+    let properties = schema["properties"].as_object().unwrap();
+    let mut arguments: Vec<&str> = properties.keys().map(String::as_str).collect();
+    arguments.sort();
+    assert_eq!(arguments, ["max_bytes", "namespace", "node"]);
+    assert!(schema.get("required").is_none(), "{schema}");
+
+    let no_logs = Server::new(&Selection {
+        no_logs: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    assert!(
+        !no_logs.tools().iter().any(|tool| tool.name == "fault_list"),
+        "a fault's reason is text we didn't write"
+    );
+    let pinned = Server::new(&Selection {
+        namespace: Some("shop".to_string()),
+        ..Selection::default()
+    })
+    .unwrap();
+    let tool = pinned
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name == "fault_list")
+        .unwrap();
+    assert!(
+        tool.input_schema["properties"].get("namespace").is_none(),
+        "--namespace fixes it"
     );
 }
 
@@ -692,7 +762,7 @@ fn untrusted_text_stays_inside_its_envelope() {
             source_digest: None,
         },
         json!({
-            "lines": Untrusted::new(Origin::WorkloadLog, [injection]).for_app("payments", "default")
+            "lines": Untrusted::new(Origin::WorkloadLog, [injection])
         }),
     );
     let rendered = agent::render(&envelope, DEFAULT_MAX_BYTES, "relish agent version");
@@ -855,7 +925,7 @@ async fn tools_call_answers_with_the_commands_envelope() {
     let result = &answer["result"];
     assert_eq!(result["isError"], false, "{answer}");
     let structured = &result["structuredContent"];
-    assert_eq!(structured["schema"], "relish.agent/v1");
+    assert_eq!(structured["schema"], "relish.agent/v2");
     assert_eq!(structured["command"], "version");
     assert_eq!(structured["data"]["version"], env!("CARGO_PKG_VERSION"));
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -1823,7 +1893,7 @@ fn max_bytes_zero_keeps_each_commands_own_default() {
             .input_schema["properties"]["max_bytes"]
             .clone()
     };
-    assert_eq!(default_of("guide")["default"], 80 * 1024);
+    assert_eq!(default_of("guide")["default"], 24 * 1024);
     assert_eq!(default_of("context")["default"], 24 * 1024);
     assert_eq!(default_of("guide")["maximum"], 131072);
 }

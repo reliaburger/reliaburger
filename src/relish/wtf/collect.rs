@@ -19,8 +19,9 @@ use super::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
     CertificateObservation, ClusterEvidence, CouncilObservation, CpuThrottleObservation,
     DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
-    GitOpsObservation, ImageCollectionObservation, IsolationObservation, LaunchFailureObservation,
-    LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
+    GitOpsObservation, HealthObservation, ImageCollectionObservation, IsolationObservation,
+    JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
+    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
     RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
     TokenObservation, WtfInputs,
 };
@@ -53,6 +54,7 @@ struct LocalEvidenceSet {
     export_holds: Evidence<Vec<ExportHoldObservation>>,
     image_collection: Evidence<Vec<ImageCollectionObservation>>,
     cpu_throttling: Evidence<Vec<CpuThrottleObservation>>,
+    latency: Evidence<Vec<LatencyObservation>>,
     certificates: Evidence<Vec<CertificateObservation>>,
 }
 
@@ -137,6 +139,17 @@ async fn entry_health(client: &BunClient) -> Result<(), RelishError> {
 /// Failure of one node or subsystem becomes typed evidence. The function only
 /// returns an error when the entry Bun agent itself cannot be reached.
 pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs, RelishError> {
+    collect_with_latency(client, app)
+        .await
+        .map(|(inputs, _)| inputs)
+}
+
+/// [`collect`], plus each instance's stored latency histogram from the
+/// same per-node diagnostics, for [`super::check_latency`] (#2849).
+pub async fn collect_with_latency(
+    client: &BunClient,
+    app: Option<&str>,
+) -> Result<(WtfInputs, Evidence<Vec<LatencyObservation>>), RelishError> {
     entry_health(client).await?;
 
     let (nodes_result, capabilities_result) = tokio::join!(
@@ -247,6 +260,24 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         Evidence::available(collected_at, Vec::new())
     };
     let gitops = collect_gitops(&endpoints, collected_at).await;
+    let acme = if cluster_enabled {
+        match bounded("acme status", client.acme_status()).await {
+            Ok(status) => Evidence::available(collected_at, status),
+            Err(reason) => Evidence::Unavailable { reason },
+        }
+    } else {
+        // ACME lives in the council; a standalone node has none.
+        Evidence::available(collected_at, Default::default())
+    };
+    let addresses = if cluster_enabled {
+        match bounded("failover addresses", client.addresses()).await {
+            Ok(listing) => Evidence::available(collected_at, listing),
+            Err(reason) => Evidence::Unavailable { reason },
+        }
+    } else {
+        // Failover addresses live in the council; a standalone node has none.
+        Evidence::available(collected_at, Default::default())
+    };
     let policies = if cluster_enabled {
         match bounded("policy audit", client.policy_audit()).await {
             Ok(audit) => Evidence::available(collected_at, audit),
@@ -256,6 +287,13 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         // Policies live in the council; a standalone node has none.
         Evidence::available(collected_at, Default::default())
     };
+    // The leader works out which runs wait on withheld nodes when asked;
+    // a follower forwards the read to it (#2763), so ask the entry node:
+    // the node relay doesn't carry this cluster-wide read.
+    let job_waits = collect_job_waits(
+        bounded("job runs", client.job_summaries(false)).await,
+        collected_at,
+    );
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
     let backups = if cluster_enabled {
         collect_backups(&endpoints, &collected, collected_at)
@@ -264,7 +302,7 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
         Evidence::available(collected_at, Vec::new())
     };
 
-    Ok(WtfInputs {
+    let inputs = WtfInputs {
         cluster_name,
         collected_at,
         app: app.map(str::to_string),
@@ -281,8 +319,11 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
             tokens,
             isolation,
             gitops,
+            acme,
+            addresses,
             policies,
             backups,
+            job_waits,
         },
         applications: ApplicationEvidence {
             restarts,
@@ -293,7 +334,8 @@ pub async fn collect(client: &BunClient, app: Option<&str>) -> Result<WtfInputs,
             cpu_throttling: local.cpu_throttling,
             recent_logs,
         },
-    })
+    };
+    Ok((inputs, local.latency))
 }
 
 async fn collect_node(endpoint: &NodeEndpoint) -> NodeCollection {
@@ -458,6 +500,7 @@ fn collect_builds(
                 binary_sha256: version.binary_sha256.clone(),
                 os_version: version.os_version.clone(),
                 os_update: version.os_update.clone(),
+                runc_version: version.runc_version.clone(),
             }),
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
         }
@@ -700,10 +743,58 @@ fn collect_replicas(
             let mut running = BTreeMap::new();
             let mut launch_failures = Vec::new();
             let mut refused_sidecars = Vec::new();
+            let mut health = Vec::new();
+            let mut never_ready = Vec::new();
             for node in collected {
                 let Ok(instances) = &node.instances else {
                     continue;
                 };
+                let own = || {
+                    instances.iter().filter(|instance| {
+                        instance.app_name == desired.app && instance.namespace == desired.namespace
+                    })
+                };
+                health.extend(own().filter_map(|instance| {
+                    let observed = instance.health.clone()?;
+                    let worth_a_look = observed.phase != crate::bun::health::HealthPhase::Ready
+                        || observed.withdrawals_last_hour > 0;
+                    worth_a_look.then(|| HealthObservation {
+                        node: node.node_id.clone(),
+                        instance: instance.id.clone(),
+                        health: observed,
+                    })
+                }));
+                // A `restart.never_healthy` decision for an instance that's
+                // still failed: given up, and nothing has started it since.
+                if let Ok(events) = &node.events {
+                    for event in events {
+                        // The rule's id is spelt out only where it's
+                        // decided (`relish agent explain` finds it there).
+                        if !event
+                            .details
+                            .get("rule")
+                            .is_some_and(|rule| rule.ends_with(".never_healthy"))
+                        {
+                            continue;
+                        }
+                        let Some(id) = event.details.get("instance") else {
+                            continue;
+                        };
+                        let still_failed =
+                            own().any(|instance| &instance.id == id && instance.state == "failed");
+                        if still_failed
+                            && !never_ready
+                                .iter()
+                                .any(|seen: &LaunchFailureObservation| &seen.instance == id)
+                        {
+                            never_ready.push(LaunchFailureObservation {
+                                node: node.node_id.clone(),
+                                instance: id.clone(),
+                                reason: event.message.clone(),
+                            });
+                        }
+                    }
+                }
                 refused_sidecars.extend(
                     instances
                         .iter()
@@ -740,7 +831,7 @@ fn collect_replicas(
                     .filter(|instance| {
                         instance.app_name == desired.app
                             && instance.namespace == desired.namespace
-                            && instance.state == "running"
+                            && instance.is_ready()
                     })
                     .count();
                 if count > 0 {
@@ -763,6 +854,8 @@ fn collect_replicas(
                 rollout_failed: desired.rollout_failed.clone(),
                 launch_failures,
                 refused_sidecars,
+                health,
+                never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
             }
         })
@@ -788,35 +881,40 @@ fn collect_faults(
     // One observation per injection, however many nodes hold a copy (#2876).
     builder.values = crate::smoker::types::group_injections(held)
         .into_iter()
-        .map(|fault| {
-            // A node fault has no service. A routed workload fault names
-            // its owner in `target_node`, but targets its service.
-            let node_fault = fault.target_service.is_empty();
-            let target = match &fault.target_node {
-                Some(target) if node_fault => format!("node {target}"),
-                _ => fault.target_service.clone(),
-            };
-            let target_app = (!node_fault).then(|| fault.target_service.clone());
-            FaultObservation {
-                id: fault.id,
-                fault_type: fault.fault_type.clone(),
-                target: format!("{target} (on {})", fault.nodes.join(", ")),
-                source_app: target_app
-                    .as_ref()
-                    .and_then(|_| source_app_of(&fault.fault_type)),
-                target_app,
-                namespace: fault.namespace.clone(),
-                injected_by: fault.injected_by.clone(),
-                remaining_seconds: fault.remaining_secs,
-                started_at: fault.started_at_unix_secs,
-                duration_seconds: fault.duration_secs,
-                reason: fault.reason.clone(),
-                node: fault.node.clone(),
-                nodes: fault.nodes.clone(),
-            }
-        })
+        .map(fault_observation)
         .collect();
     builder.finish(observed_at)
+}
+
+/// One injection, as `wtf` and `relish agent` describe it: its target with
+/// the nodes it's on, and the caller a network fault is limited to.
+/// `fault` is a row of a cluster-wide listing, one per injection (#2876).
+pub(crate) fn fault_observation(fault: crate::smoker::types::FaultSummary) -> FaultObservation {
+    // A node fault has no service. A routed workload fault names its owner
+    // in `target_node`, but targets its service.
+    let node_fault = fault.target_service.is_empty();
+    let target = match &fault.target_node {
+        Some(target) if node_fault => format!("node {target}"),
+        _ => fault.target_service.clone(),
+    };
+    let target_app = (!node_fault).then(|| fault.target_service.clone());
+    FaultObservation {
+        id: fault.id,
+        target: format!("{target} (on {})", fault.nodes.join(", ")),
+        source_app: target_app
+            .as_ref()
+            .and_then(|_| source_app_of(&fault.fault_type)),
+        fault_type: fault.fault_type,
+        target_app,
+        namespace: fault.namespace,
+        injected_by: fault.injected_by,
+        remaining_seconds: fault.remaining_secs,
+        started_at: fault.started_at_unix_secs,
+        duration_seconds: fault.duration_secs,
+        reason: fault.reason,
+        node: fault.node,
+        nodes: fault.nodes,
+    }
 }
 
 /// The caller a delay or partition is limited to (`--from`), read from
@@ -878,6 +976,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
     let mut export_holds = EvidenceBuilder::default();
     let mut image_collection = EvidenceBuilder::default();
     let mut cpu = EvidenceBuilder::default();
+    let mut latency = EvidenceBuilder::default();
     let mut certificates = EvidenceBuilder::default();
     for node in collected {
         let snapshot = match &node.diagnostics {
@@ -888,6 +987,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 export_holds.unavailable(reason.clone());
                 image_collection.unavailable(reason.clone());
                 cpu.unavailable(reason.clone());
+                latency.unavailable(reason.clone());
                 certificates.unavailable(reason);
                 continue;
             }
@@ -941,6 +1041,17 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 minutes: item.minutes.clone(),
             }
         });
+        append_diagnostic_source(&snapshot.latency, &node.node_id, &mut latency, |item| {
+            LatencyObservation {
+                app: item.app.clone(),
+                namespace: item.namespace.clone(),
+                instance: item.instance.clone(),
+                node: node.node_id.clone(),
+                metric: item.metric.clone(),
+                bounds: item.bounds.clone(),
+                minutes: item.minutes.clone(),
+            }
+        });
         append_diagnostic_source(
             &snapshot.certificates,
             &node.node_id,
@@ -962,6 +1073,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
         export_holds: export_holds.finish(observed_at),
         image_collection: image_collection.finish(observed_at),
         cpu_throttling: cpu.finish(observed_at),
+        latency: latency.finish(observed_at),
         certificates: certificates.finish(observed_at),
     }
 }
@@ -1029,6 +1141,46 @@ fn append_diagnostic_source<T, U, F>(
 /// Each node's council backup loop, from its diagnostics (#2016). `endpoints`
 /// and `collected` are parallel: the endpoint says whether the node votes
 /// and leads.
+/// The runs in the leader's run list (`GET /v1/batch/summaries`) that wait
+/// because every node that could run them is withheld (#2763).
+fn collect_job_waits(
+    summaries: Result<serde_json::Value, String>,
+    collected_at: u64,
+) -> Evidence<Vec<JobWaitObservation>> {
+    let summaries = match summaries {
+        Ok(summaries) => summaries,
+        Err(reason) => return Evidence::Unavailable { reason },
+    };
+    let waits = summaries["batches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| {
+            let reason = run["withheld_reason"].as_str()?;
+            // A mixed run's withheld nodes are on its waiting profile.
+            let nodes = std::iter::once(run)
+                .chain(run["cohorts"].as_array().into_iter().flatten())
+                .flat_map(|row| row["withheld_nodes"].as_array().into_iter().flatten())
+                .filter_map(|node| {
+                    let cause: crate::bun::withheld::WithheldCause =
+                        serde_json::from_value(node["cause"].clone()).ok()?;
+                    Some(format!("{} ({cause})", node["node"].as_str()?))
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            Some(JobWaitObservation {
+                batch_id: run["batch_id"].as_u64()?,
+                name: run["name"].as_str().unwrap_or("?").to_string(),
+                namespace: run["namespace"].as_str().unwrap_or("default").to_string(),
+                reason: reason.to_string(),
+                nodes,
+            })
+        })
+        .collect();
+    Evidence::available(collected_at, waits)
+}
+
 fn collect_backups(
     endpoints: &[NodeEndpoint],
     collected: &[NodeCollection],
@@ -1078,6 +1230,7 @@ fn collect_tokens(
                 .map(|token| TokenObservation {
                     name: token.name,
                     role: token.role,
+                    kind: token.kind,
                     created_at: token.created_at,
                     expires_at: token.expires_at,
                 })
@@ -1392,6 +1545,7 @@ mod tests {
                 warnings: vec![LogQueryWarning::NodeFailed {
                     node_id: "wolf4".to_string(),
                     reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+                    suspect: false,
                 }],
             },
             &mut builder,
@@ -1491,6 +1645,20 @@ mod tests {
                     minutes: Vec::new(),
                 }],
             },
+            latency: DiagnosticSource::Available {
+                observed_at: 10,
+                value: vec![crate::bun::diagnostics::LatencyEvidence {
+                    app: "api".to_string(),
+                    namespace: "default".to_string(),
+                    instance: "default__api-0".to_string(),
+                    metric: "http_request_duration_seconds".to_string(),
+                    bounds: vec!["0.1".to_string(), "+Inf".to_string()],
+                    minutes: vec![crate::bun::diagnostics::LatencyMinute {
+                        minute: 0,
+                        counts: vec![30.0, 40.0],
+                    }],
+                }],
+            },
             certificates: DiagnosticSource::Degraded {
                 observed_at: 10,
                 value: vec![PublicCertificateMetadata {
@@ -1566,12 +1734,158 @@ mod tests {
         );
         assert_eq!(throttling.node, "node-1");
         assert_eq!(throttling.cpu_limit_millicores, Some(250));
+        // #2849: and each instance's latency minutes, with its node.
+        let latency = &evidence.latency.value().unwrap()[0];
+        assert_eq!(
+            (latency.node.as_str(), latency.metric.as_str()),
+            ("node-1", "http_request_duration_seconds")
+        );
+        assert_eq!(latency.minutes[0].counts, vec![30.0, 40.0]);
         assert!(matches!(evidence.certificates, Evidence::Degraded { .. }));
     }
 
     /// #2876: a delay routed to three nodes is one fault to wtf (and so to
     /// `relish agent context`), naming its app and every node it's on,
     /// though each node names itself in the copy's `target_node`.
+    /// #2763: the runs that wait on withheld nodes come from the leader's
+    /// run list, a mixed run's nodes from its waiting profile.
+    #[test]
+    fn job_waits_are_the_runs_the_leader_says_wait_on_withheld_nodes() {
+        let reason = "every node that could run it is withheld from new work: a (not ready)";
+        let summaries = serde_json::json!({"batches": [
+            {"kind": "array", "batch_id": 3, "name": "render", "namespace": "default",
+             "withheld_reason": reason,
+             "withheld_nodes": [{"node": "a", "cause": "not_ready"}]},
+            {"kind": "array", "batch_id": 4, "name": "free", "namespace": "default",
+             "withheld_reason": null, "withheld_nodes": []},
+            {"kind": "manifest", "batch_id": 5, "name": "mixed", "namespace": "ops",
+             "withheld_reason": reason,
+             "cohorts": [{"withheld_nodes": [{"node": "b", "cause": "cordoned_by_os_rollout"}]}]},
+            {"kind": "schedule", "batch_id": null, "name": "nightly"},
+        ]});
+        let waits = collect_job_waits(Ok(summaries), 9);
+        let waits = waits.value().unwrap();
+        assert_eq!(
+            waits,
+            &vec![
+                JobWaitObservation {
+                    batch_id: 3,
+                    name: "render".into(),
+                    namespace: "default".into(),
+                    reason: reason.into(),
+                    nodes: vec!["a (not ready)".into()],
+                },
+                JobWaitObservation {
+                    batch_id: 5,
+                    name: "mixed".into(),
+                    namespace: "ops".into(),
+                    reason: reason.into(),
+                    nodes: vec!["b (cordoned by the OS rollout)".into()],
+                },
+            ]
+        );
+        assert!(matches!(
+            collect_job_waits(Err("timed out".into()), 9),
+            Evidence::Unavailable { .. }
+        ));
+    }
+
+    /// The run list is read from the entry node, which forwards it to the
+    /// leader, never through the node relay, which doesn't carry it: a 3-VM
+    /// qualification whose entry node wasn't the leader lost the evidence.
+    #[tokio::test]
+    async fn job_waits_are_read_from_the_entry_node_not_the_leader_relay() {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let member = |node_id: &str, is_leader: bool| NodeStatus {
+            unreachable_since_unix_ms: None,
+            node_id: node_id.into(),
+            address: address.to_string(),
+            api_address: Some(address),
+            state: "alive".into(),
+            incarnation: 0,
+            is_council: true,
+            is_leader,
+            labels: BTreeMap::new(),
+        };
+        // The entry node is a follower; another node leads.
+        let members = vec![member("entry", false), member("leader", true)];
+        let entry_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let relayed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reason = "every node that could run it is withheld from new work: entry (not ready)";
+        let app = Router::new()
+            .route(
+                "/v1/health",
+                get(|| async { Json(serde_json::json!({"status":"ok"})) }),
+            )
+            .route(
+                "/v1/cluster/nodes",
+                get(move || {
+                    let members = members.clone();
+                    async move { Json(members) }
+                }),
+            )
+            .route(
+                "/v1/batch/summaries",
+                get({
+                    let entry_reads = entry_reads.clone();
+                    move || async move {
+                        entry_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Json(serde_json::json!({"batches": [
+                            {"kind": "array", "batch_id": 7, "name": "render",
+                             "namespace": "default", "withheld_reason": reason,
+                             "withheld_nodes": [{"node": "entry", "cause": "not_ready"}]},
+                        ]}))
+                    }
+                }),
+            )
+            // Every other path, the relay among them, is refused and noted.
+            .fallback({
+                let relayed = relayed.clone();
+                move |uri: axum::http::Uri| async move {
+                    relayed.lock().unwrap().push(uri.path().to_string());
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        "the node relay does not forward this path",
+                    )
+                }
+            });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let inputs = collect(&BunClient::new(&format!("http://{address}")), None)
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+        let relayed_summaries: Vec<String> = relayed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/v1/batch/summaries"))
+            .cloned()
+            .collect();
+        assert!(
+            relayed_summaries.is_empty(),
+            "the run list went through the relay: {relayed_summaries:?}"
+        );
+        assert_eq!(
+            entry_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the run list is read from the entry node once"
+        );
+        let waits = inputs
+            .cluster
+            .job_waits
+            .value()
+            .unwrap_or_else(|| panic!("job runs unknown: {:?}", inputs.cluster.job_waits));
+        assert_eq!(
+            waits.iter().map(|wait| wait.batch_id).collect::<Vec<_>>(),
+            vec![7]
+        );
+    }
+
     #[test]
     fn copies_of_one_injection_are_one_fault() {
         let copy = |node: &str, id: u64, injection: Option<u64>| {
@@ -1825,6 +2139,8 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             }]),
             version: Err("unused".into()),
             council: Err("unused".into()),
@@ -2021,6 +2337,7 @@ mod tests {
             binary_sha256: Some("aaaa".into()),
             os_version: None,
             os_update: Default::default(),
+            runc_version: Some("runc version 1.3.4".into()),
             platform: None,
             compatibility: None,
             node: None,
@@ -2050,6 +2367,7 @@ mod tests {
         assert_eq!(value.len(), 1);
         assert_eq!(value[0].node_id, "node-1");
         assert_eq!(value[0].commit.as_deref(), Some("3fcb1fd"));
+        assert_eq!(value[0].runc_version.as_deref(), Some("runc version 1.3.4"));
         assert!(reason.contains("node node-2"), "{reason}");
     }
 

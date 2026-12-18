@@ -129,6 +129,11 @@ impl InstallTickets {
 /// The record's file name, in the served directory.
 pub const RECORD_FILE: &str = "netboot-installed.json";
 
+/// How long a `--reinstall` run's install holds a machine back from the
+/// next `--reinstall` run: a run restarted within this long gives the
+/// machine exit, unless it's told `--reinstall-again` (#2885).
+pub const REINSTALL_HOLD: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// What a machine said about itself when it asked for its boot script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BootClient {
@@ -215,8 +220,28 @@ pub struct InstalledMachine {
     /// iPXE's architecture name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
-    /// When it fetched the installer, in seconds since the Unix epoch.
+    /// When it first installed from here, in seconds since the Unix epoch.
     pub installed_at: u64,
+    /// When a `--reinstall` run last installed it, in seconds since the
+    /// Unix epoch; `None` if none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinstalled_at: Option<u64>,
+}
+
+impl InstalledMachine {
+    /// True if this entry is `client`: the same MAC or the same UUID.
+    fn is(&self, client: &BootClient) -> bool {
+        let mac = client.mac.map(|m| m.to_string());
+        (mac.is_some() && self.mac == mac) || (client.uuid.is_some() && self.uuid == client.uuid)
+    }
+
+    /// The MAC, or the UUID when it sent no MAC, for a line of output.
+    pub fn name(&self) -> &str {
+        self.mac
+            .as_deref()
+            .or(self.uuid.as_deref())
+            .unwrap_or("a machine with no MAC or UUID")
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -261,11 +286,24 @@ impl InstalledRecord {
 
     /// True if a machine with this MAC or this UUID installed already.
     pub fn contains(&self, client: &BootClient) -> bool {
-        let mac = client.mac.map(|m| m.to_string());
-        self.machines.iter().any(|machine| {
-            (mac.is_some() && machine.mac == mac)
-                || (client.uuid.is_some() && machine.uuid == client.uuid)
-        })
+        self.machines.iter().any(|machine| machine.is(client))
+    }
+
+    /// When a `--reinstall` run last installed `client`, if one has.
+    pub fn reinstalled_at(&self, client: &BootClient) -> Option<u64> {
+        self.machines
+            .iter()
+            .filter(|machine| machine.is(client))
+            .filter_map(|machine| machine.reinstalled_at)
+            .max()
+    }
+
+    /// The machines a `--reinstall` run installed at or after `since`.
+    pub fn reinstalled_since(&self, since: u64) -> Vec<&InstalledMachine> {
+        self.machines
+            .iter()
+            .filter(|machine| machine.reinstalled_at.is_some_and(|at| at >= since))
+            .collect()
     }
 
     /// Remember `client` and save the file. Returns false (and writes
@@ -279,21 +317,52 @@ impl InstalledRecord {
             uuid: client.uuid.clone(),
             arch: client.arch.map(|a| a.ipxe_name().to_string()),
             installed_at: now,
+            reinstalled_at: None,
         });
         self.save()?;
         Ok(true)
+    }
+
+    /// Remember that a `--reinstall` run installed `client` at `now`, and
+    /// save the file, so the next `--reinstall` run holds it back. Returns
+    /// true if the machine is new to the record, and false (writing
+    /// nothing) when it says nothing to identify it.
+    pub fn remember_reinstall(
+        &mut self,
+        client: &BootClient,
+        now: u64,
+    ) -> Result<bool, NetbootError> {
+        if client.mac.is_none() && client.uuid.is_none() {
+            return Ok(false);
+        }
+        let mut known = false;
+        for machine in self
+            .machines
+            .iter_mut()
+            .filter(|machine| machine.is(client))
+        {
+            machine.reinstalled_at = Some(now);
+            known = true;
+        }
+        if !known {
+            self.machines.push(InstalledMachine {
+                mac: client.mac.map(|m| m.to_string()),
+                uuid: client.uuid.clone(),
+                arch: client.arch.map(|a| a.ipxe_name().to_string()),
+                installed_at: now,
+                reinstalled_at: Some(now),
+            });
+        }
+        self.save()?;
+        Ok(!known)
     }
 
     /// Forget every machine with `client`'s MAC or UUID and save the file:
     /// a machine whose disk wasn't wiped didn't install. Returns false (and
     /// writes nothing) when there was nothing to forget.
     pub fn forget(&mut self, client: &BootClient) -> Result<bool, NetbootError> {
-        let mac = client.mac.map(|m| m.to_string());
         let before = self.machines.len();
-        self.machines.retain(|machine| {
-            !((mac.is_some() && machine.mac == mac)
-                || (client.uuid.is_some() && machine.uuid == client.uuid))
-        });
+        self.machines.retain(|machine| !machine.is(client));
         if self.machines.len() == before {
             return Ok(false);
         }
@@ -329,16 +398,40 @@ pub enum BootDecision {
     NotAllowed,
     /// The operator kept its disk this session: boot whatever comes next.
     Declined,
+    /// An earlier `--reinstall` run installed it at `at` (seconds since the
+    /// Unix epoch), within [`REINSTALL_HOLD`]: boot from its disk.
+    ReinstalledRecently {
+        /// When that run installed it.
+        at: u64,
+    },
+}
+
+/// What the record means for a machine in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reinstall {
+    /// No `--reinstall`, or the machine installed in this run already: a
+    /// machine in the record gets exit.
+    Off,
+    /// `--reinstall`: install again, except on a machine an earlier
+    /// `--reinstall` run installed within [`REINSTALL_HOLD`] of `now`
+    /// (seconds since the Unix epoch).
+    HoldRecent {
+        /// The time now.
+        now: u64,
+    },
+    /// `--reinstall --reinstall-again`: install again whatever the record
+    /// says.
+    All,
 }
 
 /// Decide what `client` gets, given the record, the `--mac` allow-list
-/// (empty allows everyone), `--reinstall`, and whether the operator
-/// declined to wipe its disk this session.
+/// (empty allows everyone), what `--reinstall` means for it, and whether
+/// the operator declined to wipe its disk this session.
 pub fn decide(
     client: &BootClient,
     record: &InstalledRecord,
     allowed: &[MacAddress],
-    reinstall: bool,
+    reinstall: Reinstall,
     declined: bool,
 ) -> BootDecision {
     if !allowed.is_empty() && !client.mac.is_some_and(|mac| allowed.contains(&mac)) {
@@ -347,10 +440,16 @@ pub fn decide(
     if declined {
         return BootDecision::Declined;
     }
-    if !reinstall && record.contains(client) {
-        return BootDecision::AlreadyInstalled;
+    match reinstall {
+        Reinstall::Off if record.contains(client) => BootDecision::AlreadyInstalled,
+        Reinstall::HoldRecent { now } => match record.reinstalled_at(client) {
+            Some(at) if now.saturating_sub(at) < REINSTALL_HOLD.as_secs() => {
+                BootDecision::ReinstalledRecently { at }
+            }
+            _ => BootDecision::Install,
+        },
+        Reinstall::Off | Reinstall::All => BootDecision::Install,
     }
-    BootDecision::Install
 }
 
 /// The `boot.ipxe` served over TFTP: hand over to HTTP, saying who's asking.
@@ -511,7 +610,7 @@ mod tests {
         let mut record = empty_record(dir.path());
         let machine = client(Some(MAC), Some(UUID));
         assert_eq!(
-            decide(&machine, &record, &[], false, false),
+            decide(&machine, &record, &[], Reinstall::Off, false),
             BootDecision::Install
         );
         assert!(record.remember(&machine, 1_790_000_000).unwrap());
@@ -524,13 +623,13 @@ mod tests {
         let same_uuid = client(Some("52:54:00:00:00:01"), Some(UUID));
         for known in [&machine, &same_mac, &same_uuid] {
             assert_eq!(
-                decide(known, &reread, &[], false, false),
+                decide(known, &reread, &[], Reinstall::Off, false),
                 BootDecision::AlreadyInstalled
             );
         }
         let stranger = client(Some("52:54:00:00:00:02"), None);
         assert_eq!(
-            decide(&stranger, &reread, &[], false, false),
+            decide(&stranger, &reread, &[], Reinstall::Off, false),
             BootDecision::Install
         );
     }
@@ -542,9 +641,114 @@ mod tests {
         let machine = client(Some(MAC), None);
         record.remember(&machine, 1).unwrap();
         assert_eq!(
-            decide(&machine, &record, &[], true, false),
+            decide(&machine, &record, &[], Reinstall::All, false),
             BootDecision::Install
         );
+    }
+
+    const DAY: u64 = 24 * 3600;
+
+    /// A `--reinstall` run writes down when it installed each machine, so
+    /// a run started after it knows (#2885). It keeps the first install's
+    /// time too.
+    #[test]
+    fn a_reinstall_run_records_when_it_installed_a_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = empty_record(dir.path());
+        let machine = client(Some(MAC), Some(UUID));
+        let stranger = client(Some("52:54:00:00:00:02"), None);
+        record.remember(&machine, 1_000).unwrap();
+        assert!(!record.remember_reinstall(&machine, 5_000).unwrap());
+        assert!(record.remember_reinstall(&stranger, 6_000).unwrap());
+        assert!(
+            !record
+                .remember_reinstall(&BootClient::default(), 7_000)
+                .unwrap()
+        );
+
+        let reread = empty_record(dir.path());
+        assert_eq!(reread.machines().len(), 2);
+        assert_eq!(reread.machines()[0].installed_at, 1_000);
+        assert_eq!(reread.machines()[0].reinstalled_at, Some(5_000));
+        assert_eq!(reread.machines()[1].installed_at, 6_000);
+        assert_eq!(reread.machines()[1].reinstalled_at, Some(6_000));
+    }
+
+    /// A restarted `--reinstall --wipe` run once wiped a claimed node a
+    /// run before it had installed (#2885). A machine a `--reinstall` run
+    /// installed within the last day now gets exit, unless the operator
+    /// passes `--reinstall-again`.
+    #[test]
+    fn a_later_reinstall_run_holds_back_a_machine_a_reinstall_run_installed_within_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = empty_record(dir.path());
+        let machine = client(Some(MAC), Some(UUID));
+        let now = 1_790_000_000;
+        record.remember_reinstall(&machine, now - 3600).unwrap();
+        let reread = empty_record(dir.path());
+        for known in [
+            &machine,
+            &client(Some(MAC), None),
+            &client(None, Some(UUID)),
+        ] {
+            assert_eq!(
+                decide(known, &reread, &[], Reinstall::HoldRecent { now }, false),
+                BootDecision::ReinstalledRecently { at: now - 3600 }
+            );
+            assert_eq!(
+                decide(known, &reread, &[], Reinstall::All, false),
+                BootDecision::Install
+            );
+        }
+        let later = now - 3600 + DAY;
+        assert_eq!(
+            decide(
+                &machine,
+                &reread,
+                &[],
+                Reinstall::HoldRecent { now: later },
+                false
+            ),
+            BootDecision::Install,
+            "a day on, --reinstall installs it again"
+        );
+        assert_eq!(
+            reread.reinstalled_since(now - DAY),
+            vec![&reread.machines()[0]]
+        );
+        assert!(reread.reinstalled_since(later - DAY + 1).is_empty());
+    }
+
+    /// Only a `--reinstall` run's install holds a machine back. One that
+    /// installed in a plain run is what a deliberate `--reinstall` is for.
+    #[test]
+    fn a_plain_install_does_not_hold_back_a_reinstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = empty_record(dir.path());
+        let machine = client(Some(MAC), None);
+        let now = 1_790_000_000;
+        record.remember(&machine, now - 60).unwrap();
+        assert_eq!(
+            decide(&machine, &record, &[], Reinstall::HoldRecent { now }, false),
+            BootDecision::Install
+        );
+        assert_eq!(
+            decide(&machine, &record, &[], Reinstall::Off, false),
+            BootDecision::AlreadyInstalled
+        );
+    }
+
+    /// A plain install writes no `reinstalled_at`, and reads back as `None`.
+    #[test]
+    fn a_machine_that_never_reinstalled_has_no_reinstall_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(RECORD_FILE),
+            br#"{"machines":[{"mac":"52:54:00:12:34:56","installed_at":7}]}"#,
+        )
+        .unwrap();
+        let record = empty_record(dir.path());
+        assert_eq!(record.machines()[0].reinstalled_at, None);
     }
 
     #[test]
@@ -553,7 +757,13 @@ mod tests {
         let record = empty_record(dir.path());
         let allowed = [MAC.parse().unwrap()];
         assert_eq!(
-            decide(&client(Some(MAC), None), &record, &allowed, false, false),
+            decide(
+                &client(Some(MAC), None),
+                &record,
+                &allowed,
+                Reinstall::Off,
+                false
+            ),
             BootDecision::Install
         );
         assert_eq!(
@@ -561,13 +771,19 @@ mod tests {
                 &client(Some("52:54:00:00:00:01"), None),
                 &record,
                 &allowed,
-                false,
+                Reinstall::Off,
                 false
             ),
             BootDecision::NotAllowed
         );
         assert_eq!(
-            decide(&client(None, Some(UUID)), &record, &allowed, false, false),
+            decide(
+                &client(None, Some(UUID)),
+                &record,
+                &allowed,
+                Reinstall::Off,
+                false
+            ),
             BootDecision::NotAllowed
         );
     }
@@ -807,12 +1023,12 @@ mod tests {
         let record = empty_record(dir.path());
         let machine = client(Some(MAC), None);
         assert_eq!(
-            decide(&machine, &record, &[], true, true),
+            decide(&machine, &record, &[], Reinstall::All, true),
             BootDecision::Declined
         );
         let allowed = [MAC.parse().unwrap()];
         assert_eq!(
-            decide(&machine, &record, &allowed, false, true),
+            decide(&machine, &record, &allowed, Reinstall::Off, true),
             BootDecision::Declined
         );
     }

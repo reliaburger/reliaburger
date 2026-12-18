@@ -14,7 +14,14 @@
 //! The kernel keeps a zombie's wait status in `/proc/<pid>/stat`, so the
 //! helper reads the command's exit code there, kills runc, and answers with
 //! that code and the output runc had already copied.
+//!
+//! The helper's own log goes when its directory does, so it also leaves a
+//! [`MARKER`] there. The workload's owner sees it as the exec retires and
+//! tells Bun in its answer, and Bun logs a line, so how often a node's runc
+//! misses an exit shows in Bun's log (#2897).
 
+use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long a command may stay a zombie under a live runc before the helper
@@ -155,6 +162,29 @@ impl Watch {
     }
 }
 
+/// The file an exec helper leaves in its directory once it has answered for
+/// a command runc missed.
+const MARKER: &str = "runc-missed-exit";
+
+/// Leave the [`MARKER`] in the helper's `directory`.
+pub(super) fn record(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(directory.join(MARKER))
+        .map(drop)
+}
+
+/// Whether the helper that ran in `directory` answered for a command runc
+/// missed.
+pub(super) fn recorded(directory: &Path) -> bool {
+    directory.join(MARKER).symlink_metadata().is_ok()
+}
+
 /// runc's direct children as procfs shows them now. A child that has gone
 /// since the listing is skipped.
 #[cfg(target_os = "linux")]
@@ -189,6 +219,17 @@ mod tests {
         // Fields 4 to 51 are zeros; only their count matters here.
         let middle = vec!["0"; 51 - 3].join(" ");
         format!("{pid} ({name}) {state} {middle} {wait_status}\n")
+    }
+
+    #[test]
+    fn a_recorded_missed_exit_is_seen_in_the_helpers_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(!recorded(directory.path()));
+        record(directory.path()).unwrap();
+        assert!(recorded(directory.path()));
+        // Recording twice is harmless.
+        record(directory.path()).unwrap();
+        assert!(recorded(directory.path()));
     }
 
     fn zombie(name: &str, wait_status: i32) -> Stat {

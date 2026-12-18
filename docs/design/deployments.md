@@ -49,7 +49,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 When an App's image changes (via `git push` through Lettuce or `relish deploy` via CLI), Reliaburger performs a rolling deployment. The system replaces instances one at a time (or in batches governed by `max_surge`), ensuring that at every step in the process, at least the configured number of healthy replicas are serving traffic. The sequence for each instance is:
 
 1. Start a new instance with the new image version on the target node (using a new dynamically allocated host port).
-2. Wait for the health check to pass within `health_timeout`.
+2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` when the app writes one; else 60 s, or the time its check needs to pass once if that's longer. An app with a `port` and no `[health]` waits its implicit TCP check's whole 300 s window for the port to accept, since it never opted into a check and a slow starter mustn't roll back on every deploy; an app with neither waits 60 s for its process (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
 3. Add the new instance to Wrapper's routing pool and Onion's service map.
 4. Remove the old instance from Wrapper's routing pool and Onion's service map.
 5. Wait for in-flight requests to drain (up to `drain_timeout`).
@@ -913,6 +913,8 @@ pre_stop_timeout = "20s"    # default 30s, 1s to 1h
 
 **Who sends the signal.** Each runtime reads the signal from the spec it holds: `ProcessGrill` signals the process group itself or asks the process owner, which reads its launch spec; runc runs `runc kill <id> <SIGNAL>` from the runtime intent; Apple Container runs `container kill --signal <SIGNAL>`, not `container stop`, which would kill the workload after its own 5 s default and cut every longer `stop_grace` short (#1435). Every runtime's `stop` only signals; Bun waits out the grace and sends the kill. Every graceful stop, including a Bun shutdown, therefore sends the app's signal, and `Grill::stop` keeps its one-argument shape.
 
+**The image's signal (#1309).** An app that sets no `stop_signal` gets its image's `StopSignal` (the Dockerfile's `STOPSIGNAL`), then SIGTERM, as Docker and Kubernetes do. So `StopPolicy::signal` is an `Option`: `None` means the app left it to the image, and `Some(SIGTERM)` means it chose SIGTERM over whatever the image says. Only runc pulls images, and it pulls them after it has published the runtime intent, so the intent's `spec` can't carry the image's signal. `ImageConfig` reads `StopSignal`, `ImageConfig::stop_signal_for` decides whether there's one to record (the app names none, and the image asks for something other than SIGTERM), and `owned_create` records it in the intent as `image_stop_signal` before the container starts. `RuntimeIntent::stop_signal` resolves app, then image, then SIGTERM, and `owned_stop` sends that. Because it's in the intent, an instance adopted after a Bun restart or upgrade still gets its image's signal. The image's value may be a name or a Linux number; one outside `StopSignal::ALL` (systemd's `SIGRTMIN+3`, or `SIGKILL`) is logged at create and the stop sends SIGTERM, rather than refusing an image Docker would run. Apple Container and host workloads don't read it: host workloads have no image, and the Apple adapter is deferred.
+
 **Who runs the sequence.** `bun::agent::stop_runtime_instance` runs the four steps, each with its own bound:
 
 1. `pre_stop` through `Grill::exec`, within `pre_stop_timeout`. A non-zero exit, a refused exec or an overrun is logged and the stop carries on. Dropping the exec future ends the command (the owner closes it; the plain process runtime spawns it with `kill_on_drop`).
@@ -924,7 +926,7 @@ Operator stops and retirements (`app_exit_wait`) read each instance's policy fro
 
 **Validation.** The signal and durations parse into `StopSignal` and `StopDuration`, so an unknown signal, a number, `SIGKILL`, a zero or an over-an-hour duration is a TOML parse error with the field's line. `validate_app` refuses a `pre_stop_timeout` without a `pre_stop`, an empty program, and, on an `exec` or `script` app, a program that isn't an absolute path. Such an app's pre-stop runs on the host, so it joins the app's host binaries for placement (`WorkloadRequirements::host_binaries`) and for the node's `allowed_binaries` check.
 
-**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline is still sized for the default grace; a longer stop overruns it, is retried on the next pass and joins the pending stop.
+**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline (`retirement_deadline`) starts from `retire_timeout`, sized for the node's 10 s grace by `bun::agent::stop_completion_bound`, and adds `bun::agent::app_stop_allowance`: the whole `pre_stop_timeout`, the part of `stop_grace` beyond 10 s, and one stop per sidecar (the node's grace and four confirmation timeouts), since sidecars stop one at a time after their app (#1309). It reads the spec from the assignment's `Applied` fingerprint, which is the serialised `AppSpec`. A `Pending` assignment has no spec, so it keeps the base deadline; a long stop there still overruns, is retried and joins the pending stop. That happens only for an assignment whose deploy never finished or whose instances weren't all running when the node restarted. Bun's own shutdown has a separate cap: 20 s for every stop on the node, inside the units' 30 s `TimeoutStopSec`.
 
 **Kubernetes.** `relish import` maps `terminationGracePeriodSeconds`, `lifecycle.stopSignal` and an exec `lifecycle.preStop` to the three fields and warns about the difference in how the bound works; `relish export` maps them back. `pre_stop_timeout` has no Kubernetes field.
 
@@ -1135,8 +1137,9 @@ functions, one per kind of change:
   active `use` with its own `owner` and `namespace` as parameters and the
   apply endpoint expands it. The 0.2.4 exit test runs it on three nodes
   (`tests/cluster_failover.rs`), failing over when the node under the active
-  member is killed, with Postgres replaced by a `sleep` stand-in because the
-  fixture runs host processes.
+  member is killed, with Postgres replaced by a stand-in (Python's HTTP
+  server on the app's port, so it passes the implicit readiness check)
+  because the fixture runs host processes.
 
 ---
 
@@ -1324,7 +1327,7 @@ health_timeout = "60s"
 | `strategy` | `"rolling"` or `"blue-green"` | `"rolling"` | Deploy strategy |
 | `max_surge` | integer | `1` | Maximum extra instances during rolling update. Higher values trade resources for speed. An app with a managed volume always rolls with `max_surge = 0` (and `max_unavailable` at least 1, blue-green included), since old and new instances would share the volume. So does a host app (`exec` or `script`) with a `port`, since it listens on that port on the node itself and a replacement beside the old instance couldn't bind it (#2599). |
 | `drain_timeout` | duration string | `"30s"` | How long to wait for in-flight connections to complete before force-stopping |
-| `health_timeout` | duration string | `"60s"` | How long to wait for a new instance's health check endpoint to return success |
+| `health_timeout` | duration string | the app's `startup_timeout` (`"60s"` with no check) | How long to wait for a new instance to become ready |
 | `auto_rollback` | boolean | `true` | `true`: actively revert all upgraded instances on failure. `false`: halt and leave the mixed old/new state for the operator to decide. |
 | `autoscale.metric` | `"cpu"` or `"memory"` | (none) | Metric to scale on. Autoscaling is disabled if this section is absent. Any other value fails validation; `"memory"` also requires a `memory` request. |
 | `autoscale.target` | string (`"70%"` or `"0.7"`) | (required if autoscale set) | Target utilisation of the per-replica request (of one core for CPU with no request) |

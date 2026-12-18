@@ -11,7 +11,7 @@
   },
   "description": "Read-only Reliaburger cluster diagnosis: the relish agent commands as MCP tools.",
   "display_name": "Reliaburger relish",
-  "documentation": "https://github.com/reliaburger/reliaburger/blob/v0.3.6/docs/manual/16_working-with-an-ai-agent.md",
+  "documentation": "https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/16_working-with-an-ai-agent.md",
   "homepage": "https://reliaburger.com/agents",
   "keywords": [
     "reliaburger",
@@ -45,7 +45,7 @@
   "support": "https://github.com/reliaburger/reliaburger/issues",
   "tools": [
     {
-      "description": "How to use relish as an agent: the manual chapter, as Markdown sections",
+      "description": "How to use relish as an agent: the guide's core, with an index of the sections to fetch",
       "name": "guide"
     },
     {
@@ -101,6 +101,10 @@
       "name": "timeline"
     },
     {
+      "description": "Every active fault you may see, on every node, soonest to expire first",
+      "name": "fault_list"
+    },
+    {
       "description": "Draft a redacted bug report for a human to post. Never posts",
       "name": "report"
     }
@@ -122,5 +126,5 @@
       "type": "string"
     }
   },
-  "version": "0.3.6"
+  "version": "0.4.0"
 }

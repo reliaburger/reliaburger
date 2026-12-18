@@ -275,6 +275,54 @@ feature_fixture_cycle() { echo "left $(feature_time_left) wait $(feature_wait 30
         self.assertEqual(log, "0 0\n")
 
 
+class NodeExec(unittest.TestCase):
+    """Evidence that names a node reads that node's own instance (#2682).
+    `relish exec` sent to a node runs there when the node has an instance,
+    and otherwise falls back to another node's without failing, so a file
+    named for node 2 could hold node 1's certificate."""
+
+    bodies = shell_functions("qualify-sustained.sh")
+
+    def run_node_exec(self, call, answer='{"output": "cert\\n", "exit_code": 0}', curl_status=0):
+        """Run the harness's node_exec with curl stood in for; return the
+        shell's result, curl's arguments and the body it was sent."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = f"""set -euo pipefail
+evidence={root}; ca=/ca.pem; api_port=9200; vm=(none rb-a-1 rb-a-2 rb-a-3)
+curl() {{ echo "$*" > {root}/curl.args; cat > {root}/curl.body; echo '{answer}'; return {curl_status}; }}
+{define(self.bodies, "node_exec")}
+{call}
+"""
+            result = bash(script)
+            arguments = (root / "curl.args").read_text().strip() if (root / "curl.args").exists() else ""
+            body = (root / "curl.body").read_text() if (root / "curl.body").exists() else ""
+            return result, arguments, body
+
+    def test_node_exec_runs_the_command_through_the_named_nodes_own_api(self):
+        result, arguments, body = self.run_node_exec("node_exec 2 soak-identity default 'cat /x/cert.pem'")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "cert\n")
+        self.assertIn("--connect-to rb-a-2:9117:127.0.0.1:9201 ", arguments)
+        self.assertIn("--cacert /ca.pem", arguments)
+        self.assertTrue(arguments.endswith("https://rb-a-2:9117/v1/exec/soak-identity/default"), arguments)
+        self.assertEqual(json.loads(body), {"command": ["/bin/sh", "-c", "cat /x/cert.pem"]})
+
+    def test_node_exec_fails_when_the_command_or_the_request_does(self):
+        result, _, _ = self.run_node_exec("node_exec 1 a default true", answer='{"output": "no\\n", "exit_code": 1}')
+        self.assertNotEqual(result.returncode, 0)
+        # A node with no instance of the app answers 404, which curl -f fails.
+        result, _, _ = self.run_node_exec("node_exec 1 a default true", answer="", curl_status=22)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_no_per_node_read_goes_through_relish_exec(self):
+        scripts = [RELEASE / "qualify-sustained.sh", *sorted((RELEASE / "sustained" / "features").glob("*.sh"))]
+        for script in scripts:
+            for number, line in enumerate(script.read_text().splitlines(), 1):
+                self.assertNotRegex(line, r'rel_on "\$\{?node\}?" exec',
+                                    f"{script.name}:{number} reads one node's instance through relish exec")
+
+
 def probation_checks(directory, *names):
     """A soak_features directory in DIRECTORY where each of NAMES is on probation."""
     checks = Path(directory) / "checks"
@@ -612,7 +660,7 @@ class FeatureWant(unittest.TestCase):
             log.touch()
             clock = Path(directory) / "clock"
             clock.write_text("1000\n")
-            instances = [dict(app_name=app, state="running", node="n") for app, count in running.items()
+            instances = [dict(app_name=app, state="ready", node="n") for app, count in running.items()
                          for _ in range(count)]
             (Path(directory) / "instances.json").write_text(json.dumps(instances))
             names = " ".join(features)

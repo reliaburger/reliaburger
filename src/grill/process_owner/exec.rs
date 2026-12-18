@@ -330,16 +330,20 @@ impl Execution {
             }
         }
         self.retired = true;
+        // A gate whose `exec` failed means the command never ran: the exit
+        // code below is the gate's, and the caller must hear why (#2830).
+        let start_failure = record.gate.as_ref().and_then(GateReport::start_failure);
         if self.streamed {
             // The output went straight to the caller; only the exit is
             // left to say. No code means a signal killed the command.
-            let response = match record.phase {
+            let mut response = match record.phase {
                 OwnerPhase::Retired { exit_code } => serde_json::json!({"exit_code": exit_code}),
                 _ => serde_json::json!({"error": "exec command was interrupted"}),
             };
-            return self.queue_reply(response);
+            with_start_failure(&mut response, start_failure)?;
+            return self.queue_reply(with_missed_exit(response, &self.directory));
         }
-        let response = match match record.phase {
+        let mut response = match match record.phase {
             OwnerPhase::Retired {
                 exit_code: Some(exit_code),
             } => self.read_output().map(|output| (output, exit_code)),
@@ -350,7 +354,8 @@ impl Execution {
             }
             Err(error) => serde_json::json!({"error": error.to_string()}),
         };
-        self.queue_reply(response)
+        with_start_failure(&mut response, start_failure)?;
+        self.queue_reply(with_missed_exit(response, &self.directory))
     }
 
     fn poll(&mut self, parent_stopped: bool) -> io::Result<bool> {
@@ -401,6 +406,35 @@ impl Drop for Execution {
     fn drop(&mut self) {
         let _ = self.cancel();
     }
+}
+
+/// Add `start_failure` to an answer that carries an exit code, when the
+/// command never started. An error answer stays as it is.
+fn with_start_failure(
+    response: &mut serde_json::Value,
+    start_failure: Option<crate::grill::StartFailure>,
+) -> io::Result<()> {
+    if let (Some(failure), Some(answer)) = (start_failure, response.as_object_mut())
+        && answer.contains_key("exit_code")
+    {
+        answer.insert("start_failure".to_string(), serde_json::to_value(failure)?);
+    }
+    Ok(())
+}
+
+/// The key an exec's answer carries, `true`, when runc missed its command's
+/// exit and the helper answered for it (#2881), so Bun can log it (#2897).
+pub(crate) const RUNC_MISSED_EXIT: &str = "runc_missed_exit";
+
+/// Mark `response` when the helper that ran in `directory` answered for a
+/// command runc missed.
+fn with_missed_exit(mut response: serde_json::Value, directory: &Path) -> serde_json::Value {
+    if super::missed_exit::recorded(directory)
+        && let Some(object) = response.as_object_mut()
+    {
+        object.insert(RUNC_MISSED_EXIT.to_string(), serde_json::Value::Bool(true));
+    }
+    response
 }
 
 /// Join an exec's stdout and stderr into the text its caller gets: stdout,
@@ -693,6 +727,22 @@ pub(super) fn child_processes(pid: u32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2897: an exec whose helper answered for a command runc missed says
+    /// so in its answer, for Bun to log; any other exec's answer is as it
+    /// was.
+    #[test]
+    fn an_answer_says_when_runc_missed_the_commands_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let answer = serde_json::json!({"output": "PONG\n", "exit_code": 0});
+        assert_eq!(with_missed_exit(answer.clone(), directory.path()), answer);
+
+        super::super::missed_exit::record(directory.path()).unwrap();
+        let marked = with_missed_exit(answer, directory.path());
+        assert_eq!(marked[RUNC_MISSED_EXIT], true);
+        assert_eq!(marked["exit_code"], 0);
+        assert_eq!(marked["output"], "PONG\n");
+    }
 
     /// A helper directory under `parent` holding `record`, as `launch`
     /// leaves one.

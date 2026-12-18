@@ -225,6 +225,16 @@ rel() {{
         self.assertIn("--verdict ok --detail no new instance on rb-a-2", effect)
         self.assertIn("elsewhere 1", effect)
 
+    def test_a_hold_that_has_already_run_out_still_watches_once(self):
+        # The hold ends at a whole second after the injection, so a clock tick between the two
+        # once ended it before the first watch: "no listing" (flaked in make ci). Hold 0 always did.
+        after = LISTING + [dict(id="frontend-9", app_name="frontend", node="rb-a-1", state="running")]
+        log, result, _ = self.run_slot("smoker_index=2\nslot_smoker", hold=0, listing_after=after)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        effect = next(line for line in log if line.startswith("event --phase effect:smoker-node-drain"))
+        self.assertIn("--verdict ok --detail no new instance on rb-a-2", effect)
+        self.assertNotIn("no listing", effect)
+
     def test_a_refused_injection_is_recorded_and_nothing_is_cleared(self):
         log, result, _ = self.run_slot("smoker_index=3\nslot_smoker", rel_answers=dict(inject="refused"))
         self.assertEqual(result.returncode, 0, result.stderr)

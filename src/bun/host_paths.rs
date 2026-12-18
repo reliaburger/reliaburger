@@ -10,8 +10,12 @@
 //! even when a listed prefix contains them.
 //!
 //! The check resolves symlinks, and the node then mounts the resolved path
-//! the check approved ([`ApprovedHostPath`]), not the path as written. A
-//! symlink swapped after the check therefore can't redirect the mount (#797).
+//! the check approved ([`ApprovedHostPath`]), not the path as written (#797).
+//! runc mounts it later, so just before each rootful launch the runtime
+//! opens that path without following any symlink and has runc mount what it
+//! opened, through a staging bind mount (`grill::host_mounts`): a symlink
+//! swapped in after the check fails the start instead of redirecting the
+//! mount (#2644).
 
 use std::borrow::Cow;
 use std::collections::HashSet;

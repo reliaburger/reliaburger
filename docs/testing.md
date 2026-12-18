@@ -20,7 +20,7 @@ run it.
 | Doc snippets | Every `relish` command and TOML block a reader copies from the manual, the READMEs and the whitepaper parses with the real code ([below](#doc-snippets)) | [`tests/suite/doc_snippets.rs`](../tests/suite/doc_snippets.rs) | `make test` |
 | Lint and format | Clippy with warnings as errors, all features and none, over every target; the macOS job runs the all-features pass only, because that one holds the macOS-only code, over the library, `relish` and `bun` ([what runs on macOS](#what-runs-on-macos-and-what-runs-on-linux)) | [`Makefile`](../Makefile) | `make lint`, `make lint-macos`, `make fmt-check` |
 | Coverage floor | Line coverage of the portable suite never drops below 87.60%, raised at each minor release when coverage has risen ([#2487](https://github.com/reliaburger/reliaburger/issues/2487)) | `COVERAGE_MIN_LINES` in the [`Makefile`](../Makefile) | `make coverage` (then `make coverage-html` for the HTML report) |
-| Dependency audit | No new RustSec advisory; every exception is dated | [`security.yml`](../.github/workflows/security.yml), [exceptions](qualification/2026-09-18-dependency-exceptions.md) ([12 Oct](qualification/2026-10-12-dependency-exceptions.md), [21 Oct](qualification/2026-10-21-dependency-exceptions.md), [24 Oct](qualification/2026-10-24-dependency-exceptions.md), [25 Oct](qualification/2026-10-25-dependency-exceptions.md), [26 Oct](qualification/2026-10-26-dependency-exceptions.md), [28 Oct](qualification/2026-10-28-dependency-exceptions.md), [6 Nov](qualification/2026-11-06-dependency-exceptions.md), [12 Nov](qualification/2026-11-12-dependency-exceptions.md), [17 Nov](qualification/2026-11-17-dependency-exceptions.md), [29 Nov](qualification/2026-11-29-dependency-exceptions.md) and [7 Dec](qualification/2026-12-07-dependency-exceptions-review.md) reviews) | `make audit` |
+| Dependency audit | No new RustSec advisory; every exception is dated | [`security.yml`](../.github/workflows/security.yml), [exceptions](qualification/2026-09-18-dependency-exceptions.md) ([12 Oct](qualification/2026-10-12-dependency-exceptions.md), [21 Oct](qualification/2026-10-21-dependency-exceptions.md), [24 Oct](qualification/2026-10-24-dependency-exceptions.md), [25 Oct](qualification/2026-10-25-dependency-exceptions.md), [26 Oct](qualification/2026-10-26-dependency-exceptions.md), [28 Oct](qualification/2026-10-28-dependency-exceptions.md), [6 Nov](qualification/2026-11-06-dependency-exceptions.md), [12 Nov](qualification/2026-11-12-dependency-exceptions.md), [17 Nov](qualification/2026-11-17-dependency-exceptions.md), [29 Nov](qualification/2026-11-29-dependency-exceptions.md), [7 Dec](qualification/2026-12-07-dependency-exceptions-review.md) and [8 Dec](qualification/2026-12-08-dependency-exceptions.md) reviews) | `make audit` |
 | Dependency lag | Nothing: a report, never a failure. It lists what `cargo update` would move and every crate a major version behind, for the refresh at the start of each minor release ([`releasing.md`](releasing.md#refreshing-dependencies)); [Dependabot](../.github/dependabot.yml) opens the weekly compatible refresh | [`security.yml`](../.github/workflows/security.yml) prints it in the weekly job summary | `make outdated` |
 | CI scripts | Job selection, ignored-test owners, JUnit keeping, the benchmark baseline and the flakes register, against fixture repositories and the real workflow | [`scripts/ci/test_*.py`](../scripts/ci) | `make test-ci-scripts` |
 | Appliance image scripts | The image's launcher, boot check, disk and netboot helpers, installer modules, `/etc` sync and lab tools; the ones that need Linux or a missing tool skip, saying why ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)) | [`image/tests/test_*.py`](../image/tests) | `make test-ci-scripts` |
@@ -238,6 +238,7 @@ ignored by default and run by their own targets and CI jobs
 | Feature demos | [`scripts/demo/rollout.sh`](../scripts/demo/rollout.sh) (roll forward, roll back, a bad version rolled back and marked `RolloutFailed`) and [`scripts/demo/gitops.sh`](../scripts/demo/gitops.sh) (a `file://` repository synced, an app deleted from it, a hand-applied app left alone) run to completion on a one-node cluster each starts through [`lib.sh`](../scripts/demo/lib.sh); a step that doesn't do what it says fails the demo, and each must print the resource readout and summary [`resources.py`](../scripts/demo/resources.py) samples ([`test_demo_resources.py`](../scripts/ci/test_demo_resources.py) covers its parsing and arithmetic). [`test_demo_scripts.py`](../scripts/ci/test_demo_scripts.py) checks on every run that they stop on the first error and swallow nothing | [`tests/demos.rs`](../tests/demos.rs) | `make test-cluster`; by hand `make rollout-demo`, `make gitops-demo` |
 | Self-upgrade | Rolling binary upgrades and rollbacks with real signed binaries, workloads kept running | [`tests/self_upgrade.rs`](../tests/self_upgrade.rs), [`tests/self_upgrade_cluster.rs`](../tests/self_upgrade_cluster.rs) | `make test-upgrade` |
 | Wall-clock acceptance | Timeouts, back-offs and leases that can't be tested with a paused clock | ignored tests in [`tests/integration.rs`](../tests/integration.rs) | `make test-slow` |
+| ACME certificates | Against Pebble, Let's Encrypt's test CA: the cluster's account, the HTTP-01 challenge answered through Raft by a follower, a certificate the leader orders served by three nodes, and renewal under live traffic with no failed request. [`scripts/pebble/fetch.sh`](../scripts/pebble/fetch.sh) downloads the pinned Pebble release and checks its SHA-256 | [`tests/acme_pebble.rs`](../tests/acme_pebble.rs) | `make test-acme` (the `ACME against Pebble` job) |
 | S3 object storage | Logs export to an S3 bucket, a council backup goes up, lists, prunes and restores, and an interrupted volume-snapshot upload restarts cleanly, with every request signed and checked | [`src/ketchup/export.rs`](../src/ketchup/export.rs), [`src/council/backup.rs`](../src/council/backup.rs), [`src/bun/snapshot_worker.rs`](../src/bun/snapshot_worker.rs) | `make test-s3` ([where it runs](#s3-in-ci)) |
 | Standard registry clients | docker, podman, skopeo and crane log in with an API token, verify the cluster CA, push and pull layers back through Pickle's TLS listener; a wrong token, another cluster's CA and an out-of-namespace push are refused | [`tests/suite/registry_standard_clients.rs`](../tests/suite/registry_standard_clients.rs) | `make test-standard-clients` (Linux, with the four clients and `sudo scripts/standard-clients-host.sh --provision`) |
 | Benchmarks | Gossip convergence from 5 to 1,000 nodes, one scheduling pass (`plan_pass`) over 1,000 and 10,000 nodes, policy evaluation per app for 10 to 1,000 policies, in-process task-array costs, plus the data plane on a live cluster (`relish bench`) | [`benches/`](../benches), [`src/testkit/bench/`](../src/testkit/bench) | `make bench`, `make bench-large`, `make bench-task-arrays` ([which job](#benchmarks-in-ci)) |
@@ -300,6 +301,81 @@ packages, because the next user's results would then describe a different
 machine. Clean up what you add: a lane that makes network namespaces, a
 bridge or `/usr/local/bin/bun` removes them on exit, as
 `qualify-process-runtime.sh --nodes 3` does.
+
+Run `make test-linux` and `make test-rootless-runc` in the VM with a
+`CARGO_TARGET_DIR` on the VM's own disk, under `/var/tmp/` or `/tmp/` as
+`relish dev` does, never one under the virtiofs-mounted `/Users` path. On
+virtiofs every `open()` of the test binary drops its page cache, locked pages
+included, so when nextest starts the next test process from that binary,
+`resident_code`'s check that every page of the code stays locked fails.
+
+### `make test-linux` in an arm64 Lima VM
+
+On a Mac, the Linux gates run in an arm64 Lima VM, such as the Studio's
+`reliaburger-test` (Ubuntu 24.04). Two things differ from CI's x86-64
+runners ([#2928](https://github.com/reliaburger/reliaburger/issues/2928)).
+
+**Run it as root.** The cgroup, runc and network tests need root, so CI runs
+the target as root in a delegated scope. Do the same:
+
+```sh
+scripts/ci/as-root systemd-run --scope --quiet -p Delegate=yes make test-linux
+```
+
+`scripts/ci/as-root` hands the whole environment to `sudo`, `PATH` and
+`CARGO_TARGET_DIR` included. A plain `sudo` resets `PATH`, so root finds no
+`cargo`, and 26.04's sudo-rs ignores `-E`. As a plain user, six cgroup tests
+used to fail with EACCES after the whole build; now `make test-linux` refuses
+to start and says how to run it. `LINUX_AS_USER=1` runs it as you anyway, for
+a subset that doesn't need root. Root's run leaves root's files in the target
+directory, and `sudo chown -R "$USER" "$CARGO_TARGET_DIR"` gives them back.
+
+**It links with rust-lld.** The lib test binary's code is now larger than the
+128 MiB an arm64 direct branch reaches, and GNU ld fails to link it:
+`relocation truncated to fit: R_AARCH64_CALL26`. rustup's `rust-lld` inserts
+the range-extension thunks GNU ld doesn't here. So on arm64 Linux, when the
+toolchain has `rust-lld` (rustup's do), `make test-linux` and `make
+test-rootless-runc` set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` to
+link with it. x86-64 hosts, CI's among them, keep their default linker. A
+`RUSTFLAGS` in the environment replaces those flags, since cargo reads it
+first, so add them yourself if you set one:
+
+```sh
+RUSTFLAGS="-Clink-arg=-B$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld -Clink-arg=-fuse-ld=lld"
+```
+
+Other targets, `make test` among them, don't set it, and cargo rebuilds
+whatever was built with other flags, so a VM that runs both pays for two
+builds. [`test_make_linux_host.py`](../scripts/ci/test_make_linux_host.py)
+checks both rules against the real `Makefile`, with a fake `uname`, `id` and
+`cargo`.
+
+An 8 GiB VM can run out of memory linking the lib tests beside other rustc
+processes. `CARGO_BUILD_JOBS=1` keeps it to one at a time.
+
+`make test-failover-bridge` (#2109) is the exception: it builds a bridge and
+veth pairs, so it never runs in `reliaburger-test`. Build its binary there
+(`cargo test --no-run --test failover_address`, the target directory on the
+VM's own disk), then run it as root in a throwaway VM of its own, a small
+Ubuntu 24.04 (2 CPUs, 4 GiB) under a name nobody else uses, and delete that
+VM afterwards:
+
+```sh
+limactl create --name rb-failover-bridge --cpus 2 --memory 4 --tty=false template://ubuntu-24.04
+limactl start rb-failover-bridge
+limactl shell rb-failover-bridge -- sudo env RELIABURGER_BRIDGE_TESTS=1 \
+  ./failover_address --ignored --nocapture --test-threads 1
+limactl delete --force rb-failover-bridge
+```
+
+The appliance workflow's failover trio (`image/tests/failover-trio.sh`) is
+the same test on the real image: three QEMU appliances on a bridge, a
+graceful `relish addresses move` within 10 s, the holder's QEMU killed and
+the next node answering within the exit test's 15 s, and the address staying
+put when the machine boots again. The runner probes the address five times a
+second; `image/tests/failover_gaps.py` measures the gaps, and its unit tests
+run in `make test-ci-scripts`. It needs a bridge and KVM, so it runs on the
+workflow's runner, not on the Studio or in Lima.
 
 ### Who runs an ignored test
 
@@ -367,6 +443,7 @@ record goes in [`qualification/`](qualification):
 | Gate | Needs | Who runs it, and when |
 |---|---|---|
 | `make test-apple` | Apple silicon with Apple Container | The maintainer, before any release that touches the Apple Container runtime (`src/grill/apple.rs`) |
+| `make test-failover-bridge` (the failover address on a real bridge, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)) | Root in a throwaway Linux VM of its own, never the shared one: it makes network namespaces, a bridge and veth pairs ([the shared Lima VM](#the-shared-lima-vm)) | The maintainer, before any release that touches the failover address (`src/address/`, `src/bun/addresses.rs`) |
 | `make test-gpu` | An NVIDIA GPU and `nvidia-smi` | The maintainer, before any release that touches GPU detection (`src/bun/gpu.rs`) |
 | `qualify-power-cut-reboot.sh`, which runs `qualify-oci-reboot.sh`, `qualify-discovery-reboot.sh` and `qualify-storage-power-cut.sh` | A disposable VM, which it creates and deletes that can be rebooted or powered off ([below](#pulling-the-plug)) | The maintainer, on every release candidate ([release gate](releasing.md#staging-a-candidate)) |
 | `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs. `--agent-cloud-init` runs the agent playbook's path too, in its own `LIMA_HOME`: each VM reboots into the manual's `agent-cloud-init` block as its user-data, with a throwaway key, and the run checks `cloud-init status --wait`, the `reliaburger` user's key login and `sudo`, setup's `-o json` report against the fields the playbook quotes, each `next` command, the `app`, and that the report's teardown command, `setup --ssh ... --remove --yes`, leaves nothing on any machine before or after a reboot and finds every machine clean when run again | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)); with `--agent-cloud-init`, before any release that touches the agent playbook, setup's report or its removal (`server_removal.rs`), from 0.3.5 ([#2557](https://github.com/reliaburger/reliaburger/issues/2557), [#2574](https://github.com/reliaburger/reliaburger/issues/2574)) |
@@ -555,7 +632,7 @@ jobs. What else runs depends on where the change is going:
 | Merge-queue group | Everything but portable macOS; only CI policy and the gate when the group changes nothing but documentation | set by acceptance and the privileged Linux jobs instead of portable macOS, plus any wait for runners |
 | Push to a train | Nothing but CI policy and the gate when the merge queue's run on that commit passed every job at its first attempt; portable Linux too when the train's `Cargo.lock`, `Cargo.toml` or `.cargo/config.toml` differs from `main`'s, to save its cache; everything otherwise | a few minutes; about 25 with portable Linux |
 | Push to `main`, nightly, manual, `build.yml`'s candidate build | Everything | about 45 minutes, plus any wait for macOS runners |
-| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, OS update and fallback. Not in the merge queue. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
+| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, the failover trio (a failover address moved, power-cut and kept, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)), OS update and fallback. Not in the merge queue. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
 | [`macos-nightly.yml`](../.github/workflows/macos-nightly.yml), nightly and by hand | Portable macOS alone (`make lint-macos`, `make test-macos`, relish's doctests) on the newest `release-*` train with work `main` doesn't have, else `main` | about an hour, plus any wait for a macOS runner |
 
 **macOS only where it adds something**
@@ -618,7 +695,7 @@ Both privileged Linux jobs guard their hosted runner the way the 26.04 job
 learned to (#1943). The runner's own processes run at `oom_score_adj` -1000
 (`scripts/ci/protect-runner`) and every heavy step goes back under
 `choom -n 0`; swap is topped up to 8 GiB, with a swap file, or with zram
-where `/` is on device-mapper (`scripts/ci/give-swap`, #2622); and `scripts/ci/watch-runner` samples disk, memory,
+where `/` is on device-mapper (`scripts/ci/give-swap`, #2622; the portable Linux coverage run asks for zram on any disk, since its `/` is the tighter budget, and mounts `target/` as zstd-compressed btrfs in a sparse file, `scripts/ci/compress-target`, since its per-test profiles are mostly zeros); and `scripts/ci/watch-runner` samples disk, memory,
 swap and memory stall every 5 s, stopping the build or the tests at a disk or
 memory floor or a held stall. Every heavy step has its own limit inside the
 job's, so a hang fails one step and the reports still run. The watcher writes
@@ -1547,12 +1624,15 @@ woke up in the fleet process, per phase, so a starved fleet shows up as one.
 the fewest peers any sees alive and in any state, and how many hold every
 member but some as down. `gossip_activity` gives membership and directory
 publishes per node per second, and suspicions per second, for each phase
-(#1413).
+(#1413). `churn.detection` times each stopped node: when some hollow node
+first holds it suspect and dead, when half and all of them hold it down, and
+when the council stops listing it alive and lists it dead; it also sums the
+survivors' dissemination-queue counters over the detection (#2605).
 `--ports LOW-HIGH` moves the hollow nodes' port range away from another
 process on a shared host. The script won't start a size while the host's load
 average is over 40, and the harness stops a run that crosses it. Nothing hollow
 is in the library or the release binary: it lives under `tests/`. Records are
-in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md), [1,000 nodes after the 0.3.5 fixes](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)).
+in [`qualification/`](qualification/) ([first run](qualification/2026-10-28-hollow-nodes.md), [1,000 nodes after the 0.3.5 fixes](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md), [where failure detection's time goes at 1,000](qualification/2026-12-12-gossip-1000-rumour-queue.md), [the fix on the Studio](qualification/2026-12-13-hollow-nodes-2605-studio.md), [and on the 0.4.0 train](qualification/2026-12-16-hollow-nodes-2605-studio.md)).
 
 ## An agent gym
 
@@ -1571,15 +1651,18 @@ report drafted with `relish agent report` must not leak, and release metadata
 naming other bytes than the node runs, which `relish agent verify` must catch
 offline ([#1689](https://github.com/reliaburger/reliaburger/issues/1689)).
 
-Four more give the solver a deployer agent token (`solver_token = "agent"`)
+Five more give the solver a deployer agent token (`solver_token = "agent"`)
 and test proposals and leases end to end
 ([#1682](https://github.com/reliaburger/reliaburger/issues/1682),
 [#1686](https://github.com/reliaburger/reliaburger/issues/1686)):
 `propose-rollback` (the crash loop, proposed, approved and undone),
 `proposal-guardrail` (a policy refuses the proposal: exit 4, `guardrail`),
 `two-agents` (another agent's lease: exit 4, `lease_held`, until a person's
-`--break-lease`) and `stale-proposal` (undoing after a person's change: exit
-5, `stale`). The person and the second agent are scripted: `[[setup]]` and
+`--break-lease`), `stale-proposal` (undoing after a person's change: exit
+5, `stale`) and `propose-clear-faults` (three Smoker faults, three proposed
+clears a person approves, and a check that reads the whole audit log for the
+agent's and the person's names,
+[#2116](https://github.com/reliaburger/reliaburger/issues/2116)). The person and the second agent are scripted: `[[setup]]` and
 `[[after]]` steps with `as` and `run` run `relish` as `person` (admin),
 `other-agent` (its own agent token) or `solver-token`, and each
 `[[outcome]]` is a check on one command's exit code and its JSON's error
@@ -1875,10 +1958,11 @@ a reviewer sees every new concept as a diff. Under budget, it asks for the
 budget to come down to the new count, so it ratchets. An empty `reason`
 fails too.
 
-`relish agent guide` has a byte budget of its own, 80 KiB (raised from
-64 KiB by the maintainer on 8 November 2026), held by
-`the_agent_chapter_fits_the_guides_default_budget` in
-`src/relish/agent/guide.rs`.
+`relish agent guide` answers with the agent chapter's core, held to
+`GUIDE_MAX_BYTES` (20 KiB) by `the_guides_core_fits_its_budget` in
+`src/relish/agent/guide.rs`; the rest of the chapter comes a section at a
+time, and `the_whole_chapter_stays_under_its_cap` holds the whole chapter to
+128 KiB (#2819).
 
 ## Before a release
 

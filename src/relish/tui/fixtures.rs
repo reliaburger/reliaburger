@@ -99,7 +99,7 @@ impl TestScenario {
                         id: format!("{name}-{replica}"),
                         app_name: name.clone(),
                         namespace: "default".into(),
-                        state: if degraded { "unhealthy" } else { "running" }.into(),
+                        state: if degraded { "not-ready" } else { "ready" }.into(),
                         restart_count: u32::from(degraded) * 4,
                         host_port: Some(8000 + app_index as u16),
                         exit_code: None,
@@ -111,6 +111,8 @@ impl TestScenario {
                         data_on_node: false,
                         sidecars: Vec::new(),
                         reason: None,
+                        health: None,
+                        runtime_state: None,
                     },
                 });
             }
@@ -163,6 +165,8 @@ impl TestScenario {
                 },
                 total_backends: 2,
                 websocket: true,
+                body_limit: Some(10 * 1024 * 1024),
+                max_request_body: None,
             });
             data.jobs.push(NodeTagged {
                 node: "node-1".into(),
@@ -369,6 +373,7 @@ impl TestScenario {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 }

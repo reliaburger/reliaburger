@@ -88,7 +88,12 @@ who may connect at all.
 
 **Ingress with TLS.** Host-based HTTP and HTTPS routing, with certificates signed
 by the cluster's own ingress CA or files you provide. WebSockets and streaming
-pass through, and connections drain before an instance stops. Each app can
+pass through in both directions, with a per-route idle timeout and body limit
+for model endpoints that think for minutes and take large prompts, and
+connections drain before an instance stops. From 0.4.0 a failover address
+(`[address.NAME]`) keeps one LAN address on exactly one ingress node and moves
+it when that node stops or dies, so a home router's port forward needs no load
+balancer ([manual](manual/03_networking.md#an-address-that-moves)). Each app can
 pick its stop signal, its grace and a pre-stop command, and run sidecars
 that share its network and start before it and stop after it. A Bun restart
 or self-upgrade adopts running sidecars with their app instead of restarting
@@ -350,8 +355,9 @@ Rust listing whose types aren't in the tree carries a sketch label.
   supported.
 - **Ingress certificates don't come from ACME.** Use the cluster CA or supply
   your own files.
-- **No PromQL.** Metrics are read through `relish metrics`, the dashboards and
-  the API.
+- **No PromQL.** Metrics are read through `relish metrics` (rates, latest
+  values, a histogram's mean and percentiles, and latency by request rate
+  with `--by-load`), the dashboards and the API.
 - **`fault bandwidth` is refused** until it's implemented
   ([#366](https://github.com/reliaburger/reliaburger/issues/366)), and `fault
   delay` needs runc containers.
@@ -649,6 +655,7 @@ Notes:
 - Bun keeps Runc bundles and state under `<storage.data>/instances/runc/` and uses the selected `storage.images` directory for its image cache. Explicit Runc selection and automatic detection both follow these node paths, including any storage fallback reported at startup.
 - OCI images are pulled from Docker Hub automatically when the spec's `image` field is set (e.g. `alpine:latest`)
 - Root-mode writable images use one private OverlayFS upper per workload over the shared content-addressed image generation. A restart or Bun adoption reuses that workload's upper; exit and kill unmount it.
+- runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose a fast `runc exec` command's exit ([runc#5208](https://github.com/opencontainers/runc/issues/5208)); Ubuntu 24.04 ships 1.3.4. Bun answers for a missed exit after 2 s and logs it, and `relish wtf` notes such a runc on its `runc` row. Take 1.3.6 or 1.4.2 when your distribution ships them.
 - To run provisioned Linux runtime tests: `sudo make test-linux`
 - OCI protocol tests use a local digest-pinned registry fixture; they need no public registry
 
@@ -673,8 +680,8 @@ relish setup --quickstart --nodes 3
 ```
 
 Relish provisions Linux VMs with runc through Lima, 2 GiB each, or 1 GiB with
-`--profile lite` from 0.3.5 (coarser metrics, about 450 MiB for apps per
-node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
+`--profile lite` from 0.3.5 (coarser metrics, at most 256 open API
+connections from 0.4.0, about 450 MiB for apps per node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
 Native macOS Bun supports
 foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
@@ -1071,6 +1078,10 @@ ownership until captured requests release; an incomplete cleanup can be retried.
 Automatic application restarts refresh DNS and ingress with the replacement's
 confirmed address. Applications with health checks stay out of healthy routing
 until a successful probe; failed backend publication retains cleanup ownership.
+From 0.4.0 a failing health check withdraws an instance from routing at once
+but restarts it only after `restart_after` (60 s) without a return to ready, a
+slow starter gets its `startup_timeout` (300 s) before it's given up, and a
+`tcp` check covers services that don't speak HTTP (#634).
 
 Cluster-signed ingress leaves renew on the first handshake after half their
 validity period. Idle hosts renew when clients return; expired cached leaves
@@ -1151,7 +1162,7 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 (version, usage and allocation per node); both filter with `--unhealthy`.
 
 `relish agent` is the family for LLM agents: every command prints one
-`relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
+`relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
 `version`, `schema`, `context` (the first call: `relish status`'s screen,
 findings with their nodes and a crash loop's first error line, unknowns, the
@@ -1166,7 +1177,9 @@ cluster restarted an instance, placed it or refused a deploy: the rule, the
 evidence and the code; `--placement APP` answers for every replica, placed or
 not), `spec` (an app's declared and running spec, every env value and secret
 redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
-events, the audit log and deploys, also `relish timeline` for people), `source`
+events, the audit log and deploys, also `relish timeline` for people), `fault list`
+(every Smoker fault the token may see, on every node, soonest to expire first,
+so an agent can check a game day left nothing behind), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary
@@ -1211,10 +1224,11 @@ derived from the same definitions, with `--toolsets`, `--no-logs` and
 cluster API aren't tools, and `report` is one only as a draft that writes
 nothing. Its answers are 8 KiB unless a call asks for more,
 up to 128 KiB, so a small local model's window holds them; `--max-bytes`
-changes the default. A budget too small for the whole agent guide gets its
-outline, the contents and the sections to read first, and `relish agent
-guide --section` reads one section, by its id or the name of a command it
-explains (`--section report`). `relish mcp --propose` adds the proposing and lease
+changes the default. `relish agent guide` answers with the guide's core,
+under 20 KiB, ending with an index of its other sections; a budget too small
+for the core gets its outline, the contents and the sections to read first,
+and `relish agent guide --section` reads one section, by its id or the name
+of a command it explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
 `--namespace`. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source
@@ -1233,7 +1247,10 @@ Markdown" and "Open in Claude" buttons for it.
 The chapter ends with the playbook an agent follows to set a cluster up for
 you, on this computer, on machines over SSH or in a cloud, with a cloud-init
 file that readies machines for `relish setup --ssh` and the rule that nothing
-paid is created without your yes. Setup's report names the one command that
+paid is created without your yes. A new machine's SSH host key is trusted
+only once your human agrees to `--accept-new-host-keys`, which records it on
+first contact, still refuses a changed one, and lists every fingerprint in
+setup's report to compare with the machine's console. Setup's report names the one command that
 removes the cluster again: `relish local destroy` on this computer, `relish
 setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
 your agent" tab with the one prompt that sends an agent there. It's the
@@ -1695,7 +1712,7 @@ metrics = {}                              # scrape http://<instance>:8080/metric
 # metrics = { port = 9797, path = "/prom" } # a separate metrics listener
 ```
 
-`port` defaults to the app's `port` and `path` to `/metrics`; an app with neither port is rejected. The metrics port needn't be published: the node scrapes the instance's own address. Samples are labelled `app` (`namespace/app`), `namespace`, `instance` and `node`, plus an `up` gauge per instance (1 when the last scrape succeeded). Read them with `relish metrics <app>` or on the app's dashboard page. The node-level `[metrics] app_scrape_interval_secs` (default 10) sets how often; `[[metrics.scrape_targets]]` still scrapes fixed URLs outside any app. Kubernetes imports fill `metrics` from the pod template's `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path` annotations.
+`port` defaults to the app's `port` and `path` to `/metrics`; an app with neither port is rejected. The metrics port needn't be published: the node scrapes the instance's own address. Samples are labelled `app` (`namespace/app`), `namespace`, `instance` and `node`, plus an `up` gauge per instance (1 when the last scrape succeeded). Read them with `relish metrics <app>` (a histogram shows its mean, its p50, p95 and p99, from its buckets, and the rate it observed at; `--by-load` shows p50 and p99 by request-rate band), in `relish top` (each instance's request rate beside its p50 and p99) or on the app's dashboard page. The node-level `[metrics] app_scrape_interval_secs` (default 10) sets how often; `[[metrics.scrape_targets]]` still scrapes fixed URLs outside any app. Kubernetes imports fill `metrics` from the pod template's `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path` annotations.
 
 ### Jobs
 

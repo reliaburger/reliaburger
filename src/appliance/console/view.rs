@@ -492,7 +492,7 @@ fn workload_lines(state: &ConsoleState, height: usize) -> Vec<Line<'static>> {
     for row in rows.iter().skip(state.scroll).take(room) {
         let instance = &row.instance;
         let style = match instance.state.as_str() {
-            "running" => Style::default(),
+            "ready" | "running" => Style::default(),
             "pending" | "preparing" | "starting" => Style::default().fg(WARNING),
             _ => Style::default().fg(BAD),
         };
@@ -1007,6 +1007,8 @@ mod tests {
             data_on_node: false,
             reason: None,
             sidecars: Vec::new(),
+            health: None,
+            runtime_state: None,
         }
     }
 
@@ -1014,19 +1016,21 @@ mod tests {
         vec![
             TopRow {
                 node: "node-1".into(),
-                instance: instance("web-0", "running", 0),
+                instance: instance("web-0", "ready", 0),
                 cpu_percent: Some(1.5),
                 memory_bytes: Some(48 * 1024 * 1024),
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             },
             TopRow {
                 node: "node-1".into(),
-                instance: instance("worker-1", "unhealthy", 4),
+                instance: instance("worker-1", "not-ready", 4),
                 cpu_percent: Some(92.0),
                 memory_bytes: Some(700 * 1024 * 1024),
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             },
             TopRow {
                 node: "node-1".into(),
@@ -1035,6 +1039,7 @@ mod tests {
                 memory_bytes: None,
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             },
         ]
     }
@@ -1197,14 +1202,15 @@ mod tests {
         for label in ["web-1", "api-0"] {
             rows.push(TopRow {
                 node: "node-1".into(),
-                instance: instance(label, "running", 0),
+                instance: instance(label, "ready", 0),
                 cpu_percent: None,
                 memory_bytes: None,
                 cpu_throttled_percent: None,
                 tasks: None,
+                latency: None,
             });
         }
-        let mut other = instance("web-0", "running", 0);
+        let mut other = instance("web-0", "ready", 0);
         other.id = "team-b__web-0".into();
         other.namespace = "team-b".into();
         rows.push(TopRow {
@@ -1214,6 +1220,7 @@ mod tests {
             memory_bytes: None,
             cpu_throttled_percent: None,
             tasks: None,
+            latency: None,
         });
         rows
     }
