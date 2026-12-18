@@ -3822,8 +3822,9 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         // Long enough that the refused request below lands well inside it,
-        // even on a loaded runner.
-        const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
+        // even on a loaded runner: at 2 s, a busy host's request came after
+        // the deadline had reclaimed the slots (#2955).
+        const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 
         let routing_table = Arc::new(RwLock::new(RoutingTable::new()));
         let shutdown = CancellationToken::new();
@@ -3845,6 +3846,17 @@ mod tests {
             bound.serve().await.ok();
         });
 
+        // The proxy serves a self-signed `localhost` certificate. The client
+        // is built before the stalled sockets start the deadline's clock:
+        // building a rustls client is slow under coverage (#2955).
+        let client = crate::http_client::builder()
+            .danger_accept_invalid_certs(true)
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{https_port}/");
+
         // The listener accepts in arrival order, so these two take both slots
         // before the real client below connects.
         let mut stalled = Vec::new();
@@ -3855,15 +3867,6 @@ mod tests {
                     .unwrap(),
             );
         }
-
-        // The proxy serves a self-signed `localhost` certificate.
-        let client = crate::http_client::builder()
-            .danger_accept_invalid_certs(true)
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let url = format!("https://127.0.0.1:{https_port}/");
 
         let refused = client.get(&url).header("host", "web.test").send().await;
         assert!(
@@ -4983,7 +4986,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");
-        let body = tokio::time::timeout(Duration::from_secs(40), response.text())
+        // A hang guard over 34 s of real one-second beats, inside nextest's
+        // 60 s kill: 40 s left a busy host's timer overshoot 6 s (#2955).
+        let body = tokio::time::timeout(Duration::from_secs(55), response.text())
             .await
             .unwrap()
             .expect("healthy stream was aborted");

@@ -920,8 +920,10 @@ mod tests {
     /// a silent empty success (OBS6).
     #[tokio::test]
     async fn unreachable_node_is_a_partial_failure() {
+        // Generous timeouts: the refusal is immediate, and 200-500 ms turned
+        // a busy host's slow refusal into a timeout instead (#2955).
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(200))
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
         // Port 1 on loopback refuses connections immediately.
@@ -931,7 +933,7 @@ mod tests {
             &log_query(None),
             &nodes,
             &client,
-            Duration::from_millis(500),
+            Duration::from_secs(20),
             None,
         )
         .await

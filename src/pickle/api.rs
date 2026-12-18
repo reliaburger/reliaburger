@@ -4855,23 +4855,38 @@ mod tests {
         council.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    /// The test counts the hashes, not the time: a 100 ms bound stood in
+    /// for "didn't hash", and a busy host's slow router failed it (#2955).
+    /// The runtime is single-threaded, so every check runs on this thread.
+    #[tokio::test(flavor = "current_thread")]
     async fn malformed_registry_credentials_are_refused_before_hashing() {
         let (state, _dir, _deployer, _reader) = standard_client_state().await;
         let app = test_router(state);
+        let hashes_before = crate::sesame::token::digests_on_this_thread();
         for authorization in ["Bearer invalid".to_string(), basic("ci", "invalid")] {
             for (method, uri) in [("GET", "/v2/"), ("POST", "/v2/team/api/blobs/uploads/")] {
-                let response = tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    app.clone()
-                        .oneshot(client_request(method, uri, Some(&authorization), true)),
-                )
-                .await
-                .expect("malformed credentials should be refused before hashing")
-                .unwrap();
+                let response = app
+                    .clone()
+                    .oneshot(client_request(method, uri, Some(&authorization), true))
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             }
         }
+        assert_eq!(
+            crate::sesame::token::digests_on_this_thread(),
+            hashes_before,
+            "malformed credentials were hashed before they were refused"
+        );
+        // The control: a well-formed token nobody holds is hashed, on this
+        // thread, so the count above can see a hash.
+        let unknown = format!("Bearer rbrg_{}", "0".repeat(64));
+        let response = app
+            .oneshot(client_request("GET", "/v2/", Some(&unknown), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(crate::sesame::token::digests_on_this_thread() > hashes_before);
     }
 
     /// `docker login` probes `GET /v2/` with the stored credential; a

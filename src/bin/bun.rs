@@ -5431,8 +5431,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             incoming.write().await.push(token);
         };
+        // The test proves the listener waits, not how fast: 1 s against a
+        // 100 ms poll left a busy host little room (#2955).
         let (result, ()) = tokio::join!(
-            await_api_credentials(&store, "0.0.0.0:9117", std::time::Duration::from_secs(1)),
+            await_api_credentials(&store, "0.0.0.0:9117", std::time::Duration::from_secs(10)),
             replicate
         );
         result.unwrap();
