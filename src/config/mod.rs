@@ -12,6 +12,7 @@ pub(crate) mod defaults;
 pub mod env_change;
 pub mod error;
 pub mod fingerprint;
+pub(crate) mod health_lint;
 pub mod job;
 pub mod namespace;
 pub mod node;
