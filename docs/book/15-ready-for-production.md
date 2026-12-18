@@ -11832,6 +11832,151 @@ into the vector, with no copy, and a range that runs past the end
 panics. The early return is what makes them safe. Past it, `frames` is
 longer than the head and tail together, so both ranges are in bounds.
 
+#### Locked, and still not there
+
+The lock held for one release candidate. Then the 0.4.0 gate's candidate
+3 stalled again, in the V02 fast tier on 17 December (#3012): "agent loop
+stalled 778 ms in snapshot". Same picture as before, both tokio workers
+in `D` on an instruction fetch (`el0_ia` → `filemap_fault` →
+`folio_wait_bit_common`). And the same process had logged "keeping its
+code resident: 6 mapping(s), 132 MiB, all read in and locked" ten
+minutes earlier.
+
+A page that's locked and mapped can't take `filemap_fault`. So our first
+guess was that the faulting code wasn't in the six mappings at all:
+glibc's NSS modules, say, which `getaddrinfo` loads on first use, long
+after the lock read `/proc/self/maps`. A plausible story. It was wrong.
+
+We reproduced it in a throwaway VM shaped like the gate's quickstart
+guest (Ubuntu 26.04, kernel 7.0, 2 GiB, no swap), with the candidate's
+own `bun`, a process holding 1.1 GiB, a file bigger than what was left
+read in a loop and a writer calling `fdatasync`. `perf record -e
+major-faults -d` put every fault inside Bun's locked text mapping, at
+addresses equal to the instruction pointer. `/proc/<bun>/maps` never
+changed. And `smaps` told the rest: the mapping kept `lo` in its
+`VmFlags` and its `Locked:` total, while its `Rss:` fell from 129,392 kB
+to 73,136 kB in the first minute. The lock's marks were all still there.
+The pages weren't.
+
+What took them was compaction. The kernel moves pages around to make
+room for large allocations, and `vm.compact_unevictable_allowed`
+decides whether it may move locked ones too. The default is 1: it may.
+On kernel 7.0, ext4 keeps an executable in the page cache as large
+folios (a folio is the kernel's unit of page-cache memory, one or more
+contiguous pages; here 64 KiB to 1 MiB). When compaction can't find room
+to move a large folio whole, it splits it, and the split unmaps the
+pieces from every process with a flag that ignores `mlock`. Unmapped,
+they're ordinary page cache again, and reclaim takes them. The next
+instruction that lives there waits for the disk. With the setting at 0,
+the same load took less than 1 MB instead of 56, and the faults went from
+hundreds to a handful. Not quite none, which we'll come back to.
+
+The fix is one line of configuration in two places. The appliance image
+ships it in `/usr/lib/sysctl.d/60-reliaburger-memory.conf`:
+
+```
+vm.compact_unevictable_allowed = 0
+```
+
+and the quickstart's provisioning script writes the same file to
+`/etc/sysctl.d/` and loads it, with `sysctl -e` so that a kernel built
+without compaction, which has no such key, doesn't fail the
+provisioning. A Python test in `image/tests/` checks the two say the
+same thing. Servers set up with `relish setup --ssh` are yours, and setup
+doesn't change their kernel settings, so the Linux servers guide tells
+you to set it. To make sure nobody misses that, Bun checks after it has
+locked its code:
+
+```rust
+pub fn compaction_warning(setting: Option<&str>) -> Option<String> {
+    (setting?.trim() == "1").then(|| {
+        "bun: warning: vm.compact_unevictable_allowed = 1 lets memory compaction unmap \
+         its locked code under memory pressure, which can stall the agent loop; \
+         set vm.compact_unevictable_allowed = 0 in /etc/sysctl.d/"
+            .to_string()
+    })
+}
+```
+
+Two bits of Rust worth a look. `setting?` uses the question mark on an
+`Option` rather than a `Result`: in a function that returns `Option`,
+`None?` returns `None` straight away, so a missing file (a kernel without
+compaction) gives no warning with no `match`. And `bool::then` turns a
+condition into an `Option`: `true.then(|| x)` is `Some(x)`, `false.then(|| x)`
+is `None`, and the closure only runs when it's needed, so the string is
+never built for a well-configured node. The caller reads
+`/proc/sys/vm/compact_unevictable_allowed` and passes what it got, which
+keeps the decision a pure function that a portable test can feed `"1\n"`,
+`"0\n"`, `None` and garbage.
+
+The reproduction turned up a second, smaller gap. Bun was linked with
+the linker's default 64 KiB segment alignment, so its file offsets and
+its addresses agreed only modulo 64 KiB. A 1 MiB folio could then
+straddle a 2 MiB boundary of Bun's address space, and the kernel doesn't
+mark a folio mapped like that as locked: in one run, half the text pages
+weren't. Aligning the segments to 2 MiB lines offsets and addresses up,
+so no folio straddles. On its own it doesn't stop the faults (compaction
+still splits), but there's no reason to leave it. The build script does
+it:
+
+```rust
+fn align_bun_to_2_mib() {
+    println!("cargo:rustc-link-arg-bin=bun=-Wl,-z,max-page-size=0x200000");
+}
+```
+
+A build script talks to Cargo by printing `cargo:` lines to stdout. This
+one hands an argument to the linker for one binary target, `bun`, and
+only when Cargo's target OS is Linux. We could have put the flag in
+`RUSTFLAGS` or a `rustflags` setting instead, but Cargo takes those from
+one source and ignores the rest: the profiling build's own `RUSTFLAGS`,
+or the arm64 `make test-linux`'s target flags, would replace ours. A link
+argument from `build.rs` survives both. The
+release smoke test now runs `scripts/release/elf_alignment.py` on each
+release `bun`, which reads the program headers itself and refuses any
+`PT_LOAD` segment aligned below 2 MiB.
+
+Last, the test, which is the part that missed this. Our gated test locks
+the test binary and checks its `smaps` straight away, and at startup the
+lock always looks right. The loss only shows under pressure, and only
+with the kernel setting at 1. `make test-linux` runs on a VM shared by
+everyone, whose sysctls nobody may change, and its run isn't the place
+to hold most of a machine's memory for a quarter of an hour. So the
+check is a qualification script, `scripts/release/qualify-resident-code.sh`,
+for a throwaway VM: it starts Bun, applies the same pressure, and every
+30 seconds runs `resident_code.py` on Bun's `smaps`. It refuses to run
+with the setting at 1, unless you pass `--expect-loss`, which turns the
+check around: on a VM left at the default, it passes only if the
+pressure did unmap locked code. That's how we know the pressure is heavy
+enough for a pass to mean something.
+
+Our first version of the check asked for `Rss:` equal to `Size:`, and
+the fixed build failed it, by 180 kB in its first run. Those were 40 pages at the very
+end of the text mapping and two pages of RELRO data (the relocated
+read-only data the loader write-protects after it's done). The kernel
+counts a large folio as locked only when the whole folio is mapped in
+the locked range. A folio that runs past the end of the mapping isn't,
+and nor is a RELRO folio that copy-on-write has partly replaced, so no
+`mlock` can hold them. So the check judges by what hurts instead: Bun's
+threads may take no major fault while it presses, and no locked mapping
+may be short by more than 512 kB. Here's what it saw, in a 2 GiB VM over
+15 minutes (two runs each for the last two rows):
+
+| Bun | Setting | Locked code lost | Major faults |
+|---|---|---|---|
+| 0.4.0 candidate, 64 KiB-aligned | 1 | 56 MB | 611 |
+| 0.4.0 candidate, 64 KiB-aligned | 0 | 0.5 to 1 MB | 1 and 18 |
+| This fix, 2 MiB-aligned | 0 | 32 to 180 kB | 0 |
+
+So the setting does most of the work, and the alignment does the rest.
+
+What we didn't do: Bun could re-run `mlock2` over its code every minute,
+which would fault the lost pages back in. That repairs the damage after
+the stall, not before it, so we've left it unless the setting turns out
+not to be enough. The few hundred kB that no lock can hold stays pageable: the
+end of `.gcc_except_table`, which only the unwinder reads, when something
+panics, and a couple of pages of RELRO.
+
 #### The lock that went to the back of the queue
 
 The 24-hour memory run of the published 0.2.6 (#1417) logged a different

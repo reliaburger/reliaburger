@@ -31,6 +31,18 @@
 //! The lock pins about 120 MiB, which the kernel can't reclaim. A small node
 //! can turn it off with `[node] lock_code_in_memory = false` and accept slow
 //! turns under memory pressure instead (#2757).
+//!
+//! A lock holds only while the kernel leaves locked pages where they are
+//! (#3012). With `vm.compact_unevictable_allowed = 1`, the kernel's default,
+//! memory compaction may move locked pages too. The page cache holds Bun's
+//! code in large folios, up to 1 MiB each, and a folio that compaction can't
+//! move whole it splits, and the split unmaps the pieces despite the lock.
+//! Reclaim then takes them, and the next instruction fetch waits for the
+//! disk, as if there had been no lock at all. So the appliance image and the
+//! quickstart VM set it to 0, and Bun warns at startup when it's still on.
+//! Bun is also linked with 2 MiB-aligned segments, so no large folio of its
+//! code straddles a 2 MiB boundary, where the kernel doesn't count it as
+//! locked.
 
 /// One line of `/proc/<pid>/maps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,9 +309,34 @@ pub fn keep_code_resident(wanted: bool) {
 }
 
 fn lock_and_say(wanted: bool) {
-    if let Some(message) = decide(wanted, lock_code).message() {
+    let residency = decide(wanted, lock_code);
+    if let Some(message) = residency.message() {
         crate::diag!("{message}");
     }
+    if matches!(residency, Residency::Locked(_)) {
+        let setting = std::fs::read_to_string(COMPACT_UNEVICTABLE_ALLOWED).ok();
+        if let Some(warning) = compaction_warning(setting.as_deref()) {
+            crate::diag!("{warning}");
+        }
+    }
+}
+
+/// The kernel setting that says whether memory compaction may move locked
+/// pages: `1` (the default) or `0`.
+pub const COMPACT_UNEVICTABLE_ALLOWED: &str = "/proc/sys/vm/compact_unevictable_allowed";
+
+/// The warning Bun writes after locking its code, given the contents of
+/// [`COMPACT_UNEVICTABLE_ALLOWED`]: one when compaction may move locked
+/// pages, since that can unmap the code the lock was meant to keep (#3012),
+/// and none when it may not. A kernel without compaction has no such file,
+/// and an unreadable or unexpected value says nothing either.
+pub fn compaction_warning(setting: Option<&str>) -> Option<String> {
+    (setting?.trim() == "1").then(|| {
+        "bun: warning: vm.compact_unevictable_allowed = 1 lets memory compaction unmap \
+         its locked code under memory pressure, which can stall the agent loop; \
+         set vm.compact_unevictable_allowed = 0 in /etc/sysctl.d/"
+            .to_string()
+    })
 }
 
 #[cfg(test)]
@@ -392,6 +429,25 @@ mod tests {
         // A config Bun will refuse anyway doesn't turn the lock off.
         assert!(wanted_by(Some(&write("bad.toml", "[node\n"))));
         assert!(wanted_by(Some(&dir.path().join("absent.toml"))));
+    }
+
+    #[test]
+    fn bun_warns_when_compaction_may_move_its_locked_code() {
+        let warning = compaction_warning(Some("1\n")).unwrap();
+        assert!(
+            warning.contains("vm.compact_unevictable_allowed = 0"),
+            "{warning}"
+        );
+        assert!(warning.starts_with("bun: warning: "), "{warning}");
+    }
+
+    #[test]
+    fn bun_says_nothing_when_compaction_leaves_locked_pages_alone() {
+        assert_eq!(compaction_warning(Some("0\n")), None);
+        // A kernel built without compaction has no such file.
+        assert_eq!(compaction_warning(None), None);
+        assert_eq!(compaction_warning(Some("")), None);
+        assert_eq!(compaction_warning(Some("garbage")), None);
     }
 
     const MAPS: &str = "\

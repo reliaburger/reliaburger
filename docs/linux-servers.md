@@ -203,6 +203,27 @@ CI runner's user, a shared lab machine. The appliance image has none. If yours
 does, also keep that group out of your directory service: no real user should
 have gid 2,000,000,000.
 
+### 2.3 Keep Bun's code in memory
+
+Bun locks its own code in memory at startup, so the node agent never waits
+on the disk for an instruction when memory runs short. The kernel's default
+lets memory compaction move locked pages, and under memory pressure that
+undoes the lock: compaction splits the large page-cache blocks that hold
+Bun's code, the split unmaps them, and the kernel then drops them. Bun's
+next instruction from those pages waits for the disk, which on a busy node
+can stall its agent loop for most of a second. Turn that off on every node:
+
+```sh
+echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/60-reliaburger-memory.conf
+sudo sysctl -p /etc/sysctl.d/60-reliaburger-memory.conf
+```
+
+The appliance image and the quickstart's VMs set this already. `relish setup
+--ssh` doesn't change kernel settings on machines you own, so set it yourself
+there too. With it set, compaction leaves locked pages alone; the cost is
+only that a few large allocations may not find room they otherwise would.
+Bun warns at startup while it's still `1`.
+
 ---
 
 ## 3. Bootstrap the cluster on the first node (`node-01`)
