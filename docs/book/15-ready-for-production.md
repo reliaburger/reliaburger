@@ -15132,3 +15132,147 @@ names the one copy. Tests that spawn `bun` or
 before their own deadline. No deadline changed, and the same thirteen tests
 passed all eight rounds we ran under the same conditions. The PR lists every
 test the audit found and what happened to each.
+
+### What a test starts, it stops
+
+In December 2026 a clean-up of a developer's laptop found three test
+processes whose parent was PID 1, and two test apps they'd started, still
+running up to two days after their test runs
+([#3017](https://github.com/reliaburger/reliaburger/issues/3017)). One of
+them ignored SIGTERM and took `kill -9`. Nobody had written down their
+command lines, so we had to work out which tests could leave them.
+
+The answer starts with a design decision from Chapter 1. Every process
+workload runs under a `bun __process-owner`, which Bun double-forks so that
+init becomes its parent. The owner outlives Bun on purpose: a Bun that
+crashes or upgrades comes back and adopts the workload instead of
+restarting it. Only Bun's own shutdown, on SIGTERM, tells the owners to
+stop. So a test that kills Bun with SIGKILL, or a Bun that crashes, leaves
+owners and workloads that nothing will ever stop. Both lead process groups
+of their own, so they're out of reach of nextest too: when a test runs past
+its `slow-timeout`, nextest kills the test's process group, and its leak
+check only notices a child that still holds the test's stdout or stderr.
+The owners write to their own files.
+
+`BunProcess`, the fixture that runs a real Bun, had a `Drop` that sent
+SIGTERM and waited. If Bun had already exited, it returned at once, and a
+test that had killed Bun on purpose left its owners behind. A one-line
+reproduction shows it: deploy a test app, `bun.child.kill()`, drop the
+fixture, and the app is still serving. Now the `Drop` finishes with
+`root_processes::stop_named` on the config's data directory. It finds
+every process whose command line names that directory, which an owner's
+`--directory` argument does, and sends each one SIGTERM. The order matters
+here. An owner's SIGTERM handler kills its workload's whole process group
+and retires; a SIGKILL of the owner would leave the workload running with
+nobody to stop it, because it leads a group of its own. Only what is still
+there after ten seconds gets SIGKILL, together with each owner's workload
+group, which the function noted while the owner was still its parent.
+
+The tests that run owners inside the test process (stop hooks, paused
+workloads, owned commands) had the same hole: a test that failed before it
+stopped its workload left it running. They now take their directory from
+`root_processes::tempdir()`, an `OwnedTempDir`:
+
+```rust
+pub struct OwnedTempDir {
+    directory: tempfile::TempDir,
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let killed = stop_named(self.directory.path(), PATIENCE);
+        // ...
+    }
+}
+```
+
+Rust runs a struct's own `drop` first and then drops its fields, so the
+processes stop before the `TempDir` field removes the directory they were
+using. And because `Drop` runs while a failed assertion's panic unwinds, a
+failing test cleans up exactly as a passing one does.
+
+A `Drop` can't help a test that is killed, though, and that's the case
+nextest's timeout produces. So `make test` ends with
+`scripts/ci/leftover_processes.py`. It lists every process still running a
+binary from the run's cargo target directory that started after the run
+began, and gives them ten seconds to finish on their own.
+
+Which of those may it kill? The first version killed them all, and a review
+caught the problem: "from this target directory, started during the run"
+also describes a `target/debug/bun` the developer started by hand to try
+something, or a `make test-cluster` running beside the suite in the same
+checkout. Both would have taken SIGTERM, then SIGKILL, and failed `make test`
+for good measure. The check needs proof that a process is the run's. Being a
+descendant of nextest would be proof, but it can't be seen afterwards: a
+leftover's parent died with its test, and init adopted it. So `make test`
+gives the suite a temporary directory of its own, `TMPDIR=/tmp/rbt.XXXXXX`
+(short, because an owner's Unix socket lives under it and macOS caps socket
+paths at 104 bytes). Every `tempfile` a test makes lands under it, and with it
+every test Bun's config and data directory, which Bun's and its owners'
+command lines name. The check stops, and fails on, only the processes whose
+command line names that directory. Anything else it reports and leaves
+alone.
+
+The SIGTERM that was ignored has several candidates, and we couldn't tell
+which one it was. A workload that Smoker's `pause` fault stopped with
+SIGSTOP doesn't act on SIGTERM until it runs again, and only SIGKILL
+reaches it; the paused-workload tests make exactly that. Several tests run
+workloads that `trap '' TERM` on purpose, to test the kill that follows a
+grace. And Bun itself had a gap. Tokio installs its SIGTERM handler for good,
+so after the first SIGTERM every later one is swallowed. After the agent
+stopped, `main` dropped the runtime, and dropping a tokio `Runtime` waits
+for every `spawn_blocking` closure to return, however long that takes. One
+wedged closure, a read that never ends or a disk that stopped answering,
+would have kept a Bun that had said `shutdown complete` running for good.
+`main` now calls `runtime_threads::shut_down`, which uses tokio's
+`Runtime::shutdown_timeout` with ten seconds of patience and logs when it
+had to leave work behind. Unlike `drop`, which every type has,
+`shutdown_timeout` takes the runtime by value (`self`, not `&self`), so the
+compiler guarantees nothing touches the runtime after it.
+
+A bound on the teardown is also a bound on everything still running in it,
+and the review found one thing that mustn't be cut off. On a clean stop the
+council writes Raft's committed pointer, the mark `relish council recover`
+replays up to (#2437). That write ran in a task the cluster runtime spawned
+when shutdown was cancelled, and nothing waited for it: if it hadn't
+finished, it finished during the runtime's teardown, or, now, didn't. On a
+slow eMMC, where one fsync can take seconds, ten seconds isn't a promise.
+Nothing gets corrupted when the write is lost. The next recovery just
+replays one batch short, which is exactly the loss #2437 was written to
+prevent.
+
+So the spawned task's `JoinHandle` now comes back to Bun, wrapped in a
+`CouncilStop` on the `ClusterRuntime`, and `run_agent` waits for it before
+it returns, beside the rollup store's final flush:
+
+```rust
+pub struct CouncilStop(Option<tokio::task::JoinHandle<()>>);
+
+impl CouncilStop {
+    pub async fn wait(&mut self, patience: Duration) -> bool {
+        let Some(stop) = &mut self.0 else {
+            return true;
+        };
+        if tokio::time::timeout(patience, stop).await.is_err() {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+```
+
+`timeout` takes the future by value, and passing `stop`, a `&mut
+JoinHandle`, works because a mutable reference to a future is a future too.
+When the timeout wins, only the reference is dropped, and the task keeps
+running. The `Option` is there because polling a `JoinHandle` again after
+it has finished panics, so a finished one is taken out. The task itself
+shuts Raft down, which ends openraft's core and replication tasks, the
+holders of the log store's handles, and then writes the pointer through the
+store's `CommittedFlusher`. The test gives the store a slow pointer write (a
+`#[cfg(test)]` hook that sleeps two seconds before the commit), waits for
+the stop, then shuts the runtime down with 100 ms of patience, as `main`
+would, and reopens the log. Without the wait, the reopen fails because the
+slow write still holds the file; with it, the pointer names the log's last
+entry. The wait has a bound of its own, twenty seconds, so the ten-second
+teardown is left only with work that is genuinely wedged.

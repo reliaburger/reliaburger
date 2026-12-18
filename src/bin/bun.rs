@@ -528,6 +528,12 @@ const SECURITY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from
 /// from hanging shutdown.
 const FINAL_ROLLUP_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long shutdown waits, after the agent has stopped, for the council's
+/// stop: Raft's shutdown, then one pointer write and its fsync (#3017). The
+/// stop began with the agent's, so this is extra time only on a slow disk;
+/// it only stops a wedged one from hanging shutdown.
+const COUNCIL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Wait for the next security refresh: the tick, or a change to the API
 /// tokens this node's replica applied, whichever comes first. Before the
 /// wake-up, a token created on the leader was refused here as "invalid
@@ -952,8 +958,16 @@ fn main() -> anyhow::Result<()> {
     let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
     let result = runtime.block_on(run_agent(cli));
-    // The tasks the runtime stops on its way down may still print.
-    drop(runtime);
+    // Bounded: a wedged blocking task mustn't keep a Bun that has taken
+    // SIGTERM running for good (#3017). The tasks the runtime stops on its
+    // way down may still print.
+    let patience = reliaburger::bun::runtime_threads::SHUTDOWN_PATIENCE;
+    if reliaburger::bun::runtime_threads::shut_down(runtime, patience) {
+        reliaburger::diag!(
+            "bun: blocking work was still running {patience:?} after the agent stopped; \
+             exiting without it"
+        );
+    }
     reliaburger::diag::flush(reliaburger::diag::FLUSH_PATIENCE);
     result
 }
@@ -1491,8 +1505,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
 
     // Create the agent (extract deploy history handle before spawning).
     // In cluster mode, start the cluster runtime (gossip, …) and build the
-    // agent with a real ClusterHandle. `_cluster_runtime` holds resources
-    // that must outlive the agent; it drops at the end of main.
+    // agent with a real ClusterHandle. `held_cluster_runtime` holds resources
+    // that must outlive the agent; shutdown waits for its council to stop.
     let agent_shutdown = shutdown.clone();
     // Channel carrying container log lines from the agent's per-instance
     // forwarders into the LogStore (drained below, once the store exists).
@@ -1522,7 +1536,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Why the council's Raft core stopped, when it stops on its own (#480).
     // Set once by the watchdog below; bun then shuts down and exits non-zero.
     let raft_failure: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
-    let _cluster_runtime;
+    let mut held_cluster_runtime;
     // Cloned out of the ClusterHandle before it's moved into the agent, so the
     // API router can expose council-backed endpoints (JWKS, tokens, secrets).
     let mut api_council: Option<Arc<reliaburger::council::CouncilNode>> = None;
@@ -1653,7 +1667,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             cluster_runtime.directory_rx.clone(),
             cluster_runtime.roster_rx.clone(),
         ));
-        _cluster_runtime = Some(cluster_runtime);
+        held_cluster_runtime = Some(cluster_runtime);
         BunAgent::with_cluster(
             runtime,
             port_allocator,
@@ -1663,7 +1677,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             config.cluster.name.clone(),
         )
     } else {
-        _cluster_runtime = None;
+        held_cluster_runtime = None;
         BunAgent::new(runtime, port_allocator, cmd_rx, agent_shutdown)
     };
     let mut events = reliaburger::bun::events::EventStore::new();
@@ -4571,16 +4585,36 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     if let Err(e) = reliaburger::ketchup::log_store::flush_shared(&log_store).await {
         reliaburger::diag!("bun: final log flush error: {e}");
     }
-    // The rollup flush task writes its own final flush on cancellation. Wait
-    // for it, or the process could exit first and lose up to ten minutes of
-    // rollups (#2587); bounded, so a wedged disk can't hang shutdown.
-    if let Some(handle) = rollup_flush_handle
-        && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
-            .await
-            .is_err()
-    {
-        reliaburger::diag!("bun: final rollup flush did not finish in time");
-    }
+    // The rollup flush task writes its own final flush on cancellation, and
+    // the council's stop writes its last committed pointer (#2437); both
+    // began when shutdown was cancelled. Wait for them here: main's runtime
+    // teardown is bounded, and a write it cuts off is lost, up to ten minutes
+    // of rollups (#2587) or the pointer `relish council recover` replays to
+    // (#3017). Each wait is bounded too, so only a wedged disk is left to
+    // that teardown.
+    let rollup_flushed = async {
+        if let Some(handle) = rollup_flush_handle
+            && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
+                .await
+                .is_err()
+        {
+            reliaburger::diag!("bun: final rollup flush did not finish in time");
+        }
+    };
+    let council_stopped = async {
+        if let Some(cluster_runtime) = &mut held_cluster_runtime
+            && !cluster_runtime
+                .council_stop
+                .wait(COUNCIL_STOP_TIMEOUT)
+                .await
+        {
+            reliaburger::diag!(
+                "bun: the council did not stop in time; its last committed pointer may not be on disk"
+            );
+        }
+    };
+    tokio::join!(rollup_flushed, council_stopped);
+    drop(held_cluster_runtime);
     reliaburger::diag_stdout!("bun: shutdown complete");
     if let Some(reason) = raft_failure.get() {
         anyhow::bail!("council Raft core stopped: {reason}");
