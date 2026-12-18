@@ -11240,11 +11240,32 @@ many were answered while it waited, not how long it took. An abandoned
 snapshot request mustn't be built: the mock runtime now counts inventory
 reads, and one is allowed. A restart tick mustn't wait for a kill: the
 mock holds every kill until the tick is over, so a tick that waits never
-ends. And two tests that read the wall clock for a minute's window, the
-autoscaler's and Mayo's `query_avg`, now take a fixed instant. Run at
-the wrong moment, the minute turned between writing the sample and
-reading the window. `query_avg` had no way to be told the time, so it
-takes `now` as an argument, like its rollup cousin.
+ends. And a test that read the wall clock for a minute's window, the
+autoscaler's, now takes a fixed instant. Run at the wrong moment, the
+minute turned between writing the sample and reading the window.
+
+Its neighbour in Mayo had the same flaw and a stranger one.
+`MayoStore::query_avg` read the clock itself, and its design doc said the
+autoscaler used it. Nothing did: the autoscaler reads the rollup store.
+So the function went, and the one thing its test checked that the real
+path's tests didn't, that a minute before the window stays out, moved to
+the autoscaler's test. A test of code nobody calls only proves that code
+works.
+
+The second batch, the grill, the cluster code and everything else,
+leaned on counting even harder. A reconciler test that waited "three
+cycles" waited six seconds, and a busy host's cycles are longer than
+two. The stand-in leader now counts its placement polls, one per cycle,
+so the test waits out cycles, however long they take. A refused-client
+test counts the clients its turn served: each takes at least 100 ms, so
+no more than three fit in a 250 ms budget, and a loaded host only makes
+that fewer. A registry test that wanted "refused before hashing" used to
+read that off a 100 ms deadline; the token code now counts the hashes on
+its thread, and the test asserts there were none. A slow close mustn't
+hold the runtime: the test checks that a 20 ms timer fired while the
+5 s close was still going, not how late it was. And a fake blob store
+that stalled for 1.5 s, racing a 0.3 s stall detector, now stays silent
+until the test lets it go.
 
 One budget doesn't use the wall clock at all.
 `a_large_consumer_view_change_takes_each_turn_well_within_the_budget`
