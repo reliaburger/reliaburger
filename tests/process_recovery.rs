@@ -9,6 +9,8 @@ use reliaburger::grill::{Grill, InstanceId};
 
 #[path = "support/first_launch.rs"]
 mod first_launch;
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 
 /// Pay `bun`'s first launch in this test process. Every owned start runs a
 /// `bun` owner that gets 15 s to answer, so its first launch mustn't land
@@ -1317,8 +1319,21 @@ async fn an_idle_owner_does_not_wake_on_a_timer() {
         .unwrap()
         .parse()
         .unwrap();
-    // Let the start's own traffic settle first.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Let the start's own traffic settle first: until the owner sleeps
+    // through 300 ms, which an idle owner does at once and a busy host only
+    // puts off. A fixed 500 ms counted a slow start's traffic as wake-ups
+    // (#2955). An owner on a 10 ms tick never settles, so the wait gives up
+    // and the count below catches it.
+    let settling = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last = voluntary_switches(owner);
+    while tokio::time::Instant::now() < settling {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = voluntary_switches(owner);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
     let before = voluntary_switches(owner);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let woken = voluntary_switches(owner) - before;
@@ -1340,12 +1355,18 @@ async fn an_owner_sees_its_workload_exit_promptly() {
     let id = InstanceId("default__prompt-exit-0".into());
     grill.create(&id, &spec("sleep 1")).await.unwrap();
     grill.start(&id).await.unwrap();
+    let host = host_lateness::HostLateness::start();
     let started = std::time::Instant::now();
     stopped(&grill, &id).await;
     let took = started.elapsed();
-    // One second of sleep, then the exit: well inside the owner's long
-    // safety-net wait, so only a prompt wake-up gets here in time.
-    assert!(took < Duration::from_secs(3), "exit seen after {took:?}");
+    let lateness = host.worst();
+    // One second of sleep, then the exit. An owner that missed it would see
+    // it at its 5 s safety-net wait at the soonest, so the bound stays under
+    // that, plus however late a busy host ran a thread meanwhile (#2955).
+    assert!(
+        took < Duration::from_millis(4500) + lateness,
+        "exit seen after {took:?}, with the host up to {lateness:?} late"
+    );
 }
 
 #[tokio::test]

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use reliaburger::cluster::runtime::spawn_council_reconciler_with_config;
+use reliaburger::cluster::runtime::{
+    CouncilReconcilerConfig, spawn_council_reconciler_with_config,
+};
 use reliaburger::council::network::InMemoryRaftRouter;
 use reliaburger::council::node::CouncilNode;
 use reliaburger::council::types::RaftRequest;
@@ -39,6 +41,11 @@ impl Harness {
     /// initial voter set, the last two are spares. Reconcilers run on every
     /// node, exactly as in production.
     async fn start() -> Self {
+        Self::start_with(heal_reconciler_config()).await
+    }
+
+    /// As [`Harness::start`], with the reconcilers' hysteresis in `config`.
+    async fn start_with(config: CouncilReconcilerConfig) -> Self {
         let (nodes, router) = build_council().await;
 
         let now = Instant::now();
@@ -53,7 +60,7 @@ impl Harness {
                 1,
                 rid(index),
                 node_info(index),
-                heal_reconciler_config(),
+                config.clone(),
                 shutdown.clone(),
             );
         }
@@ -300,7 +307,12 @@ async fn flapping_node_inside_window_causes_no_churn() {
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
     );
 
-    let harness = Harness::start().await;
+    // A dead window far wider than a flap. With the usual 600 ms, a 150 ms
+    // sleep that a busy host overran by half a second turned a blip into a
+    // death, and the churn the test looks for was real (#2955).
+    let mut config = heal_reconciler_config();
+    config.selection.dead_window = Duration::from_secs(10);
+    let harness = Harness::start_with(config).await;
     let leader = harness.wait_for_leader().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -309,8 +321,8 @@ async fn flapping_node_inside_window_causes_no_churn() {
     assert_eq!(harness.membership_nodes_of(leader), initial);
 
     // Flap a non-leader voter: gone from gossip for 150ms at a time, well
-    // inside the 600ms dead window. Its Raft stays up — this is a gossip
-    // blip, not a real death.
+    // inside the dead window. Its Raft stays up — this is a gossip blip, not
+    // a real death.
     let flapper = if leader == 2 { 1 } else { 2 };
     let without: Vec<usize> = (0..5).filter(|i| *i != flapper).collect();
     for _ in 0..6 {
@@ -471,9 +483,14 @@ async fn a_replaced_voter_coming_back_joins_as_a_learner_without_an_election() {
     let mut nodes = Vec::new();
     for index in 0..live {
         let store = MemLogStore::new();
+        // The live nodes get elections of a second or two: the test asserts
+        // none happens, and a heartbeat a busy host held up for 200 ms would
+        // start one legitimately with the fast timings (#2955). The returning
+        // node keeps the fast ones below, so the two seconds it spends out of
+        // gossip are still several of its election timeouts.
         let node = CouncilNode::new(
             rid(index),
-            cluster_support::fast_council_config(),
+            cluster_support::stable_council_config(),
             InMemoryRaftNetworkFactory::new(rid(index), router.clone()),
             store.clone(),
             CouncilStateMachine::new(),

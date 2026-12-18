@@ -12,6 +12,8 @@ use reliaburger::grill::{InstanceId, OciSpec};
 
 #[path = "support/first_launch.rs"]
 mod first_launch;
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 
 /// The owner executable, its first launch paid: every role's owner is a
 /// `bun` that `start` gives 15 s to answer (#1149).
@@ -707,6 +709,7 @@ async fn a_seal_whose_owner_answers_too_late_to_drain_keeps_the_claim() {
     // 6 s leaves 3 s for asking and 3 s for the drain. The owner resumes
     // at 4.5 s, after the asking's share and before the seal's deadline.
     let timeout = Duration::from_secs(6);
+    let host = host_lateness::HostLateness::start();
     let started = std::time::Instant::now();
     let sealing = executor.clone();
     let seal = tokio::spawn(async move {
@@ -718,7 +721,15 @@ async fn a_seal_whose_owner_answers_too_late_to_drain_keeps_the_claim() {
     let (sealed, took) = seal.await.unwrap();
     let error = sealed.expect_err("a seal drained in less than its reserve");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-    assert!(took < timeout, "the seal took {took:?} of its {timeout:?}");
+    // By its own deadline: a seal that waited out one more 2 s ask would
+    // take 8 s. A busy host fires the deadline's timer late, by as much as
+    // it kept the probe's thread waiting, plus a little for the reply
+    // (#2955).
+    let lateness = host.worst();
+    assert!(
+        took < timeout + Duration::from_millis(500) + lateness,
+        "the seal took {took:?} of its {timeout:?}, with the host up to {lateness:?} late"
+    );
     assert!(matches!(
         executor.role_state(RuntimeRole::Launcher).await.unwrap(),
         Some(CommandState::Running { .. })
@@ -874,11 +885,23 @@ async fn a_seal_waits_out_a_second_owner_stall_in_its_drain() {
     );
     let launcher_stopped = StoppedOwners::stop_scope(root.path(), "launcher/");
     drop(helper_stopped);
+    // The helper's answer lets the seal into its drain, which then meets
+    // the stopped launcher. Wait for the drain rather than give it a fixed
+    // time to get there, which a busy host can overrun (#2955), and then
+    // hold the launcher for a whole stall from there.
+    let reached = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !draining(root.path()).await {
+        assert!(
+            tokio::time::Instant::now() < reached,
+            "the second stall didn't reach the drain"
+        );
+        assert!(
+            !seal.is_finished(),
+            "the seal ended before the second stall reached its drain"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tokio::time::sleep(OWNER_STALL).await;
-    assert!(
-        draining(root.path()).await,
-        "the second stall didn't reach the drain"
-    );
     assert!(
         !seal.is_finished(),
         "the seal ended during the second stall"
@@ -1021,6 +1044,7 @@ async fn a_patient_role_read_gives_up_at_its_bound() {
         .await,
     );
     let stopped = StoppedOwners::stop(root.path());
+    let host = host_lateness::HostLateness::start();
     let started = std::time::Instant::now();
     let error = executor
         .role_state_patiently(RuntimeRole::Launcher, Duration::from_secs(3))
@@ -1029,8 +1053,13 @@ async fn a_patient_role_read_gives_up_at_its_bound() {
     let took = started.elapsed();
     drop(stopped);
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-    // The bound, plus at most one 2 s ask that started just before it.
-    assert!(took < Duration::from_secs(6), "the read took {took:?}");
+    // The bound, plus at most one 2 s ask that started just before it, plus
+    // however late a busy host fired those timers (#2955).
+    let lateness = host.worst();
+    assert!(
+        took < Duration::from_secs(6) + lateness,
+        "the read took {took:?}, with the host up to {lateness:?} late"
+    );
     executor
         .seal(Duration::from_secs(15))
         .await
@@ -1150,9 +1179,10 @@ async fn role_exec_into_an_exited_launcher_refuses_at_once() {
         error.to_string().contains("not running"),
         "unexpected refusal: {error}"
     );
-    // Well under one 2 s owner request: nothing was asked again.
+    // Asking again would run to exec admission's 30 s, so half of that
+    // still says nothing was asked again, however busy the host (#2955).
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(15),
         "refusal took {:?}",
         started.elapsed()
     );

@@ -356,31 +356,30 @@ async fn rootless_pid_answers_while_state_reads_hold_the_instance() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let asked = std::time::Instant::now();
+    // Each state read starts up to three helpers, with backoff, while it
+    // holds the instance, so the four of them take seconds one after
+    // another. A read queued behind them would answer only once the last had
+    // finished. So the test asks whether one is still going when the answer
+    // comes, not how long the answer took, which a busy host stretches
+    // whatever the code does (#2955).
+    let still_busy =
+        |busy: &[tokio::task::JoinHandle<_>]| busy.iter().any(|read| !read.is_finished());
     assert_eq!(runtime.pid(&id).await.unwrap(), Some(launcher));
-    assert!(
-        asked.elapsed() < Duration::from_millis(250),
-        "the pid waited {:?} behind state reads",
-        asked.elapsed()
-    );
+    assert!(still_busy(&busy), "the pid waited behind every state read");
     // Status asks for the exit code and whether the instance has exited
     // beside the pid, and a live launcher answers both too (#456).
-    let asked = std::time::Instant::now();
     assert_eq!(runtime.exit_code(&id).await.unwrap(), None);
     assert!(
-        asked.elapsed() < Duration::from_millis(250),
-        "the exit code waited {:?} behind state reads",
-        asked.elapsed()
+        still_busy(&busy),
+        "the exit code waited behind every state read"
     );
-    let asked = std::time::Instant::now();
     assert!(!runtime.has_exited(&id).await.unwrap());
     assert!(
-        asked.elapsed() < Duration::from_millis(250),
-        "the liveness check waited {:?} behind state reads",
-        asked.elapsed()
+        still_busy(&busy),
+        "the liveness check waited behind every state read"
     );
     for read in busy {
-        // Each fails or recovers; only the pid's latency is under test.
+        // Each fails or recovers; only whether the pid queued is under test.
         let _ = read.await.unwrap();
     }
 

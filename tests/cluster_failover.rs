@@ -2830,6 +2830,12 @@ async fn running_on(nodes: &[WiredNode], among: &[usize], app: &str) -> Option<S
 /// new leader's learning period needs.
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const CHECK_THRESHOLD: u32 = 7;
+/// The threshold while the test waits for an app it has just written to
+/// start. Fifteen seconds is time, and a busy host can spend it all placing
+/// and starting a fresh app; the controller would then fail over from an app
+/// that was only slow (#2955). Misses count only while the app has no
+/// running instance, so this changes nothing once it runs.
+const PATIENT_THRESHOLD: u32 = 1_000;
 
 /// Wait one interval, then check once with the controller, logging what it
 /// decided.
@@ -2900,8 +2906,11 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
     .await;
     assert_eq!(status, 200, "{body}");
 
-    // The controller talks to the node on rack b, which survives.
-    let api = controller::Api::new(controller::Settings {
+    // The controller talks to the node on rack b, which survives. One
+    // controller, so one count of misses, checks through either API: the
+    // patient one while an app it wrote starts, the real threshold while
+    // the test expects a failover or none.
+    let settings = controller::Settings {
         endpoint: format!("http://127.0.0.1:{}", nodes[1].api_port),
         token: scoped.plaintext.clone(),
         ca_cert: None,
@@ -2909,15 +2918,20 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         namespace: "pg".to_string(),
         manifest: stand_in_pair(),
         threshold: CHECK_THRESHOLD,
+    };
+    let api = controller::Api::new(settings.clone()).unwrap();
+    let patient = controller::Api::new(controller::Settings {
+        threshold: PATIENT_THRESHOLD,
+        ..settings
     })
     .unwrap();
     let mut db_failover = controller::Controller::default();
 
     wait_until(
         "the controller starts db-a, running on rack a",
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         async || {
-            let decision = check_once(&mut db_failover, &api).await;
+            let decision = check_once(&mut db_failover, &patient).await;
             matches!(decision, Some(controller::Decision::Wait { .. }))
                 && running_on(&nodes, &[0, 1, 2], "db-a").await.as_deref()
                     == Some(nodes[0].name.as_str())
@@ -2946,15 +2960,21 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
 
     kill(&nodes[0]).await;
     wait_until(
-        "the controller fails over to db-b, running on rack b",
+        "the controller fails over to db-b",
         Duration::from_secs(150),
         async || {
             check_once(&mut db_failover, &api).await;
             let state = nodes[1].council.desired_state().await;
-            !state.apps.contains_key(&db_a)
-                && state.apps.contains_key(&db_b)
-                && running_on(&nodes, &[1, 2], "db-b").await.as_deref()
-                    == Some(nodes[1].name.as_str())
+            !state.apps.contains_key(&db_a) && state.apps.contains_key(&db_b)
+        },
+    )
+    .await;
+    wait_until(
+        "db-b runs on rack b",
+        Duration::from_secs(120),
+        async || {
+            check_once(&mut db_failover, &patient).await;
+            running_on(&nodes, &[1, 2], "db-b").await.as_deref() == Some(nodes[1].name.as_str())
         },
     )
     .await;

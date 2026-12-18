@@ -32,7 +32,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,8 @@ mod bun_process;
 mod cluster_support;
 #[path = "support/hollow.rs"]
 mod hollow;
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 use cluster_support::task_harness;
 
 use cluster_support::{MembershipSource, WiredNodeOptions, local, start_wired_node};
@@ -115,6 +117,10 @@ pub struct FleetPlan {
     pub steady_secs: u64,
     /// Share of the hollow nodes to stop and restart, 0 for none.
     pub churn_fraction: f64,
+    /// Stop the run once the host's load average passes [`max_load`]. A
+    /// measurement needs a quiet host; a check that the harness works
+    /// doesn't, and only waits longer on a busy one (#2955).
+    pub stop_when_overloaded: bool,
 }
 
 /// Everything one run measured. Durations are in milliseconds.
@@ -437,6 +443,7 @@ async fn twenty_hollow_nodes_join_a_three_member_council_and_run_a_replica_each(
         report_interval_secs: 1,
         steady_secs: 3,
         churn_fraction: 0.25,
+        stop_when_overloaded: false,
     })
     .await;
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -560,7 +567,7 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
 
     let mut timings = Vec::new();
     let mut last = None;
-    let host = HostLateness::start();
+    let host = host_lateness::HostLateness::start();
     for _ in 0..5 {
         let started = Instant::now();
         let summary = client.cluster_summary().await.expect("the summary failed");
@@ -617,43 +624,6 @@ async fn a_hundred_hollow_nodes_and_a_thousand_apps_summarise_within_a_second() 
     assert!(json.len() < 8 * 1024, "{} bytes", json.len());
 }
 
-/// The worst wake-up lateness of a plain OS thread sleeping 10 ms at a time,
-/// while it runs: how long the host kept a runnable thread off a CPU.
-struct HostLateness {
-    worst_nanos: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-}
-
-impl HostLateness {
-    const STEP: Duration = Duration::from_millis(10);
-
-    fn start() -> Self {
-        let worst_nanos = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (worst, stopping) = (Arc::clone(&worst_nanos), Arc::clone(&stop));
-        std::thread::spawn(move || {
-            while !stopping.load(Ordering::Relaxed) {
-                let asked = Instant::now();
-                std::thread::sleep(Self::STEP);
-                let late = asked.elapsed().saturating_sub(Self::STEP);
-                let nanos = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
-                worst.fetch_max(nanos, Ordering::Relaxed);
-            }
-        });
-        Self { worst_nanos, stop }
-    }
-
-    fn worst(&self) -> Duration {
-        Duration::from_nanos(self.worst_nanos.load(Ordering::Relaxed))
-    }
-}
-
-impl Drop for HostLateness {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
 /// The measured run: `RELIABURGER_HOLLOW_NODES` hollow nodes (default 100),
 /// with the JSON report written to `RELIABURGER_HOLLOW_REPORT`.
 #[tokio::test(flavor = "multi_thread")]
@@ -674,6 +644,7 @@ async fn hollow_fleet_measurement() {
             .parse()
             .unwrap(),
         churn_fraction: read("RELIABURGER_HOLLOW_CHURN", "0.1").parse().unwrap(),
+        stop_when_overloaded: true,
     };
     let report = run_fleet(plan).await;
     let json = serde_json::to_string_pretty(&report).unwrap();
@@ -1110,7 +1081,9 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn start(council_pid: u32) -> Self {
+    /// Start sampling; past a one-minute load average of `limit`, if there
+    /// is one, the sampler marks the host overloaded.
+    fn start(council_pid: u32, limit: Option<f64>) -> Self {
         let phase = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let overloaded = Arc::new(AtomicBool::new(false));
@@ -1119,12 +1092,11 @@ impl Sampler {
             Arc::clone(&stop),
             Arc::clone(&overloaded),
         );
-        let limit = max_load();
         let readings = std::thread::spawn(move || {
             let mut readings = Vec::new();
             while !thread_stop.load(Ordering::Relaxed) {
                 let load = load_average();
-                if load.is_some_and(|load| load > limit) {
+                if load.zip(limit).is_some_and(|(load, limit)| load > limit) {
                     thread_overloaded.store(true, Ordering::Relaxed);
                 }
                 readings.push(Reading {
@@ -1473,7 +1445,7 @@ async fn run_fleet(plan: FleetPlan) -> FleetReport {
     }
 
     let council = CouncilProcess::start(plan.council_members);
-    let sampler = Sampler::start(council.child.id());
+    let sampler = Sampler::start(council.child.id(), plan.stop_when_overloaded.then(max_load));
     let stop_lag_probe = CancellationToken::new();
     let lag_probe = spawn_lag_probe(sampler.phase(), stop_lag_probe.clone());
     let mut fleet = Fleet {
