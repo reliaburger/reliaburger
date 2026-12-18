@@ -45,6 +45,8 @@ we know of.
   **The installer erases the largest built-in disk.** A blank one goes
   without asking; one that holds anything else is wiped only after you say
   yes at the `relish netboot` terminal, or name the machine with `--wipe`.
+  A disk that holds a node's data, once the machine is claimed or seeded,
+  is wiped only after your yes, whatever `--wipe` says.
 - **A router you control**, with a DHCP reservation for each machine, so each
   keeps the same address. Nodes find each other by address, and they need the
   router's default route to work out their own. Your home router will do.
@@ -216,7 +218,9 @@ installer again on its next network boot. When `--for` is up, relish waits
 up to 20 more minutes for installs still running. Next time that machine
 network-boots, it's told to boot its disk instead. Pass `--reinstall` to
 install over them again. Their disks then hold Reliaburger OS, which counts
-as a used disk: each one waits for your yes, or for its `--wipe`. Each
+as a used disk: each one waits for your yes, or for its `--wipe`, and one
+that has become a node waits for your yes ("A disk that holds a node",
+below). Each
 machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
 again. The log says so: `exit (reinstalled already in this run)`.
@@ -391,9 +395,10 @@ disk on its own. Before it writes anything, it reports what's on the disk to
 
 Type `y` and Enter to wipe it and install. Anything else, or no answer within
 10 minutes, leaves the disk as it was. The installer says so on the machine's
-console and powers it off. For the rest of that `relish netboot` run, the
-machine is told to boot its own disk and isn't asked again. Start `relish
-netboot` again to be asked again.
+console. If the disk holds Reliaburger OS, the installer boots it; anything
+else, such as ThinOS, and it powers the machine off after a minute. For the
+rest of that `relish netboot` run, the machine is told to boot its own disk
+and isn't asked again. Start `relish netboot` again to be asked again.
 
 A blank disk installs without a question. A disk that already holds
 Reliaburger OS doesn't install at all: the installer boots it, unless
@@ -411,14 +416,65 @@ sudo relish netboot os --mac 6c:4b:90:12:34:56 --wipe 6c:4b:90:12:34:56
 a terminal (from a script, or with its input redirected), there's nobody to
 ask, so it wipes only the disks of `--wipe` machines and leaves every other
 used disk alone. A machine that `--wipe` lists is never asked, terminal or
-not: the banner's "asks here first" line is for the machines it doesn't
-list. Every decision goes into its log:
+not, unless its disk holds a node (below): the banner's "asks here first"
+line is for the machines it doesn't list, and for nodes. Every decision goes
+into its log:
 
 ```
 21:04:17 http: 6c:4b:90:12:34:56: disk /dev/mmcblk0, 7.8 GB, gpt, 4 partitions: …: wiping it and installing (--wipe lists it)
 ```
 
 If several machines report at once, the questions come one at a time.
+
+### A disk that holds a node
+
+`--wipe` doesn't cover a machine that has become a node. Once a machine is
+claimed or seeded and its `node.toml` is written, it labels its data
+partition's filesystem `reliaburger-node` (the image ships it as
+`reliaburger-data`). The installer's report carries that label, and `relish
+netboot` then asks you, even for a machine that `--wipe` lists:
+
+```
+21:04:17 relish netboot: 8c:ec:4b:54:51:92: /dev/mmcblk0, 15.6 GB, gpt, 6 partitions: vfat "ESP", …, btrfs "reliaburger-node", …; it holds a Reliaburger node's data — wipe? [y/N]
+```
+
+Answer `y` only if you mean to take that node out of its cluster: a wipe
+loses its identity, its data and its volumes. Without a terminal, nobody can
+answer, so the disk is left alone:
+
+```
+21:04:17 http: 8c:ec:4b:54:51:92: disk /dev/mmcblk0, …: leaving it alone (it holds a node's data, and there's no terminal to ask on)
+```
+
+The installer then boots the node's own disk, so the node goes straight back
+to its cluster, with nobody at the machine. It puts the disk's boot entry
+first in the firmware's boot order, points the next boot at it and reboots,
+the same way it boots any disk that already holds Reliaburger OS:
+
+```
+reliaburger-install: /dev/mmcblk0 is untouched, and it holds Reliaburger OS; booting it (boot entry 0007, now first)
+```
+
+The node is gone from its cluster for as long as the network boot, the
+installer and the reboot take, so its replicas may move meanwhile. If
+the firmware won't take the boot entry, the installer powers the machine off
+after a minute instead, and you power it on again.
+
+A machine that's installed but never claimed holds nothing a reinstall would
+lose, so `--wipe` still wipes it without asking. The same rule holds without
+`relish netboot`: an installer booted by hand with `reliaburger.wipe=1`
+refuses a disk that holds a node, and boots it.
+
+The guard is best effort, so keep `--wipe` to the machines you mean to lose:
+
+- The label is set with `btrfs filesystem label`. If that fails, the node
+  keeps `reliaburger-data`, and `--wipe` erases it without asking. Bun tries
+  again on every start, and logs each failure as `can't label the data
+  volume reliaburger-node: …`.
+- Between `node.toml` being written and the label being set, there's a
+  short window in which the disk looks like any installed machine's.
+- A node removed from its cluster keeps the label. Reinstalling that
+  machine always needs your `y` at a terminal, `--wipe` or not.
 
 ### Watch the boot logs from your terminal
 

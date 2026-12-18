@@ -1,0 +1,18 @@
+#!/bin/bash
+# Does a disk hold a Reliaburger node's data?
+#
+#   holds-node <disk>
+#
+# A node relabels its data volume's filesystem from the image's
+# reliaburger-data to reliaburger-node once it's prepared (claimed or
+# seeded): `NODE_DATA_LABEL` in src/appliance/prepare.rs. blkid reads the
+# label from the btrfs superblock, so this needs no btrfs driver and
+# mounts nothing.
+#
+# Exit 0: it does, or lsblk can't tell; either way, don't wipe it without
+# the operator (#2885). Exit 1: no volume on it carries the label.
+set -uo pipefail
+
+disk=${1:?usage: holds-node <disk>}
+labels=$(lsblk -nlo LABEL "$disk") || exit 0
+grep -qx reliaburger-node <<<"$labels"

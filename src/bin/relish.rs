@@ -1339,8 +1339,9 @@ enum Command {
         #[arg(long, requires = "reinstall")]
         reinstall_again: bool,
         /// Wipe this machine's disk without asking if it isn't blank
-        /// (repeat for more). Other used disks are wiped only after a yes
-        /// at this terminal; with no terminal, they're left alone.
+        /// (repeat for more), unless it holds a node's data. Other used
+        /// disks, and a node's, are wiped only after a yes at this
+        /// terminal; with no terminal, they're left alone.
         #[arg(long = "wipe", value_name = "MAC", value_parser = parse_mac)]
         wipe: Vec<reliaburger::relish::netboot::MacAddress>,
         /// Which iPXE build PXE firmware gets: snp drives the network card
