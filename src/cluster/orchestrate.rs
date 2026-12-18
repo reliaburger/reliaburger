@@ -8541,8 +8541,14 @@ image = "web:v1"
         let now = 1_796_846_760 + 30; // a minute boundary, plus 30 s
         // `RollupGenerator` stamps the previous complete minute with its start.
         let newest_minute = now - now % 60 - 60;
+        // A minute before the window at ten times the load: read in, it
+        // would move the average far off 100% (the window check that
+        // `MayoStore::query_avg`'s test made for a path nothing used).
+        let mut stale = burner_rollup("n1", newest_minute - 120);
+        stale.entries[0].aggregate.sum = 50.0;
         {
             let mut w = store.write().await;
+            w.ingest(&stale);
             w.ingest(&burner_rollup("n1", newest_minute));
             w.flush().await.unwrap();
         }
