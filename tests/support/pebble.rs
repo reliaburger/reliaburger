@@ -8,6 +8,10 @@
 //! CA's HTTP-01 validation reaches the ingress under test.
 //!
 //! Dropping a `Pebble` kills both children by their handles.
+//!
+//! Its ports come from the leased test range in `bun_process.rs`, so a test
+//! binary that includes this module also includes that one as
+//! `mod bun_process`.
 
 // Each test binary that includes this uses part of it.
 #![allow(dead_code)]
@@ -16,6 +20,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+use super::bun_process::{PortBlockReservation, reserve_port_block_lease};
 
 /// The environment variable naming the directory with `pebble` and
 /// `pebble-challtestsrv`.
@@ -43,11 +49,14 @@ pub struct Pebble {
     pebble: Child,
     dns: Child,
     _work: tempfile::TempDir,
+    // Held until both children are gone, so no other test leases a port
+    // they bind.
+    _lease: Option<PortBlockReservation>,
 }
 
-/// A free loopback port. Another process can take it before the caller
-/// binds it, so [`Pebble::start_with_ports`] retries a start that lost one
-/// (#3026).
+/// A free loopback port from the kernel. Another process can take it before
+/// the caller binds it; Pebble's own ports come from [`PebblePorts::fresh`]
+/// instead (#3026).
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -63,7 +72,7 @@ pub fn pebble_dir() -> Option<PathBuf> {
 }
 
 /// The loopback ports one start of Pebble and its DNS server binds.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct PebblePorts {
     /// The ACME directory's listener.
     pub listen: u16,
@@ -76,18 +85,30 @@ pub struct PebblePorts {
     /// The TLS-ALPN-01 port Pebble validates against (it connects, never
     /// binds, but it must not clash with anything).
     pub tls: u16,
+    /// The lease on the block the ports came from, which the started
+    /// [`Pebble`] holds for its lifetime.
+    pub lease: Option<PortBlockReservation>,
 }
 
+/// How many ports [`PebblePorts::fresh`] leases.
+const PORT_COUNT: u16 = 5;
+
 impl PebblePorts {
-    /// Five free loopback ports, each racing every other process on the
-    /// host until a child binds it (#3026).
+    /// Five loopback ports from the leased test range (#3026). The lease
+    /// checks each is free for TCP and UDP (challtestsrv serves DNS on
+    /// both), and no other test process leases them while it's held. A
+    /// process outside the test suite can still take one, which
+    /// [`Pebble::start_with_ports`] retries.
     pub fn fresh() -> PebblePorts {
+        let lease = reserve_port_block_lease(PORT_COUNT);
+        let base = lease.base;
         PebblePorts {
-            listen: free_port(),
-            management: free_port(),
-            dns: free_port(),
-            dns_management: free_port(),
-            tls: free_port(),
+            listen: base,
+            management: base + 1,
+            dns: base + 2,
+            dns_management: base + 3,
+            tls: base + 4,
+            lease: Some(lease),
         }
     }
 }
@@ -105,8 +126,8 @@ impl Pebble {
 
     /// Like [`Pebble::start`], with each attempt's ports from `ports`. When
     /// a child exits before the directory answers, or reports `address
-    /// already in use`, another process took one of its ports between
-    /// [`free_port`] and the bind: both children are killed and the next
+    /// already in use`, a process outside the lease scheme took one of its
+    /// ports: both children are killed, the lease is dropped, and the next
     /// attempt starts on the next ports (#3026).
     pub async fn start_with_ports(
         bin: &Path,
@@ -141,6 +162,7 @@ impl Pebble {
             dns: dns_port,
             dns_management: dns_management_port,
             tls: tls_port,
+            lease,
         } = ports;
         let config = serde_json::json!({
             "pebble": {
@@ -214,6 +236,7 @@ impl Pebble {
             pebble,
             dns,
             _work: work,
+            _lease: lease,
         }
     }
 

@@ -20,6 +20,8 @@ use reliaburger::wrapper::types::WrapperConfig;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/bun_process.rs"]
+mod bun_process;
 #[path = "support/pebble.rs"]
 mod pebble;
 use pebble::{Pebble, PebbleOptions, PebblePorts, pebble_dir};
@@ -1042,10 +1044,10 @@ async fn a_renewal_a_dead_leader_started_still_completes() {
     council.shutdown().await.ok();
 }
 
-/// #3026: `free_port` drops its listener before Pebble binds, so another
-/// process can take the port first. A start whose directory port is held by
-/// someone else picks fresh ports and comes up, instead of waiting 20 s for
-/// a directory that never answers.
+/// #3026: Pebble's ports are leased, but a process outside the test suite
+/// can still take one before Pebble binds it. A start whose directory port
+/// is held by someone else picks fresh ports and comes up, instead of
+/// waiting 20 s for a directory that never answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "run with make test-acme"]
 async fn a_start_whose_port_was_taken_retries_on_fresh_ports() {
