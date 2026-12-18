@@ -13,7 +13,7 @@ This file is the short version. The longer records are:
 
 ## [0.4.0] - 2026-12-18
 
-The front door: ACME certificates for the ingress, an ingress address that fails over between nodes without a load balancer, and health checks that tell starting, readiness and restart apart. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0).
+The front door: ACME certificates for the ingress, an ingress address that fails over between nodes without a load balancer, and health checks that tell starting, readiness and restart apart. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), [release log](docs/release-log.md#040-the-front-door).
 
 ### Upgrading
 
@@ -986,6 +986,7 @@ The first release: signed binaries, and a managed three-node laptop cluster from
 - Multi-platform images don't run from Pickle.
 - Rootless runc is standalone only.
 
+[0.4.0]: https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0
 [0.3.6]: https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6
 [0.2.8]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.8
 [0.2.7]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.7

@@ -360,7 +360,7 @@ it never gets a cluster certificate. `relish apply` and `relish lint` refuse
 development, not a substitute for either mode.
 
 `tls = "acme"` gets a publicly trusted certificate from Let's Encrypt or
-another ACME CA (#1667, coming in 0.4.0). The cluster's leader orders one
+another ACME CA (#1667, from 0.4.0). The cluster's leader orders one
 certificate per host, proves the name with an HTTP-01 challenge that every
 node answers on port 80, and stores the certificate in council state, so
 every node serves it. Until it's issued, and while orders fail, the host is
