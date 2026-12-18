@@ -1,7 +1,9 @@
-# What relish v0.3.6 accepts, read from its -h pages by
+# What relish v0.4.0 accepts, read from its -h pages by
 # scripts/release/released_cli.py. Regenerate it when docs/website/install.sh's
 # default version changes; tests/suite/website.rs checks the two match.
-version	v0.3.6
+version	v0.4.0
+argument	relish addresses move	<NAME>
+argument	relish addresses remove	<NAME>
 argument	relish agent explain	[ID]
 argument	relish agent lease release	<KIND>
 argument	relish agent lease release	<NAME>
@@ -157,10 +159,16 @@ argument	relish upgrade plan	<VERSION>
 argument	relish upgrade rollback	[VERSION]
 argument	relish upgrade start	[VERSION]
 command	relish
+command	relish acme
+command	relish addresses
+command	relish addresses move
+command	relish addresses remove
 command	relish agent
 command	relish agent context
 command	relish agent diagnose
 command	relish agent explain
+command	relish agent fault
+command	relish agent fault list
 command	relish agent guide
 command	relish agent lease
 command	relish agent lease release
@@ -380,6 +388,8 @@ option	relish	--ca-cert	<CA_CERT>
 option	relish	--endpoint	<ENDPOINT>	
 option	relish	--token	<TOKEN>	
 option	relish	-o,--output	<OUTPUT>	human,json,yaml
+option	relish acme	--set	<FILE>	
+option	relish addresses move	--to	<TO>	
 option	relish agent	--max-bytes	<MAX_BYTES>	
 option	relish agent context	--events	<EVENTS>	
 option	relish agent context	--max-bytes	<MAX_BYTES>	
@@ -391,6 +401,10 @@ option	relish agent explain	--placement	<INSTANCE|APP>
 option	relish agent explain	--refusal	<APP>	
 option	relish agent explain	--restart	<INSTANCE>	
 option	relish agent explain	--rules		
+option	relish agent fault	--max-bytes	<MAX_BYTES>	
+option	relish agent fault list	--max-bytes	<MAX_BYTES>	
+option	relish agent fault list	--namespace	<NAMESPACE>	
+option	relish agent fault list	--node	<NODE>	
 option	relish agent guide	--max-bytes	<MAX_BYTES>	
 option	relish agent guide	--section	<SECTION>	
 option	relish agent lease	--max-bytes	<MAX_BYTES>	
@@ -449,7 +463,7 @@ option	relish agent propose	Bun API base URL. Overrides `RELIABURGER_ENDPOINT`,t
 option	relish agent propose	For `clear-fault`,the node that holds the fault,when two nodes hold a fault with the same	id	
 option	relish agent propose	For `set-env`,a key to remove; repeat it for	more	
 option	relish agent propose	How long it may wait for approval: 5m to 24h; 1h when left	out	
-option	relish agent propose	Largest answer to print,in bytes (at least 1024; by default 24576,81920 for `guide` and 40960 for `schema`). A bigger answer is trimmed,marked `truncated`,and says how to get the	rest	
+option	relish agent propose	Largest answer to print,in bytes (at least 1024; by default 24576,40960 for `schema`). A bigger answer is trimmed,marked `truncated`,and says how to get the	rest	
 option	relish agent propose	Output format: human,json,or yaml. Every command takes json and yaml except the interactive ones,which refuse them [default: human] [possible values: human,json,yaml]		human,json,yaml
 option	relish agent propose	Path to the cluster CA certificate (PEM). When set,the CLI reaches the agent API over HTTPS. Overrides	`RELIABURGER_CA_CERT`	
 option	relish agent propose	Print help (see more with	'--help')	
@@ -928,8 +942,10 @@ option	relish mcp	--namespace	<NAMESPACE>
 option	relish mcp	--no-logs		
 option	relish mcp	--propose		
 option	relish mcp	--toolsets	<TOOLSET>	
+option	relish metrics	--by-load		
 option	relish metrics	--name	<NAME>	
 option	relish metrics	--namespace	<NAMESPACE>	
+option	relish metrics	--quantile	<Q>	
 option	relish metrics	--since	<SINCE>	
 option	relish netboot	--address	<ADDRESS>	
 option	relish netboot	--for	<DURATION>	
@@ -940,6 +956,7 @@ option	relish netboot	--key	<PEM>
 option	relish netboot	--mac	<MAC>	
 option	relish netboot	--mode-dhcp-proxy		
 option	relish netboot	--reinstall		
+option	relish netboot	--reinstall-again		
 option	relish netboot	--stream-logs[=<WHICH>]		all,units
 option	relish netboot	--wipe	<MAC>	
 option	relish nodes	--unhealthy		
@@ -1014,6 +1031,7 @@ option	relish set env	--break-lease
 option	relish set env	--force		
 option	relish set env	--namespace	<NAMESPACE>	
 option	relish set env	--unset	<KEY>	
+option	relish setup	--accept-new-host-keys		
 option	relish setup	--advertise	<ADDRESSES>	
 option	relish setup	--api-port	<API_PORT>	
 option	relish setup	--binary-dir	<BINARY_DIR>	
@@ -1049,6 +1067,7 @@ option	relish setup	Release metadata URL [default:	https://github.com/reliaburge
 option	relish setup	Remove the cluster from the --ssh machines instead,and this machine's state for it. Asks first,unless	--yes	
 option	relish setup	The address peers should use for each machine,comma separated,in the same	order	
 option	relish setup	The cluster's name: `laptop` for a laptop cluster,`servers` for one built over	SSH	
+option	relish setup	Trust a --ssh machine's SSH host key the first time this computer meets it,and record it in your known_hosts (OpenSSH's StrictHostKeyChecking=accept-new). Only a machine with no recorded key: a key that changed since it was recorded is still refused,and so is a known machine's key of another type. The report lists each fingerprint: compare them with the machines'	consoles	
 option	relish setup	Use explicitly supplied Linux binaries for development before a release	exists	
 option	relish setup	What each node is sized for: `standard` (2 GiB),or `lite` for 1 GiB VMs or machines,with coarser metrics [default: standard] [possible values: standard,lite]		standard,lite
 option	relish sign	--key	<KEY>	

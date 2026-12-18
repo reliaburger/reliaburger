@@ -339,8 +339,7 @@ is a field the node can't honour; nothing is silently dropped.
 
 An `[address.NAME]` table declares a failover address (see `networking`, "An
 address that moves"). The name is a lowercase DNS label; a cluster may declare
-up to eight, no two with the same IP. `relish addresses` shows who holds each
-*(0.4.0, not in 0.3.6)*.
+up to eight, no two with the same IP. `relish addresses` shows who holds each.
 
 | Field | Meaning |
 |-------|---------|
@@ -688,10 +687,10 @@ See [networking and ingress](03_networking.md).
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
 - `relish routes`: Show the ingress routing table as the answering node serves it, with each route's request body limit there
 - `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced
-- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only) *(0.4.0, not in 0.3.6)*
-- `relish addresses`: The cluster's failover addresses: who holds each, and moving or removing one *(0.4.0, not in 0.3.6)*
-  - `relish addresses move <NAME>`: Hand an address over to another node (admin only), gracefully: the holder drains, gives it up, and the leader grants it on *(0.4.0, not in 0.3.6)*
-  - `relish addresses remove <NAME>`: Remove an address (admin only). Its holder gives it up first *(0.4.0, not in 0.3.6)*
+- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only)
+- `relish addresses`: The cluster's failover addresses: who holds each, and moving or removing one
+  - `relish addresses move <NAME>`: Hand an address over to another node (admin only), gracefully: the holder drains, gives it up, and the leader grants it on
+  - `relish addresses remove <NAME>`: Remove an address (admin only). Its holder gives it up first
 
 ### Watch what's running
 
@@ -739,8 +738,8 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first
-  - `relish agent fault`: Every active fault you may see, on every node, soonest to expire first *(0.4.0, not in 0.3.6)*
-    - `relish agent fault list`: Every active fault you may see, on every node, soonest to expire first *(0.4.0, not in 0.3.6)*
+  - `relish agent fault`: Every active fault you may see, on every node, soonest to expire first
+    - `relish agent fault list`: Every active fault you may see, on every node, soonest to expire first
   - `relish agent upgrade-check`: Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`
   - `relish agent verify`: Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown`
   - `relish agent report --title <TITLE> --what-happened <WHAT_HAPPENED> --expected <EXPECTED> --not-tested <NOT_TESTED> --caught-by <CAUGHT_BY> --out <OUT>`: Draft a redacted bug report for a human to post. Never posts

@@ -720,6 +720,7 @@ promises more, each with its issue.
   Exit test: a rolling OS update of three appliance nodes under load, where a
   volume app keeps every acknowledged write and moves once, replicated apps
   never drop below their budget, and no instance dies without its stop hook.
+  In progress, next after 0.4.0.
 - [ ] **0.4.2: "When a node dies"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
   volume on a second node and failover with a stated data-loss window

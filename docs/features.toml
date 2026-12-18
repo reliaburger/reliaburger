@@ -31,10 +31,10 @@
 # After each release, update the statuses, `since` versions and `release`
 # below (docs/releasing.md, step 10).
 
-release = "0.3.6"
-released = "12 December 2026"
-reviewed = "12 December 2026"
-review = "docs/qualification/2026-12-12-features-review.md"
+release = "0.4.0"
+released = "18 December 2026"
+reviewed = "18 December 2026"
+review = "docs/qualification/2026-12-18-features-review.md"
 
 # GitHub milestone numbers, for the links on planned rows.
 [milestones]
@@ -183,7 +183,7 @@ summary = "An `[app.*]` block gives an image, replicas, resources, environment, 
 restrictions = "GPU requests above zero are refused until GPU support lands."
 issues = []
 docs = ["docs/manual/01_deploy-an-app.md", "docs/manual/01_deploy-an-app.md#health-checks"]
-evidence = "The gate's soak runs six apps with health checks (scripts/release/sustained/soak-workloads.toml) and, from 0.4.0, the health lane (scripts/release/sustained/features/health.*, soak_features/health.py): a tcp, an exec and an http check on every node, one withdrawn and restored without a restart each cycle; the staged install applies the burger demo. GPU refusal: manual 01 'What a field can't do'."
+evidence = "The gate's soak runs six apps with health checks (scripts/release/sustained/soak-workloads.toml) and, from 0.4.0, the health lane (scripts/release/sustained/features/health.*, soak_features/health.py): a tcp, an exec and an http check on every node, one withdrawn and restored without a restart each cycle; the staged install applies the burger demo. In 0.4.0's 8-hour final (qualification/2026-12-17-v0.4.0-jobs-final.md): 8 withdrawals and returns with 0 failed and 0 restarted, 160 ingress answers while out and 0 from the withdrawn instance; the exec-checked slow starter read ready 984 times and was never given up, with 0 probe leaks; the tcp-checked Redis read ready 1,023 times. The V02 and jobs fast tiers passed the same checks. GPU refusal: manual 01 'What a field can't do'."
 
 [[group.feature]]
 name = "Rolling deploys with automatic rollback"
@@ -493,10 +493,10 @@ name = "Egress allowlists"
 status = "beta"
 since = "0.2.0"
 summary = "Apps and jobs can be held to the hosts and networks they list."
-restrictions = "An app with an egress allowlist can't have sidecars: config refuses the pair until sidecars get allowlists of their own (#1315). Service VIPs are exempt and left to namespace isolation (manual 03). In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes, cause not yet known."
+restrictions = "An app with an egress allowlist can't have sidecars: config refuses the pair until sidecars get allowlists of their own (#1315). Service VIPs are exempt and left to namespace isolation (manual 03). In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes, cause not yet known; 0.4.0's soaks didn't see it again."
 issues = [1315]
 docs = ["docs/manual/03_networking.md#who-may-connect"]
-evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie and, since 0.4.0, the VIP exemption (#2685); config refuses a sidecar beside an egress allowlist; sidecar egress itself is in #1315, which blocks Ready. Gate from 0.3.6, on probation: scripts/release/soak_features/network.py. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes outside fault windows (qualification/2026-12-11-v0.3.6-jobs-final.md), so the probation check failed and the row stays Beta until that's understood."
+evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie and, since 0.4.0, the VIP exemption (#2685); config refuses a sidecar beside an egress allowlist; sidecar egress itself is in #1315, which blocks Ready. Gate from 0.3.6, on probation: scripts/release/soak_features/network.py. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes outside fault windows (qualification/2026-12-11-v0.3.6-jobs-final.md), so the probation check failed. In every 0.4.0 soak it passed (in the 8-hour final the listed port was reached 24,068 times with no outage outside fault windows, and the unlisted port and outside address refused 24,127 times each, 0 connected; qualification/2026-12-17-v0.4.0-jobs-final.md), but the 0.3.6 outage is still unexplained and #1315 still blocks Ready, so the row stays Beta from the 0.4.0 review."
 
 # --- Ingress and TLS ---------------------------------------------------------
 
@@ -546,13 +546,13 @@ evidence = "`make test-acme` issues and renews against Pebble in CI (tests/acme_
 
 [[group.feature]]
 name = "Failover ingress address"
-status = "planned"
-milestone = "0.4.0"
+status = "beta"
+since = "0.4.0"
 summary = "One LAN address that the council keeps on exactly one ingress node and moves when that node stops or dies, so a router's port forward needs no load balancer."
-restrictions = "Layer 2 only: no BGP, and most VPS networks ignore gratuitous ARP. Linux, rootful Bun."
+restrictions = "Layer 2 only: no BGP, and most VPS networks ignore gratuitous ARP. Linux, rootful Bun. New in 0.4.0; the Wyse exit test (#2109) and the staged install's check are still to pass."
 issues = [2109]
 docs = ["docs/manual/03_networking.md#an-address-that-moves", "docs/design/ingress-wrapper.md"]
-evidence = "Built on the release-0-4-0 train (#2109): unit, property, in-process cluster, network-namespace and bridge tests, and the QEMU appliance trio. The soak moves it every cycle and the staged install moves it once, both on probation. Planned until a gate exercises it and the Wyse exit test passes."
+evidence = "Shipped in 0.4.0 (#2109): unit, property, in-process cluster, network-namespace and bridge tests, and the QEMU appliance trio. The soak (scripts/release/soak_features/, front_address) moves it by hand and kills its holder's Bun every cycle; it passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.4.0's candidate (qualification/2026-12-17-v0.4.0-sustained-v02-fast.md, qualification/2026-12-17-v0.4.0-jobs-fast.md and qualification/2026-12-17-v0.4.0-jobs-final.md, 'Feature coverage (gated)'). In the final: 4 moves by hand (longest gap 3.0 s) and 4 after a kill (longest 10.4 s), 0 failed; 363 listings with 0 unheld and 0 with two nodes. The staged install's check, on probation, failed in all four 0.4.0 installs because the step found a node address on only one VM and never declared an address, a harness gap (qualification/2026-12-17-v0.4.0-release-closure.md). On a candidate-3 lab build on three Wyse 3040s a move took 2.8 to 3.2 s and a crash failover 8.2 to 9.4 s, 3 of 3 rounds; #2109 stays open for the Wyse exit test. Beta from the 0.4.0 review."
 
 # --- Security and identity ---------------------------------------------------
 
@@ -705,13 +705,13 @@ evidence = "Gate: the soak's writer and Redis keep data on managed volumes, and 
 
 [[group.feature]]
 name = "Host-path volumes"
-status = "beta"
+status = "ready"
 since = "0.1.0"
 summary = "A volume can mount a host directory that the node's `allowed_host_paths` covers."
 restrictions = "Refused by default. Rootless Bun can't mount, so it re-opens each path without following links just before `runc run` and runc mounts it by name: a narrow window remains there. Rootful Bun mounts what it opened, so a path swapped for a symlink fails the start."
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#host-paths"]
-evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Since 0.4.0 rootful Bun bind-mounts the descriptor it opened with O_NOFOLLOW, and `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` reproduces the old race on real runc (#2644). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a node token through a host path in every instance, and it passed in every 0.3.6 soak (401 reads, 0 wrong, in qualification/2026-12-11-v0.3.6-jobs-final.md). The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak: the soak part is done, and Ready waits on clean 0.4.0 gate evidence."
+evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Since 0.4.0 rootful Bun bind-mounts the descriptor it opened with O_NOFOLLOW, and `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` reproduces the old race on real runc (#2644). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a node token through a host path in every instance, and it passed in every 0.3.6 soak (401 reads, 0 wrong, in qualification/2026-12-11-v0.3.6-jobs-final.md). The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak. Both are done: kitchen.py's host-path check passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.4.0's candidate (in the final, 410 reads, 0 wrong, 0 stale heartbeats; qualification/2026-12-17-v0.4.0-jobs-final.md). Ready from the 0.4.0 review."
 
 [[group.feature]]
 name = "Snapshots and scheduled backups"
@@ -833,7 +833,7 @@ summary = "Four built-in rules on CPU, memory and disk, plus a critical alert fo
 restrictions = "You can't define your own alert rules yet (#1773, planned for 0.4.2)."
 issues = [1773]
 docs = ["docs/manual/04_observability.md#alerts"]
-evidence = "Manual 04 'Alerts': 'You can't define your own rules yet.' Job failure alerts since 0.2.0. Gate from 0.3.6, on probation: scripts/release/soak_features/observe.py. In 0.3.6's 8-hour final 1,355 deliveries were all signed and verified and 112 metric alerts all resolved, but 1 of 45 failed runs of soak-observe-fail was never alerted (qualification/2026-12-11-v0.3.6-jobs-final.md), so the row stays Beta. The README's 'Alert rules evaluate in the agent' and the 'Prometheus, Alertmanager' row of 'What you don't install' read as if you could define your own."
+evidence = "Manual 04 'Alerts': 'You can't define your own rules yet.' Job failure alerts since 0.2.0. Gate from 0.3.6, on probation: scripts/release/soak_features/observe.py. In 0.3.6's 8-hour final 1,355 deliveries were all signed and verified and 112 metric alerts all resolved, but 1 of 45 failed runs of soak-observe-fail was never alerted (qualification/2026-12-11-v0.3.6-jobs-final.md), so the row stayed Beta. Every 0.4.0 soak passed it (in the 8-hour final 1,423 deliveries all verified, 46 of 46 failed runs alerted, slowest 2 s, and 116 firings all resolved; qualification/2026-12-17-v0.4.0-jobs-final.md). It stays Beta from the 0.4.0 review, which needs one clean release before moving a row that failed, and you still can't define your own rules. The README's 'Alert rules evaluate in the agent' and the 'Prometheus, Alertmanager' row of 'What you don't install' read as if you could define your own."
 needs_maintainer = "Soften the README's Alertmanager comparison until #1773 lands?"
 
 [[group.feature]]
@@ -916,7 +916,7 @@ summary = "`relish cluster export DIR --seal-to KEY` writes a cluster's apps, sc
 restrictions = "It has to run on the cluster you leave, so it helps from 0.3.6 to the next format bump, not from 0.3.5. It carries configuration, not volume data or history."
 issues = []
 docs = ["docs/manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster"]
-evidence = "Shipped in 0.3.6 (#2108), with export, import and sealing tests. Its format is its own, so a `protocol` or `state` bump doesn't break it. The release gate doesn't export a cluster yet."
+evidence = "Shipped in 0.3.6 (#2108), with export, import and sealing tests. Its format is its own, so a `protocol` or `state` bump doesn't break it. 0.4.0's crossing (qualification/2026-12-18-v0.4.0-export-import-crossing.md) exported a three-node published 0.3.6 laptop cluster (four apps, a cron job, two namespaces with a quota and a namespace key, a permission, two policies, an ingress route and two secrets) and imported it into a fresh 0.4.0 candidate cluster: every app ran and was ready within 48 s, both secrets decrypted, the policy refused, the cron job fired, and a re-export matched. It ran once, by hand, on laptop clusters, outside the gate's chain, so the row stays Beta from the 0.4.0 review."
 
 [[group.feature]]
 name = "OS updates"
@@ -1124,7 +1124,7 @@ summary = "`relish agent setup` adds Reliaburger to Claude Code, Codex, Cursor, 
 restrictions = "It edits the configs of Claude Code, Codex, Cursor, VS Code, Goose and Gemini CLI; the gate checks Claude Code and Codex."
 issues = []
 docs = ["docs/manual/16_working-with-an-ai-agent.md#wiring-up-your-agent"]
-evidence = "Gate from 0.3.6: the staged install's agent steps (scripts/release/staged/20-agent.sh) run `relish agent setup claude-code codex`: a diff that writes nothing, `--yes` writing both configs, a second run changing nothing and `--remove --yes` taking them out, and a FAIL fails the install. Every check passed in both of the gate's staged installs (qualification/2026-12-11-v0.3.6-staged-install-apple-silicon.md and -2.md, 'Feature steps') and both of the release build's (qualification/2026-12-12-v0.3.6-release-staged-install-apple-silicon.md and -2.md): 4 checks in each. Ready from the 0.3.6 review."
+evidence = "Gate from 0.3.6: the staged install's agent steps (scripts/release/staged/20-agent.sh) run `relish agent setup claude-code codex`: a diff that writes nothing, `--yes` writing both configs, a second run changing nothing and `--remove --yes` taking them out, and a FAIL fails the install. Every check passed in both of the gate's staged installs (qualification/2026-12-11-v0.3.6-staged-install-apple-silicon.md and -2.md, 'Feature steps') and both of the release build's (qualification/2026-12-12-v0.3.6-release-staged-install-apple-silicon.md and -2.md): 4 checks in each. Ready from the 0.3.6 review. In 0.4.0's four installs (the gate's two and the release build's two) one check, on probation, failed: it looks for a bare `relish` in the `relish mcp` entry, and setup now writes relish's full path, a harness artefact ({F}release-closure.md). The row stays Ready from the 0.4.0 review."
 
 [[group.feature]]
 name = "Agent gym"

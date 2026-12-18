@@ -1,0 +1,413 @@
+{
+  "categories": {
+    "perfcpu-host": {
+      "rows": [
+        {
+          "candidate": 40.190380761523045,
+          "category": "idle (no runnable work)",
+          "points": 0.25300601202404494,
+          "previous": 39.937374749499
+        },
+        {
+          "candidate": 0.0,
+          "category": "Bun: GitOps loop",
+          "points": -0.00250501002004008,
+          "previous": 0.00250501002004008
+        },
+        {
+          "candidate": 0.062625250501002,
+          "category": "Bun: task ledger (group commit, fsync)",
+          "points": 0.010020040080160317,
+          "previous": 0.05260521042084168
+        },
+        {
+          "candidate": 10.608717434869739,
+          "category": "Bun: task-array leader tick and node sync",
+          "points": 0.24048096192384705,
+          "previous": 10.368236472945892
+        },
+        {
+          "candidate": 0.00501002004008016,
+          "category": "Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)",
+          "points": 0.00501002004008016,
+          "previous": 0.0
+        },
+        {
+          "candidate": 0.03256513026052104,
+          "category": "Bun: Raft core and log",
+          "points": -0.015030060120240482,
+          "previous": 0.04759519038076152
+        },
+        {
+          "candidate": 0.03507014028056112,
+          "category": "Bun: agent loop and supervisor",
+          "points": 0.0125250501002004,
+          "previous": 0.022545090180360723
+        },
+        {
+          "candidate": 0.045090180360721446,
+          "category": "Bun: API server",
+          "points": 0.007515030060120241,
+          "previous": 0.037575150300601205
+        },
+        {
+          "candidate": 0.03507014028056112,
+          "category": "Bun: metrics (Mayo)",
+          "points": 0.0,
+          "previous": 0.03507014028056112
+        },
+        {
+          "candidate": 0.0,
+          "category": "Bun: gossip (Mustard)",
+          "points": -0.00501002004008016,
+          "previous": 0.00501002004008016
+        },
+        {
+          "candidate": 0.08266533066132264,
+          "category": "Bun: containers (Grill)",
+          "points": -0.0025050100200400827,
+          "previous": 0.08517034068136273
+        },
+        {
+          "candidate": 0.01753507014028056,
+          "category": "Bun: other Reliaburger code",
+          "points": 0.00501002004008016,
+          "previous": 0.012525050100200401
+        },
+        {
+          "candidate": 1.2274549098196392,
+          "category": "Bun: async runtime (scheduler, timers, parking)",
+          "points": 0.11022044088176353,
+          "previous": 1.1172344689378757
+        },
+        {
+          "candidate": 0.00250501002004008,
+          "category": "Bun: uncategorised (extend the map)",
+          "points": 0.00250501002004008,
+          "previous": 0.0
+        },
+        {
+          "candidate": 3.4919839679358717,
+          "category": "helper/child: clone3 (process creation)",
+          "points": -0.15531062124248507,
+          "previous": 3.647294589178357
+        },
+        {
+          "candidate": 7.054108216432866,
+          "category": "helper/child: execve",
+          "points": -0.05010020040080132,
+          "previous": 7.104208416833667
+        },
+        {
+          "candidate": 6.851202404809619,
+          "category": "helper/child: exit and address-space teardown",
+          "points": 0.19789579158316606,
+          "previous": 6.653306613226453
+        },
+        {
+          "candidate": 6.492985971943888,
+          "category": "helper/child: page faults",
+          "points": -0.05511022044088154,
+          "previous": 6.54809619238477
+        },
+        {
+          "candidate": 10.450901803607215,
+          "category": "helper: wait, poll, pipes and socket syscalls",
+          "points": -0.26052104208416793,
+          "previous": 10.711422845691382
+        },
+        {
+          "candidate": 2.2545090180360723,
+          "category": "helper: user space and other kernel",
+          "points": 0.0350701402805611,
+          "previous": 2.219438877755511
+        },
+        {
+          "candidate": 8.076152304609218,
+          "category": "busybox task: user space and other kernel",
+          "points": 0.1377755511022043,
+          "previous": 7.938376753507014
+        },
+        {
+          "candidate": 0.02004008016032064,
+          "category": "relish (raw scenario spawner and bench client)",
+          "points": -0.0025050100200400827,
+          "previous": 0.022545090180360723
+        },
+        {
+          "candidate": 2.9634268537074147,
+          "category": "other processes and kernel threads",
+          "points": -0.4684368737474953,
+          "previous": 3.43186372745491
+        }
+      ],
+      "title": "host jobs, share of the VM"
+    },
+    "perfcpu-idle": {
+      "rows": [
+        {
+          "candidate": 0.970873786407767,
+          "category": "Bun: GitOps loop",
+          "points": 0.151201655260226,
+          "previous": 0.819672131147541
+        },
+        {
+          "candidate": 0.970873786407767,
+          "category": "Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)",
+          "points": 0.151201655260226,
+          "previous": 0.819672131147541
+        },
+        {
+          "candidate": 2.912621359223301,
+          "category": "Bun: Raft core and log",
+          "points": -8.562788476842272,
+          "previous": 11.475409836065573
+        },
+        {
+          "candidate": 11.650485436893204,
+          "category": "Bun: agent loop and supervisor",
+          "points": 3.453764125417795,
+          "previous": 8.19672131147541
+        },
+        {
+          "candidate": 14.563106796116505,
+          "category": "Bun: API server",
+          "points": 6.366385484641096,
+          "previous": 8.19672131147541
+        },
+        {
+          "candidate": 12.62135922330097,
+          "category": "Bun: metrics (Mayo)",
+          "points": 1.965621518382937,
+          "previous": 10.655737704918034
+        },
+        {
+          "candidate": 0.970873786407767,
+          "category": "Bun: gossip (Mustard)",
+          "points": 0.970873786407767,
+          "previous": 0.0
+        },
+        {
+          "candidate": 0.970873786407767,
+          "category": "Bun: service discovery (Onion)",
+          "points": 0.970873786407767,
+          "previous": 0.0
+        },
+        {
+          "candidate": 30.097087378640776,
+          "category": "Bun: containers (Grill)",
+          "points": -1.0504536049657816,
+          "previous": 31.147540983606557
+        },
+        {
+          "candidate": 6.796116504854369,
+          "category": "Bun: other Reliaburger code",
+          "points": -7.957981855801369,
+          "previous": 14.754098360655737
+        },
+        {
+          "candidate": 16.50485436893204,
+          "category": "Bun: async runtime (scheduler, timers, parking)",
+          "points": 2.570428139423843,
+          "previous": 13.934426229508198
+        },
+        {
+          "candidate": 0.970873786407767,
+          "category": "Bun: uncategorised (extend the map)",
+          "points": 0.970873786407767,
+          "previous": 0.0
+        }
+      ],
+      "title": "idle cluster, share of Bun"
+    }
+  },
+  "control": [],
+  "findings": [
+    {
+      "detail": "11.5% to 2.9%, -8.6 points",
+      "rule": "category-move",
+      "severity": "explain",
+      "subject": "Bun: Raft core and log (idle cluster, share of Bun)"
+    },
+    {
+      "detail": "8.2% to 14.6%, +6.4 points",
+      "rule": "category-move",
+      "severity": "explain",
+      "subject": "Bun: API server (idle cluster, share of Bun)"
+    },
+    {
+      "detail": "14.8% to 6.8%, -8.0 points",
+      "rule": "category-move",
+      "severity": "explain",
+      "subject": "Bun: other Reliaburger code (idle cluster, share of Bun)"
+    }
+  ],
+  "idle": [
+    {
+      "candidate": {
+        "high": 0.013656718616935806,
+        "low": 0.012989505349809968,
+        "median": 0.013322071588573417,
+        "n": 3
+      },
+      "field": "bun_cpu_cores",
+      "interval": [
+        0.7960483945601142,
+        0.8725298667455934
+      ],
+      "previous": {
+        "high": 0.01632006150139766,
+        "low": 0.015651863778455326,
+        "median": 0.01631748200056078,
+        "n": 3
+      },
+      "ratio": 0.8164293723820613,
+      "title": "Bun's CPU, share of one core",
+      "verdict": "improvement"
+    },
+    {
+      "candidate": {
+        "high": 290.68760206267194,
+        "low": 286.50185902324444,
+        "median": 287.82367211937145,
+        "n": 3
+      },
+      "field": "bun_wakeups_per_second",
+      "interval": [
+        0.9014264201995066,
+        0.9325981586660429
+      ],
+      "previous": {
+        "high": 319.29802108048864,
+        "low": 311.69652155271433,
+        "median": 311.6972071943855,
+        "n": 3
+      },
+      "ratio": 0.9234079275528264,
+      "title": "Bun's context switches a second",
+      "verdict": "no clear change"
+    },
+    {
+      "candidate": {
+        "high": 197968,
+        "low": 197536,
+        "median": 197916,
+        "n": 3
+      },
+      "field": "bun_rss_kb",
+      "interval": [
+        1.0571789437629782,
+        1.106114786340068
+      ],
+      "previous": {
+        "high": 186852,
+        "low": 178976,
+        "median": 182268,
+        "n": 3
+      },
+      "ratio": 1.0858516031338468,
+      "title": "Bun's RSS, KiB",
+      "verdict": "no clear change"
+    }
+  ],
+  "rates": [
+    {
+      "candidate": {
+        "high": 37515.65,
+        "low": 33118.9,
+        "median": 33605.816666666666,
+        "n": 3
+      },
+      "interval": [
+        0.9009320530635772,
+        1.0044028036582493
+      ],
+      "previous": {
+        "high": 37351.2,
+        "low": 33797.5,
+        "median": 37301.166666666664,
+        "n": 3
+      },
+      "ratio": 0.9009320530635772,
+      "relative_candidate": 1.0,
+      "relative_previous": 1.0,
+      "steady_candidate": null,
+      "steady_previous": null,
+      "title": "Raw VM processes (calibration)",
+      "verdict": "no clear change",
+      "window": "raw"
+    },
+    {
+      "candidate": {
+        "high": 15500.0,
+        "low": 15233.333333333334,
+        "median": 15500.0,
+        "n": 3
+      },
+      "interval": [
+        0.9827956989247312,
+        1.0
+      ],
+      "previous": {
+        "high": 15500.0,
+        "low": 15500.0,
+        "median": 15500.0,
+        "n": 3
+      },
+      "ratio": 1.0,
+      "relative_candidate": 0.4612296779972118,
+      "relative_previous": 0.41553660073188065,
+      "steady_candidate": {
+        "high": 15841.584158415839,
+        "low": 15841.584158415839,
+        "median": 15841.584158415839,
+        "n": 3
+      },
+      "steady_previous": {
+        "high": 15880.89330024814,
+        "low": 15880.89330024814,
+        "median": 15880.89330024814,
+        "n": 3
+      },
+      "title": "Host jobs, default cap",
+      "verdict": "no clear change",
+      "window": "host"
+    },
+    {
+      "candidate": {
+        "high": 10566.666666666666,
+        "low": 10166.666666666666,
+        "median": 10316.666666666666,
+        "n": 3
+      },
+      "interval": [
+        0.9129793510324483,
+        0.9709035222052066
+      ],
+      "previous": {
+        "high": 11300.0,
+        "low": 10883.333333333334,
+        "median": 11116.666666666666,
+        "n": 3
+      },
+      "ratio": 0.9280359820089955,
+      "relative_candidate": 0.3069905061078216,
+      "relative_previous": 0.29802463729910145,
+      "steady_candidate": {
+        "high": 11215.88089330025,
+        "low": 11017.369727047148,
+        "median": 11116.625310173698,
+        "n": 3
+      },
+      "steady_previous": {
+        "high": 12109.181141439207,
+        "low": 11538.461538461539,
+        "median": 11736.97270471464,
+        "n": 3
+      },
+      "title": "Shared containers",
+      "verdict": "no clear change",
+      "window": "shared"
+    }
+  ]
+}

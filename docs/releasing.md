@@ -1112,10 +1112,13 @@ same losses, but it's the first that doesn't need your manifests: 0.3.6 has
 from the 0.3.6 cluster, start the 0.4.0 one, and import, as the manual's
 [Upgrades chapter](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)
 shows; the export's `manifest.toml` lists what it left out (tokens, history,
-volume data and the rest). 0.4.0's gate didn't run this crossing
-([closure](qualification/2026-12-17-v0.4.0-release-closure.md#not-run-in-this-gate)),
-so check every app comes up healthy before you throw the old cluster's data
-directories away.
+volume data and the rest). We ran this crossing for 0.4.0 on a laptop
+cluster: four apps, a cron job, namespaces, a quota, policies and two
+secrets came across, and every app was ready 48 s after the import
+([record](qualification/2026-12-18-v0.4.0-export-import-crossing.md)).
+Tokens and the one-shot job don't cross, and an SSH-built or appliance
+cluster wasn't tried, so still check every app comes up healthy before you
+throw the old cluster's data directories away.
 
 Four things to check before you start the fresh cluster:
 
@@ -1580,7 +1583,7 @@ and the [release asset digest fields](https://docs.github.com/en/rest/releases/r
 The website and installer are separate static assets under `docs/website`,
 published by `static.yml`. GitHub Pages cannot select a different response for
 curl and a browser at `/`; the shell endpoint is `/install.sh`. The bootstrap
-installs the version in its `RELIABURGER_VERSION` default (`v0.3.6` today), so
+installs the version in its `RELIABURGER_VERSION` default (`v0.4.0` today), so
 bump that default in the same change that announces a newer release. Both
 scripts need a mode, `--laptop` or `--install-only`; with none they explain the
 choices and exit 2. For a release from before 0.2.2 the bootstrap drops
