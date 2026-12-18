@@ -104,6 +104,33 @@ If it can't add the port (`nft` fails, or the perimeter isn't loaded within 30
 seconds of Bun starting), that launch fails rather than start the workload
 unprotected: a deploy reports it, and a restart retries with its usual
 backoff.
+
+That changed in 0.4.1. Before it, a node whose perimeter never loaded ran its
+workloads anyway and printed only a warning. Now, if Bun's first load of the
+perimeter never succeeds (`nft` isn't installed, or the kernel rejects a rule,
+say on a kernel built without nftables sets), every workload with a host port
+inside `port_range` fails to start on that node, each after waiting 30
+seconds. Workloads with no published port, and host apps whose `port` is
+outside the range, still start. You see it three ways:
+
+- The deploy fails with `container default__web-0 failed to start: the
+  perimeter firewall wasn't in place within 30s to close host port 21007`.
+- Bun's log repeats `warning: firewall reconciliation failed:` with `nft`'s
+  own error, every few seconds, as it retries:
+
+  ```sh
+  journalctl -u bun | grep 'firewall reconciliation failed'
+  ```
+
+- `relish wtf` has no perimeter check of its own: it shows the app short of
+  replicas on that node, and the reason is in the two places above.
+
+Fix what `nft` complains about: install the `nftables` package so `nft` is on
+Bun's `PATH`, or, for a rejected rule, load the missing kernel modules
+(`sudo modprobe nf_tables`) or move to a kernel with nftables sets. Check with
+`sudo nft list tables`. Bun retries every tick, so no restart is needed: the
+next load that succeeds lets the waiting launches through, and the restart
+backoff starts the ones that already failed.
 Another service on the node that listens inside the range (a monitoring agent
 on 10050, memcached on 11211) keeps answering everyone, and Bun never hands
 out a port something already listens on. A host app (`exec` or `script`)

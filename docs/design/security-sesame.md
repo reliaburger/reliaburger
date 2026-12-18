@@ -1859,8 +1859,11 @@ a cover added after its read. A cover waits for the process's first rebuild:
 after a crash, adoption reserves the surviving workloads' ports before the
 loop starts, the first tick's rebuild renders exactly those (plus anything
 allocated since), and nothing new is published until it has landed. A cover
-that can't complete fails the launch rather than publish an unprotected port.
-The tick rebuilds whenever `PublishedPorts`' view of the kernel's set differs from
+that can't complete fails the launch rather than publish an unprotected port,
+so a node whose perimeter never loads (`nft` missing, a rule the kernel
+rejects) fails every launch with an in-range host port after 30 s
+(`FirewallError::NotInPlace`); before #2537 it ran them with a warning. The
+tick rebuilds whenever `PublishedPorts`' view of the kernel's set differs from
 the allocator's ports, which catches a port a failed launch covered and then
 released. A failed rebuild clears that view and asks for another, since an
 `nft` killed on its timeout may have committed. A host app awaiting its
