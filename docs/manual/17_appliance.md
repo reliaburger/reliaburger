@@ -395,9 +395,10 @@ disk on its own. Before it writes anything, it reports what's on the disk to
 
 Type `y` and Enter to wipe it and install. Anything else, or no answer within
 10 minutes, leaves the disk as it was. The installer says so on the machine's
-console and powers it off. For the rest of that `relish netboot` run, the
-machine is told to boot its own disk and isn't asked again. Start `relish
-netboot` again to be asked again.
+console. If the disk holds Reliaburger OS, the installer boots it; anything
+else, such as ThinOS, and it powers the machine off after a minute. For the
+rest of that `relish netboot` run, the machine is told to boot its own disk
+and isn't asked again. Start `relish netboot` again to be asked again.
 
 A blank disk installs without a question. A disk that already holds
 Reliaburger OS doesn't install at all: the installer boots it, unless
@@ -445,12 +446,24 @@ answer, so the disk is left alone:
 21:04:17 http: 8c:ec:4b:54:51:92: disk /dev/mmcblk0, …: leaving it alone (it holds a node's data, and there's no terminal to ask on)
 ```
 
-The installer then powers the machine off, as after any no. Power it on
-again: for the rest of that run, `relish netboot` tells it to boot its own
-disk. A machine that's installed but
-never claimed holds nothing a reinstall would lose, so `--wipe` still wipes it
-without asking. The same rule holds without `relish netboot`: an installer
-booted by hand with `reliaburger.wipe=1` refuses a disk that holds a node.
+The installer then boots the node's own disk, so the node goes straight back
+to its cluster, with nobody at the machine. It puts the disk's boot entry
+first in the firmware's boot order, points the next boot at it and reboots,
+the same way it boots any disk that already holds Reliaburger OS:
+
+```
+reliaburger-install: /dev/mmcblk0 is untouched, and it holds Reliaburger OS; booting it (boot entry 0007, now first)
+```
+
+The node is gone from its cluster for as long as the network boot, the
+installer and the reboot take, so its replicas may move meanwhile. If
+the firmware won't take the boot entry, the installer powers the machine off
+after a minute instead, and you power it on again.
+
+A machine that's installed but never claimed holds nothing a reinstall would
+lose, so `--wipe` still wipes it without asking. The same rule holds without
+`relish netboot`: an installer booted by hand with `reliaburger.wipe=1`
+refuses a disk that holds a node, and boots it.
 
 The guard is best effort, so keep `--wipe` to the machines you mean to lose:
 

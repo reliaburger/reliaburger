@@ -31,10 +31,13 @@
 #                                there too (#2149)
 #
 # After writing, it puts a boot entry for the disk first in the firmware's
-# boot order, so the machine boots its disk from now on even where network
-# boot came first. A machine that network-boots onto a disk that already
-# holds Reliaburger OS (and no reliaburger.wipe=1 or reliaburger.reinstall=1)
-# is sent back to that disk instead of being reinstalled.
+# boot order (boot-entry), so the machine boots its disk from now on even
+# where network boot came first. A machine that network-boots onto a disk
+# that already holds Reliaburger OS (and no reliaburger.wipe=1 or
+# reliaburger.reinstall=1) is sent back to that disk instead of being
+# reinstalled. A disk the installer won't write (a declined wipe, or a
+# node's data under reliaburger.wipe=1) goes to leave-disk, which boots it
+# if it holds Reliaburger OS and powers off otherwise.
 set -euo pipefail
 
 # The console is the last console= on the command line, the serial port, and
@@ -83,7 +86,7 @@ expected=$(awk -v f="$image" '{ n = $2; sub(/^\*/, "", n); if (n == f) print $1 
 say "signature good; $image should hash to ${expected:0:16}…"
 
 # Write reliaburger/netlog.conf, naming boot log target $2, onto the ESP of
-# the disk $1 now holds: its first partition, as boot_disk_first assumes.
+# the disk $1 now holds: its first partition, as boot-entry assumes.
 write_netlog_conf() {
     local disk=$1 target=$2 esp mnt=/run/reliaburger-esp
     blockdev --rereadpt "$disk" 2>/dev/null || true
@@ -103,26 +106,6 @@ write_netlog_conf() {
     fi
 }
 
-# Put a firmware boot entry for $1's systemd-boot first in BootOrder,
-# replacing any earlier Reliaburger entry. The removable-media path
-# (\EFI\BOOT\BOOT*.EFI) stays as the fallback for firmware that drops
-# entries the OS created.
-boot_disk_first() {
-    local disk=$1 loader old new order
-    case $(uname -m) in
-        x86_64) loader='\EFI\systemd\systemd-bootx64.efi' ;;
-        aarch64) loader='\EFI\systemd\systemd-bootaa64.efi' ;;
-    esac
-    for old in $(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} Reliaburger OS.*/\1/p'); do
-        efibootmgr -q -b "$old" -B || true
-    done
-    efibootmgr -q -c -d "$disk" -p 1 -L "Reliaburger OS" -l "$loader" || return 1
-    new=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} Reliaburger OS.*/\1/p' | head -n 1)
-    order=$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -vx "$new" | paste -sd, -)
-    efibootmgr -q -o "$new${order:+,$order}"
-    echo "$new"
-}
-
 disk=$(arg reliaburger.disk)
 if [ -z "$disk" ]; then
     # The largest fixed, writable disk. eMMC boot partitions are read-only.
@@ -138,7 +121,7 @@ if [ -n "$(lsblk -nlo NAME "$disk" | tail -n +2)" ] || blkid -p "$disk" >/dev/nu
         && lsblk -nlo PARTLABEL "$disk" | grep -qx reliaburger-data; then
         # Already installed, and this boot came from the network first:
         # go back to the disk, this time and from now on.
-        entry=$(boot_disk_first "$disk") || fail "$disk holds Reliaburger OS, but no boot entry could be made for it"
+        entry=$(/usr/lib/reliaburger/boot-entry "$disk") || fail "$disk holds Reliaburger OS, but no boot entry could be made for it"
         efibootmgr -q -n "$entry"
         say "$disk already holds Reliaburger OS; booting it (boot entry $entry, now first)"
         systemctl reboot
@@ -148,17 +131,19 @@ if [ -n "$(lsblk -nlo NAME "$disk" | tail -n +2)" ] || blkid -p "$disk" >/dev/nu
     if [ "$(arg reliaburger.wipe)" = 1 ]; then
         if /usr/lib/reliaburger/holds-node "$disk"; then
             # A prepared node's data: a command line alone never wipes it
-            # (#2885). relish netboot asks its operator instead.
-            fail "$disk holds a Reliaburger node's data, and reliaburger.wipe=1 doesn't wipe a node; reinstall it with relish netboot --reinstall and answer y there"
+            # (#2885). relish netboot asks its operator instead. The node
+            # boots its disk again rather than waiting here (#3023).
+            say "$disk holds a Reliaburger node's data, and reliaburger.wipe=1 doesn't wipe a node; reinstall it with relish netboot --reinstall and answer y there"
+            exec /usr/lib/reliaburger/leave-disk "$disk"
         fi
         say "reliaburger.wipe=1 is set"
     elif [ -n "$ask" ]; then
         # relish netboot: the operator decides, never this machine.
         if ! /usr/lib/reliaburger/ask-to-wipe "$ask" "$disk"; then
-            say "$disk is untouched; powering off in 60 s"
-            sleep 60
-            systemctl poweroff
-            exit 0
+            # A no: a disk holding Reliaburger OS boots again, so a node a
+            # netboot run reached by mistake comes straight back (#3023);
+            # anything else powers off.
+            exec /usr/lib/reliaburger/leave-disk "$disk"
         fi
     else
         fail "$disk isn't empty; boot with reliaburger.wipe=1 to overwrite it"
@@ -216,7 +201,7 @@ if [ -n "$netlog" ]; then
         say "couldn't write netlog.conf to $disk's ESP; the installed system keeps its boot logs to itself"
     fi
 fi
-if entry=$(boot_disk_first "$disk"); then
+if entry=$(/usr/lib/reliaburger/boot-entry "$disk"); then
     say "boot entry $entry for $disk is now first in the boot order"
 else
     say "couldn't add a boot entry; relying on the firmware finding \\EFI\\BOOT on $disk"

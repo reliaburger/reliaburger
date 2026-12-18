@@ -239,9 +239,11 @@ The installer never wipes a disk that isn't blank on its own. The protocol
      `decline`.
 
    Questions come one at a time.
-4. On `decline` the machine leaves the installed record, is remembered as
-   declined for the run, and powers off after 60 seconds. The installer gives
-   up by itself after 15 minutes.
+4. On `decline` the machine leaves the installed record and is remembered as
+   declined for the run. The installer gives up by itself after 15 minutes,
+   which counts as a decline. Either way it hands the disk to `leave-disk`
+   (§2.7), which boots a disk that holds Reliaburger OS and powers anything
+   else off after 60 seconds (#3023).
 
 No route takes a decision from the machine. The machine can only report what
 it sees, and the answer comes from the operator or from `--wipe`. There's no
@@ -255,7 +257,8 @@ partition's btrfs filesystem from `reliaburger-data` to `reliaburger-node`
 lsblk reads the label without the btrfs driver, which the installer doesn't
 carry, so the report above carries it with no mount and no extra round trip.
 The installer's `holds-node` script reads the same label, and
-`reliaburger.wipe=1` alone refuses a disk that holds a node.
+`reliaburger.wipe=1` alone refuses a disk that holds a node, which then
+boots its disk (`leave-disk`).
 
 ### 2.7 The installer
 
@@ -269,16 +272,27 @@ The installer is a UKI whose initrd is a small Ubuntu system
    non-removable disk.
 3. Treats a used disk that already has a `reliaburger-data` partition as
    installed. Unless wipe or reinstall is set, it puts that disk first in the
-   boot order, sets `BootNext` and reboots.
+   boot order (`boot-entry`), sets `BootNext` and reboots.
 4. Otherwise asks to wipe (§2.6), or with `reliaburger.wipe=1` checks that
-   the disk holds no node (`holds-node`), then runs `wipefs -a`.
+   the disk holds no node (`holds-node`), then runs `wipefs -a`. A disk it
+   won't write (a `decline`, no answer, or a node's disk under
+   `reliaburger.wipe=1`) goes to `leave-disk` instead. If the disk has a
+   `reliaburger-data` partition, `leave-disk` boots it as step 3 does, so a
+   node that a netboot run reached by mistake comes straight back rather
+   than staying off (#3023). Any other disk, or one it can't read or make a
+   boot entry for, powers off after 60 seconds: rebooting without
+   `BootNext` would only network-boot the installer again. kexec would skip
+   the firmware, but the installer doesn't carry kexec-tools, and it would
+   have to pick a UKI itself, bypassing systemd-boot's choice and its boot
+   counting; going through the firmware boots the node exactly as a
+   power-on would.
 5. Streams the image with `curl | tee | zstd -dc | dd oflag=direct`, hashing
    the compressed bytes on the way, so a 2 GiB machine installs a 1.7 GB image
    without holding it. A hash mismatch or failed write runs `wipefs` again and
    fails, so a tampered or half-written disk never gets a boot entry.
 6. Moves the backup GPT to the end of the disk (`sgdisk -e`).
 7. Replaces any old "Reliaburger OS" boot entries with one for the disk's
-   systemd-boot, puts it first, and reboots. The removable-media path
+   systemd-boot, puts it first (`boot-entry`), and reboots. The removable-media path
    `\EFI\BOOT` stays as a fallback.
 
 ### 2.8 Without network boot
