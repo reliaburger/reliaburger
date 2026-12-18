@@ -11228,6 +11228,33 @@ both instances are `Stopping` at once, which serial stops never are.
 And where everything the test waits on is a tokio timer, it runs on a
 paused clock, so "the status read took no time" means exactly that.
 
+The sweep's second tier (#2955) was the same bets at better odds, and
+mostly the same three routes. Every loop-harness scenario that asks "was
+status answered within the 1 s budget, and did no turn take longer?"
+now starts a `HostLateness` probe with the agent and adds its worst
+overrun to the budget. The slow work in those scenarios lasts 2.5 s, so
+on a quiet host the verdict is the 1 s it always was. Where a count says
+what the clock was standing in for, the test counts instead. A snapshot
+request has to jump a queue of twenty slow statuses: it now counts how
+many were answered while it waited, not how long it took. An abandoned
+snapshot request mustn't be built: the mock runtime now counts inventory
+reads, and one is allowed. A restart tick mustn't wait for a kill: the
+mock holds every kill until the tick is over, so a tick that waits never
+ends. And two tests that read the wall clock for a minute's window, the
+autoscaler's and Mayo's `query_avg`, now take a fixed instant. Run at
+the wrong moment, the minute turned between writing the sample and
+reading the window. `query_avg` had no way to be told the time, so it
+takes `now` as an argument, like its rollup cousin.
+
+One budget doesn't use the wall clock at all.
+`a_large_consumer_view_change_takes_each_turn_well_within_the_budget`
+counts the CPU a turn uses (#1140), which a busy host can't inflate.
+Line coverage can: it adds a counter to every branch. A build
+instrumented with `cargo llvm-cov` runs its tests with
+`LLVM_PROFILE_FILE` set, so in that build the budget is the whole
+second instead of half of it. The worst turn ever measured used
+116 ms, and the mutant that adds 2 s of CPU still fails.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone
