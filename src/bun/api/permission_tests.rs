@@ -506,6 +506,7 @@ fn fault_on(id: u64, service: &str, namespace: Option<&str>) -> crate::smoker::t
         task_index: None,
         id,
         fault_type: "pause".to_string(),
+        kind: crate::smoker::types::FaultType::Pause,
         target_service: service.to_string(),
         namespace: namespace.map(str::to_string),
         target_instance: None,

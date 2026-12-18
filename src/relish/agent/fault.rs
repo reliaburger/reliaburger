@@ -135,7 +135,7 @@ pub async fn run_with(
 mod tests {
     use super::*;
     use crate::relish::agent::{DEFAULT_MAX_BYTES, ExitStatus, MIN_MAX_BYTES};
-    use crate::smoker::types::FaultSummary;
+    use crate::smoker::types::{FaultSummary, FaultType};
     use clap::Parser;
     use serde_json::Value;
 
@@ -164,14 +164,15 @@ mod tests {
     /// listing returns it: one row per injection, with its nodes.
     fn fault(
         id: u64,
-        fault_type: &str,
+        kind: FaultType,
         service: &str,
         namespace: &str,
         nodes: &[&str],
     ) -> FaultSummary {
         FaultSummary {
             id,
-            fault_type: fault_type.to_string(),
+            fault_type: kind.to_string(),
+            kind,
             target_service: service.to_string(),
             namespace: Some(namespace.to_string()),
             target_instance: None,
@@ -196,14 +197,26 @@ mod tests {
             namespace: None,
             target_node: Some(node.to_string()),
             injected_by: "root".to_string(),
-            ..fault(id, "node-kill", "", "", &[node])
+            ..fault(
+                id,
+                FaultType::NodeKill {
+                    kill_containers: false,
+                },
+                "",
+                "",
+                &[node],
+            )
         }
     }
 
     fn listing() -> ClusterFaultList {
         let mut delay = fault(
             1,
-            "delay 300ms from web",
+            FaultType::Delay {
+                delay_ns: 300_000_000,
+                jitter_ns: 0,
+                source_app: Some("web".to_string()),
+            },
             "api",
             "shop",
             &["node-1", "node-2"],
@@ -212,8 +225,8 @@ mod tests {
         ClusterFaultList {
             faults: vec![
                 delay,
-                fault(2, "kill", "web", "shop", &["node-2"]),
-                fault(3, "dns-nxdomain", "db", "billing", &["node-3"]),
+                fault(2, FaultType::Kill { count: 1 }, "web", "shop", &["node-2"]),
+                fault(3, FaultType::DnsNxdomain, "db", "billing", &["node-3"]),
                 node_kill(4, "node-3"),
             ],
             warnings: Vec::new(),
@@ -343,7 +356,7 @@ mod tests {
             .map(|id| {
                 fault(
                     id % 9 + 1,
-                    "kill",
+                    FaultType::Kill { count: 1 },
                     &format!("app-{id:03}"),
                     "shop",
                     &["node-1"],

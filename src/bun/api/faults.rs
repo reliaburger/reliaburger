@@ -2476,6 +2476,7 @@ mod tests {
         crate::smoker::types::FaultSummary {
             id,
             fault_type: "pause".to_string(),
+            kind: crate::smoker::types::FaultType::Pause,
             target_service: service.to_string(),
             namespace: namespace.map(str::to_string),
             target_instance: None,

@@ -290,8 +290,11 @@ pub struct LaunchFailureObservation {
 pub struct FaultObservation {
     /// Fault identifier.
     pub id: u64,
-    /// Fault type as reported by Smoker.
+    /// Fault type as reported by Smoker, for people.
     pub fault_type: String,
+    /// The fault's type as data, which `wtf` reads what the fault does
+    /// from (#2353).
+    pub kind: crate::smoker::types::FaultType,
     /// Target resource.
     pub target: String,
     /// The app the fault acts on; `None` for a node fault (#2842).
