@@ -458,6 +458,7 @@ mod tests {
             net_dir: dir.path().join("net"),
             claim_dir: None,
             hostname_file: dir.path().join("hostname"),
+            data_volume: None,
         };
         let gatherer = Gatherer::with_bun_binary(paths, bun.clone());
         assert_eq!(gatherer.bun_version().await.as_deref(), Some("0.3.3"));

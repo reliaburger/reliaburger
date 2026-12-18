@@ -2141,11 +2141,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             if let Some(slot) = reliaburger::os::slot::OsSlot::detect(keys) {
                 reliaburger::os::slot::install(slot);
                 // An appliance is named after its node, nodes claimed
-                // before 0.3.5 included (#2604).
+                // before 0.3.5 included (#2604), and its data volume says
+                // it holds a node, so netboot asks before wiping it (#2885).
                 tokio::task::spawn_blocking(|| {
-                    reliaburger::appliance::prepare::name_host(
-                        &reliaburger::appliance::Paths::system(),
-                    )
+                    let paths = reliaburger::appliance::Paths::system();
+                    reliaburger::appliance::prepare::name_host(&paths);
+                    reliaburger::appliance::prepare::mark_node_disk(&paths);
                 });
             }
         }
