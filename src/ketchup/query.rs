@@ -457,8 +457,10 @@ mod tests {
     async fn node_deadline_includes_a_stalled_response_body() {
         let (url, _ready, mut server) = stalled_body_server().await;
         let client = reqwest::Client::new();
+        // The body never finishes, so a query the node deadline didn't bound
+        // never returns: the outer bound only catches that hang (#2955).
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             fan_out_query(
                 &log_query(None),
                 &[("stalled".into(), url)],
@@ -493,13 +495,15 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), ready)
+        // Hang guards: the headers arrive and the socket closes, or never
+        // do (#2955).
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready)
             .await
             .unwrap()
             .unwrap();
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), &mut server).await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(30), &mut server).await;
         server.abort();
         closed
             .expect("cancelled query left a detached request")

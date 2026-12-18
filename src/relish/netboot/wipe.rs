@@ -692,7 +692,11 @@ mod tests {
     /// A "y" typed for one machine can land just after the next machine's
     /// question appears. An answer within the grace period is ignored, so
     /// only an answer typed after reading the question can wipe a disk.
-    #[tokio::test]
+    ///
+    /// Paused time: the grace is counted on the operator's clock, which only
+    /// moves when everything waits, so a busy host can't push the early "y"
+    /// past the grace (#2955). Nothing here waits on real I/O.
+    #[tokio::test(start_paused = true)]
     async fn an_answer_typed_too_soon_after_the_question_is_ignored() {
         let (ask, questions) = mpsc::unbounded_channel();
         let (type_line, lines) = mpsc::unbounded_channel();
