@@ -328,6 +328,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "api-listen-misses-advertise",
+        severities: WARNING,
+        meaning: "a node's API listener (bun --listen) doesn't cover its advertise address, so other nodes and its own image pulls can't reach its API",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "token-expired",
         severities: WARNING,
         meaning: "an API token is past its expiry; clients using it are refused",

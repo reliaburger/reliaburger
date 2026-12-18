@@ -495,6 +495,7 @@ mod tests {
             lost_images: vec!["web:v1".into()],
             lost_image_count: 1,
             needs_mtls: false,
+            api_listen_mismatch: None,
         };
         evidence.set_registry(registry.clone()).await;
 

@@ -51,6 +51,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_image_collection(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
+        check_api_listen(inputs, &mut report);
         check_tokens(inputs, &mut report);
         check_isolation(inputs, &mut report);
         check_gitops(inputs, &mut report);
@@ -2597,6 +2598,42 @@ fn check_registry(inputs: &WtfInputs, report: &mut WtfReport) {
     });
 }
 
+/// A node whose API listener doesn't cover its advertise address (#3032).
+/// Peers and the node's own image pulls call its API at the advertise
+/// address, so all of them fail until it listens there.
+fn check_api_listen(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(registries) = inputs.cluster.registry.value() else {
+        return;
+    };
+    for registry in registries {
+        let Some(mismatch) = registry.api_listen_mismatch else {
+            continue;
+        };
+        report.warnings.push(WtfFinding {
+            id: "api-listen-misses-advertise".to_string(),
+            title: format!(
+                "node {}'s API listens on {}, not at its advertise address {}",
+                registry.node_id, mismatch.listen, mismatch.advertised
+            ),
+            details: vec![
+                "other nodes, and this node's own image pulls, call the API at the \
+                 advertise address, so they fail"
+                    .to_string(),
+            ],
+            suggestion: format!(
+                "restart Bun with --listen {} (or --listen {}); a first node stays on \
+                 loopback only until its first API token exists",
+                mismatch.suggested_listen(),
+                mismatch.advertised
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", registry.node_id),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 /// With more than one namespace, every node must keep them apart. A node
 /// without the eBPF data path lets any namespace reach any other, and
 /// refuses `allow_from`, so the tenant boundary doesn't exist there.
@@ -3423,6 +3460,7 @@ pub(super) mod tests {
                     lost_images: Vec::new(),
                     lost_image_count: 0,
                     needs_mtls: false,
+                    api_listen_mismatch: None,
                 }]),
                 tokens: available(vec![
                     token("admin", "admin", NOW - 10 * DAY, None),
@@ -5727,6 +5765,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5758,6 +5797,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: true,
+            api_listen_mismatch: None,
         };
         inputs.cluster.registry = available(vec![node("node-1"), node("node-2")]);
 
@@ -5832,6 +5872,7 @@ pub(super) mod tests {
             lost_images: vec!["web:v1".to_string(), "api:v2".to_string()],
             lost_image_count: 2,
             needs_mtls: false,
+            api_listen_mismatch: None,
         };
         inputs.cluster.registry = available(vec![lost("node-1"), lost("node-2")]);
 
@@ -5865,6 +5906,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5891,6 +5933,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }
     }
 
@@ -7375,6 +7418,57 @@ pub(super) mod tests {
             dead.suggestion.contains("relish decommission-node"),
             "{}",
             dead.suggestion
+        );
+    }
+
+    /// #3032: a node whose API listens on loopback while it advertises a
+    /// routable address fails every image pull; wtf names both addresses.
+    #[test]
+    fn an_api_listener_that_misses_the_advertise_address_is_a_warning_naming_both() {
+        let mut inputs = healthy_inputs();
+        let mismatch = crate::pickle::capability::ApiListenMismatch::check(
+            "127.0.0.1:9117".parse().unwrap(),
+            "192.168.5.15".parse().unwrap(),
+        );
+        inputs.cluster.registry = available(vec![RegistryObservation {
+            api_listen_mismatch: mismatch,
+            ..lone_registry("node-01")
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let findings: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|item| item.id == "api-listen-misses-advertise")
+            .collect();
+        assert_eq!(findings.len(), 1, "{:?}", report.warnings);
+        let finding = findings[0];
+        assert_eq!(finding.affected_resource, "node.node-01");
+        let text = format!(
+            "{} {:?} {}",
+            finding.title, finding.details, finding.suggestion
+        );
+        assert!(text.contains("127.0.0.1:9117"), "{text}");
+        assert!(text.contains("192.168.5.15:9117"), "{text}");
+        assert!(text.contains("image pulls"), "{text}");
+        assert!(
+            finding.suggestion.contains("--listen 0.0.0.0:9117"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    #[test]
+    fn a_covering_api_listener_raises_no_listen_finding() {
+        let report = diagnose(&healthy_inputs());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|item| item.id == "api-listen-misses-advertise"),
+            "{:?}",
+            report.warnings
         );
     }
 }

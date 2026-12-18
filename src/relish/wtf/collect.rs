@@ -1280,6 +1280,7 @@ fn collect_registry(
                     lost_images: registry.lost_images,
                     lost_image_count: registry.lost_image_count,
                     needs_mtls: registry.needs_mtls,
+                    api_listen_mismatch: registry.api_listen_mismatch,
                 });
             }
         }
