@@ -2506,6 +2506,7 @@ fn worker_with_hand_driven_ops(
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     (worker, ops_rx)
 }
@@ -2736,6 +2737,7 @@ async fn a_batch_of_retirements_waits_out_the_patience_once() {
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     let ids: Vec<InstanceId> = (0..6)
         .map(|n| InstanceId(format!("default__web-{n}")))
@@ -2796,6 +2798,7 @@ async fn a_failed_retirement_in_a_batch_leaves_the_others_retired() {
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     let retire = worker.retire_old_instances(&ids, std::time::Duration::ZERO);
     tokio::pin!(retire);
@@ -4883,6 +4886,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
             budget: self.execution_budget(),
+            perimeter: self.published_ports.clone(),
         };
         let events = events.clone();
         let mut task = tokio::spawn(async move { worker.run_deploy(config, events).await });
@@ -13277,6 +13281,23 @@ async fn only_a_retiring_container_holds_its_port() {
     let db = retiring_launch_spec("default__db-0", "db", false);
     agent.hold_retiring_port(30123, &db).await.unwrap();
     assert!(allocator.is_allocated(30123).await);
+}
+
+/// A host app awaiting its startup retirement takes no claim in the
+/// allocator (#2601), but its process may still listen on its port. The
+/// perimeter keeps that port closed to outsiders until the retirement has
+/// confirmed the exit (#2537).
+#[tokio::test]
+async fn a_retiring_host_app_keeps_its_port_in_the_perimeter_until_retired() {
+    let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let spec = retiring_launch_spec("default__api-0", "api", true);
+    // Inside the test agent's port_range, 30000 to 31000.
+    agent.hold_retiring_port(30123, &spec).await.unwrap();
+    assert!(!agent.supervisor.port_allocator.is_allocated(30123).await);
+    assert!(agent.published_ports.wanted().await.contains(&30123));
+
+    agent.release_retiring_port(30123, &spec).await.unwrap();
+    assert!(!agent.published_ports.wanted().await.contains(&30123));
 }
 
 /// Two different host apps recorded on one port can't both run: the one

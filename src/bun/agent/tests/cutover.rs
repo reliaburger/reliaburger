@@ -164,6 +164,7 @@ fn worker_with(
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     }
 }
 
