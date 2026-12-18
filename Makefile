@@ -100,7 +100,8 @@ test-images: ## Fetch the pinned test images (with retries) into the local mirro
 # compile beside the lib (about 7 GB): together they paged a 16 GB CI runner
 # into a stall (#1943).
 # The same-node container test in binary(ebpf) is owned by #2617 and fails
-# until that's fixed, so the gate leaves it out.
+# until that's fixed, so the gate leaves it out. So is the pin-orphaning test,
+# owned by #3033.
 # The cgroup, runc and network tests need root: as a plain user six cgroup
 # tests failed with EACCES after the whole build (#2928). CI runs it as root
 # in a delegated scope through scripts/ci/as-root, which keeps PATH and
@@ -110,7 +111,7 @@ LINUX_AS_USER ?=
 test-linux: linux-root ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah tests
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)'
+	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) & !test(=deleting_a_stopped_owners_data_leaves_no_hook_attached) $(LINUX_EXCLUDE)'
 
 linux-root:
 	@if [ "$$(id -u)" != 0 ] && [ -z "$(LINUX_AS_USER)" ]; then \

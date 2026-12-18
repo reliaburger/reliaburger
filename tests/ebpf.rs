@@ -4598,6 +4598,54 @@ fn persistent_policy_refuses_conflicting_owners_and_retired_state() {
     assert_eq!(std::fs::read_dir(&owned.pin).unwrap().count(), 0);
 }
 
+/// Unpins whatever a test leaves in a pin directory. Removing a link's last
+/// pin detaches it, which is the `sudo rm -r` an operator runs by hand today.
+struct RemovePins(PathBuf);
+
+impl Drop for RemovePins {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// A Bun that stops cleanly drops its loader and keeps its pins, so the next
+/// Bun adopts them with no gap in enforcement. If the data directory, which
+/// holds the ownership record, is then deleted, nothing ever retires them:
+/// the connect hooks stay attached for good (#3033). This is the target
+/// behaviour; it fails until a supported teardown path retires the pins.
+#[test]
+#[ignore = "#3033: nothing retires a stopped Bun's pins when its data directory goes"]
+fn deleting_a_stopped_owners_data_leaves_no_hook_attached() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    // Declared after the fixture, so it unpins before the fixture's own
+    // cleanup removes the then-empty pin directory and the cgroup.
+    let _orphans = RemovePins(owned.pin.clone());
+    let loader = owned.load().unwrap();
+    assert!(loader.is_attached() && loader.sendmsg6_attached());
+    // A clean stop: Bun exits and its handle goes, the pins stay.
+    drop(loader);
+    std::fs::remove_dir_all(owned.root.path().join("ownership")).unwrap();
+    let mut left: Vec<String> = std::fs::read_dir(&owned.pin)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with("_link"))
+                .collect()
+        })
+        .unwrap_or_default();
+    left.sort();
+    assert!(
+        left.is_empty(),
+        "hooks still attached after the data directory was deleted: {left:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 fn persistent_policy_refuses_obsolete_destination_identity() {
