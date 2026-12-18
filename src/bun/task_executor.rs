@@ -1045,6 +1045,41 @@ pub fn millisecond_bucket(ms: u32) -> usize {
     (32 - ms.max(1).saturating_sub(1).leading_zeros()).min(15) as usize
 }
 
+/// The reason and verdict Bun logs for an attempt that never launched or
+/// whose outcome is unknown, or `None` for one whose command ran and whose
+/// output says what happened. An unknown outcome is kept nowhere else when
+/// the job doesn't replay it: the run reports "unknown" and its task record
+/// keeps no output, so this line is the only place its reason shows (#3025).
+fn attempt_log_line(
+    outcome: &AttemptOutcome,
+    attempt: u8,
+    max_attempts: u8,
+    replay_unknown: bool,
+) -> Option<(&str, &'static str)> {
+    let retries_left = attempt < max_attempts;
+    match outcome {
+        AttemptOutcome::LaunchFailed { reason } if retries_left => {
+            Some((reason, "launch failed, will retry"))
+        }
+        AttemptOutcome::LaunchFailed { reason } => {
+            Some((reason, "launch failed, no attempts left"))
+        }
+        AttemptOutcome::Refused { reason } => Some((reason, "refused, not retrying")),
+        AttemptOutcome::Unknown { reason } if !replay_unknown => Some((
+            reason,
+            "outcome unknown, held for an operator (replay_unknown is off)",
+        )),
+        AttemptOutcome::Unknown { reason } if retries_left => {
+            Some((reason, "outcome unknown, will retry"))
+        }
+        AttemptOutcome::Unknown { reason } => Some((reason, "outcome unknown, no attempts left")),
+        AttemptOutcome::Exited { .. }
+        | AttemptOutcome::Signalled { .. }
+        | AttemptOutcome::TimedOut
+        | AttemptOutcome::Cancelled => None,
+    }
+}
+
 /// Count why a failed attempt is about to be retried.
 fn count_retry_cause(causes: &mut RetryCauses, failed: &AttemptOutcome) {
     match failed {
@@ -1244,17 +1279,18 @@ impl<R: TaskRunner> TaskAttempts<R> {
         }
     }
 
-    /// Say on stderr why an attempt never launched, so the cause outlives
-    /// the run's retained details (#889). Other failures ran the command,
-    /// and their output already says what happened.
+    /// Say on stderr why an attempt never launched, or why its outcome is
+    /// unknown, so the cause outlives the run's retained details (#889,
+    /// #3025). Other failures ran the command, and their output already
+    /// says what happened.
     fn log_launch_failure(&self, index: u32, attempt: u8, outcome: &AttemptOutcome) {
-        let (reason, verdict) = match outcome {
-            AttemptOutcome::LaunchFailed { reason } if attempt < self.work.spec.max_attempts => {
-                (reason, "launch failed, will retry")
-            }
-            AttemptOutcome::LaunchFailed { reason } => (reason, "launch failed, no attempts left"),
-            AttemptOutcome::Refused { reason } => (reason, "refused, not retrying"),
-            _ => return,
+        let Some((reason, verdict)) = attempt_log_line(
+            outcome,
+            attempt,
+            self.work.spec.max_attempts,
+            self.work.replay_unknown,
+        ) else {
+            return;
         };
         let batch = self.work.batch_id;
         match self.launch_log.admit(Instant::now()) {
@@ -2371,6 +2407,66 @@ mod tests {
         assert_eq!(record.attempts, 2);
         let output = record.output.as_ref().unwrap();
         assert_eq!(output.head, b"pull failed on attempt 2\n");
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_logged_with_its_reason() {
+        // #3025: a cron run that ended unknown before its container started
+        // left nothing on stderr, so the tester had no reason to go on.
+        let unknown = AttemptOutcome::Unknown {
+            reason: "runc start failed: exit status 1".to_string(),
+        };
+        assert_eq!(
+            attempt_log_line(&unknown, 1, 3, false),
+            Some((
+                "runc start failed: exit status 1",
+                "outcome unknown, held for an operator (replay_unknown is off)"
+            ))
+        );
+        assert_eq!(
+            attempt_log_line(&unknown, 1, 3, true),
+            Some((
+                "runc start failed: exit status 1",
+                "outcome unknown, will retry"
+            ))
+        );
+        assert_eq!(
+            attempt_log_line(&unknown, 3, 3, true),
+            Some((
+                "runc start failed: exit status 1",
+                "outcome unknown, no attempts left"
+            ))
+        );
+    }
+
+    #[test]
+    fn launch_failures_and_refusals_keep_their_log_lines() {
+        assert_eq!(
+            attempt_log_line(&launch_failed(), 1, 2, false),
+            Some((
+                "registry leader refused proposal: 503",
+                "launch failed, will retry"
+            ))
+        );
+        assert_eq!(
+            attempt_log_line(&launch_failed(), 2, 2, false),
+            Some((
+                "registry leader refused proposal: 503",
+                "launch failed, no attempts left"
+            ))
+        );
+        let refused = AttemptOutcome::Refused {
+            reason: "invalid image reference".to_string(),
+        };
+        assert_eq!(
+            attempt_log_line(&refused, 1, 2, false),
+            Some(("invalid image reference", "refused, not retrying"))
+        );
+        // A command that ran says what happened in its own output.
+        assert_eq!(
+            attempt_log_line(&AttemptOutcome::Exited { code: 1 }, 1, 1, false),
+            None
+        );
     }
 
     #[test]
