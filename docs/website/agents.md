@@ -447,7 +447,10 @@ Each fault has its `id`, `kind`, `target`, `nodes`, `namespace`, `from`
 inside `untrusted`. `active` counts them all, even when the budget cuts the
 list. `complete` is `false` when a node didn't answer, and a warning names
 it. A token scoped to a namespace sees only that namespace's faults and
-never a node fault, so it can check that a game day left nothing behind.
+never a node fault, so it can check that a game day left nothing behind. A
+token with a `[permission]` block sees only the faults the block grants
+`fault` on, the ones it could clear, here and on `relish status`'s faults
+line alike.
 `--namespace` narrows the list to one namespace, and `--node` to the faults
 held on a node or aimed at it; neither is a permission. It
 only reads: injecting and clearing are `relish fault`, for a person (see

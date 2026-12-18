@@ -1448,6 +1448,20 @@ scoped token gets the same treatment: it can see its own apps and jobs, but it
 can't vouch for the whole cluster's capacity, usage, logs or alerts, so those
 come back `missing` with "needs an unscoped token" rather than zeros.
 
+The faults section lists each fault's reason, so it shows a token exactly the
+faults `GET /v1/fault` lists for it (#3019). The first version filtered them
+by scope alone, and missed the `[permission]` block #2986 had just made the
+fault list honour: a token scoped to `shop` whose block granted `fault` on
+`web` saw `shop/api`'s fault and its reason in the summary, though `relish
+fault list` hid it. Now `scope_node_summary` runs every fault line through
+`faults::fault_target_visible_to`, the check the list makes, so the two can't
+drift apart again. It runs for an unscoped token too, since a block narrows
+one of those as well. The app rows are instance counts, and `GET /v1/status`
+shows a token those by its scope alone: a block says what a token may *do*
+(deploy, scale, read logs, inject faults), and no action in it covers
+listing an app. So the scope alone trims the app rows, as it does for
+`/v1/status`.
+
 ### Three reads, one assembly
 
 The answering node gathers three things at once with `tokio::join!`, each

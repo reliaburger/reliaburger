@@ -186,7 +186,8 @@ decides what `relish fault list` shows too: a token sees a workload fault
 only where it could clear it, so a block that grants `fault` on `web` lists
 `web`'s faults and not `api`'s, and a node fault needs the cluster-wide
 grant. A block without `fault` lists nothing. A token with no block lists by
-its scope alone.
+its scope alone. The faults line of `relish status`, and of the dashboard's
+overview, counts the same faults the list shows.
 
 `[testing] safety_class` is `development`, `staging`, `production` or, when
 unset, `unknown`. On `production` and `unknown` clusters every injection also
