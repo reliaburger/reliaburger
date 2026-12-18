@@ -65,10 +65,13 @@ const COUNCIL_DIR_ENV: &str = "RELIABURGER_HOLLOW_COUNCIL_DIR";
 const READY: &str = "hollow-council-ready";
 /// Each Raft probe: `hollow-probe <microseconds>` or `hollow-probe-error`.
 const PROBE: &str = "hollow-probe";
-/// Hollow nodes take their ports from here, outside the shared test range.
-/// `RELIABURGER_HOLLOW_PORTS=LOW-HIGH` moves it, away from another process
-/// that binds ports in it on a shared host.
-const HOLLOW_PORTS: (u16, u16) = (31_000, 47_000);
+/// Hollow nodes take their ports from here, outside the shared test range
+/// (27000-30000) and below Linux's ephemeral range (from 32768), so a
+/// `bind(0)` or an outgoing connection elsewhere on the host is never handed
+/// one (#3030). That's room for 692 nodes; the measured fleets past that
+/// widen it. `RELIABURGER_HOLLOW_PORTS=LOW-HIGH` moves it, away from
+/// another process that binds ports in it on a shared host.
+const HOLLOW_PORTS: (u16, u16) = (30_000, 32_768);
 /// The API client process reads the council's API addresses
 /// (comma-separated) and a directory of configs to apply from these.
 const CLIENT_APIS_ENV: &str = "RELIABURGER_HOLLOW_CLIENT_APIS";
@@ -1218,7 +1221,8 @@ struct Fleet {
     /// totals over the running nodes, and how many were running.
     marks: Vec<(&'static str, Instant, [u64; 3], usize)>,
     nodes: Vec<Option<HollowNode>>,
-    blocks: Vec<u16>,
+    /// Each node's leased port block, held for the fleet's life.
+    blocks: Vec<bun_process::PortBlockReservation>,
     counters: Arc<FleetCounters>,
     data: tempfile::TempDir,
     seeds: Vec<std::net::SocketAddr>,
@@ -1233,7 +1237,7 @@ impl Fleet {
     fn spec(&self, index: usize) -> HollowSpec {
         HollowSpec {
             name: hollow_name(index),
-            gossip_port: self.blocks[index],
+            gossip_port: self.blocks[index].base,
             seeds: self.seeds.clone(),
             data_root: self.data.path().to_path_buf(),
             cpu_millicores: 8_000,

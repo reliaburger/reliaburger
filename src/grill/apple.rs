@@ -949,9 +949,9 @@ mod tests {
         tokio::fs::write(directory.path().join("index.html"), "apple-settings-work")
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Leased: Apple Container binds it later, and a released `bind(0)`
+        // port can be another process's by then (#3030).
+        let port = crate::testkit::ports::reserve_port_block(1).unwrap();
         let id = InstanceId(format!("rb-apple-settings-{}", std::process::id()));
         let spec: OciSpec = serde_json::from_value(serde_json::json!({
             "root": {"path":crate::testkit::PINNED_TEST_WORKLOAD_IMAGE.replacen("docker.io/library/", "public.ecr.aws/docker/library/", 1), "readonly":true},

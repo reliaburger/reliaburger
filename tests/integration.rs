@@ -751,12 +751,15 @@ async fn a_volume_app_is_refused_for_want_of_a_container_runtime() {
 /// surge-first rollout started v2 while v1 still held the port, v2 exited
 /// with "Address already in use", and the health wait, asking that port,
 /// heard v1. A host app with a port rolls stop-first, so v2 gets the port.
+///
+/// #3030: the port is leased from the test range, not taken from `bind(0)`
+/// and released, which on macOS can leave another process's `127.0.0.1`
+/// listener answering on it. And v1 gets a generous wait to pass its health
+/// check, which on a loaded host includes `testapp`'s cold start, before a
+/// tight one for its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_replica_host_app_with_a_fixed_port_redeploys() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
     // The pre-stop hook holds the old instance (and its port) for a second
     // once its retirement starts, so a replacement started beside it is
     // sure to find the port taken.
@@ -791,9 +794,31 @@ async fn one_replica_host_app_with_a_fixed_port_redeploys() {
     let harness = TestHarness::start().await;
 
     harness.client.apply(&version("v1")).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // A hang guard only: a healthy host returns at the first passing probe.
+    // 45 s leaves this test's own failure, with the node's status, inside
+    // nextest's termination.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let ready = harness.client.status().await.is_ok_and(|instances| {
+            !instances.is_empty() && instances.iter().all(|instance| instance.is_ready())
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v1 never became ready: {:?}",
+            harness.client.status().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while served().await.as_deref() != Some("v1") {
-        assert!(tokio::time::Instant::now() < deadline, "v1 never served");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a ready v1 never served: {:?}",
+            harness.client.status().await
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
