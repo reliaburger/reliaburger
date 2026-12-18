@@ -452,6 +452,17 @@ never claimed holds nothing a reinstall would lose, so `--wipe` still wipes it
 without asking. The same rule holds without `relish netboot`: an installer
 booted by hand with `reliaburger.wipe=1` refuses a disk that holds a node.
 
+The guard is best effort, so keep `--wipe` to the machines you mean to lose:
+
+- The label is set with `btrfs filesystem label`. If that fails, the node
+  keeps `reliaburger-data`, and `--wipe` erases it without asking. Bun tries
+  again on every start, and logs each failure as `can't label the data
+  volume reliaburger-node: …`.
+- Between `node.toml` being written and the label being set, there's a
+  short window in which the disk looks like any installed machine's.
+- A node removed from its cluster keeps the label. Reinstalling that
+  machine always needs your `y` at a terminal, `--wipe` or not.
+
 ### Watch the boot logs from your terminal
 
 A machine with no serial port, such as the Wyse 3040, only shows its boot on
