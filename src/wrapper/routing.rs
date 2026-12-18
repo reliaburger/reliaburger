@@ -2397,9 +2397,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_backend_that_refuses_connections_is_taken_out_of_rotation() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Port 1 refuses at once: a port from `bind(0)`, once dropped, can be
+        // handed to another process that answers (#1844, #3030).
+        let port = crate::refused_address::refused_address().port();
         let routable =
             routable_after_probing(one_backend_table(port), Duration::from_millis(300)).await;
         assert_eq!(routable, 0);

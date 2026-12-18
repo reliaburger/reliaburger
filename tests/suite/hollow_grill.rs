@@ -124,11 +124,34 @@ fn free_blocks_skips_a_block_another_socket_holds() {
     let start = port
         .saturating_sub(1)
         .clamp(1024, u16::MAX - 3 * PORTS_PER_NODE);
-    let blocks = free_blocks(2, start, start + 3 * PORTS_PER_NODE);
+    let blocks: Vec<u16> = free_blocks(2, start, start + 3 * PORTS_PER_NODE)
+        .iter()
+        .map(|block| block.base)
+        .collect();
     assert!(
         blocks
             .iter()
             .all(|base| !(*base..*base + PORTS_PER_NODE).contains(&port)),
         "handed out a block containing a held port: {blocks:?}"
+    );
+}
+
+/// A block another test holds a lease on is skipped even while nothing is
+/// bound there: its owner may be between a release and its own bind (#3030).
+#[test]
+fn free_blocks_skips_a_block_another_test_leased() {
+    let held = crate::bun_process::reserve_port_block_lease(1);
+    let port = held.base;
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "nothing is bound on the leased port"
+    );
+    let blocks: Vec<u16> = free_blocks(2, port, port + 2 * PORTS_PER_NODE)
+        .iter()
+        .map(|block| block.base)
+        .collect();
+    assert!(
+        !blocks.contains(&port),
+        "handed out a block whose port another test leased: {blocks:?}"
     );
 }

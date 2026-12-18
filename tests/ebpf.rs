@@ -919,11 +919,9 @@ async fn a_host_apps_vip_reaches_the_port_it_listens_on() {
     let agent_task = tokio::spawn(async move { agent.run().await });
     let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
 
-    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased, not from `bind(0)`: the app binds this port later, and a
+    // released port can be another process's by then (#3030).
+    let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
     // `timeout` ends the app on its own: Bun's shutdown leaves host
     // workloads running for the next Bun to adopt.
     let config = Config::parse(&format!(
@@ -1066,11 +1064,9 @@ async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
     let agent_task = tokio::spawn(async move { agent.run().await });
     let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
 
-    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased, not from `bind(0)`: the app binds this port later, and a
+    // released port can be another process's by then (#3030).
+    let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
     let config = Config::parse(&format!(
         r#"
         [app.{name}]

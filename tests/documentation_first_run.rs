@@ -838,7 +838,11 @@ fn offline_port_leases_exclude_overlapping_blocks_across_processes() {
     const CHILD_BASE: &str = "RELIABURGER_PORT_LEASE_CHILD_BASE";
     if let Ok(base) = std::env::var(CHILD_BASE) {
         let base = base.parse().unwrap();
-        assert!(bun_process::PortBlockReservation::try_reserve(base, 2).is_none());
+        assert!(
+            bun_process::PortBlockReservation::try_reserve(base, 2)
+                .unwrap()
+                .is_none()
+        );
         return;
     }
     let reservation = bun_process::reserve_port_block_lease(4);
@@ -862,7 +866,15 @@ fn offline_port_leases_exclude_overlapping_blocks_across_processes() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(bun_process::PortBlockReservation::try_reserve(base + 1, 2).is_none());
+    assert!(
+        bun_process::PortBlockReservation::try_reserve(base + 1, 2)
+            .unwrap()
+            .is_none()
+    );
     drop(reservation);
-    assert!(bun_process::PortBlockReservation::try_reserve(base, 4).is_some());
+    assert!(
+        bun_process::PortBlockReservation::try_reserve(base, 4)
+            .unwrap()
+            .is_some()
+    );
 }

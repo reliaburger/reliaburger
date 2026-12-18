@@ -20,8 +20,11 @@
 #               this, and stop a run that goes over it (default 40). The
 #               host is usually shared; a busy host measures itself
 #   --ports     the port range hollow nodes take their ports from (default
-#               31000-47000), to keep clear of another process on a shared
-#               host that binds ports in it
+#               30000-47000), to keep clear of another process on a shared
+#               host that binds ports in it. The test default, 30000-32767,
+#               stays below Linux's ephemeral range but holds only 692
+#               nodes; the sizes measured here need more, so run them on a
+#               quiet host
 #
 # Applies are sent and timed by a client in a process of its own, and each
 # report records how late the fleet process's runtime woke a 50 ms sleep
@@ -72,9 +75,7 @@ wait_for_quiet_host() {
     done
 }
 
-if [ -n "$ports" ]; then
-    export RELIABURGER_HOLLOW_PORTS=$ports
-fi
+export RELIABURGER_HOLLOW_PORTS=${ports:-30000-47000}
 mkdir -p "$out"
 cargo test --profile hollow --test hollow_nodes --no-run
 

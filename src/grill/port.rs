@@ -276,8 +276,9 @@ mod tests {
         assert!(end <= 32768, "default range reaches {end}");
     }
 
-    /// The only test that probes the host. It holds the port it probes, so
-    /// it depends on no fixed port number. Every other test here checks
+    /// The only test that probes the host. It leases the port it probes, so
+    /// it depends on no fixed port number, and nobody can take the port
+    /// between the drop and the allocation (#3030). Every other test here checks
     /// bookkeeping only and builds its allocator `without_host_probe()`:
     /// another listener on the runner, even a sibling test in the same
     /// nextest run, would otherwise make the allocator skip a port (#1711).
@@ -285,8 +286,8 @@ mod tests {
     async fn allocator_skips_a_port_bound_on_the_host() {
         // A host daemon listening on a port must never be shadowed by a
         // DNAT'd published port (#700).
-        let host = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let taken = host.local_addr().unwrap().port();
+        let taken = crate::testkit::ports::reserve_port_block(1).unwrap();
+        let host = std::net::TcpListener::bind(("0.0.0.0", taken)).unwrap();
         let allocator = PortAllocator::new(taken, taken + 1);
         assert!(matches!(
             allocator.allocate().await,

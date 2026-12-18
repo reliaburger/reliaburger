@@ -10,7 +10,7 @@
 //! rather than making each test binary import everything.
 #![allow(dead_code)]
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -228,21 +228,10 @@ impl Drop for BunProcess {
     }
 }
 
-/// Where test ports come from: below every ephemeral range the runners use
-/// (Linux 32768–60999, macOS 49152–65535) and clear of the fixed ports the
-/// in-process cluster suites hard-code (15000–26999, 30000 and up).
-///
-/// Ports the OS hands out with `bind(0)` are the wrong source. macOS assigns
-/// ephemeral ports sequentially to `bind(0)` and `connect()` alike, so the
-/// released port, and the next few after it, are exactly what the next
-/// outgoing connections anywhere on the host receive. On a busy runner one of
-/// them usually has before Bun binds, and Bun exits with "Address already in
-/// use" however often the harness retries.
-///
-/// A port in this range is safe only while its lease is held, and only from
-/// processes that take leases: every fixture's port comes from here, and no
-/// test Bun hands a workload a port from here ([`TEST_WORKLOAD_PORTS`]).
-pub const TEST_PORTS: std::ops::Range<u16> = 27000..30000;
+/// Test ports, leased from `reliaburger::testkit::ports`, where the lib's
+/// own unit tests reach them too. See that module for why `bind(0)` is the
+/// wrong source.
+pub use reliaburger::testkit::ports::{PortBlockReservation, TEST_PORTS};
 
 /// The `[network] port_range` every test Bun gets, so the host ports it
 /// hands workloads never land on a port another test holds a lease for
@@ -285,102 +274,18 @@ pub fn use_test_workload_ports(path: &Path) {
     std::fs::write(path, config.to_string()).unwrap();
 }
 
-/// Leases taken by [`reserve_port_block`], held until this test process
-/// exits (#2261). nextest runs every test in a process of its own, so that's
-/// the test's lifetime: long enough for the Bun that binds the ports to
-/// start, restart and stop. Dropping the lease as the helper returned let a
-/// leasing fixture in another test take the same port before this test's
-/// Bun bound it, and whichever bound second failed.
-///
-/// A `std` mutex, not tokio's: callers are synchronous, and nothing holds
-/// it across an `.await`.
-static HELD_FOR_THE_PROCESS: std::sync::Mutex<Vec<PortBlockReservation>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// A block held by a crash fixture while its Bun is offline.
-#[derive(Debug)]
-pub struct PortBlockReservation {
-    pub base: u16,
-    _leases: Vec<reliaburger::file_lock::FileLock>,
-}
-
-impl PortBlockReservation {
-    /// Claim an exact block if both protocols and the fixture leases are free.
-    ///
-    /// The check binds and closes every port, and on macOS a child this
-    /// process spawns meanwhile can inherit one of those sockets and hold
-    /// the port until it exits (#2597). A fixture that binds the block at
-    /// once should treat `AddrInUse` as "lease another block", as
-    /// `cluster_failover` does with `cluster::is_port_taken`.
-    pub fn try_reserve(base: u16, count: u16) -> Option<Self> {
-        let end = base.checked_add(count)?;
-        if count == 0 || base < TEST_PORTS.start || end > TEST_PORTS.end {
-            return None;
-        }
-        use reliaburger::file_lock::{FileLock, FileLockError};
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let directory =
-            std::env::temp_dir().join(format!("reliaburger-test-ports-{}", nix::unistd::geteuid()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => panic!("cannot create port lease directory: {error}"),
-        }
-        let mut leases = Vec::with_capacity(usize::from(count));
-        for port in base..end {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(directory.join(port.to_string()))
-                .unwrap();
-            match FileLock::try_lock(file) {
-                Ok(lease) => leases.push(lease),
-                Err(FileLockError::Busy) => return None,
-                Err(error) => panic!("cannot take port lease: {error}"),
-            }
-        }
-        let held: Option<Vec<_>> = (base..end)
-            .map(|port| {
-                let tcp = TcpListener::bind(("127.0.0.1", port)).ok()?;
-                let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
-                Some((tcp, udp))
-            })
-            .collect();
-        let _held = held?;
-        Some(Self {
-            base,
-            _leases: leases,
-        })
-    }
-}
-
-/// Reserve a block until its returned guard is dropped, including downtime.
+/// Lease a block of `count` ports until the returned guard is dropped,
+/// including while the Bun that binds them is down.
 pub fn reserve_port_block_lease(count: u16) -> PortBlockReservation {
-    use rand::RngExt;
-    assert!(count > 0 && count < TEST_PORTS.end - TEST_PORTS.start);
-    let mut random = rand::rng();
-    for _ in 0..1_000 {
-        let base = random.random_range(TEST_PORTS.start..TEST_PORTS.end - count);
-        if let Some(reservation) = PortBlockReservation::try_reserve(base, count) {
-            return reservation;
-        }
-    }
-    panic!("no free block of {count} test ports in {TEST_PORTS:?}");
+    reliaburger::testkit::ports::reserve_port_block_lease(count)
+        .unwrap_or_else(|error| panic!("cannot lease {count} test ports: {error}"))
 }
 
-/// Find currently TCP/UDP-free ports, respecting other fixtures' leases, and
-/// keep their lease until this test process exits.
+/// Lease a block of `count` ports until this test process exits, and return
+/// its first port.
 pub fn reserve_port_block(count: u16) -> u16 {
-    let reservation = reserve_port_block_lease(count);
-    let base = reservation.base;
-    HELD_FOR_THE_PROCESS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(reservation);
-    base
+    reliaburger::testkit::ports::reserve_port_block(count)
+        .unwrap_or_else(|error| panic!("cannot lease {count} test ports: {error}"))
 }
 
 /// A free loopback address for a Bun listener, leased until this test

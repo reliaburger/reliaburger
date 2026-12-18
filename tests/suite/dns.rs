@@ -610,8 +610,20 @@ async fn automatic_dns_ports_reserve_both_transports_until_drop() {
         assert!(tokio::net::TcpListener::bind(address).await.is_err());
         responders.push(responder);
     }
-    let address = responders.pop().unwrap().local_addr().unwrap();
-    // Dropping a successful pair releases both transport reservations.
+    drop(responders);
+    // Dropping a successful pair releases both transport reservations. On a
+    // leased port: an automatic one, once released, can be another
+    // process's before the rebind below (#3030).
+    let address: std::net::SocketAddr =
+        ([127, 0, 0, 1], crate::bun_process::reserve_port_block(1)).into();
+    let responder = BoundDnsResponder::bind(DnsConfig {
+        listen_addr: address,
+        ..DnsConfig::default()
+    })
+    .await
+    .unwrap();
+    assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+    drop(responder);
     let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
     let tcp = tokio::net::TcpListener::bind(address).await.unwrap();
     drop((udp, tcp));

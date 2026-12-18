@@ -1218,8 +1218,10 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 320).await;
     let all: Vec<usize> = (0..3).collect();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let check_port = listener.local_addr().unwrap().port();
+    // Leased: the test drops and binds this port again, and a port from
+    // `bind(0)` can be another process's in between (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
 
     write_through_leader(
         &nodes,
@@ -1280,12 +1282,13 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 330).await;
     let all: Vec<usize> = (0..3).collect();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let check_port = listener.local_addr().unwrap().port();
-    // A port nothing listens on: green's check can never pass.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Leased, as every check port here, not from `bind(0)` (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    // A port nothing listens on, so green's check can never pass: port 1,
+    // below every ephemeral range, where a released `bind(0)` port could be
+    // handed to another process that answers (#1844, #3030).
+    let closed_port = 1;
     let app_id = AppId::new("ready", "default");
 
     write_through_leader(
@@ -1455,9 +1458,9 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
     let old_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let old_check = old_listener.local_addr().unwrap().port();
     // The new version's check port: free now, opened 20 s into the rollout.
-    let late = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let late_check = late.local_addr().unwrap().port();
-    drop(late);
+    // Leased, so nobody else can take it, or answer on it, in those 20 s
+    // (#3030).
+    let late_check = bun_process::reserve_port_block(1);
     let app_id = AppId::new("ready", "default");
 
     write_through_leader(

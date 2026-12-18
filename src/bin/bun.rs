@@ -4982,11 +4982,9 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_api_port_is_reserved_with_address_reuse_for_restarts() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Leased: a port from `bind(0)` is released before the reservation
+        // binds it, and can be another process's by then (#3030).
+        let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
         let socket = reserve_api_socket(&format!("127.0.0.1:{port}"))
             .await
             .unwrap();

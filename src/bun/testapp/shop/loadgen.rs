@@ -520,9 +520,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_target_that_isnt_listening_counts_as_a_connect_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        drop(listener);
+        // Port 1 refuses at once: a port from `bind(0)`, once dropped, can be
+        // handed to another process that answers (#1844, #3030).
+        let address = crate::refused_address::refused_address().to_string();
         let config = LoadgenConfig::from_env(&Env::from_pairs(&[("TARGET", &address)])).unwrap();
         let generator = Loadgen::new(config);
         generator.request().await;

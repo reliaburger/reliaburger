@@ -2923,10 +2923,9 @@ mod tests {
         use std::net::Ipv4Addr;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // A dead port: bind then drop so connects are refused.
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_port = dead.local_addr().unwrap().port();
-        drop(dead);
+        // A dead port that refuses connects: port 1. One bound and dropped
+        // can be handed to another process that answers (#1844, #3030).
+        let dead_port = crate::refused_address::refused_address().port();
 
         // A live backend that answers 200.
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
