@@ -8,6 +8,10 @@
 //! frontends fits the turn and the other two don't. Each read used to take
 //! 300 ms, so which fitted depended on the wall clock, and a starved host
 //! could push the first past the deadline too (#1641).
+//!
+//! The turn's deadline runs on tokio's paused clock, like the mock's slow
+//! reads, so a prompt read always fits and a stalled one never does,
+//! however late a starved host runs the test (#2955).
 
 use super::loop_harness::replicated;
 use super::*;
@@ -43,6 +47,7 @@ async fn partition_after_a_slow_turn() -> (TestAgent, MockGrill, crate::smoker::
     let rule = agent.fault_registry.insert(&partition_from_frontend());
     grill.set_prompt_workload_cgroup_reads(1);
     grill.set_workload_cgroup_delay(Some(STALLED_CGROUP_READ));
+    tokio::time::pause();
     agent.turn_deadline = Some(tokio::time::Instant::now() + TURN_RUNTIME_BUDGET);
     agent.local_callers().await;
     agent.turn_deadline = None;
@@ -124,6 +129,7 @@ async fn an_injection_with_every_caller_named_answers_in_its_turn() {
     let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("frontend", 3)).await);
     let rule = agent.fault_registry.insert(&partition_from_frontend());
+    tokio::time::pause();
     agent.turn_deadline = Some(tokio::time::Instant::now() + TURN_RUNTIME_BUDGET);
     agent.local_callers().await;
     let (response, mut answer) = oneshot::channel();
@@ -155,6 +161,7 @@ async fn one_frontend_and_a_partition() -> (
     expect_complete(&drain_deploy(&mut agent, replicated("frontend", 1)).await);
     let id = agent.supervisor.list_instances()[0].id.clone();
     let rule = agent.fault_registry.insert(&partition_from_frontend());
+    tokio::time::pause();
     agent.turn_deadline = Some(tokio::time::Instant::now() + TURN_RUNTIME_BUDGET);
     (agent, grill, rule, id)
 }
@@ -228,6 +235,7 @@ async fn a_pending_source_later_found_to_have_no_cgroup_is_refused() {
 async fn a_partition_from_an_app_with_no_running_instance_is_refused() {
     let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
     let rule = agent.fault_registry.insert(&partition_from_frontend());
+    tokio::time::pause();
     agent.turn_deadline = Some(tokio::time::Instant::now() + TURN_RUNTIME_BUDGET);
     let error = agent.check_fault_sources(&rule).await.unwrap_err();
     assert_eq!(
@@ -283,6 +291,7 @@ fn one_render_attempt_and_a_partition() -> (
         shared_executor: None,
     });
     let rule = agent.fault_registry.insert(&partition_from_render());
+    tokio::time::pause();
     agent.turn_deadline = Some(tokio::time::Instant::now() + TURN_RUNTIME_BUDGET);
     (agent, grill, rule, id, listing)
 }

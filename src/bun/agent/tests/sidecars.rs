@@ -497,7 +497,9 @@ async fn sidecar_records(
     count: usize,
 ) -> Vec<crate::grill::records::InstanceRecord> {
     let directory = crate::grill::records::sidecar_records_dir(records);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Records are written with an fsync from a task, which an instrumented
+    // build under load does slowly: a hang guard, not a verdict (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let mut found = crate::grill::records::load_records(&directory).unwrap();
             if found.len() >= count {
@@ -836,7 +838,9 @@ async fn a_restarted_sidecar_is_recorded_again_and_a_stop_removes_the_records() 
     sidecar_records(records.path(), 2).await;
 
     agent.stop_app("web", "default").await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Records are written with an fsync from a task, which an instrumented
+    // build under load does slowly: a hang guard, not a verdict (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !crate::grill::records::load_records(&directory)
             .unwrap()
             .is_empty()

@@ -36,6 +36,9 @@ struct RunningAgent {
     meter: Arc<LoopTurnMeter>,
     stalls: Arc<LoopStalls>,
     task: tokio::task::JoinHandle<()>,
+    /// How starved of CPU the process was while the scenario ran, which
+    /// every wall-clock verdict allows for (#2955).
+    host: HostLateness,
 }
 
 impl RunningAgent {
@@ -52,7 +55,15 @@ impl RunningAgent {
             meter,
             stalls,
             task,
+            host: HostLateness::start(),
         }
+    }
+
+    /// The turn budget plus how late the host woke threads so far: on a
+    /// quiet host about [`TURN_BUDGET`], so a status or a turn that waited
+    /// out the [`STALL`] still fails.
+    fn budget(&self) -> std::time::Duration {
+        self.host.turn_budget()
     }
 
     /// Forget the turns setup took, so the verdict covers the slow work only.
@@ -78,6 +89,7 @@ impl RunningAgent {
     async fn assert_responsive(self, slow_work: &str) {
         let latency = self.status_latency().await;
         let worst = self.meter.worst_turn();
+        let budget = self.budget();
         self.shutdown.cancel();
         let mut task = self.task;
         if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
@@ -88,16 +100,18 @@ impl RunningAgent {
         }
 
         match latency {
-            Some(latency) if latency < TURN_BUDGET => {}
-            Some(latency) => {
-                panic!("status took {latency:?} while {slow_work}; the budget is {TURN_BUDGET:?}")
-            }
+            Some(latency) if latency < budget => {}
+            Some(latency) => panic!(
+                "status took {latency:?} while {slow_work}; the budget is {TURN_BUDGET:?}, \
+                 {budget:?} with the host's lateness"
+            ),
             None => panic!("status was not answered in {STATUS_PATIENCE:?} while {slow_work}"),
         }
         if let Some(worst) = worst {
             assert!(
-                worst.took < TURN_BUDGET,
-                "the worst loop turn took {worst} while {slow_work}; the budget is {TURN_BUDGET:?}"
+                worst.took < budget,
+                "the worst loop turn took {worst} while {slow_work}; the budget is \
+                 {TURN_BUDGET:?}, {budget:?} with the host's lateness"
             );
         }
     }
@@ -708,7 +722,7 @@ async fn stop_through_a_slow_retirement(
     .expect("the stop never reached the slow runtime call");
     let latency = running.status_latency().await;
     assert!(
-        latency.is_some_and(|latency| latency < TURN_BUDGET),
+        latency.is_some_and(|latency| latency < running.budget()),
         "status took {latency:?} while retirement waited on the runtime"
     );
     tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
@@ -845,7 +859,7 @@ async fn a_failed_stop_fences_through_a_network_reference_read_slower_than_the_t
     .expect("the fence never read the network reference");
     let latency = running.status_latency().await;
     assert!(
-        latency.is_some_and(|latency| latency < TURN_BUDGET),
+        latency.is_some_and(|latency| latency < running.budget()),
         "status took {latency:?} while the fence waited on the runtime"
     );
     let answer = tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
@@ -1146,6 +1160,14 @@ impl HostLateness {
 
     fn worst(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.worst_nanos.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`TURN_BUDGET`] plus the worst lateness so far: the wall-clock bound
+    /// for a turn or a status answer that a starved host stretched, which a
+    /// coverage build at a load average of twice the cores can do by
+    /// hundreds of milliseconds (#2955).
+    fn turn_budget(&self) -> std::time::Duration {
+        TURN_BUDGET + self.worst()
     }
 }
 
@@ -1687,6 +1709,10 @@ fn large_catalogue(services: usize, port_base: u16) -> crate::onion::catalog::En
 /// inflate. Timing the turn beside its journal write would have failed 33
 /// of 120 runs at load average 285 to 310, with turns of up to 673 ms,
 /// while no turn used more than 116 ms of CPU.
+///
+/// Line coverage's counters cost CPU on every branch the turn takes, so an
+/// instrumented build gets the whole budget instead of half of it
+/// ([`consumer_turn_cpu_budget`], #2955).
 #[tokio::test]
 async fn a_large_consumer_view_change_takes_each_turn_well_within_the_budget() {
     let (mut agent, _root, _catalog, _ingress) = recovered_consumer().await;
@@ -1698,10 +1724,23 @@ async fn a_large_consumer_view_change_takes_each_turn_well_within_the_budget() {
             consumer_sync_turns_and_work(&mut agent, generation, catalog, vec![]).await
         {
             assert!(
-                work < TURN_BUDGET / 2,
+                work < consumer_turn_cpu_budget(),
                 "generation {generation}: {turn} used {work:?} of CPU"
             );
         }
+    }
+}
+
+/// How much CPU a consumer-sync turn may use: half the [`TURN_BUDGET`],
+/// or all of it in a build instrumented for line coverage, which runs its
+/// tests with `LLVM_PROFILE_FILE` set. The most a turn used was 116 ms
+/// uninstrumented (#1140); a mutant that adds 2 s of CPU still fails either
+/// way.
+fn consumer_turn_cpu_budget() -> std::time::Duration {
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        TURN_BUDGET
+    } else {
+        TURN_BUDGET / 2
     }
 }
 
@@ -1733,7 +1772,7 @@ async fn a_consumer_view_change_whose_writes_outlast_the_turn_takes_each_turn_we
             consumer_sync_turns_and_work(&mut agent, generation, catalog, vec![]).await
         {
             assert!(
-                work < TURN_BUDGET / 2,
+                work < consumer_turn_cpu_budget(),
                 "generation {generation}: {turn} used {work:?} of CPU"
             );
             if matches!(
@@ -1856,7 +1895,7 @@ async fn status_answers_while_a_consumer_journal_write_outlasts_the_turn() {
         .stalls
         .set(LoopStall::Persist, std::time::Duration::ZERO);
     assert!(
-        mid_write.is_some_and(|latency| latency < TURN_BUDGET),
+        mid_write.is_some_and(|latency| latency < running.budget()),
         "status took {mid_write:?} while a journal write took {STALLED_JOURNAL_WRITE:?}"
     );
     running
@@ -1871,6 +1910,7 @@ async fn status_answers_while_a_consumer_journal_write_outlasts_the_turn() {
 /// turn after the write lands installs the new one.
 #[tokio::test]
 async fn a_consumer_view_is_installed_only_after_its_journal_write_lands() {
+    let host = HostLateness::start();
     let (mut agent, _root, ingress) = published_consumer().await;
     agent
         .loop_stalls
@@ -1892,7 +1932,7 @@ async fn a_consumer_view_is_installed_only_after_its_journal_write_lands() {
     assert_eq!(candidate.detail, Some("consumer_sync/candidate"));
     let journal = one_consumer_sync_turn(&mut agent).await;
     assert_eq!(journal.detail, Some("consumer_sync/journal"));
-    assert!(journal.took < TURN_BUDGET, "{journal}");
+    assert!(journal.took < host.turn_budget(), "{journal}");
     assert!(
         agent.discovery_write_in_flight(),
         "the write was waited for: {journal}"
@@ -1934,6 +1974,7 @@ async fn a_consumer_view_is_installed_only_after_its_journal_write_lands() {
 /// synchronisation, compaction's included, hands off within the budget.
 #[tokio::test]
 async fn a_consumer_compaction_hands_a_slow_journal_write_off_at_the_turn_deadline() {
+    let host = HostLateness::start();
     let (mut agent, _root, ingress) = published_consumer().await;
     agent
         .loop_stalls
@@ -1962,7 +2003,7 @@ async fn a_consumer_compaction_hands_a_slow_journal_write_off_at_the_turn_deadli
             );
         }
         assert!(
-            turn.took < TURN_BUDGET,
+            turn.took < host.turn_budget(),
             "{turn} waited for a {STALLED_JOURNAL_WRITE:?} journal write: {:?}",
             turn.part(TurnPart::JournalWrite)
         );
@@ -1983,6 +2024,7 @@ async fn a_consumer_compaction_hands_a_slow_journal_write_off_at_the_turn_deadli
 /// slow here, and each turn still hands off within the budget.
 #[tokio::test]
 async fn a_recovered_consumers_journal_step_hands_a_slow_write_off_at_the_turn_deadline() {
+    let host = HostLateness::start();
     let (mut agent, _root, catalog, ingress) = recovered_consumer().await;
     agent
         .loop_stalls
@@ -2011,7 +2053,7 @@ async fn a_recovered_consumers_journal_step_hands_a_slow_write_off_at_the_turn_d
             );
         }
         assert!(
-            turn.took < TURN_BUDGET,
+            turn.took < host.turn_budget(),
             "{turn} waited for a {STALLED_JOURNAL_WRITE:?} journal write: {:?}",
             turn.part(TurnPart::JournalWrite)
         );
@@ -2246,10 +2288,11 @@ async fn status_answers_while_a_receipt_confirmation_journals_to_a_stalled_disk(
         .stalls
         .set(LoopStall::Persist, std::time::Duration::ZERO);
     let worst = running.meter.worst_turn();
+    let budget = running.budget();
     stop(running).await;
 
     assert!(
-        mid_write.is_some_and(|latency| latency < TURN_BUDGET),
+        mid_write.is_some_and(|latency| latency < budget),
         "status took {mid_write:?} while a receipt confirmation's journal write took \
          {STALLED_JOURNAL_WRITE:?}"
     );
@@ -2259,7 +2302,7 @@ async fn status_answers_while_a_receipt_confirmation_journals_to_a_stalled_disk(
     );
     assert!(confirmed.is_ok(), "{confirmed:?}");
     if let Some(worst) = worst {
-        assert!(worst.took < TURN_BUDGET, "the worst loop turn took {worst}");
+        assert!(worst.took < budget, "the worst loop turn took {worst}");
     }
     assert!(receipts_on_disk(&root).is_empty());
 }
@@ -2270,6 +2313,7 @@ async fn status_answers_while_a_receipt_confirmation_journals_to_a_stalled_disk(
 /// second acknowledgement meanwhile writes nothing and waits for nothing.
 #[tokio::test]
 async fn a_receipt_confirmation_leaves_its_slow_journal_write_in_flight() {
+    let host = HostLateness::start();
     let (mut agent, _root) = consumer_with_a_ready_receipt().await;
     agent
         .loop_stalls
@@ -2281,7 +2325,7 @@ async fn a_receipt_confirmation_leaves_its_slow_journal_write_in_flight() {
         reached + 1,
         "the confirmation didn't journal: {turn}"
     );
-    assert!(turn.took < TURN_BUDGET, "{turn}");
+    assert!(turn.took < host.turn_budget(), "{turn}");
     assert!(
         agent.discovery_write_in_flight(),
         "the confirmation's turn waited for its journal write: {turn}"
@@ -2297,7 +2341,7 @@ async fn a_receipt_confirmation_leaves_its_slow_journal_write_in_flight() {
     );
 
     let (again_turn, mut again) = receipt_turn(&mut agent, 1).await;
-    assert!(again_turn.took < TURN_BUDGET, "{again_turn}");
+    assert!(again_turn.took < host.turn_budget(), "{again_turn}");
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached + 1);
     assert!(again.try_recv().is_err());
 
@@ -2322,6 +2366,7 @@ async fn a_receipt_confirmation_leaves_its_slow_journal_write_in_flight() {
 /// the journal is free.
 #[tokio::test]
 async fn a_receipt_confirmation_waits_off_the_loop_for_a_write_already_in_flight() {
+    let host = HostLateness::start();
     let (mut agent, _root) = consumer_with_a_ready_receipt().await;
     agent
         .loop_stalls
@@ -2342,7 +2387,7 @@ async fn a_receipt_confirmation_waits_off_the_loop_for_a_write_already_in_flight
     assert_eq!(landing, super::discovery_ownership::Landing::InFlight);
     let reached = agent.loop_stalls.reached(LoopStall::Persist);
     let (turn, mut reply) = receipt_turn(&mut agent, 1).await;
-    assert!(turn.took < TURN_BUDGET, "{turn}");
+    assert!(turn.took < host.turn_budget(), "{turn}");
     assert!(
         agent.discovery_write_in_flight(),
         "the confirmation's turn waited for another writer's write: {turn}"
@@ -2382,6 +2427,7 @@ async fn a_receipt_confirmation_waits_off_the_loop_for_a_write_already_in_flight
 /// it answers (#2352).
 #[tokio::test]
 async fn a_receipt_confirmation_that_waited_is_answered_by_the_turn_landing_its_slow_write() {
+    let host = HostLateness::start();
     let (mut agent, _root) = consumer_with_a_ready_receipt().await;
     agent
         .loop_stalls
@@ -2409,7 +2455,7 @@ async fn a_receipt_confirmation_that_waited_is_answered_by_the_turn_landing_its_
         .loop_stalls
         .set(LoopStall::Persist, OUTLASTS_THE_TURN_DEADLINE);
     let confirmed = waiting_receipts_turn(&mut agent).await;
-    assert!(confirmed.took < TURN_BUDGET, "{confirmed}");
+    assert!(confirmed.took < host.turn_budget(), "{confirmed}");
     assert!(
         agent.discovery_write_in_flight(),
         "the confirmation's turn waited for its own journal write: {confirmed}"
@@ -2940,10 +2986,10 @@ async fn a_startup_retirement_completes_within_the_budget_on_a_slow_disk() {
         .stalls
         .set(LoopStall::Persist, std::time::Duration::from_millis(250));
     running.measure_from_here();
-    wait_for_release(&allocator, host_port, std::time::Duration::from_secs(10)).await;
+    wait_for_release(&allocator, host_port, RELEASE_PATIENCE).await;
     // The port goes back before the retirement's last journal writes, so
     // judge only once the whole retirement has finished.
-    wait_for_startup_cleanup(&readiness, std::time::Duration::from_secs(10)).await;
+    wait_for_startup_cleanup(&readiness, RELEASE_PATIENCE).await;
     let status = running.status_latency().await;
     let most_in_a_turn = running.stalls.most_in_a_turn(LoopStall::Persist);
     let worst = running
@@ -3082,6 +3128,7 @@ async fn a_journal_write_started_past_the_turns_deadline_is_counted_where_it_sta
 /// change it couldn't publish doesn't restart the instance.
 #[tokio::test]
 async fn a_health_change_waits_for_no_discovery_write_in_flight() {
+    let host = HostLateness::start();
     let (mut agent, _root, id, service) = web_with_a_discovery_write_in_flight().await;
     let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
     let probe = std::time::Instant::now();
@@ -3095,7 +3142,7 @@ async fn a_health_change_waits_for_no_discovery_write_in_flight() {
         .await;
     let took = probe.elapsed();
     assert!(
-        took < TURN_BUDGET,
+        took < host.turn_budget(),
         "the probe's turn took {took:?} while a journal write took {STALLED_JOURNAL_WRITE:?}"
     );
     assert!(
@@ -3147,6 +3194,7 @@ async fn a_health_change_waits_for_no_discovery_write_in_flight() {
 /// the stalled write.
 #[tokio::test]
 async fn forty_hanging_exec_probes_beside_a_stalled_write_keep_every_turn_in_budget() {
+    let host = HostLateness::start();
     let (mut agent, _, _, grill) = test_agent_with_grill();
     let root = tempfile::tempdir().unwrap();
     agent.set_records_dir(root.path().join("records"));
@@ -3221,7 +3269,7 @@ async fn forty_hanging_exec_probes_beside_a_stalled_write_keep_every_turn_in_bud
     agent.turn_deadline = None;
     agent.loop_meter.finish(tick);
     let tick = agent.loop_meter.last_turn().unwrap();
-    assert!(tick.took < TURN_BUDGET, "{tick}");
+    assert!(tick.took < host.turn_budget(), "{tick}");
 
     for result in 0..ids.len() {
         let op = tokio::time::timeout(LANDING_PATIENCE, agent.deploy_ops_rx.recv())
@@ -3234,7 +3282,10 @@ async fn forty_hanging_exec_probes_beside_a_stalled_write_keep_every_turn_in_bud
         agent.turn_deadline = None;
         agent.loop_meter.finish(turn);
         let turn = agent.loop_meter.last_turn().unwrap();
-        assert!(turn.took < TURN_BUDGET, "probe result {result}: {turn}");
+        assert!(
+            turn.took < host.turn_budget(),
+            "probe result {result}: {turn}"
+        );
         let writes = agent.loop_stalls.reached(LoopStall::Persist) - reached;
         assert!(
             writes <= 2,
@@ -3371,6 +3422,7 @@ where
 /// it allows, follow once the write has landed.
 #[tokio::test]
 async fn a_health_probe_publication_leaves_its_own_slow_journal_write_in_flight() {
+    let host = HostLateness::start();
     let (mut agent, _root, id, service) = web_journalling_discovery().await;
     agent
         .loop_stalls
@@ -3388,7 +3440,7 @@ async fn a_health_probe_publication_leaves_its_own_slow_journal_write_in_flight(
         agent.discovery_write_in_flight(),
         "the probe's turn waited for its own journal write: {probe}"
     );
-    assert!(probe.took < TURN_BUDGET, "{probe}");
+    assert!(probe.took < host.turn_budget(), "{probe}");
     agent
         .loop_stalls
         .set(LoopStall::Persist, std::time::Duration::ZERO);
@@ -3545,6 +3597,7 @@ async fn pre_start_turn(
 /// before its reference is on disk.
 #[tokio::test]
 async fn a_workload_start_leaves_its_slow_network_reference_write_in_flight() {
+    let host = HostLateness::start();
     let (mut agent, grill, root, reference) = published_hold_fixture().await;
     let id = reference.instance_id.clone();
     agent
@@ -3563,7 +3616,7 @@ async fn a_workload_start_leaves_its_slow_network_reference_write_in_flight() {
         agent.discovery_write_in_flight(),
         "the start's turn waited for its own journal write: {start}"
     );
-    assert!(start.took < TURN_BUDGET, "{start}");
+    assert!(start.took < host.turn_budget(), "{start}");
     assert!(
         start.part(TurnPart::JournalWrite).is_some(),
         "the turn's line doesn't name the journal write: {start}"
@@ -3603,7 +3656,7 @@ async fn a_workload_start_leaves_its_slow_network_reference_write_in_flight() {
         "{result:?}"
     );
     assert_eq!(agent.loop_stalls.reached(LoopStall::Persist), reached);
-    assert!(again.took < TURN_BUDGET, "{again}");
+    assert!(again.took < host.turn_budget(), "{again}");
 
     agent
         .loop_stalls
@@ -5381,10 +5434,11 @@ async fn status_answers_while_an_upgrade_verification_commits_to_a_stalled_disk(
             .unwrap(),
     };
     let worst = running.meter.worst_turn();
+    let budget = running.budget();
     stop(running).await;
 
     assert!(
-        mid_commit.is_some_and(|latency| latency < TURN_BUDGET),
+        mid_commit.is_some_and(|latency| latency < budget),
         "status took {mid_commit:?} while an upgrade commit took {STALL:?}"
     );
     assert!(
@@ -5397,7 +5451,7 @@ async fn status_answers_while_an_upgrade_verification_commits_to_a_stalled_disk(
     );
     assert!(matches!(committed, Ok(true)), "{committed:?}");
     if let Some(worst) = worst {
-        assert!(worst.took < TURN_BUDGET, "the worst loop turn took {worst}");
+        assert!(worst.took < budget, "the worst loop turn took {worst}");
     }
     assert!(!upgrade.marker_on_disk());
     assert_eq!(upgrade.committed_history(), 1);
@@ -5410,6 +5464,7 @@ async fn status_answers_while_an_upgrade_verification_commits_to_a_stalled_disk(
 /// upgrade in flight.
 #[tokio::test]
 async fn an_upgrade_verification_leaves_its_slow_commit_in_flight() {
+    let host = HostLateness::start();
     let upgrade = verifying_upgrade();
     let (mut agent, _tx, _shutdown) = test_agent();
     agent.set_upgrade_manager(upgrade.manager.clone());
@@ -5418,7 +5473,7 @@ async fn an_upgrade_verification_leaves_its_slow_commit_in_flight() {
     let turn = verify_turn(&mut agent, command).await;
     assert_eq!(agent.loop_stalls.reached(LoopStall::UpgradeCommit), 1);
     assert!(
-        turn.took < TURN_BUDGET,
+        turn.took < host.turn_budget(),
         "the verification's turn waited for its commit: {turn}"
     );
     assert!(answer.try_recv().is_err(), "answered before the commit");
@@ -5426,7 +5481,7 @@ async fn an_upgrade_verification_leaves_its_slow_commit_in_flight() {
     assert!(upgrade.manager.upgrade_in_flight());
 
     let landed = follow_up_turn(&mut agent).await;
-    assert!(landed.took < TURN_BUDGET, "{landed}");
+    assert!(landed.took < host.turn_budget(), "{landed}");
     assert!(matches!(answer.await.unwrap(), Ok(true)));
     assert!(!upgrade.marker_on_disk());
     assert_eq!(upgrade.committed_history(), 1);
@@ -5438,12 +5493,13 @@ async fn an_upgrade_verification_leaves_its_slow_commit_in_flight() {
 /// a later turn.
 #[tokio::test]
 async fn an_upgrade_verification_commits_within_its_turn_on_a_healthy_disk() {
+    let host = HostLateness::start();
     let upgrade = verifying_upgrade();
     let (mut agent, _tx, _shutdown) = test_agent();
     agent.set_upgrade_manager(upgrade.manager.clone());
     let (command, mut answer) = upgrade.verify();
     let turn = verify_turn(&mut agent, command).await;
-    assert!(turn.took < TURN_BUDGET, "{turn}");
+    assert!(turn.took < host.turn_budget(), "{turn}");
     assert!(matches!(answer.try_recv(), Ok(Ok(true))));
     assert!(agent.follow_ups.is_empty());
     assert!(!upgrade.marker_on_disk());
@@ -5832,6 +5888,7 @@ async fn retirement_waits_for_a_record_write_in_flight() {
 /// identity is recorded, and its waiters answered, when it lands.
 #[tokio::test]
 async fn a_signed_identity_is_stored_off_the_loop() {
+    let host = HostLateness::start();
     let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
     let volumes = tempfile::tempdir().unwrap();
     agent.set_volumes_dir(volumes.path().to_path_buf());
@@ -5873,7 +5930,7 @@ async fn a_signed_identity_is_stored_off_the_loop() {
     agent.finish_identity_provision(outcome).await;
     let took = started.elapsed();
     assert!(
-        took < TURN_BUDGET,
+        took < host.turn_budget(),
         "storing the identity held the turn for {took:?}"
     );
     assert!(

@@ -6835,16 +6835,27 @@ async fn snapshot_request_is_answered_before_a_backlog_of_slow_commands() {
     let task = tokio::spawn(async move { agent.run().await });
     // Let the loop start on the backlog before the worker asks.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // Count the statuses answered around the snapshot instead of timing
+    // it, so a slow host can't fail it (#2955).
+    let answered_before = take_answered(&mut replies);
     let (response, snapshot) = oneshot::channel();
     snapshot_tx
         .send(CollectSnapshotRequest { response })
         .await
         .unwrap();
-    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), snapshot)
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), snapshot)
         .await
-        .expect("the snapshot waited behind the whole command backlog")
+        .expect("the snapshot was never answered")
         .unwrap();
+    let answered_meanwhile = take_answered(&mut replies);
     assert_eq!(snapshot.instances.len(), 3);
+    // The status already running finishes first; one more if the send
+    // itself yielded to the loop.
+    assert!(
+        answered_meanwhile <= 2,
+        "the snapshot waited behind {answered_meanwhile} statuses ({answered_before} were \
+         answered before it was asked for)"
+    );
     for reply in replies {
         tokio::time::timeout(std::time::Duration::from_secs(30), reply)
             .await
@@ -6852,6 +6863,18 @@ async fn snapshot_request_is_answered_before_a_backlog_of_slow_commands() {
             .unwrap();
     }
     stop_agent_task(shutdown, task).await;
+}
+
+/// Drop the replies that have arrived from `replies` and count them.
+fn take_answered<T>(replies: &mut Vec<oneshot::Receiver<T>>) -> usize {
+    let before = replies.len();
+    replies.retain_mut(|reply| {
+        matches!(
+            reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    });
+    before - replies.len()
 }
 
 /// A request the worker already gave up on has nobody to answer. Building
@@ -6875,14 +6898,21 @@ async fn abandoned_snapshot_requests_are_not_built() {
         .send(CollectSnapshotRequest { response })
         .await
         .unwrap();
+    let reads_before = grill.inventory_reads();
     let task = tokio::spawn(async move { agent.run().await });
     // The live request costs one bounded (1 s) inventory read; each
-    // abandoned one built first would add another.
-    tokio::time::timeout(std::time::Duration::from_millis(2500), live)
+    // abandoned one built first would add another. Count the reads rather
+    // than time the answer, so a slow host can't fail it (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), live)
         .await
-        .expect("abandoned requests were built before the live one")
+        .expect("the live snapshot request was never answered")
         .unwrap();
+    let reads = grill.inventory_reads() - reads_before;
     stop_agent_task(shutdown, task).await;
+    assert_eq!(
+        reads, 1,
+        "abandoned requests were built before the live one"
+    );
 }
 
 /// V02 soak: a node killed with `kill_containers` comes back with every
@@ -7010,20 +7040,27 @@ fn kills_per_instance(grill: &MockGrill) -> std::collections::HashMap<InstanceId
 async fn one_tick_starts_restarts_without_waiting_for_their_runtime() {
     const PER_RESTART: std::time::Duration = std::time::Duration::from_millis(400);
     let count = restarts::RESTARTS_IN_FLIGHT_LIMIT as u32 + 4;
-    let (mut agent, _grill, ids) = slow_pending_restarts(count, PER_RESTART).await;
-    let started = std::time::Instant::now();
-    agent.drive_pending_restarts().await;
-    let took = started.elapsed();
-    assert!(
-        took < PER_RESTART,
-        "one tick spent {took:?} starting {} pending restarts",
-        ids.len()
-    );
+    let (mut agent, grill, ids) = slow_pending_restarts(count, PER_RESTART).await;
+    // Hold every kill until the tick is over, so a tick that awaits one
+    // never ends, whatever the host's speed (#2955).
+    grill.block_kills();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.drive_pending_restarts(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "one tick waited for a kill while starting {} pending restarts",
+            ids.len()
+        )
+    });
     assert_eq!(
         agent.restarts.len(),
         restarts::RESTARTS_IN_FLIGHT_LIMIT,
         "the tick didn't stop at the in-flight limit"
     );
+    grill.release_kills(ids.len());
     agent.settle_restart_steps().await;
 }
 
@@ -7123,7 +7160,9 @@ async fn deploy_steps_progress_while_status_queries_keep_the_queue_busy() {
     })
     .await
     .unwrap();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    // Starved steps never finish, so the bound only has to catch a stall,
+    // under nextest's 60 s kill; a busy host's slow deploy isn't one (#2955).
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(45), async {
         while let Some(event) = received.recv().await {
             match event {
                 ApplyEvent::Complete { .. } => return Ok(()),
@@ -7140,7 +7179,7 @@ async fn deploy_steps_progress_while_status_queries_keep_the_queue_busy() {
         Ok(Ok(())) => {}
         Ok(Err(message)) => panic!("the deploy failed: {message}"),
         Err(_) => panic!(
-            "the deploy made no progress in 10 s while status queries kept \
+            "the deploy made no progress in 45 s while status queries kept \
                  the command queue busy: its steps were starved"
         ),
     }
@@ -8791,7 +8830,20 @@ async fn follow_logs_keeps_only_the_asked_instance() {
         None,
         lines_tx,
     );
+    // Wait as long as it takes for the asked instance's line, then give
+    // a stray line a short window: a slow host delays the first, never
+    // makes up the second (#2955).
     let mut seen = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !seen.iter().any(|line: &String| line.contains("from one")) {
+            match lines_rx.recv().await {
+                Some(line) => seen.push(line),
+                None => break,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the asked instance's line never came: {seen:?}"));
     while let Ok(Some(line)) =
         tokio::time::timeout(std::time::Duration::from_millis(500), lines_rx.recv()).await
     {
@@ -8952,8 +9004,10 @@ async fn status_answers_promptly_while_a_sigterm_ignoring_stop_waits() {
     let stopped = send_stop(&tx, "stubborn");
     let (status, answered_in) = timed_status(&tx).await;
 
+    // A status that waited behind the stop would see it Stopped; the grace
+    // is only the hang bound, so a slow host can't fail it (#2955).
     assert!(
-        answered_in < std::time::Duration::from_secs(1),
+        answered_in < STUBBORN_GRACE,
         "status waited {answered_in:?} behind the stop"
     );
     let instance = status.iter().find(|i| i.id == id.0).unwrap();
@@ -8994,10 +9048,21 @@ async fn retirement_releases_ownership_only_after_the_process_exits() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Wait for the SIGTERM to land instead of sleeping a fixed time, which
+    // a slow host could outlast (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !matches!(grill.state(&id).await, Ok(ContainerState::Stopping)) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the retirement never signalled the process");
 
     let (status, answered_in) = timed_status(&tx).await;
-    assert!(answered_in < std::time::Duration::from_secs(1));
+    assert!(
+        answered_in < STUBBORN_GRACE,
+        "status waited {answered_in:?} behind the retirement"
+    );
     assert!(
         status.iter().any(|i| i.id == id.0),
         "ownership was released before the process exited"
@@ -10005,7 +10070,9 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
                     panic!("missing operation id")
                 };
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                // Hang guards, not verdicts: a stalled cleanup or loop
+                // never ends, and a busy host only slows these (#2955).
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
                     while !record.exists() {
                         tokio::task::yield_now().await;
                     }
@@ -10035,7 +10102,7 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 .await
                 .unwrap();
                 cancelled.await.unwrap().unwrap();
-                let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                     let mut events = Vec::new();
                     while let Some(event) = stream.recv().await {
                         events.push(event);
@@ -10046,7 +10113,7 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 let (response, status) = oneshot::channel();
                 tx.send(AgentCommand::Status { response }).await.unwrap();
                 let retained =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), status).await;
+                    tokio::time::timeout(std::time::Duration::from_secs(10), status).await;
                 let record_retained = record.exists();
                 let claimed_rollback = history.read().await.entries().iter().any(|entry| {
                     entry.result == crate::meat::deploy_types::DeployResult::RolledBack
@@ -12325,7 +12392,9 @@ async fn rolling_replacement_persists_its_launch_spec_for_adoption() {
     let (rolling_events, mut rolling_rx) = mpsc::channel(1);
     let mut deployment = Box::pin(agent.deploy(replacement, &rolling_events));
     let mut observed_during_rollout = false;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Records are written with an fsync from a task, which an instrumented
+    // build under load does slowly: a hang guard, not a verdict (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             tokio::select! {
                 Some(event) = rolling_rx.recv() => {
@@ -14579,9 +14648,12 @@ async fn clearing_a_pause_resumes_the_process() {
     let (mut agent, _tx, _shutdown) = test_agent();
     agent.reverse_fault(&rule).await;
 
-    // Bounded observable wait: poll waitpid until the resumed child exits.
+    // Poll waitpid until the resumed child exits. A frozen child never
+    // does, so the 30 s bound only catches that; a busy host can take more
+    // than a second to schedule it (#2955).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut exited = false;
-    for _ in 0..200 {
+    while std::time::Instant::now() < deadline {
         match waitpid(nix_pid, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
                 exited = true;
@@ -17324,7 +17396,10 @@ async fn busy_instances_share_one_status_deadline() {
     expect_complete(&drain_deploy(&mut agent, config).await);
     grill.set_pid_delay(Some(std::time::Duration::from_secs(30)));
 
-    let started = std::time::Instant::now();
+    // Paused from here, so the reads and the deadline run on the test's
+    // clock and a slow host can't stretch the answer (#2955).
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     let statuses = agent.get_status().await;
     let took = started.elapsed();
 
