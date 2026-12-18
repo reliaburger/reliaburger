@@ -243,6 +243,46 @@ async fn a_peer_that_does_not_answer_makes_the_summary_partial_and_names_it() {
 }
 
 #[tokio::test]
+async fn a_peer_that_accepts_and_then_stalls_makes_the_summary_partial_and_names_it() {
+    let shutdown = CancellationToken::new();
+    // The peer accepts every connection and never answers. The shared
+    // cluster client has no overall request timeout, so only
+    // `SUMMARY_PEER_TIMEOUT` stops the summary waiting on it for ever.
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_address = peer.local_addr().unwrap().to_string();
+    let stalled_peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((connection, _)) = peer.accept().await {
+            held.push(connection);
+        }
+    });
+    let (app, _dirs) = router(
+        Fixture {
+            membership: vec![
+                member("node-1", "127.0.0.1:9117"),
+                member("node-2", &peer_address),
+            ],
+            ..Fixture::default()
+        },
+        &shutdown,
+    );
+    // A hang guard only, far past the 700 ms peer timeout: the verdict is
+    // that the summary came back at all, partial (#2955).
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(30), summary(&app, None))
+        .await
+        .expect("the summary waited on a peer that stalled");
+    assert_eq!(summary.apps.source, Source::Partial);
+    let coverage = summary.apps.coverage.unwrap();
+    assert_eq!((coverage.answered, coverage.asked), (1, 2));
+    let reason = summary.apps.reason.unwrap();
+    assert!(reason.starts_with("node-2: "), "{reason}");
+    assert!(reason.contains("timed out"), "{reason}");
+    assert_eq!(summary.logs.source, Source::Partial);
+    stalled_peer.abort();
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn brioches_dashboard_shows_the_summary_and_says_partial() {
     let shutdown = CancellationToken::new();
     let (app, _dirs) = router(
