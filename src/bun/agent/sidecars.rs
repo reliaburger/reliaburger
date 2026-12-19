@@ -197,8 +197,8 @@ pub(super) async fn launch_sidecars<G: Grill>(
 }
 
 /// Stop each sidecar of an instance whose own exit is confirmed, in the
-/// order the app declares them: its stop signal, `grace` to exit, then the
-/// force-kill.
+/// order the app declares them, each its own way (#1315): its pre-stop
+/// command, its stop signal, its grace to exit, then the force-kill.
 ///
 /// Best effort, and only reported: a sidecar the runtime never launched or
 /// already saw exit is skipped, and one whose stop fails is killed by the
@@ -206,17 +206,10 @@ pub(super) async fn launch_sidecars<G: Grill>(
 /// it registered still runs.
 pub(super) async fn stop_sidecars<G: Grill>(
     grill: &G,
-    sidecars: &[InstanceId],
-    grace: Duration,
+    sidecars: &[(InstanceId, InstanceStop)],
     confirmation_timeout: Duration,
 ) {
-    let stop = InstanceStop {
-        grace,
-        pre_stop: None,
-        sidecars: Vec::new(),
-        sidecar_grace: grace,
-    };
-    for id in sidecars {
+    for (id, stop) in sidecars {
         match tokio::time::timeout(confirmation_timeout, grill.state(id)).await {
             Ok(Ok(ContainerState::Stopped))
             | Ok(Err(crate::grill::GrillError::NotFound { .. })) => {
@@ -224,7 +217,7 @@ pub(super) async fn stop_sidecars<G: Grill>(
             }
             _ => {}
         }
-        if let Err(error) = stop_instance_alone(grill, id, &stop, confirmation_timeout).await {
+        if let Err(error) = stop_instance_alone(grill, id, stop, confirmation_timeout).await {
             crate::diag!("bun: {id}: sidecar stop not confirmed, retirement kills it: {error}");
         }
     }
@@ -243,6 +236,21 @@ pub(super) async fn release_parent_network<G: Grill>(
     if let Err(error) = kill_unless_forgotten(grill, parent, confirmation_timeout).await {
         crate::diag!("bun: {parent}: network kept for its retirement to release: {error}");
     }
+}
+
+/// Each sidecar's stop from its `policies`, with `default_grace` where one
+/// names no grace (#1315).
+pub(super) fn sidecar_stops(
+    policies: Vec<(InstanceId, Option<crate::grill::stop::StopPolicy>)>,
+    default_grace: Duration,
+) -> Vec<(InstanceId, InstanceStop)> {
+    policies
+        .into_iter()
+        .map(|(id, policy)| {
+            let stop = InstanceStop::for_policy(policy.as_ref(), default_grace);
+            (id, stop)
+        })
+        .collect()
 }
 
 /// Kill each sidecar and confirm its exit, after its instance's own. A
@@ -715,6 +723,38 @@ impl Sidecars {
             .unwrap_or_default()
     }
 
+    /// How each of `parent`'s sidecars stops, in the order the app declares
+    /// them: the policy its own fields make (#1315), `None` for one that
+    /// sets none.
+    pub(super) fn policies_of(
+        &self,
+        parent: &InstanceId,
+    ) -> Vec<(InstanceId, Option<crate::grill::stop::StopPolicy>)> {
+        self.by_parent
+            .get(parent)
+            .map(|runs| {
+                runs.iter()
+                    .map(|run| {
+                        (
+                            run.id.clone(),
+                            crate::grill::stop::StopPolicy::from_sidecar(&run.spec),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `parent`'s sidecars, each with its stop: its own policy, with
+    /// `default_grace` where it names no grace (#1315).
+    pub(super) fn stops_of(
+        &self,
+        parent: &InstanceId,
+        default_grace: Duration,
+    ) -> Vec<(InstanceId, InstanceStop)> {
+        sidecar_stops(self.policies_of(parent), default_grace)
+    }
+
     /// `parent`'s sidecars, in the order the app declares them.
     pub(super) fn of(&self, parent: &InstanceId) -> Vec<InstanceId> {
         self.by_parent
@@ -992,12 +1032,12 @@ impl Sidecars {
             .collect()
     }
 
-    /// Every registered sidecar, for shutdown.
-    pub(super) fn all(&self) -> Vec<InstanceId> {
+    /// Every registered sidecar with its stop, for shutdown: its own
+    /// policy, with `default_grace` where it names no grace (#1315).
+    pub(super) fn all_stops(&self, default_grace: Duration) -> Vec<(InstanceId, InstanceStop)> {
         self.by_parent
-            .values()
-            .flatten()
-            .map(|run| run.id.clone())
+            .keys()
+            .flat_map(|parent| self.stops_of(parent, default_grace))
             .collect()
     }
 

@@ -456,8 +456,29 @@ The order is fixed:
 4. The app starts.
 
 A stop goes the other way. The app gets its `pre_stop`, signal and grace
-first. Only once it has exited does each sidecar get SIGTERM and the same
-grace, then SIGKILL if it's still running. A proxy keeps answering until
+first. Only once it has exited does each sidecar stop, in the order you list
+them, each its own way: its own `pre_stop` command, run inside it, then its
+`stop_signal` (its image's `STOPSIGNAL`, else SIGTERM) and its `stop_grace`,
+then SIGKILL if it's still running. A sidecar takes none of these from its
+app; one that sets no `stop_grace` gets the grace the stop itself gives (a
+deploy's `drain_timeout`, or the node's stop grace):
+
+```toml
+[app.api]
+image = "ghcr.io/example/api:1.4.2"
+
+[[app.api.sidecar]]
+name = "logs"
+image = "ghcr.io/example/shipper:3.0"
+stop_signal = "SIGINT"
+stop_grace = "20s"
+pre_stop = ["/bin/ship", "--flush"]
+pre_stop_timeout = "10s"                # default 30s
+```
+
+The four fields mean what they mean on an app (see
+[Stopping gracefully](#stopping-gracefully)). Before 0.4.1 every sidecar got
+SIGTERM and its app's caller's grace. A proxy keeps answering until
 the app is gone, and a log shipper sees the app's last lines. The network
 stays too: on runc the namespace and its interface belong to the app's
 instance, and Bun keeps them, address and all, until every sidecar has
@@ -1479,7 +1500,8 @@ can't move it off its node first, so make sure it can stop cleanly in well
 under 20 s.
 
 The longest a stop can now take is `pre_stop_timeout` plus `stop_grace` plus
-a few seconds for the runtime, and then each sidecar's own stop. When the
+a few seconds for the runtime, and then each sidecar's own stop, with its
+own `pre_stop_timeout` and `stop_grace` (see [Sidecars](#sidecars)). When the
 leader moves a replica off a node, the placement loop waits that long for the
 retirement: its deadline grows by the whole `pre_stop_timeout`, by however
 much `stop_grace` exceeds the node's 10 s, and by a stop for each sidecar.
@@ -1490,7 +1512,7 @@ the node as above, and an hour for any one step.
 included, since that's what the grace ends in, and numbers, which differ
 between Linux and macOS), a grace or bound of zero or over an hour, a
 `pre_stop_timeout` without a `pre_stop`, and a `pre_stop` whose first word is
-empty. On an `exec` or `script` app `pre_stop` runs on the host, so it must
+empty, on an app or a sidecar. On an `exec` or `script` app `pre_stop` runs on the host, so it must
 start with an absolute path that the node's `[process_workloads]
 allowed_binaries` names, like the app's own binary.
 

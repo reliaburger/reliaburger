@@ -280,13 +280,32 @@ pub fn app_stop_allowance(
         .map_or(std::time::Duration::ZERO, |grace| {
             grace.saturating_sub(node_grace)
         });
-    // A sidecar's stop: its state check, the signal and grace, then the
-    // force-kill and its exit check, each within one confirmation.
-    let sidecar = node_grace.saturating_add(confirmation_timeout.saturating_mul(4));
-    let sidecars = u32::try_from(spec.sidecar.len()).unwrap_or(u32::MAX);
+    // A sidecar's stop: its state check, its pre-stop command, the signal
+    // and its grace (the node's, or its own when longer), then the
+    // force-kill and its exit check, each within one confirmation (#1315).
+    let sidecars = spec
+        .sidecar
+        .iter()
+        .map(|sidecar| {
+            let policy = crate::grill::stop::StopPolicy::from_sidecar(sidecar);
+            let pre_stop = policy
+                .as_ref()
+                .and_then(|policy| policy.pre_stop.as_ref())
+                .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+            let grace = policy
+                .and_then(|policy| policy.grace)
+                .map_or(node_grace, |grace| grace.max(node_grace));
+            pre_stop
+                .saturating_add(grace)
+                .saturating_add(confirmation_timeout.saturating_mul(4))
+        })
+        .fold(
+            std::time::Duration::ZERO,
+            std::time::Duration::saturating_add,
+        );
     pre_stop
         .saturating_add(longer_grace)
-        .saturating_add(sidecar.saturating_mul(sidecars))
+        .saturating_add(sidecars)
 }
 
 /// The longest Bun's own shutdown spends stopping its instances: the
@@ -318,17 +337,14 @@ pub struct InstanceStop {
     pub grace: std::time::Duration,
     /// Run inside the instance before the signal, within its own bound.
     pub pre_stop: Option<crate::grill::stop::PreStop>,
-    /// The instance's sidecars, stopped in turn once its own exit is
-    /// confirmed (#1120).
-    pub sidecars: Vec<InstanceId>,
-    /// Time each sidecar gets to exit after its stop signal.
-    pub sidecar_grace: std::time::Duration,
+    /// The instance's sidecars, each with its own stop (#1315), stopped in
+    /// turn once the instance's exit is confirmed (#1120).
+    pub sidecars: Vec<(InstanceId, InstanceStop)>,
 }
 
 impl InstanceStop {
     /// The stop an instance declared in `policy`, with the caller's
-    /// `default_grace` where it declares none. Its sidecars, if any, get
-    /// `default_grace` too.
+    /// `default_grace` where it declares none.
     pub fn for_policy(
         policy: Option<&crate::grill::stop::StopPolicy>,
         default_grace: std::time::Duration,
@@ -339,12 +355,12 @@ impl InstanceStop {
                 .unwrap_or(default_grace),
             pre_stop: policy.and_then(|policy| policy.pre_stop.clone()),
             sidecars: Vec::new(),
-            sidecar_grace: default_grace,
         }
     }
 
-    /// The same stop, followed by stopping `sidecars` (#1120).
-    pub fn with_sidecars(mut self, sidecars: Vec<InstanceId>) -> Self {
+    /// The same stop, followed by stopping each of `sidecars` its own way
+    /// (#1120, #1315).
+    pub fn with_sidecars(mut self, sidecars: Vec<(InstanceId, InstanceStop)>) -> Self {
         self.sidecars = sidecars;
         self
     }
@@ -418,13 +434,7 @@ pub async fn stop_runtime_instance<G: Grill>(
 ) -> Result<(), BunError> {
     stop_instance_alone(grill, id, stop, confirmation_timeout).await?;
     if !stop.sidecars.is_empty() {
-        sidecars::stop_sidecars(
-            grill,
-            &stop.sidecars,
-            stop.sidecar_grace,
-            confirmation_timeout,
-        )
-        .await;
+        sidecars::stop_sidecars(grill, &stop.sidecars, confirmation_timeout).await;
         sidecars::release_parent_network(grill, id, confirmation_timeout).await;
     }
     Ok(())

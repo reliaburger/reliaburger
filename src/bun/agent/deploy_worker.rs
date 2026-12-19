@@ -2075,8 +2075,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         }
         // Without its own grace the old instance gets the drain timeout, as
         // it always has; with one, the drain and the grace are separate.
-        let stop = InstanceStop::for_policy(begun.stop.as_ref(), drain_timeout)
-            .with_sidecars(begun.sidecars);
+        let stop = InstanceStop::for_policy(begun.stop.as_ref(), drain_timeout).with_sidecars(
+            super::sidecars::sidecar_stops(begun.sidecars, drain_timeout),
+        );
         // Other nodes connect to the old backend directly, so this node's
         // ingress drain says nothing about them. Keep the instance serving
         // until they have all dropped it too, or the patience runs out

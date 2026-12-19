@@ -792,6 +792,10 @@ fn import_sidecars(
             command: container.command.clone().unwrap_or_default(),
             args: container.args.clone().unwrap_or_default(),
             pids: None,
+            stop_signal: None,
+            stop_grace: None,
+            pre_stop: Vec::new(),
+            pre_stop_timeout: None,
             env,
             memory: resources.and_then(|resources| {
                 resource_range_from(

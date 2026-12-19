@@ -2764,6 +2764,55 @@ proves it on real runc under `make test-linux`: it kills the app, reads
 `/proc/net/dev` inside the sidecar and finds `eth0`, then kills the sidecar,
 asks for the app, and checks the namespace and the host's veth are gone.
 
+Until 0.4.1 every sidecar stopped the same way: SIGTERM, then the grace
+its app's caller gave, with no pre-stop hook. A log shipper that wants
+SIGINT and twenty seconds to flush couldn't say so (#1315). Now a sidecar
+takes the four stop fields an app does, `stop_signal`, `stop_grace`,
+`pre_stop` and `pre_stop_timeout`, and never its app's. `StopPolicy` already
+turned an app's four fields into a policy, so its body moved into a private
+`from_fields`, and `from_app` and the new `from_sidecar` each pass their own
+four in. The sidecar's runtime spec carries the policy in `stop`, which is
+where runc reads the signal from, so the signal needed nothing else.
+
+The grace and the hook needed `InstanceStop` to change shape. It held the
+sidecars as a list of ids and one `sidecar_grace` for all of them; now
+each sidecar comes with a stop of its own:
+
+```rust
+pub struct InstanceStop {
+    pub grace: std::time::Duration,
+    pub pre_stop: Option<crate::grill::stop::PreStop>,
+    pub sidecars: Vec<(InstanceId, InstanceStop)>,
+}
+```
+
+A struct that contains itself sounds like the recursion rustc refused a
+few paragraphs up, but this one compiles. A `Vec` keeps its elements on the
+heap and is itself three words, a pointer, a length and a capacity, so
+`InstanceStop` has a fixed size however deep the nesting goes. The async
+recursion was different: the state machine would have held the next state
+machine inline, with nothing in between. The same `Box`-or-`Vec`
+indirection is how you write a linked list or a tree in Rust. In practice
+the nesting is one level, since a sidecar has no sidecars.
+
+`Sidecars::stops_of` builds the list from each sidecar's registered
+definition, giving `default_grace` to one that names no grace, so a stop,
+a deploy's retirement of an old instance and a node shutdown all stop each
+sidecar its own way. `app_stop_allowance`, which tells the placement loop
+how long a retirement may take, adds each sidecar's own pre-stop bound and
+its grace when that's longer than the node's. Validation checks a sidecar's
+fields as it does an app's, naming the field `sidecar.logs.pre_stop_timeout`
+so the error says which sidecar, and the spec reader hides the words of a
+sidecar's `pre_stop`, as it does an app's, because a command line can carry
+a token.
+
+`a_sidecar_stops_with_its_own_pre_stop_and_grace` in
+`src/bun/agent/tests/sidecars.rs` gives the app a 1 s grace and its sidecar
+a 3 s grace and a pre-stop, makes both ignore their signals, and stops the
+app on a paused clock: the sidecar's hook runs before its signal, and the
+whole stop takes the app's second plus the sidecar's three, not the 10 s
+the caller offered.
+
 #### Two crash policies
 
 Kubernetes restarts a crashed sidecar alone, and so do we. The health tick's

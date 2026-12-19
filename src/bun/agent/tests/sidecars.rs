@@ -207,6 +207,60 @@ async fn a_node_shutdown_releases_each_apps_network_after_its_sidecars() {
     assert!(asked_after(&calls, last_sidecar, "kill", &web), "{calls:?}");
 }
 
+/// #1315: each sidecar stops its own way: its pre-stop command runs in it
+/// before its signal, and it gets its own grace, not its app's.
+#[tokio::test]
+async fn a_sidecar_stops_with_its_own_pre_stop_and_grace() {
+    let config = Config::parse(&listening(
+        r#"
+        [app.web]
+        image = "myapp:v1"
+        port = 8080
+        stop_grace = "1s"
+
+        [[app.web.sidecar]]
+        name = "logs"
+        stop_grace = "3s"
+        pre_stop = ["/bin/flush"]
+        "#,
+    ))
+    .unwrap();
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let (web, logs) = (id(WEB), id(LOGS));
+    // Both ignore their signals, so only each one's grace ends its stop.
+    grill.set_ignore_stop(true);
+    grill.set_state(&web, ContainerState::Running);
+    grill.set_state(&logs, ContainerState::Running);
+    let from = grill.calls().len();
+
+    let stop = agent.instance_stop(&web, std::time::Duration::from_secs(10));
+    tokio::time::pause();
+    let begun = tokio::time::Instant::now();
+    crate::bun::agent::stop_runtime_instance(
+        agent.supervisor.grill(),
+        &web,
+        &stop,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let took = begun.elapsed();
+
+    let on_logs = operations(&grill.calls()[from..], &logs);
+    let exec = on_logs.iter().position(|op| op == "exec");
+    let signal = on_logs.iter().position(|op| op == "stop");
+    let kill = on_logs.iter().position(|op| op == "kill");
+    assert!(
+        matches!((exec, signal, kill), (Some(exec), Some(signal), Some(kill)) if exec < signal && signal < kill),
+        "its pre-stop, its signal, then the kill once its own grace ran out: {on_logs:?}"
+    );
+    assert!(
+        took >= std::time::Duration::from_secs(4) && took < std::time::Duration::from_secs(10),
+        "the app's 1 s, then the sidecar's own 3 s, not the caller's 10 s: {took:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_rolling_deploy_starts_new_sidecars_first_and_stops_old_ones_last() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();

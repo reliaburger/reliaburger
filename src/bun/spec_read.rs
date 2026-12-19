@@ -212,6 +212,11 @@ pub(crate) fn redact_spec(
         redact_env(&mut sidecar.env, &format!("{path}.env"), mode, redactions);
         redact_words(&mut sidecar.command, &format!("{path}.command"), redactions);
         redact_words(&mut sidecar.args, &format!("{path}.args"), redactions);
+        redact_words(
+            &mut sidecar.pre_stop,
+            &format!("{path}.pre_stop"),
+            redactions,
+        );
     }
     spec
 }

@@ -10,8 +10,9 @@ pub(super) struct BegunRetirement {
     pub(super) restart: Option<restarts::TakenRestart>,
     /// How the instance's launch spec says it stops (#1121).
     pub(super) stop: Option<crate::grill::stop::StopPolicy>,
-    /// Its sidecars, which stop once it has exited (#1120).
-    pub(super) sidecars: Vec<InstanceId>,
+    /// Its sidecars, each with its own stop policy (#1315), which stop
+    /// once it has exited (#1120).
+    pub(super) sidecars: Vec<(InstanceId, Option<crate::grill::stop::StopPolicy>)>,
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
@@ -441,7 +442,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         Ok(BegunRetirement {
             restart: self.take_back_from_restart(id),
             stop,
-            sidecars: self.sidecars.of(id),
+            sidecars: self.sidecars.policies_of(id),
         })
     }
 
@@ -527,7 +528,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Sidecars outlive their apps here too (#1120): they get their own
         // round once every app has exited, with a share of the budget kept
         // back for it.
-        let sidecars = self.sidecars.all();
+        // Each sidecar stops its own way (#1315).
+        let sidecar_stops = self.sidecars.all_stops(self.stop_grace);
         // The apps whose network outlives them for their sidecars (#1315).
         let parents: Vec<InstanceId> = ids
             .iter()
@@ -537,7 +539,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         for id in &ids {
             self.sidecars.cancel_relaunches(id);
         }
-        let apps_deadline = if sidecars.is_empty() {
+        let apps_deadline = if sidecar_stops.is_empty() {
             deadline
         } else {
             let share = SHUTDOWN_SIDECAR_SHARE.min(self.shutdown_budget / 4);
@@ -557,10 +559,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .collect();
         // LOOP-INLINE: shutdown's last turn; nothing is queued behind it
         self.stop_round(&app_stops, apps_deadline).await;
-        let sidecar_stops: Vec<(InstanceId, InstanceStop)> = sidecars
-            .into_iter()
-            .map(|id| (id, InstanceStop::for_policy(None, self.stop_grace)))
-            .collect();
         // LOOP-INLINE: shutdown's last turn; nothing is queued behind it
         self.stop_round(&sidecar_stops, deadline).await;
         // With their sidecars stopped, their apps' networks go too (#1315).
