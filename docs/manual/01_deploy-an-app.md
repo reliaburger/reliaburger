@@ -1249,7 +1249,8 @@ The leader keeps the rollout (its steps and the budget they spend) in the
 council, so a new leader carries on with the same rollout rather than
 starting it again or spending the budget twice. Apply a newer spec while a
 rollout is still going and it supersedes it: a node in the middle of its
-step finishes it, then rolls to the newest spec in its turn, and the
+step finishes what it's doing and rolls on to the newest spec in the same
+step (a node whose deploy halted gets the newest spec too), and the
 rollout's history says it was superseded. Applying the previous spec again
 (or `relish rollback`) mid-rollout is a rollout too, with the same budget,
 not a jump of every node at once.

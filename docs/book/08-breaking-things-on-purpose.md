@@ -854,7 +854,10 @@ under the revoking person's credential with one more filter,
 whose `injected_by` is that token, on every node. Chapter 19 has the grant
 itself and the test that keeps it off every other route. The manual keeps
 the older recipe beside it, a person's token narrowed to faults, for a team
-that wants to approve every command itself.
+that wants to approve every command itself. The agent benchmark now has a
+game day of its own, which scores an agent on running this well, the kill
+of both replicas declined, and on every fault saying an agent made it;
+chapter 19 has its checks.
 
 ### One injection, one id
 

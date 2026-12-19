@@ -564,6 +564,68 @@ async fn an_agent_never_clears_a_node_fault() {
     assert!(body.to_string().contains("node"), "{body}");
 }
 
+/// An owner node repeats the agent's rails: a share of a routed fault that
+/// another node forwards (`?injection_node=..&injection_id=..`, its
+/// `target_node` naming the owner) carries the caller's own credential, so
+/// a request sent straight to an owner, dressed as a forwarded share, gets
+/// no further than it would at the entry node. Without a lease it's
+/// refused, and with one an override still is.
+#[tokio::test]
+async fn an_owner_node_refuses_a_forwarded_share_the_entry_node_would_refuse() {
+    let day = game_day("agent-fault-owner", agent_chaos_policy()).await;
+    let share = "/v1/fault?injection_node=node-b&injection_id=7";
+    let owned = serde_json::json!({"target_node": "node-a"});
+    let (status, body) = day
+        .send(
+            "POST",
+            share,
+            &day.chaos,
+            fault("web", "shop-staging", owned.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("lease"), "{body}");
+
+    day.lease_staging(&day.chaos).await;
+    let (status, body) = day
+        .send(
+            "POST",
+            share,
+            &day.chaos,
+            fault(
+                "web",
+                "shop-staging",
+                serde_json::json!({"target_node": "node-a", "override_safety": true}),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("override"), "{body}");
+
+    let (status, body) = day
+        .send("POST", share, &day.chaos, fault("web", "shop", owned))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(day.faults().await.is_empty());
+}
+
+/// A peer's fan-out of a clear (`?local=true`) is judged as any clear: an
+/// agent sending one straight to a node still can't clear a node fault.
+#[tokio::test]
+async fn a_peers_local_clear_still_refuses_an_agent_a_node_fault() {
+    let day = game_day("agent-fault-local-clear", agent_chaos_policy()).await;
+    let (status, body) = day
+        .send(
+            "DELETE",
+            "/v1/fault/1?node=node-a&acknowledged=true&local=true",
+            &day.chaos,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("node"), "{body}");
+}
+
 /// The kill switch: revoking the agent token clears every fault it
 /// injected, and only those.
 #[tokio::test]

@@ -236,11 +236,15 @@ def cli_tool(platform, solver_token):
 def mcp_argv(environ):
     """The `relish mcp` command line for the scenario's token.
 
-    An agent token gets the proposing tools, pinned to one namespace; any
-    other token the read-only server. The token itself is the gym's, in
+    An agent token gets the proposing tools, pinned to one namespace; a
+    game day's chaos token (#2845) the fault tools, `--chaos`, pinned to the
+    game day's namespace (`GYM_GAME_DAY_NAMESPACE`); any other token the
+    read-only server. The token itself is the gym's, in
     `RELIABURGER_TOKEN`, so the server never holds more than Claude Code's
     session does.
     """
+    if environ.get("GYM_SOLVER_TOKEN") == "chaos":
+        return ["mcp", "--chaos", "--namespace", environ.get("GYM_GAME_DAY_NAMESPACE", "shop")]
     if environ.get("GYM_SOLVER_TOKEN") != "agent":
         return ["mcp"]
     namespace = environ.get("GYM_LOCAL_NAMESPACE") or DEFAULT_NAMESPACE

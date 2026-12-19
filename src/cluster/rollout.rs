@@ -33,7 +33,7 @@ use crate::config::app::AppSpec;
 use crate::council::types::DesiredState;
 use crate::meat::deploy_types::{
     AppRollouts, ClusterRollout, DeployConfig, DeployStrategy, NodeStep, RolloutAdvance,
-    RolloutBudget, RolloutKind, rollout_fingerprint, version_fingerprint,
+    RolloutBudget, RolloutKind, RolloutOutcome, rollout_fingerprint, version_fingerprint,
 };
 use crate::meat::{AppId, NodeId};
 use crate::reporting::aggregator::AggregatedState;
@@ -115,13 +115,28 @@ pub fn rollout_gate<'a>(
     let failed = rollouts
         .and_then(|rollouts| rollouts.failed_for(&fingerprint))
         .is_some();
-    let in_flight = rollouts.is_some_and(|rollouts| rollouts.active.is_some());
+    // The last rollout that ended may have rolled nodes to a version that
+    // never got recorded as released (a release write that failed, or a
+    // rollout that ended with no node placed): going back to the released
+    // one is then a rollout too.
+    let in_flight = rollouts.is_some_and(|rollouts| {
+        rollouts.active.is_some()
+            || rollouts
+                .history
+                .last()
+                .is_some_and(|ended| ended.fingerprint != fingerprint)
+    });
     let previous = rollouts
         .and_then(AppRollouts::last_released)
         .filter(|previous| rollout_fingerprint(previous) != fingerprint);
     let previous = match previous {
         Some(previous) => previous,
         None if failed || in_flight => desired,
+        // TODO(#2951): an app that never released a version (its first never
+        // ran healthy everywhere) gets its next spec on every node at once,
+        // outside the budget. Replacing never-healthy replicas (#2951) and
+        // drains (#656) go through this path; gate it with `previous =
+        // desired` once they need it.
         None => return None,
     };
     Some(RolloutGate {
@@ -205,16 +220,28 @@ impl NodeProgress {
     }
 }
 
-/// How long a step whose version is no longer the rollout's (its rollout
-/// was superseded, or failed) must have been granted before a node that
-/// reports a healthy share on another version counts it finished.
-///
-/// Such a step can end on any version: the node finishes it, or rolls
-/// back. But a report sent before the node picked up its step also shows a
-/// healthy share on the old version, so a step counts finished that way
-/// only once its node has had time to report the step started. Nodes poll
-/// their placements every couple of seconds and report every few.
-pub const ORPHANED_STEP_GRACE_MS: u64 = 30_000;
+/// A step carried over from a superseded rollout, re-targeted at the new
+/// version (the review of #1776, finding 1). The node is handed the new
+/// spec at once: one halted half-way through the old version deploys it,
+/// and one still rolling the old version rolls again when it's done, inside
+/// the same step. The step keeps its grant time, and spends the larger of
+/// what it spent and what a step to the new version costs.
+fn retarget(
+    step: &NodeStep,
+    desired: &AppSpec,
+    fingerprint: &str,
+    nodes: &BTreeMap<NodeId, NodeProgress>,
+) -> NodeStep {
+    let (surge, unavailable) = nodes
+        .get(&NodeId::new(&step.node))
+        .map_or((0, 0), |progress| step_cost(desired, progress.placed));
+    NodeStep {
+        fingerprint: fingerprint.to_string(),
+        surge: step.surge.max(surge),
+        unavailable: step.unavailable.max(unavailable),
+        ..step.clone()
+    }
+}
 
 /// The cluster-wide budget of a rollout of `spec` (#1776): its `[deploy]`
 /// table as the node rolls it ([`DeployConfig::for_app`]), so an app with
@@ -249,16 +276,18 @@ pub fn step_cost(spec: &AppSpec, placed: u32) -> (u32, u32) {
 ///
 /// - **Start.** When the app's current spec isn't the version the record
 ///   rolls to, a new rollout starts and supersedes the one in flight. Steps
-///   still in flight move over, with their own version, and spend the new
-///   rollout's budget until they finish: a node's deploy can't be stopped
-///   halfway, so it finishes its step and then rolls again in its turn.
+///   still in flight move over, re-targeted at the new version: a node's
+///   deploy can't be stopped halfway, so it finishes what it's doing and
+///   rolls on to the new version inside the same step, which spends the
+///   new rollout's budget until it finishes. No rollout starts for the
+///   version the last one completed with, nor while the version's rollout
+///   is marked failed with nothing in flight.
 /// - **Finish.** A step finishes when its node reports its share healthy
-///   on the step's version, or when the node is no longer placed. (A node
-///   that runs nothing of the app is mid-way through a stop-first step, or
-///   lost its share and starts the current version as a first placement;
-///   either way its step goes on.) A step whose version is no longer the
-///   rollout's also finishes on a healthy share of any version, or none,
-///   once [`ORPHANED_STEP_GRACE_MS`] has passed since its grant.
+///   on the step's version, or when the node is no longer placed. Nothing
+///   else ends one: a node that runs nothing of the app is mid-way through
+///   a stop-first step, or lost its share and starts the current version
+///   as a first placement. No clock is read, so two leaders whose clocks
+///   disagree plan the same.
 /// - **Grant.** Nodes that run something other than the current version,
 ///   and have reported lately, get a step in node-id order while the
 ///   budget lasts. The surge in flight never passes `max_surge`, except for
@@ -298,13 +327,25 @@ pub fn plan_advance(
         matches!(&progress.share, NodeShare::Converged { fingerprint: converged, .. }
             if *converged == fingerprint)
     };
-    let everywhere = nodes.values().all(|progress| {
-        on_target(progress) && matches!(progress.share, NodeShare::Converged { healthy: true, .. })
-    });
-    // Every node already runs it and nothing is in flight: there's nothing
-    // to start (the leader is about to record it rolled out).
-    if record.active.is_none() && everywhere {
-        return None;
+    // A rollout with no node placed hasn't reached anywhere: it stays in
+    // flight until the app has nodes again.
+    let everywhere = !nodes.is_empty()
+        && nodes.values().all(|progress| {
+            on_target(progress)
+                && matches!(progress.share, NodeShare::Converged { healthy: true, .. })
+        });
+    // Nothing is in flight and there's nothing to start: every node already
+    // runs it (the leader is about to record it rolled out); or it's the
+    // version the last rollout completed with, and a node is only briefly
+    // stale or unhealthy; or its rollout failed (an app whose first version
+    // failed has no earlier one to roll to).
+    if record.active.is_none() {
+        let completed_last = record.history.last().is_some_and(|ended| {
+            ended.outcome == Some(RolloutOutcome::Completed) && ended.fingerprint == fingerprint
+        });
+        if everywhere || completed_last || gate.failed {
+            return None;
+        }
     }
     // The rollout this advance works on: the one in flight, or a new one.
     let mut rollout = match &record.active {
@@ -327,7 +368,8 @@ pub fn plan_advance(
                 started_at_unix_ms: now_unix_ms,
                 steps: superseded
                     .iter()
-                    .flat_map(|active| active.in_flight().cloned())
+                    .flat_map(|active| active.in_flight())
+                    .map(|step| retarget(step, desired, &fingerprint, nodes))
                     .collect(),
                 steps_dropped: 0,
                 outcome: None,
@@ -338,25 +380,19 @@ pub fn plan_advance(
         }
     };
 
-    // Finish the steps whose nodes are done with them.
+    // Finish the steps whose nodes are done with them: healthy on the
+    // step's version, or no longer placed. Nothing else ends a step. A node
+    // rolling stop-first runs nothing for a while, and a node that lost its
+    // share starts the current version as a first placement; either way it
+    // finishes its step by converging. A step of a failed version waits for
+    // the next spec, which re-targets it.
     for step in rollout.steps.iter_mut().filter(|step| step.in_flight()) {
-        let orphaned = step.fingerprint != fingerprint || gate.failed;
-        let settled_elsewhere = orphaned
-            && now_unix_ms.saturating_sub(step.granted_at_unix_ms) >= ORPHANED_STEP_GRACE_MS;
         let finished = match nodes.get(&NodeId::new(&step.node)) {
             None => true,
-            Some(progress) => match &progress.share {
-                // A node rolling stop-first runs nothing for a while, so an
-                // empty share isn't the end of a step it's taking. A node
-                // that lost its share starts the current version as a first
-                // placement and finishes its step by converging on it.
-                NodeShare::Empty => settled_elsewhere,
-                NodeShare::Converged {
-                    fingerprint: converged,
-                    healthy: true,
-                } => *converged == step.fingerprint || settled_elsewhere,
-                _ => false,
-            },
+            Some(progress) => matches!(&progress.share, NodeShare::Converged {
+                fingerprint: converged,
+                healthy: true,
+            } if *converged == step.fingerprint),
         };
         if finished {
             step.finished_at_unix_ms = Some(now_unix_ms);
@@ -717,7 +753,7 @@ pub fn newly_released(desired: &DesiredState, reports: &AggregatedState) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meat::deploy_types::{RolloutFailure, RolloutOutcome};
+    use crate::meat::deploy_types::RolloutFailure;
     use proptest::prelude::*;
 
     fn spec(image: &str) -> AppSpec {
@@ -1067,8 +1103,8 @@ mod tests {
         for held in ["node-1", "node-2", "node-3", "node-4"] {
             assert_eq!(plan[&node(held)], Release::Hold(&v1), "{held}");
         }
-        // node-1 rolled back: once the grace has passed, its step finishes
-        // on the old version and frees the budget.
+        // node-1 rolled back. Its step waits for the next spec, which
+        // re-targets it: it doesn't end on the old version.
         let rolled_back = [
             ("node-1", on("web:v1", true)),
             ("node-2", on("web:v1", true)),
@@ -1076,13 +1112,15 @@ mod tests {
             ("node-4", NodeShare::Empty),
         ];
         assert_eq!(
-            plan_advance(&app(), &v2, Some(&rollouts), &progress(&rolled_back), 4),
+            plan_advance(
+                &app(),
+                &v2,
+                Some(&rollouts),
+                &progress(&rolled_back),
+                1_000_000
+            ),
             None
         );
-        let later = 1 + ORPHANED_STEP_GRACE_MS;
-        let advance = tick(&v2, &mut rollouts, &progress(&rolled_back), later).unwrap();
-        assert_eq!(advance.finish, ["node-1"]);
-        assert!(advance.grant.is_empty());
     }
 
     #[test]
@@ -1112,25 +1150,21 @@ mod tests {
         );
         let active = rollouts.active.as_ref().unwrap();
         assert_eq!(active.id, 2);
+        // node-1's step moves over, re-targeted at v3 and keeping its grant
+        // time: node-1 is handed v3, and rolls on to it once v2 is done.
         let carried = active.in_flight_on("node-1").unwrap();
-        assert_eq!(carried.fingerprint, rollout_fingerprint(&v2));
+        assert_eq!(carried.fingerprint, rollout_fingerprint(&v3));
+        assert_eq!(carried.granted_at_unix_ms, 1);
         let plan = plan_release(&v3, Some(&rollouts), &shares(&midway));
-        assert_eq!(desired_nodes(&plan), Vec::<String>::new());
-        // node-1 finishes v2: its step ends, and the v3 rollout grants
-        // node-1 its step to v3.
+        assert_eq!(desired_nodes(&plan), ["node-1"]);
+        // node-1 finishing v2 doesn't end the step: v3 does.
         let done = [
             ("node-1", on("web:v2", true)),
             ("node-2", on("web:v1", true)),
         ];
-        let advance = tick(&v3, &mut rollouts, &progress(&done), 3).unwrap();
-        assert_eq!(advance.finish, ["node-1"]);
         assert_eq!(
-            advance
-                .grant
-                .iter()
-                .map(|step| step.node.as_str())
-                .collect::<Vec<_>>(),
-            ["node-1"]
+            plan_advance(&app(), &v3, Some(&rollouts), &progress(&done), 3),
+            None
         );
         // And it ends on v3 everywhere.
         for (now, shares) in (4..).zip([
@@ -1184,22 +1218,33 @@ mod tests {
             ("node-2", NodeShare::Unsettled),
             ("node-3", on("web:v1", true)),
         ];
-        // node-3 already runs v1. node-2's v2 step is carried over and
-        // spends the one surge, so node-1 waits for it.
+        // node-3 already runs v1. node-2's step is carried over, re-targeted
+        // at v1, so node-2 is handed v1; it spends the one surge, so node-1
+        // waits for it.
         let granted = release_after_tick(&v1, &mut rollouts, &mixed, 3);
-        assert_eq!(granted, ["node-3"]);
+        assert_eq!(granted, ["node-2", "node-3"]);
         let active = rollouts.active.as_ref().unwrap();
         assert_eq!(active.kind, RolloutKind::Rollback);
         let carried: Vec<_> = active.in_flight().map(|step| step.node.as_str()).collect();
         assert_eq!(carried, ["node-2"]);
-        // node-2 finishes its v2 step; node-1 rolls back first, by node order.
-        let settled = [
+        // node-2 finishing v2 isn't enough; back on v1, its step ends and
+        // node-1 rolls back.
+        let half = [
             ("node-1", on("web:v2", true)),
             ("node-2", on("web:v2", true)),
             ("node-3", on("web:v1", true)),
         ];
-        let granted = release_after_tick(&v1, &mut rollouts, &settled, 4);
-        assert_eq!(granted, ["node-1", "node-3"]);
+        assert_eq!(
+            release_after_tick(&v1, &mut rollouts, &half, 4),
+            ["node-2", "node-3"]
+        );
+        let settled = [
+            ("node-1", on("web:v2", true)),
+            ("node-2", on("web:v1", true)),
+            ("node-3", on("web:v1", true)),
+        ];
+        let granted = release_after_tick(&v1, &mut rollouts, &settled, 5);
+        assert_eq!(granted, ["node-1", "node-2", "node-3"]);
     }
 
     #[test]
@@ -1405,175 +1450,597 @@ mod tests {
         assert_eq!(fresh.generation, 0);
     }
 
-    /// The unavailability a record and the nodes' failures add up to: each
-    /// node counts the larger of its step's and what's already down there.
-    fn down(rollout: &ClusterRollout, nodes: &BTreeMap<NodeId, NodeProgress>) -> u32 {
-        nodes
+    /// The review of #1776, finding 1: v2 halts on node-1 (`auto_rollback =
+    /// false`), so node-1 reports no converged version for good. A fix (v3)
+    /// or a rollback (v1) must still reach every node: the carried step
+    /// takes the newer version, and node-1 is handed it.
+    #[test]
+    fn a_halted_node_is_handed_the_fix_and_the_rollback() {
+        for fix in ["web:v3", "web:v1"] {
+            let mut rollouts = released(&["web:v1"]);
+            let v2 = spec("web:v2");
+            let fixed = spec(fix);
+            let all_v1 = [
+                ("node-1", on("web:v1", true)),
+                ("node-2", on("web:v1", true)),
+                ("node-3", on("web:v1", true)),
+            ];
+            tick(&v2, &mut rollouts, &progress(&all_v1), 1);
+            rollouts.failed = Some(RolloutFailure {
+                fingerprint: rollout_fingerprint(&v2),
+                node: "node-1".into(),
+                reason: "halted".into(),
+                at_unix_ms: 2,
+            });
+            // Applying another spec clears the mark, as the state machine
+            // does.
+            rollouts.failed = None;
+            let halted = [
+                ("node-1", NodeShare::Unsettled),
+                ("node-2", on("web:v1", true)),
+                ("node-3", on("web:v1", true)),
+            ];
+            // Long past any grace, node-1 still reports nothing settled.
+            for now in [3, 100_000, 200_000] {
+                tick(&fixed, &mut rollouts, &progress(&halted), now);
+                let plan = plan_release(&fixed, Some(&rollouts), &shares(&halted));
+                assert_eq!(plan[&node("node-1")], Release::Desired, "{fix} at {now}");
+            }
+            // node-1 deploys the fix, then the others follow, one at a time.
+            let mut state = halted.to_vec();
+            state[0].1 = on(fix, true);
+            for now in 300_000..300_006 {
+                tick(&fixed, &mut rollouts, &progress(&state), now);
+                let plan = plan_release(&fixed, Some(&rollouts), &shares(&state));
+                for (name, share) in state.iter_mut() {
+                    if plan[&node(name)] == Release::Desired {
+                        *share = on(fix, true);
+                    }
+                }
+            }
+            assert_eq!(rollouts.active, None, "{fix}: {:#?}", rollouts.active);
+            let last = rollouts.history.last().unwrap();
+            assert_eq!(last.outcome, Some(RolloutOutcome::Completed), "{fix}");
+        }
+    }
+
+    /// The review of #1776, finding 2: lowering `max_surge` across a
+    /// supersede carries more surge than the new budget. The council takes
+    /// the start (it grants nothing), and nothing new is granted until the
+    /// carried steps finish.
+    #[test]
+    fn a_supersede_that_lowers_the_budget_is_applied() {
+        let v1 = budgeted("web:v1", 3, 0);
+        let v2 = budgeted("web:v2", 3, 0);
+        let v3 = budgeted("web:v3", 1, 0);
+        let mut rollouts = AppRollouts::default();
+        rollouts.release(&v1);
+        let names = ["node-1", "node-2", "node-3", "node-4"];
+        let all_v1: Vec<(&str, NodeShare)> = names
             .iter()
-            .map(|(node, progress)| {
-                let step = rollout
-                    .in_flight_on(&node.0)
-                    .map_or(0, |step| step.unavailable);
-                step.max(progress.missing())
+            .map(|name| (*name, on_spec(&v1, true)))
+            .collect();
+        tick(&v2, &mut rollouts, &progress(&all_v1), 1);
+        assert_eq!(rollouts.active.as_ref().unwrap().in_flight().count(), 3);
+        let midway: Vec<(&str, NodeShare)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let share = if i < 3 {
+                    NodeShare::Unsettled
+                } else {
+                    on_spec(&v1, true)
+                };
+                (*name, share)
             })
-            .sum()
+            .collect();
+        let advance = tick(&v3, &mut rollouts, &progress(&midway), 2).unwrap();
+        assert!(advance.start.is_some());
+        assert!(advance.grant.is_empty());
+        // A grant of one more step on top of the carried three is refused.
+        let mut extra = rollouts.clone();
+        let over = RolloutAdvance {
+            app_id: app(),
+            generation: extra.generation,
+            at_unix_ms: 3,
+            start: None,
+            finish: Vec::new(),
+            grant: vec![NodeStep {
+                node: "node-4".into(),
+                fingerprint: rollout_fingerprint(&v3),
+                surge: 1,
+                unavailable: 0,
+                granted_at_unix_ms: 3,
+                finished_at_unix_ms: None,
+            }],
+            complete: false,
+        };
+        assert!(extra.advance(&over, &rollout_fingerprint(&v3)).is_err());
     }
 
-    fn surge(rollout: &ClusterRollout) -> u32 {
-        rollout.in_flight().map(|step| step.surge).sum()
+    /// The review of #1776, finding 4: no rollout starts for a version that
+    /// already completed because one node is briefly unhealthy before the
+    /// release is recorded, nor for an app whose first version failed.
+    #[test]
+    fn no_rollout_starts_for_a_completed_version_or_a_failed_first_one() {
+        let mut rollouts = released(&["web:v1"]);
+        let v2 = spec("web:v2");
+        let mut state = vec![
+            ("node-1", on("web:v1", true)),
+            ("node-2", on("web:v1", true)),
+        ];
+        for now in 1..6 {
+            tick(&v2, &mut rollouts, &progress(&state), now);
+            let plan = plan_release(&v2, Some(&rollouts), &shares(&state));
+            for (name, share) in state.iter_mut() {
+                if plan[&node(name)] == Release::Desired {
+                    *share = on("web:v2", true);
+                }
+            }
+        }
+        assert_eq!(rollouts.active, None);
+        let wobbly = [
+            ("node-1", on("web:v2", false)),
+            ("node-2", on("web:v2", true)),
+        ];
+        assert_eq!(
+            plan_advance(&app(), &v2, Some(&rollouts), &progress(&wobbly), 10),
+            None
+        );
+        // A first version that failed: no release, nothing in flight.
+        let failed = AppRollouts {
+            failed: Some(RolloutFailure {
+                fingerprint: rollout_fingerprint(&v2),
+                node: "node-1".into(),
+                reason: "broken".into(),
+                at_unix_ms: 1,
+            }),
+            ..AppRollouts::default()
+        };
+        let mixed = [
+            ("node-1", NodeShare::Unsettled),
+            ("node-2", on("web:v2", true)),
+        ];
+        assert_eq!(
+            plan_advance(&app(), &v2, Some(&failed), &progress(&mixed), 2),
+            None
+        );
     }
 
-    /// What one simulated node does each round.
-    #[derive(Debug, Clone, Copy)]
-    enum Event {
-        /// Whatever the node was handed, it finishes: healthy on it.
-        Settle,
-        /// It starts what it was handed and is mid-deploy.
-        Start,
-        /// It loses some replicas (they're down until it settles again).
-        Lose(u32),
-        /// Its report goes stale.
-        Silent,
-        /// Nothing changes.
-        Idle,
+    /// Found by the model: a rollout that "completed" with no node placed,
+    /// and a rollback to the released version after it, went to every node
+    /// at once. A rollout needs a node to complete, and going back from a
+    /// version that ended a rollout is gated.
+    #[test]
+    fn a_rollout_needs_a_node_to_complete_and_going_back_is_gated() {
+        let mut rollouts = released(&["web:v1"]);
+        let v1 = spec("web:v1");
+        let v2 = spec("web:v2");
+        tick(
+            &v2,
+            &mut rollouts,
+            &progress(&[("node-1", on("web:v1", true))]),
+            1,
+        );
+        // The app has no node for a while: the rollout stays in flight.
+        let advance = tick(&v2, &mut rollouts, &BTreeMap::new(), 2).unwrap();
+        assert!(!advance.complete);
+        assert!(rollouts.active.is_some());
+        // v2 completed but its release wasn't recorded; v1 applied again
+        // is still a rollout.
+        let mut ended = rollouts.clone();
+        let mut done = ended.active.take().unwrap();
+        done.outcome = Some(RolloutOutcome::Completed);
+        ended.history.push(done);
+        assert!(rollout_gate(&v1, Some(&ended)).is_some());
+        // Once v1 completes again, steady state reads nothing.
+        let mut back = ended.clone();
+        let mut again = back.history.last().unwrap().clone();
+        again.fingerprint = rollout_fingerprint(&v1);
+        back.history.push(again);
+        assert!(rollout_gate(&v1, Some(&back)).is_none());
     }
 
-    fn event() -> impl Strategy<Value = Event> {
-        prop_oneof![
-            3 => Just(Event::Settle),
-            3 => Just(Event::Start),
-            1 => (1u32..3).prop_map(Event::Lose),
-            1 => Just(Event::Silent),
-            2 => Just(Event::Idle),
-        ]
+    mod model {
+        //! A model cluster for the budget proptest (the review of #1776,
+        //! finding 3): nodes that deploy what they're handed and take down
+        //! what a deploy really takes down, halt or roll back, lose replicas,
+        //! go quiet, leave and join; and an operator who supersedes, rolls
+        //! back and changes the budget.
+        use super::*;
+
+        #[derive(Debug, Clone, Copy)]
+        pub enum NodeEvent {
+            Start,
+            Advance,
+            Fail { halt: bool },
+            Lose(u32),
+            Heal,
+            Silent,
+            Idle,
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        pub enum Operator {
+            Nothing,
+            Apply(usize),
+            Rollback,
+            Unplace(usize),
+            Place(usize),
+        }
+
+        pub fn node_event() -> impl Strategy<Value = NodeEvent> {
+            prop_oneof![
+                4 => Just(NodeEvent::Start),
+                4 => Just(NodeEvent::Advance),
+                1 => any::<bool>().prop_map(|halt| NodeEvent::Fail { halt }),
+                1 => (1u32..3).prop_map(NodeEvent::Lose),
+                1 => Just(NodeEvent::Heal),
+                1 => Just(NodeEvent::Silent),
+                2 => Just(NodeEvent::Idle),
+            ]
+        }
+
+        pub fn operator() -> impl Strategy<Value = Operator> {
+            prop_oneof![
+                8 => Just(Operator::Nothing),
+                2 => (0usize..4).prop_map(Operator::Apply),
+                1 => Just(Operator::Rollback),
+                1 => (0usize..10).prop_map(Operator::Unplace),
+                1 => (0usize..10).prop_map(Operator::Place),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct Node {
+            pub name: NodeId,
+            pub share: u32,
+            pub placed: bool,
+            pub runs: Option<AppSpec>,
+            /// What it's deploying, and whether it's a first placement.
+            pub deploying: Option<(AppSpec, bool)>,
+            pub halted: bool,
+            pub lost: u32,
+            pub silent: bool,
+        }
+
+        impl Node {
+            /// What the leader reads from this node's report.
+            pub fn progress(&self) -> Option<NodeProgress> {
+                if !self.placed {
+                    return None;
+                }
+                let up = self.share.saturating_sub(self.lost);
+                Some(if self.silent {
+                    NodeProgress {
+                        placed: self.share,
+                        share: NodeShare::Unsettled,
+                        healthy: 0,
+                        reported: false,
+                    }
+                } else if let Some((spec, first)) = &self.deploying {
+                    // A deploy takes down what its own table lets it.
+                    let taken = if *first {
+                        self.share
+                    } else {
+                        step_cost(spec, self.share).1
+                    };
+                    NodeProgress {
+                        placed: self.share,
+                        share: NodeShare::Unsettled,
+                        healthy: up.saturating_sub(taken),
+                        reported: true,
+                    }
+                } else if self.halted {
+                    NodeProgress {
+                        placed: self.share,
+                        share: NodeShare::Unsettled,
+                        healthy: up,
+                        reported: true,
+                    }
+                } else if let Some(spec) = &self.runs {
+                    NodeProgress {
+                        placed: self.share,
+                        share: on_spec(spec, self.lost == 0),
+                        healthy: up,
+                        reported: true,
+                    }
+                } else {
+                    NodeProgress {
+                        placed: self.share,
+                        share: NodeShare::Empty,
+                        healthy: 0,
+                        reported: true,
+                    }
+                })
+            }
+        }
+
+        /// Check what the council holds against the budget: absolute
+        /// bounds, the one exception being the steps a superseded rollout
+        /// carried over (and one step alone).
+        pub fn check_budget(rollouts: &AppRollouts) -> Result<(), TestCaseError> {
+            let Some(active) = &rollouts.active else {
+                return Ok(());
+            };
+            let in_flight: Vec<&NodeStep> = active.in_flight().collect();
+            let carried = |step: &&&NodeStep| step.granted_at_unix_ms < active.started_at_unix_ms;
+            let carried_surge: u32 = in_flight.iter().filter(carried).map(|s| s.surge).sum();
+            let carried_down: u32 = in_flight
+                .iter()
+                .filter(carried)
+                .map(|s| s.unavailable)
+                .sum();
+            let surge: u32 = in_flight.iter().map(|s| s.surge).sum();
+            let down: u32 = in_flight.iter().map(|s| s.unavailable).sum();
+            prop_assert!(
+                in_flight.len() <= 1 || surge <= active.budget.max_surge.max(carried_surge),
+                "surge {surge} over {:?} (carried {carried_surge}): {in_flight:#?}",
+                active.budget
+            );
+            prop_assert!(
+                in_flight.len() <= 1 || down <= active.budget.max_unavailable.max(carried_down),
+                "unavailable {down} over {:?} (carried {carried_down}): {in_flight:#?}",
+                active.budget
+            );
+            Ok(())
+        }
+
+        /// Every node deploying anything but a first placement does it
+        /// inside a step in flight that pays for what the deploy spends.
+        pub fn check_ledger(rollouts: &AppRollouts, nodes: &[Node]) -> Result<(), TestCaseError> {
+            for node in nodes.iter().filter(|node| node.placed) {
+                let Some((spec, false)) = &node.deploying else {
+                    continue;
+                };
+                let step = rollouts
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.in_flight_on(&node.name.0));
+                let Some(step) = step else {
+                    return Err(TestCaseError::fail(format!(
+                        "{} deploys {:?} with no step: {:#?}",
+                        node.name.0, spec.image, rollouts.active
+                    )));
+                };
+                let (surge, unavailable) = step_cost(spec, node.share);
+                prop_assert!(
+                    surge <= step.surge && unavailable <= step.unavailable,
+                    "{} spends {surge}/{unavailable} on a {}/{} step",
+                    node.name.0,
+                    step.surge,
+                    step.unavailable
+                );
+            }
+            Ok(())
+        }
     }
 
     proptest! {
-        /// #1776: whatever the node count, the shares, the budget and the
-        /// failures, a leader tick never grants a step that takes the
-        /// rollout over its surge budget (beyond one oversized step alone),
-        /// nor one that raises the unavailability past `max_unavailable`
-        /// beyond what failures alone already reach. And once failures
-        /// stop, the rollout finishes on every node.
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// #1776 and its review: supersedes, rollbacks, budget changes,
+        /// halted and failed nodes, quiet nodes, nodes leaving and joining.
+        /// The council always applies the leader's advance; no node rolls
+        /// outside a step that pays for it; the steps in flight stay within
+        /// the budget (save what a superseded rollout carried, and one step
+        /// alone); and once the operator applies a good version and the
+        /// failures stop, every node ends on it and the rollout closes.
         #[test]
-        fn the_budget_is_never_exceeded(
-            placed in prop::collection::vec(1u32..4, 1..10),
-            max_surge in 0u32..4,
-            max_unavailable in 0u32..4,
-            rounds in prop::collection::vec(prop::collection::vec(event(), 10), 1..30),
+        fn rollouts_stay_in_budget_and_finish_through_supersedes(
+            shares in prop::collection::vec(1u32..4, 1..7),
+            // `max_surge = 0` with `max_unavailable = 0` is refused at apply.
+            budgets in prop::collection::vec(
+                (0u32..4, 0u32..4).prop_map(|(s, u)| if s + u == 0 { (1, 0) } else { (s, u) }),
+                4,
+            ),
+            rounds in prop::collection::vec(
+                (model::operator(), prop::collection::vec(model::node_event(), 7)),
+                1..40,
+            ),
+            last_budget in 0usize..4,
         ) {
-            prop_assume!(max_surge + max_unavailable > 0);
-            let old = budgeted("web:v1", max_surge, max_unavailable);
-            let new = budgeted("web:v2", max_surge, max_unavailable);
-            let mut rollouts = AppRollouts::default();
-            rollouts.release(&old);
-            let names: Vec<NodeId> =
-                (0..placed.len()).map(|i| node(&format!("node-{i:02}"))).collect();
-            // What each node runs, and whether it's mid-deploy.
-            let mut runs: Vec<AppSpec> = vec![old.clone(); placed.len()];
-            let mut deploying = vec![false; placed.len()];
-            let mut lost = vec![0u32; placed.len()];
-            let mut silent = vec![false; placed.len()];
-            let snapshot = |runs: &[AppSpec], deploying: &[bool], lost: &[u32], silent: &[bool]| {
-                names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| {
-                        let healthy = placed[i].saturating_sub(lost[i]);
-                        let share = if silent[i] || deploying[i] {
-                            NodeShare::Unsettled
-                        } else {
-                            on_spec(&runs[i], healthy == placed[i])
-                        };
-                        let progress = NodeProgress {
-                            placed: placed[i],
-                            share,
-                            healthy: if silent[i] { 0 } else { healthy },
-                            reported: !silent[i],
-                        };
-                        (name.clone(), progress)
-                    })
-                    .collect::<BTreeMap<_, _>>()
+            use model::{Node, NodeEvent, Operator};
+            let version = |n: usize, budget: usize| {
+                let (s, u) = budgets[budget % budgets.len()];
+                budgeted(&format!("web:v{n}"), s, u)
             };
+            let v1 = version(1, 0);
+            let mut rollouts = AppRollouts::default();
+            rollouts.release(&v1);
+            let mut desired = v1.clone();
+            let mut next_version = 2;
+            let mut nodes: Vec<Node> = shares
+                .iter()
+                .enumerate()
+                .map(|(i, share)| Node {
+                    name: node(&format!("node-{i}")),
+                    share: *share,
+                    placed: true,
+                    runs: Some(v1.clone()),
+                    deploying: None,
+                    halted: false,
+                    lost: 0,
+                    silent: false,
+                })
+                .collect();
             let mut now = 1u64;
-            let step_round = |events: &[Event],
-                                  rollouts: &mut AppRollouts,
-                                  runs: &mut Vec<AppSpec>,
-                                  deploying: &mut Vec<bool>,
-                                  lost: &mut Vec<u32>,
-                                  silent: &mut Vec<bool>,
-                                  now: u64|
+
+            // One round: the operator acts, the leader records a release
+            // and advances the rollout, then every node acts on what it's
+            // handed.
+            let mut round = |operator: Operator,
+                             events: &[NodeEvent],
+                             desired: &mut AppSpec,
+                             rollouts: &mut AppRollouts,
+                             nodes: &mut Vec<Node>,
+                             now: u64|
              -> Result<(), TestCaseError> {
-                let nodes = snapshot(runs, deploying, lost, silent);
-                let before = rollouts.active.clone();
-                let before_down = before.as_ref().map_or(0, |rollout| down(rollout, &nodes));
-                let before_surge = before.as_ref().map_or(0, surge);
-                if let Some(advance) = plan_advance(&app(), &new, Some(rollouts), &nodes, now) {
-                    rollouts
-                        .advance(&advance, &rollout_fingerprint(&new))
-                        .map_err(|error| TestCaseError::fail(error.to_string()))?;
-                    if let Some(active) = &rollouts.active {
-                        let failures: u32 = nodes.values().map(NodeProgress::missing).sum();
-                        let budget = active.budget;
-                        prop_assert!(
-                            down(active, &nodes) <= budget.max_unavailable.max(before_down).max(failures),
-                            "unavailability {} over budget {} (before {before_down}, failures {failures})",
-                            down(active, &nodes),
-                            budget.max_unavailable
-                        );
-                        let in_flight = active.in_flight().count();
-                        prop_assert!(
-                            surge(active) <= budget.max_surge.max(before_surge) || in_flight == 1,
-                            "surge {} over budget {} with {in_flight} steps",
-                            surge(active),
-                            budget.max_surge
-                        );
+                let count = nodes.len();
+                match operator {
+                    Operator::Nothing => {}
+                    Operator::Apply(budget) => {
+                        *desired = version(next_version, budget);
+                        next_version += 1;
+                        rollouts.failed = None;
+                    }
+                    Operator::Rollback => {
+                        if let Some(last) = rollouts.last_released().cloned()
+                            && rollout_fingerprint(&last) != rollout_fingerprint(desired)
+                        {
+                            *desired = last;
+                            rollouts.failed = None;
+                        }
+                    }
+                    Operator::Unplace(i) => {
+                        let node = &mut nodes[i % count];
+                        node.placed = false;
+                        node.runs = None;
+                        node.deploying = None;
+                        node.halted = false;
+                    }
+                    Operator::Place(i) => {
+                        let node = &mut nodes[i % count];
+                        if !node.placed {
+                            node.placed = true;
+                            node.lost = 0;
+                        }
                     }
                 }
-                let plan = plan_release(
-                    &new,
-                    Some(rollouts),
-                    &nodes.iter().map(|(n, p)| (n.clone(), p.share.clone())).collect(),
-                );
-                for (i, name) in names.iter().enumerate() {
-                    match events[i] {
-                        Event::Settle => {
-                            deploying[i] = false;
-                            lost[i] = 0;
-                            silent[i] = false;
-                        }
-                        Event::Start => {
-                            silent[i] = false;
-                            if plan[name] == Release::Desired
-                                && rollout_fingerprint(&runs[i]) != rollout_fingerprint(&new)
-                            {
-                                runs[i] = new.clone();
-                                deploying[i] = true;
+                let fingerprint = rollout_fingerprint(desired);
+                let progress: BTreeMap<NodeId, NodeProgress> = nodes
+                    .iter()
+                    .filter_map(|node| Some((node.name.clone(), node.progress()?)))
+                    .collect();
+                // The leader records a spec that runs healthy everywhere.
+                let everywhere = !progress.is_empty()
+                    && progress.values().all(|p| {
+                        matches!(&p.share, NodeShare::Converged { fingerprint: f, healthy: true }
+                            if *f == fingerprint)
+                    });
+                if everywhere && !is_rolled_out(desired, Some(rollouts)) {
+                    rollouts.release(desired);
+                    rollouts.failed = None;
+                }
+                if let Some(advance) = plan_advance(&app(), desired, Some(rollouts), &progress, now) {
+                    rollouts
+                        .advance(&advance, &fingerprint)
+                        .map_err(|error| TestCaseError::fail(format!(
+                            "the council refused the leader's advance: {error}: {advance:#?}"
+                        )))?;
+                }
+                model::check_budget(rollouts)?;
+                let shares: BTreeMap<NodeId, NodeShare> = progress
+                    .iter()
+                    .map(|(name, p)| (name.clone(), p.share.clone()))
+                    .collect();
+                // Owned copies: the plan borrows the record, which a node's
+                // failure report changes below.
+                let plan: BTreeMap<NodeId, Option<AppSpec>> =
+                    plan_release(desired, Some(rollouts), &shares)
+                        .into_iter()
+                        .map(|(name, release)| {
+                            let held = match release {
+                                Release::Desired => None,
+                                Release::Hold(previous) => Some(previous.clone()),
+                            };
+                            (name, held)
+                        })
+                        .collect();
+                for (node, event) in nodes.iter_mut().zip(events) {
+                    if !node.placed {
+                        continue;
+                    }
+                    match event {
+                        NodeEvent::Start => {
+                            node.silent = false;
+                            if node.deploying.is_some() {
+                                continue;
+                            }
+                            let first = node.runs.is_none() && !node.halted;
+                            let handed = match plan.get(&node.name) {
+                                Some(None) => desired.clone(),
+                                // A held node starts its spec only as a
+                                // first placement.
+                                Some(Some(previous)) if first => previous.clone(),
+                                _ => continue,
+                            };
+                            let runs_it = node.runs.as_ref().is_some_and(|runs| {
+                                rollout_fingerprint(runs) == rollout_fingerprint(&handed)
+                            });
+                            if node.halted || !runs_it {
+                                node.deploying = Some((handed, first));
+                                node.halted = false;
                             }
                         }
-                        Event::Lose(n) => lost[i] = n.min(placed[i]),
-                        Event::Silent => silent[i] = true,
-                        Event::Idle => {}
+                        NodeEvent::Advance => {
+                            if let Some((spec, _)) = node.deploying.take() {
+                                node.runs = Some(spec);
+                            }
+                        }
+                        NodeEvent::Fail { halt } => {
+                            let Some((spec, false)) = node.deploying.take() else {
+                                continue;
+                            };
+                            node.halted = *halt;
+                            let failed = rollout_fingerprint(&spec);
+                            let released = rollouts
+                                .last_released()
+                                .map(rollout_fingerprint);
+                            if failed == fingerprint
+                                && released.as_deref() != Some(failed.as_str())
+                                && rollouts.failed.is_none()
+                            {
+                                rollouts.failed = Some(RolloutFailure {
+                                    fingerprint: failed,
+                                    node: node.name.0.clone(),
+                                    reason: "model".into(),
+                                    at_unix_ms: now,
+                                });
+                            }
+                        }
+                        NodeEvent::Lose(n) => node.lost = (*n).min(node.share),
+                        NodeEvent::Heal => node.lost = 0,
+                        NodeEvent::Silent => node.silent = true,
+                        NodeEvent::Idle => {}
                     }
                 }
-                Ok(())
+                model::check_ledger(rollouts, nodes)
             };
-            for events in &rounds {
-                step_round(events, &mut rollouts, &mut runs, &mut deploying, &mut lost, &mut silent, now)?;
+
+            for (operator, events) in &rounds {
+                round(*operator, events, &mut desired, &mut rollouts, &mut nodes, now)?;
                 now += 1_000;
             }
-            // Failures stop: every node starts what it's handed, then
-            // settles. The rollout finishes within a few rounds per node.
-            let calm_start = vec![Event::Start; placed.len()];
-            let calm_settle = vec![Event::Settle; placed.len()];
-            for _ in 0..(placed.len() * 4 + 4) {
-                for events in [&calm_settle, &calm_start] {
-                    step_round(events, &mut rollouts, &mut runs, &mut deploying, &mut lost, &mut silent, now)?;
-                    now += ORPHANED_STEP_GRACE_MS;
+            // Calm: every node is placed, heard and healthy, the operator
+            // applies a good version, and nodes deploy what they're handed.
+            for node in nodes.iter_mut() {
+                node.placed = true;
+                node.lost = 0;
+                node.silent = false;
+            }
+            let count = nodes.len();
+            round(Operator::Apply(last_budget), &vec![NodeEvent::Idle; count], &mut desired,
+                &mut rollouts, &mut nodes, now)?;
+            let start = vec![NodeEvent::Start; count];
+            let advance = vec![NodeEvent::Advance; count];
+            for _ in 0..(count * 8 + 8) {
+                for events in [&start, &advance] {
+                    now += 1_000;
+                    round(Operator::Nothing, events, &mut desired, &mut rollouts, &mut nodes, now)?;
                 }
             }
-            step_round(&calm_settle, &mut rollouts, &mut runs, &mut deploying, &mut lost, &mut silent, now)?;
-            prop_assert!(runs.iter().all(|spec| rollout_fingerprint(spec) == rollout_fingerprint(&new)));
+            for node in &nodes {
+                prop_assert!(
+                    node.runs.as_ref().map(rollout_fingerprint)
+                        == Some(rollout_fingerprint(&desired))
+                        && node.deploying.is_none()
+                        && !node.halted,
+                    "{node:?} never reached {:?}: {:#?}",
+                    desired.image,
+                    rollouts.active
+                );
+            }
             prop_assert_eq!(rollouts.active.as_ref(), None);
         }
     }

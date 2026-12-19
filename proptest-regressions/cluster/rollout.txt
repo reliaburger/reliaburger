@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0ea351a25c1fec03f733a8c3f363885f8b2ac7955915c4ed8034b962b3d8f1c2 # shrinks to shares = [1, 1, 1], budgets = [(0, 1), (0, 1), (1, 0), (1, 0)], rounds = [(Nothing, [Heal, Lose(1), Start, Start, Start, Start, Start]), (Apply(0), [Start, Start, Start, Start, Start, Start, Start]), (Nothing, [Start, Start, Start, Start, Start, Start, Start]), (Nothing, [Start, Fail { halt: true }, Start, Start, Start, Start, Start])], last_budget = 0
+cc 6fb672e79fc06e46bd8afb0defa4af038bfcb121bfa4301d2de40f8397a18a59 # shrinks to shares = [1, 1], budgets = [(0, 1), (2, 2), (0, 1), (0, 1)], rounds = [(Apply(1), [Start, Start, Start, Start, Start, Start, Start]), (Apply(2), [Start, Start, Start, Start, Start, Start, Start])], last_budget = 0
+cc 85f18bdf07b0e89d042b1cc0f148e4a5b1bcf5092f502c7364dcbaa704c92ef5 # shrinks to shares = [1], budgets = [(0, 1), (0, 1), (1, 0), (0, 1)], rounds = [(Apply(0), [Idle, Start, Start, Start, Start, Start, Start]), (Unplace(0), [Start, Start, Start, Start, Start, Start, Start]), (Place(0), [Start, Start, Start, Start, Start, Start, Start]), (Nothing, [Start, Start, Start, Start, Start, Start, Start]), (Rollback, [Start, Start, Start, Start, Start, Start, Start]), (Nothing, [Advance, Start, Start, Start, Start, Start, Start]), (Nothing, [Start, Start, Start, Start, Start, Start, Start])], last_budget = 0
