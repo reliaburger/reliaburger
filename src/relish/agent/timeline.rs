@@ -12,6 +12,10 @@
 //! newest 1,024 events per node, so a quiet stretch at the start of a long
 //! window may be a stretch the ring no longer covers, and the answer says
 //! so rather than show it as quiet.
+//!
+//! An event's message can quote an app, so the agent's answer replaces the
+//! IP addresses in it, as `relish agent logs` does (#2810); `relish
+//! timeline` shows a person the addresses as they are.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -23,6 +27,7 @@ use serde::Serialize;
 use super::budget::Rendered;
 use super::context::SectionState;
 use super::envelope::{AgentError, BuildInfo, CommandName, ErrorCode, NextStep};
+use super::redaction::{NodeAddresses, RedactionSummary, Redactor};
 use super::source::{Answer, render_answer};
 use super::untrusted::{Origin, Untrusted, take_author_text};
 use crate::bun::audit::{AuditFilter, AuditListing, AuditRecord};
@@ -161,22 +166,30 @@ pub struct TimelineEntry {
     pub severity: String,
     /// The decision rule it records, when it's a decision;
     /// `relish agent explain --rules` says what each means.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     /// The audited action, such as `app.applied` or `fault.injected`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     /// The app it's about.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// The node that recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Who asked for it, for an audited action.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Its machine-readable facts: a decision's evidence, an action's
     /// details. Each value is at most 200 bytes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, String>,
     /// What an agent wrote into the record: a lease's purpose or a
-    /// proposal's reason, taken out of `details`. Null when there's none.
+    /// proposal's reason, taken out of `details`. Absent when there's none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author_text: Option<Untrusted>,
     /// What it says, which can quote an app.
     pub message: Untrusted,
@@ -190,12 +203,7 @@ impl TimelineEntry {
     pub fn from_event(event: &ClusterEvent) -> Self {
         let node = event.node.clone();
         let mut details = event.details.clone();
-        let author_text = take_author_text(
-            event.action.as_deref(),
-            &mut details,
-            event.app.as_deref(),
-            event.namespace.as_deref(),
-        );
+        let author_text = take_author_text(event.action.as_deref(), &mut details);
         TimelineEntry {
             timestamp: event.timestamp,
             source: EntrySource::Event,
@@ -208,11 +216,7 @@ impl TimelineEntry {
             principal: event.principal.clone(),
             details: bounded_details(&details),
             author_text,
-            message: message(
-                &event.message,
-                event.app.as_deref(),
-                event.namespace.as_deref(),
-            ),
+            message: message(&event.message),
             reference: format!(
                 "event {}#{}",
                 node.as_deref().unwrap_or("?"),
@@ -225,12 +229,7 @@ impl TimelineEntry {
     /// An entry from an audit record.
     pub fn from_audit(record: &AuditRecord) -> Self {
         let mut details = record.details.clone();
-        let author_text = take_author_text(
-            Some(&record.action),
-            &mut details,
-            record.app.as_deref(),
-            record.namespace.as_deref(),
-        );
+        let author_text = take_author_text(Some(&record.action), &mut details);
         TimelineEntry {
             timestamp: record.timestamp,
             source: EntrySource::Audit,
@@ -244,11 +243,7 @@ impl TimelineEntry {
             principal: Some(record.principal.clone()),
             details: bounded_details(&details),
             author_text,
-            message: message(
-                &record.message,
-                record.app.as_deref(),
-                record.namespace.as_deref(),
-            ),
+            message: message(&record.message),
             reference: format!(
                 "audit {}#{}",
                 record.node.as_deref().unwrap_or("?"),
@@ -284,13 +279,10 @@ fn severity_word(severity: EventSeverity) -> &'static str {
     }
 }
 
-/// A message as untrusted text, one bounded line, labelled with its app.
-pub(crate) fn message(text: &str, app: Option<&str>, namespace: Option<&str>) -> Untrusted {
-    let untrusted = Untrusted::with_line_bytes_max(Origin::EventMessage, [text], LINE_BYTES_MAX);
-    match app {
-        Some(app) => untrusted.for_app(app, namespace.unwrap_or("default")),
-        None => untrusted,
-    }
+/// A message as untrusted text, one bounded line. The entry around it
+/// names its app.
+pub(crate) fn message(text: &str) -> Untrusted {
+    Untrusted::with_line_bytes_max(Origin::EventMessage, [text], LINE_BYTES_MAX)
 }
 
 /// `details` with each value cut to [`LINE_BYTES_MAX`] bytes.
@@ -321,10 +313,12 @@ pub struct SourceState {
     /// may not reach the window's start; `unknown`: it couldn't be read.
     pub state: SectionState,
     /// Why it's partial or unknown, or a limit on what it shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// How many of its records fell in the window.
     pub entries: usize,
     /// The oldest record it returned, in Unix seconds, when it returned any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
 }
 
@@ -334,8 +328,10 @@ pub struct TimelineData {
     /// The window covered.
     pub window: Window,
     /// The app it was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The namespace it was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// How much of each source was seen. Read these before concluding that
     /// nothing happened.
@@ -344,6 +340,23 @@ pub struct TimelineData {
     pub entries: Vec<TimelineEntry>,
     /// Entries in the window beyond `--limit`, the oldest ones.
     pub omitted: usize,
+    /// What was redacted (#2810); absent in `relish timeline`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redactions: Option<RedactionSummary>,
+}
+
+/// Replace the IP addresses in `data`'s messages and author text, the same
+/// address with the same alias throughout, and say what was replaced
+/// (#2810). The agent's answer does this; a person's doesn't.
+pub fn redact_addresses(data: &mut TimelineData, nodes: NodeAddresses) {
+    let mut redactor = Redactor::new(nodes);
+    for entry in &mut data.entries {
+        entry.message.redact_addresses(&mut redactor);
+        if let Some(text) = &mut entry.author_text {
+            text.redact_addresses(&mut redactor);
+        }
+    }
+    data.redactions = Some(redactor.summary());
 }
 
 /// What the timeline reads, each source as it came back.
@@ -619,6 +632,7 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
             sources,
             entries,
             omitted,
+            redactions: None,
         },
         next,
         warnings: Vec::new(),
@@ -629,7 +643,8 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
 fn explain_step(entry: &TimelineEntry) -> Option<NextStep> {
     let rule = entry.rule.as_deref()?;
     let flag = match crate::bun::decisions::rule(rule)?.kind {
-        crate::bun::decisions::DecisionKind::Restart => {
+        crate::bun::decisions::DecisionKind::Restart
+        | crate::bun::decisions::DecisionKind::Health => {
             format!(
                 "--restart {}",
                 super::shell_quote(entry.details.get("instance")?)
@@ -717,11 +732,7 @@ fn deploy_entry(
         principal: None,
         details,
         author_text: None,
-        message: message(
-            &format!("deploy {} of {} {result}", row.id.0, row.image),
-            Some(&history.app),
-            Some(&history.namespace),
-        ),
+        message: message(&format!("deploy {} of {} {result}", row.id.0, row.image)),
         reference: format!("deploy {node}#{}", row.id.0),
     }
 }
@@ -736,6 +747,17 @@ pub(crate) fn now() -> u64 {
 
 /// Run `relish agent timeline`.
 pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered {
+    run_with(args, &BunClient::local().await, max_bytes, rerun).await
+}
+
+/// [`run`] against `client`: `relish agent report --collect` and the tests
+/// pass their own.
+pub async fn run_with(
+    args: &TimelineArgs,
+    client: &BunClient,
+    max_bytes: usize,
+    rerun: &str,
+) -> Rendered {
     let window = match Window::from_args(args, now()) {
         Ok(window) => window,
         Err(error) => {
@@ -755,8 +777,7 @@ pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered
         namespace: args.namespace.as_deref(),
         limit: args.limit,
     };
-    let client = BunClient::local().await;
-    let inputs = collect(&client, &scope).await;
+    let (inputs, nodes) = tokio::join!(collect(client, &scope), NodeAddresses::fetch(client));
     // Nothing answered: that's a failure to reach the cluster, not an
     // empty timeline.
     if let (Err(error), Err(_)) = (&inputs.events, &inputs.audit) {
@@ -769,10 +790,12 @@ pub async fn run(args: &TimelineArgs, max_bytes: usize, rerun: &str) -> Rendered
             rerun,
         );
     }
+    let mut answer = timeline(inputs, &scope);
+    redact_addresses(&mut answer.data, nodes);
     render_answer(
         CommandName::Timeline,
         BuildInfo::current(),
-        Ok(timeline(inputs, &scope)),
+        Ok(answer),
         &[],
         max_bytes,
         rerun,
@@ -982,6 +1005,7 @@ mod tests {
                     namespace: "default".to_string(),
                     history,
                     warnings: Vec::new(),
+                    spec_redaction: Default::default(),
                 })
             }),
         }
@@ -1018,6 +1042,52 @@ mod tests {
             &scope(Some("web"), DEFAULT_ENTRIES),
         );
         insta::assert_json_snapshot!(render(answer));
+    }
+
+    /// #2810: the agent's timeline replaces the addresses an event quoted,
+    /// the same address with the same alias in every entry; a person's
+    /// doesn't.
+    #[test]
+    fn the_agents_timeline_aliases_addresses_and_counts_them() {
+        let mut first = event(1, NOW - 900, "node-1", EventKind::Health);
+        first.message = "health check GET http://10.8.0.12:8080/ready refused".to_string();
+        let mut second = event(2, NOW - 600, "node-2", EventKind::Health);
+        second.message = "10.8.0.12 refused again; peer 10.0.0.2 is fine".to_string();
+        let human = timeline(
+            inputs(vec![first.clone(), second.clone()], Vec::new(), None),
+            &scope(None, DEFAULT_ENTRIES),
+        );
+        assert_eq!(human.data.redactions, None);
+        assert_eq!(
+            human.data.entries[0].message.lines(),
+            [second.message.as_str()]
+        );
+
+        let mut answer = timeline(
+            inputs(vec![first, second], Vec::new(), None),
+            &scope(None, DEFAULT_ENTRIES),
+        );
+        let nodes =
+            NodeAddresses::from_pairs([("node-2".to_string(), "10.0.0.2:9443".to_string())]);
+        redact_addresses(&mut answer.data, nodes);
+
+        let lines: Vec<&str> = answer
+            .data
+            .entries
+            .iter()
+            .flat_map(|entry| entry.message.lines())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ipv4-1 refused again; peer node-2 is fine",
+                "health check GET http://ipv4-1:8080/ready refused",
+            ]
+        );
+        let redactions = answer.data.redactions.unwrap();
+        assert_eq!(redactions.count("ipv4_address"), 2);
+        assert_eq!(redactions.count("node_address"), 1);
     }
 
     #[test]

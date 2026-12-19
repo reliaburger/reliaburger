@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::file_lock::{FileLock, FileLockError};
 
 pub(crate) mod exec;
+mod missed_exit;
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
 /// How long the owner waits for the execution gate to say whether its
@@ -78,6 +79,21 @@ pub struct OwnerRecord {
     /// has heard (#905). Absent until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateReport>,
+    /// An exec helper whose command uses stdio its caller handed in, a
+    /// streaming exec's (#710), rather than pipes the helper captures. The
+    /// helper inherits the three descriptors as 3, 4 and 5. Absent for a
+    /// workload and for a one-shot exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdio: Option<HandedStdio>,
+}
+
+/// How a streaming exec's command was handed its stdio (#710).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandedStdio {
+    /// The three descriptors are one terminal, which the command takes as
+    /// its controlling terminal in a session of its own.
+    pub terminal: bool,
 }
 
 /// What the execution gate told its owner about handing over to the
@@ -105,6 +121,25 @@ pub enum GateReport {
 }
 
 impl GateReport {
+    /// Why the command never started, if the gate failed (#2830): the
+    /// errno of its failed `exec` and the system's text for it, or, for a
+    /// failure before `exec`, the gate's own reason.
+    pub fn start_failure(&self) -> Option<super::StartFailure> {
+        match self {
+            GateReport::Failed {
+                errno: Some(errno), ..
+            } => Some(super::StartFailure::from_errno(*errno)),
+            GateReport::Failed {
+                errno: None,
+                reason,
+            } => Some(super::StartFailure {
+                errno: None,
+                reason: reason.clone(),
+            }),
+            GateReport::Closed | GateReport::Unanswered => None,
+        }
+    }
+
     /// Why `program` can never run as the spec stands, if that's what the
     /// gate's `exec` said. ENOENT and ENOTDIR mean no file at the path or on
     /// `PATH`; EACCES means one that can't be executed.
@@ -384,25 +419,60 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     // follows and reclaims. An exec helper's command writes into pipes this
     // owner drains, so its files stay under the exec output limit (#2392).
     let mut drains = Vec::new();
-    let (stdout, stderr) = if exec::is_helper_directory(directory) {
-        let (stdout, stdout_sink) = exec::OutputDrain::new(log("stdout")?)?;
-        let (stderr, stderr_sink) = exec::OutputDrain::new(log("stderr")?)?;
-        drains = vec![stdout, stderr];
-        (Stdio::from(stdout_sink), Stdio::from(stderr_sink))
-    } else {
-        (Stdio::from(log("stdout")?), Stdio::from(log("stderr")?))
+    let helper = exec::is_helper_directory(directory);
+    // A streaming exec's command writes to the stdio its caller handed in
+    // (#710); its stdin stays at descriptor 3 for the gate to take.
+    let mut handed_stdin = None;
+    let (stdout, stderr) = match record.stdio {
+        Some(_) if helper => {
+            let [stdin, stdout, stderr] = exec::claim_handed_descriptors()?;
+            handed_stdin = Some(stdin);
+            (Stdio::from(stdout), Stdio::from(stderr))
+        }
+        _ if helper => {
+            let (stdout, stdout_sink) = exec::OutputDrain::new(log("stdout")?)?;
+            let (stderr, stderr_sink) = exec::OutputDrain::new(log("stderr")?)?;
+            drains = vec![stdout, stderr];
+            (Stdio::from(stdout_sink), Stdio::from(stderr_sink))
+        }
+        _ => (Stdio::from(log("stdout")?), Stdio::from(log("stderr")?)),
     };
     // The gate's stdin is one end of a socket pair, not a pipe, so the gate
     // can answer on it: activation goes one way, its report the other.
     let (mut channel, gate_end) = UnixStream::pair()?;
-    let child = Command::new(owner_executable()?)
-        .args(["__process-exec-gate", "--directory"])
+    let mut gate = Command::new(owner_executable()?);
+    gate.args(["__process-exec-gate", "--directory"])
         .arg(directory)
-        .process_group(0)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(gate_end)))
         .stdout(stdout)
-        .stderr(stderr)
-        .spawn()?;
+        .stderr(stderr);
+    if record.stdio.is_some_and(|stdio| stdio.terminal) {
+        // A terminal session's command leads a session of its own, so the
+        // terminal can be its controlling terminal: Ctrl-C there signals
+        // its foreground job, and hanging the terminal up signals it too.
+        // `setsid` also makes it a process group leader, as below.
+        //
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // calls only `setsid`, which is async-signal-safe and allocates
+        // nothing; `last_os_error` only reads errno.
+        unsafe {
+            gate.pre_exec(|| {
+                if nix::libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        gate.process_group(0);
+    }
+    let child = gate.spawn()?;
+    // The command holds the gate's end of the channel and its stdio now.
+    // This owner must keep none of them: the channel's end of file is the
+    // gate's report that `exec` worked, and a streaming exec's caller sees
+    // the end of its output only once the command's copies are the last.
+    drop(gate);
+    drop(handed_stdin);
     let mut owned = OwnedChild {
         child,
         reaped: false,
@@ -419,11 +489,21 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
 
     let mut exit_code = None;
     let mut executions = Vec::new();
+    // A `runc exec` helper watches for runc missing its command's exit
+    // (#2881); see [`missed_exit`].
+    let watches_runc = helper && missed_exit::is_runc_exec(&record.command);
+    let mut watch = missed_exit::Watch::default();
     loop {
         // Clear the wake-ups before looking, so one that lands while the
         // loop looks stays pending and ends the next wait at once.
         wakeup.clear();
         if exec::cancelled() {
+            if helper {
+                // `runc exec` runs its command in a session of its own, out
+                // of the gate's process group, so killing the group alone
+                // would leave it running in the container (#710).
+                exec::kill_descendant_groups(owned.child.id());
+            }
             owned.signal(Signal::SIGKILL)?;
         }
         serve_waiting_clients(&listener, |connection| {
@@ -431,8 +511,35 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             let _ = respond(connection, directory, record, &owned, &mut executions);
         })?;
         reap_orphans(owned.child.id(), &executions)?;
+        if watches_runc && exit_code.is_none() {
+            let runc = owned.child.id();
+            let children = missed_exit::children(runc);
+            if let missed_exit::Verdict::Missed { pid, exit_code } =
+                watch.look(&children, Instant::now())
+            {
+                eprintln!(
+                    "bun: runc {runc} missed the exit of its command {pid} (exit {exit_code}) \
+                     for {} s; killing runc and answering with that exit (#2881)",
+                    missed_exit::GRACE.as_secs()
+                );
+                // This log goes with the helper's directory; the marker
+                // reaches Bun's log through the exec's answer (#2897). Not
+                // worth failing the exec over.
+                let _ = missed_exit::record(directory);
+                // This unreaped child is our own runc, not a recovered PID.
+                match kill(Pid::from_raw(runc as i32), Signal::SIGKILL) {
+                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         if exit_code.is_none() {
             exit_code = observe_exit(owned.child.id())?;
+            // runc died of the kill above; the command's own exit is the
+            // exec's answer.
+            if let (Some(None), Some(code)) = (exit_code, watch.missed_exit()) {
+                exit_code = Some(Some(code));
+            }
         }
         for drain in &mut drains {
             drain.drain();
@@ -466,7 +573,16 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         let busy = exit_code.is_some() || !executions.is_empty() || exec::cancelled();
         let mut sources = vec![listener.as_fd(), wakeup.receiver.as_fd()];
         sources.extend(drains.iter().filter_map(exec::OutputDrain::source));
-        wait_for_any(&sources, if busy { BUSY_TICK } else { IDLE_WAIT })?;
+        // runc's command exiting wakes runc, not this owner, so a helper
+        // watching runc looks again on a tick of its own.
+        let wait = if busy {
+            BUSY_TICK
+        } else if watches_runc {
+            missed_exit::TICK
+        } else {
+            IDLE_WAIT
+        };
+        wait_for_any(&sources, wait)?;
     }
 }
 
@@ -606,10 +722,29 @@ pub(crate) fn process_group_absent(leader: u32) -> io::Result<bool> {
     }
 }
 
+/// Tidy a `Retiring` launch's directory and remove its socket, then
+/// publish `Retired`. The caller holds the owner lock.
 pub(crate) fn complete_retirement(directory: &Path, record: &mut OwnerRecord) -> io::Result<()> {
     let OwnerPhase::Retiring { exit_code } = record.phase else {
         return Err(io::Error::other("process retirement has no absence proof"));
     };
+    // Retiring already proves the launch has stopped for good, and tidying
+    // first means whoever reads Retired finds it tidy. Tidying is
+    // housekeeping, though: the launch retires whether or not it works, and
+    // startup recovery tries again (#2363).
+    if let Err(error) = remove_leftovers(directory) {
+        crate::diag!(
+            "process owner: cannot tidy {} on retirement: {error}",
+            directory.display()
+        );
+    }
+    remove_control_socket(record)?;
+    record.phase = OwnerPhase::Retired { exit_code };
+    persist(directory, record)
+}
+
+/// Remove `record`'s private control socket and its directory, if present.
+pub(crate) fn remove_control_socket(record: &OwnerRecord) -> io::Result<()> {
     let socket = socket_path(record);
     let parent = socket
         .parent()
@@ -617,13 +752,85 @@ pub(crate) fn complete_retirement(directory: &Path, record: &mut OwnerRecord) ->
     match validate_socket_directory(parent) {
         Ok(()) => {
             remove_socket(&socket)?;
-            std::fs::remove_dir(parent)?;
+            std::fs::remove_dir(parent)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    record.phase = OwnerPhase::Retired { exit_code };
-    persist(directory, record)
+}
+
+/// Remove what a crash or power loss can leave in a finished launch's
+/// directory: the temporaries of atomic writes that never got their rename,
+/// and `exec-*` helper directories that no helper can still use (#2363).
+///
+/// Call it only while holding `directory`'s owner lock, with its launch
+/// retiring, retired or cancelled: then no owner can write its record or
+/// start another helper. A helper that still holds its own lock, or whose command
+/// still runs, keeps its directory.
+pub(crate) fn remove_leftovers(directory: &Path) -> io::Result<()> {
+    crate::sesame::identity::remove_abandoned_atomic_writes(directory)?;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let helper = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("exec-"));
+        // `file_type` doesn't follow a symlink, so only a real directory
+        // is ever removed.
+        if helper && entry.file_type()?.is_dir() {
+            remove_finished_helper(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove one exec helper's directory if nothing can still use it.
+fn remove_finished_helper(directory: &Path) -> io::Result<()> {
+    if crate::durable::validate_directory(directory).is_err() {
+        return Ok(());
+    }
+    // A live helper owner holds this lock for its whole life. Holding it
+    // also fences one that was spawned but hasn't started: it can't lock a
+    // directory that has gone.
+    let _helper = match lock_owner(directory) {
+        Ok(lock) => lock,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let record = match load(directory) {
+        Ok(record) => Some(record),
+        // Its parent created the directory and crashed before the record:
+        // no helper was ever started for it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // An unreadable record proves nothing, so it stays for a person.
+        Err(_) => return Ok(()),
+    };
+    if let Some(record) = &record {
+        let finished = match record.phase {
+            OwnerPhase::Prepared
+            | OwnerPhase::Cancelled
+            | OwnerPhase::Retiring { .. }
+            | OwnerPhase::Retired { .. } => true,
+            OwnerPhase::Running { pid } => {
+                from_previous_boot(record)? || process_group_absent(pid)?
+            }
+        };
+        if !finished {
+            return Ok(());
+        }
+        remove_control_socket(record)?;
+    }
+    match std::fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn validate_socket_directory(directory: &Path) -> io::Result<()> {
@@ -714,13 +921,16 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
         .try_clone_to_owned()
         .map(UnixStream::from)
         .ok();
-    let (error, errno) = match activate_execution(directory) {
-        Ok(record) => {
+    let (error, errno) = match activate_execution(directory).and_then(|record| {
+        let stdin = gate_stdin(&record)?;
+        Ok((record, stdin))
+    }) {
+        Ok((record, stdin)) => {
             let error = Command::new(&record.command[0])
                 .args(&record.command[1..])
                 .env_clear()
                 .envs(&record.environment)
-                .stdin(Stdio::null())
+                .stdin(stdin)
                 .exec();
             let errno = error.raw_os_error();
             (error, errno)
@@ -736,6 +946,31 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
         let _ = serde_json::to_writer(&mut report, &failure);
     }
     Err(error)
+}
+
+/// The command's stdin: nothing for a workload or a one-shot exec, and
+/// for a streaming exec (#710) the descriptor its owner left at 3. A
+/// terminal becomes the command's controlling terminal here: the gate
+/// leads its own session, and keeps it across `exec`.
+fn gate_stdin(record: &OwnerRecord) -> io::Result<Stdio> {
+    let Some(stdio) = record.stdio else {
+        return Ok(Stdio::null());
+    };
+    let stdin = exec::claim_gate_stdin()?;
+    if stdio.terminal {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `stdin` is open for the call, and TIOCSCTTY takes an
+        // integer argument, not a pointer. It fails cleanly when this
+        // process isn't a session leader or the descriptor isn't a terminal.
+        let result = unsafe { nix::libc::ioctl(stdin.as_raw_fd(), nix::libc::TIOCSCTTY as _, 0) };
+        if result == -1 {
+            return Err(io::Error::other(format!(
+                "cannot take the exec terminal: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(Stdio::from(stdin))
 }
 
 /// Wait for activation and check it against the durable record, joining the
@@ -874,6 +1109,10 @@ struct Request {
     action: Action,
     #[serde(default)]
     command: Vec<String>,
+    /// For `attach`: the three descriptors sent with the request are one
+    /// terminal.
+    #[serde(default)]
+    tty: bool,
 }
 
 #[derive(Deserialize)]
@@ -881,8 +1120,68 @@ struct Request {
 enum Action {
     Status,
     Exec,
+    /// A streaming exec (#710): run `command` on the stdin, stdout and
+    /// stderr descriptors sent with the request, and answer with its exit
+    /// code once it has gone.
+    Attach,
     Terminate,
     Kill,
+}
+
+/// Most descriptors one request may carry: a streaming exec's stdin,
+/// stdout and stderr.
+const REQUEST_DESCRIPTORS: usize = 3;
+
+/// Read one request line from `socket`, and the descriptors sent with it.
+///
+/// Every descriptor that arrives is owned, and close-on-exec, before
+/// anything can fail, so a malformed request never leaks one into a child.
+fn read_request(socket: &UnixStream) -> io::Result<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut bytes = Vec::new();
+    let mut descriptors: Vec<OwnedFd> = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while !bytes.contains(&b'\n') && bytes.len() <= exec::REQUEST_LIMIT {
+        let mut space = nix::cmsg_space!([std::os::fd::RawFd; REQUEST_DESCRIPTORS]);
+        let (read, truncated) = {
+            let mut slices = [io::IoSliceMut::new(&mut buffer)];
+            // Linux installs the descriptors close-on-exec at once; macOS
+            // can't, and they're marked straight after below.
+            #[cfg(target_os = "linux")]
+            let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let flags = MsgFlags::empty();
+            let message = recvmsg::<()>(socket.as_raw_fd(), &mut slices, Some(&mut space), flags)
+                .map_err(io::Error::from)?;
+            for control in message.cmsgs().map_err(io::Error::from)? {
+                if let ControlMessageOwned::ScmRights(received) = control {
+                    for fd in received {
+                        // SAFETY: the kernel has just installed `fd` in this
+                        // process for this message; nothing else knows it.
+                        descriptors.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                    }
+                }
+            }
+            (message.bytes, message.flags.contains(MsgFlags::MSG_CTRUNC))
+        };
+        for fd in &descriptors {
+            super::exec_stream::set_close_on_exec(fd)?;
+        }
+        if truncated || descriptors.len() > REQUEST_DESCRIPTORS {
+            return Err(io::Error::other(
+                "too many descriptors with an owner request",
+            ));
+        }
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
+        bytes.truncate(end + 1);
+    }
+    Ok((bytes, descriptors))
 }
 
 /// Most clients one turn of the owner's loop answers before it goes back
@@ -931,10 +1230,7 @@ fn respond(
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
     socket.set_write_timeout(Some(Duration::from_millis(100)))?;
-    let mut bytes = Vec::new();
-    BufReader::new(socket.try_clone()?)
-        .take(exec::REQUEST_LIMIT as u64 + 1)
-        .read_until(b'\n', &mut bytes)?;
+    let (bytes, descriptors) = read_request(&socket)?;
     let response = if bytes.len() > exec::REQUEST_LIMIT || bytes.last() != Some(&b'\n') {
         serde_json::json!({"error": "invalid owner request size"})
     } else {
@@ -954,9 +1250,35 @@ fn respond(
                             request.command,
                             socket.try_clone()?,
                             executions,
+                            None,
                         ) {
                             Ok(()) => return Ok(()),
                             Err(error) => serde_json::json!({"error": error.to_string()}),
+                        }
+                    }
+                }
+                Action::Attach => {
+                    if observe_exit(child.child.id())?.is_some() || exec::cancelled() {
+                        serde_json::json!({"error": "workload is stopping"})
+                    } else {
+                        match <[std::os::fd::OwnedFd; REQUEST_DESCRIPTORS]>::try_from(descriptors) {
+                            Err(_) => serde_json::json!({
+                                "error": "a streaming exec needs its stdin, stdout and stderr"
+                            }),
+                            Ok(descriptors) => match exec::Execution::launch(
+                                directory,
+                                record,
+                                request.command,
+                                socket.try_clone()?,
+                                executions,
+                                Some(exec::HandedIn {
+                                    terminal: request.tty,
+                                    descriptors,
+                                }),
+                            ) {
+                                Ok(()) => return Ok(()),
+                                Err(error) => serde_json::json!({"error": error.to_string()}),
+                            },
                         }
                     }
                 }
@@ -1139,6 +1461,37 @@ fn retire_children(owner: &mut OwnedChild) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    /// A gate whose `exec` failed is a start failure carrying the errno and
+    /// the system's text for it (#2830); a gate that handed over, or never
+    /// answered, isn't one.
+    #[test]
+    fn a_failed_gate_exec_is_a_start_failure_with_its_errno() {
+        let missing = GateReport::Failed {
+            errno: Some(nix::libc::ENOENT),
+            reason: "No such file or directory (os error 2)".to_string(),
+        };
+        assert_eq!(
+            missing.start_failure(),
+            Some(crate::grill::StartFailure {
+                errno: Some(nix::libc::ENOENT),
+                reason: "No such file or directory".to_string(),
+            })
+        );
+        let before_exec = GateReport::Failed {
+            errno: None,
+            reason: "cannot join workload cgroup: denied".to_string(),
+        };
+        assert_eq!(
+            before_exec.start_failure(),
+            Some(crate::grill::StartFailure {
+                errno: None,
+                reason: "cannot join workload cgroup: denied".to_string(),
+            })
+        );
+        assert_eq!(GateReport::Closed.start_failure(), None);
+        assert_eq!(GateReport::Unanswered.start_failure(), None);
+    }
+
     /// #2236: the owner answered one client per 10 ms turn. Status asks it
     /// three questions at once, so on a loaded host every status waited
     /// past its 500 ms deadline behind the others, and the abandoned
@@ -1231,6 +1584,7 @@ mod tests {
             environment: BTreeMap::new(),
             phase: OwnerPhase::Prepared,
             gate: None,
+            stdio: None,
             launch: ProcessLaunch {
                 instance_id: super::super::InstanceId("default__web-0".into()),
                 spec: OciSpec {
@@ -1517,5 +1871,140 @@ mod tests {
         assert!(!from_previous_boot(&record(current)).unwrap());
         let other = "00000000-0000-4000-8000-000000000000".to_owned();
         assert!(from_previous_boot(&record(other)).unwrap());
+    }
+
+    /// A record with its own generation, so no two tests share a control
+    /// socket path under `/tmp`.
+    fn unique_record(phase: OwnerPhase) -> OwnerRecord {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let mut record = record(current_boot_id().unwrap().unwrap());
+        record.nonce = hex::encode(nonce);
+        record.phase = phase;
+        record
+    }
+
+    /// An owner directory holding `record`, as `prepare` publishes one.
+    fn owner_directory(parent: &Path, name: &str, record: &OwnerRecord) -> PathBuf {
+        let directory = parent.join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        persist(&directory, record).unwrap();
+        directory
+    }
+
+    /// A process group that has already gone: its leader ran `true` and
+    /// was reaped.
+    fn absent_group() -> u32 {
+        let mut child = Command::new("true").process_group(0).spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    /// What a crash or power loss can leave beside a launch's record:
+    /// helpers that never started, finished, or ran a command that has
+    /// since gone, a helper directory whose record was never written, and
+    /// the temporary of an atomic write that never got its rename.
+    fn leave_crash_leftovers(launch: &Path) {
+        for (name, phase) in [
+            ("exec-prepared", OwnerPhase::Prepared),
+            ("exec-cancelled", OwnerPhase::Cancelled),
+            ("exec-retiring", OwnerPhase::Retiring { exit_code: Some(0) }),
+            ("exec-retired", OwnerPhase::Retired { exit_code: Some(0) }),
+            (
+                "exec-gone",
+                OwnerPhase::Running {
+                    pid: absent_group(),
+                },
+            ),
+        ] {
+            owner_directory(launch, name, &unique_record(phase));
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(launch.join("exec-unwritten"))
+            .unwrap();
+        std::fs::write(launch.join(".reliaburger-abandoned"), b"{\"partial").unwrap();
+    }
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A finished launch keeps its record and loses every leftover that no
+    /// helper can still use.
+    #[test]
+    fn a_finished_launch_loses_the_leftovers_of_a_crash() {
+        let parent = tempfile::tempdir().unwrap();
+        let launch = owner_directory(
+            parent.path(),
+            "launch",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        leave_crash_leftovers(&launch);
+
+        remove_leftovers(&launch).unwrap();
+
+        assert_eq!(entries(&launch), ["owner.json"]);
+    }
+
+    /// A helper whose owner still holds its lock, or whose command still
+    /// runs, keeps its directory: its record, output and lock are in use.
+    #[test]
+    fn a_live_exec_helper_keeps_its_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let launch = owner_directory(
+            parent.path(),
+            "launch",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        let locked = owner_directory(&launch, "exec-locked", &unique_record(OwnerPhase::Prepared));
+        let _helper_owner = lock_owner(&locked).unwrap();
+        let mut command = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        owner_directory(
+            &launch,
+            "exec-running",
+            &unique_record(OwnerPhase::Running { pid: command.id() }),
+        );
+
+        let result = remove_leftovers(&launch);
+        let _ = command.kill();
+        let _ = command.wait();
+
+        result.unwrap();
+        assert_eq!(
+            entries(&launch),
+            ["exec-locked", "exec-running", "owner.json"]
+        );
+        assert!(locked.join("owner.json").exists());
+    }
+
+    /// Retirement is the moment a launch finishes, so it tidies there too.
+    #[test]
+    fn retirement_removes_the_leftovers_of_a_crash() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut record = unique_record(OwnerPhase::Retiring { exit_code: Some(3) });
+        let launch = owner_directory(parent.path(), "launch", &record);
+        leave_crash_leftovers(&launch);
+
+        complete_retirement(&launch, &mut record).unwrap();
+
+        assert!(matches!(
+            load(&launch).unwrap().phase,
+            OwnerPhase::Retired { exit_code: Some(3) }
+        ));
+        assert_eq!(entries(&launch), ["owner.json"]);
     }
 }

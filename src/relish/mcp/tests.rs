@@ -52,8 +52,8 @@ enum FakeCommand {
         #[arg(long)]
         app: Option<String>,
     },
-    /// Draft a bug report.
-    Report,
+    /// Wire up the agents on this machine.
+    Setup,
     /// Build and try a fix.
     Patch,
     /// Can the cluster take the latest release?
@@ -174,8 +174,9 @@ fn the_exclusions_are_the_commands_that_write_build_or_reach_past_the_cluster() 
     assert_eq!(
         excluded,
         [
+            // Not unsafe, but redundant: every output schema already is it.
+            "schema",
             "source extract",
-            "report",
             "patch",
             "upgrade-check",
             "verify",
@@ -196,7 +197,7 @@ fn the_exclusions_are_the_commands_that_write_build_or_reach_past_the_cluster() 
     }
     // The stand-in has four of them; none comes through.
     let offered = names(&fake_tools());
-    for excluded in ["source_extract", "report", "patch", "upgrade_check"] {
+    for excluded in ["source_extract", "setup", "patch", "upgrade_check"] {
         assert!(!offered.iter().any(|name| name == excluded), "{excluded}");
     }
 }
@@ -438,23 +439,23 @@ fn every_real_tool_is_read_only_closed_world_and_not_excluded() {
         );
         assert_eq!(annotations.open_world_hint, Some(false), "{}", spec.command);
     }
+    // `report` (#2794) is the fifteenth, and `fault_list` (#2846) the
+    // sixteenth: an agent running a game day needs the whole list to check
+    // it left nothing behind, and no tool here is one it could do without.
     assert!(
-        tools.len() < 15,
-        "MCP clients slow down past about 15 tools"
+        tools.len() <= 16,
+        "MCP clients slow down past about 15 tools; 16 is the deliberate ceiling"
     );
 }
 
+/// Every tool's command defaults to 24 KiB, `guide` too since its answer
+/// became the chapter's core (#2819).
 #[test]
 fn each_tool_advertises_its_own_default_budget() {
     for spec in real_tools() {
         let schema = Value::Object((*spec.tool.input_schema).clone());
-        let expected = match spec.command.as_str() {
-            "guide" => 81920,
-            "schema" => 40960,
-            _ => 24576,
-        };
         assert_eq!(
-            schema["properties"]["max_bytes"]["default"], expected,
+            schema["properties"]["max_bytes"]["default"], 24576,
             "{}",
             spec.command
         );
@@ -520,14 +521,39 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 }
 
 /// The 14 tools cost a small model about 3,000 tokens on every turn
-/// (#1687): 11,369 bytes before the first trim, 9,872 after. A new tool or
-/// a longer description has to fit under this, or raise it deliberately.
-const MODEL_FACING_CEILING: usize = 10 * 1024;
+/// (#1687): 11,369 bytes before the first trim, 9,872 after. `report`
+/// (#2794) added about 2 KiB of form fields and `spec` (#2792) another 300
+/// bytes; the second trim, after the agent benchmark (#1679), brought all
+/// 15 back under 10 KiB: `max_bytes` described once in the instructions,
+/// `schema` no longer a tool and shorter descriptions. A new tool or a
+/// longer description has to fit under this, or raise it deliberately.
+/// Raised to 10.5 KiB for `fault_list` (#2846), 437 bytes with its
+/// `namespace` and `node` filters: the list was 10,207 bytes without it,
+/// trimming four argument descriptions that repeated their output schema
+/// or the manual took it to 10,097, and the 10,534 with it needed cuts to
+/// descriptions that tell a model how to call a tool.
+const MODEL_FACING_CEILING: usize = 10 * 1024 + 512;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
-/// which clients read and models mostly don't.
-const TOOLS_LIST_CEILING: usize = 96 * 1024;
+/// which clients read and models mostly don't. Raised from 96 KiB for
+/// `cause`/`strands` on `diagnose` and `context` findings (#2809) and the
+/// `redactions` map on four answers (#2810): about 3.7 KiB of output schema
+/// once the redaction summary was a flat map, and the train had left 247
+/// bytes. Raised to 104 KiB when #2837's `spec` tool met the train's
+/// `exec` (77 bytes over) and the fault and throttling findings (#2842,
+/// #2843, #2847) gave `context`'s faults their namespace, start, duration
+/// and reason, and causes their `fault` relation: about 1.3 KiB. Back to
+/// 96 KiB with `relish.agent/v2` (#2829): 101,258 bytes became 96,816 once
+/// the `untrusted` wrapper lost its per-item keys and `Origin` was described
+/// once instead of per variant. Raised to 97 KiB for `context`'s `latency`
+/// section (#2849), request rate beside p50 and p99 per app: 98,465 bytes,
+/// most of it the schema of a `Section` of a new item type, with its
+/// descriptions already cut to a line each. Raised to 101 KiB for
+/// `fault_list` (#2846): 103,337 bytes, about 4.3 KiB of it the new tool's
+/// output schema, most of that the fault row and the `untrusted` wrapper
+/// every tool that quotes outside text carries.
+const TOOLS_LIST_CEILING: usize = 101 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
@@ -548,31 +574,147 @@ fn the_tool_list_a_model_reads_stays_under_its_ceiling() {
     );
 }
 
-/// Every tool that takes `max_bytes` says what it does in a few words: the
-/// schema's `default`, `minimum` and `maximum` carry the numbers, so the
-/// description doesn't repeat the CLI's own defaults, which `relish mcp`
-/// doesn't use.
+/// `max_bytes` is described once, in the server's instructions, not in
+/// every tool's input schema: the schema's `default`, `minimum` and
+/// `maximum` carry the numbers, and the name says the rest.
 #[test]
-fn the_budget_argument_is_described_once_briefly_and_without_the_cli_defaults() {
+fn the_budget_argument_is_described_once_in_the_instructions() {
     let server = Server::new(&Selection::default()).unwrap();
     for tool in server.tools() {
         let Some(property) = tool.input_schema["properties"].get("max_bytes") else {
             continue;
         };
-        let description = property["description"].as_str().unwrap();
-        assert!(description.len() <= 80, "{}: {description}", tool.name);
-        assert!(
-            !description.contains("24576"),
-            "{}: {description}",
-            tool.name
-        );
-        assert!(
-            description.contains("truncated"),
-            "{}: {description}",
-            tool.name
-        );
+        assert!(property.get("description").is_none(), "{}", tool.name);
         assert_eq!(property["default"], tools::DEFAULT_MAX_BYTES);
+        assert_eq!(property["minimum"], crate::relish::agent::MIN_MAX_BYTES);
+        assert_eq!(property["maximum"], tools::MAX_BYTES_CEILING);
     }
+    assert!(INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
+    assert!(PROPOSE_INSTRUCTIONS.contains(tools::BUDGET_DESCRIPTION));
+}
+
+/// A model reads the instructions and the tool descriptions on every turn,
+/// and in the agent benchmark (#1679) never loaded the skill or the guide.
+/// So they say where to start, what usually finishes the job and when to
+/// stop, naming tools that exist (#2828).
+#[test]
+fn the_instructions_say_where_to_start_and_when_to_stop() {
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.contains(START_AND_STOP), "{instructions}");
+    }
+    assert!(INSTRUCTIONS.contains("these tools cover read-only work"));
+    let tools = names(&real_tools());
+    for name in ["context", "logs", "spec", "explain"] {
+        assert!(tools.contains(&name.to_string()), "no {name} tool");
+    }
+    for prefix in ["source_", "manual_"] {
+        assert!(
+            tools.iter().any(|tool| tool.starts_with(prefix)),
+            "no {prefix}* tool"
+        );
+    }
+    let context = find(&real_tools(), "context").tool.description.clone();
+    assert!(
+        context
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("Start here"),
+        "{context:?}"
+    );
+}
+
+/// A status question has no single cause to name, so the stop rule also
+/// says what `context` leaving an app out means, and that `next` is a list
+/// of ways to confirm, not a to-do list (#2828, smoke round 4).
+#[test]
+fn the_instructions_say_an_unlisted_app_is_running_and_next_only_confirms() {
+    let sentence = "an app `context` doesn't list is running; `next` lists ways to confirm, \
+                    not a to-do list";
+    assert!(START_AND_STOP.contains(sentence), "{START_AND_STOP}");
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.contains(sentence), "{instructions}");
+    }
+}
+
+/// Both sets of instructions say the guide comes as a core and sections,
+/// and how to fetch a section (#2819).
+#[test]
+fn the_instructions_say_the_guide_is_a_core_and_sections() {
+    assert!(GUIDE_CORE.contains("`section`"), "{GUIDE_CORE}");
+    for instructions in [INSTRUCTIONS, PROPOSE_INSTRUCTIONS] {
+        assert!(instructions.ends_with(GUIDE_CORE), "{instructions}");
+    }
+}
+
+#[test]
+fn snapshot_of_the_instructions() {
+    insta::assert_snapshot!(format!(
+        "{INSTRUCTIONS}\n\n--propose:\n{PROPOSE_INSTRUCTIONS}"
+    ));
+}
+
+/// #2792: a read-only agent can read an app's spec, so it never reaches
+/// for `relish exec APP -- env`.
+#[test]
+fn the_spec_tool_is_offered_read_only() {
+    let tools = real_tools();
+    let spec = find(&tools, "spec");
+    let annotations = spec.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert!(!spec.returns_workload_text);
+    let schema = Value::Object((*spec.tool.input_schema).clone());
+    assert_eq!(schema["required"], json!(["app"]));
+    assert_eq!(schema["properties"]["namespace"]["default"], "default");
+    assert!(
+        !names(&tools).contains(&"schema".to_string()),
+        "tools/list already holds every schema"
+    );
+}
+
+/// #2846: an agent running a game day reads every fault it may see, so it
+/// can check it left nothing behind. The tool only reads; a fault's reason
+/// is someone's own words, so `--no-logs` drops it, and `--namespace` pins
+/// its namespace like every other tool's.
+#[test]
+fn the_fault_list_tool_is_offered_read_only() {
+    let tools = real_tools();
+    let fault_list = find(&tools, "fault_list");
+    assert_eq!(fault_list.command, "fault list");
+    assert_eq!(fault_list.toolset, "fault");
+    let annotations = fault_list.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert_eq!(annotations.destructive_hint, Some(false));
+    assert!(fault_list.returns_workload_text);
+    let schema = Value::Object((*fault_list.tool.input_schema).clone());
+    let properties = schema["properties"].as_object().unwrap();
+    let mut arguments: Vec<&str> = properties.keys().map(String::as_str).collect();
+    arguments.sort();
+    assert_eq!(arguments, ["max_bytes", "namespace", "node"]);
+    assert!(schema.get("required").is_none(), "{schema}");
+
+    let no_logs = Server::new(&Selection {
+        no_logs: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    assert!(
+        !no_logs.tools().iter().any(|tool| tool.name == "fault_list"),
+        "a fault's reason is text we didn't write"
+    );
+    let pinned = Server::new(&Selection {
+        namespace: Some("shop".to_string()),
+        ..Selection::default()
+    })
+    .unwrap();
+    let tool = pinned
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name == "fault_list")
+        .unwrap();
+    assert!(
+        tool.input_schema["properties"].get("namespace").is_none(),
+        "--namespace fixes it"
+    );
 }
 
 /// Through MCP the guide's budget is 8 KiB, a tenth of the chapter, so the
@@ -620,7 +762,7 @@ fn untrusted_text_stays_inside_its_envelope() {
             source_digest: None,
         },
         json!({
-            "lines": Untrusted::new(Origin::WorkloadLog, [injection]).for_app("payments", "default")
+            "lines": Untrusted::new(Origin::WorkloadLog, [injection])
         }),
     );
     let rendered = agent::render(&envelope, DEFAULT_MAX_BYTES, "relish agent version");
@@ -783,27 +925,25 @@ async fn tools_call_answers_with_the_commands_envelope() {
     let result = &answer["result"];
     assert_eq!(result["isError"], false, "{answer}");
     let structured = &result["structuredContent"];
-    assert_eq!(structured["schema"], "relish.agent/v1");
+    assert_eq!(structured["schema"], "relish.agent/v2");
     assert_eq!(structured["command"], "version");
     assert_eq!(structured["data"]["version"], env!("CARGO_PKG_VERSION"));
     let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(&text, structured);
 
+    // #2796: the guide's section by the name of the command it explains.
     let answer = client
-        .call(
-            "schema",
-            json!({"command": "source-grep", "max_bytes": 65536}),
-        )
+        .call("guide", json!({"section": "report", "max_bytes": 65536}))
         .await;
-    let commands = &answer["result"]["structuredContent"]["data"]["commands"];
-    assert_eq!(commands.as_array().unwrap().len(), 1, "{answer}");
-    assert_eq!(commands[0]["command"], "source grep");
+    let sections = &answer["result"]["structuredContent"]["data"]["sections"];
+    assert_eq!(sections.as_array().unwrap().len(), 1, "{answer}");
+    assert_eq!(sections[0]["heading"], "Drafting a bug report");
 }
 
 #[tokio::test]
 async fn tools_call_honours_the_byte_budget() {
     let (mut client, _) = Client::initialised(default_server()).await;
-    let answer = client.call("schema", json!({"max_bytes": 2048})).await;
+    let answer = client.call("guide", json!({"max_bytes": 2048})).await;
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.len() <= 2048, "{} bytes", text.len());
 }
@@ -1257,7 +1397,7 @@ async fn a_token_the_cluster_still_accepts_is_kept() {
     );
 }
 
-/// #1763 review: `version`, `guide`, `schema`, `explain` and the manual
+/// #1763 review: `version`, `guide`, `explain` and the manual
 /// read only this binary, so they answer with the cluster down and no
 /// token stored, and make none.
 #[tokio::test]
@@ -1275,7 +1415,6 @@ async fn offline_tools_answer_with_the_cluster_down_and_no_token_stored() {
     let calls = [
         ("version", json!({})),
         ("guide", json!({})),
-        ("schema", json!({"command": "version"})),
         ("explain", json!({"id": "crashloop"})),
         ("manual_search", json!({"words": ["token"]})),
     ];
@@ -1392,13 +1531,7 @@ fn propose_adds_exactly_the_proposing_tools() {
         }
     }
     // The rest stay out.
-    for excluded in [
-        "patch_init",
-        "setup",
-        "report",
-        "source_extract",
-        "upgrade_check",
-    ] {
+    for excluded in ["patch_init", "setup", "source_extract", "upgrade_check"] {
         assert!(!proposing.iter().any(|name| name == excluded), "{excluded}");
     }
 }
@@ -1451,6 +1584,66 @@ fn propose_through_mcp_offers_no_apply_from_a_local_file() {
         })))
         .unwrap();
     assert!(line.contains(&"--replicas=5".to_string()), "{line:?}");
+}
+
+/// Through MCP, `set-env` takes its KEY=VALUE pairs as `assignments`,
+/// which land on the command line after `--`, and the answer's `rerun`
+/// names the keys and never a value.
+#[tokio::test]
+async fn propose_set_env_through_mcp_passes_assignments_and_answers_no_value() {
+    let tools = proposing_tools();
+    let propose = find(&tools, "propose");
+    let schema = Value::Object((*propose.tool.input_schema).clone());
+    assert!(
+        schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("set-env"))
+    );
+    let line = propose
+        .command_line(&object(json!({
+            "kind": "set-env", "target": "web", "reason": "r",
+            "assignments": ["DB_PASSWORD=hunter2", "POOL_SIZE=12"],
+            "unset": ["DEBUG"],
+        })))
+        .unwrap();
+    let parsed = crate::relish::agent::agent_command()
+        .try_get_matches_from(&line)
+        .unwrap();
+    let options =
+        <crate::relish::agent::AgentOptions as clap::FromArgMatches>::from_arg_matches(&parsed)
+            .unwrap();
+    let crate::relish::agent::AgentCommand::Propose(args) = &options.command else {
+        panic!("{line:?}");
+    };
+    assert_eq!(args.assignments, ["DB_PASSWORD=hunter2", "POOL_SIZE=12"]);
+    assert_eq!(args.unset, ["DEBUG"]);
+    // The rerun line an answer offers (`next`, when it overflows its
+    // budget) names the keys, never a value.
+    let rerun = crate::relish::agent::rerun_command(&line);
+    assert!(rerun.contains("DB_PASSWORD=…"), "{rerun}");
+    assert!(!rerun.contains("hunter2"), "{rerun}");
+
+    // A call refused before it reaches a cluster answers with no value.
+    let server = Server::new(&Selection {
+        propose: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let result = server
+        .call(
+            "propose",
+            &object(json!({
+                "kind": "restart", "target": "web", "reason": "r",
+                "assignments": ["DB_PASSWORD=hunter2"],
+            })),
+        )
+        .await
+        .unwrap();
+    let envelope = result.structured_content.unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let text = envelope.to_string();
+    assert!(!text.contains("hunter2"), "{text}");
 }
 
 #[tokio::test]
@@ -1700,8 +1893,7 @@ fn max_bytes_zero_keeps_each_commands_own_default() {
             .input_schema["properties"]["max_bytes"]
             .clone()
     };
-    assert_eq!(default_of("guide")["default"], 80 * 1024);
-    assert_eq!(default_of("schema")["default"], 40 * 1024);
+    assert_eq!(default_of("guide")["default"], 24 * 1024);
     assert_eq!(default_of("context")["default"], 24 * 1024);
     assert_eq!(default_of("guide")["maximum"], 131072);
 }
@@ -1770,8 +1962,8 @@ fn the_max_bytes_flag_takes_the_floor_to_the_ceiling() {
 #[tokio::test]
 async fn a_tool_answers_within_the_servers_budget_over_the_wire() {
     let (mut client, _) = Client::initialised(default_server()).await;
-    // `schema` with no command describes every command: far more than 8 KiB.
-    let answer = client.call("schema", json!({})).await;
+    // Every `fn ` in the source: far more than 8 KiB.
+    let answer = client.call("source_grep", json!({"pattern": "fn "})).await;
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.len() <= 8192, "{} bytes", text.len());
     assert_eq!(answer["result"]["structuredContent"]["truncated"], true);
@@ -1972,4 +2164,120 @@ async fn token_management_falls_over_when_the_node_it_started_on_goes_down() {
         .unwrap();
     assert_eq!(saved.last_answered, Some(second), "node 2 is remembered");
     still_up.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// `report`, as a draft that writes nothing (#2794).
+
+fn report_arguments() -> serde_json::Map<String, Value> {
+    object(json!({
+        "title": "payments logs a token",
+        "what_happened": "the payments app wrote rbrg_0123abcd to stderr on wolf4",
+        "expected": "no token in the logs",
+        "not_tested": "any other app",
+        "caught_by": "test",
+        "finding": "token-in-logs",
+    }))
+}
+
+#[tokio::test]
+async fn the_report_tool_returns_the_draft_and_writes_nothing() {
+    let server = Server::new(&Selection::default()).unwrap();
+    let result = server.call("report", &report_arguments()).await.unwrap();
+    assert_ne!(result.is_error, Some(true), "{}", result_text(&result));
+    let envelope = result.structured_content.clone().unwrap();
+    let data = &envelope["data"];
+    assert_eq!(data["dir"], Value::Null);
+    let issue = data["draft"]["issue_md"].as_str().unwrap();
+    assert!(issue.contains("### What happened"), "{issue}");
+    assert!(!issue.contains("rbrg_0123abcd"), "{issue}");
+    assert_eq!(
+        data["draft"]["manifest"]["schema"],
+        "relish.agent.report-manifest/v1"
+    );
+    assert!(
+        data["draft"]["manifest"]["redactions"]["reliaburger_token"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        !std::path::Path::new("-").exists(),
+        "--out - made a directory"
+    );
+    // The post appears once, as the one step that isn't read-only.
+    let next = envelope["next"].as_array().unwrap();
+    let writes: Vec<&Value> = next
+        .iter()
+        .filter(|step| step["read_only"] != true)
+        .collect();
+    assert_eq!(writes.len(), 1, "{next:?}");
+    assert_eq!(writes[0]["read_only"], false);
+    let post = writes[0]["run"].as_str().unwrap();
+    assert!(post.starts_with("gh issue create "), "{post}");
+    let mentions = next
+        .iter()
+        .filter(|step| step["run"].as_str().unwrap().contains("gh issue create"))
+        .count();
+    assert_eq!(mentions, 1, "{next:?}");
+}
+
+#[test]
+fn the_report_tool_takes_no_file_and_no_out_directory() {
+    let tools = real_tools();
+    let report = find(&tools, "report");
+    let schema = Value::Object((*report.tool.input_schema).clone());
+    let properties = schema["properties"].as_object().unwrap();
+    for gone in ["out", "evidence", "patch"] {
+        assert!(!properties.contains_key(gone), "{gone}: {schema}");
+    }
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("out"))
+    );
+    for kept in ["collect", "namespace", "title", "what_happened"] {
+        assert!(properties.contains_key(kept), "{kept}: {schema}");
+    }
+    assert!(report.returns_workload_text, "--no-logs leaves it out");
+    let annotations = report.tool.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+}
+
+#[tokio::test]
+async fn the_report_tool_refuses_local_files() {
+    let server = Server::new(&Selection::default()).unwrap();
+    let cases = [
+        ("out", json!("/tmp/report"), "fixed"),
+        ("evidence", json!(["/etc/hosts"]), "takes no argument"),
+        ("patch", json!("fix.diff"), "takes no argument"),
+        ("what_happened", json!("@/etc/hosts"), "starts with @"),
+        ("collect", json!(["@logs"]), "starts with @"),
+    ];
+    for (property, value, said) in cases {
+        let mut arguments = report_arguments();
+        arguments.insert(property.to_string(), value);
+        let result = server.call("report", &arguments).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{property}");
+        let envelope = result.structured_content.clone().unwrap();
+        assert_eq!(envelope["error"]["code"], "usage", "{property}");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains(said), "{property}: {message}");
+    }
+}
+
+#[test]
+fn no_logs_leaves_the_report_tool_out() {
+    let server = Server::new(&Selection {
+        no_logs: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let names: Vec<String> = server
+        .tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert!(!names.contains(&"report".to_string()), "{names:?}");
 }

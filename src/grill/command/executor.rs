@@ -16,7 +16,7 @@ use crate::grill::runc_intent::{IntentCommands, IntentPhase, RuntimeRole};
 /// Each ask has its own 2 s deadline, so this covers many of them; it stays
 /// well under an exec's own 300 s default, and sits between the 15 s that
 /// #2297 gives a command's start and the 60 s that #2292 gives a stop.
-const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const EXEC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The first pause before asking a late owner again; it doubles each time.
 const LATE_ANSWER_BACKOFF_START: Duration = Duration::from_millis(10);
@@ -267,6 +267,27 @@ impl ClaimedCommandExecutor {
         execution.execute(command).await
     }
 
+    /// Start a streaming exec of `command` under `role`'s owner (#710).
+    pub async fn attach_role(
+        &self,
+        role: RuntimeRole,
+        command: &[String],
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> io::Result<crate::grill::exec_stream::ExecSession> {
+        if self.cleanup {
+            return Err(io::Error::other(
+                "cleanup handle cannot execute runtime roles",
+            ));
+        }
+        let (guard, execution) = self
+            .ask_patiently(EXEC_ADMISSION_TIMEOUT, |commands| {
+                Box::pin(commands.execution(role))
+            })
+            .await?;
+        drop(guard);
+        execution.attach(command, request).await
+    }
+
     /// Locate original role logs through validated generation ownership.
     pub async fn role_log_stem(&self, role: RuntimeRole) -> io::Result<Option<PathBuf>> {
         let guard = self.commands.lock().await;
@@ -381,6 +402,25 @@ impl ClaimedCommandExecutor {
         tokio::spawn(async move {
             let current = guard.take().ok_or_else(unavailable)?;
             *guard = Some(current.retain_network(container_index).await?);
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Record the image's stop signal (#1309) without cancellation
+    /// releasing the generation claim.
+    pub async fn record_image_stop_signal(
+        &self,
+        signal: crate::grill::stop::StopSignal,
+    ) -> io::Result<()> {
+        if self.cleanup {
+            return Err(io::Error::other("cleanup cannot record a stop signal"));
+        }
+        let mut guard = self.commands.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let current = guard.take().ok_or_else(unavailable)?;
+            *guard = Some(current.record_image_stop_signal(signal).await?);
             Ok(())
         })
         .await

@@ -265,6 +265,7 @@ pub fn judge_proposal_json(
             unknown: &unknown,
             unplaced,
             warned: !judged.verdict.warnings.is_empty(),
+            host_access: file.policy_input.proposal.host_access,
         }) {
             Some(why) => held = Some(format!("policy {name} matched, but {why}")),
             None => approve = Some(name),
@@ -463,7 +464,7 @@ message = "apps in prod need a memory limit"
     #[test]
     fn policy_test_reads_a_proposal_from_an_agent_envelope_and_refuses_anything_else() {
         let envelope = format!(
-            "{{\"schema\":\"relish.agent/v1\",\"ok\":true,\"data\":{}}}",
+            "{{\"schema\":\"relish.agent/v2\",\"ok\":true,\"data\":{}}}",
             proposal_json("scale", "shop", "exact")
         );
         let tested = judge_proposal_json(&guardrails(), &envelope, &deployer()).unwrap();

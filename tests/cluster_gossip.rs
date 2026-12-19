@@ -1366,6 +1366,17 @@ struct TrafficLog {
     replicas: std::collections::BTreeMap<String, BTreeSet<String>>,
 }
 
+/// What one node's placement polls to the leader have seen (#2713).
+#[derive(Default)]
+struct LeaderContact {
+    /// Polls answered 200 since the rotation was finalised.
+    ok_since_finalise: u64,
+    /// Failed polls in a row right now, and the longest such run.
+    run: u32,
+    longest_run: u32,
+    failures: Vec<String>,
+}
+
 /// One app replica per node: a required-mTLS listener on the node's live
 /// identity, answering with an id fixed when it started. If anything
 /// restarted it, the id would change.
@@ -1487,6 +1498,7 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
                                 serial: SerialNumber(10 + index as u64),
                                 ca_generation: 0,
                                 trust_generation: 0,
+                                installed_generation: 0,
                             },
                         )
                     })
@@ -1624,6 +1636,63 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
         "traffic did not start flowing"
     );
 
+    // Every node also polls the leader for its placements through Bun's
+    // cluster client, whose pool keeps connections, and the leaf each one
+    // handshook with, between requests (#2713). Unlike the app traffic
+    // above, these connections can outlive a renewal. Each round sends a
+    // few requests at once, as a follower relaying several callers' requests
+    // does, so the pool holds several connections.
+    let finalised_at = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let contacts: Vec<Arc<std::sync::Mutex<LeaderContact>>> = (0..3)
+        .map(|_| Arc::new(std::sync::Mutex::new(LeaderContact::default())))
+        .collect();
+    for index in 0..3 {
+        let http =
+            reliaburger::cluster::ClusterHttp::live(nodes[index].2.clone(), CrlHandle::default())
+                .unwrap()
+                .with_bearer(Some("renewal-test-token".into()));
+        let url = format!(
+            "https://{}/v1/placements/{}",
+            members[leader].address, names[index]
+        );
+        let contact = contacts[index].clone();
+        let finalised = finalised_at.clone();
+        let stop = traffic_stop.clone();
+        traffic_tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
+                let answers = futures_util::future::join_all((0..4).map(|_| async {
+                    match http.get(&url).send().await {
+                        Ok(response) if response.status().is_success() => Ok(()),
+                        Ok(response) => Err(format!("status {}", response.status())),
+                        Err(error) => Err(format!("{error:?}")),
+                    }
+                }))
+                .await;
+                let mut contact = contact.lock().unwrap();
+                for answer in answers {
+                    match answer {
+                        Ok(()) => {
+                            contact.run = 0;
+                            if finalised.load(Ordering::SeqCst) {
+                                contact.ok_since_finalise += 1;
+                            }
+                        }
+                        Err(error) => {
+                            contact.run += 1;
+                            contact.longest_run = contact.longest_run.max(contact.run);
+                            contact.failures.push(error);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Record the order the nodes move onto the new CA.
     let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     {
@@ -1743,9 +1812,11 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
     }
 
     // Then finalise retires the old CA, and the trust set shrinks to the new
-    // one on every node.
+    // one on every node. Finalise waits until each node has acknowledged
+    // with its new leaf (#2720), which the renewal worker does on its next
+    // rotation check, up to `ROTATION_CHECK_INTERVAL` after the renewal.
     let mut finalised = false;
-    for _ in 0..50 {
+    for _ in 0..150 {
         if finalize().await == reqwest::StatusCode::OK {
             finalised = true;
             break;
@@ -1753,6 +1824,7 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(finalised, "finalise stayed refused after every node moved");
+    finalised_at.store(true, Ordering::SeqCst);
     assert!(
         wait_until(Duration::from_secs(15), || {
             nodes
@@ -1788,6 +1860,22 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
                 "the app replica on {name} restarted"
             );
         }
+    }
+
+    // Every node kept in touch with the leader, and no poll was refused: the
+    // cluster client starts a new pool when its node renews, so no request
+    // goes out on a connection whose leaf came from the retired CA.
+    for (index, contact) in contacts.iter().enumerate() {
+        let contact = contact.lock().unwrap();
+        assert!(
+            contact.ok_since_finalise > 0 && contact.failures.is_empty(),
+            "{} lost the leader during the rotation: {} answers since finalise, \
+             longest failing run {}, failures {:?}",
+            names[index],
+            contact.ok_since_finalise,
+            contact.longest_run,
+            contact.failures
+        );
     }
 
     // Raft still replicates over the rotated mTLS transport.

@@ -1,0 +1,24 @@
+# api v1, healthy: the port of apps/api-v1.toml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: default
+  labels: {app: api}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      containers:
+        - name: api
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-v", "-p", "8081", "-h", "/tmp"]
+          ports:
+            - containerPort: 8081
+          env:
+            - {name: CACHE_TTL, value: "30"}

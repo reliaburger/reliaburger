@@ -346,10 +346,12 @@ async fn three_members(
         let node = Arc::new(
             CouncilNode::new(
                 id,
+                // The tests take the leader once, so a starved heartbeat
+                // mustn't end an election timeout and depose it (#2801).
                 CouncilConfig {
                     heartbeat_interval_ms: 50,
-                    election_timeout_min_ms: 150,
-                    election_timeout_max_ms: 300,
+                    election_timeout_min_ms: 1000,
+                    election_timeout_max_ms: 2000,
                     ..Default::default()
                 },
                 InMemoryRaftNetworkFactory::new(id, network.clone()),
@@ -371,7 +373,7 @@ async fn three_members(
         members.push(node);
     }
     members[0].initialize(infos).await.unwrap();
-    let leader = tokio::time::timeout(Duration::from_secs(5), async {
+    let leader = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             for (index, member) in members.iter().enumerate() {
                 if member.is_leader().await {
@@ -391,7 +393,7 @@ async fn three_members(
         })))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         for member in &members {
             while member
                 .security_state()
@@ -1549,4 +1551,471 @@ fn secure_bun_renews_a_due_node_leaf_and_reuses_it_after_restart() {
     );
     let after_restart = identity_store::load(&identity_dir).unwrap().unwrap();
     assert_eq!(after_restart.certificate_der, renewed.certificate_der);
+}
+
+/// A node identity named `node_id`, its leaf signed by `issuer`, trusting
+/// `trust`. `generation` is the issuer's Node CA generation.
+fn rotation_identity(
+    hierarchy: &ca::CaHierarchy,
+    issuer: &ca::GeneratedCa,
+    generation: u64,
+    node_id: &str,
+    serial: u64,
+    trust: reliaburger::sesame::trust::TrustSet,
+) -> reliaburger::sesame::identity_store::NodeIdentity {
+    let (certificate_der, private_key_der, _) = ca::issue_node_cert(
+        node_id,
+        SerialNumber(serial),
+        &issuer.signing_keypair,
+        &issuer.certificate_params,
+    )
+    .unwrap();
+    reliaburger::sesame::identity_store::NodeIdentity {
+        node_id: node_id.into(),
+        certificate_der,
+        private_key_der,
+        serial: SerialNumber(serial),
+        ca_generation: generation,
+        trust,
+        node_ca_der: issuer.ca.certificate_der.clone(),
+        root_ca_der: hierarchy.root.ca.certificate_der.clone(),
+        not_before: SystemTime::UNIX_EPOCH,
+        not_after: SystemTime::UNIX_EPOCH,
+    }
+}
+
+/// A leader serving Bun's real API router over mTLS and a follower, both on
+/// the original Node CA, with a council that can rotate it (#2713).
+struct RotationFixture {
+    hierarchy: ca::CaHierarchy,
+    council: Arc<CouncilNode>,
+    leader: reliaburger::sesame::credentials::LiveNodeIdentity,
+    follower: reliaburger::sesame::credentials::LiveNodeIdentity,
+    /// The follower's placement route on the leader's API.
+    url: String,
+    successor: Option<ca::GeneratedCa>,
+    _directories: [tempfile::TempDir; 2],
+    _stop: tokio_util::sync::DropGuard,
+}
+
+impl RotationFixture {
+    async fn start() -> Self {
+        use reliaburger::sesame::{
+            connection::{ConnectionTimeouts, serve_router_over_tls},
+            credentials::LiveNodeIdentity,
+            identity_store, mtls,
+            trust::TrustSet,
+        };
+        let hierarchy = ca::generate_ca_hierarchy("finalise", &IKM).unwrap();
+        let council = council(&hierarchy, true).await;
+        let old_trust = TrustSet::single(
+            hierarchy.node.ca.certificate_der.clone(),
+            hierarchy.root.ca.certificate_der.clone(),
+        );
+        let load = |identity| {
+            let directory = tempfile::tempdir().unwrap();
+            identity_store::save(directory.path(), &identity).unwrap();
+            let live = LiveNodeIdentity::load(directory.path()).unwrap();
+            (live, directory)
+        };
+        let (leader, leader_directory) = load(rotation_identity(
+            &hierarchy,
+            &hierarchy.node,
+            0,
+            "leader",
+            20,
+            old_trust.clone(),
+        ));
+        let (follower, follower_directory) = load(rotation_identity(
+            &hierarchy,
+            &hierarchy.node,
+            0,
+            "node",
+            21,
+            old_trust,
+        ));
+
+        // The leader's API as Bun serves it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(serve_router_over_tls(
+            listener,
+            tokio_rustls::TlsAcceptor::from(
+                mtls::build_live_api_server_config(&leader, mtls::CrlHandle::default()).unwrap(),
+            ),
+            router(council.clone(), None),
+            ConnectionTimeouts::PRODUCTION,
+            shutdown.clone(),
+        ));
+        Self {
+            hierarchy,
+            council,
+            leader,
+            follower,
+            url: format!("https://{address}/v1/placements/node"),
+            successor: None,
+            _directories: [leader_directory, follower_directory],
+            _stop: shutdown.drop_guard(),
+        }
+    }
+
+    /// Begin a Node CA rotation, and move both nodes onto the new CA: each
+    /// installs the two-CA trust set and renews its leaf.
+    async fn renew_both(&mut self) {
+        use reliaburger::sesame::trust::TrustSet;
+        let successor = ca::generate_intermediate_ca(
+            CaRole::Node,
+            "finalise",
+            SerialNumber(50),
+            self.hierarchy.root.ca.serial,
+            &self.hierarchy.root.signing_keypair,
+            &self.hierarchy.root.certificate_params,
+            &IKM,
+        )
+        .unwrap();
+        self.council
+            .write(RaftRequest::CaRotationBegin {
+                role: CaRole::Node,
+                ca: Box::new(reliaburger::sesame::types::CertificateAuthority {
+                    generation: 1,
+                    ..successor.ca.clone()
+                }),
+            })
+            .await
+            .unwrap();
+        let both = TrustSet::from_state(&*self.council.security_state().await).unwrap();
+        assert_eq!(both.node_cas.len(), 2);
+        for (live, name, serial) in [(&self.leader, "leader", 30), (&self.follower, "node", 31)] {
+            live.adopt_trust(&both).await.unwrap();
+            live.replace(
+                rotation_identity(&self.hierarchy, &successor, 1, name, serial, both.clone()),
+                &both,
+            )
+            .await
+            .unwrap();
+        }
+        self.successor = Some(successor);
+    }
+
+    /// Finalise the rotation: only the new CA is trusted, by the council and
+    /// by both nodes.
+    async fn finalise(&self) {
+        use reliaburger::sesame::trust::TrustSet;
+        let now_unix_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let finalised = self
+            .council
+            .write(RaftRequest::CaRotationFinalize {
+                role: CaRole::Node,
+                now_unix_ms,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                finalised,
+                reliaburger::council::CouncilResponse::Refused { .. }
+            ),
+            "{finalised:?}"
+        );
+        let new_only = TrustSet::from_state(&*self.council.security_state().await).unwrap();
+        assert_eq!(
+            new_only.node_cas,
+            vec![self.successor.as_ref().unwrap().ca.certificate_der.clone()]
+        );
+        for live in [&self.leader, &self.follower] {
+            live.adopt_trust(&new_only).await.unwrap();
+        }
+    }
+}
+
+/// #2713: a node renews onto the new Node CA, but the connection its client
+/// pooled before that still carries its old leaf. Once finalise retires the
+/// old CA, the leader must close that connection rather than refuse every
+/// request on it, so the node's next poll handshakes again with its new
+/// leaf. Before the fix every placement poll on the pooled connection
+/// answered 403 until the connection happened to close, the node's view
+/// lease lapsed after 60 seconds, and cross-node routing fell back to local
+/// backends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_pooled_before_a_renewal_is_replaced_once_its_node_ca_is_retired() {
+    use reliaburger::sesame::mtls;
+    let mut fixture = RotationFixture::start().await;
+    // The follower's cluster client, pooling connections as Bun's did.
+    let client = mtls::build_live_cluster_http_client(
+        &fixture.follower,
+        mtls::CrlHandle::default(),
+        Some("internal-token"),
+    )
+    .unwrap();
+    let url = fixture.url.clone();
+    let poll = || async { client.get(&url).send().await.unwrap().status() };
+    assert_eq!(poll().await, StatusCode::OK);
+
+    // Begin: both CAs are trusted, and both nodes renew onto the new one.
+    fixture.renew_both().await;
+    // The pooled connection still carries the follower's old leaf, which
+    // both CAs being trusted still admits.
+    assert_eq!(poll().await, StatusCode::OK);
+
+    // Finalise: only the new CA is trusted.
+    fixture.finalise().await;
+
+    // The first poll may still land on the stale connection; it's refused,
+    // and the connection closes. Every poll after it handshakes with the
+    // new leaf.
+    let first = poll().await;
+    assert!(
+        first == StatusCode::OK || first == StatusCode::FORBIDDEN,
+        "the stale connection answered {first}"
+    );
+    for _ in 0..3 {
+        assert_eq!(poll().await, StatusCode::OK);
+    }
+    fixture.council.shutdown().await.unwrap();
+}
+
+/// Six requests at once, as the soak's job checker sends through a
+/// follower, which forwards each to the leader.
+const CONCURRENT_REQUESTS: usize = 6;
+
+/// Send [`CONCURRENT_REQUESTS`] placement polls through `http` at once, so
+/// its pool opens (or reuses) that many connections, and return their
+/// statuses.
+async fn poll_concurrently(http: &reliaburger::cluster::ClusterHttp, url: &str) -> Vec<StatusCode> {
+    futures_util::future::join_all(
+        (0..CONCURRENT_REQUESTS).map(|_| async { http.get(url).send().await.unwrap().status() }),
+    )
+    .await
+}
+
+/// #2713, the rehearsal of 7 December: a follower that relays requests to
+/// the leader pools one connection per request in flight. The leader closes
+/// a stale connection after refusing one request on it, but each of the
+/// others still carries the follower's pre-renewal leaf, so the first round
+/// after finalise was refused on every one of them, and the follower relayed
+/// each 403 to its caller. Bun's cluster client starts a new pool when its
+/// leaf is renewed, so nothing is refused after finalise.
+///
+/// The same rotation against a client built once, as Bun's was, shows the
+/// setup does leave stale connections behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_request_is_refused_after_finalise_when_the_pool_outlived_a_renewal() {
+    use reliaburger::{cluster::ClusterHttp, sesame::mtls};
+    let mut fixture = RotationFixture::start().await;
+    let bearer = Some("internal-token".to_string());
+    let live = ClusterHttp::live(fixture.follower.clone(), mtls::CrlHandle::default())
+        .unwrap()
+        .with_bearer(bearer.clone());
+    let built_once = ClusterHttp::secure(
+        mtls::build_live_cluster_http_client(&fixture.follower, mtls::CrlHandle::default(), None)
+            .unwrap(),
+    )
+    .with_bearer(bearer);
+    for http in [&live, &built_once] {
+        assert_eq!(
+            poll_concurrently(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.renew_both().await;
+    // Both CAs are trusted: every connection is admitted, old leaf or new.
+    for http in [&live, &built_once] {
+        assert_eq!(
+            poll_concurrently(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.finalise().await;
+    assert_eq!(
+        poll_concurrently(&live, &fixture.url).await,
+        vec![StatusCode::OK; CONCURRENT_REQUESTS],
+        "the live client sent a request with the retired leaf"
+    );
+    let stale = poll_concurrently(&built_once, &fixture.url).await;
+    assert!(
+        stale.contains(&StatusCode::FORBIDDEN),
+        "the client built once kept no stale connection, so this test shows nothing: {stale:?}"
+    );
+    fixture.council.shutdown().await.unwrap();
+}
+
+/// Send [`CONCURRENT_REQUESTS`] placement polls at once through the client
+/// `http` hands out now, with no bearer of its own: the client's default
+/// `Authorization` header has to carry the service token, as the registry
+/// client's does.
+async fn poll_with_default_bearer(
+    http: &reliaburger::cluster::ClusterHttp,
+    url: &str,
+) -> Vec<StatusCode> {
+    let client = http.client();
+    futures_util::future::join_all(
+        (0..CONCURRENT_REQUESTS).map(|_| async { client.get(url).send().await.unwrap().status() }),
+    )
+    .await
+}
+
+/// #2770: Bun's registry client, which the Pickle P2P pulls, the replica
+/// copies and the heal loop share, was built once with the service token as
+/// a default header, so its pool outlived every renewal and kept presenting
+/// the retired leaf after finalise. Built from the live identity, it starts
+/// a new pool when the leaf is renewed, and the new client still carries
+/// the token.
+///
+/// The placement route refuses a connection with a retired leaf (#2719) and
+/// a request without the token, so it shows both. The Pickle router checks
+/// neither the leaf's CA after the handshake nor anything but the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_registry_client_drops_its_pool_when_the_node_renews() {
+    use reliaburger::{cluster::ClusterHttp, sesame::mtls};
+    let mut fixture = RotationFixture::start().await;
+    let token = Some("internal-token");
+    let registry = ClusterHttp::live_with_default_bearer(
+        fixture.follower.clone(),
+        mtls::CrlHandle::default(),
+        token,
+    )
+    .unwrap();
+    // How Bun built it before: one client for the life of the node.
+    let built_once = ClusterHttp::secure(
+        mtls::build_live_cluster_http_client(&fixture.follower, mtls::CrlHandle::default(), token)
+            .unwrap(),
+    );
+    for http in [&registry, &built_once] {
+        assert_eq!(
+            poll_with_default_bearer(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.renew_both().await;
+    for http in [&registry, &built_once] {
+        assert_eq!(
+            poll_with_default_bearer(http, &fixture.url).await,
+            vec![StatusCode::OK; CONCURRENT_REQUESTS]
+        );
+    }
+
+    fixture.finalise().await;
+    assert_eq!(
+        poll_with_default_bearer(&registry, &fixture.url).await,
+        vec![StatusCode::OK; CONCURRENT_REQUESTS],
+        "the registry client sent a request with the retired leaf, or without its token"
+    );
+    let stale = poll_with_default_bearer(&built_once, &fixture.url).await;
+    assert!(
+        stale.contains(&StatusCode::FORBIDDEN),
+        "the client built once kept no stale connection, so this test shows nothing: {stale:?}"
+    );
+    fixture.council.shutdown().await.unwrap();
+}
+
+/// #2720: the council allocates a renewal's serial before the node installs
+/// the leaf. When the response is lost (or the node crashes in between), the
+/// node still holds only its old-CA leaf, so finalise must wait until the
+/// node proves it holds a new one, by authenticating with it.
+#[tokio::test]
+async fn a_lost_renewal_response_holds_finalise_until_the_node_presents_its_new_leaf() {
+    let hierarchy = ca::generate_ca_hierarchy("lost-renewal", &IKM).unwrap();
+    let council = council(&hierarchy, true).await;
+    // The node joined under the first Node CA.
+    council
+        .write(RaftRequest::AllocateNodeSerial {
+            node_id: "node".into(),
+        })
+        .await
+        .unwrap();
+    let old_leaf = peer(&hierarchy, 100);
+
+    let successor = ca::generate_intermediate_ca(
+        CaRole::Node,
+        "lost-renewal",
+        SerialNumber(50),
+        hierarchy.root.ca.serial,
+        &hierarchy.root.signing_keypair,
+        &hierarchy.root.certificate_params,
+        &IKM,
+    )
+    .unwrap();
+    council
+        .write(RaftRequest::CaRotationBegin {
+            role: CaRole::Node,
+            ca: Box::new(reliaburger::sesame::types::CertificateAuthority {
+                generation: 1,
+                ..successor.ca.clone()
+            }),
+        })
+        .await
+        .unwrap();
+    let acknowledgement = |state: &SecurityState| renewal::TrustAcknowledgement {
+        compatibility: reliaburger::compatibility::CURRENT,
+        node_ca_fingerprints: state
+            .trusted_cas(CaRole::Node)
+            .iter()
+            .map(|ca| reliaburger::sesame::identity_store::root_ca_fingerprint(&ca.certificate_der))
+            .collect(),
+    };
+    let state = council.security_state().await.clone();
+    renewal::acknowledge_trust(&council, &old_leaf, &acknowledgement(&state))
+        .await
+        .unwrap();
+
+    // The node renews; the council allocates and signs, but the response
+    // never reaches the node, which keeps its old leaf.
+    let (lost, _) = request("node");
+    renewal::issue_renewal(&council, &old_leaf, &lost, ca::NODE_LEAF_LIFETIME, None)
+        .await
+        .unwrap();
+    let finalise = || async {
+        let now_unix_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        council
+            .write(RaftRequest::CaRotationFinalize {
+                role: CaRole::Node,
+                now_unix_ms,
+            })
+            .await
+            .unwrap()
+    };
+    let early = finalise().await;
+    assert!(
+        matches!(
+            &early,
+            reliaburger::council::CouncilResponse::Refused { reason } if reason.contains("node")
+        ),
+        "finalise passed while the node holds only its old-CA leaf: {early:?}"
+    );
+
+    // The node is still due to renew, so it does, and this time installs the
+    // leaf. Its next acknowledgement authenticates with the new leaf, which
+    // proves it holds one.
+    let (retry, _) = request("node");
+    renewal::issue_renewal(&council, &old_leaf, &retry, ca::NODE_LEAF_LIFETIME, None)
+        .await
+        .unwrap();
+    let (new_leaf, _, _) = ca::issue_node_cert(
+        "node",
+        SerialNumber(102),
+        &successor.signing_keypair,
+        &successor.certificate_params,
+    )
+    .unwrap();
+    let new_leaf = TlsPeerCertificate(new_leaf.into());
+    let state = council.security_state().await.clone();
+    renewal::acknowledge_trust(&council, &new_leaf, &acknowledgement(&state))
+        .await
+        .unwrap();
+    let done = finalise().await;
+    assert!(
+        !matches!(done, reliaburger::council::CouncilResponse::Refused { .. }),
+        "{done:?}"
+    );
+    council.shutdown().await.unwrap();
 }

@@ -65,6 +65,22 @@ impl RoleExecution {
     }
 }
 
+impl RoleExecution {
+    /// Start a streaming exec through the captured owner (#710). The
+    /// returned session holds the owner socket; dropping it kills the
+    /// command.
+    pub(crate) async fn attach(
+        &self,
+        command: &[String],
+        request: &crate::grill::exec_stream::AttachRequest,
+    ) -> io::Result<crate::grill::exec_stream::ExecSession> {
+        self.commands
+            .attach(&self.id, command, request)
+            .await
+            .map_err(io::Error::other)
+    }
+}
+
 impl IntentClaim {
     /// Attach short runtime mutations to this exact published generation.
     /// The Bun executable provides the independent foreground command owner.
@@ -555,6 +571,15 @@ impl IntentCommands {
     /// Persist a discovery hold while retaining exclusive generation authority.
     pub async fn retain_network(mut self, container_index: u16) -> io::Result<Self> {
         self.claim = self.claim.retain_network(container_index).await?;
+        Ok(self)
+    }
+
+    /// Persist the image's stop signal beside the intent (#1309).
+    pub async fn record_image_stop_signal(
+        mut self,
+        signal: crate::grill::stop::StopSignal,
+    ) -> io::Result<Self> {
+        self.claim = self.claim.record_image_stop_signal(signal).await?;
         Ok(self)
     }
 

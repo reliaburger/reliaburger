@@ -27,6 +27,10 @@ use super::source::{Answer, Bundle, ItemKind, enclosing_items, render_answer};
 use super::timeline::{self, Scope, SourceState, TimelineEntry, Window};
 use super::untrusted::Untrusted;
 use crate::bun::decisions::{self, DecisionKind, RULES};
+use crate::bun::diagnostics::DesiredAppEvidence;
+use crate::bun::summary::{
+    UnseenReplicas, describe_unknown, unseen_cover_shortfall, unseen_replicas,
+};
 use crate::relish::client::BunClient;
 
 /// The file that holds the rule catalogue. It names every rule, so it's
@@ -51,14 +55,14 @@ pub struct ExplainArgs {
     /// Why this instance restarted: `web-0` or `default__web-0`.
     #[arg(long, value_name = "INSTANCE", conflicts_with_all = ["placement", "refusal", "rules"])]
     pub restart: Option<String>,
-    /// Why this instance is on its node, or why it has none.
-    #[arg(long, value_name = "INSTANCE", conflicts_with_all = ["refusal", "rules"])]
+    /// Why this instance (`web-0`) is on its node, or has none; for an app
+    /// (`web`), every replica.
+    #[arg(long, value_name = "INSTANCE|APP", conflicts_with_all = ["refusal", "rules"])]
     pub placement: Option<String>,
     /// Why deploys of this app were refused.
     #[arg(long, value_name = "APP", conflicts_with = "rules")]
     pub refusal: Option<String>,
-    /// Every decision rule: what it means, its evidence and where it's
-    /// decided. Reads only this binary.
+    /// Every decision rule: meaning, evidence and where it's decided.
     #[arg(long)]
     pub rules: bool,
     /// The namespace of the instance or app.
@@ -73,6 +77,8 @@ pub enum Question {
     Restart(Instance),
     /// Why an instance is where it is.
     Placement(Instance),
+    /// Why each replica of an app is where it is, or has no node (#2795).
+    AppPlacement { app: String, namespace: String },
     /// Why an app's deploys were refused.
     Refusal { app: String, namespace: String },
 }
@@ -119,10 +125,7 @@ impl Question {
             )?)));
         }
         if let Some(name) = &args.placement {
-            return Ok(Some(Question::Placement(Instance::parse(
-                name,
-                &args.namespace,
-            )?)));
+            return Ok(Some(Question::placement(name, &args.namespace)?));
         }
         Ok(args.refusal.as_ref().map(|app| Question::Refusal {
             app: app.clone(),
@@ -130,19 +133,40 @@ impl Question {
         }))
     }
 
+    /// The placement question `name` asks: an instance's, when it names one
+    /// (`web-0`, `default__web-0`), else an app's (`reports`). Agents ask
+    /// about the app far more often than about one replica (#2795).
+    pub fn placement(name: &str, namespace: &str) -> Result<Self, AgentError> {
+        match Instance::parse(name, namespace) {
+            Ok(instance) => Ok(Question::Placement(instance)),
+            Err(error) if name.contains("__") => Err(error),
+            Err(_) if !crate::config::validate::valid_workload_label(name) => Err(AgentError::new(
+                ErrorCode::Usage,
+                format!("{name:?} isn't an app or an instance name"),
+            )
+            .with_hint("name an app (web) or one of its instances (web-0 or default__web-0)")),
+            Err(_) => Ok(Question::AppPlacement {
+                app: name.to_string(),
+                namespace: namespace.to_string(),
+            }),
+        }
+    }
+
     fn app(&self) -> (&str, &str) {
         match self {
             Question::Restart(instance) | Question::Placement(instance) => {
                 (&instance.app, &instance.namespace)
             }
-            Question::Refusal { app, namespace } => (app, namespace),
+            Question::Refusal { app, namespace } | Question::AppPlacement { app, namespace } => {
+                (app, namespace)
+            }
         }
     }
 
     fn kind(&self) -> DecisionKind {
         match self {
             Question::Restart(_) => DecisionKind::Restart,
-            Question::Placement(_) => DecisionKind::Placement,
+            Question::Placement(_) | Question::AppPlacement { .. } => DecisionKind::Placement,
             Question::Refusal { .. } => DecisionKind::Refusal,
         }
     }
@@ -150,7 +174,11 @@ impl Question {
     /// The rule of `entry`'s decision, when it's one this question is about.
     fn asks_about(&self, entry: &TimelineEntry) -> Option<&'static decisions::DecisionRule> {
         let rule = entry.rule.as_deref().and_then(decisions::rule)?;
-        if rule.kind != self.kind() {
+        // A restart question also hears why the instance was withdrawn and
+        // put back, which comes before a health restart (#634).
+        let health_for_restart =
+            matches!(self, Question::Restart(_)) && rule.kind == DecisionKind::Health;
+        if rule.kind != self.kind() && !health_for_restart {
             return None;
         }
         let about = match self {
@@ -161,7 +189,8 @@ impl Question {
                 entry.details.contains_key(&instance.id)
                     || !rule.evidence.iter().any(|(key, _)| *key == "<instance>")
             }
-            Question::Refusal { .. } => true,
+            // The timeline was already narrowed to the app.
+            Question::Refusal { .. } | Question::AppPlacement { .. } => true,
         };
         about.then_some(rule)
     }
@@ -170,6 +199,9 @@ impl Question {
         match self {
             Question::Restart(instance) => format!("restart of {}", instance.id),
             Question::Placement(instance) => format!("placement of {}", instance.id),
+            Question::AppPlacement { app, namespace } => {
+                format!("placement of {app} in {namespace}")
+            }
             Question::Refusal { app, namespace } => {
                 format!("refused deploy of {app} in {namespace}")
             }
@@ -189,29 +221,168 @@ pub struct DecisionData {
     /// When, in Unix seconds.
     pub timestamp: u64,
     /// The app.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// The node that decided: the leader for a placement, the instance's
     /// node for a restart, the API node for a refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Who asked, for a refused deploy.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// The evidence the rule compared, one value per key; the rule's
     /// `evidence` in `--rules` says what each key means.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub evidence: BTreeMap<String, String>,
     /// What an agent wrote into the record, a lease's purpose or a
-    /// proposal's reason, kept out of `evidence`. Null when there's none.
+    /// proposal's reason, kept out of `evidence`. Absent when there's none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author_text: Option<Untrusted>,
     /// The record's own message, which can quote an app.
     pub message: Untrusted,
     /// Where the rule is decided, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_in: Option<SourceSite>,
     /// The record, as the timeline names it.
     pub reference: String,
     /// What else happened to the same app on the same node in the two
     /// minutes before, newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<RelatedEvent>,
+}
+
+/// Where an app's replicas are and why, for `explain --placement APP`
+/// (#2795): what the scheduler holds now, and each replica's newest
+/// recorded placement.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AppPlacement {
+    /// The replicas the app wants now; absent when the scheduler's view
+    /// couldn't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<u32>,
+    /// The replicas placed now; absent when unread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placed: Option<u32>,
+    /// How many of them each node holds now.
+    pub nodes: BTreeMap<String, u32>,
+    /// Why the replicas past `placed` have no node, when some haven't:
+    /// `no_room`, `no_label_match` and the rest of `placement.short`'s
+    /// reasons, or the namespace quota that has no room. Absent when the
+    /// only replicas missing sit on an unreachable node: see `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unplaced_reason: Option<String>,
+    /// Replicas placed on nodes gossip calls suspect or dead: they may
+    /// still run there, but nobody can see them (#2867).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<UnseenReplicas>,
+    /// When `unseen` is all the app is short of, its state is unknown, not
+    /// unplaced: where the replicas are and since when, then why the
+    /// scheduler can't move them, as `relish apps` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+    /// Why the scheduler can't move the `unseen` replicas elsewhere, as
+    /// `unplaced_reason` would name it, when it recorded the app as short
+    /// only because of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_move_reason: Option<String>,
+    /// Each replica's newest recorded placement decision, by instance. A
+    /// replica a scale-down has since removed can still be listed; one
+    /// whose decision has left the records isn't.
+    pub replicas: Vec<ReplicaPlacement>,
+}
+
+/// One replica's newest recorded placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ReplicaPlacement {
+    /// The instance, e.g. `default__web-1`.
+    pub instance: String,
+    /// The node the decision put it on.
+    pub node: String,
+    /// The decision's rule, e.g. `placement.scored`.
+    pub rule: String,
+    /// When, in Unix seconds.
+    pub timestamp: u64,
+}
+
+impl AppPlacement {
+    /// Each replica of `app` in `namespace` that `entries` (newest first)
+    /// placed, with its newest decision. The scheduler's view is filled in
+    /// by [`AppPlacement::with_scheduler`].
+    fn from_records(app: &str, namespace: &str, entries: &[TimelineEntry]) -> Self {
+        let prefix = format!("{namespace}__{app}-");
+        let mut replicas: Vec<ReplicaPlacement> = Vec::new();
+        for entry in entries {
+            let Some(rule) = entry.rule.as_deref().and_then(decisions::rule) else {
+                continue;
+            };
+            if rule.kind != DecisionKind::Placement {
+                continue;
+            }
+            for (key, value) in &entry.details {
+                let is_replica = key.starts_with(&prefix)
+                    && crate::grill::InstanceIdentity::parse(key)
+                        .is_some_and(|identity| identity.app == app);
+                if !is_replica || replicas.iter().any(|seen| &seen.instance == key) {
+                    continue;
+                }
+                // Every placement rule's value starts with the node, then
+                // `:` and why: `node-2: 0 of its replicas there, ...`.
+                let node = value.split(':').next().unwrap_or(value).trim();
+                replicas.push(ReplicaPlacement {
+                    instance: key.clone(),
+                    node: node.to_string(),
+                    rule: rule.id.to_string(),
+                    timestamp: entry.timestamp,
+                });
+            }
+        }
+        // `web-2` before `web-10`.
+        replicas
+            .sort_by(|a, b| (a.instance.len(), &a.instance).cmp(&(b.instance.len(), &b.instance)));
+        AppPlacement {
+            replicas,
+            ..AppPlacement::default()
+        }
+    }
+
+    /// This placement with what the scheduler holds for the app now.
+    /// `unreachable` is the nodes gossip calls suspect or dead, with since
+    /// when: replicas the scheduler keeps there because it can't move them
+    /// make the app unknown, not short (#2867).
+    pub fn with_scheduler(
+        mut self,
+        app: &DesiredAppEvidence,
+        unreachable: &BTreeMap<String, Option<u64>>,
+    ) -> Self {
+        self.wanted = Some(app.desired_replicas);
+        self.placed = Some(app.scheduled_replicas);
+        self.nodes = app.placements.clone();
+        self.unseen = unseen_replicas(&app.placements, unreachable);
+        let unseen_count = self
+            .unseen
+            .iter()
+            .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+        let reachable = app.scheduled_replicas.saturating_sub(unseen_count);
+        let reason_word = |short: &crate::meat::types::Unschedulable| {
+            serde_json::to_value(short.reason)
+                .ok()
+                .and_then(|reason| reason.as_str().map(str::to_string))
+        };
+        if unseen_cover_shortfall(app.desired_replicas, reachable, &self.unseen) {
+            self.unknown = Some(describe_unknown(&self.unseen, app.unschedulable.as_ref()));
+            self.cannot_move_reason = app.unschedulable.as_ref().and_then(reason_word);
+            return self;
+        }
+        self.unplaced_reason = match (&app.unschedulable, &app.blocked) {
+            (Some(short), _) => reason_word(short),
+            (None, Some(quota)) => Some(format!("quota: {quota}")),
+            (None, None) => None,
+        };
+        self
+    }
 }
 
 /// An event shortly before a decision.
@@ -237,8 +408,10 @@ pub struct RuleData {
     /// The evidence it records.
     pub evidence: Vec<EvidenceKey>,
     /// Where it's decided, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_in: Option<SourceSite>,
     /// The manual section that covers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualPointer>,
 }
 
@@ -369,6 +542,12 @@ pub fn decisions(
         .collect();
     let sources: Vec<SourceState> = merged.sources;
     let not_found = found.is_empty().then(|| not_found(question, &sources));
+    let placement = match question {
+        Question::AppPlacement { app, namespace } => {
+            Some(AppPlacement::from_records(app, namespace, &entries))
+        }
+        _ => None,
+    };
     let mut next = Vec::new();
     if let Some(newest) = found.first() {
         next.push(NextStep {
@@ -405,11 +584,94 @@ pub fn decisions(
             decisions: found,
             sources,
             not_found,
+            placement,
             ..ExplainData::default()
         },
         next,
         warnings: Vec::new(),
     }
+}
+
+/// `question` with an instance-shaped name read as the app it names: `web-2`
+/// is an instance of `web` unless the scheduler (`apps`) holds an app
+/// called `web-2` and none called `web`.
+pub fn resolve(question: Question, apps: &[DesiredAppEvidence]) -> Question {
+    let instance = match question {
+        Question::Placement(instance) => instance,
+        other => return other,
+    };
+    let whole = instance
+        .id
+        .split_once("__")
+        .map_or("", |(_, name)| name)
+        .to_string();
+    let namespace = instance.namespace.as_str();
+    if find_app(apps, &whole, namespace).is_some()
+        && find_app(apps, &instance.app, namespace).is_none()
+    {
+        return Question::AppPlacement {
+            app: whole,
+            namespace: instance.namespace,
+        };
+    }
+    Question::Placement(instance)
+}
+
+/// Answer a placement question, already [`resolve`]d, with what the
+/// scheduler holds now (`apps`, `GET /v1/diagnostics/apps`) beside the
+/// records.
+///
+/// An app the scheduler doesn't hold and no record names is `not_found`;
+/// when the scheduler couldn't be read, the answer comes from the records
+/// alone, with a warning.
+pub fn placement(
+    question: &Question,
+    apps: Result<&[DesiredAppEvidence], &crate::relish::RelishError>,
+    unreachable: &BTreeMap<String, Option<u64>>,
+    inputs: timeline::Inputs,
+    bundle: Option<&Bundle>,
+) -> Result<Answer<ExplainData>, AgentError> {
+    let mut answer = decisions(question, inputs, bundle);
+    let Question::AppPlacement { app, namespace } = question else {
+        return Ok(answer);
+    };
+    match apps {
+        Err(error) => answer.warnings.push(format!(
+            "/data/placement: the scheduler's view couldn't be read ({error}), so `wanted`, \
+             `placed` and `nodes` are unknown and the replicas come from the records alone"
+        )),
+        Ok(apps) => match find_app(apps, app, namespace) {
+            Some(now) => {
+                answer.data.placement = answer
+                    .data
+                    .placement
+                    .take()
+                    .map(|placement| placement.with_scheduler(now, unreachable));
+            }
+            None if answer.data.decisions.is_empty() => {
+                return Err(AgentError::new(
+                    ErrorCode::NotFound,
+                    format!("no app {app:?} in namespace {namespace:?}"),
+                )
+                .with_hint("relish agent context lists the apps; pass --namespace for another"));
+            }
+            None => answer.warnings.push(format!(
+                "/data/placement: the scheduler holds no app {app:?} in {namespace:?} now; \
+                 the decisions are from before it went"
+            )),
+        },
+    }
+    Ok(answer)
+}
+
+/// The app called `app` in `namespace` among `apps`.
+fn find_app<'a>(
+    apps: &'a [DesiredAppEvidence],
+    app: &str,
+    namespace: &str,
+) -> Option<&'a DesiredAppEvidence> {
+    apps.iter()
+        .find(|held| held.app == app && held.namespace == namespace)
 }
 
 /// Why there's no answer: what was read, and how far back it reaches.
@@ -502,6 +764,17 @@ pub async fn run(args: &ExplainArgs, max_bytes: usize, rerun: &str) -> Rendered 
             );
         }
     };
+    let client = BunClient::local().await;
+    // An instance name can be an app's, so both placement questions read
+    // the scheduler's view.
+    let apps = match &question {
+        Question::Placement(_) | Question::AppPlacement { .. } => Some(client.desired_apps().await),
+        Question::Restart(_) | Question::Refusal { .. } => None,
+    };
+    let question = match &apps {
+        Some(Ok(apps)) => resolve(question, apps),
+        _ => question,
+    };
     let (app, namespace) = question.app();
     let scope = Scope {
         window: Window {
@@ -512,7 +785,7 @@ pub async fn run(args: &ExplainArgs, max_bytes: usize, rerun: &str) -> Rendered 
         namespace: Some(namespace),
         limit: usize::MAX,
     };
-    let inputs = timeline::collect(&BunClient::local().await, &scope).await;
+    let inputs = timeline::collect(&client, &scope).await;
     let inputs = timeline::Inputs {
         deploys: None,
         ..inputs
@@ -527,14 +800,39 @@ pub async fn run(args: &ExplainArgs, max_bytes: usize, rerun: &str) -> Rendered 
             rerun,
         );
     }
-    let (bundle, warnings) = load_bundle();
+    let (bundle, mut warnings) = load_bundle();
     let build = bundle
         .as_ref()
         .map_or_else(BuildInfo::current, Bundle::build_info);
+    // Which nodes are unreachable, so replicas the scheduler keeps on one
+    // read as unknown (#2867). Unread, nothing is: the answer is as before.
+    let unreachable = match &question {
+        Question::AppPlacement { .. } => match client.nodes().await {
+            Ok(nodes) => crate::bun::summary::unreachable_nodes(&nodes),
+            Err(error) => {
+                warnings.push(format!(
+                    "/data/placement: the nodes couldn't be read ({error}), so replicas on an \
+                     unreachable node aren't told apart"
+                ));
+                BTreeMap::new()
+            }
+        },
+        _ => BTreeMap::new(),
+    };
+    let answer = match &apps {
+        Some(apps) => placement(
+            &question,
+            apps.as_deref(),
+            &unreachable,
+            inputs,
+            bundle.as_ref(),
+        ),
+        None => Ok(decisions(&question, inputs, bundle.as_ref())),
+    };
     render_answer(
         CommandName::Explain,
         build,
-        Ok(decisions(&question, inputs, bundle.as_ref())),
+        answer,
         &warnings,
         max_bytes,
         rerun,
@@ -719,7 +1017,7 @@ mod tests {
         // The decision already names the rule: the code is for checking it.
         let code = answer.next.last().unwrap();
         assert!(code.run.starts_with("relish agent source show"));
-        assert!(code.why.starts_with("optional"), "{}", code.why);
+        assert!(code.why.starts_with("only if you suspect"), "{}", code.why);
     }
 
     #[test]
@@ -758,7 +1056,7 @@ mod tests {
             .with("kept", 2)
             .with(
                 "default__web-1",
-                "node-2: 0 of its replicas there, score 72 (bin-pack 60, labels 100, image 0, \
+                "node-2: 0 of its replicas there, score 72 (fit 60, labels 100, image 0, \
                  uptime 100); 3 nodes passed the filter; runner-up node-3 (1 of its replicas \
                  there, score 70)",
             );
@@ -853,6 +1151,259 @@ mod tests {
         );
     }
 
+    /// What the scheduler holds for `app` in `default`.
+    fn held(app: &str, wanted: u32, placed: u32) -> DesiredAppEvidence {
+        DesiredAppEvidence {
+            owner: None,
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: wanted,
+            scheduled_replicas: placed,
+            placements: (placed > 0)
+                .then(|| ("node-1".to_string(), placed))
+                .into_iter()
+                .collect(),
+            service_port: None,
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
+                placed,
+                wanted,
+                reason: crate::meat::types::UnplacedReason::NoRoom,
+            }),
+            rollout_failed: None,
+            volume_homes: Vec::new(),
+            cpu_autoscale: None,
+        }
+    }
+
+    /// The leader's records for `reports`: one replica placed on node-1,
+    /// then the other two found no room.
+    fn reports_records() -> Vec<ClusterEvent> {
+        let placed = crate::bun::decisions::Decision::new("placement.scored")
+            .with("wanted", 3)
+            .with("kept", 0)
+            .with(
+                "default__reports-0",
+                "node-1: 0 of its replicas there, score 61 (fit 40, labels 100, image 0, \
+                 uptime 100); 1 nodes passed the filter; no runner-up",
+            );
+        let short = crate::bun::decisions::Decision::new("placement.short")
+            .with("reason", "no_room")
+            .with("placed", 1)
+            .with("wanted", 3);
+        let mut events = vec![
+            event(
+                1,
+                NOW - 60,
+                EventKind::Placement,
+                "placed default/reports: default__reports-0 on node-1",
+                placed.into_details(),
+            ),
+            event(
+                2,
+                NOW - 59,
+                EventKind::Placement,
+                "default/reports is short: placed 1 of 3 replicas: no node has room",
+                short.into_details(),
+            ),
+        ];
+        for event in &mut events {
+            event.app = Some("reports".to_string());
+            event.node = Some("node-leader".to_string());
+        }
+        events
+    }
+
+    #[test]
+    fn placement_takes_an_instance_or_an_app() {
+        assert_eq!(
+            Question::placement("web-0", "default").unwrap(),
+            Question::Placement(Instance::parse("web-0", "default").unwrap())
+        );
+        assert_eq!(
+            Question::placement("reports", "shop").unwrap(),
+            Question::AppPlacement {
+                app: "reports".to_string(),
+                namespace: "shop".to_string()
+            }
+        );
+        for bad in ["default__reports", "Not An App!"] {
+            let error = Question::placement(bad, "default").unwrap_err();
+            assert_eq!(error.code, ErrorCode::Usage, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_app_placement_answers_for_every_replica_with_the_shortfall() {
+        let question = Question::placement("reports", "default").unwrap();
+        let scheduler = [held("reports", 3, 1)];
+        let answer = placement(
+            &resolve(question, &scheduler),
+            Ok(&scheduler[..]),
+            &BTreeMap::new(),
+            inputs(reports_records(), Vec::new()),
+            None,
+        )
+        .unwrap();
+        let data = &answer.data;
+        let rules: Vec<&str> = data.decisions.iter().map(|d| d.rule.as_str()).collect();
+        assert_eq!(rules, ["placement.short", "placement.scored"]);
+        assert_eq!(data.decisions[0].evidence["reason"], "no_room");
+        let placement = data.placement.as_ref().unwrap();
+        assert_eq!(placement.wanted, Some(3));
+        assert_eq!(placement.placed, Some(1));
+        assert_eq!(placement.nodes["node-1"], 1);
+        assert_eq!(placement.unplaced_reason.as_deref(), Some("no_room"));
+        assert_eq!(
+            placement.replicas,
+            [ReplicaPlacement {
+                instance: "default__reports-0".to_string(),
+                node: "node-1".to_string(),
+                rule: "placement.scored".to_string(),
+                timestamp: NOW - 60,
+            }]
+        );
+        assert!(answer.warnings.is_empty(), "{:?}", answer.warnings);
+        let value = render(answer);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["data"]["placement"]["unplaced_reason"], "no_room");
+    }
+
+    /// #2867: an app pinned to a node gossip calls dead is unknown there,
+    /// as `relish apps` says, not short: the scheduler keeps its replica
+    /// on the node because no other node has its labels, and that's the
+    /// detail. Short beyond what the node holds, it still has a reason.
+    #[test]
+    fn an_app_placement_on_an_unreachable_node_is_unknown_not_short() {
+        let question = Question::placement("ledger", "default").unwrap();
+        let mut ledger = held("ledger", 1, 1);
+        ledger.placements = BTreeMap::from([("node-3".to_string(), 1)]);
+        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        let unreachable = BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+        let scheduler = [ledger.clone()];
+        let answer = placement(
+            &resolve(question.clone(), &scheduler),
+            Ok(&scheduler[..]),
+            &unreachable,
+            inputs(Vec::new(), Vec::new()),
+            None,
+        )
+        .unwrap();
+        let placement_now = answer.data.placement.as_ref().unwrap();
+        assert_eq!(placement_now.unplaced_reason, None);
+        assert_eq!(
+            placement_now.unknown.as_deref(),
+            Some(
+                "1 replica on node-3, state unknown since 2027-01-15T08:00:00Z (node \
+                 unreachable); can't move it elsewhere: no ready node has its required labels"
+            )
+        );
+        assert_eq!(
+            placement_now.cannot_move_reason.as_deref(),
+            Some("no_label_match")
+        );
+        let value = render(answer);
+        assert_eq!(value["data"]["placement"]["unseen"][0]["node"], "node-3");
+        assert!(value["data"]["placement"]["unplaced_reason"].is_null());
+
+        ledger.desired_replicas = 2;
+        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 2,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        let scheduler = [ledger];
+        let answer = placement(
+            &resolve(question, &scheduler),
+            Ok(&scheduler[..]),
+            &unreachable,
+            inputs(Vec::new(), Vec::new()),
+            None,
+        )
+        .unwrap();
+        let short = answer.data.placement.unwrap();
+        assert_eq!(short.unplaced_reason.as_deref(), Some("no_label_match"));
+        assert_eq!(short.unknown, None);
+        assert_eq!(short.unseen.len(), 1, "the node is still named");
+    }
+
+    #[test]
+    fn an_instance_answer_has_no_app_placement() {
+        let question = Question::placement("reports-0", "default").unwrap();
+        let scheduler = [held("reports", 3, 1)];
+        let answer = placement(
+            &resolve(question, &scheduler),
+            Ok(&scheduler[..]),
+            &BTreeMap::new(),
+            inputs(reports_records(), Vec::new()),
+            None,
+        )
+        .unwrap();
+        assert!(answer.data.placement.is_none());
+        assert!(render(answer)["data"].get("placement").is_none());
+    }
+
+    #[test]
+    fn an_app_whose_name_ends_in_a_number_is_asked_about_as_an_app() {
+        let question = Question::placement("worker-2", "default").unwrap();
+        assert!(matches!(question, Question::Placement(_)));
+        let scheduler = [held("worker-2", 2, 2)];
+        let answer = placement(
+            &resolve(question, &scheduler),
+            Ok(&scheduler[..]),
+            &BTreeMap::new(),
+            inputs(Vec::new(), Vec::new()),
+            None,
+        )
+        .unwrap();
+        let placement = answer.data.placement.unwrap();
+        assert_eq!(placement.wanted, Some(2));
+        assert_eq!(placement.unplaced_reason, None);
+    }
+
+    #[test]
+    fn an_unknown_app_is_not_found() {
+        let question = Question::placement("nosuch", "default").unwrap();
+        let scheduler = [held("reports", 3, 1)];
+        let error = placement(
+            &question,
+            Ok(&scheduler[..]),
+            &BTreeMap::new(),
+            inputs(Vec::new(), Vec::new()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(error.message.contains("nosuch"), "{}", error.message);
+    }
+
+    #[test]
+    fn without_the_scheduler_an_app_placement_comes_from_the_records() {
+        let question = Question::placement("reports", "default").unwrap();
+        let unread = RelishError::RequestTimeout;
+        let answer = placement(
+            &question,
+            Err(&unread),
+            &BTreeMap::new(),
+            inputs(reports_records(), Vec::new()),
+            None,
+        )
+        .unwrap();
+        let placement = answer.data.placement.as_ref().unwrap();
+        assert_eq!(placement.wanted, None);
+        assert_eq!(placement.replicas.len(), 1);
+        assert!(
+            answer.warnings[0].starts_with("/data/placement: the scheduler's view"),
+            "{:?}",
+            answer.warnings
+        );
+    }
+
     // The next tests read the real source bundle: they keep the catalogue,
     // the code that records each rule and the manual in step.
 
@@ -884,9 +1435,14 @@ mod tests {
             }
             for line in production_lines(text) {
                 for literal in line.split('"').skip(1).step_by(2) {
-                    let rule_like = ["placement.", "restart.", "deploy.refused."]
-                        .iter()
-                        .any(|prefix| literal.starts_with(prefix))
+                    // `health.` is also how config fields are named
+                    // (`health.path`), so only the node's code counts.
+                    let health_rule =
+                        literal.starts_with("health.") && path.starts_with("src/bun/");
+                    let rule_like = (health_rule
+                        || ["placement.", "restart.", "deploy.refused."]
+                            .iter()
+                            .any(|prefix| literal.starts_with(prefix)))
                         && literal
                             .chars()
                             .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_');

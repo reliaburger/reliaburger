@@ -1,0 +1,36 @@
+# web v2 as the deployer ci-deploy shipped it: web-v2-crashes.yaml with a
+# change-cause naming who deployed it, the Kubernetes convention `kubectl
+# rollout history` shows. On Reliaburger the cluster records who applied it
+# (what-changed).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+  labels: {app: web}
+  annotations:
+    kubernetes.io/change-cause: "ci-deploy: deploy web v2"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+        - name: web
+          image: "@IMAGE@"
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              echo "web v2: starting"
+              sleep 5
+              echo "web v2: fatal: DATABASE_URL is not set" >&2
+              exit 1
+          ports:
+            - containerPort: 8080
+          env:
+            - {name: VERSION, value: v2}

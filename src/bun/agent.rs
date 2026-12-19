@@ -74,7 +74,6 @@ use crate::reporting::worker::CollectSnapshotRequest;
 
 use super::BunError;
 use super::loop_meter::LoopBranch;
-use super::probe::probe_health;
 use super::supervisor::{WorkloadInstance, WorkloadSupervisor};
 
 // The loop's work, one concern per file. Each child module adds methods
@@ -105,6 +104,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod port_forward;
 mod producer_release;
 mod records;
 mod resource_faults;
@@ -123,7 +123,9 @@ mod trace;
 mod volumes;
 
 use app_stop::{PendingStops, StopPurpose};
-pub use commands::{AgentCommand, ApplyEvent, FaultClearance, LogExecutionSelection};
+pub use commands::{
+    AgentCommand, ApplyEvent, AttachedSession, FaultClearance, LogExecutionSelection,
+};
 pub use consumer::ConsumerUpdate;
 use deploy_ops::{DeployOp, DeployOps, PreparedInstance, RollingInstance};
 use deploy_worker::DeployWorker;
@@ -145,8 +147,33 @@ use trace::MAX_CONCURRENT_TRACES;
 use trace::backend_addresses;
 
 /// Maximum time an init container may run before the deploy fails. Bounds the
-/// init wait so a hung init can't wedge the agent event loop indefinitely.
-const INIT_TIMEOUT_SECS: u64 = 300;
+/// init wait so a hung init can't hold its deploy indefinitely.
+const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long an init container's state reads may go unanswered in a row
+/// (`StateUnavailable`) before it counts as lost and the deploy fails
+/// (#2293). A disk stall has held a process owner for 27 s (#1902); this is
+/// twice that, with room to spare, as for a batch attempt's exit polls.
+const INIT_READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a deploy waits on each of its init containers.
+#[derive(Debug, Clone, Copy)]
+pub struct InitWait {
+    /// The most an init container may run before the deploy fails.
+    pub timeout: std::time::Duration,
+    /// How long its state reads may go unanswered in a row before it
+    /// counts as lost, within `timeout`.
+    pub patience: std::time::Duration,
+}
+
+impl Default for InitWait {
+    fn default() -> Self {
+        Self {
+            timeout: INIT_TIMEOUT,
+            patience: INIT_READ_PATIENCE,
+        }
+    }
+}
 
 /// Most bytes of an init container's captured stderr carried into its failure.
 /// Runc prints why it refused to start (an occupied cgroup, a missing binary)
@@ -154,7 +181,7 @@ const INIT_TIMEOUT_SECS: u64 = 300;
 const INIT_FAILURE_STDERR_BYTES: u64 = 400;
 
 /// How many event-loop ticks (~1s each) between attempts to provision an
-/// identity for a running instance that has none — frequent enough to heal
+/// identity for a started instance that has none — frequent enough to heal
 /// promptly, infrequent enough not to hammer an unreachable council.
 const IDENTITY_RETRY_TICKS: u32 = 30;
 
@@ -230,6 +257,36 @@ const PENDING_RESTART_TICK_BUDGET: std::time::Duration = std::time::Duration::fr
 /// Callers that wait for a stop or retirement size their deadline from this.
 pub fn stop_completion_bound(confirmation_timeout: std::time::Duration) -> std::time::Duration {
     std::time::Duration::from_secs(STOP_GRACE_SECS) * 2 + confirmation_timeout * 3
+}
+
+/// How much longer than [`stop_completion_bound`] retiring one of `spec`'s
+/// instances may take (#1309): the whole `pre_stop` bound, the part of
+/// `stop_grace` beyond the node's own grace, and a stop of each sidecar,
+/// which follow the app one at a time. A `stop_grace` shorter than the
+/// node's adds nothing: the bound never shrinks below the node's.
+pub fn app_stop_allowance(
+    spec: &crate::config::app::AppSpec,
+    confirmation_timeout: std::time::Duration,
+) -> std::time::Duration {
+    let node_grace = std::time::Duration::from_secs(STOP_GRACE_SECS);
+    let policy = crate::grill::stop::StopPolicy::from_app(spec);
+    let pre_stop = policy
+        .as_ref()
+        .and_then(|policy| policy.pre_stop.as_ref())
+        .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+    let longer_grace = policy
+        .as_ref()
+        .and_then(|policy| policy.grace)
+        .map_or(std::time::Duration::ZERO, |grace| {
+            grace.saturating_sub(node_grace)
+        });
+    // A sidecar's stop: its state check, the signal and grace, then the
+    // force-kill and its exit check, each within one confirmation.
+    let sidecar = node_grace.saturating_add(confirmation_timeout.saturating_mul(4));
+    let sidecars = u32::try_from(spec.sidecar.len()).unwrap_or(u32::MAX);
+    pre_stop
+        .saturating_add(longer_grace)
+        .saturating_add(sidecar.saturating_mul(sidecars))
 }
 
 /// The longest Bun's own shutdown spends stopping its instances: the
@@ -904,6 +961,14 @@ pub struct BunAgent<G: Grill> {
     /// (empty set) still gets the firewall; comparing the set (not a count)
     /// catches node swaps (M18).
     last_firewall_inputs: Option<crate::firewall::rules::PerimeterInputs>,
+    /// The cluster's declared failover addresses, as the holder loop last
+    /// heard them from the leader (#2109). The perimeter lets them answer
+    /// on the ingress ports only.
+    failover_addresses:
+        Option<tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>>,
+    /// The failover address holder loop's handle (#2109): an upgrade whose
+    /// exec fails lets the node hold addresses again.
+    address_handover: Option<crate::bun::addresses::HandoverHandle>,
     /// Addresses let through the perimeter for a while to enrol (G2).
     join_windows: crate::firewall::rules::JoinWindows,
     /// Deploy history (shared with API for query access).
@@ -955,6 +1020,9 @@ pub struct BunAgent<G: Grill> {
     /// Brioche UI can display environment variables with encrypted values
     /// masked as `[encrypted]`.
     deployed_specs: std::collections::HashMap<(String, String), AppSpec>,
+    /// Orders the on-disk copies of `deployed_specs` a restarted Bun adopts
+    /// from (#2802).
+    app_spec_writes: records::AppSpecWrites,
     /// Apps whose last admission here failed because the execution budget
     /// had no room (job leases may hold it), keyed by (app_name, namespace),
     /// with the replica ordinals the admission tried to start. Every state
@@ -1013,9 +1081,12 @@ pub struct BunAgent<G: Grill> {
     /// Set while an upgrade is staged/executing: new deploys are refused,
     /// running workloads are untouched.
     draining: Arc<std::sync::atomic::AtomicBool>,
-    /// Ticks since the last attempt to provision identities for running
+    /// Ticks since the last attempt to provision identities for started
     /// instances that have none (see `IDENTITY_RETRY_TICKS`).
     identity_retry_ticks: u32,
+    /// When each instance whose `ca.pem` the council no longer gives may be
+    /// renewed for it (#2758).
+    bundle_renewals: identity::BundleRenewals,
     /// Sender cloned into each spawned deploy task so it can ask the loop to
     /// perform its authoritative `&mut self` steps (DEP4/codex-M3).
     deploy_ops_tx: mpsc::Sender<DeployOp>,
@@ -1038,6 +1109,9 @@ pub struct BunAgent<G: Grill> {
     /// How long an ordinary stop waits after SIGTERM before SIGKILL.
     /// `STOP_GRACE_SECS` unless a test shortens it with `set_stop_grace`.
     stop_grace: std::time::Duration,
+    /// How long a deploy waits on each init container, and on its runtime
+    /// to answer about one. [`InitWait::default`] unless a test shortens it.
+    init_wait: InitWait,
     /// How long node shutdown may spend stopping instances gracefully:
     /// `SHUTDOWN_STOP_BUDGET` unless a test shortens it.
     shutdown_budget: std::time::Duration,
@@ -1089,6 +1163,9 @@ pub struct BunAgent<G: Grill> {
     /// Retirement's reads of a network reference, likewise (#387).
     network_reference_reads:
         off_loop_work::OffLoopWork<Option<crate::grill::runc_intent::NetworkReference>>,
+    /// This node's `[ingress] max_request_body_bytes`, when its ingress is
+    /// enabled: the most any route's `max_request_body` gets here (#1215).
+    ingress_body_cap: Option<u64>,
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
@@ -1240,6 +1317,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 ..Default::default()
             },
             last_firewall_inputs: None,
+            failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1255,6 +1334,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
+            app_spec_writes: records::AppSpecWrites::default(),
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
@@ -1270,11 +1350,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             upgrade: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity_retry_ticks: 0,
+            bundle_renewals: identity::BundleRenewals::new(identity::BUNDLE_RENEWAL_SPREAD),
             deploy_ops_tx,
             deploy_ops_rx,
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1293,6 +1375,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             namespace_firewall_stale: false,
             off_loop_work: off_loop_work::OffLoopWork::default(),
             network_reference_reads: off_loop_work::OffLoopWork::default(),
+            ingress_body_cap: None,
             egress_resolving: None,
             adopted_apps: adopted_placements::AdoptedApps::new(),
         }
@@ -1415,6 +1498,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 ..Default::default()
             },
             last_firewall_inputs: None,
+            failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1430,6 +1515,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
+            app_spec_writes: records::AppSpecWrites::default(),
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
@@ -1445,11 +1531,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             upgrade: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             identity_retry_ticks: 0,
+            bundle_renewals: identity::BundleRenewals::new(identity::BUNDLE_RENEWAL_SPREAD),
             deploy_ops_tx,
             deploy_ops_rx,
             health_inflight: std::collections::HashSet::new(),
             drains: new_shared_drains(),
             stop_grace: std::time::Duration::from_secs(STOP_GRACE_SECS),
+            init_wait: InitWait::default(),
             shutdown_budget: SHUTDOWN_STOP_BUDGET,
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
@@ -1468,6 +1556,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             namespace_firewall_stale: false,
             off_loop_work: off_loop_work::OffLoopWork::default(),
             network_reference_reads: off_loop_work::OffLoopWork::default(),
+            ingress_body_cap: None,
             egress_resolving: None,
             adopted_apps: adopted_placements::AdoptedApps::new(),
         }
@@ -1687,11 +1776,36 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.last_firewall_inputs = None;
     }
 
+    /// Follow the cluster's failover addresses (#2109): the perimeter lets
+    /// each answer on `ingress_ports` and nothing else.
+    /// Give the agent the holder loop's handle, so an upgrade whose exec
+    /// fails can tell the loop the node isn't going after all (#2109).
+    pub fn set_address_handover(&mut self, handover: crate::bun::addresses::HandoverHandle) {
+        self.address_handover = Some(handover);
+    }
+
+    pub fn follow_failover_addresses(
+        &mut self,
+        addresses: tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>,
+        ingress_ports: Vec<u16>,
+    ) {
+        self.failover_addresses = Some(addresses);
+        self.perimeter_config.ingress_ports = ingress_ports;
+        self.last_firewall_inputs = None;
+    }
+
     /// Enable or disable the perimeter firewall. In-process multi-node tests
     /// run several agents on one host and must not spawn `nft` against the
     /// shared host firewall (`with_cluster` enables it by default on Linux).
     pub fn set_perimeter_enabled(&mut self, enabled: bool) {
         self.perimeter_config.enabled = enabled;
+    }
+
+    /// Set this node's `[ingress] max_request_body_bytes`. A route asking for
+    /// a larger `max_request_body` is then reported with a warning event
+    /// when the routing table is rebuilt; the proxy serves it with the cap.
+    pub fn set_ingress_body_cap(&mut self, cap: u64) {
+        self.ingress_body_cap = Some(cap);
     }
 
     /// Construct after startup retirement, sharing the agent's exact runtime.
@@ -1793,6 +1907,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// of waiting the full ten seconds.
     pub fn set_stop_grace(&mut self, grace: std::time::Duration) {
         self.stop_grace = grace;
+    }
+
+    /// Override how long a deploy waits on each init container and on the
+    /// runtime to answer about one. Production keeps [`InitWait::default`];
+    /// tests whose runtime never answers on purpose use a short patience.
+    pub fn set_init_wait(&mut self, wait: InitWait) {
+        self.init_wait = wait;
     }
 
     /// Override how long node shutdown may spend stopping instances
@@ -2103,7 +2224,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.reresolve_egress();
         self.sweep_kernel_networking().await;
-        self.check_identity_rotation();
+        let trust_bundle = self.workload_trust_bundle().await;
+        self.check_identity_rotation(trust_bundle.as_deref());
     }
 
     /// Receive a snapshot request from the cluster handle, or pend forever.

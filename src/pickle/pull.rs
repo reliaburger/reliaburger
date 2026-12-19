@@ -19,10 +19,126 @@ use super::types::{Digest, ManifestCatalog, PickleError};
 ///
 /// A compromised peer could otherwise stream an unbounded body and exhaust
 /// this node's memory. Real image layers are far smaller; a layer bigger
-/// than this is refused rather than buffered. The read is also wrapped in
-/// the caller's timeout, so a slow trickle can't hold the connection open
-/// forever either.
+/// than this is refused rather than buffered. [`PeerTransferLimits`] keeps
+/// a slow trickle from holding the connection open for ever either.
 const MAX_PEER_BLOB_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// How patient a peer blob pull is (#2773).
+///
+/// A pull has no whole-blob deadline: a big layer on a slow link or an
+/// eMMC-backed peer takes as long as it takes. It fails only when the peer
+/// goes quiet for `idle`, or when its average rate since the request falls
+/// below `min_bytes_per_second` once `floor_grace` has passed.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerTransferLimits {
+    /// Longest wait for the response headers or for the next chunk.
+    pub idle: Duration,
+    /// Slowest average rate a transfer may keep up; `0` turns the floor off.
+    pub min_bytes_per_second: u64,
+    /// Head start before the floor applies, for connection set-up and the
+    /// peer's first disk reads.
+    pub floor_grace: Duration,
+}
+
+impl Default for PeerTransferLimits {
+    /// Thirty seconds of silence fails a pull, as the old whole-blob
+    /// deadline did, but a transfer that keeps moving at 64 KiB/s or
+    /// better runs to the end. That is the floor upstream layer pulls use
+    /// too. It sits far below anything a working peer manages (a Wyse
+    /// node's eMMC sustains about 10 MB/s, a 10 Mbit/s link about
+    /// 1.2 MB/s), yet it bounds the worst case: the largest blob allowed,
+    /// 2 GiB, must arrive within about nine hours instead of never.
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(30),
+            min_bytes_per_second: 64 * 1024,
+            floor_grace: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Why a peer transfer gave up waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferStall {
+    Idle,
+    BelowFloor,
+}
+
+/// Tracks one peer transfer against its [`PeerTransferLimits`].
+struct TransferWatch {
+    limits: PeerTransferLimits,
+    started: tokio::time::Instant,
+    received: u64,
+}
+
+impl TransferWatch {
+    fn start(limits: PeerTransferLimits) -> Self {
+        Self {
+            limits,
+            started: tokio::time::Instant::now(),
+            received: 0,
+        }
+    }
+
+    /// The instant the next wait must end by, and which limit sets it:
+    /// `idle` from now, or the moment the bytes received so far fall below
+    /// the floor, whichever comes first.
+    fn deadline(&self) -> (tokio::time::Instant, TransferStall) {
+        let now = tokio::time::Instant::now();
+        let idle = now.checked_add(self.limits.idle).unwrap_or(now);
+        let Some(floor) = self.floor_deadline() else {
+            return (idle, TransferStall::Idle);
+        };
+        if floor < idle {
+            (floor, TransferStall::BelowFloor)
+        } else {
+            (idle, TransferStall::Idle)
+        }
+    }
+
+    /// When the average rate drops under the floor unless more bytes
+    /// arrive: `started + floor_grace + received / min_bytes_per_second`.
+    /// `None` when the floor is off or the instant is beyond the clock.
+    fn floor_deadline(&self) -> Option<tokio::time::Instant> {
+        let floor = u128::from(self.limits.min_bytes_per_second);
+        if floor == 0 {
+            return None;
+        }
+        let earned_nanos = u128::from(self.received) * 1_000_000_000 / floor;
+        let earned = Duration::from_nanos(u64::try_from(earned_nanos).ok()?);
+        self.started
+            .checked_add(self.limits.floor_grace)?
+            .checked_add(earned)
+    }
+
+    fn stall_error(&self, stall: TransferStall) -> PickleError {
+        let elapsed = self.started.elapsed();
+        match stall {
+            TransferStall::Idle => PickleError::ReplicationFailed(format!(
+                "peer blob timed out: no bytes for {:?} after {} bytes",
+                self.limits.idle, self.received
+            )),
+            TransferStall::BelowFloor => PickleError::ReplicationFailed(format!(
+                "peer blob fell below the throughput floor: {} bytes in {elapsed:.1?}, \
+                 under {} bytes/s",
+                self.received, self.limits.min_bytes_per_second
+            )),
+        }
+    }
+
+    /// Wait for `future` under the current deadline.
+    async fn wait<F: std::future::Future>(&self, future: F) -> Result<F::Output, PickleError> {
+        let (deadline, stall) = self.deadline();
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| self.stall_error(stall))
+    }
+
+    /// Count bytes that arrived.
+    fn record(&mut self, bytes: usize) {
+        self.received = self.received.saturating_add(bytes as u64);
+    }
+}
 
 impl super::api::PickleState {
     /// Pull a blob while retaining repository and temporary-file ownership through
@@ -33,9 +149,9 @@ impl super::api::PickleState {
         repository: &str,
         digest: &Digest,
         client: &reqwest::Client,
-        timeout: Duration,
+        limits: PeerTransferLimits,
     ) -> Result<(), PickleError> {
-        self.pull_peer_blob_with_access(peer, repository, digest, client, timeout, None)
+        self.pull_peer_blob_with_access(peer, repository, digest, client, limits, None)
             .await
     }
 
@@ -46,7 +162,7 @@ impl super::api::PickleState {
         repository: &str,
         digest: &Digest,
         client: &reqwest::Client,
-        timeout: Duration,
+        limits: PeerTransferLimits,
         admitted: Option<super::lease::RegistryWriteAccess>,
     ) -> Result<(), PickleError> {
         let state = self.clone();
@@ -77,22 +193,15 @@ impl super::api::PickleState {
             if cached {
                 return Ok(());
             }
-            let deadline = tokio::time::Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| {
-                    PickleError::ReplicationFailed("peer timeout overflows the clock".into())
-                })?;
+            let mut watch = TransferWatch::start(limits);
             let url = format!(
                 "{}/v2/{repository}/blobs/{}",
                 peer.base_url,
                 digest.as_str()
             );
-            let response = tokio::time::timeout_at(deadline, client.get(url).send())
-                .await
-                .map_err(|_| PickleError::ReplicationFailed("peer blob request timed out".into()))?
-                .map_err(|error| {
-                    PickleError::ReplicationFailed(format!("peer blob request failed: {error}"))
-                })?;
+            let response = watch.wait(client.get(url).send()).await?.map_err(|error| {
+                PickleError::ReplicationFailed(format!("peer blob request failed: {error}"))
+            })?;
             if !response.status().is_success() {
                 return Err(PickleError::BlobNotFound(digest));
             }
@@ -120,15 +229,11 @@ impl super::api::PickleState {
                     })?;
                 let mut stream = response.bytes_stream();
                 let mut size = 0u64;
-                while let Some(chunk) = tokio::time::timeout_at(deadline, stream.next())
-                    .await
-                    .map_err(|_| {
-                        PickleError::ReplicationFailed("peer blob body timed out".into())
-                    })?
-                {
+                while let Some(chunk) = watch.wait(stream.next()).await? {
                     let chunk = chunk.map_err(|error| {
                         PickleError::ReplicationFailed(format!("peer blob body failed: {error}"))
                     })?;
+                    watch.record(chunk.len());
                     size = size
                         .checked_add(chunk.len() as u64)
                         .filter(|size| *size <= MAX_PEER_BLOB_BYTES as u64)
@@ -192,7 +297,7 @@ pub async fn pull_layer_from_peer(
     digest: &Digest,
     store: &BlobStore,
     client: &reqwest::Client,
-    timeout: Duration,
+    limits: PeerTransferLimits,
 ) -> Result<(), PickleError> {
     // Trust a cached blob only after re-verifying its digest (REG5). A
     // blob truncated by a crash mid-write, or corrupted on disk, must not
@@ -211,18 +316,17 @@ pub async fn pull_layer_from_peer(
         digest.as_str()
     );
 
-    let resp = tokio::time::timeout(timeout, client.get(&url).send())
-        .await
-        .map_err(|_| {
-            PickleError::ReplicationFailed(format!("timeout pulling from peer {}", peer.node_id))
-        })?
+    let mut watch = TransferWatch::start(limits);
+    let resp = watch
+        .wait(client.get(&url).send())
+        .await?
         .map_err(|e| PickleError::ReplicationFailed(format!("peer {}: {e}", peer.node_id)))?;
 
     if !resp.status().is_success() {
         return Err(PickleError::BlobNotFound(digest.clone()));
     }
 
-    // Bound the peer body (REG6): stream chunks under the timeout, refusing
+    // Bound the peer body (REG6): stream chunks under the transfer limits, refusing
     // anything past the hard cap so a hostile peer can't exhaust memory or
     // hold the connection open with a slow trickle. If the peer advertised
     // a Content-Length larger than the cap, reject before reading a byte.
@@ -245,17 +349,18 @@ pub async fn pull_layer_from_peer(
         PickleError::ReplicationFailed(format!("peer {}: staging upload: {e}", peer.node_id))
     })?;
 
-    let streamed = tokio::time::timeout(timeout, async {
+    let streamed = async {
         let mut stream = resp.bytes_stream();
         let mut hasher = Sha256::new();
         let mut total: usize = 0;
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = watch.wait(stream.next()).await? {
             let chunk = chunk.map_err(|e| {
                 PickleError::ReplicationFailed(format!(
                     "reading blob from peer {}: {e}",
                     peer.node_id
                 ))
             })?;
+            watch.record(chunk.len());
             total = total.saturating_add(chunk.len());
             if total > MAX_PEER_BLOB_BYTES {
                 return Err(PickleError::ReplicationFailed(format!(
@@ -282,14 +387,11 @@ pub async fn pull_layer_from_peer(
             });
         }
         Ok(())
-    })
-    .await
-    .map_err(|_| {
-        PickleError::ReplicationFailed(format!("timeout reading blob from peer {}", peer.node_id))
-    });
+    }
+    .await;
 
-    // Flatten the timeout and inner results; on any failure drop the temp.
-    match streamed.and_then(|inner| inner) {
+    // On any failure, a stall included, drop the temp.
+    match streamed {
         Ok(()) => {}
         Err(e) => {
             store.cancel_upload(&upload_id).await.map_err(|cleanup| {
@@ -315,7 +417,7 @@ pub async fn pull_manifest_layers(
     available_peers: &[Peer],
     store: &BlobStore,
     client: &reqwest::Client,
-    timeout: Duration,
+    limits: PeerTransferLimits,
 ) -> Result<(), PickleError> {
     for digest in digests {
         if store.has_blob(digest) {
@@ -327,7 +429,7 @@ pub async fn pull_manifest_layers(
 
         match peer {
             Some(p) => {
-                pull_layer_from_peer(p, repository, digest, store, client, timeout).await?;
+                pull_layer_from_peer(p, repository, digest, store, client, limits).await?;
             }
             None => {
                 return Err(PickleError::ReplicationFailed(format!(
@@ -628,7 +730,7 @@ mod tests {
             &digest,
             &store,
             &client,
-            Duration::from_secs(10),
+            PeerTransferLimits::default(),
         )
         .await
         .expect("valid blob should pull and commit");
@@ -665,7 +767,7 @@ mod tests {
             &requested,
             &store,
             &client,
-            Duration::from_secs(10),
+            PeerTransferLimits::default(),
         )
         .await
         .expect_err("a digest mismatch must be refused");

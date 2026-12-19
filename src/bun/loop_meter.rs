@@ -482,11 +482,32 @@ impl LoopTurnMeter {
             *worst = None;
         }
     }
+
+    /// How many turns of `branch` have finished, so a test can wait for the
+    /// loop to have taken some rather than for time to pass (#2801).
+    #[cfg(test)]
+    pub fn finished_turns(&self, branch: LoopBranch) -> u64 {
+        self.branches[branch.index()].counts().iter().sum()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_turns_counts_each_branch_apart() {
+        let meter = LoopTurnMeter::new();
+        assert_eq!(meter.finished_turns(LoopBranch::HealthTick), 0);
+        for _ in 0..2 {
+            meter.finish(meter.begin(LoopBranch::HealthTick, None));
+        }
+        let unfinished = meter.begin(LoopBranch::Command, Some("status"));
+        assert_eq!(meter.finished_turns(LoopBranch::HealthTick), 2);
+        assert_eq!(meter.finished_turns(LoopBranch::Command), 0);
+        meter.finish(unfinished);
+        assert_eq!(meter.finished_turns(LoopBranch::Command), 1);
+    }
 
     #[test]
     fn a_turn_stamps_the_watchdogs_heartbeat_while_it_runs() {

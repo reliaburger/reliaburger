@@ -39,8 +39,17 @@ pub struct InstanceStatus {
     pub app_name: String,
     /// Namespace.
     pub namespace: String,
-    /// Current lifecycle state.
+    /// Where the instance is (#634, decision 11): `starting`, `ready` or
+    /// `not-ready` for the three health phases (the runtime's `health-wait`,
+    /// `running` and `unhealthy`), and the runtime's own word for the rest:
+    /// `pending`, `preparing`, `initialising`, `starting`, `stopping`,
+    /// `stopped` or `failed`.
     pub state: String,
+    /// The runtime's own word for the state (`health-wait`, `running`,
+    /// `unhealthy`, ...), for debugging. `None` in an answer from a node
+    /// that doesn't report it, and for a job run's row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_state: Option<String>,
     /// Number of restarts.
     pub restart_count: u32,
     /// Allocated host port, if any.
@@ -90,6 +99,37 @@ pub struct InstanceStatus {
     /// from a node that doesn't report them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<SidecarStatus>,
+    /// Where the instance is in its health lifecycle (#634): `starting`,
+    /// `ready` or `not-ready`, how long against the phase's bound, the
+    /// check and why its last probe failed. `None` for an instance with no
+    /// health check, one in a state without a phase (`stopped`, say), and
+    /// in an answer from a node that doesn't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<crate::bun::health::InstanceHealth>,
+}
+
+impl InstanceStatus {
+    /// Whether the instance is ready: running and, if it has a health
+    /// check, passing it, so it takes traffic (#634).
+    pub fn is_ready(&self) -> bool {
+        self.state == crate::bun::health::HealthPhase::Ready.word()
+    }
+
+    /// Whether the instance's process is up, ready or not: what `relish
+    /// exec` can run in (#3001). A not-ready instance stays up, withdrawn
+    /// from traffic, so an operator can get in and fix it (#634).
+    /// `starting` is also the word for a process still being launched,
+    /// which the node then refuses; that window is brief.
+    pub fn has_live_process(&self) -> bool {
+        use crate::bun::health::HealthPhase;
+        [
+            HealthPhase::Starting,
+            HealthPhase::Ready,
+            HealthPhase::NotReady,
+        ]
+        .iter()
+        .any(|phase| self.state == phase.word())
+    }
 }
 
 /// One sidecar beside an instance, as `relish apps` lists it.
@@ -188,6 +228,11 @@ pub struct NodeStatus {
     pub is_leader: bool,
     /// Node labels (zone, region, etc.).
     pub labels: BTreeMap<String, String>,
+    /// When the answering node first saw this one stop being alive, Unix
+    /// milliseconds; `None` while it's alive, or when the answering node
+    /// doesn't know. What runs there is unknown since then (#2826).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_unix_ms: Option<u64>,
 }
 
 impl NodeStatus {
@@ -673,6 +718,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let name = m.node_id.to_string();
                 let (is_council, is_leader) = roles(&name, m.is_council, m.is_leader);
                 NodeStatus {
+                    unreachable_since_unix_ms: None,
                     node_id: name,
                     address: m.address.to_string(),
                     api_address: None,
@@ -728,6 +774,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// What the loop knows about every instance, for a status snapshot.
     pub(super) fn status_entries(&self) -> Vec<status_snapshot::StatusEntry> {
         use status_snapshot::{EvidenceSource, StatusEntry};
+        let now = Instant::now();
         let entries: Vec<_> = self
             .supervisor
             .list_instances()
@@ -751,7 +798,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         id: instance.id.0.clone(),
                         app_name: instance.app_name.clone(),
                         namespace: instance.namespace.clone(),
-                        state: instance.state.to_string(),
+                        state: crate::bun::health::state_word(instance.state),
+                        runtime_state: Some(instance.state.to_string()),
                         restart_count: instance.restart_count,
                         host_port: instance.host_port,
                         exit_code: None,
@@ -769,6 +817,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             &instance.id,
                             super::sidecars::SidecarPhase::of(instance.state),
                         ),
+                        health: instance.health_config.as_ref().and_then(|config| {
+                            crate::bun::health::instance_health(
+                                instance.state,
+                                &instance.health_counters,
+                                config,
+                                now,
+                            )
+                        }),
                     },
                     evidence,
                 }

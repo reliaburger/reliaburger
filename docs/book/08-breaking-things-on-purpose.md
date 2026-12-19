@@ -86,6 +86,60 @@ Each door leaves a mark in the audit log, too. A clear is someone's request, so 
 
 The registry is wrapped in `Arc<tokio::sync::Mutex<FaultRegistry>>` because the agent event loop and the expiry background task both need access. We use `tokio::sync::Mutex`, not `std::sync::Mutex`. In async code, a standard mutex can block the tokio runtime if the lock is held across an `.await` point. The tokio mutex yields instead.
 
+### When, and why?
+
+Picture an agent, or a person, coming to a cluster at three in the morning. Checkout is slow, and `relish fault list` shows a 200 ms delay on `checkout` with 47 minutes left. Is that tonight's game day, or something somebody forgot last Tuesday? For a long time the list couldn't say. It had the fault's id, type, target and remaining seconds, and the when and why lived only in the `fault.injected` event. The events ring keeps the last 1,024 events, and on a busy node a fault outlives its event within the hour.
+
+So the fault carries them itself. `FaultRule` already had `duration_ns` and the caller's `reason`; what it lacked was a start time anyone could read. `activated_at_ns` is the monotonic clock, which counts from boot (it has to, since the eBPF programs compare against `bpf_ktime_get_ns()`), and "41,023 seconds after boot" means nothing to a person. So `FaultRule::new` also reads the wall clock:
+
+```rust
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
+}
+```
+
+`SystemTime` is Rust's wall clock and `Instant` its monotonic one, and the type system keeps them apart: you can't subtract an `Instant` from a `SystemTime`. `duration_since` returns a `Result`, because a clock set before 1970 would make the answer negative, and a `Duration` can't be. We map that to zero. The monotonic clock still decides when the fault expires; the wall clock is only for showing.
+
+`FaultSummary`, what the list API returns, gains three fields:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub started_at_unix_secs: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub duration_secs: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reason: Option<String>,
+```
+
+`#[serde(default)]` lets a summary without them still deserialise (to `None`), and `skip_serializing_if` leaves them out of the JSON rather than writing `null`. The summary already had the target's `namespace`, so the table now shows it too. In `From<&FaultRule>`, `(rule.started_at_unix_secs > 0).then_some(rule.started_at_unix_secs)` turns the zero a broken clock gives into `None`: `bool::then_some(value)` is `Some(value)` when the bool is true and `None` otherwise.
+
+Does that need a compatibility bump? The registry is in memory, never on disk and never in Raft, and `FaultSummary` crosses the wire only as the JSON of the fault list and of a routed injection, which ignores fields it doesn't know. The one fault type in Raft, the node-fault reservation, holds a `FaultRequest`, and that already had its `reason`. So no.
+
+The reason gets a cap, 256 characters, because it now rides in every fault listing, in the audit record and, for a node fault, in the council's reservation. `check_fault_reason` counts with `reason.chars().count()`, not `reason.len()`: `len()` is the length in bytes of the UTF-8 encoding, so "é" is two, and a byte cap would give someone writing in Polish or Japanese a shorter limit than someone writing in English. The CLI checks it while parsing (`#[arg(long, value_parser = parse_reason)]`, so clap reports a long reason the way it reports a malformed number), the API checks it before routing anything, and `apply_fault_locally` checks it again for a fault a peer forwarded. A scenario step's description becomes its fault's reason, so a scenario with a longer description is refused before its first step runs.
+
+`a_fault_keeps_its_start_and_reason_after_the_events_ring_wraps` is the test the whole change exists for. It injects a fault, records 1,025 more events so the injection falls off the ring, checks that it has, and then reads the fault list and finds the start time, duration, reason and namespace still there.
+
+### The fault on the app it hurts
+
+A fault list that answers "when and why" is only useful to someone who thinks to read it. Back at three in the morning, the agent asked about slow checkout runs `relish wtf --app checkout`, because the scoped diagnosis of the slow app is where anyone looks first. And until 0.3.6 that diagnosis never mentioned a fault at all. `diagnose` ran `check_faults` only `if inputs.app.is_none()`, alongside the cluster-wide checks such as the council and the disks, so `--app` hid the one thing that explained the symptom (#2841). The unscoped `wtf` did report it, as a cluster-wide `active-faults` warning, "what you see may be a drill", and left the reader to connect fault 4 to the app it was slowing (#2842).
+
+The fix has two halves. First, `check_faults` moved out of the unscoped block and runs for every diagnosis, keeping, under `--app web`, the faults whose target or `--from` caller is `web` in `web`'s namespace. Scope only filters: a kill on an unrelated app stays out. Second, each app a fault acts on gets a finding of its own, `fault-on-app`, in one sentence a person can read aloud:
+
+```text
+calls from web to api are delayed 300 ms by fault 4, injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)
+```
+
+A delay from `web` to `api` lands on both apps, since the caller sees the slowness and the target is where it was injected. The caller isn't a field of the fault summary; it's part of the fault type Smoker prints, `delay 300ms from web`, so `collect.rs` reads it back with `rsplit_once(" from ")`, and only for a `delay` or a `partition`, the two faults `--from` applies to. `council-partition from node-1,node-2` also has a "from", and its "source" is a list of nodes. Matching on the kind first keeps that out.
+
+Where the app also has a symptom finding, the fault becomes its `cause`, exactly the way a dead node became the cause of the apps it stranded in Chapter 19. A second pass, `relate_to_faults` in `src/relish/wtf/causes.rs`, runs after the checks. It only links what the fault could have done: a `kill` explains a crash loop, missing replicas or no backends; a `cpu` fault explains throttling; any fault explains an alert. A delay doesn't make an app unschedulable, so an unschedulable app keeps no cause, and a finding a dead node already explains keeps the node. The table of which fault explains what is a `match` on the fault's first word returning a `&'static [&'static str]`: a slice of string literals that lives for the whole program, so the function can hand it out without allocating.
+
+The reason stays out of those sentences. Whoever injected the fault wrote it, and a finding's title is something an agent reads as the cluster's own words. So the reason travels in the fault evidence and in `relish agent context`'s faults, wrapped as untrusted text with origin `fault_reason`, and the `relish status` line, which a person reads, quotes it.
+
+The tests are the issues' own: `a_scoped_diagnosis_keeps_the_faults_on_its_app_and_its_calls` injects a delay from `web` to `api` and a kill on `billing`, and checks `--app web` reports the first and not the second; `a_kill_on_api_is_the_cause_of_its_crash_loop` checks the crash loop names `fault-on-app` as its cause; `a_fault_names_no_cause_it_cant_explain` checks the delay leaves an unschedulable app alone.
+
 ## Process faults: the easy ones
 
 The simplest faults are process signals.
@@ -131,6 +185,8 @@ pub fn cpu_stress_quota(percentage: u8) -> String {
 ```
 
 The `.max(1)` is a deliberate floor: 100% would wedge the process entirely, and a process that can't run at all is a Kill, not a stress. Before we write the cap we *read* the current `cpu.max` and save it. That saved string is the reversal — clear or expire the fault and the original quota goes straight back.
+
+Notice what "stress" means here: the app gets *less* CPU, so its usage falls. For a long time the manual said the fault would "burn CPU in the cgroup" and `relish fault cpu --help` said it would "consume" it, which is what the dropped burn-loop design did, not what this one does. Someone testing an autoscaler reads that as a load generator, and gets the opposite: the autoscaler sees a throttled app using less and has no reason to scale up. The soak's autoscaling check ran into it (#2683). Both now say the fault caps the app's CPU, and `fault_cpu_help_says_it_caps_the_apps_cpu` keeps the help text from drifting back. To make an app busier, you have to make the app itself do more work.
 
 **Memory pressure** squeezes `memory.high`, the soft limit. The kernel forces a workload into reclaim (and, past its working set, allocation stalls) as it approaches `memory.high`, without the outright OOM kill a lowered `memory.max` would cause. We set it to a percentage of the hard `memory.max`, so 90% pressure leaves a 10% headroom band, and we save the previous soft limit to restore later. A cgroup with no hard limit can't be squeezed this way, so the fault is refused rather than pretending. There's no OOM variant: a kill genuinely isn't reversible, and a Kill fault is the honest way to test the OOM/restart path.
 
@@ -519,9 +575,9 @@ Forwarding moves a request; it never adds authority.
 
 Fault ids stay node-local, so a routed fault comes back tagged with the node
 that holds it, and `relish fault clear 3` looks the id up in the cluster-wide
-listing to find its owner. A request that spreads over several owners creates
-one fault per owner and returns them together, so nothing you started is
-invisible to you.
+listing to find its owner. A request that spreads over several owners puts a
+copy on each, but it's still one fault with one id; we'll see how in
+[One injection, one id](#one-injection-one-id).
 
 The quickstart turns all of this on. A laptop cluster writes
 `safety_class = "development"` with `inject_workload_faults` and
@@ -675,6 +731,180 @@ caller is compared. `source_proven` checks this cache as well, so a fault
 accepted on a pending attempt is refused if the follow-up finds no cgroup,
 exactly as for an app.
 
+### A team's own game day
+
+Picture a team with a token scoped to its `payments` namespace. It runs a game
+day, kills a few replicas, slows `ledger` down, and at the end wants to check
+it left nothing behind. `relish fault list` refused it. The cluster-wide list
+carries every tenant's faults and the node faults that belong to nobody, so it
+asked for an unscoped token. `relish fault clear` with no target refused it
+too, for the same reason: it reaches every namespace. The team could still
+clear one service at a time, if it remembered every service it had touched.
+That's exactly the "did we clean up?" question a chaos tool should make easy,
+and we'd made it impossible (#2844).
+
+The fix filters instead of refusing. The peers answer the node you asked with
+everything they hold, since that request carries the cluster's service token,
+and that node keeps only what your token may see before it answers. The rule
+is the one the node-local list already used, `fault_visible_to`: an unscoped
+caller sees everything, and a scoped one sees a workload fault only when
+`authorize_scoped` passes for its target app and namespace. A node fault has
+no namespace, so a scoped token never sees one.
+
+Network faults raised a question. A partition has two ends, the target and
+the `--from` source. Should a token scoped to the source see it? We said no:
+a fault belongs to its target. The source is always in the target's
+namespace, so for a namespace-scoped token the two ends agree anyway. They
+differ only for a token scoped to particular apps, and that token couldn't
+have injected or cleared a fault on someone else's target, because both
+check the target. Showing it would tell the token about an app outside its
+scope, which is the one thing a filter must never do.
+
+Clearing works the same way. With no service named, a scoped token's
+`DELETE /v1/fault` no longer means "everything". It means "everything I may
+touch", and `?namespace=NS` (that's `relish fault clear --namespace NS`)
+narrows it to one namespace. The API lists the node's faults, picks the ids
+the caller may reverse, and hands the agent exactly that list:
+
+```rust
+pub(super) fn fault_ids_in_clear_scope(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    faults: &[crate::smoker::types::FaultSummary],
+    namespace: Option<&str>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) -> Vec<crate::smoker::types::FaultId> {
+    faults
+        .iter()
+        .filter(|fault| {
+            let Some(fault_namespace) = fault.namespace.as_deref() else {
+                return false;
+            };
+            !fault.target_service.is_empty()
+                && namespace.is_none_or(|wanted| wanted == fault_namespace)
+                && crate::sesame::auth::authorize_scoped(/* ... */).is_ok()
+                && crate::sesame::auth::authorize_permission(/* ... */).is_ok()
+        })
+        .map(|fault| crate::smoker::types::FaultId(fault.id))
+        .collect()
+}
+```
+
+`let ... else` is a pattern match that has to succeed or leave the closure:
+if the fault has no namespace, it's a node fault, and the closure answers
+`false` before anything else runs. Go would write it as an `if` with an early
+`return`; Rust's version also binds `fault_namespace` for the rest of the
+block. Both checks are the ones a clear by id already makes, the token's
+scope and its `[permission]` block, so a scoped clear can't reach further
+than clearing each fault one at a time would.
+
+Why hand the agent ids, rather than teach it about scopes? The agent knows
+faults, not tokens. Keeping every authorisation decision in the API keeps
+the agent's new command, `ClearFaultsById`, as dumb as the registry method
+under it, which removes the listed workload faults and leaves any node
+fault in place even when its id is listed. A fault injected between the
+list and the clear survives, which is the right way round: it wasn't there
+when you asked.
+
+Each peer gets the clear with the caller's own credential and `local=true`,
+so it runs the same filter against its own faults and can't be talked into
+more. Every node that clears records `fault.cleared-in-scope` with the ids
+it removed and their count. An unscoped token with no namespace still takes
+the old road, clearing every workload fault and recording
+`fault.cleared-all-workload`, so an operator's habits don't change.
+
+The same filter answers an agent. `relish agent fault list`, and the
+`fault_list` tool `relish mcp` derives from it, ask for the cluster-wide
+list and get exactly what the token may see, so an agent with a read-only
+token scoped to `payments` can do the team's last check for it. It can't do
+the rest of the game day yet: an agent token never injects, and the grant
+that would let it is planned for 0.4.1 (#2845). Until then the manual's
+recipe (`chaos#letting-an-agent-run-a-game-day`) is a person's Deployer
+token scoped to the namespace and narrowed by a `[permission]` block to
+`fault`, `logs` and `metrics`, with a person approving each command the
+agent runs. Chapter 19 has the command.
+
+### One injection, one id
+
+The agent benchmark (#1679) found the next hole. Its "slow under load"
+scenario has Claude reproduce a slow checkout with
+`relish fault delay db 200ms`, find the bottleneck, then clean up. A delay
+on every caller lands on every node, and each node kept its own copy under
+its own local id. So `relish fault list` showed three faults with three ids,
+and the agent did the reasonable thing: it cleared the one it had been told
+about. The other two kept slowing `db` down on node 2 and node 3, and the
+benchmark marked the cleanup failed (#2876). One injection had become three
+things to remember, and nothing told you so.
+
+We could have made fault ids unique across the cluster. That means a
+counter everyone agrees on, which is the council's job, and a fault injected
+during a leader election would have to wait for one. Instead every copy
+after the first is stamped with the first copy's node and id:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InjectionId {
+    pub node: String,
+    pub id: u64,
+}
+```
+
+The node that routes the request applies the shares one after another.
+Once the first has an id, it knows the stamp, and it sends it with every
+later share as `?injection_node=node-1&injection_id=7` on the forwarded
+`POST /v1/fault`. The owner passes it to its agent, which records it on the
+rule. The first copy carries no stamp: it *is* the injection. Every fault
+therefore belongs to exactly one injection, its stamp or itself:
+
+```rust
+impl FaultSummary {
+    pub fn injection_on(&self, node: &str) -> InjectionId {
+        self.injection.clone().unwrap_or_else(|| InjectionId {
+            node: node.to_string(),
+            id: self.id,
+        })
+    }
+}
+```
+
+`unwrap_or_else` takes a closure rather than a value, so the fallback is only
+built when the stamp is missing. With `unwrap_or` the `InjectionId`, and its
+`String`, would be allocated every time and thrown away whenever there's a
+stamp. It's the same as Python's `d.get(k) or make()`, but without the
+eager evaluation.
+
+The rest follows from that key. `group_injections` folds a cluster-wide
+listing into one row per key, keeps the first copy's id and node, and fills
+in `nodes`. `relish fault list` prints that as a `NODES` column, `relish wtf`
+and `relish agent context` group their fault evidence the same way, and the
+`faults` line of `relish status` counts each injection once. A clear by id
+reads the fault's key before it's gone, clears its own copy, then asks every
+peer for `DELETE /v1/fault?injection_node=...&injection_id=...` under the
+caller's own credential. Each peer clears whatever it holds with that key,
+through the same scope filter as a scoped clear, so the fan-out can't reach
+further than the person asking. Clearing *any* copy clears all of them,
+which also covers the agent that held on to an id from the injection's
+`routed` list.
+
+None of this needs a compatibility bump. The stamp is a new optional field
+on the fault rule and its summary: the registry lives in memory, and both
+cross the wire only as JSON, which ignores fields it doesn't know and
+defaults the ones it doesn't get. The query parameters are new, and the
+node-fault reservation the council stores is unchanged. 0.3.6 bumps the
+versions for other reasons anyway, so a node that couldn't read them would
+be out of the cluster before it saw one.
+
+The same runs found a smaller paper cut (#2877). An agent ran
+`relish fault clear --namespace shop-staging --acknowledge`, and clap refused
+it: `--acknowledge` required `--node`, which required a fault id. Neither
+flag did anything a clear with no target needed. A reversal checks the role
+and the cluster's `[testing]` policy, but never asks for an
+acknowledgement, so the flag was ceremony. Now a clear takes one optional
+`--yes` (`--acknowledge` is the same flag, since agents reach for it), never
+prompts, and `--node` on its own narrows any clear to one node. The node you
+asked forwards it there as a local clear. And every clear says what it
+removed, `cleared 1 fault(s): fault 3 (delay 200ms on shop/db)`, node by
+node, plus a note when node faults were left behind and how to clear them.
+
 ### The pool that didn't notice
 
 With the partition landing on the right node, we ran the demo again. `relish
@@ -824,7 +1054,11 @@ reconcile asks again after programming what each failed caller is, as a
 drops a `Gone` caller, treats an `Attempt` without its namespace or `eth0` as
 `Pending`, and leaves an app instance's failures as they were. Here the text
 match on `tc`'s stderr is the only signal we have, but it's contained in one
-function, and only an attempt's failure can be softened by it.
+function, and only an attempt's failure can be softened by it. The 0.4.0
+gate's V02 soak found a second wording for the same race (#3002): when the
+attempt's veth goes while `tc` is talking to the kernel, `tc` says
+`RTNETLINK answers: No such device`, without naming a device. An attempt
+with that answer waits for the next tick too; an app instance still refuses.
 
 The first soak on the Mac Studio found the same race one step earlier
 (#1587). `run_in_instance_netns` checks that the namespace exists, then runs
@@ -2093,6 +2327,120 @@ image nginx:1.27, and this node's runtime is process`, and the instance shows
 scheduler keeps image apps off such nodes in the first place (see "Finding
 Friends").
 
+### The same report, for `relish exec`
+
+`relish exec` runs its command through the workload's owner too: the owner
+starts a helper, the helper's gate `exec`s the command, and the helper
+answers with the output and the exit code. Until 0.4.0 that answer threw the
+gate's report away. A missing command came back as the gate's own exit `1`,
+with `Error: No such file or directory (os error 2)` in the output, and
+nobody could tell it from a command that ran and exited `1` (#2830). An
+agent reading `relish exec -o json` got `ok: true`, which is wrong: the
+command never ran, so there's no answer of its own to report.
+
+The helper's durable record already held the `gate` field, so the fix is
+mostly plumbing. When the helper retires, it turns a failed gate into a
+`StartFailure`:
+
+```rust
+pub fn start_failure(&self) -> Option<super::StartFailure> {
+    match self {
+        GateReport::Failed {
+            errno: Some(errno), ..
+        } => Some(super::StartFailure::from_errno(*errno)),
+        GateReport::Failed {
+            errno: None,
+            reason,
+        } => Some(super::StartFailure {
+            errno: None,
+            reason: reason.clone(),
+        }),
+        GateReport::Closed | GateReport::Unanswered => None,
+    }
+}
+```
+
+The first arm's `..` ignores the fields it doesn't name, and `*errno`
+copies the `i32` out of the borrow: `self` is a reference, so the pattern
+binds references to its fields. `StartFailure::from_errno` takes its
+readable reason from `nix::errno::Errno::desc`, the same text `strerror`
+gives in C, so ENOENT reads "No such file or directory" without the
+`(os error 2)` that Rust's `io::Error` adds.
+
+The failure travels as an optional field. The one-shot answer,
+`ExecOutput`, gains `start_failure`, marked `#[serde(default,
+skip_serializing_if = "Option::is_none")]`: a command that ran serialises
+exactly as before, and a reader that's never heard of the field gets
+`None`. The streaming session's last message is a new `not_started`
+control message instead of `exit`, because a code there would be the
+gate's, not the command's.
+
+`relish` then does what a shell does. A command that isn't there exits
+`127` with `relish: command not found in the instance: nosuchcmd`; one
+that's there but can't be executed exits `126`; and under `-o json` either
+is `ok: false`, with `error.code` `command_not_found` for the first and
+`api` for the second (#2816). Chapter 19 says why a missing command got a
+code of its own rather than sharing `not_found` with a missing instance. The tests start a real owner and ask it to run
+`/nonexistent/program`, one-shot and streaming, and check for ENOENT, then a
+file without its execute bit, for EACCES. A runc instance isn't covered:
+its gate `exec`s `runc exec`, which is always there, and runc reports the
+missing command as its own exit code.
+
+### Sweeping up after a crash
+
+An owner directory holds more than `owner.json`. Every `relish exec` gets an
+`exec-*` directory with its helper's own record, lock and output. Every record
+write goes through `atomic_write_mode`, which writes a `.reliaburger-*`
+temporary and renames it over the old file. And a brand-new instance is staged
+in a `.preparing-*` directory beside the others, then renamed into place. On a
+good day each of these is gone a moment later. Pull the plug at the wrong
+instant and it isn't. Nothing removed an `exec-*` directory whose owner died
+before tidying it, a temporary that never got its rename, or a staging
+directory that was never published, so they piled up until the instance was
+forgotten ([#2363](https://github.com/reliaburger/reliaburger/issues/2363)).
+Inventory already skipped them, so nothing went wrong. It was just untidy.
+
+The hard part is knowing what's safe to delete, and the owner's state machine
+already answers that. Once a launch is `Retiring`, `Retired` or `Cancelled`,
+only the holder of its owner lock writes its record, and no new helper can
+start under it. So
+`process_owner::remove_leftovers` runs only on a finished launch, holding its
+owner lock, and goes through the directory:
+
+- Every `.reliaburger-*` file is a temporary nobody can still be writing, so it
+  goes. This is the same `remove_abandoned_atomic_writes` that runc already
+  calls on its bundles.
+- Each `exec-*` directory is a helper, and a helper can outlive its parent. A
+  dead parent owner doesn't take its exec helpers with it, since they lead
+  their own process groups. So a helper whose owner still holds its own lock,
+  or whose recorded command still has a process group, keeps its directory.
+  Any other is removed: one never started, finished or cancelled, one whose
+  command has gone or whose boot has passed, and one whose parent crashed
+  before writing its record.
+
+`complete_retirement` calls it just before it publishes `Retired`, so
+whichever process finishes the retirement, the owner itself or a Bun that
+found it dead, also tidies, and whoever reads `Retired` finds the directory
+tidy. Our first version tidied just after, and the integration test below
+caught Bun reading `Retired` before the owner had finished. A failure is only
+logged: the launch retires either way. Bun also calls `ProcessGrill::remove_owner_leftovers` once
+at startup, before recovery, which covers a launch that retired before the
+crash, and removes any `.preparing-*` directory older than ten minutes whose
+operation lock it can take. Publication renames a staging directory away, so a
+staging name that's still there never granted anything permission to run.
+
+The tests build each leftover by hand, the way a crash leaves it, and check
+that a sweep removes it. They also check that a live owner's lock, a prepared
+or running launch, or an exec helper with a running command keep every file.
+One integration test, `retirement_and_startup_remove_what_a_crash_left_behind`,
+does the whole thing with real owners: it starts a workload and an exec, adds
+the leftovers, shows that a startup sweep leaves them alone while the launch
+runs, kills the launch and watches retirement remove them, then adds them again
+and lets a fresh runtime's startup sweep finish the job.
+
+Runc's intent records had the same temporaries, written by the same helper, so
+`IntentClaim::retire` now removes them from the record's directory too.
+
 ## Batch scheduling
 
 The allocator below explains the original finite-batch design. Public jobs now
@@ -2652,7 +3000,48 @@ pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
 
 Match arms are tried in order, so `Kill { count: 0 }` (every replica) is caught before the general `Kill { count }` binds the count. `KILL_ALL_REPLICAS` is `u16::MAX`: more replicas than any service has, but small enough that adding a few never overflows the `u32` the rail sums in (`fold(0, u32::saturating_add)` makes sure of that anyway). The same function serves the node's own registry and the cluster-wide evidence a routed kill is judged by, which reads each node's fault list over HTTP and recovers the type from its displayed form. A replica that restarts within the ten seconds counts as gone a little longer than it is, which only makes the rail stricter. The `relish fault list` line a kill leaves for those ten seconds is the visible side of it.
 
+It wasn't visible enough. Checking the gym's `killed-instance` scenario, we killed one replica of a two-replica app, killed another a few seconds later, and got "replica minimum: gym-api has 2 replicas, only 0 would survive" while `relish apps` showed both replicas running. The rail was right: the first replica had restarted, but its kill still had six seconds to settle. The refusal just didn't say so, and a refusal that looks wrong teaches people (and agents) to distrust the rail. So the violation now carries the kills it counted (#2833):
+
+```rust
+pub struct SettlingKill {
+    pub fault_id: u64,
+    pub node: Option<String>,
+    pub instance: Option<String>,
+    /// The replicas it counts as out; `None` for a kill of every replica.
+    pub replicas: Option<u32>,
+    pub ago_secs: u64,
+    pub settles_in_secs: u64,
+}
+
+impl SettlingKill {
+    pub fn from_summary(fault: &FaultSummary) -> Option<Self> {
+        let FaultType::Kill { count } = parse_listed_signal_fault(&fault.fault_type)? else {
+            return None;
+        };
+        let settles_in_secs = fault.remaining_secs.saturating_add(1);
+        Some(SettlingKill {
+            fault_id: fault.id,
+            node: fault.node.clone(),
+            instance: fault.target_instance.clone(),
+            replicas: (count > 0).then_some(count),
+            ago_secs: KILL_SETTLE.as_secs().saturating_sub(settles_in_secs),
+            settles_in_secs,
+        })
+    }
+}
+```
+
+The first line does two jobs. The `?` after `parse_listed_signal_fault(...)` works on `Option` as it does on `Result`: a `None` (the entry isn't a pause or a kill) returns `None` from the whole function. What's left is a `FaultType`, and the let-else keeps only a kill, so a pause falls into the `else` and returns `None` too. A pause isn't listed: a paused replica doesn't read as healthy, and its fault stays on the list for as long as it lasts, so nobody wonders why it counts.
+
+Both the node's own registry and the cluster-wide evidence build these from the same `FaultSummary` a fault list shows, so they can't disagree. That summary's `remaining_secs` is rounded down, which means the true wait is up to a second longer; `settles_in_secs` adds the second, so "retry in 6s" never sends anyone back early. It can make the age a second short, which is the error we'd rather have.
+
+The rail itself didn't change. `check_replica_minimum` copies `context.settling_kills` into the violation, and `Display` appends each kill and the longest wait: "fault 1 killed 1 replica on node-1 4s ago and counts 1 replica as out until it settles in 6s; retry in 6s". The API's 400 adds the same as fields, `code: "replica_minimum"`, the `settling` list and `retry_after_secs`, plus a `Retry-After` header, because a script shouldn't have to parse an English sentence to learn how long to wait. A refusal no kill contributed to gets no wait at all: telling someone to retry a kill of a single-replica app's last replica would be a lie.
+
+What it doesn't name, for a kill of a count, is which instance went: the node picks those when it signals, and the fault records only what was asked for. A kill with `--instance` names it; a kill of `--count 1` says "1 replica on node-1", which is enough to find it in the fault list.
+
 The game keeps a rule of its own as well: in kill mode it holds fire while a kill is out. That isn't the protection any more; the server is. It's about what the screen says. The console gives bun ten seconds, and the server's path can take longer (a leader read, the cluster-wide evidence, the signal), so a timeout doesn't mean the kill failed. Only a 4xx is a clear no, which brings the invader back. A timeout, a dropped connection or a 5xx is `KillAnswer::Unknown`: the game says so, and holds fire until the workload list shows the instance has left `running` or restarted (its restart count moved), or 30 seconds have passed, by which time the server's own window has closed too.
+
+The stricter rail caught one of our own tools two weeks later. `relish gym run`'s `killed-instance` scenario kills a two-replica app three times, three seconds apart, waiting between kills until both replicas run again. Both did, within a few seconds, and the second kill was still refused: "gym-api has 2 replicas, only 0 would survive". The first kill was still on the list, so the rail counted one replica out and the second kill as taking the other. The rail was right by its own rule, and the gym had simply been written before the rule existed. Its gap between kills now outlasts `KILL_SETTLE`, and a test pins the one to the other, so a longer settle can't quietly bring the refusal back.
 
 ## Lessons learned
 
@@ -2714,7 +3103,7 @@ The tests in `src/smoker/` cover the parts that must never be wrong:
 - **Safety rails** — one test per `SafetyViolation` variant, plus the evaluation-order test (quorum reported before leader when both trip). These are the tests that let us promise quorum protection can't be bypassed.
 - **The registry** — expiry via the min-heap, and the property that a `bun` restart leaves it empty.
 - **`#[repr(C)]` size assertions** — `connect_fault_key_size` and friends, which run on *every* platform and catch a padding mistake before any BPF code loads.
-- **Routing and convergence** — `smoker::routing` proves a fault on every caller reaches every node and a `--from` fault only the nodes running its source; `smoker::network` proves a new source instance adds its key, a gone one removes it, and clearing the stronger of two faults on one key rewrites it for the weaker. The API's fake-cluster tests then drive the same routing over real HTTP between three routers.
+- **Routing and convergence** — `smoker::routing` proves a fault on every caller reaches every node and a `--from` fault only the nodes running its source; `smoker::network` proves a new source instance adds its key, a gone one removes it, and clearing the stronger of two faults on one key rewrites it for the weaker. The API's fake-cluster tests then drive the same routing over real HTTP between three routers, including `one_injection_on_three_nodes_is_one_fault_cleared_everywhere_by_its_id`, which lists a delay on three nodes as one fault and clears it from all three by its id, and `a_clear_with_no_target_clears_what_the_token_may_clear`, which runs `relish fault clear` with no target as a scoped and an unscoped token.
 
 The batch scheduler and build pieces add their own: the 100K-jobs-in-under-a-second benchmark runs *as a unit test* (a regression that slows scheduling fails the build), and the build tests cover `pickle://` enforcement, namespace-scope rejection, and buildah argument construction.
 

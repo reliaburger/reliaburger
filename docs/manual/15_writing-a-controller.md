@@ -185,7 +185,7 @@ token can see, sorted by namespace and name:
 | Field | Means |
 |-------|-------|
 | `app`, `namespace` | The app |
-| `desired_replicas` | Replicas the spec asks for (one per node for `"*"`) |
+| `desired_replicas` | Replicas the spec asks for (one per node for `"*"`), or the autoscaler's current target for a running app with `[app.NAME.autoscale]` |
 | `scheduled_replicas` | Replicas the scheduler has placed |
 | `placements` | Placed replicas per node name |
 | `service_port` | The app's `port`, or `null` |
@@ -207,10 +207,12 @@ any other answers 403, and an app the cluster doesn't have answers 404.
 ```json
 {"app": "db-a", "namespace": "pg", "owner": "db-failover", "gitops_owned": false,
  "spec": {"image": "postgres:17@sha256:…", "replicas": 1, "port": 5432,
-          "memory": "536870912", "env": {"PGPASSWORD": "[redacted]",
+          "memory": "536870912", "env": {"PGPASSWORD": "[redacted]", "POOL_SIZE": "5",
           "VAULT": "PROVIDER[vault:kv/pg]"}, "namespace": "pg", "owner": "db-failover"},
  "declared": {"image": "postgres:17", "…": "…"},
- "redacted": ["spec.env.PGPASSWORD", "declared.env.PGPASSWORD"]}
+ "redacted": ["spec.env.PGPASSWORD", "declared.env.PGPASSWORD"],
+ "reasons": {"declared.env.PGPASSWORD": "secret_name", "spec.env.PGPASSWORD": "secret_name"},
+ "mode": "secrets"}
 ```
 
 | Field | Means |
@@ -221,13 +223,22 @@ any other answers 403, and an app the cluster doesn't have answers 404.
 | `spec` | The spec the cluster runs: policy defaults filled in, each image tag bound to its digest. Its fields are the manifest's `[app.*]` keys |
 | `declared` | The spec as it was applied, when it differs from `spec`; absent otherwise |
 | `redacted` | Each field whose value the answer leaves out, as a dotted path |
+| `reasons` | Why each `redacted` path went, keyed by the path: `encrypted`, `secret_name`, `credential`, `config_file` or `strict` |
+| `mode` | The `[security] spec_redaction` the answer applied, the strictest of the nodes it passed through: `secrets` or `all` |
 
 The spec is where an app's secrets live, so the answer leaves them out, for
 every token, admins included:
 
-- every env value, plain or encrypted, in the app, its init containers and
-  its sidecars, reads `"[redacted]"`. A `PROVIDER[...]` reference stays, as it
-  names where a secret lives, not the secret;
+- in the app, its init containers and its sidecars, an env value reads
+  `"[redacted]"` when it's encrypted (`encrypted`), when its name names a
+  secret, such as `DB_PASS`, `APP_KEY` or `BASIC_AUTH` (`secret_name`), or
+  when it holds a vendor token, a JWT, a private key, a URL's password or
+  a long random string (`credential`); `security` lists the rule in full.
+  Plain config such as `WORKERS = "4"` is shown. With `[security]
+  spec_redaction = "all"` on any node the answer passes through, every env
+  value reads `"[redacted]"` (`strict`), and `mode` says which setting the
+  answer applied. A `PROVIDER[...]` reference always stays, as it names
+  where a secret lives, not the secret;
 - every config file's inline `content` reads `"[redacted]"`;
 - commands, arguments, scripts and `pre_stop` keep their words, with any
   token, key or URL password the redaction rules recognise taken out. A
@@ -267,7 +278,8 @@ on every node:
 
 ```json
 [{"node": "node-2", "id": "db-a-0", "app_name": "db-a", "namespace": "pg",
-  "state": "running", "restart_count": 0, "host_port": 31002, "pid": 4242}]
+  "state": "ready", "runtime_state": "running", "restart_count": 0,
+  "host_port": 31002, "pid": 4242}]
 ```
 
 | Field | Means |
@@ -275,7 +287,9 @@ on every node:
 | `node` | The node it runs on |
 | `id` | The instance |
 | `app_name`, `namespace` | Its app |
-| `state` | `pending`, `preparing`, `initialising`, `starting`, `health-wait`, `running`, `unhealthy`, `stopping`, `stopped` or `failed`. `running` means it passes its health check |
+| `state` | `pending`, `preparing`, `initialising`, `starting`, `ready`, `not-ready`, `stopping`, `stopped` or `failed`. `ready` means it runs and passes its health check, so it takes traffic; `not-ready` means it runs but fails it, withdrawn from traffic |
+| `runtime_state` | The runtime's own word, for debugging: `health-wait`, `running` and `unhealthy` where `state` says `starting`, `ready` and `not-ready` |
+| `health` | For an instance with a health check in one of the three health phases: `phase` (the same word as `state`), `for_seconds` and `limit_seconds` (how long it's been starting or not ready, against its `startup_timeout` or `restart_after`), `probe`, `last_failure` (`refused`, `timed out`, `exited 2`) and `withdrawals_last_hour` |
 | `restart_count` | How often it restarted |
 | `host_port`, `pid` | Its published port and process, or `null` |
 | `exit_code`, `reason` | Present for a stopped or failed instance, when known |
@@ -334,8 +348,8 @@ without notice.
 `examples/controller/main.rs` is a small controller that uses nothing but this
 page. It keeps one of two apps running, a cold-standby pair pinned to
 different racks (`examples/controller/pair.toml`). Only the active app exists.
-When it has had no running instance for a few checks in a row, the
-controller applies the standby and deletes the app that failed. Which app is
+When it has had no ready instance (`state` is `ready`) for a few checks in
+a row, the controller applies the standby and deletes the app that failed. Which app is
 active lives in the cluster, so the controller can restart at any time; its
 only memory is the count of missed checks.
 

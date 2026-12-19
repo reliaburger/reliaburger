@@ -133,6 +133,11 @@ struct Setup {
     tokens: Vec<crate::sesame::types::ApiToken>,
     council: Option<Arc<crate::council::CouncilNode>>,
     service_token: Option<String>,
+    spec_redaction: crate::bun::spec_read::SpecRedaction,
+    /// This node's gossip name; a cluster-wide log follow needs one.
+    node_name: Option<String>,
+    /// The remembered-member table `bun` layers onto its router.
+    known: Option<KnownMembers>,
 }
 
 impl Setup {
@@ -145,6 +150,9 @@ impl Setup {
             tokens: Vec::new(),
             council: None,
             service_token: None,
+            spec_redaction: crate::bun::spec_read::SpecRedaction::Secrets,
+            node_name: None,
+            known: None,
         }
     }
 
@@ -156,7 +164,7 @@ impl Setup {
             *store.write().await = self.tokens;
             Some(store)
         };
-        router(
+        let router = router_with_upgrade(
             self.cmd_tx,
             None,
             None,
@@ -169,9 +177,33 @@ impl Setup {
             None,
             self.members,
             None,
+            None,
             9117,
             self.events,
-        )
+            None,
+            None,
+            "default".to_string(),
+            self.node_name,
+            crate::bun::build_runner::BuildSettings::with_timeout(900),
+            crate::cluster::ClusterHttp::plaintext(),
+            5050,
+            "http",
+            256 * 1024 * 1024,
+            false,
+            crate::bun::capabilities::StaticCapabilities {
+                spec_redaction: self.spec_redaction,
+                ..Default::default()
+            },
+            crate::bun::readiness::ReadinessTracker::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+        match self.known {
+            Some(known) => router.layer(axum::Extension(known)),
+            None => router,
+        }
     }
 }
 
@@ -209,6 +241,7 @@ fn history_peer(entries: Vec<DeployHistoryEntry>) -> Router {
                         entries,
                     )]),
                     warnings: Vec::new(),
+                    spec_redaction: Default::default(),
                 }))
             }
         }),
@@ -243,7 +276,7 @@ async fn deploy_history_merges_every_members_record_with_its_node() {
 fn history_entry_with_secrets() -> DeployHistoryEntry {
     let spec: crate::config::app::AppSpec = toml::from_str(
         "image = \"web:v1\"\n\
-         [env]\nDB_PASSWORD = \"hunter2\"\n\
+         [env]\nDB_PASSWORD = \"hunter2\"\nPOOL_SIZE = \"5\"\n\
          [[config_file]]\npath = \"/etc/app.conf\"\ncontent = \"api_key=abc123\"\n",
     )
     .unwrap();
@@ -284,6 +317,228 @@ async fn deploy_history_leaves_out_env_values_and_config_content() {
     let spec = view.history[0].row.spec.as_ref().unwrap();
     assert_eq!(spec.image.as_deref(), Some("web:v1"));
     assert!(spec.env.contains_key("DB_PASSWORD"));
+    // Plain config is shown (#2857).
+    assert_eq!(
+        spec.env.get("POOL_SIZE"),
+        Some(&crate::config::EnvValue::Plain("5".into()))
+    );
+}
+
+/// `[security] spec_redaction = "all"` hides plain config in the history's
+/// specs too (#2857).
+#[tokio::test]
+async fn strict_spec_redaction_hides_plain_config_in_deploy_history() {
+    let reader = crate::sesame::token::create_token(
+        "reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.history = vec![history_entry_with_secrets()];
+    setup.tokens = vec![reader.token.clone()];
+    setup.spec_redaction = crate::bun::spec_read::SpecRedaction::All;
+    let app = setup.router().await;
+
+    let (status, body) = get(
+        app,
+        "/v1/deploys/history/web?namespace=default",
+        Some(&reader.plaintext),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: ClusterDeployHistory = serde_json::from_slice(&body).unwrap();
+    let spec = view.history[0].row.spec.as_ref().unwrap();
+    assert_eq!(
+        spec.env.get("POOL_SIZE"),
+        Some(&crate::config::EnvValue::Plain(
+            crate::redact::REDACTED.into()
+        ))
+    );
+}
+
+/// #2857: strictest wins. A node in the default mode collecting history
+/// from a peer set to `all` hides plain config in every entry, its own
+/// included.
+#[tokio::test]
+async fn a_strict_peer_makes_the_whole_history_strict() {
+    let mut peer = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    peer.spec_redaction = crate::bun::spec_read::SpecRedaction::All;
+    let peer = serve_peer(peer.router().await).await;
+
+    let reader = crate::sesame::token::create_token(
+        "reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.history = vec![history_entry_with_secrets()];
+    setup.tokens = vec![reader.token.clone()];
+    setup.members = Some(members(&[("peer", peer)]));
+    let app = setup.router().await;
+
+    let (status, body) = get(
+        app,
+        "/v1/deploys/history/web?namespace=default",
+        Some(&reader.plaintext),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: ClusterDeployHistory = serde_json::from_slice(&body).unwrap();
+    assert!(view.warnings.is_empty(), "{:?}", view.warnings);
+    assert_eq!(
+        view.spec_redaction,
+        crate::bun::spec_read::SpecRedaction::All
+    );
+    let spec = view.history[0].row.spec.as_ref().unwrap();
+    assert_eq!(
+        spec.env.get("POOL_SIZE"),
+        Some(&crate::config::EnvValue::Plain(
+            crate::redact::REDACTED.into()
+        ))
+    );
+}
+
+/// An agent loop that answers only `AppConfig`, with `spec` for every app.
+fn spec_agent(spec: crate::config::app::AppSpec) -> mpsc::Sender<AgentCommand> {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = cmd_rx.recv().await {
+            if let AgentCommand::AppConfig { response, .. } = command {
+                let _ = response.send(Some(spec.clone()));
+            }
+        }
+    });
+    cmd_tx
+}
+
+fn spec_with_plain_config() -> crate::config::app::AppSpec {
+    toml::from_str(
+        "image = \"web:v1\"\n[env]\nPOOL_SIZE = \"5\"\nDB_PASSWORD = \"hunter2\"\n\
+         GH = \"ghp_abcdefghijklmnopqrstuvwxyz0123\"\n",
+    )
+    .unwrap()
+}
+
+async fn get_with_cookie(app: Router, uri: &str, cookie: &str) -> (StatusCode, Vec<u8>) {
+    let request = axum::http::Request::builder()
+        .uri(uri)
+        .header("cookie", cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body.to_vec())
+}
+
+/// #2857: a node with no council answers the spec read from its own
+/// agent, and its strict setting still hides every plain value.
+#[tokio::test]
+async fn a_node_without_a_council_reads_a_spec_in_strict_mode() {
+    let reader = crate::sesame::token::create_token(
+        "reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spec_agent(spec_with_plain_config()));
+    setup.tokens = vec![reader.token.clone()];
+    setup.spec_redaction = crate::bun::spec_read::SpecRedaction::All;
+    let app = setup.router().await;
+
+    let (status, body) = get(app, "/v1/apps/web/default/spec", Some(&reader.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view.mode, crate::bun::spec_read::SpecRedaction::All);
+    for key in ["POOL_SIZE", "DB_PASSWORD", "GH"] {
+        assert_eq!(
+            view.spec.env[key],
+            crate::config::EnvValue::Plain(crate::redact::REDACTED.into()),
+            "{key}"
+        );
+    }
+}
+
+/// #2857: an agent's token and a browser session read the same spec, with
+/// the same values hidden: neither kind of caller gets a looser rule.
+#[tokio::test]
+async fn an_agent_token_and_a_browser_session_read_the_same_redaction() {
+    let mut agent = crate::sesame::token::create_token(
+        "agent",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    agent.token.kind = crate::sesame::types::TokenKind::Agent;
+    let human = crate::sesame::token::create_token(
+        "alice",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let mut setup = Setup::new(spec_agent(spec_with_plain_config()));
+    setup.tokens = vec![agent.token.clone(), human.token.clone()];
+    let app = setup.router().await;
+
+    let (status, by_agent) = get(
+        app.clone(),
+        "/v1/apps/web/default/spec",
+        Some(&agent.plaintext),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&by_agent)
+    );
+
+    let login = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/ui/session")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={}", human.plaintext)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .expect("login set a session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (status, by_session) = get_with_cookie(app, "/v1/apps/web/default/spec", &cookie).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&by_session)
+    );
+
+    assert_eq!(by_agent, by_session);
+    let view: crate::bun::spec_read::AppSpecView = serde_json::from_slice(&by_agent).unwrap();
+    assert_eq!(
+        view.spec.env["POOL_SIZE"],
+        crate::config::EnvValue::Plain("5".into())
+    );
+    let body = String::from_utf8(by_agent).unwrap();
+    assert!(
+        !body.contains("hunter2") && !body.contains("ghp_abc"),
+        "{body}"
+    );
 }
 
 /// A rollback picks its target from every node's history, read over this
@@ -523,7 +778,7 @@ async fn a_scoped_token_keeps_its_events_when_another_namespace_is_busy() {
 
 fn instance(id: &str) -> InstanceStatus {
     serde_json::from_value(serde_json::json!({
-        "id": id, "app_name": "web", "namespace": "default", "state": "running",
+        "id": id, "app_name": "web", "namespace": "default", "state": "ready",
         "restart_count": 0, "host_port": null, "pid": null
     }))
     .unwrap()
@@ -660,6 +915,275 @@ async fn websocket_log_frames_are_tagged_lines() {
             crate::ketchup::follow::LogFrame::Line("world".into()),
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cluster-wide log follow and gossip state (#2926)
+// ---------------------------------------------------------------------------
+
+/// A peer that, asked to follow `web` with `local=true`, streams
+/// `[peer web-0] tick N` every 100 ms for as long as the stream stays open.
+async fn ticking_log_peer() -> SocketAddr {
+    serve_peer(Router::new().route(
+        "/v1/logs/web/default",
+        axum::routing::get(|Query(params): Params| async move {
+            require_local(&params)?;
+            let ticks = futures_util::stream::unfold(0u64, |tick| async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let event = Event::default().data(format!("[peer web-0] tick {tick}"));
+                Some((Ok::<_, std::convert::Infallible>(event), tick + 1))
+            });
+            Ok::<_, StatusCode>(Sse::new(ticks).into_response())
+        }),
+    ))
+    .await
+}
+
+/// What gossip says about each member, as `bun` publishes it: the
+/// remembered-member table with every state, and the live-only table.
+struct Gossip {
+    known: KnownMembers,
+    live: Arc<RwLock<Vec<NodeMembershipInfo>>>,
+}
+
+impl Gossip {
+    fn new() -> Self {
+        Self {
+            known: KnownMembers::default(),
+            live: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    async fn set(&self, members: &[(&str, SocketAddr, crate::mustard::state::NodeState)]) {
+        let roster: Vec<RosterMember> = members
+            .iter()
+            .map(|(name, address, state)| RosterMember {
+                info: NodeMembershipInfo {
+                    node_id: crate::meat::NodeId::new(*name),
+                    address: *address,
+                    api_advertised: true,
+                    jobs: None,
+                },
+                gossip_address: *address,
+                state: *state,
+                incarnation: 1,
+                labels: Default::default(),
+            })
+            .collect();
+        *self.live.write().await = roster
+            .iter()
+            .filter(|member| member.state == crate::mustard::state::NodeState::Alive)
+            .map(|member| member.info.clone())
+            .collect();
+        self.known
+            .refresh(roster, &Default::default(), std::time::Instant::now())
+            .await;
+    }
+}
+
+/// A router for node `local` whose council places `web` on node `peer`.
+async fn follow_entry(tag: &str, gossip: &Gossip) -> SocketAddr {
+    use crate::meat::types::{Placement, Resources, SchedulingDecision};
+    let council = super::tests::seeded_council(tag).await;
+    let placed = super::tests::write_admission_fixture(
+        &council,
+        crate::council::RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: AppId::new("web", "default"),
+            placements: vec![Placement {
+                node_id: crate::meat::NodeId::new("peer"),
+                resources: Resources::new(100, 64 * 1024 * 1024, 0),
+                ordinal: 0,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(placed, crate::council::CouncilResponse::Refused { .. }),
+        "{placed:?}"
+    );
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.council = Some(council);
+    setup.members = Some(Arc::clone(&gossip.live));
+    setup.known = Some(gossip.known.clone());
+    setup.node_name = Some("local".to_string());
+    serve_peer(setup.router().await).await
+}
+
+/// Open `relish logs web -f`'s stream through the node at `address`; each
+/// event arrives on the returned channel.
+async fn follow_web(address: SocketAddr) -> mpsc::Receiver<crate::ketchup::sse::SseEvent> {
+    use futures_util::StreamExt as _;
+    let response = reqwest::get(format!("http://{address}/v1/logs/web/default?follow=true"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (events_tx, events_rx) = mpsc::channel(4096);
+    tokio::spawn(async move {
+        let mut body = response.bytes_stream();
+        let mut decoder = crate::ketchup::sse::SseDecoder::default();
+        while let Some(Ok(chunk)) = body.next().await {
+            for event in decoder.push(&chunk) {
+                if events_tx.send(event).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    events_rx
+}
+
+fn is_warning(event: &crate::ketchup::sse::SseEvent) -> bool {
+    event.event.as_deref() == Some(crate::ketchup::sse::WARNING_EVENT)
+}
+
+fn is_peer_tick(event: &crate::ketchup::sse::SseEvent) -> bool {
+    !is_warning(event) && event.data.starts_with("[peer web-0] tick ")
+}
+
+/// Read events until one `wanted` accepts, which is returned; panics with
+/// everything seen if none arrives within `within`.
+async fn wait_for_event(
+    events: &mut mpsc::Receiver<crate::ketchup::sse::SseEvent>,
+    within: Duration,
+    wanted: impl Fn(&crate::ketchup::sse::SseEvent) -> bool,
+) -> crate::ketchup::sse::SseEvent {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut seen = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(event)) if wanted(&event) => return event,
+            Ok(Some(event)) => seen.push(event),
+            Ok(None) => panic!("the follow ended; saw {seen:?}"),
+            Err(_) => panic!("no such event within {within:?}; saw {seen:?}"),
+        }
+    }
+}
+
+/// Every event that arrives within `window`.
+async fn events_within(
+    events: &mut mpsc::Receiver<crate::ketchup::sse::SseEvent>,
+    window: Duration,
+) -> Vec<crate::ketchup::sse::SseEvent> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut seen = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+        seen.push(event);
+    }
+    seen
+}
+
+/// #2926: the follow read the live-only membership, so a node gossip
+/// marked suspect for a moment was dropped with "left the cluster" and its
+/// new lines were lost until it was alive again. A suspect node is still
+/// followed; a dead one is named as dead, and followed again once it's back.
+#[tokio::test]
+async fn a_follow_keeps_a_suspect_node_and_names_a_dead_one_until_it_returns() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let peer = ticking_log_peer().await;
+    let gossip = Gossip::new();
+    let local = dead_address();
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Alive)])
+        .await;
+    let entry = follow_entry("follow-suspect", &gossip).await;
+    let mut events = follow_web(entry).await;
+    wait_for_event(&mut events, Duration::from_secs(10), is_peer_tick).await;
+
+    // Suspect for two refreshes: no warning, and the lines keep coming.
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Suspect)])
+        .await;
+    let while_suspect = events_within(
+        &mut events,
+        2 * super::logs::LOG_FOLLOW_REFRESH + Duration::from_millis(500),
+    )
+    .await;
+    let warnings: Vec<_> = while_suspect
+        .iter()
+        .filter(|event| is_warning(event))
+        .collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let tail = &while_suspect[while_suspect.len().saturating_sub(5)..];
+    assert!(
+        tail.len() == 5 && tail.iter().all(is_peer_tick),
+        "the suspect node's lines stopped: {tail:?}"
+    );
+
+    // Dead: one warning naming the state, and its stream stops.
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Dead)])
+        .await;
+    let warning = wait_for_event(&mut events, Duration::from_secs(10), is_warning).await;
+    assert_eq!(
+        warning.data,
+        "node peer: gossip marks it dead; no longer following its logs"
+    );
+    let while_dead = events_within(
+        &mut events,
+        super::logs::LOG_FOLLOW_REFRESH + Duration::from_millis(500),
+    )
+    .await;
+    assert!(while_dead.is_empty(), "{while_dead:?}");
+
+    // Back: followed again.
+    gossip
+        .set(&[("local", local, Alive), ("peer", peer, Alive)])
+        .await;
+    wait_for_event(&mut events, Duration::from_secs(10), is_peer_tick).await;
+}
+
+/// #2926: a placed node gossip marks down was skipped in silence, so the
+/// follow looked complete without it. It's named once, with its state.
+#[tokio::test]
+async fn a_follow_names_the_gossip_state_of_a_placed_node_it_cannot_follow() {
+    use crate::mustard::state::NodeState::{Alive, Left};
+    let gossip = Gossip::new();
+    gossip
+        .set(&[
+            ("local", dead_address(), Alive),
+            ("peer", dead_address(), Left),
+        ])
+        .await;
+    let entry = follow_entry("follow-left", &gossip).await;
+    let mut events = follow_web(entry).await;
+    let warning = wait_for_event(&mut events, Duration::from_secs(10), is_warning).await;
+    assert_eq!(
+        warning.data,
+        "node peer: gossip marks it left; not following its logs"
+    );
+    let later = events_within(&mut events, 2 * super::logs::LOG_FOLLOW_REFRESH).await;
+    assert!(later.is_empty(), "warned more than once: {later:?}");
+}
+
+/// #2926: a suspect node is asked, but one that really has gone fails to
+/// connect on every refresh. Its warning says gossip suspects it, once.
+#[tokio::test]
+async fn a_suspect_nodes_failed_stream_is_named_as_suspect_once() {
+    use crate::mustard::state::NodeState::{Alive, Suspect};
+    let gossip = Gossip::new();
+    gossip
+        .set(&[
+            ("local", dead_address(), Alive),
+            ("peer", dead_address(), Suspect),
+        ])
+        .await;
+    let entry = follow_entry("follow-suspect-fails", &gossip).await;
+    let mut events = follow_web(entry).await;
+    let warning = wait_for_event(&mut events, Duration::from_secs(10), is_warning).await;
+    assert!(
+        warning
+            .data
+            .starts_with("node peer (gossip marks it suspect): log stream failed"),
+        "{}",
+        warning.data
+    );
+    let later = events_within(
+        &mut events,
+        2 * super::logs::LOG_FOLLOW_REFRESH + Duration::from_millis(500),
+    )
+    .await;
+    assert!(later.is_empty(), "warned more than once: {later:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -847,7 +1371,7 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
         crate::sesame::token::create_token("admin", ApiRole::Admin, TokenScope::default(), None)
             .unwrap();
     let expiry = SystemTime::now() + Duration::from_secs(10 * 86_400);
-    let reader = crate::sesame::token::create_token(
+    let mut reader = crate::sesame::token::create_token(
         "reader",
         ApiRole::ReadOnly,
         TokenScope {
@@ -857,6 +1381,9 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
         Some(expiry),
     )
     .unwrap();
+    // An agent's token, so the list must say so: `relish wtf` leaves an
+    // agent token's near expiry alone by its kind (#2557, gap 8).
+    reader.token.kind = crate::sesame::types::TokenKind::Agent;
     let tokens = vec![admin.token.clone(), reader.token.clone()];
     let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
     setup.council = Some(council_with_tokens("token-last-used", &tokens).await);
@@ -869,6 +1396,11 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
     let view: crate::bun::cluster_view::ClusterTokens = serde_json::from_slice(&body).unwrap();
     let listed = token_named(&view, "reader");
     assert_eq!(listed.role, "read-only");
+    assert_eq!(listed.kind, crate::sesame::types::TokenKind::Agent);
+    assert_eq!(
+        token_named(&view, "admin").kind,
+        crate::sesame::types::TokenKind::Human
+    );
     assert_eq!(listed.scope.apps, Some(vec!["web".to_string()]));
     assert_eq!(listed.scope.namespaces, Some(vec!["team".to_string()]));
     assert_eq!(
@@ -917,6 +1449,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 name: "ci".into(),
                 principal: ci_principal,
                 role: "deployer".into(),
+                kind: Default::default(),
                 scope: TokenScope::default(),
                 created_at: 0,
                 expires_at: None,
@@ -926,6 +1459,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 name: "stranger".into(),
                 principal: "token:stranger".into(),
                 role: "admin".into(),
+                kind: Default::default(),
                 scope: TokenScope::default(),
                 created_at: 0,
                 expires_at: None,

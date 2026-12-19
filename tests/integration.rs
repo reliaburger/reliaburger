@@ -39,7 +39,7 @@ async fn deploy_app_reaches_running() {
 
     let statuses = harness.client.status().await.unwrap();
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52,11 +52,11 @@ async fn health_check_healthy_app_transitions_to_running() {
 
     let status = harness
         .wait_for_instance("testapp", Duration::from_secs(6), |status| {
-            status.state == "running"
+            status.is_ready()
         })
         .await;
     assert_eq!(
-        status.state, "running",
+        status.state, "ready",
         "expected running after health check passes, got {}",
         status.state
     );
@@ -82,7 +82,7 @@ async fn health_check_failing_app_never_reaches_running() {
     let statuses = harness.client.status().await.unwrap();
     // Should still be in health-wait (never got healthy) or possibly restarted
     assert!(
-        statuses[0].state == "health-wait" || statuses[0].state == "pending",
+        statuses[0].state == "starting" || statuses[0].state == "pending",
         "expected health-wait or pending, got {}",
         statuses[0].state
     );
@@ -132,7 +132,7 @@ async fn stop_app_transitions_to_stopped() {
 
     // Verify running
     let statuses = harness.client.status().await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     // Stop
     harness.client.stop("worker", "default").await.unwrap();
@@ -296,7 +296,9 @@ async fn tui_fetches_renders_and_navigates_real_api_data() {
         namespace: "default".into(),
         tab: DetailTab::Instances,
     });
-    assert!(render_to_string(&app, 120, 40).contains("running"));
+    // The instance view names the health phase (#634): a running worker
+    // with no check is ready.
+    assert!(render_to_string(&app, 120, 40).contains("ready"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -430,7 +432,7 @@ async fn init_container_success_allows_app_start() {
     assert_eq!(result.created, 1);
 
     let statuses = harness.client.status().await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -469,8 +471,8 @@ async fn health_check_hang_stays_in_health_wait() {
 
     let statuses = harness.client.status().await.unwrap();
     assert_eq!(
-        statuses[0].state, "health-wait",
-        "expected health-wait when probes hang, got {}",
+        statuses[0].state, "starting",
+        "expected starting when probes hang, got {}",
         statuses[0].state
     );
 
@@ -511,10 +513,7 @@ async fn health_check_triggers_restart() {
     let status = harness
         .wait_for_instance("testapp", Duration::from_secs(15), |status| {
             status.restart_count > 0
-                && matches!(
-                    status.state.as_str(),
-                    "running" | "health-wait" | "unhealthy"
-                )
+                && matches!(status.state.as_str(), "ready" | "starting" | "not-ready")
         })
         .await;
     assert!(
@@ -528,10 +527,7 @@ async fn health_check_triggers_restart() {
     // the old container, re-creates, and re-starts — so the instance reaches a
     // live post-create state, never stuck in Preparing/Pending.
     assert!(
-        matches!(
-            status.state.as_str(),
-            "running" | "health-wait" | "unhealthy"
-        ),
+        matches!(status.state.as_str(), "ready" | "starting" | "not-ready"),
         "restart re-drive stalled: instance stuck in {}",
         status.state
     );
@@ -999,6 +995,100 @@ async fn kill_fault_actually_kills_the_instance() {
     );
 }
 
+/// #2841, #2842, #2843: a fault on an app is on that app's own `wtf`
+/// findings, scoped or not, with who injected it and when, and a scoped
+/// diagnosis of another app leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wtf_puts_a_kill_on_the_app_it_hit_and_only_there() {
+    use reliaburger::relish::wtf;
+    use reliaburger::smoker::types::{FaultRequest, FaultType};
+
+    let harness = TestHarness::start().await;
+    // Two replicas, so the replica-minimum rail lets one be killed.
+    let config = Config::parse(
+        r#"
+        [app.victim]
+        script = "exec sleep 600"
+        replicas = 2
+
+        [app.bystander]
+        script = "exec sleep 600"
+    "#,
+    )
+    .unwrap();
+    harness.client.apply(&config).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = harness
+            .client
+            .status()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|status| status.pid.is_some())
+            .count();
+        if running == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "three instances never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let fault = FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: FaultType::Kill { count: 1 },
+        target_service: "victim".into(),
+        namespace: None,
+        target_instance: None,
+        target_node: None,
+        duration: Duration::from_secs(5),
+        injected_by: "test".into(),
+        reason: Some("wtf link test".into()),
+        include_leader: false,
+        override_safety: false,
+        acknowledged: true,
+    };
+    let injected = harness.client.inject_fault(&fault).await.unwrap();
+
+    // A kill stays listed for ten seconds, long enough to ask twice.
+    let inputs = wtf::collect(&harness.client, Some("victim")).await.unwrap();
+    let observed = inputs.cluster.faults.value().expect("fault evidence");
+    assert_eq!(observed[0].reason.as_deref(), Some("wtf link test"));
+    assert!(observed[0].started_at.is_some(), "{observed:?}");
+    let report = wtf::diagnose(&inputs);
+    let on_app = report
+        .warnings
+        .iter()
+        .find(|finding| finding.id == "fault-on-app")
+        .unwrap_or_else(|| panic!("no fault-on-app finding: {report:#?}"));
+    assert_eq!(on_app.affected_resource, "app.victim/default");
+    assert!(
+        on_app.title.starts_with(&format!(
+            "victim's instances were killed by fault {}, injected by ",
+            injected.id
+        )),
+        "{}",
+        on_app.title
+    );
+
+    let elsewhere = wtf::diagnose(
+        &wtf::collect(&harness.client, Some("bystander"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        elsewhere
+            .warnings
+            .iter()
+            .all(|finding| finding.id != "active-faults" && finding.id != "fault-on-app"),
+        "{elsewhere:#?}"
+    );
+}
+
 /// L14: eBPF-only network faults are rejected honestly when eBPF isn't
 /// loaded, instead of being recorded as active while injecting nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1015,9 +1105,7 @@ async fn network_fault_without_ebpf_is_rejected_not_faked() {
     .unwrap();
     harness.client.apply(&config).await.unwrap();
     harness
-        .wait_for_instance("svc", Duration::from_secs(2), |status| {
-            status.state == "running"
-        })
+        .wait_for_instance("svc", Duration::from_secs(2), |status| status.is_ready())
         .await;
 
     let fault = FaultRequest {

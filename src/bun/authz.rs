@@ -209,6 +209,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/delete/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Post, "/v1/release/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Post, "/v1/scale/{app}/{namespace}", Deployer, App(SCALE)),
+    // New env means new instances: a deploy (#2858).
+    gated(Post, "/v1/env/{app}/{namespace}", Deployer, App(DEPLOY)),
     gated(Get, "/v1/logs/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(
         Get,
@@ -218,6 +220,21 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     gated(Get, "/v1/logs/query/{app}/{namespace}", AnyToken, App(LOGS)),
     gated(Post, "/v1/exec/{app}/{namespace}", Deployer, App(EXEC)),
+    // A streaming exec session (#710) is checked exactly like a one-shot.
+    gated(Get, "/v1/ws/exec/{app}/{namespace}", Deployer, App(EXEC)),
+    // A tunnel into one instance's port is an operator's way in, like exec.
+    gated(
+        Get,
+        "/v1/port-forward/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
+    gated(
+        Get,
+        "/v1/ws/port-forward/{app}/{namespace}",
+        Deployer,
+        App(EXEC),
+    ),
     // Cluster + upgrade.
     // Renewal additionally requires the existing node TLS peer certificate.
     route(Post, "/v1/cluster/renew", System),
@@ -282,6 +299,16 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/cluster/elect", Admin, Cluster(ADMIN)),
     // GitOps: anyone may read the status (it never carries credentials);
     // changing the cluster's configuration is an Admin operation (#693).
+    route(Get, "/v1/acme", AnyToken),
+    gated(Post, "/v1/acme/settings", Admin, Cluster(ADMIN)),
+    // Failover addresses (#2109): anyone may see who holds each; moving or
+    // removing one changes the cluster's front door. Renewals and releases
+    // are a node's own, under its service identity.
+    route(Get, "/v1/addresses", AnyToken),
+    gated(Post, "/v1/addresses/move", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
+    route(Post, "/v1/addresses/renew", System),
+    route(Post, "/v1/addresses/release", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -289,6 +316,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/policies", AnyToken),
     route(Get, "/v1/policies/audit", AnyToken),
     gated(Post, "/v1/policies/{name}/delete", Admin, Cluster(ADMIN)),
+    // Reads only, but with a key it hands over every secret (#2108).
+    gated(Post, "/v1/cluster/export", Admin, Cluster(ADMIN)),
     // Agent leases (#1686): anyone may read them, filtered by scope;
     // taking, renewing, releasing or breaking one needs `deploy` on the app,
     // or on every app in the namespace, named in the body.
@@ -813,7 +842,12 @@ mod tests {
         include_str!("api/ca.rs"),
         include_str!("api/deploys.rs"),
         include_str!("api/discovery.rs"),
+        include_str!("api/env.rs"),
+        include_str!("api/exec_session.rs"),
+        include_str!("api/export.rs"),
         include_str!("api/faults.rs"),
+        include_str!("api/acme.rs"),
+        include_str!("api/addresses.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
         include_str!("api/internal.rs"),
@@ -826,6 +860,7 @@ mod tests {
         include_str!("api/nodes.rs"),
         include_str!("api/os.rs"),
         include_str!("api/policies.rs"),
+        include_str!("api/port_forward.rs"),
         include_str!("api/registry.rs"),
         include_str!("api/secrets.rs"),
         include_str!("api/snapshots.rs"),

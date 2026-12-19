@@ -99,7 +99,7 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     let grill = ProcessGrill::new();
     let id = InstanceId("default__trap-0".into());
     let policy = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: Some(Duration::from_secs(10)),
         pre_stop: None,
     };
@@ -139,7 +139,7 @@ async fn a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out() 
     let id = InstanceId("default__stubborn-0".into());
     let grace = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(grace),
         pre_stop: None,
     };
@@ -176,7 +176,7 @@ async fn pre_stop_runs_inside_the_workloads_environment_before_the_signal() {
     let grill = ProcessGrill::new();
     let id = InstanceId("default__hooked-0".into());
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec![
@@ -214,7 +214,7 @@ async fn a_failing_pre_stop_never_prevents_the_stop() {
         let grill = ProcessGrill::new();
         let id = InstanceId("default__broken-0".into());
         let policy = StopPolicy {
-            signal: StopSignal::Quit,
+            signal: Some(StopSignal::Quit),
             grace: Some(Duration::from_secs(10)),
             pre_stop: Some(PreStop {
                 command: command.clone(),
@@ -247,7 +247,7 @@ async fn a_pre_stop_that_overruns_costs_only_its_own_bound() {
     let id = InstanceId("default__slow-0".into());
     let bound = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec!["/bin/sleep".into(), "30".into()],
@@ -283,7 +283,7 @@ fn an_instance_without_a_policy_keeps_the_callers_grace_and_no_pre_stop() {
     assert_eq!(stop.grace, Duration::from_secs(30));
     assert_eq!(stop.pre_stop, None);
     let signal_only = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: None,
         pre_stop: None,
     };
@@ -301,7 +301,7 @@ fn operations_on(grill: &MockGrill, id: &InstanceId, from: usize) -> Vec<String>
 }
 
 fn hooked_web(image: &str) -> Config {
-    Config::parse(&format!(
+    Config::parse(&listening(&format!(
         r#"
         [app.web]
         image = "{image}"
@@ -309,7 +309,7 @@ fn hooked_web(image: &str) -> Config {
         pre_stop = ["/bin/drain"]
         pre_stop_timeout = "2s"
         "#
-    ))
+    )))
     .unwrap()
 }
 
@@ -404,7 +404,7 @@ async fn a_rolling_deploy_runs_the_old_instances_pre_stop_before_retiring_it() {
 async fn running_mock(id: &InstanceId) -> MockGrill {
     let grill = MockGrill::new();
     let policy = StopPolicy {
-        signal: StopSignal::Term,
+        signal: Some(StopSignal::Term),
         grace: Some(Duration::from_secs(5)),
         pre_stop: None,
     };
@@ -774,7 +774,9 @@ async fn a_kill_never_answered_ends_the_stop_unconfirmed_within_its_bound() {
 /// #1902 review: the grace runs from the first ask, not from the answer.
 /// A stop answered near the end of its grace waits out only what's left
 /// of it before the kill, so the whole stop stays within grace plus
-/// confirmation, which `stop_completion_bound` relies on.
+/// confirmation, which `stop_completion_bound` relies on. The clock is
+/// paused, as for the node-shutdown tests, so the bound measures the stop's
+/// own waits, not a loaded host's (#2801).
 #[tokio::test]
 async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirmation() {
     let id = InstanceId("default__stalled-4".into());
@@ -785,8 +787,10 @@ async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirma
     grill.set_unanswered_times(crate::grill::mock::MockCall::Stop, &id, 8);
     let grace = Duration::from_secs(1);
     let confirmation = Duration::from_millis(300);
+    // From here on, sleeps and timeouts advance virtual time only.
+    tokio::time::pause();
 
-    let begun = Instant::now();
+    let begun = tokio::time::Instant::now();
     let stop = InstanceStop::for_policy(None, grace);
     stop_runtime_instance(&grill, &id, &stop, confirmation)
         .await

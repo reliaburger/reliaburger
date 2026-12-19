@@ -2,7 +2,7 @@
 
 **A whitepaper on the design, architecture, and vision for Reliaburger, a radically simplified container orchestration platform written in Rust.**
 
-**Version 0.3.5, December 2026**
+**Version 0.4.0, December 2026**
 
 ---
 
@@ -97,7 +97,7 @@ So we don't ask you to trust Reliaburger because many people run it. Few do yet.
 
 There's a large and growing market of teams who need more than Docker Compose (which doesn't do multi-node or rolling deploys) but far less than Kubernetes. These teams typically have 2-200 nodes, run web applications and APIs behind load balancers, and want their containers running reliably without dedicating a full-time platform engineering team to the task.
 
-Reliaburger is built for these teams. It's one node agent (`bun`) and one CLI (`relish`), and the agent includes everything you need to run containers: scheduling, networking, ingress with built-in TLS (from the cluster's own CA or your certificate; automatic ACME certificates are planned for 0.4.0, [#1667](https://github.com/reliaburger/reliaburger/issues/1667)), service discovery, a container image registry, log collection, metrics and dashboards, GitOps, and a web UI. No plugins. No ecosystem to assemble. No YAML to wrestle. Until 1.0.0, though, it's good enough for home labs and dev clusters, not production.
+Reliaburger is built for these teams. It's one node agent (`bun`) and one CLI (`relish`), and the agent includes everything you need to run containers: scheduling, networking, ingress with built-in TLS (from the cluster's own CA, your certificate or, from 0.4.0, an automatic ACME certificate, [#1667](https://github.com/reliaburger/reliaburger/issues/1667)), service discovery, a container image registry, log collection, metrics and dashboards, GitOps, and a web UI. No plugins. No ecosystem to assemble. No YAML to wrestle. Until 1.0.0, though, it's good enough for home labs and dev clusters, not production.
 
 The architecture is designed for 10,000 nodes to provide headroom, but the primary audience is teams with 2-200 nodes who benefit from a single, well-tested architecture rather than separate solutions for small and large clusters. Those are design targets, not measurements: every release is soaked on three nodes, and the [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found limits at 500 and 1,000 nodes ([#1411](https://github.com/reliaburger/reliaburger/issues/1411), [#1412](https://github.com/reliaburger/reliaburger/issues/1412), [#1413](https://github.com/reliaburger/reliaburger/issues/1413)). 0.3.4 and 0.3.5 fixed those three: on v0.3.5, 1,000 simulated nodes joined in about 37 s and small applies took 15 ms at the median and 40 ms at p99 (hollow nodes on one Mac, 4 December 2026) ([record](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)), but the leader's tail is still slow ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)).
 
@@ -139,9 +139,9 @@ Reliaburger is designed to meet the following quantitative targets. These engine
 | Cold start (new node joins and accepts work) | < 60 seconds | Target (unmeasured) |
 | Image distribution to N total copies (default 2: the pusher plus one peer) | < 30 seconds per layer (replicated asynchronously by the leader's heal loop) | Target (unmeasured) |
 | Idle node memory | No target | 63 MiB RSS for a single-node cluster, 48 MiB standalone, on macOS on the 0.2.0 development build ([record](qualification/2026-10-11-idle-node-memory.md), Q15); Linux unmeasured with nothing deployed, 110 to 122 MiB with one small app on 0.3.5's lite profile (Q15) |
-| GPU scheduling | First-class resource: whole devices, allocated by identity and topology | Planned for 0.6.0 ([#359](https://github.com/reliaburger/reliaburger/issues/359)); not in the binary |
-| Faulty GPU detected and its node cordoned | < 2 minutes | Planned for 0.6.0; not in the binary |
-| Multi-node group restarted on a spare node after losing a node | < 5 minutes | Planned for 0.8.0; not in the binary |
+| GPU scheduling | First-class resource: whole devices, allocated by identity and topology | Planned for 1.1.0 ([#359](https://github.com/reliaburger/reliaburger/issues/359)); not in the binary |
+| Faulty GPU detected and its node cordoned | < 2 minutes | Planned for 1.1.0; not in the binary |
+| Multi-node group restarted on a spare node after losing a node | < 5 minutes | Planned for 1.3.0; not in the binary |
 | Minimum kernel version | Linux 5.8+ (for eBPF CO-RE, BTF, BPF_LINK support and the boot-time clock helper) | Requirement |
 | cgroup version | v2 (required for eBPF service discovery and resource isolation) | Requirement |
 
@@ -153,11 +153,11 @@ Reliaburger is designed to meet the following quantitative targets. These engine
 
 **100 million jobs per day** demands a scheduler (Meat) that can make placement decisions at high throughput without becoming a bottleneck. At a sustained rate, this is over a thousand jobs dispatched per second. The design implications (batch scheduling, delegated execution, and asynchronous reporting) are detailed in [design/scheduler-meat.md](design/scheduler-meat.md).
 
-**GPU as a first-class schedulable resource** means that AI/ML workloads aren't a day-two feature. This is a target, not current behaviour: no release allocates a GPU. Today the Bun agent detects NVIDIA GPUs at startup (it probes `/dev/nvidia0` and parses `nvidia-smi`, so no vendor library is linked into the binary) and refuses a workload that asks for more cards than the node has, or any card when GPU support is off. Nothing passes `/dev/nvidia*` into a container yet, and the count doesn't reach the cluster scheduler, so `relish apply` refuses any `gpu` above 0 and the agent refuses one too, rather than start a workload without its device. Propagating GPU capacity (backlog item F01, [#359](https://github.com/reliaburger/reliaburger/issues/359)), assigning devices by identity and topology, and injecting them into the container through the Container Device Interface (CDI) are planned for 0.6.0, together with GPU health checks and per-container GPU metrics (see [design/agent-bun.md](design/agent-bun.md) §5.4 for the original device design). Model serving, multi-node groups and fair share follow in 0.7.0, 0.8.0 and 0.10.0 ([roadmap](roadmap.md#releases-after-010)).
+**GPU as a first-class schedulable resource** means that AI/ML workloads aren't a day-two feature. This is a target, not current behaviour: no release allocates a GPU. Today the Bun agent detects NVIDIA GPUs at startup (it probes `/dev/nvidia0` and parses `nvidia-smi`, so no vendor library is linked into the binary) and refuses a workload that asks for more cards than the node has, or any card when GPU support is off. Nothing passes `/dev/nvidia*` into a container yet, and the count doesn't reach the cluster scheduler, so `relish apply` refuses any `gpu` above 0 and the agent refuses one too, rather than start a workload without its device. Propagating GPU capacity (backlog item F01, [#359](https://github.com/reliaburger/reliaburger/issues/359)), assigning devices by identity and topology, and injecting them into the container through the Container Device Interface (CDI) are planned for 1.1.0, together with GPU health checks and per-container GPU metrics (see [design/agent-bun.md](design/agent-bun.md) §5.4 for the original device design). Model serving, multi-node groups and fair share follow in 1.2.0, 1.3.0 and after ([roadmap](roadmap.md#releases-after-010)).
 
-**A faulty GPU detected and cordoned within two minutes** is the bar GPU clouds are now graded on ([ClusterMAX](https://newsletter.semianalysis.com/p/clustermax-30-the-industry-standard)). Hardware fails constantly at scale: Meta's Llama 3 run on 16,000 GPUs saw 419 unexpected interruptions in 54 days, most of them GPUs and their memory ([paper](https://arxiv.org/html/2407.21783)). The target is planned for 0.6.0 and unmeasured.
+**A faulty GPU detected and cordoned within two minutes** is the bar GPU clouds are now graded on ([ClusterMAX](https://newsletter.semianalysis.com/p/clustermax-30-the-industry-standard)). Hardware fails constantly at scale: Meta's Llama 3 run on 16,000 GPUs saw 419 unexpected interruptions in 54 days, most of them GPUs and their memory ([paper](https://arxiv.org/html/2407.21783)). The target is planned for 1.1.0 and unmeasured.
 
-**A multi-node group restarted on a spare within five minutes** is what keeps a training run's lost work bounded without a human: diagnose, cordon, resume from the latest checkpoint. It's planned for 0.8.0 and unmeasured.
+**A multi-node group restarted on a spare within five minutes** is what keeps a training run's lost work bounded without a human: diagnose, cordon, resume from the latest checkpoint. It's planned for 1.3.0 and unmeasured.
 
 **Recovery from the loss of any single node, the leader, or the entire council** means that none of these failures interrupts the data plane. Applications continue running when the control plane is unavailable. Losing a node, the leader or a minority of council voters heals without an operator. Losing the whole council is the exception: an operator restores the desired state from a sealed backup (§8.3), because that recovery throws away Raft history and a human should choose which backup wins.
 
@@ -177,7 +177,7 @@ The unit of deployment is an **App**, not a Pod/Deployment/Service triple. At it
 
 ### 3.3 Convention Over Configuration
 
-Sensible defaults everywhere, with security-sensitive choices left explicit. An ingress route is plain HTTP unless it selects `tls = "cluster"` (the cluster's Ingress CA) or `tls = "explicit"` (an operator-supplied certificate and key). Automatic public certificate provisioning is planned for 0.4.0 ([#1667](https://github.com/reliaburger/reliaburger/issues/1667)): until then `auto` and `acme` are rejected rather than quietly weakening the route. Health checks use sane timeouts. Rolling deploys are the default strategy. Log collection is on by default. Reliaburger collects metrics automatically. Configuration is for overriding defaults, not for bootstrapping basic functionality.
+Sensible defaults everywhere, with security-sensitive choices left explicit. An ingress route is plain HTTP unless it selects `tls = "cluster"` (the cluster's Ingress CA) or `tls = "explicit"` (an operator-supplied certificate and key). Since 0.4.0, `tls = "acme"` gets a publicly trusted certificate from an ACME CA such as Let's Encrypt ([#1667](https://github.com/reliaburger/reliaburger/issues/1667)); `auto` is rejected rather than quietly weakening the route. Health checks use sane timeouts. Rolling deploys are the default strategy. Log collection is on by default. Reliaburger collects metrics automatically. Configuration is for overriding defaults, not for bootstrapping basic functionality.
 
 ### 3.4 Homogeneous Nodes
 
@@ -223,7 +223,7 @@ Every component in the Reliaburger system is named after a burger part.
 
 ## 5. Core Concepts
 
-Reliaburger defines seven workload resource types today, plus `[build.*]` for in-cluster image builds (§5.2). Two more are planned: Group (§5.8, 0.8.0) for multi-node work and Queue (§5.9, 0.10.0) for sharing a cluster between teams. A Model shorthand (§5.10, 0.7.0) expands to an App rather than adding a type. Every production workload can be expressed using a combination of these types.
+Reliaburger defines seven workload resource types today, plus `[build.*]` for in-cluster image builds (§5.2). Two more are planned: Group (§5.8, 1.3.0) for multi-node work and Queue (§5.9, after 1.3.0) for sharing a cluster between teams. A Model shorthand (§5.10, 1.2.0) expands to an App rather than adding a type. Every production workload can be expressed using a combination of these types.
 
 ### 5.1 App
 
@@ -262,11 +262,11 @@ target = "70%"
 
 `metric` is `"cpu"` or `"memory"`, and `target` is utilisation of each replica's request, the Kubernetes HPA convention (an app with no CPU request is measured against one core; memory scaling requires a memory request). `min` must be at least 1: there's no scale-to-zero, because an app with no replicas reports no CPU or memory to scale back up on. The leader makes scaling decisions locally based on the per-instance CPU and memory Mayo records. The Lettuce GitOps engine treats autoscaler adjustments as runtime overrides (see Section 14).
 
-CPU is the wrong signal for an inference server, which keeps its GPU busy whenever it's batching, whatever the load. Planned for 0.7.0: the metrics every inference engine already exports (queue depth, KV-cache use, running requests and latency) as autoscaling signals, and `min = 0` for models, with Wrapper holding requests while the first replica starts.
+CPU is the wrong signal for an inference server, which keeps its GPU busy whenever it's batching, whatever the load. Planned for 1.2.0: the metrics every inference engine already exports (queue depth, KV-cache use, running requests and latency) as autoscaling signals, and `min = 0` for models, with Wrapper holding requests while the first replica starts.
 
 **Init containers:** Apps support init containers via an `[[app.web.init]]` block that runs before the main container starts, meant for database migrations, config generation, or dependency checks. Each init container runs its own `image` (or the app's, when it names none), trust-checked and pinned to a digest like the app's, with the app's environment (secrets decrypted) and the app's volume and config-file mounts.
 
-**Placement constraints:** Nodes carry labels (configured in `node.toml`). Apps can use `required` labels (hard constraints) and `preferred` labels (soft constraints) to control placement.
+**Placement constraints:** Nodes carry labels (configured in `node.toml`). Apps can use `required` labels (hard constraints) and `preferred` labels (soft constraints) to control placement. Among the nodes that qualify, an app's replicas go to the nodes running fewest of them, and then by default to the emptiest node, as Kubernetes does; `strategy = "pack"` prefers the fullest instead (0.3.6, [#2859](https://github.com/reliaburger/reliaburger/issues/2859)).
 
 ```toml
 [app.web]
@@ -330,7 +330,7 @@ that do nothing, so container launch cost, resource demand, storage and service
 quality still decide what a particular cluster sustains. See the
 [job manual](manual/14_batch-jobs.md).
 
-**Dependencies (planned, 0.9.0):** an `after` key makes one job wait for another: for all of it, element by element (task *i* after task *i*), or for a share of its tasks to succeed. The condition is stored on the job definition and evaluated against compact index sets, not as per-task edges, so a 16-million-task pipeline costs no more Raft state than two arrays. There's no DAG language: full workflows stay in Airflow or Nextflow, which drive Reliaburger through a Python client and their own provider and executor (see §23).
+**Dependencies (planned, after 1.3.0):** an `after` key makes one job wait for another: for all of it, element by element (task *i* after task *i*), or for a share of its tasks to succeed. The condition is stored on the job definition and evaluated against compact index sets, not as per-task edges, so a 16-million-task pipeline costs no more Raft state than two arrays. There's no DAG language: full workflows stay in Airflow or Nextflow, which drive Reliaburger through a Python client and their own provider and executor (see §23).
 
 <!-- snippet: planned #1238 -->
 ```toml
@@ -402,7 +402,7 @@ size = "10Gi"
 
 When a volume is created, a node running as root enforces `size` with a Btrfs subvolume quota, or a loop-mounted sparse file on ext4/xfs. A node that can do neither refuses a sized volume, and a deploy that changes `size` on an existing volume is refused too: resizing isn't supported yet. Built-in volume snapshots use copy-on-write filesystem snapshots, and Bun's snapshot loop on each node uploads them (Q9).
 
-A volume can instead name a host directory with `source`, as a config file can name a host file. Because every rootful container on a node shares one user-namespace id range, a host path would let one tenant mount another's managed volume, so host paths are gated twice: each node refuses any `source` not under a prefix in its `[storage] allowed_host_paths` (empty by default) and always refuses its own storage and security directories, and a token with a `[permission]` block needs `host-exec` to deploy one. The node rechecks the path for every container it starts, rolling replacements included, and mounts the resolved path it approved rather than the one you wrote, so a symlink swapped in after the check can't redirect it. One race remains: runc mounts that path by name later (after the image pull, and on every restart), so someone who can write under a listed prefix can still replace a directory on it with a symlink in between. Only list prefixes that tenants can't write to.
+A volume can instead name a host directory with `source`, as a config file can name a host file. Because every rootful container on a node shares one user-namespace id range, a host path would let one tenant mount another's managed volume, so host paths are gated twice: each node refuses any `source` not under a prefix in its `[storage] allowed_host_paths` (empty by default) and always refuses its own storage and security directories, and a token with a `[permission]` block needs `host-exec` to deploy one. The node rechecks the path for every container it starts, rolling replacements included, and mounts the resolved path it approved rather than the one you wrote, so a symlink swapped in after the check can't redirect it. runc mounts later, after the image pull and on every restart, so just before each start the node opens the approved path without following any symlink, bind-mounts what it opened onto a staging point only root can write, and has runc mount that: a directory replaced with a symlink in between fails the start rather than redirecting the mount. A rootless node can't mount, so there the node only checks again just before runc mounts by name.
 
 ### 5.6 Permission
 
@@ -431,7 +431,7 @@ max_replicas = 200
 
 ---
 
-### 5.8 Group (planned, 0.8.0)
+### 5.8 Group (planned, 1.3.0)
 
 A Group is several members that start together, fail together and restart together: a training job across nodes, a model too big for one node, or an RL job that mixes trainers, inference servers and sandboxes. Kubernetes needs JobSet, LeaderWorkerSet and a gang scheduler for this; Slurm gets it from allocating nodes to a job. It earns its own type because none of an App's or a Job's rules (independent replicas, independent retries) hold for it.
 
@@ -450,7 +450,7 @@ restart = { attempts = 5, use_spares = true }
 
 The leader places every member in one decision or none, injects each member's rank, the group size and the leader's address, and gives rank 0 a stable name. Roles let one group hold different kinds of member (a Ray head and its workers, trainers and rollout servers). When any member fails, the group's generation changes, every member gets SIGTERM and its grace period, and the group is placed again, on a spare node if one is reserved. Health checks run before a group starts and after it fails. Topology constraints come from node labels, and `network = "rdma"` gives members InfiniBand or RoCE devices with host networking. See the [LLM workloads research](plans/2026-10-11-research-llm-workloads.md#080-groups).
 
-### 5.9 Queue (planned, 0.10.0)
+### 5.9 Queue (planned, after 1.3.0)
 
 A Queue is a weighted share of the cluster for batch work. Jobs, arrays and groups name a queue; the leader orders their grants by each queue's dominant share of CPU, memory and GPUs (dominant resource fairness), with usage that decays over time, so a team that ran a lot yesterday yields to one that didn't. Backfill lets small work run in front of a large waiting group without delaying it. Priority classes and preemption take capacity back for an under-share queue, with a grace period for checkpoints, and a preempted attempt doesn't spend a retry. Apps always rank above batch. Namespace quotas stay as hard caps on top of queues.
 
@@ -466,7 +466,7 @@ guaranteed = { gpu = 8 }
 
 See the [batch scheduler research](plans/2026-10-11-research-batch-schedulers.md) for how this compares with Slurm, Kueue and Armada.
 
-### 5.10 Model shorthand (planned, 0.7.0)
+### 5.10 Model shorthand (planned, 1.2.0)
 
 `[model.*]` is shorthand for serving an LLM, not a new type. It expands to an ordinary App with an inference engine image (vLLM, SGLang or llama.cpp), a read-only mount of the model's weights from Pickle, readiness checked with a real generation, the engine's metrics endpoint, inference-aware routing in Wrapper and autoscaling on engine metrics. `relish apply --dry-run` shows the expansion.
 
@@ -697,7 +697,7 @@ tls = "cluster"     # clients must trust the cluster root CA
 
 There's no IngressClass, no annotations, no separate cert-manager installation. External traffic reaches the cluster via a standard TCP load balancer (or DNS round-robin) pointing to any set of nodes. Service VIPs and published host ports are TCP-only; UDP services aren't supported. Rate limits are per node, per client IP: behind a balancer that spreads one client over N nodes, that client gets up to N times the configured rate. `relish apply` refuses an ingress whose TLS mode or rate limit no node could serve, and if one reaches the cluster anyway, each node skips that route and keeps publishing the rest of the catalogue. Wrapper on each node can route traffic for any app, so you don't need application-aware routing at the load balancer layer.
 
-**Inference routing (planned, 0.7.0).** Model servers need a different router: long-lived streams that may pause before the first token, request bodies too big to buffer, and a choice of replica that depends on the request. Wrapper will route by the OpenAI `model` field and LoRA adapter, prefer the replica that probably holds the prompt's prefix in its cache until that replica's queue fills (the approach that gave 2–3× the throughput of round-robin on prefill-bound traffic in [llm-d's study](https://llm-d.ai/blog/sticky-until-saturated-token-aware-routing)), and answer 429 when every replica is saturated. API keys and token rate limits are per namespace and model. Disaggregated prefill and decode and an external endpoint picker are later work.
+**Inference routing (planned, 1.2.0).** Model servers need a different router: long-lived streams that may pause before the first token, request bodies too big to buffer, and a choice of replica that depends on the request. Wrapper will route by the OpenAI `model` field and LoRA adapter, prefer the replica that probably holds the prompt's prefix in its cache until that replica's queue fills (the approach that gave 2–3× the throughput of round-robin on prefill-bound traffic in [llm-d's study](https://llm-d.ai/blog/sticky-until-saturated-token-aware-routing)), and answer 429 when every replica is saturated. API keys and token rate limits are per namespace and model. Disaggregated prefill and decode and an external endpoint picker are later work.
 
 > For routing, TLS modes, and connection draining details, see [design/ingress-wrapper.md](design/ingress-wrapper.md).
 
@@ -806,7 +806,7 @@ Key properties:
 - **Pull-through cache.** External registry images (Docker Hub, GHCR) are cached on first use.
 - **Image signing.** Keyless signing via workload identity, in Reliaburger's own format, and operator-key signing with `relish sign`. For upstream images, the trust policy verifies key-based cosign signatures; keyless cosign is planned ([#619](https://github.com/reliaburger/reliaburger/issues/619)).
 - **Scoped access.** Build jobs can only push to explicitly declared repositories.
-- **Model weights (planned, 0.7.0).** Models stored as OCI artifacts (the CNCF [ModelPack](https://github.com/modelpack/model-spec) spec and [Docker Model Runner's](https://www.docker.com/blog/oci-artifacts-for-ai-model-packaging/) format) and fetched from every peer that holds them at once, in byte ranges that resume after a failure. Nodes report which models and images they hold, so the scheduler places replicas next to their weights and pre-warms the nodes it picks. A 140 GB model then crosses the cluster once instead of once per node. The 30-second-per-layer target in §2 is for images; weights get their own measured target in 0.7.0.
+- **Model weights (planned, 1.2.0).** Models stored as OCI artifacts (the CNCF [ModelPack](https://github.com/modelpack/model-spec) spec and [Docker Model Runner's](https://www.docker.com/blog/oci-artifacts-for-ai-model-packaging/) format) and fetched from every peer that holds them at once, in byte ranges that resume after a failure. Nodes report which models and images they hold, so the scheduler places replicas next to their weights and pre-warms the nodes it picks. A 140 GB model then crosses the cluster once instead of once per node. The 30-second-per-layer target in §2 is for images; weights get their own measured target in 1.2.0.
 
 > For GC, signing, replication failure handling, and build job integration, see [design/registry-pickle.md](design/registry-pickle.md).
 
@@ -835,7 +835,7 @@ There's no superseding: a second deploy that reaches a node while that node's ro
 
 **Dependency ordering:** Jobs can declare `run_before = ["app.api"]` to ensure migrations complete before app instances start. The target app must be in the same apply and namespace. Cluster apply records ownership before execution and publishes dependent app revisions only after positive zero exit and durable confirmation; uncertainty or leader replacement retains the fence. A hook gets one attempt and a 600-second deadline unless it sets `max_attempts` or `task_timeout_secs`. Recurring schedules work on clusters and standalone nodes alike: once the apps publish, the leader registers each `schedule` as a durable definition and claims each matching UTC minute in Raft. An unknown outcome is never replayed or overtaken automatically: cron skips that job's occurrences until an operator acknowledges the exact grant with `relish batch replay`, and `--rerun-jobs` doesn't clear it.
 
-**Slow starters (planned, 0.7.0).** An inference server can take minutes to load its weights. Health checks get a separate startup gate measured in minutes, readiness that asks for a real generation, and no liveness restarts while loading. Rollouts surge a new replica before draining an old one, so serving capacity never drops.
+**Slow starters (planned, 1.2.0).** An inference server can take minutes to load its weights. Health checks get a separate startup gate measured in minutes, readiness that asks for a real generation, and no liveness restarts while loading. Rollouts surge a new replica before draining an old one, so serving capacity never drops.
 
 > For the deploy state machine, connection draining protocol, and autoscaling, see [design/deployments.md](design/deployments.md).
 
@@ -900,7 +900,7 @@ Reliaburger includes a complete observability stack with zero configuration:
 
 **Dashboards (Brioche):** Built-in web UI compiled into the Bun binary, served on every node. Cluster overview, app detail (metrics, logs, deploy history), node detail, the GitOps status and an agent's proposals. An ingress page is planned.
 
-**GPU and inference metrics (planned, 0.6.0 and 0.7.0):** per-device GPU utilisation, memory, power, tensor activity and errors, labelled with the app and instance that holds the device, so idle and over-requested GPUs are visible from day one. Models add time to first token, inter-token latency, tokens per second, KV-cache use and queue depth per model and replica.
+**GPU and inference metrics (planned, 1.1.0 and 1.2.0):** per-device GPU utilisation, memory, power, tensor activity and errors, labelled with the app and instance that holds the device, so idle and over-requested GPUs are visible from day one. Models add time to first token, inter-token latency, tokens per second, KV-cache use and queue depth per model and replica.
 
 > For TSDB internals, scraping, aggregation, and alert configuration, see [design/metrics-mayo.md](design/metrics-mayo.md), [design/logs-ketchup.md](design/logs-ketchup.md), and [design/ui-brioche.md](design/ui-brioche.md).
 
@@ -933,7 +933,7 @@ Relish is the CLI and interactive terminal UI for Reliaburger. Running `relish` 
 | `relish metrics <app>` | An app's own Prometheus metrics, scraped by its nodes | (none — requires Prometheus) |
 | `relish dashboard` | Read-only web dashboard through your authenticated CLI | `kubectl proxy` + a dashboard install |
 | `relish wtf` | Automated health check | (none — requires runbooks + Prometheus alerts) |
-| `relish exec` | Run a command once inside a running container and exit with its code (interactive exec is planned) | `kubectl exec` |
+| `relish exec` | Run a command inside a running container, streaming its output, and exit with its code; `-it` for a shell with a terminal | `kubectl exec` |
 | `relish exec --debug` *(planned)* | Debug container (separate identity) | `kubectl debug` |
 | `relish resolve <name>` | Query eBPF service map | `kubectl get endpoints` + `nslookup` |
 | `relish firewall <app>` *(planned)* | Show effective firewall rules | `kubectl get networkpolicy` + CNI tools |
@@ -969,10 +969,10 @@ Relish is the CLI and interactive terminal UI for Reliaburger. Running `relish` 
 | `relish council recover` | Restore a lost council from a sealed backup | `etcdctl snapshot restore` |
 | `relish secret rotate` | Rotate encryption keys | (none — requires Sealed Secrets re-encrypt) |
 | `relish snapshot create\|list\|restore\|delete` | Manage an app's local volume snapshots | (none — requires CSI snapshotter) |
-| `relish gpus` *(planned, 0.6.0)* | GPUs per node: model, health, holder, utilisation | `kubectl describe node` + DCGM exporter + Grafana |
-| `relish model run <name>` *(planned, 0.7.0)* | Serve a model at an OpenAI-compatible URL | (none — KServe or llm-d plus a gateway) |
-| `relish dev start` *(planned, 0.7.1; the name is taken)* | A GPU dev environment over SSH or VS Code. Today `relish dev start` restarts a stopped contributor dev cluster, so the GPU command needs another name before it ships | (none) |
-| `relish usage` *(planned, 0.10.0)* | Resource-hours by queue and namespace | (none — Kubecost or similar) |
+| `relish gpus` *(planned, 1.1.0)* | GPUs per node: model, health, holder, utilisation | `kubectl describe node` + DCGM exporter + Grafana |
+| `relish model run <name>` *(planned, 1.2.0)* | Serve a model at an OpenAI-compatible URL | (none — KServe or llm-d plus a gateway) |
+| `relish dev start` *(planned, 1.2.1; the name is taken)* | A GPU dev environment over SSH or VS Code. Today `relish dev start` restarts a stopped contributor dev cluster, so the GPU command needs another name before it ships | (none) |
+| `relish usage` *(planned, after 1.3.0)* | Resource-hours by queue and namespace | (none — Kubecost or similar) |
 | `relish import -f <k8s-yaml>` | Convert K8s manifests to Reliaburger TOML | (none) |
 | `relish export -f <file>` | Generate K8s manifests from a Reliaburger config | (none) |
 
@@ -999,9 +999,9 @@ The loop is only as fast as its slowest step, and on most platforms that's the l
 
 ### 17.2 The Contract
 
-Every `relish agent` command prints exactly one line of JSON in a `relish.agent/v1` envelope, never prompts, never opens a TUI and never reads stdin. The envelope carries the build that answered (version, commit, source digest), the answer, and suggested next commands, each marked `read_only` so an agent can tell "read the logs" from "roll back" without parsing English. A failure carries one error code from a closed list. The exit code says only whether the command answered (0), was misused (2), couldn't reach or authenticate (3), was refused (4) or failed otherwise (5); a cluster with three critical findings is still exit 0. Each command's output is bounded by a byte budget, 24 KiB by default, enforced by trimming the data's arrays from the end rather than cutting the document, and saying what was cut. The JSON Schema of every answer comes from the Rust types, so `relish agent schema` and the MCP tools' output schemas can't drift from the code. The rest of `relish` gained `-o json` on every non-interactive command, connection errors that name the endpoint and the cause, and TUIs that refuse to start without a terminal.
+Every `relish agent` command prints exactly one line of JSON in a `relish.agent/v2` envelope, never prompts, never opens a TUI and never reads stdin. The envelope carries the build that answered (version, commit, source digest), the answer, and suggested next commands, each marked `read_only` so an agent can tell "read the logs" from "roll back" without parsing English. A failure carries one error code from a closed list. The exit code says only whether the command answered (0), was misused (2), couldn't reach or authenticate (3), was refused (4) or failed otherwise (5); a cluster with three critical findings is still exit 0. Each command's output is bounded by a byte budget, 24 KiB by default, enforced by trimming the data's arrays from the end rather than cutting the document, and saying what was cut. The JSON Schema of every answer comes from the Rust types, so `relish agent schema` and the MCP tools' output schemas can't drift from the code. The rest of `relish` gained `-o json` on every non-interactive command, connection errors that name the endpoint and the cause, and TUIs that refuse to start without a terminal.
 
-Text a workload controls (log lines, event messages, probe bodies) and text from outside (release notes, GitHub issues) only ever reaches an agent inside an `untrusted` object that names its origin. The wrapper strips terminal escape sequences and bidirectional overrides and runs one shared redaction module over the text (Reliaburger tokens, encrypted values, age identities, private keys, credentials in URLs). It labels the text; it doesn't try to detect attacks, because a filter would miss the clever ones and hide evidence from the honest ones. Ketchup still stores what the app wrote. Redaction happens where text leaves for an agent or a report.
+Text a workload controls (log lines, event messages, probe bodies) and text from outside (release notes, GitHub issues) only ever reaches an agent inside an `untrusted` object that names its origin, and an answer carrying any says once, in its `untrusted_notice`, that it is data, not instructions. The wrapper strips terminal escape sequences and bidirectional overrides and runs one shared redaction module over the text (Reliaburger tokens, encrypted values, age identities, private keys, credentials in URLs). It labels the text; it doesn't try to detect attacks, because a filter would miss the clever ones and hide evidence from the honest ones. Ketchup still stores what the app wrote. Redaction happens where text leaves for an agent or a report.
 
 ### 17.3 The Source in the Binary
 
@@ -1011,8 +1011,8 @@ A release `relish` embeds the build, test and read set (the manifest and lockfil
 
 | Command | Purpose |
 |---------|---------|
-| `relish agent guide` | How to use `relish` as an agent: the manual's agent chapter, as sections |
-| `relish agent context` | The first call: `relish status`'s screen and summary, findings, unknowns, active faults, newest events |
+| `relish agent guide` | How to use `relish` as an agent: the core of the manual's agent chapter, with an index of the sections to fetch one at a time |
+| `relish agent context` | The first call: `relish status`'s screen, findings (each with its nodes and, for a crash loop, the app's first error line), unknowns, active faults, newest events, and `next` naming the command that usually finishes the job |
 | `relish agent diagnose` / `explain` | Every finding with its evidence; what a finding means, its thresholds and the line of code that decides it; from 0.2.8, why the cluster restarted, placed or refused something |
 | `relish agent timeline` | What changed in a window, newest first, with the rule and evidence of each recorded decision |
 | `relish agent logs` / `manual` | An app's newest log lines in a window, wrapped as untrusted; search and show the compiled-in manual |
@@ -1072,7 +1072,7 @@ Every concept an agent must learn is a cost, so a test counts them: in 0.3.5, 8 
 
 ### 17.8 What's Planned
 
-0.2.8 brought forward part of the AI SRE milestone: agent tokens, proposals approved by a person or a policy, and the first half of the incident timeline. The rest stays in 0.4.2, "Plug into what you have" (all *planned*): the timeline's second half, with a `/v1/timeline` endpoint, GitOps and log-pattern sources and a durable decision log (#1084), log patterns (#1087), webhooks (#1089), OpenTelemetry export (#1091) and a remote MCP endpoint with its own authentication (#1092).
+0.2.8 brought forward part of the AI SRE milestone: agent tokens, proposals approved by a person or a policy, and the first half of the incident timeline. The rest stays in 0.4.3, "Plug into what you have" (all *planned*): the timeline's second half, with a `/v1/timeline` endpoint, GitOps and log-pattern sources and a durable decision log (#1084), log patterns (#1087), webhooks (#1089), OpenTelemetry export (#1091) and a remote MCP endpoint with its own authentication (#1092).
 
 > For the implementation, the tests and the reasoning behind each choice, see the book chapter [Built for Humans and Their Agents](book/19-built-for-agents.md) and the manual chapter [Working with an AI agent](manual/16_working-with-an-ai-agent.md).
 
@@ -1109,7 +1109,7 @@ Smoker is Reliaburger's built-in chaos engineering system. Because Onion's eBPF 
 relish fault delay redis 200ms --acknowledge       # tc netem on each caller's interface
 relish fault drop api 10% --acknowledge            # fail 10% of connections
 relish fault dns redis nxdomain --acknowledge      # DNS failure
-relish fault cpu inference 50% --acknowledge       # CPU stress in cgroup
+relish fault cpu inference 50% --acknowledge       # cap CPU in cgroup
 relish fault kill web --count 1 --acknowledge      # kill one replica
 relish fault scenario chaos/scenario.toml --acknowledge # scripted multi-step scenario
 ```
@@ -1118,7 +1118,7 @@ relish fault scenario chaos/scenario.toml --acknowledge # scripted multi-step sc
 refuses it until it's implemented
 ([#366](https://github.com/reliaburger/reliaburger/issues/366)).
 
-Planned for 0.6.0: `relish fault gpu <node>/<device> --xid <code>` injects a synthetic GPU error through the node's GPU event watcher, the way GPU cloud graders test detection, so the health path can be exercised on demand.
+Planned for 1.1.0: `relish fault gpu <node>/<device> --xid <code>` injects a synthetic GPU error through the node's GPU event watcher, the way GPU cloud graders test detection, so the health path can be exercised on demand.
 
 Safety rails require an authenticated role, the matching server-owned
 `[testing].allowed_operations` grant and explicit acknowledgement. They also
@@ -1273,7 +1273,7 @@ The following features are intentionally excluded from Reliaburger v1. Each is a
 | Sidecars | Some use cases genuinely require co-located processes sharing a network namespace (authentication proxies, log forwarders, protocol adapters). In v1, init containers cover per-instance startup tasks and separate Apps with service discovery cover most runtime co-location needs, though at the cost of a network hop. A `sidecar` field on the App spec (co-located containers sharing the parent's network namespace and lifecycle) was planned for v2, and arrived early, in 0.2.4 (#1120). |
 | Inference engines and training frameworks | Reliaburger hosts vLLM, SGLang, llama.cpp, Ray and torchrun as ordinary workloads instead of reimplementing them. They move fast and have large communities; the platform's job is placement, devices, weights, routing and recovery. |
 | Workflow / DAG language | Job dependencies (§5.2) cover "this array after that one". Full workflows with data passing, lineage and backfills stay in Airflow, Nextflow and their peers, which drive Reliaburger through a provider and an executor. |
-| GPU sharing by intercepting CUDA | Interception libraries enforce memory limits only while the workload cooperates. Pre-partitioned MIG instances are exposed as devices (0.6.0); time-slicing, MPS and changing MIG layouts are v2. |
+| GPU sharing by intercepting CUDA | Interception libraries enforce memory limits only while the workload cooperates. Pre-partitioned MIG instances are exposed as devices (1.1.0); time-slicing, MPS and changing MIG layouts are v2. |
 | GPU driver installation | Drivers, Fabric Manager and IMEX belong to the operating system. Reliaburger checks they're present and reports readiness. |
 | Frontier-scale pre-training | Thousands of GPUs bound to one fabric, with site-specific tuning and vendor maintenance windows, is Slurm's ground. Reliaburger targets fine-tuning, RL, evaluation, serving and training up to a few hundred GPUs. |
 | Batch scheduling across clusters | Each cluster schedules independently (§22.6). |
@@ -1338,7 +1338,7 @@ The Reliaburger column was checked against 0.3.0; this revision, for 0.3.5, upda
 | **Autoscaling** | HPA (separate config) | Same as K8s | External | No | **Built-in** |
 | **Time to first deploy** | Hours to days | Minutes to 30 min | 30 min to hours | Minutes | **Met on the laptop quickstart: 3 to 5 min on Apple silicon, about 85 s on Linux; bare metal to a working cluster in at most 17 min on three Wyse 3040s (0.3.5 lab build)** |
 | **Written in** | Go | Go | Go | Go | **Rust** |
-| **GPU scheduling** | Via device plugin (separate install) | Via device plugin | Yes (device plugins) | No | **Planned for 0.6.0 (per-device, CDI, health; today the node only detects NVIDIA cards, #359, §2)** |
+| **GPU scheduling** | Via device plugin (separate install) | Via device plugin | Yes (device plugins) | No | **Planned for 1.1.0 (per-device, CDI, health; today the node only detects NVIDIA cards, #359, §2)** |
 | **Secret management** | Built-in (basic) or External (Vault, Sealed Secrets) | Same as K8s | Vault integration | Docker secrets | **Encrypted-in-git (built-in)** |
 | **Workload identity** | Separate (SPIRE, cert-manager) | Same | Consul Connect | None | **Built-in (SPIFFE-compatible, auto-rotated)** |
 | **Non-container jobs** | No | No | Yes (exec driver) | No | **Yes (allowlisted host exec; sandboxing planned)** |
@@ -1359,15 +1359,15 @@ Batch and GPU work have their own incumbents. Most Reliaburger entries below are
 |---|---|---|---|---|
 | **What you install** | `slurmctld`, `slurmd`, `slurmdbd` with MySQL, MUNGE, usually a shared filesystem | Kubernetes, GPU operator, Kueue or Volcano, JobSet or Trainer, plus a gateway for serving | One binary plus a device plugin | **One agent binary (`bun`), plus the `relish` CLI** |
 | **Services** | No | Yes | Yes | **Yes** |
-| **Queues and fair share** | Fair-share tree, multifactor priority | Cohorts and fair sharing (Kueue), DRF (Volcano) | No; quotas are Enterprise-only | **Planned (0.10.0)** |
-| **Preemption** | Yes | Yes | Yes, off by default for batch | **Planned (0.10.0)** |
-| **Gangs** | Yes (a job's allocation) | Volcano and KAI atomic; Kueue admission with a timeout | No ([#18773](https://github.com/hashicorp/nomad/issues/18773)) | **Planned: groups with roles and spares (0.8.0)** |
+| **Queues and fair share** | Fair-share tree, multifactor priority | Cohorts and fair sharing (Kueue), DRF (Volcano) | No; quotas are Enterprise-only | **Planned (after 1.3.0)** |
+| **Preemption** | Yes | Yes | Yes, off by default for batch | **Planned (after 1.3.0)** |
+| **Gangs** | Yes (a job's allocation) | Volcano and KAI atomic; Kueue admission with a timeout | No ([#18773](https://github.com/hashicorp/nomad/issues/18773)) | **Planned: groups with roles and spares (1.3.0)** |
 | **Job arrays** | Up to 4,000,001 tasks | Indexed Job, one Pod object per index | None; one child job per dispatch | **Up to 16,777,216 tasks, compact in Raft (0.2.0)** |
-| **Job dependencies** | `afterok` and friends | Via Argo Workflows | No | **Planned (0.9.0)** |
-| **GPU devices** | GRES, MIG | Device plugin or DRA via the GPU operator | Device plugin; MIG since 1.9 | **Planned: CDI, MIG instances (0.6.0)** |
-| **GPU fault handling** | Health-check scripts plus DCGM | NVSentinel (separate) | Device re-fingerprinting | **Planned (0.6.0)** |
-| **LLM serving** | No | KServe or llm-d plus Gateway API Inference Extension | No | **Planned (0.7.0)** |
-| **Model weight distribution** | Shared filesystem | Dragonfly or model caches (separate) | Host volumes | **Planned: P2P in Pickle (0.7.0)** |
+| **Job dependencies** | `afterok` and friends | Via Argo Workflows | No | **Planned (after 1.3.0)** |
+| **GPU devices** | GRES, MIG | Device plugin or DRA via the GPU operator | Device plugin; MIG since 1.9 | **Planned: CDI, MIG instances (1.1.0)** |
+| **GPU fault handling** | Health-check scripts plus DCGM | NVSentinel (separate) | Device re-fingerprinting | **Planned (1.1.0)** |
+| **LLM serving** | No | KServe or llm-d plus Gateway API Inference Extension | No | **Planned (1.2.0)** |
+| **Model weight distribution** | Shared filesystem | Dragonfly or model caches (separate) | Host volumes | **Planned: P2P in Pickle (1.2.0)** |
 | **Proven scale** | Tens of thousands of nodes | About 5,000 nodes | 10,000 claimed | **Three nodes qualified** |
 
 > **Note on Docker Swarm:** Docker Swarm mode (via `docker stack deploy`) adds multi-node orchestration, rolling deploys, overlay networking, service discovery, and secret management to the Docker engine. It occupies a similar "simple orchestrator" space. However, Swarm has been in maintenance mode since 2019, receives only security patches, and lacks built-in metrics, dashboards, GitOps, a registry, or fault injection. The Docker Compose column above reflects standalone Compose without Swarm mode.
@@ -1472,9 +1472,9 @@ throughput target was qualified for 0.2.0: 12 hours at 4,600 accepted a second,
 alongside apps and faults
 ([record](qualification/2026-10-17-v0.2.0-job-qualification.md),
 [#668](https://github.com/reliaburger/reliaburger/issues/668)). Every release gate
-since runs a jobs soak above that rate, and the 0.2.8 day run accepted
-2,649,391,295 no-op host-job tasks in 24 hours on three VMs
-([record](qualification/2026-11-14-v0.2.8-memory-run.md)).
+since runs a jobs soak above that rate, and the 0.3.5 day run accepted
+2,357,254,429 no-op host-job tasks in 24 hours on three VMs
+([record](qualification/2026-12-05-v0.3.5-day-run.md)).
 
 ### Short commands in reusable containers
 
@@ -1555,11 +1555,11 @@ with exclusive whole-device allocation before any supported sharing scheme.
 None of this is implemented yet. Current delegated jobs refuse GPU requests,
 and resident model adapters and distributed training groups don't exist. The
 plan puts them in order: GPU placement, device assignment and GPU health in
-0.6.0 (F01, [#359](https://github.com/reliaburger/reliaburger/issues/359));
+1.1.0 (F01, [#359](https://github.com/reliaburger/reliaburger/issues/359));
 model serving with weights in Pickle, inference routing and autoscaling in
-0.7.0; groups for distributed training, multi-node serving and RL in 0.8.0;
-an OpenAI-compatible batch API over resident model workers in 0.9.0; and
-fair share between teams in 0.10.0 ([roadmap](roadmap.md#releases-after-010),
+1.2.0; groups for distributed training, multi-node serving and RL in 1.3.0;
+an OpenAI-compatible batch API over resident model workers, and fair share
+between teams, after that ([roadmap](roadmap.md#releases-after-010),
 [LLM workloads research](plans/2026-10-11-research-llm-workloads.md)). Their validation
 must measure useful records/tokens or training samples per second, queue and
 serving latency, accelerator utilisation and recovery, as well as task counts.
@@ -1585,7 +1585,7 @@ Yes, Onion requires Linux kernel 5.8 or later. This covers every actively-mainta
 
 ### Q12: The design goals mention GPU scheduling. Does it support fractional GPUs?
 
-Not yet, and not whole GPUs either: no release passes a device into a container today, so an app asking for `gpu` above 0 is refused (§2). GPU placement is planned for 0.6.0 ([#359](https://github.com/reliaburger/reliaburger/issues/359)), and it allocates whole devices by identity (`gpu = 1`, `gpu = 2`, or a table naming the model and minimum memory). MIG instances that an operator has already created on an A100 or H100 count as devices too, because the hardware isolates their memory and faults. Time-slicing and MPS don't isolate memory or faults, and changing MIG layouts depends on hardware and drivers that vary across GPU generations, so those stay in v2. Rather than ship a half-baked abstraction, Reliaburger only offers sharing that the hardware enforces.
+Not yet, and not whole GPUs either: no release passes a device into a container today, so an app asking for `gpu` above 0 is refused (§2). GPU placement is planned for 1.1.0 ([#359](https://github.com/reliaburger/reliaburger/issues/359)), and it allocates whole devices by identity (`gpu = 1`, `gpu = 2`, or a table naming the model and minimum memory). MIG instances that an operator has already created on an A100 or H100 count as devices too, because the hardware isolates their memory and faults. Time-slicing and MPS don't isolate memory or faults, and changing MIG layouts depends on hardware and drivers that vary across GPU generations, so those stay in v2. Rather than ship a half-baked abstraction, Reliaburger only offers sharing that the hardware enforces.
 
 ### Q13: How does multi-tenancy work? Can one team starve the cluster?
 
@@ -1620,7 +1620,7 @@ The key difference: Kubernetes multi-cluster requires choosing, installing, and 
 
 ### Q17: Why not Slurm, or Kubernetes with Kueue, for AI work?
 
-They're the right answer at their extremes. A frontier pre-training run on thousands of GPUs belongs on Slurm, and a company that already runs many Kubernetes clusters with a platform team can assemble the GPU operator, a gang scheduler, an inference gateway and a model cache. The gap is the team with 8 to 256 GPUs that wants to serve models, fine-tune them and run the product around them without either. Slurm doesn't run services, so those teams end up running Slurm and Kubernetes side by side and bridging them. Kubernetes needs a dozen or more extra projects before a model serves well. Reliaburger's plan (0.6.0 to 0.10.0) is one binary that does both, for that middle. See the [LLM workloads research](plans/2026-10-11-research-llm-workloads.md).
+They're the right answer at their extremes. A frontier pre-training run on thousands of GPUs belongs on Slurm, and a company that already runs many Kubernetes clusters with a platform team can assemble the GPU operator, a gang scheduler, an inference gateway and a model cache. The gap is the team with 8 to 256 GPUs that wants to serve models, fine-tune them and run the product around them without either. Slurm doesn't run services, so those teams end up running Slurm and Kubernetes side by side and bridging them. Kubernetes needs a dozen or more extra projects before a model serves well. Reliaburger's plan (1.1.0 onwards) is one binary that does both, for that middle. See the [LLM workloads research](plans/2026-10-11-research-llm-workloads.md).
 
 ### Q18: Does Reliaburger replace vLLM, SGLang or Ray?
 

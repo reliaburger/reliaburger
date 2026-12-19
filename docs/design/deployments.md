@@ -27,7 +27,10 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 > (`RolloutReleased`) and the spec whose rollout failed (`RolloutFailed`,
 > decision D11-B). A node whose rollout aborts posts `/v1/rollouts/failed` to
 > the leader; the leader stops releasing that spec until a different one is
-> applied. A node reports only for itself: over mTLS the report's `node` must
+> applied. A held node keeps what it runs: it starts the held spec only as a
+> first placement, or after it lost its share (a pending entry with no live
+> instance, after a restart or power cut, #2700), and follows a scale change
+> only of the version it already runs. A node reports only for itself: over mTLS the report's `node` must
 > match the caller's certificate identity, as for placements. Full leader-coordinated rollouts, with one cluster-wide surge and
 > unavailable budget, remain the target described below.
 >
@@ -46,7 +49,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 When an App's image changes (via `git push` through Lettuce or `relish deploy` via CLI), Reliaburger performs a rolling deployment. The system replaces instances one at a time (or in batches governed by `max_surge`), ensuring that at every step in the process, at least the configured number of healthy replicas are serving traffic. The sequence for each instance is:
 
 1. Start a new instance with the new image version on the target node (using a new dynamically allocated host port).
-2. Wait for the health check to pass within `health_timeout`.
+2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` when the app writes one; else 60 s, or the time its check needs to pass once if that's longer. An app with a `port` and no `[health]` waits its implicit TCP check's whole 300 s window for the port to accept, since it never opted into a check and a slow starter mustn't roll back on every deploy; an app with neither waits 60 s for its process (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
 3. Add the new instance to Wrapper's routing pool and Onion's service map.
 4. Remove the old instance from Wrapper's routing pool and Onion's service map.
 5. Wait for in-flight requests to drain (up to `drain_timeout`).
@@ -222,6 +225,14 @@ A rolling replacement stays `Starting` in the supervisor until `finalise_rolling
 
 Before this (#1353), a one-replica app rolled with `max_surge = 1`, `max_unavailable = 0` had no healthy backend in the catalogue from the first report after the old instance began retiring until the first report after finalisation, three to six seconds on a laptop cluster, and every other node's connect hook refused the service with `EPERM`. `one_replica_rollout_keeps_a_healthy_backend_on_every_node` in `tests/cluster_failover.rs` covers it.
 
+The producer release below changed that. Its fence takes the old execution out of the committed catalogue in the same Raft entry that records it, without waiting for a report, so the catalogue can drop the old instance before any report has shown the replacement. A blue-green cut-over therefore waits for the catalogue to hold green before it retires blue (section 5.6, #2714).
+
+A rolling rollout has the same window when it retires the last old instance on its node (#2748). With one replica that's the only one: the replacement is published and `Starting`, so the next report would name it healthy, but the fence drops the old instance before that report lands, and every node's view holds no healthy backend for up to a report interval. The same goes for replicas pinned to one node, whose last old instance retires after its last replacement starts. So `rolling_redeploy` waits as the cut-over does before it retires the last old instance on this node, whether that's a planner step or the batch of surplus old instances after the loop: `await_rolled_replacements_routed` asks the `ReplacementsRouted` deploy op every 250 ms until the newest committed catalogue names every replacement started so far as a healthy backend on this node at its host port, or until `REPLACEMENT_ROUTING_PATIENCE` (30 s). Earlier old instances retire without the wait, since one of their siblings still serves beside them. A replica that another node runs may also still serve, but this node can't see that, and the wait costs at most a report interval or so when the cluster is healthy. A rollout whose `max_unavailable` retires before it starts anything has no replacements yet and nothing to wait for: it chose the outage.
+
+`one_replica_rollout_keeps_a_healthy_backend_on_every_node` can't see this window: the in-process cluster runs without durable discovery and never fences. The agent tests in `src/bun/agent/tests/cutover.rs` model the catalogue instead (`FencingCatalogue`): the fence drops an old instance at its first release ask, and a replacement gets in only through a report, which lands only while the rollout waits for one. `a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed` and `a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires` run a real rolling redeploy against that model, and the catalogue must never be left with no healthy backend. Both failed before the wait.
+
+The restoration of an aborted rollout (`restore_previous_capacity`) retires healthy replacements in the same way and doesn't wait yet. It retires a replacement only once a previous-spec instance has started in its place, and reaches its last one only after a rollout that had already retired every old instance failed, which needs a `max_unavailable` above zero.
+
 A retiring old instance also has to keep running until no node routes to it (#1355). Its drain waits only for this node's ingress connections; service-to-service callers on other nodes connect to the backend directly and drop it only when their next view arrives. So `retire_old_instance` in `src/bun/agent/deploy_worker.rs` runs two waits together before the stop signal: the ingress drain, and `await_remote_withdrawal`, which asks the leader the producer-release question (`confirm_producer_release`) every 500 ms through the `AwaitRemoteWithdrawal` deploy op. The order is:
 
 1. Publish the replacement, then begin the old instance's retirement (local withdrawal, `Stopping`, restarts fenced).
@@ -229,6 +240,8 @@ A retiring old instance also has to keep running until no node routes to it (#13
 3. Wait until the leader confirms and the ingress drain finishes, or `PRODUCER_RELEASE_PATIENCE` (5 s) passes.
 4. Stop the instance (pre-stop, `SIGTERM`, grace, `SIGKILL`).
 5. Release its addresses once the leader confirms again, which is immediate when step 3 got a confirmation; otherwise the agent loop finishes the release later (deferred retirement).
+
+Step 5 reads the runtime's launch inventory first, to prove which launch held the addresses. On the agent loop that read ends with the turn's deadline, and a read that times out is unknown, not refused: `confirm_producer_release` answers `ProducerReleasePending`, as for an unanswered leader, so the retirement is deferred and the rollout completes (#2710). Before, the timeout failed finalisation, and each orchestrator retry started another replacement fleet over the retained one.
 
 A node that never sends its receipt costs the rollout at most the 5 s patience, after which the instance stops anyway; the leader discharges that node when its view lease lapses, and step 5 still keeps the addresses until the leader confirms. An unreachable leader or uncertain discovery ownership gets the same bounded wait, logged. Without a cluster or durable discovery there is nothing to ask and no wait. No wire or state format changes: step 2 is the release request the producer always sent, only earlier, and re-fencing an execution is idempotent. `a_rolling_retirement_stops_the_old_instance_only_after_other_nodes_drop_it` in the agent tests checks that every release request before the confirmation arrives while the old instance is still running. The in-process cluster test fixture can't cover it: it runs plain HTTP without durable discovery, and the producer release refuses both.
 
@@ -819,6 +832,16 @@ Phase 3: Drain complete — stop blue set
   green: web-4 (v2, :3004), web-5 (v2, :3005), web-6 (v2, :3006)   <-- serving traffic
 ```
 
+"Switch traffic" in phase 2 has an order, and it has to hold on every node, not only the one running the app (#2714):
+
+1. Publish every green backend in this node's routing table. Blue still serves.
+2. Wait until the committed endpoint catalogue this node last received names every green backend, on this node at its host port, as healthy (`cut_over` in `src/bun/agent/deploy_worker.rs`, asking the `ReplacementsRouted` deploy op every 250 ms). Other nodes route by that catalogue, and green reaches it only through this node's next state report and the leader's next reconcile tick. Once it's committed, every later catalogue that drops blue still holds green, so no node's view goes empty. The wait gives up after `REPLACEMENT_ROUTING_PATIENCE` (30 s), with a line in the log, so a leader that can't commit can't hold the deploy for ever. A standalone node, or one without durable discovery, has no catalogue to wait for.
+3. Retire all of blue at once (section 3.5): local withdrawal, the leader's fence, which takes blue out of the catalogue in the same Raft entry, the drain and the remote-withdrawal wait together, then the stop.
+
+Step 2 needs green's reports to say `Running`. A published instance reports `Running` only while its supervisor state is `Starting` or `HealthWait` (section 3.5), so `blue_green_redeploy` moves each green instance to `Starting` before its start, as the rolling path does. It used to leave green `Preparing`, so the catalogue never counted green healthy until finalisation, after blue had retired.
+
+Before this, step 3 followed step 1 straight away. The fence removed blue from the catalogue while green was still only in the pinned node's own routing table, so every node's view, that node's included, had no backend until the next report landed: 2 to 9 s of 502s through the ingress at every switch in the 0.3.5 soaks. A rollback is a redeploy of the earlier spec and takes the same path.
+
 Blue-green requires `2 * replicas` worth of resources during the transition. The advantage is that the switch is quick (green is published as a whole, then blue drains) and nothing of blue is touched until green is healthy. The disadvantage is the resource overhead.
 
 Blue-green is configured via:
@@ -849,7 +872,7 @@ max = 10            # never scale above 10 replicas
 
 **Evaluation algorithm:**
 
-1. Every 30 seconds, the autoscaler queries Mayo for the average utilisation across all instances of the app over the `evaluation_window` (default: 5 minutes).
+1. Every 30 seconds, the autoscaler queries Mayo for the average utilisation across all instances of the app over the `evaluation_window` (default: 5 minutes), counted back from the newest complete rollup minute (see `design/scheduler-meat.md` §5.4). An app with no data is skipped, and reported once as an `autoscale` warning event if the gap outlasts the window plus two minutes.
 2. If the average exceeds `target`, compute the desired replica count: `desired = ceil(current_replicas * (current_metric / target))`.
 3. If the average is below `target * 0.8` (80% of target, to avoid flapping), compute the desired replica count using the same formula (this will produce a lower number).
 4. Clamp `desired` to `[min, max]`.
@@ -890,6 +913,8 @@ pre_stop_timeout = "20s"    # default 30s, 1s to 1h
 
 **Who sends the signal.** Each runtime reads the signal from the spec it holds: `ProcessGrill` signals the process group itself or asks the process owner, which reads its launch spec; runc runs `runc kill <id> <SIGNAL>` from the runtime intent; Apple Container runs `container kill --signal <SIGNAL>`, not `container stop`, which would kill the workload after its own 5 s default and cut every longer `stop_grace` short (#1435). Every runtime's `stop` only signals; Bun waits out the grace and sends the kill. Every graceful stop, including a Bun shutdown, therefore sends the app's signal, and `Grill::stop` keeps its one-argument shape.
 
+**The image's signal (#1309).** An app that sets no `stop_signal` gets its image's `StopSignal` (the Dockerfile's `STOPSIGNAL`), then SIGTERM, as Docker and Kubernetes do. So `StopPolicy::signal` is an `Option`: `None` means the app left it to the image, and `Some(SIGTERM)` means it chose SIGTERM over whatever the image says. Only runc pulls images, and it pulls them after it has published the runtime intent, so the intent's `spec` can't carry the image's signal. `ImageConfig` reads `StopSignal`, `ImageConfig::stop_signal_for` decides whether there's one to record (the app names none, and the image asks for something other than SIGTERM), and `owned_create` records it in the intent as `image_stop_signal` before the container starts. `RuntimeIntent::stop_signal` resolves app, then image, then SIGTERM, and `owned_stop` sends that. Because it's in the intent, an instance adopted after a Bun restart or upgrade still gets its image's signal. The image's value may be a name or a Linux number; one outside `StopSignal::ALL` (systemd's `SIGRTMIN+3`, or `SIGKILL`) is logged at create and the stop sends SIGTERM, rather than refusing an image Docker would run. Apple Container and host workloads don't read it: host workloads have no image, and the Apple adapter is deferred.
+
 **Who runs the sequence.** `bun::agent::stop_runtime_instance` runs the four steps, each with its own bound:
 
 1. `pre_stop` through `Grill::exec`, within `pre_stop_timeout`. A non-zero exit, a refused exec or an overrun is logged and the stop carries on. Dropping the exec future ends the command (the owner closes it; the plain process runtime spawns it with `kill_on_drop`).
@@ -901,7 +926,7 @@ Operator stops and retirements (`app_exit_wait`) read each instance's policy fro
 
 **Validation.** The signal and durations parse into `StopSignal` and `StopDuration`, so an unknown signal, a number, `SIGKILL`, a zero or an over-an-hour duration is a TOML parse error with the field's line. `validate_app` refuses a `pre_stop_timeout` without a `pre_stop`, an empty program, and, on an `exec` or `script` app, a program that isn't an absolute path. Such an app's pre-stop runs on the host, so it joins the app's host binaries for placement (`WorkloadRequirements::host_binaries`) and for the node's `allowed_binaries` check.
 
-**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline is still sized for the default grace; a longer stop overruns it, is retried on the next pass and joins the pending stop.
+**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline (`retirement_deadline`) starts from `retire_timeout`, sized for the node's 10 s grace by `bun::agent::stop_completion_bound`, and adds `bun::agent::app_stop_allowance`: the whole `pre_stop_timeout`, the part of `stop_grace` beyond 10 s, and one stop per sidecar (the node's grace and four confirmation timeouts), since sidecars stop one at a time after their app (#1309). It reads the spec from the assignment's `Applied` fingerprint, which is the serialised `AppSpec`. A `Pending` assignment has no spec, so it keeps the base deadline; a long stop there still overruns, is retried and joins the pending stop. That happens only for an assignment whose deploy never finished or whose instances weren't all running when the node restarted. Bun's own shutdown has a separate cap: 20 s for every stop on the node, inside the units' 30 s `TimeoutStopSec`.
 
 **Kubernetes.** `relish import` maps `terminationGracePeriodSeconds`, `lifecycle.stopSignal` and an exec `lifecycle.preStop` to the three fields and warns about the difference in how the bound works; `relish export` maps them back. `pre_stop_timeout` has no Kubernetes field.
 
@@ -1097,9 +1122,9 @@ functions, one per kind of change:
   owner, whatever the old spec said.
 - **Reads.** `GET /v1/diagnostics/apps` carries `owner`, and a policy sees it
   as `app.owner`. `GET /v1/apps/{app}/{namespace}/spec` reads one app's spec
-  back, as run and as declared, with every env value, config file content and
-  recognisable secret redacted on the leader before it answers
-  (`bun::spec_read`, #1322). `GET /v1/events` trims each node's events to a
+  back, as run and as declared, with every secret-looking env value, config
+  file content and recognisable secret redacted on the leader before it
+  answers, and plain config shown (`bun::spec_read`, #1322, #2857). `GET /v1/events` trims each node's events to a
   scoped token's namespaces before the merge takes the newest `limit`. The JSON a controller reads and writes is documented in the
   manual's "Writing a controller" chapter and pinned by
   `src/bun/api/contract_tests.rs`.
@@ -1112,8 +1137,9 @@ functions, one per kind of change:
   active `use` with its own `owner` and `namespace` as parameters and the
   apply endpoint expands it. The 0.2.4 exit test runs it on three nodes
   (`tests/cluster_failover.rs`), failing over when the node under the active
-  member is killed, with Postgres replaced by a `sleep` stand-in because the
-  fixture runs host processes.
+  member is killed, with Postgres replaced by a stand-in (Python's HTTP
+  server on the app's port, so it passes the implicit readiness check)
+  because the fixture runs host processes.
 
 ---
 
@@ -1301,7 +1327,7 @@ health_timeout = "60s"
 | `strategy` | `"rolling"` or `"blue-green"` | `"rolling"` | Deploy strategy |
 | `max_surge` | integer | `1` | Maximum extra instances during rolling update. Higher values trade resources for speed. An app with a managed volume always rolls with `max_surge = 0` (and `max_unavailable` at least 1, blue-green included), since old and new instances would share the volume. So does a host app (`exec` or `script`) with a `port`, since it listens on that port on the node itself and a replacement beside the old instance couldn't bind it (#2599). |
 | `drain_timeout` | duration string | `"30s"` | How long to wait for in-flight connections to complete before force-stopping |
-| `health_timeout` | duration string | `"60s"` | How long to wait for a new instance's health check endpoint to return success |
+| `health_timeout` | duration string | the app's `startup_timeout` (`"60s"` with no check) | How long to wait for a new instance to become ready |
 | `auto_rollback` | boolean | `true` | `true`: actively revert all upgraded instances on failure. `false`: halt and leave the mixed old/new state for the operator to decide. |
 | `autoscale.metric` | `"cpu"` or `"memory"` | (none) | Metric to scale on. Autoscaling is disabled if this section is absent. Any other value fails validation; `"memory"` also requires a `memory` request. |
 | `autoscale.target` | string (`"70%"` or `"0.7"`) | (required if autoscale set) | Target utilisation of the per-replica request (of one core for CPU with no request) |
@@ -1512,6 +1538,8 @@ The shipped tests: `auto_rollback_after_a_retirement_restores_old_capacity`, `au
 3. Deploy a new version that returns a version header in its HTTP response.
 4. Verify that the probe responses switch from v1 to v2 atomically (no mixed-version responses during the cutover).
 5. Verify zero dropped requests during the transition.
+
+`blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node` in `tests/cluster_failover.rs` (`make test-cluster`) covers the routing half on three in-process nodes: two replicas pinned to one node, a switch from v1 to v2 and a rollback to v1, with every node's service view and ingress route sampled every 50 ms. Every sample must have a healthy backend. The in-process cluster runs without durable discovery, so it never fences; the agent tests in `src/bun/agent/tests/cutover.rs` cover the fence's order.
 
 ### 10.5 Autoscale Testing
 

@@ -111,6 +111,11 @@ pub struct NodeObservation {
     pub membership_state: String,
     /// Whether that node's authenticated Bun API answered collection.
     pub agent_reachable: bool,
+    /// When the node relish asked first saw this one stop being alive,
+    /// Unix milliseconds; `None` while it's alive or when that's unknown
+    /// (#2826).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_unix_ms: Option<u64>,
 }
 
 /// The Bun build one node runs, as its `/v1/version` reports it.
@@ -130,6 +135,10 @@ pub struct BuildObservation {
     /// The node's OS update in progress, or how the last one ended.
     #[serde(default)]
     pub os_update: crate::os::rollout::OsUpdateState,
+    /// The first line of the node's `runc --version`; `None` on a node
+    /// without runc, or one too old to say (#2897).
+    #[serde(default)]
+    pub runc_version: Option<String>,
 }
 
 /// Current council composition and liveness.
@@ -224,9 +233,10 @@ pub struct ReplicaObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
     /// The scheduler placed only some replicas, and why the rest have no
-    /// node (#702).
+    /// node (#702). It's the scheduler's own value, so a dead node an app
+    /// is pinned to can be told from a lack of room (#2809).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<String>,
+    pub unschedulable: Option<crate::meat::types::Unschedulable>,
     /// The app's current spec failed to roll out on a node, so the leader
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +248,30 @@ pub struct ReplicaObservation {
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_sidecars: Vec<LaunchFailureObservation>,
+    /// Instances whose health is worth a look (#634): starting, not
+    /// ready, or withdrawn at least once in the last hour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<HealthObservation>,
+    /// Instances a node gave up on because they never passed their health
+    /// check within their `startup_timeout`, and that haven't run since,
+    /// with the node's `restart.never_healthy` message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_ready: Vec<LaunchFailureObservation>,
+    /// The app's CPU autoscaler: the replicas it wants and its maximum
+    /// (#2880). `None` when nothing scales the app on CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+}
+
+/// One instance's health as its node reports it (#634).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthObservation {
+    /// Node that reported the instance.
+    pub node: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// Its phase, timings and check.
+    pub health: crate::bun::health::InstanceHealth,
 }
 
 /// One instance the runtime refused to launch, such as for a missing binary.
@@ -260,10 +294,37 @@ pub struct FaultObservation {
     pub fault_type: String,
     /// Target resource.
     pub target: String,
+    /// The app the fault acts on; `None` for a node fault (#2842).
+    #[serde(default)]
+    pub target_app: Option<String>,
+    /// The target app's namespace; `None` for a node fault (#2843).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// For a delay or partition limited to one caller (`--from`), that
+    /// caller (#2841).
+    #[serde(default)]
+    pub source_app: Option<String>,
     /// Principal which injected the fault.
     pub injected_by: String,
     /// Remaining lifetime, in seconds.
     pub remaining_seconds: u64,
+    /// When it started, in Unix seconds (#2843).
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    /// How long it was asked to run, in seconds; zero for a kill.
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    /// Why it was injected, from `--reason` or a scenario step.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The node whose copy `id` names: `relish fault clear ID --node NODE`
+    /// clears it everywhere (#2876).
+    #[serde(default)]
+    pub node: Option<String>,
+    /// Every node the fault is on: one injection is one observation,
+    /// however many nodes hold a copy (#2876).
+    #[serde(default)]
+    pub nodes: Vec<String>,
 }
 
 /// One firing alert.
@@ -321,17 +382,54 @@ pub struct ImageCollectionObservation {
     pub unpacked_bytes: u64,
 }
 
-/// Observed cgroup CPU throttling for one application.
+/// One instance's CPU throttling over a window of its stored history
+/// (#2847): the increase of its cgroup's `cpu.stat` counters, as the
+/// node's metrics store recorded them, so it's there after the peak.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CpuThrottleObservation {
     /// Application name.
     pub app: String,
     /// Application namespace.
     pub namespace: String,
-    /// Increase in throttled CPU seconds over the observation window.
-    pub throttled_seconds_delta: f64,
-    /// Observation window in seconds.
+    /// Instance identifier.
+    pub instance: String,
+    /// Node that runs it.
+    pub node: String,
+    /// CFS periods in which it ran (`nr_periods`) over the window.
+    pub periods: u64,
+    /// Periods in which it ran out of quota (`nr_throttled`).
+    pub throttled_periods: u64,
+    /// Time it spent throttled, in seconds summed over CPUs.
+    pub throttled_seconds: f64,
+    /// The window, in seconds.
     pub window_seconds: u64,
+    /// Its CPU limit in millicores, from the cgroup's `cpu.max`; `None`
+    /// when it has none or has gone.
+    pub cpu_limit_millicores: Option<u64>,
+    /// The same counters minute by minute, oldest first (#2880).
+    #[serde(default)]
+    pub minutes: Vec<crate::bun::diagnostics::CpuThrottleMinute>,
+}
+
+/// One instance's latency histogram over a window of its stored history,
+/// minute by minute (#2849): each bucket's increase per minute, so `wtf`
+/// can add up an app's instances and relate its latency to its load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyObservation {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// Node that runs it.
+    pub node: String,
+    /// The histogram read, by its base name.
+    pub metric: String,
+    /// The buckets' `le` labels, lowest first, `+Inf` last.
+    pub bounds: Vec<String>,
+    /// Bucket increases minute by minute, oldest first.
+    pub minutes: Vec<crate::bun::diagnostics::LatencyMinute>,
 }
 
 /// Public certificate lifecycle metadata.
@@ -423,12 +521,37 @@ pub struct ClusterEvidence {
     pub isolation: Evidence<IsolationObservation>,
     /// GitOps warnings and each node's view of the cluster's configuration.
     pub gitops: Evidence<GitOpsObservation>,
+    /// The cluster's ACME settings and each `acme` host's certificate
+    /// (#1667). No key material.
+    pub acme: Evidence<crate::wrapper::acme::status::AcmeStatus>,
+    /// The failover addresses, their holders and, from the leader, why an
+    /// unheld one is unheld (#2109).
+    pub addresses: Evidence<crate::address::status::AddressListing>,
     /// What the policies in force would now say about every committed app
     /// and job (#1119), the report `relish policy audit` prints.
     pub policies: Evidence<crate::policy::audit::PolicyAudit>,
     /// Each node's council backup loop (#2016). Empty on a standalone node,
     /// which has no council to back up.
     pub backups: Evidence<Vec<BackupObservation>>,
+    /// Job runs waiting because every node that could run them is withheld
+    /// from new work (#2763).
+    pub job_waits: Evidence<Vec<JobWaitObservation>>,
+}
+
+/// A job run waiting because every node that could run it is withheld,
+/// from the leader's run list (#2763).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobWaitObservation {
+    /// The run's id.
+    pub batch_id: u64,
+    /// The run's name.
+    pub name: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The leader's reason, naming each node and why it's withheld.
+    pub reason: String,
+    /// The withheld nodes, as `node (cause)`.
+    pub nodes: Vec<String>,
 }
 
 /// One node's council backup loop, from its `GET /v1/diagnostics` (#2016).
@@ -500,6 +623,9 @@ pub struct TokenObservation {
     pub name: String,
     /// `admin`, `deployer` or `read-only`.
     pub role: String,
+    /// A person's token or an agent's.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// When its current secret was issued, Unix seconds.
     pub created_at: u64,
     /// When it expires, Unix seconds; `None` for never.
@@ -566,6 +692,44 @@ pub struct WtfFinding {
     pub correlated_events: Vec<CorrelatedEvent>,
     /// Resource affected by the finding.
     pub affected_resource: String,
+    /// The finding that explains this one, when another finding does: an
+    /// app pinned to a dead node names that node's `node-dead` finding
+    /// (#2809). The id stays this finding's own, so a caller matching on it
+    /// still does; the cause says where to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<WtfCause>,
+    /// On a `node-dead` finding, the apps the node strands, as
+    /// `app.<name>/<namespace>`. Each of their findings names the node as
+    /// its `cause` (#2809).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strands: Vec<String>,
+}
+
+/// The finding causing another (#2809).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WtfCause {
+    /// Its id, e.g. `node-dead`.
+    pub id: String,
+    /// Its resource, e.g. `node.node-3`.
+    pub affected_resource: String,
+    /// How.
+    pub relation: CauseRelation,
+}
+
+/// How a dead node, or a fault, causes an app's finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CauseRelation {
+    /// No live node has the app's required labels.
+    Pinned,
+    /// No other node can take it, e.g. for room.
+    NoOtherPlacement,
+    /// The node holds its volume.
+    VolumeHome,
+    /// The scheduler hasn't moved it yet.
+    AwaitingReplacement,
+    /// An active Smoker fault acts on the app (#2842).
+    Fault,
 }
 
 /// A diagnostic check whose evidence could not be established.

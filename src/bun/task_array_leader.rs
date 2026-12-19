@@ -1396,6 +1396,12 @@ pub struct TickInputs<'a> {
     /// [`REFUSALS_BEFORE_REQUEUE`] ticks running (see [`RefusedReports`]).
     /// Their chunks go back to the queue like a refusing holder's.
     pub stuck: BTreeSet<(u64, NodeId)>,
+    /// Nodes that take no new work this tick (see
+    /// [`super::withheld::withheld_causes`]): a
+    /// drained or unready node, or one a rollout has cordoned. They get no
+    /// new chunks; the chunks they already hold still run, and their
+    /// results still count (#2754).
+    pub withheld: BTreeSet<NodeId>,
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -1478,6 +1484,35 @@ pub fn plan_tick_reporting(
                     .map(|progress| (node.clone(), progress))
             })
             .collect();
+        // A withheld node's answer still reports what it finished; only
+        // its free slots are ignored, so it's granted nothing new (#2754).
+        let quiet: Vec<(NodeId, ArrayProgress)> = for_array
+            .iter()
+            .filter(|(node, progress)| progress.slots > 0 && inputs.withheld.contains(node))
+            .map(|(node, progress)| {
+                (
+                    node.clone(),
+                    ArrayProgress {
+                        slots: 0,
+                        ..(*progress).clone()
+                    },
+                )
+            })
+            .collect();
+        // Most ticks withhold nothing, and then the answers go as they are.
+        let zeroed: Option<Vec<(NodeId, &ArrayProgress)>> = (!quiet.is_empty()).then(|| {
+            for_array
+                .iter()
+                .map(|(node, progress)| {
+                    let progress = quiet
+                        .iter()
+                        .find(|(withheld, _)| withheld == node)
+                        .map_or(*progress, |(_, zeroed)| zeroed);
+                    (node.clone(), progress)
+                })
+                .collect()
+        });
+        let granting = zeroed.as_deref().unwrap_or(for_array.as_slice());
         if let Some(reason) = unrunnable_reason(record, &for_array, &inputs.eligible) {
             writes.push(TaskArrayWrite::Unrunnable {
                 batch_id,
@@ -1518,12 +1553,12 @@ pub fn plan_tick_reporting(
             }
         }
         let (sync, blocked) = match budget.as_deref_mut() {
-            Some(budget) => budget.plan(batch_id, record, &for_array, replay_unknown, refused),
+            Some(budget) => budget.plan(batch_id, record, granting, replay_unknown, refused),
             None => {
                 let (write, _) = plan_sync_reporting(
                     batch_id,
                     record,
-                    &for_array,
+                    granting,
                     replay_unknown,
                     u64::MAX,
                     refused,
@@ -1660,7 +1695,7 @@ async fn is_leading(state: &ApiState) -> bool {
 }
 
 /// Every node to sync, with its API URL (`None` for this node).
-async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
+pub(crate) async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
     let self_name = state
         .node_name
         .clone()
@@ -1747,49 +1782,74 @@ async fn fire_due_schedules(state: &ApiState, cursor: &mut Option<String>, cron:
         }
     }
     if !fired.is_empty() {
-        report_skipped(state, &read_task_arrays(state).await, &fired, minute, now).await;
+        report_skipped(
+            state.events.as_deref(),
+            &read_task_arrays(state).await,
+            &fired,
+            minute,
+            now,
+        )
+        .await;
     }
 }
 
-/// Emit one event for every fire this tick that was claimed but skipped
-/// because no active-run slot was free. The definition already records it.
+/// Log and emit one event for every fire this tick that was claimed but
+/// skipped: for want of an active-run slot, or because an earlier run of
+/// the same job still holds it back (#2879). The definition already records
+/// it. Returns the lines it logged.
 async fn report_skipped(
-    state: &ApiState,
+    events: Option<&tokio::sync::RwLock<crate::bun::events::EventStore>>,
     arrays: &TaskArrays,
     fired: &[DueSchedule],
     minute: i64,
     now: u64,
-) {
-    let Some(events) = &state.events else {
-        return;
-    };
+) -> Vec<String> {
+    use crate::meat::job::SkipReason;
+    let mut logged = Vec::new();
     for schedule in fired {
-        let skipped = arrays
+        let Some(skip) = arrays
             .jobs()
             .definition(&schedule.namespace, &schedule.name)
             .and_then(|record| record.skipped)
-            .is_some_and(|skip| skip.minute == minute);
-        if !skipped {
+            .filter(|skip| skip.minute == minute)
+        else {
             continue;
-        }
-        crate::diag!(
-            "bun: cron {}/{}: skipped the {minute} occurrence, no active-run slot was free",
-            schedule.namespace,
-            schedule.name
-        );
-        events.write().await.record(
-            now,
-            crate::bun::events::EventKind::JobSkipped,
-            crate::bun::events::EventSeverity::Warning,
-            Some(schedule.name.clone()),
-            Some(schedule.namespace.clone()),
-            None,
-            format!(
-                "cron job {}/{} skipped an occurrence: every active-run slot was taken",
-                schedule.namespace, schedule.name
+        };
+        let job = format!("{}/{}", schedule.namespace, schedule.name);
+        let (why, message) = match skip.reason {
+            SkipReason::Capacity => (
+                "no active-run slot was free".to_string(),
+                format!("cron job {job} skipped an occurrence: every active-run slot was taken"),
             ),
-        );
+            SkipReason::Overlap { run } => (
+                format!("run {run} is still active and overlap is forbid"),
+                format!(
+                    "cron job {job} skipped an occurrence: run {run} is still active and the schedule forbids overlap"
+                ),
+            ),
+            SkipReason::UnknownOutcome { run } => (
+                format!("run {run} has an unknown outcome nobody has acknowledged"),
+                format!(
+                    "cron job {job} skipped an occurrence: run {run} has an unknown outcome; acknowledge it to resume the schedule"
+                ),
+            ),
+        };
+        let line = format!("bun: cron {job}: skipped the {minute} occurrence, {why}");
+        crate::diag!("{line}");
+        logged.push(line);
+        if let Some(events) = events {
+            events.write().await.record(
+                now,
+                crate::bun::events::EventKind::JobSkipped,
+                crate::bun::events::EventSeverity::Warning,
+                Some(schedule.name.clone()),
+                Some(schedule.namespace.clone()),
+                None,
+                message,
+            );
+        }
     }
+    logged
 }
 
 /// What a tick reads before it calls the nodes: each node's request, and
@@ -1988,6 +2048,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // slow sync mustn't let the other nodes' refusals fail the run.
     let silence = state.task_arrays.silence_timeout;
     let eligible = eligible_nodes(&target_nodes, &memory.failing, Instant::now(), silence);
+    let unready = super::withheld::unready_nodes(state);
     let last_heard = memory.last_heard.clone();
     let now_epoch_secs = crate::meat::batch_ids::epoch_now_secs();
     // Plan under the state's read lock: nothing is copied but each array's
@@ -2011,6 +2072,9 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             now_epoch_secs,
             eligible,
             stuck,
+            withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+                .into_keys()
+                .collect(),
         };
         let mut refused = Vec::new();
         let writes = plan_tick_reporting(view.arrays, budget.as_mut(), &inputs, &mut refused);
@@ -2523,6 +2587,77 @@ mod tests {
         (arrays, at)
     }
 
+    /// #2879: a cron occurrence that `forbid` overlap held back used to
+    /// leave no trace. The leader now logs it and raises a `JobSkipped`
+    /// event naming the run still active, as it does for a capacity skip.
+    #[tokio::test]
+    async fn a_forbidden_overlap_skip_is_logged_and_raises_an_event_naming_the_run() {
+        let mut arrays = TaskArrays::default();
+        let mut definition = crate::meat::job::JobDefinition::from_spec(record(1, 1).template);
+        definition.cron = Some(crate::meat::job::CronPolicy {
+            expression: "* * * * *".into(),
+            overlap: crate::meat::job::OverlapPolicy::Forbid,
+            missed: Default::default(),
+        });
+        let mut next = 0;
+        let mut apply = |arrays: &mut TaskArrays, write: crate::meat::job::JobWrite| {
+            arrays
+                .apply(&TaskArrayWrite::Job(Box::new(write)), || {
+                    next += 1;
+                    next
+                })
+                .unwrap()
+        };
+        apply(
+            &mut arrays,
+            crate::meat::job::JobWrite::Put {
+                name: "nightly".into(),
+                namespace: "default".into(),
+                definition: Box::new(definition),
+                trigger: None,
+                now_epoch_secs: 120,
+            },
+        );
+        let fire = |minute: i64| crate::meat::job::JobWrite::Fire {
+            name: "nightly".into(),
+            namespace: "default".into(),
+            revision: 1,
+            minute,
+            now_epoch_secs: u64::try_from(minute).unwrap() * 60,
+        };
+        // Minute 3 starts run 1; minute 4 finds it still active.
+        apply(&mut arrays, fire(3));
+        apply(&mut arrays, fire(4));
+        let events = tokio::sync::RwLock::new(crate::bun::events::EventStore::new());
+        let due = [DueSchedule {
+            namespace: "default".into(),
+            name: "nightly".into(),
+            revision: 1,
+        }];
+        let logged = report_skipped(Some(&events), &arrays, &due, 4, 240).await;
+        assert_eq!(
+            logged,
+            [
+                "bun: cron default/nightly: skipped the 4 occurrence, run 1 is still active and overlap is forbid"
+            ]
+        );
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, crate::bun::events::EventKind::JobSkipped);
+        assert_eq!(recorded[0].app.as_deref(), Some("nightly"));
+        assert!(
+            recorded[0].message.contains("run 1 is still active"),
+            "{}",
+            recorded[0].message
+        );
+        // A later minute with nothing skipped reports nothing.
+        assert!(
+            report_skipped(Some(&events), &arrays, &due, 5, 300)
+                .await
+                .is_empty()
+        );
+    }
+
     fn names(due: &[DueSchedule]) -> Vec<&str> {
         due.iter().map(|due| due.name.as_str()).collect()
     }
@@ -2709,7 +2844,119 @@ mod tests {
             now_epoch_secs: 7,
             eligible: answers.iter().map(|(node, _)| node.clone()).collect(),
             stuck: BTreeSet::new(),
+            withheld: BTreeSet::new(),
         }
+    }
+
+    /// A one-task run like a cron occurrence's, id 1.
+    fn one_task_run() -> TaskArrays {
+        let mut arrays = TaskArrays::default();
+        let record = record(1, 1);
+        arrays
+            .apply(
+                &TaskArrayWrite::Register {
+                    name: "soak-job-cron".into(),
+                    namespace: "default".into(),
+                    template: Box::new(record.template),
+                    spec: record.state.spec,
+                    submitted_at_epoch_secs: 1,
+                },
+                || 1,
+            )
+            .unwrap();
+        arrays
+    }
+
+    /// The nodes a tick's `Sync` writes grant chunks to.
+    fn granted_to(writes: &[TaskArrayWrite]) -> BTreeSet<NodeId> {
+        writes
+            .iter()
+            .flat_map(|write| match write {
+                TaskArrayWrite::Sync { grants, .. } => {
+                    grants.iter().map(|(node, _)| node.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// #2754: a cron run went to the node that sorts first even while it
+    /// was drained. The run must go to a ready node instead.
+    #[test]
+    fn a_run_due_while_its_usual_node_is_drained_goes_to_another_ready_node() {
+        let arrays = one_task_run();
+        let heard = HashMap::new();
+        let answers = [
+            (node("a"), answer_for(&arrays, &node("a"), 2)),
+            (node("b"), answer_for(&arrays, &node("b"), 2)),
+        ];
+        // Undrained, the emptiest node first by name: "a".
+        let writes = plan_tick(&arrays, None, &inputs(&answers, &heard));
+        assert_eq!(granted_to(&writes), BTreeSet::from([node("a")]));
+
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert_eq!(granted_to(&writes), BTreeSet::from([node("b")]));
+    }
+
+    /// With every node drained, the run waits in the queue: it neither
+    /// lands on a drained node nor fails as unrunnable.
+    #[test]
+    fn a_run_waits_while_every_node_is_drained() {
+        let arrays = one_task_run();
+        let heard = HashMap::new();
+        let answers = [
+            (node("a"), answer_for(&arrays, &node("a"), 2)),
+            (node("b"), answer_for(&arrays, &node("b"), 2)),
+        ];
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a"), node("b")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    /// Draining a node stops new grants, not the work it already holds:
+    /// its chunks aren't taken back, and the results it reports count.
+    #[test]
+    fn a_drained_node_keeps_its_chunks_and_its_results_count() {
+        let mut arrays = running_arrays(1);
+        let heard = HashMap::new();
+        let first = [
+            (node("a"), answer_for(&arrays, &node("a"), 10)),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        for entry in tick_entries(plan_tick(&arrays, None, &inputs(&first, &heard))) {
+            arrays.apply(&entry, || 0).unwrap();
+        }
+        let held_by_a = arrays.get(1).unwrap().state.held_by(&node("a")).cloned();
+        assert!(held_by_a.is_some(), "a holds chunks before the drain");
+
+        let answers = [
+            (node("a"), answer_for(&arrays, &node("a"), 10)),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert!(
+            !writes.iter().any(|write| matches!(
+                write,
+                TaskArrayWrite::Requeue { .. } | TaskArrayWrite::Unknown { .. }
+            )),
+            "{writes:?}"
+        );
+        let [
+            TaskArrayWrite::Sync {
+                results, grants, ..
+            },
+        ] = &writes[..]
+        else {
+            panic!("expected one sync write, got {writes:?}");
+        };
+        assert!(results.iter().any(|(from, _)| *from == node("a")));
+        assert!(grants.iter().all(|(to, _)| *to == node("b")), "{grants:?}");
+        assert!(!grants.is_empty());
     }
 
     /// A node's answer refusing every running array for `reason`;

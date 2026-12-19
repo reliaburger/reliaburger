@@ -1,0 +1,16 @@
+---
+source: src/relish/commands.rs
+expression: "EnvChanged::from(&change)"
+---
+{
+  "app": "web",
+  "namespace": "shop",
+  "set": [
+    "DB_PASSWORD",
+    "POOL_SIZE"
+  ],
+  "unset": [
+    "DEBUG"
+  ],
+  "forced": false
+}

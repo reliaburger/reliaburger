@@ -179,7 +179,7 @@ mod tests {
         ]);
         let running = serde_json::json!([{
             "id": format!("{NAMESPACE}__{app}-0"), "app_name": app, "namespace": NAMESPACE,
-            "state": "running", "restart_count": 0, "host_port": null, "pid": 42
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": 42
         }]);
         axum::Router::new()
             .route(
@@ -197,7 +197,8 @@ mod tests {
                 "/v1/exec/{app}/{namespace}",
                 post(
                     |Path((app, namespace)): Path<(String, String)>| async move {
-                        let error = format!("app {app:?} not found in namespace {namespace:?}");
+                        let error =
+                            crate::bun::no_running_instance(&app, &namespace, None, Some("one"));
                         (
                             StatusCode::NOT_FOUND,
                             axum::Json(serde_json::json!({ "error": error })),
@@ -276,6 +277,8 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         }
     }
 

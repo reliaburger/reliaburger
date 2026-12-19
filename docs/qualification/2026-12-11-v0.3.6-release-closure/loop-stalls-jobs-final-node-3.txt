@@ -1,0 +1,174 @@
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun: agent loop stalled 774 ms in follow_up (consumer_sync/journal), 274 ms past its turn deadline; thread snapshot (pid 3961124, 108 threads):
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   pressure memory: some avg10=0.78 avg60=0.91 avg300=0.63 total=82205591; full avg10=0.00 avg60=0.00 avg300=0.00 total=30303746
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   pressure io: some avg10=32.70 avg60=43.56 avg300=46.17 total=3794965206; full avg10=0.00 avg60=10.90 avg300=14.37 total=201178230
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 130246 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344434a860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 130247 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344413a860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 130248 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3443f20860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 130249 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3443d10860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 130250 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3443b00860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 130251 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34438f0860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 283299 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3445c46860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 909136 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3445a31860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 909137 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3445821860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1081410 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34436cc860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1081412 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34434bc860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1081413 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34432a2860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1260803 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344308d860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1260804 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3442e78860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1694052 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3445607860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1694053 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34453f7860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1694054 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34451e7860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696170 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3442c63860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696171 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3442a53860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696172 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344283e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696173 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344262e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696174 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344241e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696175 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344220e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696176 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3441ffe860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696177 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3441dee860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696178 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3441bd9860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696179 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34419c4860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696180 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34417af860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696184 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3441581860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696185 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3441371860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696186 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3441161860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696187 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3440f51860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696188 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3440d41860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696189 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3440b31860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696190 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3440921860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696191 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3440711860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696192 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3440501860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 1696193 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34402ce860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 2471729 tokio-blocking D majflt=0 wchan=folio_wait_bit_common syscall=fsync(0x6e, 0x0, 0x0) fd 110 -> /var/lib/reliaburger/data/instances/runc/bundles/.intents/records/default__executor-da493bd59d424895ace9d73be682fc36-36/generations/5e7e218d5f6d16ebe6fb60460248c145/mutations/commands/.preparing-Gd4LPJ/.reliaburger-xVKinh
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     folio_wait_bit_common+0x17c/0x3f8
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     folio_wait_bit+0x24/0x60
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     folio_wait_writeback+0x68/0x198
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __filemap_fdatawait_range+0xa4/0x148
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     file_write_and_wait_range+0x128/0x180
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_sync_file+0x98/0x580
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_fsync+0x58/0x130
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __arm64_sys_fsync+0x24/0x50
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_el0_svc+0x28/0x58
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc+0x40/0x1e0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ... 2 more
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 2639469 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3444db3860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 2639470 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3444ba3860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 2639472 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3444989860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 2639473 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3444779860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 2639474 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3444569860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961124 bun S majflt=2 wchan=futex_do_wait syscall=futex(0xfb345226bfa0, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961126 diag-writer S majflt=0 wchan=futex_do_wait syscall=futex(0xc92ffcc663e8, 0x89, 0xffffffff)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961127 tokio-rt-worker S majflt=4 wchan=futex_do_wait syscall=futex(0xfb3451d4f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961128 tokio-rt-worker D majflt=2 wchan=__wait_on_buffer syscall=not in a syscall [ran the agent loop]
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __wait_on_buffer+0x44/0x78
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_read_bh+0xb8/0xf8
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __read_extent_tree_block+0x148/0x2d0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_find_extent+0x1b4/0x340
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_ext_map_blocks+0x94/0xc50
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_map_query_blocks+0x48/0x138
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_map_blocks+0x10c/0x3c8
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_mpage_readpages.isra.0+0x4e0/0x938
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_readahead+0x60/0x110
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     read_pages+0x84/0x328
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     page_cache_ra_order+0x2b8/0x5b8
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_sync_mmap_readahead+0x120/0x298
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ... 13 more
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961129 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb345192f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961133 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb345150f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961134 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34512fa860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961135 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34510ea860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961136 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3450eda860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961137 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3450cc5860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961138 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3450ab0860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961139 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb345089b860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961140 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3450686860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961141 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3450471860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961142 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb345025c860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961150 audit-writer S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344bfff860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961151 loop-watchdog R [this watchdog]
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961152 bun S majflt=0 wchan=futex_do_wait syscall=futex(0xc92ffcd94e08, 0x89, 0xeb)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961153 bun S majflt=0 wchan=futex_do_wait syscall=futex(0xc92ffcd94e88, 0x89, 0xe9)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961600 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb345171f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961601 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344b7bf860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961602 tokio-blocking S majflt=3 wchan=futex_do_wait syscall=futex(0xfb344b5af860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961603 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344b39f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961604 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344b18f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961605 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344af7f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961606 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344ad6f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961607 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344ab5f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961608 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344a94f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961609 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344a73f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961610 tokio-blocking D majflt=0 wchan=jbd2_log_wait_commit syscall=fdatasync(0x53, 0x0, 0x0) fd 83 -> /var/lib/reliaburger/data/task-arrays/710/ledger
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     jbd2_log_wait_commit+0xa0/0x170
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     jbd2_complete_transaction+0xa0/0xf0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_fc_commit+0x31c/0x450
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_sync_file+0x380/0x580
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_fsync+0x58/0x130
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __arm64_sys_fdatasync+0x24/0x50
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_el0_svc+0x28/0x58
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc+0x40/0x1e0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0t_64_sync_handler+0xc0/0x110
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0t_64_sync+0x1b8/0x1c0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961611 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344a31f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961612 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344a10f860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961613 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3449eff860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961614 tokio-blocking D majflt=0 wchan=folio_wait_bit_common syscall=fsync(0x96, 0x0, 0x0) fd 150 -> /var/lib/reliaburger/data/discovery/.reliaburger-WJF7aU
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     folio_wait_bit_common+0x17c/0x3f8
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     folio_wait_bit+0x24/0x60
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     folio_wait_writeback+0x68/0x198
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __filemap_fdatawait_range+0xa4/0x148
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     file_write_and_wait_range+0x128/0x180
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_sync_file+0x98/0x580
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_fsync+0x58/0x130
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __arm64_sys_fsync+0x24/0x50
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_el0_svc+0x28/0x58
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc+0x40/0x1e0
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ... 2 more
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961615 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3449adf860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961616 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34498cf860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961617 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34496bf860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961618 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34494af860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961619 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344929a860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961620 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344906c860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961621 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3448e43860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961622 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3448c2e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961623 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3448a1e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961624 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344880e860, 0x80, 0x1)
+Dec 12 02:53:48 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961625 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34485fe860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961626 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34483ee860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961627 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34481de860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961628 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3447fce860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961629 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3447dbe860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961630 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3447bae860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961631 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344799e860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961632 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344778e860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3961633 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344757e860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993198 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344732d860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993199 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb344711d860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993200 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3446f0d860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993201 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3446cee860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993710 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3446ad9860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993711 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34468c9860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993712 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34466b9860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993713 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb34464a9860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993714 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3446299860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993715 tokio-blocking S majflt=0 wchan=futex_do_wait syscall=futex(0xfb3446089860, 0x80, 0x1)
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:   tid 3993716 tokio-blocking D majflt=0 wchan=submit_bio_wait syscall=fdatasync(0x8f, 0x0, 0x0) fd 143 -> /var/lib/reliaburger/data/task-arrays/673/ledger.index
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     submit_bio_wait+0x88/0xf8
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     blkdev_issue_flush+0x64/0xc0
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     ext4_sync_file+0x3f0/0x580
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_fsync+0x58/0x130
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     __arm64_sys_fdatasync+0x24/0x50
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     invoke_syscall.constprop.0+0x60/0xf0
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc_common.constprop.0+0x114/0x140
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     do_el0_svc+0x28/0x58
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0_svc+0x40/0x1e0
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0t_64_sync_handler+0xc0/0x110
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun:     el0t_64_sync+0x1b8/0x1c0
+Dec 12 02:53:49 lima-rb-dbb1c630c030-3 bun[3961124]: bun: end of thread snapshot

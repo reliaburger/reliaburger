@@ -610,7 +610,10 @@ Here's what the check found, in `cel` 0.15:
   would disagree about the depth. Each of those inputs is invalid CEL anyway.
   No policy we've seen nests more than three. Operator chains, `1+1+1+…`, parse
   as deep as they're long without a bracket, but 1,024 bytes hold about 500
-  of them, which needs under 1 MiB. `Cargo.toml` builds `cel` and
+  of them, which needs under 1 MiB. Since `cel` 0.15.1 the parser refuses
+  more than 96 nested operators itself, as cel-go does, so a chain that long
+  is now invalid CEL. `&&` chains and prefix operators such as `!` aren't
+  counted. `Cargo.toml` builds `cel` and
   `antlr4rust` optimised in debug builds too, so tests and debug nodes use
   the stack a release does.
 - **The calls.** `Env::stdlib()` plus the strings extension, `env.compile` to
@@ -1999,8 +2002,8 @@ fields into the instance's spec as a `StopPolicy`:
 
 ```rust
 pub struct StopPolicy {
-    #[serde(default)]
-    pub signal: StopSignal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<StopSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2132,6 +2135,96 @@ holds up a reboot, and a node that takes minutes to reboot makes every OS
 rollout slower. Moving the app off the node first is the better answer for
 anything that needs longer, and it's what the rollout does for every app it
 can move.
+
+#### The image has a say too
+
+Look at the `signal` field above. It started life as a plain `StopSignal`
+with SIGTERM as its default, and that turned out to be one default too many.
+Images carry a stop signal of their own: a Dockerfile's `STOPSIGNAL` lands
+in the image config as `StopSignal`, and the official nginx image sets it to
+SIGQUIT, which is nginx's graceful shutdown. Docker and Kubernetes send it
+when you don't say otherwise. We sent SIGTERM, which tells nginx to drop
+everything at once (#1309).
+
+The fix sounds like one line: use the image's signal when the app doesn't
+name one. But with a plain `StopSignal`, "the app doesn't name one" and "the
+app asked for SIGTERM" are the same value. An app that sets `stop_signal =
+"SIGTERM"` on purpose, because its image's choice is wrong for it, must get
+SIGTERM. So the field became `Option<StopSignal>`, and the order is a chain
+of `Option`s:
+
+```rust
+pub fn signal_with_image(policy: Option<&Self>, image: Option<StopSignal>) -> StopSignal {
+    policy
+        .and_then(|policy| policy.signal)
+        .or(image)
+        .unwrap_or_default()
+}
+```
+
+If you write Go, read `and_then` as "if there's a policy, look inside it",
+`or` as "otherwise take this one", and `unwrap_or_default` as "otherwise the
+type's `Default`", which is SIGTERM. No sentinel value, and the compiler
+made us visit every place that built a policy with a bare signal.
+
+The harder question was where to keep the image's answer. The stop policy
+lives in the instance's `OciSpec`, which runc writes to its intent journal
+before it does anything else, so a crash at any point leaves a record of
+what was asked for. The image is pulled after that, so the intent's spec
+can't hold the image's signal, and we can't change it afterwards either:
+adoption after a restart compares that spec with the supervisor's, field by
+field. Keeping the signal in memory would have been easy, and it would have
+been wrong after every Bun upgrade, which keeps containers running and
+forgets everything in memory.
+
+So the intent got one more field beside the spec, `image_stop_signal`,
+written by `record_image_stop_signal` once the image config is read and
+before the container starts, the same way `retain_network` records an
+address once it's reserved. `RuntimeIntent::stop_signal` puts the chain
+above together, and `runc kill` sends what it returns. An image that asks for
+a signal we can't send (systemd images want `SIGRTMIN+3`) still runs; Bun
+logs it, and the stop sends SIGTERM. Docker would run that image, so
+refusing it would only make Reliaburger the odd one out.
+
+The test that proves it runs nginx under real runc, stops it, and reads
+nginx's own log for `signal 3 (SIGQUIT) received`, then does the same with
+`stop_signal = "SIGTERM"` and expects signal 15. It's the only way to know
+the signal reached PID 1 rather than just our journal.
+
+#### A deadline that knows the app
+
+One deadline didn't move with the hooks. When the leader moves a replica off
+a node, the node's placement loop sends its agent a retirement and waits for
+the answer, but only for `retire_timeout`, which was sized for the node's
+10 s grace. An app with a two-minute `stop_grace` overran it every time. The
+loop logged a timeout, kept ownership, asked again on its next pass, and
+that second request joined the stop still running. It worked, but it said
+"failed" for a stop that was going exactly as planned. That matters more in
+0.4.0, because a drain retires everything on a node through this path.
+
+The fix is `retirement_deadline`: the base deadline plus what the app's own
+hooks add, its whole `pre_stop_timeout`, whatever its `stop_grace` exceeds
+the node's 10 s by, and a stop for each sidecar, since they go one at a time
+after their app. The loop already has the spec: an assignment it finished
+deploying is recorded as `Applied`, with the serialised `AppSpec` as its
+fingerprint.
+
+Writing it met the borrow checker in a way worth showing. The retirements
+are a lazy stream, built by mapping over the apps to remove, and a first
+draft read each deadline from `applied` inside that `map`. But the loop
+below it updates `applied` as each retirement finishes, and a lazy iterator
+keeps its borrow alive until it's done:
+
+```text
+error[E0502]: cannot borrow `*applied` as mutable because it is also borrowed as immutable
+```
+
+In Go this would compile and read the map while you wrote to it. Rust
+refuses, so the deadlines are now read first, into a `Vec`, and the stream
+owns that. A `Pending` assignment has no spec, so it keeps the base
+deadline. That's the honest limit: an app whose deploy never finished, or
+whose instances weren't all running when the node restarted, can still
+overrun and be asked twice.
 
 ### Sidecars
 
@@ -2276,7 +2369,7 @@ for instance in self.supervisor.list_instances() {
     let key = (instance.namespace.clone(), instance.app_name.clone());
     if sidecars::runs_beside(instance.state) {
         for sidecar in self.sidecars.running_beside(&instance.id) {
-            sidecar_ids.push((key.clone(), sidecar));
+            sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
         }
     }
     pairs.push((key, instance.id.clone(), instance.is_being_created()));
@@ -2289,6 +2382,186 @@ less. A sidecar whose cgroup isn't there yet, because it's still being
 created or has just been restarted, keeps the sync stale, so the next tick
 tries again; and a finished sidecar restart marks it stale too, because its
 new cgroup has a new id.
+
+That "no owner to retire" didn't stay true. Later releases made Bun's kernel
+policy durable: the eBPF maps are pinned in bpffs, so they outlive the Bun
+that wrote them, and every instance's namespace identity has an owner in
+`egress-owners.checkpoint`, written before the kernel entry is. A restarted
+Bun reads that checkpoint, lists `cgroup_namespace_map` and `firewall_map`,
+and refuses to start if the kernel holds a source entry no owner accounts
+for. It can't just delete one, because a cgroup the map doesn't know is a
+cgroup the hook lets go anywhere: deleting the wrong entry opens a hole,
+and refusing keeps it shut.
+
+The sidecar's entry had no owner. The reconcile wrote it straight from the
+runtime's answer, and the checkpoint only recorded each instance's own
+cgroup. Nothing noticed until a soak of the 0.4.0 train killed Bun with
+`SIGKILL` on a node running an app with a sidecar (#2693). Every start after
+that failed with
+
+```
+Error: cannot restore workload ownership: kernel source entries have no original ownership
+```
+
+and systemd restarted it 120 times in five minutes. The node's map held 13
+entries and the checkpoint 11 owners. One extra was
+`default/soak-kitchen/2-sidecar-helper`. The other was
+`/reliaburger/default`, the namespace's own cgroup, which a job's delegated
+runtime binds while it runs; that one has its own journal,
+`batch-namespaces.json`, and adoption already counted it. A graceful restart
+and `relish upgrade` hit the same wall, because neither touches the pinned
+maps: shutdown stops the workloads and leaves the policy, and an upgrade
+`execv`s the new binary over the same data directory.
+
+So the owner answers for its sidecars now. `EgressBinding` grew a field:
+
+```rust
+pub sidecar_cgroups: BTreeSet<u64>,
+```
+
+A `BTreeSet` rather than a `HashSet` because it serialises in order, so the
+same owners always write the same bytes. The rule for what goes in it is one
+small function:
+
+```rust
+pub(super) fn sidecar_cgroups_to_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+) -> BTreeSet<u64> {
+    recorded
+        .iter()
+        .copied()
+        .filter(|cgroup| published.contains(cgroup))
+        .chain(live.iter().copied())
+        .collect()
+}
+```
+
+Every live sidecar cgroup, plus every one recorded before whose entry the
+kernel may still hold. `reconcile_namespace_firewall` hands the live ones to
+`record_sidecar_sources`, which checkpoints the owner whenever that set
+changes and binds a sidecar's cgroup only once the checkpoint that names it
+has landed. A write still in flight at the turn's deadline leaves the
+sidecar unbound and the sync stale, and the next tick looks again, the same
+way an instance's start waits for its own owner (#1263). A sidecar that
+restarts gets a new cgroup, so for one sync the record holds both: the new
+one is written, the reconcile deletes the old one's entry, and the next sync
+drops it from the record. Whenever Bun dies, the record is a superset of
+what the kernel holds.
+
+Adoption counts the sidecars through `owned_sources`, and the check itself
+moved into `account_kernel_sources` so a portable test can drive it with
+node 3's numbers. Retirement goes the other way: `clear_egress` deletes the
+kernel state of the instance's cgroup and each of its sidecars', skipping
+any a co-tenant still owns, then records the owner `Retired` with an empty
+sidecar set. Retirement kills the sidecars before it clears the policy, so
+none runs unbound.
+
+The checkpoint's format changed, so its schema went from 2 to 3 and
+`CURRENT.state` in `src/compatibility.rs` from 78 to 79. A node with a
+schema 2 checkpoint refuses it; before 1.0 there's no migration, and the
+node starts from a fresh cluster.
+
+Three portable tests in `src/bun/egress_owners.rs` cover the accounting:
+`a_sidecars_kernel_source_is_accounted_for_by_its_instances_owner` builds
+node 3's owner, sidecar and namespace root, and shows the same map refused
+when the sidecar isn't recorded; `a_relaunched_sidecars_old_cgroup_stays_recorded_until_its_entry_is_gone`
+walks a restart; and a checkpoint round trip refuses a sidecar cgroup on an
+owner with no namespace. `a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries`,
+in `tests/ebpf.rs`, does it for real under `make test-linux`: it deploys an
+app with a sidecar, waits for the sidecar's entry, checks the checkpoint
+names it, aborts the agent with the maps still loaded, adopts with a fresh
+one, retires the app and checks the entry is gone.
+
+The same soak turned up a cost hiding in that loop. Notice what
+`reconcile_namespace_firewall` does for an instance: if the instance's egress
+owner is recorded, it takes the cgroup id from there and moves on. A sidecar
+has no owner of its own, so the loop asked the runtime every time, and on
+runc that question is `runc state`, run through the journalled command
+supervisor, which fsyncs `mutations/commands` before it runs anything. The
+sync runs every few seconds, and more often while anything changes. So
+every running sidecar cost a journal write and an fsync per sync, on a
+loop with a 500 ms turn budget (#2727). On the soak's three nodes it hit
+the full firewall-sync limit 320 times in an hour and a half:
+
+```
+sesame: source identity for sidecar default__soak-kitchen-1__sidecar-helper did not arrive within the turn; the next tick retries
+bun: agent loop turn took 500 ms in follow_up (consumer_sync/journal): ... firewall sync 491 ms
+```
+
+It never failed a run, because each turn stayed inside its budget, just. But
+it spent almost all of it, and the fsyncs were what a slower turn queued
+behind.
+
+A sidecar's cgroup doesn't change while it runs. It changes when the
+sidecar does: a restart, alone or with its app, creates a new container in
+a new cgroup. So the loop remembers it. `SidecarRun`, the agent's record of
+one sidecar, gained a field:
+
+```rust
+cgroup: Option<u64>,
+```
+
+and the sync goes through one method:
+
+```rust
+pub(super) async fn sidecar_cgroup(
+    &mut self,
+    sidecar: &InstanceId,
+) -> Result<Option<u64>, crate::grill::GrillError> {
+    if let Some(cgroup) = self.sidecars.cgroup_of(sidecar) {
+        return Ok(Some(cgroup));
+    }
+    let cgroup = self.supervisor.grill().workload_cgroup(sidecar).await?;
+    if let Some(cgroup) = cgroup {
+        self.sidecars.remember_cgroup(sidecar, cgroup);
+    }
+    Ok(cgroup)
+}
+```
+
+The first sync after a sidecar starts asks runc once; every later one reads
+the field. `None` isn't remembered, because it means the runtime has no
+cgroup yet, and the next sync should ask again.
+
+The hard part of any cache is forgetting at the right moment, and here the
+wrong moment matters. A stale id would bind the dead cgroup and leave the
+new one with no namespace entry, and a cgroup the connect hook doesn't know
+goes anywhere. So every place that changes a sidecar's runtime clears the
+field: `mark_exited` when the state sweep sees it exit, `begin_relaunch` and
+`finish_relaunch` around a restart alone, `started_with` when its app
+restarts with it, `cancel_relaunches` when its app stops or crashes, and
+`park` when the node gate refuses it. A new registration starts with
+nothing, and so does a restarted Bun, which reads each adopted sidecar's
+cgroup once on its first sync. `remember_cgroup` also refuses to store
+anything for a sidecar that's down, restarting or parked, so an answer can't
+outlive the runtime it described. The await in `sidecar_cgroup` holds
+`&mut self`, so nothing else on the loop can change the sidecar while runc
+answers. That's the borrow checker doing the locking for us: no other code
+can touch `self.sidecars` until the method returns.
+
+Nothing in the ownership from #2693 changes. The live set handed to
+`record_sidecar_sources` is the same set of ids it was before, just read
+from memory. A restarted sidecar's old cgroup leaves the live set when it
+exits, stays in the record until its entry is deleted, and the new one is
+recorded before its entry is written.
+
+The tests count runtime calls. `MockGrill` now counts its
+`workload_cgroup` reads per instance, and five portable tests in
+`src/bun/agent/tests/sidecars.rs` drive `sidecar_cgroup` on a deployed app:
+three syncs read a running sidecar's cgroup once; a sidecar with no cgroup
+yet is asked again; a sidecar restarted alone, and one restarted with its
+app, each get their new cgroup read exactly once more; and an adopted
+sidecar is read once after a Bun restart. A unit test on `Sidecars` walks
+every lifecycle change and checks each one forgets. Under `make test-linux`,
+`a_running_sidecars_cgroup_is_read_once_and_again_after_it_restarts` in
+`tests/ebpf.rs` runs the real sync on every tick: after the sidecar's entry
+lands, four seconds of ticks read nothing. Then the sidecar crashes and
+comes back in a new cgroup at the same path, and the test waits for the new
+id to replace the old one in `cgroup_namespace_map` and in the checkpoint,
+and checks the next ticks read nothing again. Before the fix it counted one
+read per tick.
 
 The requests, meanwhile, are simple arithmetic in `app_requests`, the one
 function placement, quotas and a node's own admission all call:
@@ -3638,7 +3911,7 @@ which image, how much memory. The first contract had no read for that
 
 The spec is also where secrets live, and the answer goes to any token whose
 scope covers the app. So the view redacts on the way out, the same way for
-everyone: every env value, plain or encrypted, in the app and in each init
+everyone: every secret-looking env value in the app and in each init
 container and sidecar; every inline config file; and anything the
 redaction rules recognise in a command, argument or script. A
 `PROVIDER[...]` reference stays, because it names where a secret lives, not
@@ -3646,15 +3919,19 @@ the secret. We considered showing plain values to admins and decided
 against it: one rule is easier to trust than a rule per role, and an admin
 who wants the values has the manifest.
 
-`EnvValue` makes the env rule short:
+At first "secret-looking" meant every env value, plain or encrypted. The
+agent benchmark showed that hid the `POOL_SIZE` an operator needs, so since
+#2857 a plain value is shown unless its name or its shape says secret
+(chapter 19 has the rule, and the `[security] spec_redaction = "all"`
+setting that restores the old one). The env loop asks one function and
+writes through the map:
 
 ```rust
 for (key, value) in env.iter_mut() {
-    if matches!(value, EnvValue::Provider(_)) {
-        continue;
+    if let Some(reason) = why_secret(key, value, mode) {
+        *value = EnvValue::Plain(REDACTED.to_string());
+        redactions.hide(format!("{prefix}.{key}"), reason);
     }
-    *value = EnvValue::Plain(REDACTED.to_string());
-    redacted.push(format!("{prefix}.{key}"));
 }
 ```
 
@@ -3671,9 +3948,9 @@ pass such secrets through env.
 `iter_mut` on a `BTreeMap` yields each key by shared reference and each
 value by mutable reference, so the loop rewrites values in place while the
 keys, which decide the map's order, stay untouchable. `*value = ...` writes
-through the reference, much as `*p = x` does in C. `matches!` is a `match`
-that answers `true` or `false`, for when you only need to know which
-variant you have.
+through the reference, much as `*p = x` does in C. `if let Some(reason) =
+...` runs its block only when the function found a reason, binding it for
+the block's use.
 
 A redacted view invites one mistake: a controller reads the spec, changes
 the image, and applies the whole thing back, writing the text `[redacted]`
@@ -4215,6 +4492,23 @@ never confirms mustn't hold the stop for ever, so the test answers
 "pending" to every ask, on tokio's paused clock, and checks the wait gives
 up at its 5 s patience, not before and not after.
 
+The image's signal and the retirement deadline (#1309) have tests at each
+layer. `an_image_stop_signal_is_read_by_name_or_by_its_linux_number` and its
+refusing twin cover the image's spelling, and
+`the_apps_own_signal_beats_the_images_and_sigterm_is_the_last_resort` pins
+the order. `an_image_stop_signal_survives_recovery_and_yields_to_the_apps_own`
+records SIGQUIT in a real intent journal, drops the claim, reads the journal
+back as a restarted Bun would, and still gets SIGQUIT. Under `make
+test-linux`, `runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one`
+is the nginx test above. For the deadline,
+`the_retirement_deadline_grows_with_pre_stop_and_a_long_stop_grace` and three
+siblings check the arithmetic, and
+`an_app_whose_stop_hooks_outlast_the_base_deadline_retires_first_time` runs
+the placement loop against a stand-in agent whose stop takes 2 s, with a
+1 s base deadline and a 3 s `pre_stop_timeout`. It must see exactly one
+retirement. With the old deadline it never finished: each attempt timed out
+after a second and the next began a fresh two-second stop.
+
 ### Testing sidecars
 
 The ordering is the feature, so the agent tests in
@@ -4610,6 +4904,18 @@ the owner table has a test at the level where it lives.
   applied and `db-a` deleted. A second test points the controller at another
   namespace and gets a 403.
 
+  A third, `the_example_controller_leaves_a_ready_active_app_alone`, came
+  later and the hard way. The controller counted an app's instances whose
+  `state` was `running`. In 0.4.0 the health lifecycle (#634, chapter 1)
+  moved that word to `runtime_state` and made `state` say `ready`, so the
+  count was always zero. A healthy `db-a` looked down to the controller,
+  which failed it over to `db-b` every `threshold` checks, then back. None of
+  the tests saw it, because each one either had nothing running or stopped
+  checking once the failover it expected had happened. The fix is one word,
+  `ready`. The new test serves a ready `db-a` for more checks than the
+  threshold and expects every one to wait. The exit test below now does the
+  same on three nodes before it kills one.
+
 ### The exit test
 
 ([#1126](https://github.com/reliaburger/reliaburger/issues/1126),
@@ -4658,10 +4964,15 @@ Two things here are stand-ins, and it's better to say so plainly. **Postgres
 is a stand-in.** The fixture's nodes run each container's command as a host
 process (`tests/support/host_containers.rs`) and pull nothing, and a host
 process can't enforce a memory limit. So the test takes the published
-template and changes two lines: its image becomes one from a trusted
-registry with `command = ["/bin/sleep", "600"]`, and its memory limit goes.
-Everything else (the parameters, the port, the rack placement, the owner)
-is the published file. **The failover has no data.** The controller fails
+template and changes three lines: its image becomes one from a trusted
+registry with a command, its memory limit goes, and its port moves from
+5432 to 6397, which a developer's own Postgres won't hold. The command was
+`/bin/sleep 600` until 0.4.0. Then an app with a `port` and no `[health]`
+became ready only once that port accepts a connection (#634), and a
+stand-in that never listened never became ready, so the controller failed
+it over while it was healthy. Now it runs `python3 -m http.server` on its
+port. Everything else (the parameters, the rack placement, the owner) is
+the published file. **The failover has no data.** The controller fails
 over a cold standby, and the standby starts empty. A real database failover
 streams the data ahead of time, promotes the standby and fences the old
 primary, and that is the database's job and the controller author's, not the

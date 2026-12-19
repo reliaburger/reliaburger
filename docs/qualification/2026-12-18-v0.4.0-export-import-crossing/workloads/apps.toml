@@ -1,0 +1,54 @@
+# Crossing workloads, part 2: apps and jobs. ENC[AGE:LS0tLS1CRUdJTiBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQpZV2RsTFdWdVkzSjVjSFJwYjI0dWIzSm5MM1l4Q2kwK0lGZ3lOVFV4T1NCRk1DdE9kbTFSUzJRclRHdEJTR3d4ClVXTmlTRkIyUzI5WmVURldhR05wTlRoNGVqZ3dlRlpNUzBoWkNsUmhiVU01VDFCdE4yUXhjalpIVEVvM05XVlYKYm5SMFJtOXJZbHBWWTNGSFRteGlXWFJ6YVV0cmJsRUtMVDRnTmw5WklqMWFMeTFuY21WaGMyVWdOREpQUlM1YQpJRGdsVTFNdENtZG5VRGd5YW5WQ1NFZHRibFkyV0dsdEwxbDVjMlZ4Y2xOemVrZE9VRTVvTkRnclNuUnFWVlIzClRHMTVNbTFQVGxONVNGUXpXbFZRTkZOTkswTTVkaThLUjI1YU1DOXViRXRNZUZKUU1uaDBkVWh2SzNORFJGbHkKQ2kwdExTQTBXbmxDZG1VMlpGVkhPR1pIUzA1YWF6WXdUMnBPWW1KSUsyOVFRV1JqWWpZMVJWVlplR0pYYjBocgpDdkRDWmgvMjNrVHdPRHM5T1pUMVdRSkh4UEF5bVZVanEvUXJSQjlJRjBsMTN6ME5QM21VZXJrUlVOR0xDV0paCnlzNEx4OC9RazZzPQotLS0tLUVORCBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQo=] and
+# ENC[AGE:LS0tLS1CRUdJTiBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQpZV2RsTFdWdVkzSjVjSFJwYjI0dWIzSm5MM1l4Q2kwK0lGZ3lOVFV4T1NCUU5sWkpWVlowVUUxV1R6ZzVkREYyClJuZDZXRFJGTVVGc2RtSjVTMll2T1U1ek5YcFpSMlZWZEZkTkNsWjFNRlJ1VVRBd1pHTkdiME01YlZoVmJsTjAKYlZBdkt5dHNlbmxoZDB0VVdsQTVNbTR2V1VZdlVtOEtMVDRnWEZFNlZqOHRaM0psWVhObElFZ3NQSE5BSVhRZwpWaUJsT1dsY04zWWdNMEp4TFNrcVRRcEtaWEoxY1ZWMGRVMHlTV2x1VkdWM2FXRndSV1pTZWpnd2FXMTNjbXc0CmJuVTRid290TFMwZ2RYQlZaM1I2TjNGcWFHYzBXVTlWU2t0NlpESjRUMUZLWmt3ek1UVkZUbWR3VEU1c05ITXIKUlhGYVRRcHJxM1JKdTAvUFpzY1lYZ2VXUFExOGkzRGJnYzZDaFhMVnVsaTBnMk1UYm5ZeEVhdkNSZk9vSjF5awpTYnl5cVV0dnNVQT0KLS0tLS1FTkQgQUdFIEVOQ1JZUFRFRCBGSUxFLS0tLS0K] are replaced with ENC[AGE:...] values sealed to the old
+# cluster's key and to shop's own key.
+
+# default namespace: two replicas, a health check, ingress, a cluster-key secret
+[app.web]
+image = "ghcr.io/stefanprodan/podinfo@sha256:ec73780a8425f59ea49f5bc8cdff0d598805a224fbaa1f86c67a244f250fa9da"
+port = 9898
+replicas = 2
+memory = "64Mi-128Mi"
+env = { PODINFO_UI_MESSAGE = "crossing", API_TOKEN = "ENC[AGE:LS0tLS1CRUdJTiBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQpZV2RsTFdWdVkzSjVjSFJwYjI0dWIzSm5MM1l4Q2kwK0lGZ3lOVFV4T1NCRk1DdE9kbTFSUzJRclRHdEJTR3d4ClVXTmlTRkIyUzI5WmVURldhR05wTlRoNGVqZ3dlRlpNUzBoWkNsUmhiVU01VDFCdE4yUXhjalpIVEVvM05XVlYKYm5SMFJtOXJZbHBWWTNGSFRteGlXWFJ6YVV0cmJsRUtMVDRnTmw5WklqMWFMeTFuY21WaGMyVWdOREpQUlM1YQpJRGdsVTFNdENtZG5VRGd5YW5WQ1NFZHRibFkyV0dsdEwxbDVjMlZ4Y2xOemVrZE9VRTVvTkRnclNuUnFWVlIzClRHMTVNbTFQVGxONVNGUXpXbFZRTkZOTkswTTVkaThLUjI1YU1DOXViRXRNZUZKUU1uaDBkVWh2SzNORFJGbHkKQ2kwdExTQTBXbmxDZG1VMlpGVkhPR1pIUzA1YWF6WXdUMnBPWW1KSUsyOVFRV1JqWWpZMVJWVlplR0pYYjBocgpDdkRDWmgvMjNrVHdPRHM5T1pUMVdRSkh4UEF5bVZVanEvUXJSQjlJRjBsMTN6ME5QM21VZXJrUlVOR0xDV0paCnlzNEx4OC9RazZzPQotLS0tLUVORCBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQo=]" }
+
+[app.web.health]
+path = "/healthz"
+
+[app.web.ingress]
+host = "web.localhost"
+
+[app.web.placement]
+preferred = ["ssd=true"]
+strategy = "spread"
+
+# default namespace: a single-replica sidecar-free worker, no port
+[app.worker]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "while true; do sleep 30; done"]
+
+# shop namespace (own secret key, quota): two replicas, health, pack placement
+[app.api]
+namespace = "shop"
+image = "ghcr.io/stefanprodan/podinfo@sha256:ec73780a8425f59ea49f5bc8cdff0d598805a224fbaa1f86c67a244f250fa9da"
+port = 9898
+replicas = 2
+cpu = "100m-500m"
+memory = "64Mi-128Mi"
+env = { DB_PASSWORD = "ENC[AGE:LS0tLS1CRUdJTiBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQpZV2RsTFdWdVkzSjVjSFJwYjI0dWIzSm5MM1l4Q2kwK0lGZ3lOVFV4T1NCUU5sWkpWVlowVUUxV1R6ZzVkREYyClJuZDZXRFJGTVVGc2RtSjVTMll2T1U1ek5YcFpSMlZWZEZkTkNsWjFNRlJ1VVRBd1pHTkdiME01YlZoVmJsTjAKYlZBdkt5dHNlbmxoZDB0VVdsQTVNbTR2V1VZdlVtOEtMVDRnWEZFNlZqOHRaM0psWVhObElFZ3NQSE5BSVhRZwpWaUJsT1dsY04zWWdNMEp4TFNrcVRRcEtaWEoxY1ZWMGRVMHlTV2x1VkdWM2FXRndSV1pTZWpnd2FXMTNjbXc0CmJuVTRid290TFMwZ2RYQlZaM1I2TjNGcWFHYzBXVTlWU2t0NlpESjRUMUZLWmt3ek1UVkZUbWR3VEU1c05ITXIKUlhGYVRRcHJxM1JKdTAvUFpzY1lYZ2VXUFExOGkzRGJnYzZDaFhMVnVsaTBnMk1UYm5ZeEVhdkNSZk9vSjF5awpTYnl5cVV0dnNVQT0KLS0tLS1FTkQgQUdFIEVOQ1JZUFRFRCBGSUxFLS0tLS0K]" }
+
+[app.api.health]
+path = "/readyz"
+
+[app.api.placement]
+strategy = "pack"
+
+# batch namespace: a scheduled job (exported) and a one-shot job (left out)
+[job.nightly-report]
+namespace = "batch"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo report"]
+schedule = "*/5 * * * *"
+
+[job.hello-once]
+namespace = "batch"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo hello"]

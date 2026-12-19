@@ -1,0 +1,34 @@
+---
+source: src/relish/exec_answer.rs
+expression: json(&envelope)
+---
+{
+  "schema": "relish.agent/v2",
+  "command": "exec",
+  "ok": true,
+  "relish": {
+    "version": "0.3.6",
+    "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+  },
+  "data": {
+    "app": "web",
+    "namespace": "default",
+    "command": [
+      "test",
+      "-f",
+      "/ready"
+    ],
+    "instance": "default__web-0",
+    "node": "node-1",
+    "exit_code": 1,
+    "output": {
+      "untrusted": {
+        "origin": "workload_log",
+        "lines": []
+      }
+    }
+  },
+  "truncated": false,
+  "next": [],
+  "warnings": []
+}

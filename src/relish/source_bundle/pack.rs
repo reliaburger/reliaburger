@@ -33,6 +33,8 @@ pub const ALLOWLIST: &[&str] = &[
     "scripts/release/qualify-sustained.sh",
     "scripts/release/sustained/soak-jobs.toml",
     "scripts/release/sustained/soak-workloads.toml",
+    // The soak features' workloads, which `tests/suite/platform_policies.rs` validates.
+    "scripts/release/sustained/features",
     // `relish agent setup` installs the generated skill.
     "plugins/reliaburger/skills/reliaburger/SKILL.md",
     // The test set.
@@ -57,6 +59,8 @@ pub const ALLOWLIST: &[&str] = &[
     "image/mkosi.extra/usr/lib/systemd/system/reliaburger.service",
     // relish netboot's scripts are checked against the iPXE one (#2603).
     "image/netboot/embed.ipxe",
+    // The runc parser is checked against the appliance's runc pin (#2909).
+    "image/mkosi.conf",
     "Makefile",
     ".config",
     // The read set.

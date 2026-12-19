@@ -30,18 +30,18 @@ const EXCERPT_LINE_BYTES: usize = 160;
 /// The `relish agent manual` commands.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum ManualCommand {
-    /// Up to ten sections that mention every word, best first, each with a
-    /// short excerpt and the `show` command that prints it.
+    /// Up to ten sections that mention every word, best first, with
+    /// excerpts.
     Search {
         /// The words to look for; case doesn't matter.
         #[arg(required = true, num_args = 1..)]
         words: Vec<String>,
     },
     /// One chapter, or one section of it, as Markdown: `diagnostics` or
-    /// `diagnostics#relish-path-can-a-reach-b`.
+    /// `diagnostics#SECTION`.
     Show {
-        /// A chapter (its short name, part of it, or part of its title),
-        /// optionally followed by `#` and a section's anchor.
+        /// A chapter (short name or part of its title), optionally with `#`
+        /// and a section's anchor.
         target: String,
     },
 }
@@ -321,9 +321,11 @@ pub struct ShowData {
     pub file: String,
     /// The chapter's title.
     pub title: String,
-    /// The section's heading, or `null` for the whole chapter.
+    /// The section's heading; absent for the whole chapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<String>,
-    /// The section's anchor, or `null` for the whole chapter.
+    /// The section's anchor; absent for the whole chapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
     /// The first and last line shown, counting from 1 in `file`.
     pub lines: LineRange,

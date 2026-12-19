@@ -16,7 +16,7 @@ use std::{
 use crate::relish::output::OutputFormat;
 
 /// Broad phase of setup, used to group the final summary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     /// Host prerequisites.
@@ -445,7 +445,7 @@ pub struct StepTiming {
 
 /// How long one stage of setup took, from its first step's start to its last
 /// step's finish.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct StageTiming {
     /// The stage.
     pub stage: Stage,

@@ -14,6 +14,7 @@ pub(crate) mod first_launch;
 #[path = "../tests/support/test_cgroups.rs"]
 pub(crate) mod test_cgroups;
 
+pub mod address;
 pub mod appliance;
 pub mod brioche;
 pub mod bun;
@@ -59,5 +60,6 @@ pub mod reporting;
 pub mod sesame;
 pub mod smoker;
 pub mod testkit;
+pub mod tls_provider;
 pub mod upgrade;
 pub mod wrapper;

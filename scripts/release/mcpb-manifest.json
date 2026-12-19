@@ -11,7 +11,7 @@
   },
   "description": "Read-only Reliaburger cluster diagnosis: the relish agent commands as MCP tools.",
   "display_name": "Reliaburger relish",
-  "documentation": "https://github.com/reliaburger/reliaburger/blob/v0.3.5/docs/manual/16_working-with-an-ai-agent.md",
+  "documentation": "https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/16_working-with-an-ai-agent.md",
   "homepage": "https://reliaburger.com/agents",
   "keywords": [
     "reliaburger",
@@ -45,16 +45,12 @@
   "support": "https://github.com/reliaburger/reliaburger/issues",
   "tools": [
     {
-      "description": "How to use relish as an agent: the manual chapter, as Markdown sections",
+      "description": "How to use relish as an agent: the guide's core, with an index of the sections to fetch",
       "name": "guide"
     },
     {
       "description": "This binary's version, commit, target and cluster formats",
       "name": "version"
-    },
-    {
-      "description": "The JSON Schema of the envelope and of each command's data",
-      "name": "schema"
     },
     {
       "description": "This binary's source: version, commit, digest, file count, and the commit every node runs",
@@ -65,7 +61,7 @@
       "name": "source_tree"
     },
     {
-      "description": "Search the source with a regular expression, line by line",
+      "description": "Search relish's own source by regex: for a suspected relish bug",
       "name": "source_grep"
     },
     {
@@ -73,19 +69,23 @@
       "name": "source_show"
     },
     {
-      "description": "An app's recent log lines, newest kept, each wrapped as untrusted",
+      "description": "An app's newest log lines, as untrusted text: usually why it fails",
       "name": "logs"
     },
     {
-      "description": "Up to ten sections that mention every word, best first, each with a short excerpt and the `show` command that prints it",
+      "description": "An app's settings, labels and resources, declared and running, secrets redacted",
+      "name": "spec"
+    },
+    {
+      "description": "Up to ten sections that mention every word, best first, with excerpts",
       "name": "manual_search"
     },
     {
-      "description": "One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#relish-path-can-a-reach-b`",
+      "description": "One chapter, or one section of it, as Markdown: `diagnostics` or `diagnostics#SECTION`",
       "name": "manual_show"
     },
     {
-      "description": "The first call: `relish status`'s screen and summary, findings, unknowns, active faults and the newest events, in one bounded answer",
+      "description": "Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it",
       "name": "context"
     },
     {
@@ -99,6 +99,14 @@
     {
       "description": "What changed in a window: events, audit and deploys, newest first",
       "name": "timeline"
+    },
+    {
+      "description": "Every active fault you may see, on every node, soonest to expire first",
+      "name": "fault_list"
+    },
+    {
+      "description": "Draft a redacted bug report for a human to post. Never posts",
+      "name": "report"
     }
   ],
   "user_config": {
@@ -118,5 +126,5 @@
       "type": "string"
     }
   },
-  "version": "0.3.5"
+  "version": "0.4.0"
 }

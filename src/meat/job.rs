@@ -305,6 +305,18 @@ pub struct SkippedOccurrence {
 pub enum SkipReason {
     /// Every active-run slot, reserved headroom included, was taken.
     Capacity,
+    /// The schedule forbids overlap and `run`, an earlier run of the same
+    /// job, was still active (#2879).
+    Overlap {
+        /// The run still active.
+        run: u64,
+    },
+    /// `run`, an earlier run of the same job, has an unknown outcome that
+    /// nobody has acknowledged, so it may still be running (#2879).
+    UnknownOutcome {
+        /// The run whose outcome is unknown.
+        run: u64,
+    },
 }
 
 /// Immutable provenance of an admitted run; its execution snapshot lives in the array.
@@ -715,12 +727,28 @@ impl JobCatalog {
                     return Err("cron occurrence does not match the schedule".into());
                 }
                 record.last_observed_minute = Some(*minute);
-                if self.runs.iter().any(|(id, run)| {
-                    run.namespace == *namespace
-                        && run.name == *name
-                        && ((!run.replay_unknown && !run.unknown_owners.is_empty())
-                            || (cron.overlap == OverlapPolicy::Forbid && active.contains(id)))
-                }) {
+                // An earlier run that holds this occurrence back is named in
+                // the definition, so the leader can say which run is blocking
+                // the schedule (#2879).
+                let blocked = self
+                    .runs
+                    .iter()
+                    .filter(|(_, run)| run.namespace == *namespace && run.name == *name)
+                    .find_map(|(id, run)| {
+                        if !run.replay_unknown && !run.unknown_owners.is_empty() {
+                            Some(SkipReason::UnknownOutcome { run: *id })
+                        } else if cron.overlap == OverlapPolicy::Forbid && active.contains(id) {
+                            Some(SkipReason::Overlap { run: *id })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(reason) = blocked {
+                    record.skipped = Some(SkippedOccurrence {
+                        minute: *minute,
+                        reason,
+                    });
+                    record.skipped_count = record.skipped_count.saturating_add(1);
                     return Ok(JobPlan::Recorded);
                 }
                 (
@@ -1407,14 +1435,18 @@ mod tests {
         apply(&mut store, fire(1, 3), &mut next);
         apply(&mut store, fire(1, 4), &mut next);
         assert_eq!(next, 1);
+        let record = store.jobs().definition("default", "cleanup").unwrap();
+        assert_eq!(record.last_observed_minute, Some(4));
+        // The skip names the run that held it back, so the leader can
+        // report it (#2879).
         assert_eq!(
-            store
-                .jobs()
-                .definition("default", "cleanup")
-                .unwrap()
-                .last_observed_minute,
-            Some(4)
+            record.skipped,
+            Some(SkippedOccurrence {
+                minute: 4,
+                reason: SkipReason::Overlap { run: 1 },
+            })
         );
+        assert_eq!(record.skipped_count, 1);
         apply(
             &mut store,
             TaskArrayWrite::Cancel {
@@ -1427,6 +1459,50 @@ mod tests {
         assert_eq!(next, 1);
         apply(&mut store, fire(1, 5), &mut next);
         assert_eq!(next, 2);
+    }
+
+    #[test]
+    fn an_unacknowledged_unknown_outcome_names_its_run_as_the_skip() {
+        use crate::meat::{NodeId, index_set::IndexRangeSet};
+        let mut store = TaskArrays::default();
+        let mut next = 0;
+        apply(
+            &mut store,
+            put(definition(1, Some("* * * * *")), None),
+            &mut next,
+        );
+        apply(&mut store, fire(1, 3), &mut next);
+        let owner = NodeId::new("worker");
+        let mut chunks = IndexRangeSet::new();
+        chunks.insert(0);
+        apply(
+            &mut store,
+            TaskArrayWrite::Sync {
+                batch_id: 1,
+                now_epoch_secs: 180,
+                results: vec![],
+                grants: vec![(owner.clone(), chunks)],
+            },
+            &mut next,
+        );
+        apply(
+            &mut store,
+            TaskArrayWrite::Unknown {
+                batch_id: 1,
+                node: owner,
+            },
+            &mut next,
+        );
+        apply(&mut store, fire(1, 4), &mut next);
+        assert_eq!(next, 1);
+        let record = store.jobs().definition("default", "cleanup").unwrap();
+        assert_eq!(
+            record.skipped,
+            Some(SkippedOccurrence {
+                minute: 4,
+                reason: SkipReason::UnknownOutcome { run: 1 },
+            })
+        );
     }
 
     #[test]

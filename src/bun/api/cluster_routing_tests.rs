@@ -10,12 +10,20 @@ use super::*;
 fn relay_allows(method: &axum::http::Method, path: &str) -> bool {
     relay_peer_path(method, path).is_some()
 }
-use crate::smoker::types::{FaultRequest, FaultSummary, FaultType, ReplicaEvidence};
+use crate::smoker::types::{FaultRequest, FaultSummary, FaultType, InjectionId, ReplicaEvidence};
 use tokio_util::sync::CancellationToken;
 
 const SERVICE_TOKEN: &str = "cluster-routing-internal";
 
-type Injected = Arc<tokio::sync::Mutex<Vec<(FaultRequest, Option<ReplicaEvidence>)>>>;
+/// One fault a fake agent holds, under the local id it gave it.
+struct FakeFault {
+    id: u64,
+    request: FaultRequest,
+    evidence: Option<ReplicaEvidence>,
+    injection: Option<InjectionId>,
+}
+
+type Injected = Arc<tokio::sync::Mutex<Vec<FakeFault>>>;
 /// The snapshot operations one fake agent carried out, as `"create db/a"`.
 type SnapshotLog = Arc<tokio::sync::Mutex<Vec<String>>>;
 
@@ -32,6 +40,8 @@ struct FakeCluster {
     operator: String,
     /// A read-only token confined to the `api` app.
     api_reader: String,
+    /// A Deployer confined to the `team-a` namespace, a team's chaos token.
+    team_a_deployer: String,
     stop: CancellationToken,
 }
 
@@ -86,10 +96,19 @@ fn instance(id: &str, app: &str, state: &str) -> InstanceStatus {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
+        runtime_state: None,
     }
 }
 
-fn summary_of(id: u64, request: &FaultRequest) -> FaultSummary {
+fn summary_of(fault: &FakeFault) -> FaultSummary {
+    FaultSummary {
+        injection: fault.injection.clone(),
+        ..request_summary(fault.id, &fault.request)
+    }
+}
+
+fn request_summary(id: u64, request: &FaultRequest) -> FaultSummary {
     FaultSummary {
         task_index: None,
         id,
@@ -98,10 +117,21 @@ fn summary_of(id: u64, request: &FaultRequest) -> FaultSummary {
         namespace: request.namespace.clone(),
         target_instance: request.target_instance.clone(),
         target_node: request.target_node.clone(),
-        remaining_secs: 60,
+        // A kill is listed only while it settles (`KILL_SETTLE`, 10 s);
+        // this one was sent 4-5 s ago.
+        remaining_secs: if matches!(request.fault_type, FaultType::Kill { .. }) {
+            5
+        } else {
+            60
+        },
+        started_at_unix_secs: None,
+        duration_secs: None,
+        reason: None,
         injected_by: request.injected_by.clone(),
         node: None,
         routed: Vec::new(),
+        injection: None,
+        nodes: Vec::new(),
     }
 }
 
@@ -120,8 +150,10 @@ fn snapshot_meta(namespace: &str, app: &str, name: &str) -> crate::grill::snapsh
 }
 
 /// Answer the agent commands the routing paths use from a fixed script.
+#[allow(clippy::too_many_arguments)]
 fn spawn_fake_agent(
     name: String,
+    members: Vec<String>,
     instances: Vec<InstanceStatus>,
     desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
     injected: Injected,
@@ -130,6 +162,8 @@ fn spawn_fake_agent(
     stop: CancellationToken,
 ) {
     tokio::spawn(async move {
+        // Local ids count up and are never reused, as the registry's are.
+        let mut next_id = 1;
         loop {
             let command = tokio::select! {
                 () = stop.cancelled() => return,
@@ -144,6 +178,116 @@ fn spawn_fake_agent(
                 }
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(desired.clone());
+                }
+                AgentCommand::Nodes { response, .. } => {
+                    let nodes = members
+                        .iter()
+                        .map(|member| crate::bun::agent::NodeStatus {
+                            unreachable_since_unix_ms: None,
+                            node_id: member.clone(),
+                            address: String::new(),
+                            api_address: None,
+                            state: "alive".to_string(),
+                            incarnation: 1,
+                            is_council: false,
+                            is_leader: false,
+                            labels: Default::default(),
+                        })
+                        .collect();
+                    let _ = response.send(nodes);
+                }
+                // Each instance has its own address, loopback, so a tunnel
+                // reaches whatever listens on the port it names.
+                AgentCommand::PortForwardTarget {
+                    app_name,
+                    namespace,
+                    instance,
+                    generation,
+                    port,
+                    response,
+                } => {
+                    let candidates: Vec<_> = instances
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.app_name == app_name && candidate.namespace == namespace
+                        })
+                        .map(|candidate| crate::bun::port_forward::Candidate {
+                            instance: candidate.id.clone(),
+                            running: candidate.state == "ready",
+                            container_ip: Some(std::net::Ipv4Addr::LOCALHOST),
+                            host_port: None,
+                            generation: 1,
+                        })
+                        .collect();
+                    let _ = response.send(crate::bun::port_forward::choose_target(
+                        &candidates,
+                        &app_name,
+                        &namespace,
+                        None,
+                        instance.as_deref(),
+                        generation,
+                        port,
+                    ));
+                }
+                // An exec answers with the node it ran on, so a test can
+                // tell which node `relish exec` picked (#2682).
+                AgentCommand::Exec {
+                    app_name,
+                    namespace,
+                    instance: wanted,
+                    response,
+                    ..
+                } => {
+                    let found = instances.iter().find(|candidate| {
+                        candidate.app_name == app_name
+                            && candidate.namespace == namespace
+                            && candidate.has_live_process()
+                            && wanted.as_deref().is_none_or(|id| candidate.id == id)
+                    });
+                    let _ = response.send(match found {
+                        Some(found) => Ok(crate::grill::ExecOutput {
+                            output: format!("{name} {}", found.id),
+                            exit_code: 0,
+                            start_failure: None,
+                        }),
+                        None => Err(crate::bun::BunError::AppNotFound {
+                            app_name,
+                            namespace,
+                        }),
+                    });
+                }
+                // Every node's service map holds every app it runs, on port 80.
+                AgentCommand::ResolveAll { response } => {
+                    let _ = response.send(
+                        instances
+                            .iter()
+                            .map(|instance| crate::onion::types::ResolveResponse {
+                                app_name: instance.app_name.clone(),
+                                namespace: instance.namespace.clone(),
+                                vip: "127.128.0.2".to_string(),
+                                port: 80,
+                                healthy_backends: 1,
+                                total_backends: 1,
+                                backends: Vec::new(),
+                            })
+                            .collect(),
+                    );
+                }
+                // A path probe passes, and says which node it ran on.
+                AgentCommand::Trace {
+                    request, response, ..
+                } => {
+                    let _ = response.send(Ok(crate::onion::trace::TraceResult {
+                        schema_version: crate::onion::trace::TRACE_SCHEMA_VERSION,
+                        source: format!("{}/{}", request.source_namespace, request.source),
+                        destination: request.destination.clone(),
+                        destination_port: request.port.unwrap_or(80),
+                        source_node: name.clone(),
+                        steps: Vec::new(),
+                        overall_result: crate::onion::trace::TraceVerdict::Pass,
+                        latency_ms: None,
+                        connects: None,
+                    }));
                 }
                 AgentCommand::SnapshotCreate {
                     namespace,
@@ -194,45 +338,54 @@ fn spawn_fake_agent(
                     let _ = response.send(Ok(()));
                 }
                 AgentCommand::ListFaults { response } => {
-                    let faults = injected
-                        .lock()
-                        .await
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (request, _))| summary_of(index as u64 + 1, request))
-                        .collect();
+                    let faults = injected.lock().await.iter().map(summary_of).collect();
                     let _ = response.send(faults);
                 }
                 AgentCommand::InjectFault {
                     request,
                     replica_evidence,
+                    injection,
                     response,
                     ..
                 } => {
-                    let mut injected = injected.lock().await;
-                    let summary = summary_of(injected.len() as u64 + 1, &request);
-                    injected.push((request, replica_evidence));
+                    let fault = FakeFault {
+                        id: next_id,
+                        request,
+                        evidence: replica_evidence,
+                        injection,
+                    };
+                    next_id += 1;
+                    let summary = summary_of(&fault);
+                    injected.lock().await.push(fault);
                     let _ = response.send(Ok(summary));
                 }
                 AgentCommand::ClearAllFaults { response } => {
                     let count = injected.lock().await.drain(..).count();
                     let _ = response.send(Ok(format!("{name} cleared {count}")));
                 }
+                AgentCommand::ClearFaultsById { ids, response } => {
+                    let mut injected = injected.lock().await;
+                    let before = injected.len();
+                    injected
+                        .retain(|fault| !ids.contains(&crate::smoker::types::FaultId(fault.id)));
+                    let cleared = before - injected.len();
+                    let _ = response.send(Ok(format!("{name} cleared {cleared}")));
+                }
                 AgentCommand::ClearFault {
                     fault_id, response, ..
                 } => {
                     let mut injected = injected.lock().await;
-                    let result = match usize::try_from(fault_id) {
-                        Ok(index) if (1..=injected.len()).contains(&index) => {
-                            injected.remove(index - 1);
-                            Ok(crate::bun::agent::FaultClearance {
-                                message: format!("{name} cleared fault {fault_id}"),
-                                reservation: None,
-                            })
-                        }
-                        _ => Err(crate::bun::BunError::FaultRejected {
+                    let before = injected.len();
+                    injected.retain(|fault| fault.id != fault_id);
+                    let result = if injected.len() < before {
+                        Ok(crate::bun::agent::FaultClearance {
+                            message: format!("{name} cleared fault {fault_id}"),
+                            reservation: None,
+                        })
+                    } else {
+                        Err(crate::bun::BunError::FaultRejected {
                             reason: format!("no fault {fault_id}"),
-                        }),
+                        })
                     };
                     let _ = response.send(result);
                 }
@@ -271,6 +424,16 @@ async fn start_cluster_with_desired(
         None,
     )
     .unwrap();
+    let team_a_deployer = crate::sesame::token::create_token(
+        "team-a-chaos",
+        crate::sesame::types::ApiRole::Deployer,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
     let stop = CancellationToken::new();
     let mut listeners = Vec::new();
     let mut membership = Vec::new();
@@ -292,6 +455,7 @@ async fn start_cluster_with_desired(
             std::time::Instant::now(),
         )
         .await;
+    let members: Vec<String> = layout.iter().map(|(name, _)| name.to_string()).collect();
     let membership = Arc::new(RwLock::new(membership));
     let mut nodes = Vec::new();
     for ((name, instances), listener) in layout.into_iter().zip(listeners) {
@@ -300,6 +464,7 @@ async fn start_cluster_with_desired(
         let snapshots: SnapshotLog = Arc::default();
         spawn_fake_agent(
             name.to_string(),
+            members.clone(),
             instances,
             desired.clone(),
             Arc::clone(&injected),
@@ -308,7 +473,11 @@ async fn start_cluster_with_desired(
             stop.clone(),
         );
         let store = crate::sesame::auth::new_token_store();
-        *store.write().await = vec![created.token.clone(), api_reader.token.clone()];
+        *store.write().await = vec![
+            created.token.clone(),
+            api_reader.token.clone(),
+            team_a_deployer.token.clone(),
+        ];
         let static_capabilities = crate::bun::capabilities::StaticCapabilities {
             test_policy: crate::testkit::safety::ClusterTestPolicy {
                 safety_class: crate::testkit::safety::ClusterSafetyClass::Development,
@@ -373,6 +542,7 @@ async fn start_cluster_with_desired(
         known,
         operator: created.plaintext,
         api_reader: api_reader.plaintext,
+        team_a_deployer: team_a_deployer.plaintext,
         stop,
     }
 }
@@ -428,8 +598,8 @@ async fn a_workload_fault_reaches_the_node_that_runs_its_target() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -444,7 +614,9 @@ async fn a_workload_fault_reaches_the_node_that_runs_its_target() {
     assert!(cluster.nodes[0].injected.lock().await.is_empty());
     let owner = cluster.nodes[1].injected.lock().await;
     assert_eq!(owner.len(), 1);
-    let (request, evidence) = &owner[0];
+    let FakeFault {
+        request, evidence, ..
+    } = &owner[0];
     assert_eq!(request.fault_type, FaultType::Kill { count: 1 });
     // The owner recorded the caller's token, not a node identity.
     assert_eq!(request.injected_by, "operator");
@@ -462,8 +634,8 @@ async fn the_replica_rail_counts_replicas_on_every_node() {
     // One replica on each node: killing both leaves nothing, even though
     // each node alone would think it was only losing its own copy.
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
 
@@ -477,12 +649,93 @@ async fn the_replica_rail_counts_replicas_on_every_node() {
     assert_eq!(injected_count(&cluster).await, 1);
 }
 
+/// #2833: two kills a few seconds apart on a two-replica app. Both
+/// replicas still read `running`, so the refusal names the first kill, how
+/// long ago it was and when it settles, as text and as fields.
+#[tokio::test]
+async fn a_replica_refusal_names_the_recent_kill_it_counted() {
+    let cluster = start_cluster(vec![
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
+    ])
+    .await;
+    let (status, body) = inject(&cluster, 0, &kill(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/fault", cluster.nodes[0].url))
+        .bearer_auth(&cluster.operator)
+        .json(&kill(1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .map(|value| value.to_str().unwrap().to_string());
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(retry_after.as_deref(), Some("6"), "{body}");
+
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("replica minimum: web has 2 replicas, only 0 would survive"),
+        "{error}"
+    );
+    assert!(
+        error.contains("fault 1 killed 1 replica on node-1 4s ago"),
+        "{error}"
+    );
+    assert!(error.contains("settles in 6s"), "{error}");
+
+    assert_eq!(body["code"], "replica_minimum", "{body}");
+    let detail = &body["replica_minimum"];
+    assert_eq!(detail["service"], "web");
+    assert_eq!(detail["replicas"], 2);
+    assert_eq!(detail["surviving"], 0);
+    let settling = detail["settling"].as_array().unwrap();
+    assert_eq!(settling.len(), 1, "{body}");
+    assert_eq!(settling[0]["fault_id"], 1);
+    assert_eq!(settling[0]["node"], "node-1");
+    assert_eq!(settling[0]["replicas"], 1);
+    assert_eq!(settling[0]["ago_secs"], 4);
+    assert_eq!(settling[0]["settles_in_secs"], 6);
+    assert_eq!(body["retry_after_secs"], 6);
+    assert!(body["hint"].as_str().unwrap().contains("wait 6s"), "{body}");
+    assert_eq!(injected_count(&cluster).await, 1);
+}
+
+/// A refusal no kill contributed to has nothing to wait for: no
+/// `retry_after_secs`, no hint, no `Retry-After`.
+#[tokio::test]
+async fn a_replica_refusal_without_recent_kills_has_no_wait() {
+    let cluster = start_cluster(vec![(
+        "node-1",
+        vec![instance("default/web-0", "web", "ready")],
+    )])
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/fault", cluster.nodes[0].url))
+        .bearer_auth(&cluster.operator)
+        .json(&kill(0))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(response.headers().get("retry-after").is_none());
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "replica_minimum", "{body}");
+    assert_eq!(body["replica_minimum"]["settling"], serde_json::json!([]));
+    assert!(body.get("retry_after_secs").is_none(), "{body}");
+    assert!(body.get("hint").is_none(), "{body}");
+}
+
 #[tokio::test]
 async fn a_fault_on_several_owners_reports_every_fault_it_created() {
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
-        ("node-3", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
+        ("node-3", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
 
@@ -537,7 +790,7 @@ async fn a_network_fault_on_every_caller_lands_on_every_node() {
     // the connect hook and the DNS responder act on the caller's node.
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
         ("node-3", vec![]),
     ])
     .await;
@@ -556,21 +809,24 @@ async fn a_network_fault_on_every_caller_lands_on_every_node() {
         let injected = node.injected.lock().await;
         // Each node's share names that node, and the owner re-plans it
         // as a network fault rather than a target-owner fault.
-        assert_eq!(injected[0].0.fault_type, FaultType::DnsNxdomain);
-        assert_eq!(injected[0].1, None, "no replica evidence for traffic");
+        assert_eq!(injected[0].request.fault_type, FaultType::DnsNxdomain);
+        assert_eq!(
+            injected[0].evidence, None,
+            "no replica evidence for traffic"
+        );
     }
 }
 
 #[tokio::test]
 async fn a_network_fault_from_one_source_lands_only_where_that_source_runs() {
-    let mut other_tenant = instance("team-b/frontend-0", "frontend", "running");
+    let mut other_tenant = instance("team-b/frontend-0", "frontend", "ready");
     other_tenant.namespace = "team-b".to_string();
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
         ("node-2", vec![other_tenant]),
         (
             "node-3",
-            vec![instance("default/frontend-0", "frontend", "running")],
+            vec![instance("default/frontend-0", "frontend", "ready")],
         ),
     ])
     .await;
@@ -601,8 +857,8 @@ async fn the_cluster_fault_list_and_clear_reach_every_node() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -635,15 +891,255 @@ async fn the_cluster_fault_list_and_clear_reach_every_node() {
     assert!(cluster.nodes[1].injected.lock().await.is_empty());
 }
 
+/// A team's chaos token reads and clears its own faults on every node
+/// (#2844), and never sees or touches another tenant's.
+#[tokio::test]
+async fn a_scoped_token_lists_and_clears_only_its_own_faults_on_every_node() {
+    let mut team_b_web = instance("team-b/web-0", "web", "ready");
+    team_b_web.namespace = "team-b".to_string();
+    let mut team_a_web = instance("team-a/web-0", "web", "ready");
+    team_a_web.namespace = "team-a".to_string();
+    let cluster = start_cluster(vec![
+        ("node-1", vec![team_a_web]),
+        ("node-2", vec![team_b_web]),
+    ])
+    .await;
+    for namespace in ["team-a", "team-b"] {
+        let mut request = network(FaultType::DnsNxdomain);
+        request.namespace = Some(namespace.to_string());
+        let (status, body) = inject(&cluster, 0, &request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(injected_count(&cluster).await, 4, "one per tenant per node");
+
+    let client = reqwest::Client::new();
+    let list = |token: String| {
+        let client = client.clone();
+        let url = format!("{}/v1/fault?cluster=true", cluster.nodes[1].url);
+        async move {
+            let listing: ClusterFaultList = client
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            // One row per injection, with every node it's on (#2876).
+            let mut seen: Vec<String> = listing
+                .faults
+                .iter()
+                .map(|fault| {
+                    format!(
+                        "{}@{}",
+                        fault.namespace.as_deref().unwrap_or("-"),
+                        fault.nodes.join("+")
+                    )
+                })
+                .collect();
+            seen.sort();
+            seen
+        }
+    };
+    assert_eq!(
+        list(cluster.team_a_deployer.clone()).await,
+        vec!["team-a@node-1+node-2"]
+    );
+
+    let refused = client
+        .delete(format!(
+            "{}/v1/fault?namespace=team-b",
+            cluster.nodes[1].url
+        ))
+        .bearer_auth(&cluster.team_a_deployer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(injected_count(&cluster).await, 4);
+
+    let response = client
+        .delete(format!("{}/v1/fault", cluster.nodes[1].url))
+        .bearer_auth(&cluster.team_a_deployer)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let message = response.text().await.unwrap();
+    assert!(message.contains("node-2 cleared 1"), "{message}");
+    assert!(message.contains("node-1: node-1 cleared 1"), "{message}");
+    assert_eq!(
+        list(cluster.operator.clone()).await,
+        vec!["team-b@node-1+node-2"]
+    );
+}
+
+/// A delay on `db` from every caller, the way an agent injects one.
+fn delay_on_db() -> FaultRequest {
+    FaultRequest {
+        target_service: "db".to_string(),
+        ..network(FaultType::Delay {
+            delay_ns: 200_000_000,
+            jitter_ns: 0,
+            source_app: None,
+        })
+    }
+}
+
+/// #2876: one injection is one fault with one id, however many nodes run
+/// its callers. The cluster list shows one row naming every node, and
+/// clearing that id, from any node, clears every node's copy.
+#[tokio::test]
+async fn one_injection_on_three_nodes_is_one_fault_cleared_everywhere_by_its_id() {
+    let cluster = start_cluster(vec![
+        ("node-1", vec![]),
+        ("node-2", vec![instance("default/db-0", "db", "ready")]),
+        ("node-3", vec![]),
+    ])
+    .await;
+    let everywhere = vec!["node-1", "node-2", "node-3"];
+
+    let (status, body) = inject(&cluster, 1, &delay_on_db()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let injected: FaultSummary = serde_json::from_value(body).unwrap();
+    assert_eq!(injected.nodes, everywhere);
+    assert_eq!(injected_count(&cluster).await, 3);
+
+    let listing: ClusterFaultList = cluster.get_json(2, "/v1/fault?cluster=true").await;
+    assert_eq!(listing.faults.len(), 1, "{:?}", listing.faults);
+    let fault = &listing.faults[0];
+    assert_eq!(fault.id, injected.id);
+    assert_eq!(fault.node, injected.node);
+    assert_eq!(fault.nodes, everywhere);
+
+    // `relish fault clear ID`, connected to node-3, as an agent runs it.
+    let message = crate::relish::fault::clear_with(
+        &operator_at(&cluster, 2),
+        Some(fault.id.to_string()),
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(injected_count(&cluster).await, 0, "{message}");
+    for node in &everywhere {
+        assert!(message.contains(node), "{node} not in: {message}");
+    }
+}
+
+/// #2876: clearing any copy of an injection, by the id its own node gave
+/// it, clears the injection's other copies too.
+#[tokio::test]
+async fn clearing_one_copy_of_an_injection_clears_every_copy() {
+    let cluster = start_cluster(vec![
+        ("node-1", vec![]),
+        ("node-2", vec![instance("default/db-0", "db", "ready")]),
+        ("node-3", vec![]),
+    ])
+    .await;
+    // Something else first, so node-3's copy gets an id of its own.
+    let mut other = network(FaultType::DnsNxdomain);
+    other.target_node = Some("node-3".to_string());
+    assert_eq!(inject(&cluster, 2, &other).await.0, StatusCode::OK);
+    assert_eq!(inject(&cluster, 0, &delay_on_db()).await.0, StatusCode::OK);
+    let copy = cluster.nodes[2]
+        .injected
+        .lock()
+        .await
+        .iter()
+        .find(|fault| fault.injection.is_some())
+        .map(|fault| fault.id)
+        .unwrap();
+
+    let (status, body) = relay(
+        &cluster,
+        reqwest::Method::DELETE,
+        &format!("/v1/fault/{copy}?node=node-3"),
+        Some(cluster.operator.as_str()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Only the unrelated fault on node-3 is left.
+    assert_eq!(injected_count(&cluster).await, 1, "{body}");
+    let left = cluster.nodes[2].injected.lock().await;
+    assert_eq!(left[0].request.fault_type, FaultType::DnsNxdomain);
+}
+
+/// #2877: `relish fault clear` with no target clears every fault the token
+/// may clear (in scope for a scoped token, cluster-wide unscoped) and says
+/// what it cleared; `--node` narrows it to one node. Nothing prompts, so
+/// `--yes` and `-o json` need nothing more.
+#[tokio::test]
+async fn a_clear_with_no_target_clears_what_the_token_may_clear() {
+    let mut team_b_web = instance("team-b/web-0", "web", "ready");
+    team_b_web.namespace = "team-b".to_string();
+    let mut team_a_web = instance("team-a/web-0", "web", "ready");
+    team_a_web.namespace = "team-a".to_string();
+    let cluster = start_cluster(vec![
+        ("node-1", vec![team_a_web]),
+        ("node-2", vec![team_b_web]),
+    ])
+    .await;
+    for namespace in ["team-a", "team-b"] {
+        let mut request = network(FaultType::DnsNxdomain);
+        request.namespace = Some(namespace.to_string());
+        assert_eq!(inject(&cluster, 0, &request).await.0, StatusCode::OK);
+    }
+    assert_eq!(injected_count(&cluster).await, 4);
+
+    // A scoped token: its own namespace, on both nodes, and nothing else.
+    let team_a = crate::relish::client::BunClient::new(&cluster.nodes[1].url)
+        .with_token(&cluster.team_a_deployer);
+    let message = crate::relish::fault::clear_with(&team_a, None, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(injected_count(&cluster).await, 2, "{message}");
+    assert!(message.contains("node-1: node-1 cleared 1"), "{message}");
+    for node in &cluster.nodes {
+        for fault in node.injected.lock().await.iter() {
+            assert_eq!(fault.request.namespace.as_deref(), Some("team-b"));
+        }
+    }
+
+    // Unscoped, narrowed to one node: only that node's copy goes.
+    let operator = operator_at(&cluster, 0);
+    let message = crate::relish::fault::clear_with(&operator, None, None, Some("node-2"), true)
+        .await
+        .unwrap();
+    assert!(message.starts_with("node-2: "), "{message}");
+    assert_eq!(cluster.nodes[0].injected.lock().await.len(), 1);
+    assert!(cluster.nodes[1].injected.lock().await.is_empty());
+
+    // Unscoped with no target: everything left, cluster-wide. As JSON the
+    // answer is one message, with nothing asked on the way.
+    let message = crate::relish::fault::clear_with(&operator, None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(injected_count(&cluster).await, 0, "{message}");
+    let json = crate::relish::output::format_output(
+        &crate::relish::output::Message {
+            message: message.clone(),
+        },
+        crate::relish::OutputFormat::Json,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["message"], message);
+}
+
 #[tokio::test]
 async fn top_merges_every_node_and_warns_about_the_missing_one() {
     let cluster = start_cluster(vec![
-        ("node-1", vec![instance("default/web-0", "web", "running")]),
+        ("node-1", vec![instance("default/web-0", "web", "ready")]),
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/api-0", "api", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/api-0", "api", "ready"),
             ],
         ),
     ])
@@ -696,8 +1192,8 @@ async fn the_relay_reaches_a_peer_with_the_callers_own_credential() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/api-0", "api", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/api-0", "api", "ready"),
             ],
         ),
     ])
@@ -747,7 +1243,7 @@ async fn the_relay_reaches_a_peer_with_the_callers_own_credential() {
 async fn the_relay_reaches_a_member_gossip_no_longer_counts_as_alive() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     cluster
@@ -780,8 +1276,8 @@ async fn a_node_fault_clear_reaches_a_member_gossip_has_declared_dead() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -1072,7 +1568,7 @@ fn the_relay_forwards_exec_to_one_app_and_nothing_nested() {
 async fn the_relay_forwards_only_the_diagnostic_reads() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     let operator = Some(cluster.operator.as_str());
@@ -1112,7 +1608,7 @@ async fn the_relay_forwards_only_the_diagnostic_reads() {
 async fn the_relay_refuses_encoded_backslashes_tabs_and_newlines() {
     let cluster = start_cluster(vec![
         ("node-1", vec![]),
-        ("node-2", vec![instance("default/web-0", "web", "running")]),
+        ("node-2", vec![instance("default/web-0", "web", "ready")]),
     ])
     .await;
     let operator = Some(cluster.operator.as_str());
@@ -1153,8 +1649,8 @@ async fn the_relay_keeps_the_query_string() {
         (
             "node-2",
             vec![
-                instance("default/web-0", "web", "running"),
-                instance("default/web-1", "web", "running"),
+                instance("default/web-0", "web", "ready"),
+                instance("default/web-1", "web", "ready"),
             ],
         ),
     ])
@@ -1219,6 +1715,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         unschedulable: None,
         rollout_failed: None,
         volume_homes: homes.iter().map(ToString::to_string).collect(),
+        cpu_autoscale: None,
     }
 }
 
@@ -1406,4 +1903,393 @@ fn the_relay_forwards_each_nodes_summary_share_for_relish_nodes() {
         &axum::http::Method::POST,
         "v1/cluster/summary/node"
     ));
+}
+
+/// #2111: on a laptop cluster `relish` reaches only the first node, so a
+/// forward to an instance on another node streams through the first node's
+/// relay. The tunnel is opened on the node that runs the instance (node-1
+/// runs none of `web`, so a tunnel opened there would be refused), with the
+/// caller's own credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_streams_through_the_relay_to_the_node_that_runs_the_instance() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cluster = start_cluster(vec![
+        ("node-1", vec![instance("default/api-0", "api", "ready")]),
+        ("node-2", vec![instance("default__web-0", "web", "ready")]),
+    ])
+    .await;
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+
+    let entry =
+        crate::relish::client::BunClient::new(&cluster.nodes[0].url).with_token(&cluster.operator);
+    let spec =
+        crate::relish::port_forward::ForwardTargetSpec::parse("default/web", "default").unwrap();
+    let located = crate::relish::port_forward::locate(&entry, &spec, port)
+        .await
+        .unwrap();
+    assert_eq!(located.node, "node-2");
+    assert_eq!(located.target.instance, "default__web-0");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let forward = tokio::spawn(async move {
+        crate::relish::port_forward::serve(listener, &spec, &located, async move {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    let mut stream = tokio::net::TcpStream::connect(local).await.unwrap();
+    stream.write_all(b"through the relay").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut echoed),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(echoed, b"through the relay");
+
+    let _ = stop.send(());
+    assert_eq!(
+        forward.await.unwrap(),
+        crate::relish::port_forward::ForwardEnd::Stopped
+    );
+}
+
+/// The streamed relay passes back the far node's refusal as it was given,
+/// so a read-only caller hears `403` from the node that judged it.
+#[tokio::test]
+async fn the_streamed_relay_passes_back_a_refusal() {
+    let cluster = start_cluster(vec![
+        ("node-1", vec![]),
+        ("node-2", vec![instance("default__web-0", "web", "ready")]),
+    ])
+    .await;
+    let reader = crate::relish::client::BunClient::new(&cluster.nodes[0].url)
+        .with_token(&cluster.api_reader)
+        .via_node("node-2")
+        .unwrap();
+    let query = crate::bun::port_forward::ForwardQuery {
+        port: Some(80),
+        instance: None,
+        generation: None,
+    };
+    let refused = reader.ws_port_forward("web", "default", &query).await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::relish::RelishError::ApiError { status: 403, .. })
+        ),
+        "{:?}",
+        refused.err()
+    );
+    // A path the streamed relay doesn't carry is refused by the entry node.
+    let logs = crate::relish::client::BunClient::new(&cluster.nodes[0].url)
+        .with_token(&cluster.operator)
+        .via_node("node-2")
+        .unwrap()
+        .ws_logs("web", "default", 10)
+        .await;
+    assert!(
+        matches!(
+            logs,
+            Err(crate::relish::RelishError::ApiError { status: 404, .. })
+        ),
+        "{:?}",
+        logs.err()
+    );
+}
+
+/// Two nodes running `web`, a third running nothing: the layout the
+/// node-choice tests below share (#2682).
+async fn web_on_two_of_three_nodes() -> FakeCluster {
+    start_cluster(vec![
+        ("node-1", vec![instance("default__web-0", "web", "ready")]),
+        ("node-2", vec![instance("default__web-1", "web", "ready")]),
+        ("node-3", vec![]),
+    ])
+    .await
+}
+
+fn operator_at(cluster: &FakeCluster, entry: usize) -> crate::relish::client::BunClient {
+    crate::relish::client::BunClient::new(&cluster.nodes[entry].url).with_token(&cluster.operator)
+}
+
+/// #2682: `relish exec` sent to node-2, which runs `web`, runs there and not
+/// on node-1, the lowest-named node with an instance. Sent to node-3, which
+/// runs none, it falls back to node-1. The target names the instance and
+/// the node it ran on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_runs_on_the_node_relish_is_connected_to_when_it_has_an_instance() {
+    let cluster = web_on_two_of_three_nodes().await;
+    let command = ["hostname".to_string()];
+    for (entry, node, instance) in [
+        (1, "node-2", "default__web-1"),
+        (2, "node-1", "default__web-0"),
+    ] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, entry),
+            "web",
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+        // What relish names (on stderr and in `-o json`) is where it ran.
+        assert_eq!(target.node, node, "entry node-{}", entry + 1);
+        assert_eq!(target.instance, instance, "entry node-{}", entry + 1);
+        let output = target
+            .client
+            .exec_in("web", "default", &command, Some(&target.instance), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            output.output,
+            format!("{node} {instance}"),
+            "entry node-{}",
+            entry + 1
+        );
+    }
+}
+
+/// `relish exec --instance` takes an instance's short names, as
+/// port-forward does: `web-0` and `0` find node-1's `default__web-0` from
+/// node-2, and the request then names the full id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_finds_an_instance_by_its_short_name_on_another_node() {
+    let cluster = web_on_two_of_three_nodes().await;
+    for wanted in ["default__web-0", "web-0", "0"] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, 1),
+            "web",
+            "default",
+            Some(wanted),
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.node, "node-1", "--instance {wanted}");
+        assert_eq!(target.instance, "default__web-0", "--instance {wanted}");
+    }
+    let missing = crate::relish::node_choice::exec_client(
+        &operator_at(&cluster, 1),
+        "web",
+        "default",
+        Some("7"),
+    )
+    .await;
+    assert!(
+        matches!(
+            &missing,
+            Err(crate::relish::RelishError::ApiError { status: 404, body })
+                if body.contains("no running instance 7 of default/web")
+                    && body.contains("relish apps web --namespace default")
+        ),
+        "{:?}",
+        missing.err()
+    );
+}
+
+/// #3001: a not-ready instance is kept up, withdrawn from traffic, so an
+/// operator can get in and fix it (#634). `relish exec` must find it: on
+/// the node it's connected to, and from a node that runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_reaches_a_not_ready_instance() {
+    let cluster = start_cluster(vec![
+        (
+            "node-1",
+            vec![instance("default__web-0", "web", "not-ready")],
+        ),
+        ("node-2", vec![]),
+    ])
+    .await;
+    for entry in [0, 1] {
+        let target = crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, entry),
+            "web",
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(target.node, "node-1", "entry node-{}", entry + 1);
+        assert_eq!(
+            target.instance,
+            "default__web-0",
+            "entry node-{}",
+            entry + 1
+        );
+        let output = target
+            .client
+            .exec_in(
+                "web",
+                "default",
+                &["true".to_string()],
+                Some(&target.instance),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.output, "node-1 default__web-0");
+    }
+}
+
+/// With no `--instance`, `relish exec` lands where the app is serving: a
+/// ready instance before a not-ready one, on the node and across nodes.
+/// An instance with no process to run in is never chosen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_prefers_a_ready_instance_and_never_picks_a_stopped_one() {
+    let cluster = start_cluster(vec![
+        (
+            "node-1",
+            vec![
+                instance("default__web-0", "web", "not-ready"),
+                instance("default__web-1", "web", "ready"),
+                instance("default__api-0", "api", "stopped"),
+            ],
+        ),
+        (
+            "node-2",
+            vec![instance("default__web-2", "web", "not-ready")],
+        ),
+        ("node-3", vec![instance("default__web-3", "web", "ready")]),
+        ("node-4", vec![]),
+    ])
+    .await;
+    let target = async |entry: usize| {
+        crate::relish::node_choice::exec_client(
+            &operator_at(&cluster, entry),
+            "web",
+            "default",
+            None,
+        )
+        .await
+    };
+    let on_node_1 = target(0).await.unwrap();
+    assert_eq!(on_node_1.instance, "default__web-1");
+    // node-2 runs only a not-ready one, and is where relish is connected:
+    // that's the node the operator pointed at.
+    let on_node_2 = target(1).await.unwrap();
+    assert_eq!(on_node_2.instance, "default__web-2");
+    // From a node with none, the lowest-named node with a ready instance.
+    let elsewhere = target(3).await.unwrap();
+    assert_eq!(
+        (elsewhere.node.as_str(), elsewhere.instance.as_str()),
+        ("node-1", "default__web-1")
+    );
+    let stopped =
+        crate::relish::node_choice::exec_client(&operator_at(&cluster, 0), "api", "default", None)
+            .await;
+    assert!(
+        matches!(
+            &stopped,
+            Err(crate::relish::RelishError::ApiError { status: 404, .. })
+        ),
+        "{:?}",
+        stopped.err()
+    );
+}
+
+/// #2682: `relish path` sent to node-2 probes from node-2's instance, not
+/// from node-1's, and its answer names node-2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_probes_from_the_node_relish_is_connected_to_when_it_has_an_instance() {
+    let cluster = web_on_two_of_three_nodes().await;
+    let request = crate::onion::trace::TraceRequest {
+        source: "web".to_string(),
+        source_namespace: "default".to_string(),
+        destination: "web".to_string(),
+        destination_namespace: "default".to_string(),
+        port: None,
+        count: Some(1),
+    };
+    for (entry, expected) in [(1, "node-2"), (2, "node-1")] {
+        let result = crate::relish::path_cmd::probe_path(&request, &operator_at(&cluster, entry))
+            .await
+            .unwrap();
+        assert_eq!(result.source_node, expected, "entry node-{}", entry + 1);
+    }
+}
+
+/// #2682: `relish port-forward` sent to node-2 reaches node-2's instance,
+/// and says so, though node-1's has the lower id. Sent to node-3, which
+/// runs none, it reaches the lowest-named node's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_reaches_the_instance_on_the_node_relish_is_connected_to() {
+    let cluster = web_on_two_of_three_nodes().await;
+    let spec =
+        crate::relish::port_forward::ForwardTargetSpec::parse("default/web", "default").unwrap();
+    for (entry, node, instance) in [
+        (1, "node-2", "default__web-1"),
+        (2, "node-1", "default__web-0"),
+    ] {
+        let located = crate::relish::port_forward::locate(&operator_at(&cluster, entry), &spec, 80)
+            .await
+            .unwrap();
+        assert_eq!(located.node, node, "entry node-{}", entry + 1);
+        assert_eq!(
+            located.target.instance,
+            instance,
+            "entry node-{}",
+            entry + 1
+        );
+    }
+    // A named instance is found wherever it runs.
+    let named =
+        crate::relish::port_forward::ForwardTargetSpec::parse("default/web:0", "default").unwrap();
+    let located = crate::relish::port_forward::locate(&operator_at(&cluster, 1), &named, 80)
+        .await
+        .unwrap();
+    assert_eq!(located.node, "node-1");
+    assert_eq!(located.target.instance, "default__web-0");
+}
+
+/// #2926: the log query read the live-only table, so a member gossip
+/// suspected for a moment wasn't asked and a dead one looked absent. It
+/// now takes every remembered member with its state.
+#[tokio::test]
+async fn a_log_query_sees_suspect_and_dead_members_with_their_state() {
+    use crate::mustard::state::NodeState::{Alive, Dead, Suspect};
+    let known = KnownMembers::default();
+    let none = std::collections::BTreeSet::new();
+    let now = std::time::Instant::now();
+    let mut roster = roster_of(&[known_member("n1", 9101)], Alive);
+    roster.extend(roster_of(&[known_member("n2", 9102)], Suspect));
+    roster.extend(roster_of(&[known_member("n3", 9103)], Dead));
+    known.refresh(roster, &none, now).await;
+    let live = RwLock::new(vec![known_member("n1", 9101)]);
+
+    let mut members: Vec<(String, u16, crate::mustard::state::NodeState)> =
+        super::logs::log_query_members(Some(&known), &live)
+            .await
+            .into_iter()
+            .map(|(info, state)| (info.node_id.0, info.address.port(), state))
+            .collect();
+    members.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        members,
+        vec![
+            ("n1".to_string(), 9101, Alive),
+            ("n2".to_string(), 9102, Suspect),
+            ("n3".to_string(), 9103, Dead),
+        ]
+    );
+
+    // Without the remembered-member table, the live members alone.
+    let fallback = super::logs::log_query_members(None, &live).await;
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].1, Alive);
 }

@@ -1,0 +1,24 @@
+# The shop at small scale on the process runtime, for the knee check in
+# test_shop.py (ProcessRuntimeKnee): the same three modes and the same code
+# as the lab's image, run by `exec` on a local Bun with no container
+# runtime. One pool connection and two 10 ms queries a checkout carry
+# about 45 checkouts a second; loadgen sends 20 rps, then 60 rps for 20 s,
+# then 20 rps again.
+#
+# Host apps share the host's ports: db and web take the gym's two app
+# ports, and the metrics listeners take ephemeral ones (port 0).
+
+[app.db]
+exec = "@TESTAPP@"
+command = ["--mode", "shop-db", "--port", "@APP_PORT@"]
+env = { METRICS_PORT = "0", MAX_ACTIVE = "20", QUERY_CPU_MS = "0", QUERY_WAIT_MS = "10" }
+
+[app.web]
+exec = "@TESTAPP@"
+command = ["--mode", "shop-web", "--port", "@SECOND_PORT@"]
+env = { DB_ADDRESS = "127.0.0.1:@APP_PORT@", POOL_SIZE = "1", POOL_TIMEOUT_MS = "20000", QUERIES_PER_REQUEST = "2", RENDER_CPU_MS = "0", CACHE_WARN_INTERVAL_S = "0" }
+
+[app.loadgen]
+exec = "@TESTAPP@"
+command = ["--mode", "loadgen", "--port", "0"]
+env = { TARGET = "127.0.0.1:@SECOND_PORT@", TIMEOUT_MS = "30000", SCHEDULE = "20rps; at 25s 60rps; hold 20s; back to 20rps" }

@@ -921,15 +921,120 @@ async fn a_memory_request_smaller_than_runc_init_does_not_hold_the_start() {
     if started.is_ok() {
         wait_file(&root.path().join("shared/started")).await;
     }
+    // Read after the workload has started, so the count covers runc init.
+    let memory_events = std::fs::read_to_string(format!("{host_path}/memory.events"));
     runtime.kill(&id).await.unwrap();
     if Path::new(&host_path).exists() {
         std::fs::remove_dir(&host_path).unwrap();
     }
     assert_absent(root.path(), &id);
     started.unwrap();
-    assert!(took < Duration::from_secs(5), "start took {took:?}");
+    // The kernel's own record of throttling, not a wall-clock guess at it:
+    // a cgroup pushed past `memory.high` counts a `high` event each time
+    // its tasks are throttled into reclaim (#1955, #2801).
+    let memory_events = memory_events.unwrap();
+    let throttled = memory_events
+        .lines()
+        .find_map(|line| line.strip_prefix("high "))
+        .map(|count| count.trim().parse::<u64>().unwrap());
+    assert_eq!(throttled, Some(0), "memory.events: {memory_events}");
     assert_eq!(memory_high.unwrap().trim(), "max");
     assert_eq!(memory_max.unwrap().trim(), (64u64 << 20).to_string());
+    // A hang guard only: the throttling itself is the `high` count above.
+    assert!(took < Duration::from_secs(30), "start took {took:?}");
+}
+
+/// A program runc can't execute fails the start, naming the program. An
+/// image with no `Entrypoint` whose app sets only `args` (podinfo's, in a
+/// soak) runs its first argument as the program. runc refused it, but the
+/// start reported success with no process behind it, and the deploy failed
+/// later for want of a pid to record (#2689).
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn a_program_runc_cannot_execute_fails_the_start_naming_it() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let mut specification = spec(root.path(), "exit 0");
+    specification.process.args = vec!["--port=9898".into()];
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    let started = runtime.start(&id).await;
+    let _ = runtime.kill(&id).await;
+    assert_absent(root.path(), &id);
+    let error = started.expect_err("runc ran nothing, so the start failed");
+    assert_eq!(
+        error.launch_problem(),
+        Some(&reliaburger::grill::LaunchProblem::BinaryNotFound(
+            "--port=9898".into()
+        )),
+        "{error}"
+    );
+}
+
+/// A workload that runs and exits non-zero on its own still started: its
+/// exit is the supervisor's to handle, not a failed start (#2689).
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn a_workload_that_exits_on_its_own_still_started() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    runtime
+        .create(&id, &spec(root.path(), "echo bye >&2; exit 3"))
+        .await
+        .unwrap();
+    install_fixture(root.path(), &id);
+    let started = runtime.start(&id).await;
+    let _ = runtime.kill(&id).await;
+    assert_absent(root.path(), &id);
+    started.unwrap();
+}
+
+/// A command that exits at once is where runc 1.3.0–1.3.5 can miss its
+/// `SIGCHLD` and hang with the command a zombie (#2881, runc#5208). Two
+/// hundred of them in a row each answer, with exit 0, well inside the
+/// relay's 30 s: on a fixed runc because runc reaps, and on an affected
+/// one because the owner sees the zombie and answers for it.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_exec_of_commands_that_exit_at_once_never_hangs() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    runtime
+        .create(&id, &spec(root.path(), "exec /bin/busybox sleep 600"))
+        .await
+        .unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    let commands: [&[&str]; 2] = [
+        &["/bin/busybox", "true"],
+        &["/bin/busybox", "sh", "-c", "exit 0"],
+    ];
+    let mut slowest = Duration::ZERO;
+    let mut failure = None;
+    for round in 0..200 {
+        let command: Vec<String> = commands[round % 2].iter().map(|s| s.to_string()).collect();
+        let started = std::time::Instant::now();
+        let answer =
+            tokio::time::timeout(Duration::from_secs(20), runtime.exec(&id, &command)).await;
+        slowest = slowest.max(started.elapsed());
+        match answer {
+            Ok(Ok(output)) if output.exit_code == 0 => {}
+            other => {
+                failure = Some(format!("round {round}: {other:?}"));
+                break;
+            }
+        }
+    }
+    runtime.kill(&id).await.unwrap();
+    assert_absent(root.path(), &id);
+    assert_eq!(failure, None);
+    assert!(
+        slowest < Duration::from_secs(10),
+        "slowest exec took {slowest:?}"
+    );
 }
 
 #[tokio::test]
@@ -2660,4 +2765,262 @@ mod capacity_contract {
             volumes.display()
         );
     }
+}
+
+/// #2111: `relish port-forward` into a runc instance reaches a port inside
+/// the instance's own network namespace, at the instance's own address:
+/// nothing is published on the node, and the node's loopback has nothing on
+/// that port. The bytes cross a real tunnel, two bridges and a WebSocket,
+/// and the instance-side connection closes when the tunnel does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn a_port_forward_reaches_a_port_inside_a_runc_instances_own_network() {
+    use reliaburger::bun::port_forward::{Candidate, bridge, choose_target};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PORT: u16 = 7070;
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    // One answer per connection: the greeting, then whatever came in,
+    // echoed, until the client closes.
+    let specification = spec(
+        root.path(),
+        &format!(
+            "while true; do /bin/busybox nc -l -p {PORT} -e /bin/busybox sh -c \
+             'echo inside-the-instance; exec /bin/busybox cat'; done"
+        ),
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    let address = runtime
+        .container_ip(&id)
+        .await
+        .expect("a runc instance has its own address");
+
+    let candidates = [Candidate {
+        instance: id.0.clone(),
+        running: true,
+        container_ip: Some(address),
+        host_port: None,
+        generation: 1,
+    }];
+    // Any port of the instance's own namespace, not just a declared one.
+    let resolved =
+        choose_target(&candidates, "owned-runc", "default", None, None, None, PORT).unwrap();
+    assert_eq!(
+        resolved.address,
+        std::net::SocketAddr::from((address, PORT))
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", PORT))
+            .await
+            .is_err(),
+        "something on the node's loopback answers {PORT}; the test can't tell the two apart"
+    );
+
+    // The node's end of a tunnel: connect to the instance, as the API does.
+    let mut instance_side = None;
+    for _ in 0..100 {
+        if let Ok(stream) = tokio::net::TcpStream::connect(resolved.address).await {
+            instance_side = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let instance_side = instance_side.expect("the instance never listened");
+
+    let pair = |listener: tokio::net::TcpListener| async move {
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    };
+    let (mut local, local_bridge) =
+        pair(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).await;
+    let (ws_client, ws_server) =
+        pair(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).await;
+    let (relish_side, node_side) = tokio::join!(
+        tokio_tungstenite::client_async("ws://node/", ws_client),
+        tokio_tungstenite::accept_async(ws_server)
+    );
+    let near = tokio::spawn(bridge(
+        local_bridge,
+        relish_side.unwrap().0,
+        std::future::pending(),
+    ));
+    let far = tokio::spawn(bridge(
+        instance_side,
+        node_side.unwrap(),
+        std::future::pending(),
+    ));
+
+    local.write_all(b"through-the-tunnel\n").await.unwrap();
+    local.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), local.read_to_end(&mut answer))
+        .await
+        .expect("the instance never answered through the tunnel")
+        .unwrap();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        near.await.unwrap();
+        far.await.unwrap();
+    })
+    .await
+    .expect("a bridge outlived its connection");
+
+    runtime.kill(&id).await.unwrap();
+    assert_absent(root.path(), &id);
+    assert_eq!(answer, "inside-the-instance\nthrough-the-tunnel\n");
+}
+
+/// A spec mounting `source` at `/work` as an approved host path (#2644),
+/// with an allowed prefix and, outside it, a `secret` directory.
+fn host_path_spec(root: &Path, script: &str) -> (OciSpec, std::path::PathBuf) {
+    let base = std::fs::canonicalize(root).unwrap();
+    let source = base.join("allowed/data");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("marker"), "approved").unwrap();
+    std::fs::create_dir_all(base.join("secret")).unwrap();
+    std::fs::write(base.join("secret/marker"), "secret").unwrap();
+    let mut spec = spec(root, script);
+    spec.mounts
+        .retain(|mount| mount.destination != Path::new("/work"));
+    spec.mounts.push(reliaburger::grill::oci::OciMount {
+        destination: "/work".into(),
+        source: Some(source.clone()),
+        mount_type: Some("bind".into()),
+        options: vec!["bind".into(), "rw".into()],
+    });
+    spec.host_path_sources = vec![source.clone()];
+    (spec, source)
+}
+
+/// The race #2644 names: the node approved the host path, and before runc
+/// mounted it, someone who can write under the allowed prefix replaced the
+/// directory with a symlink to somewhere the policy refuses. runc must
+/// never mount the symlink's target; the start fails instead.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(
+        root.path(),
+        "cat /work/marker; echo leaked > /work/written; exit 0",
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    let secret = source.parent().unwrap().parent().unwrap().join("secret");
+    std::fs::rename(&source, source.with_extension("moved")).unwrap();
+    std::os::unix::fs::symlink(&secret, &source).unwrap();
+
+    let started = runtime.start(&id).await;
+    if started.is_ok() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while runtime.state(&id).await.unwrap() != ContainerState::Stopped {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let _ = runtime.kill(&id).await;
+
+    assert!(
+        !secret.join("written").exists(),
+        "the container wrote through the swapped symlink"
+    );
+    let error = started.expect_err("a host path that became a symlink fails the start");
+    assert!(error.to_string().contains("symlink"), "{error}");
+    assert_absent(root.path(), &id);
+}
+
+/// The staged mount is the approved directory, readable and writable, and
+/// it stays mounted in the container after the node has detached its
+/// staging point.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(
+        root.path(),
+        "cat /work/marker > /work/read-back; \
+         while [ ! -e /work/ping ]; do /bin/busybox sleep 0.1; done; \
+         cp /work/ping /work/pong; exec /bin/busybox sleep 60",
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+
+    runtime.start(&id).await.unwrap();
+    let bundle = root.path().join("bundles").join(&id.0);
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // Written after the start returned, so after the staging point went.
+    std::fs::write(source.join("ping"), "late").unwrap();
+    wait_file(&source.join("pong")).await;
+    let _ = runtime.kill(&id).await;
+
+    assert_eq!(
+        std::fs::read_to_string(source.join("read-back")).unwrap(),
+        "approved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join("pong")).unwrap(),
+        "late"
+    );
+    let work = config["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["destination"] == "/work")
+        .unwrap();
+    let staged = Path::new(work["source"].as_str().unwrap());
+    assert!(staged.starts_with(bundle.join("host-paths")), "{work}");
+    let staged = std::fs::canonicalize(staged).unwrap();
+    assert!(
+        !mountinfo
+            .lines()
+            .any(|line| line.split_whitespace().nth(4) == staged.to_str()),
+        "the staging point is detached once runc has the container"
+    );
+    assert_absent(root.path(), &id);
+}
+
+/// A launch that died with its staging point still mounted must not let
+/// the bundle's removal descend into the host directory behind it.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(root.path(), "exit 0");
+    runtime.create(&id, &specification).await.unwrap();
+    runtime.kill(&id).await.unwrap();
+    // What a Bun killed between staging and detaching leaves behind.
+    let mountpoint = root.path().join("bundles").join(&id.0).join("host-paths/9");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    let status = std::process::Command::new("mount")
+        .args(["--bind"])
+        .arg(&source)
+        .arg(&mountpoint)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    runtime.forget_retired(&id).await.unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(source.join("marker")).unwrap(),
+        "approved",
+        "the host directory survived the bundle's removal"
+    );
+    assert!(!root.path().join("bundles").join(&id.0).exists());
 }

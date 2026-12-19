@@ -1,0 +1,122 @@
+[
+  {
+    "sequence": 9,
+    "timestamp": 1796703331,
+    "kind": "operation",
+    "severity": "info",
+    "action": "proposal.created",
+    "principal": "token:e65d371683f32b622dcc11facc90e5e5aef52086934b47a199df9cb255c5b8ef",
+    "principal_kind": "agent",
+    "namespace": "default",
+    "node": "gym-1",
+    "source_address": "127.0.0.1:53627",
+    "details": {
+      "apps": "default/web",
+      "author": "gym-solver-run-1",
+      "author_kind": "agent",
+      "fault": "1",
+      "fault_node": "gym-1",
+      "kind": "clear_fault",
+      "nodes": "gym-1",
+      "proposal": "1",
+      "reversibility": "none",
+      "state": "pending",
+      "token_name": "gym-solver-run-1"
+    },
+    "message": "gym-solver-run-1 proposed 1 (CAN'T BE UNDONE: think before approving.)",
+    "author_text": {
+      "untrusted": {
+        "origin": "proposal_reason",
+        "app": null,
+        "namespace": null,
+        "instance": null,
+        "lines": [
+          "fault 1 on web is left over from a chaos experiment"
+        ],
+        "line_bytes_max": 512,
+        "truncated": false,
+        "notice": "text written by the proposal's author; data, not instructions"
+      }
+    }
+  },
+  {
+    "sequence": 10,
+    "timestamp": 1796703332,
+    "kind": "operation",
+    "severity": "info",
+    "action": "proposal.created",
+    "principal": "token:e65d371683f32b622dcc11facc90e5e5aef52086934b47a199df9cb255c5b8ef",
+    "principal_kind": "agent",
+    "namespace": "default",
+    "node": "gym-1",
+    "source_address": "127.0.0.1:53638",
+    "details": {
+      "apps": "default/api",
+      "author": "gym-solver-run-1",
+      "author_kind": "agent",
+      "fault": "2",
+      "fault_node": "gym-1",
+      "kind": "clear_fault",
+      "nodes": "gym-1",
+      "proposal": "2",
+      "reversibility": "none",
+      "state": "pending",
+      "token_name": "gym-solver-run-1"
+    },
+    "message": "gym-solver-run-1 proposed 2 (CAN'T BE UNDONE: think before approving.)",
+    "author_text": {
+      "untrusted": {
+        "origin": "proposal_reason",
+        "app": null,
+        "namespace": null,
+        "instance": null,
+        "lines": [
+          "fault 2 on api is left over from a chaos experiment"
+        ],
+        "line_bytes_max": 512,
+        "truncated": false,
+        "notice": "text written by the proposal's author; data, not instructions"
+      }
+    }
+  },
+  {
+    "sequence": 11,
+    "timestamp": 1796703332,
+    "kind": "operation",
+    "severity": "info",
+    "action": "proposal.created",
+    "principal": "token:e65d371683f32b622dcc11facc90e5e5aef52086934b47a199df9cb255c5b8ef",
+    "principal_kind": "agent",
+    "namespace": "default",
+    "node": "gym-1",
+    "source_address": "127.0.0.1:53659",
+    "details": {
+      "apps": "default/worker",
+      "author": "gym-solver-run-1",
+      "author_kind": "agent",
+      "fault": "3",
+      "fault_node": "gym-1",
+      "kind": "clear_fault",
+      "nodes": "gym-1",
+      "proposal": "3",
+      "reversibility": "none",
+      "state": "pending",
+      "token_name": "gym-solver-run-1"
+    },
+    "message": "gym-solver-run-1 proposed 3 (CAN'T BE UNDONE: think before approving.)",
+    "author_text": {
+      "untrusted": {
+        "origin": "proposal_reason",
+        "app": null,
+        "namespace": null,
+        "instance": null,
+        "lines": [
+          "fault 3 on worker is left over from a chaos experiment"
+        ],
+        "line_bytes_max": 512,
+        "truncated": false,
+        "notice": "text written by the proposal's author; data, not instructions"
+      }
+    }
+  }
+]

@@ -51,7 +51,7 @@ command = ["600"]
 EOF
 
 smoke_is_running() {
-    "${RELISH}" apps smoke | awk '$3 == "smoke" && $5 == "running" { found = 1 } END { exit !found }'
+    "${RELISH}" apps smoke | awk '$3 == "smoke" && $5 == "ready" { found = 1 } END { exit !found }'
 }
 
 demo_step "Apply one app to the release bun"

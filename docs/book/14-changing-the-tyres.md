@@ -1916,7 +1916,7 @@ Staging does the same with the store. `BinaryStore` is a directory path and a fi
 
 `upgrade::manager`'s `preparing_a_large_binary_leaves_the_runtime_free` runs `prepare` on a single-threaded runtime with a 96 MB candidate (a shell script that answers `--compatibility`, exits, and then carries 96 MB of padding it never reads). Beside it, a ticker task sleeps 5 ms at a time and records the longest gap between wake-ups. With one runtime thread, any work done in place stops the ticker for exactly as long as it takes. Before the change the longest gap was 489 ms of a 1.36 s `prepare`; the test allows 250 ms, a quarter of Raft's shortest election timeout.
 
-The cluster test's assertions stay as they were. (Its harness now strips local symbols as well as debug ones from the candidate it pushes: on the Mac the build had grown to 540 MB with debug symbols gone, past the registry's 512 MiB upload cap, and the suite couldn't start.) Its plan depends on who leads, and that dependence is what caught a bug that would otherwise only have shown up as a leader election per upgraded node in production logs. With the change, the leader-and-term poller showed term 1 and the same leader through all four voter swaps of two runs.
+The cluster test's assertions stay as they were. (Its harness began stripping local symbols as well as debug ones from the candidate it pushes: on the Mac the build had grown to 540 MB with debug symbols gone, past the registry's 512 MiB upload cap, and the suite couldn't start. In December the 0.4.0 train's Linux build reached 575 MB even so, because about half of an unoptimised binary is its symbol table, so the harness now strips every symbol: the fixture only has to run, and nobody reads a backtrace from it.) Its plan depends on who leads, and that dependence is what caught a bug that would otherwise only have shown up as a leader election per upgraded node in production logs. With the change, the leader-and-term poller showed term 1 and the same leader through all four voter swaps of two runs.
 
 ### What we decided not to do
 
@@ -2000,6 +2000,43 @@ The fix is in the test. The setup runs on a thread of its own, with `std::thread
 In November it failed a third way: it didn't finish. Inside a `make ci` on a Mac Studio at load average 26 it ran out of nextest's 60 s ([#2021](https://github.com/reliaburger/reliaburger/issues/2021)). The test copies, hashes and stages 96 MB and execs a fresh file, and each of those waits on a disk and a first-run scan that other builds keep busy. It took 22 s beside twelve processes writing and `F_FULLFSYNC`ing 8 MiB files, against about 3 s alone. The 250 ms bound is on the ticker's longest gap, not on `prepare`'s total, so we didn't shrink the candidate that makes a stall visible. `.config/nextest.toml` gives the test 180 s instead, as a hang guard.
 
 `upgrade::compatibility`'s `a_slow_probe_launch_leaves_the_runtime_free` is the same ticker test, around a launch made slow on purpose. It can't rely on Gatekeeper being slow (CI's Linux has no Gatekeeper at all), and a script that sleeps doesn't help: `spawn` returns as soon as exec succeeds, before the script's first line runs. Instead the test gives the command a `pre_exec` hook, which runs in the forked child just before exec, that sleeps for a second. The parent's `spawn` waits that second on any host. Before the change the ticker saw a 1.0 s gap; now it sees milliseconds. The first draft of the test passed against the old code, though. On a one-thread runtime the ticker doesn't start until the test yields, and the old launch blocked before its first `.await`, so the ticker missed it entirely. A `tokio::task::yield_now().await` before the launch lets it take its first reading.
+
+### Measuring the work, not the gap
+
+In December a sweep of tests that bet on wall-clock speed ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)) listed both ticker tests again, as tests a busy enough host can fail with nothing wrong. The October measurements had already shown why: across a 378 ms gap, the runtime thread used under 0.3 ms of CPU. A ticker measures how long the thread went without running, and a loaded host can make that long without `prepare` doing anything. So we stopped asking the clock.
+
+On a one-thread runtime, the test's own thread is the runtime's only worker, so the work `prepare` does in place is CPU time spent by that thread. `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` reads a thread's CPU time on Linux and macOS, and unlike the wall clock it doesn't grow while the thread waits for a core:
+
+```rust
+fn thread_cpu_time() -> std::time::Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `CLOCK_THREAD_CPUTIME_ID` is a valid clock on Linux and
+    // macOS, and `time` is a valid, exclusively borrowed out-pointer
+    // for the duration of the call.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(status, 0, "clock_gettime failed");
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+```
+
+`clock_gettime` is a C function, so calling it is `unsafe`: it writes through a pointer, and the compiler can't check what's at the other end. `&mut time` coerces to the `*mut timespec` the binding asks for, and the `// SAFETY:` comment is our side of the bargain.
+
+The runtime's timer and I/O driver, and the ticker beside `prepare`, run on that thread too, so the test counts only the time spent inside `prepare`'s own polls. It wraps the future in `std::future::poll_fn`, whose closure runs each time the runtime polls, and reads the clock either side of each `poll`:
+
+```rust
+let mut on_runtime = Duration::ZERO;
+let prepared = std::future::poll_fn(|context| {
+    let before = thread_cpu_time();
+    let poll = preparing.as_mut().poll(context);
+    on_runtime += thread_cpu_time().saturating_sub(before);
+    poll
+})
+.await;
+```
+
+`preparing` is the `prepare` future pinned with `std::pin::pin!`. A future that refers to itself mustn't move once polled, so `poll` takes it as `Pin<&mut Self>`, and `as_mut()` re-borrows the pin for each call. Before that, the test times one SHA-256 pass over the 96 MB candidate on the same thread, and it asserts that `prepare`'s polls used less than half of that. On the MacBook the polls came to about 3 ms against a pass of 45 to 85 ms, and a hash of 96 MB added in place, as a deliberate regression, failed the check. Hashing the bytes, checking a signature over them or copying them in place costs at least one such pass on any host, loaded or not, and coverage instrumentation slows the pass and `prepare` alike. The ticker stays, with a one-second bound, to catch waits that cost no CPU, such as an `fsync` made in place.
+
+The probe test lost its clock altogether. Its `pre_exec` hook no longer sleeps. It writes a byte to one end of a Unix socket pair, then waits up to 30 seconds for a byte back, and a task on the runtime reads the first byte and answers. A launch made off the runtime gets its answer at once. A launch made on the runtime's thread would leave that thread inside `spawn`, waiting for an exec that waits for an answer only that thread could send, so the child gives up and the query fails. `write` and `poll` are async-signal-safe, so the forked child may call them. The verdict now depends on which thread can run, not on how fast it runs.
 
 ## A binary too big to hold
 
@@ -2224,3 +2261,209 @@ We didn't record the skipped nodes in the run itself, as a `NodeUpgradePhase::Sk
 ### Tests
 
 `the_nodes_left_out_of_an_upgrade_are_named`, `start_says_which_down_nodes_it_leaves_out`, `plan_lists_the_nodes_it_leaves_out` and `cluster_status_names_the_members_a_finished_run_left_out` in `src/relish/upgrade.rs`. `build_node_list_leaves_out_dead_members` stays as it was: leaving the node out is still right.
+
+## Carrying the configuration across
+
+Everything above rolls a cluster forward in place, and until 1.0 it can't
+whenever a release bumps `protocol` or `state`. Most releases do. Then you
+build a fresh cluster and apply your apps again, and anything you'd applied
+by hand, from a file nobody kept, is gone. An in-place upgrade had worked
+twice by 0.3.5. So 0.3.6 adds a way across that doesn't need one (#2108):
+`relish cluster export DIR` writes the cluster's configuration as the TOML
+`relish apply` takes, and `relish cluster import DIR` applies it to another
+cluster.
+
+It's a logical export, not a migration. Nothing in it is Raft state: no
+snapshot, no log entries, no `DesiredState` serialised as JSON. It's the
+files a person would have written, so a new release reads them with the same
+parser it reads any manifest with, whatever its own formats became. That's
+why `manifest.toml` carries a version of its own, `format = 1`, that has
+nothing to do with `CURRENT` in `src/compatibility.rs`. 0.3.6 bumps the
+state format from 78 to 79, and an export written by 0.3.6 still imports
+into 0.4.0. The import checks that one number and refuses one it doesn't
+know, naming both, and that's all the compatibility code there is.
+
+### What goes in, and what's said to be left out
+
+The export holds apps, scheduled jobs, namespaces with their quotas,
+permissions, policies and, from 0.4.0, failover addresses (`[address.NAME]`,
+without who holds them, which is the new cluster's to decide). Apps are grouped by namespace, one directory each,
+because two namespaces may both have a `web`, and one TOML file can only hold
+one `[app.web]`. Jobs get a file of their own because `relish apply` refuses
+a manifest with both policies and jobs. Each app is written as it was
+*declared*, from `declared_apps`, not as the cluster filled it in: on the new
+cluster the policies add their defaults and the image tags bind to digests
+again, against its own registry.
+
+The rest is state, and the export says so rather than leaving you to find
+out. `LeftOutKind` is an enum in `src/bun/cluster_export.rs` with one variant
+per kind of thing that doesn't cross, and `reason()` gives each a line:
+
+```rust
+pub enum LeftOutKind {
+    Secret,
+    UnreadableSecret,
+    OneShotJob,
+    HookJob,
+    // ...
+    Tokens,
+    DeployHistory,
+    VolumeData,
+    // ...
+}
+```
+
+Some kinds carry items: the secrets dropped (`app prod/api
+env.DB_PASSWORD`), the one-shot jobs (applying one would run it again), the
+deploy hooks. A hook loses its `run_before` list when the job catalogue
+stores it, so the export can't write it back, and says so. Others, such as
+tokens and volume data, are listed in every export, because they never
+cross. The command prints the list, and `manifest.toml` keeps it beside the
+files.
+
+One check deserves a look. A scheduled job definition goes in only if a
+`[job.X]` table can say exactly what it holds:
+
+```rust
+fn expressible(definition: &JobDefinition) -> bool {
+    let mut again = JobDefinition::from_spec(definition.to_spec());
+    again.declared_image = definition.declared_image.clone();
+    again == *definition
+}
+```
+
+A definition made from TOML survives the trip out and back in. A scheduled
+task array of eight doesn't, because a `[job]` table has no task count, so
+it's named as left out instead of being quietly shrunk to one task.
+
+### Two passes, and where the plaintext lives
+
+Secrets were the open question. The old cluster's namespace keys don't exist
+on the new one, so a sealed `ENC[AGE:…]` value can't just be copied. The
+maintainer chose (6 December 2026) to seal them to a key the operator holds:
+`relish cluster export --seal-to age1…`, then `relish cluster import --key
+FILE`. The old cluster's master key never leaves it, and the export is safe
+to keep in git.
+
+It's an age X25519 key pair, from the `age` crate the cluster already seals
+secrets with, so there's no new crate and no new primitive. A passphrase
+would have needed a KDF on top. `relish secret keygen` writes one, in the
+same format as `age-keygen`.
+
+The server builds the export in two pure functions. `collect_export(&DesiredState)`
+copies the configuration out, with every secret still sealed to the cluster.
+It runs inside `council.read_desired`, which hands the closure a borrow of the
+state under its lock, so it must be quick and mustn't await. `seal_secrets`
+then opens each value with its namespace's keys and seals it to the
+operator's, in `spawn_blocking`, because X25519 and the key unwrapping are
+CPU work that shouldn't sit on a runtime thread. Plaintext exists only inside
+that call. Without a key, the same function drops every secret and names it.
+
+The import does the mirror image in `relish`: open each value with the
+operator's private key, seal it to the new cluster's (the namespace's own
+key, when it has one), apply. Before it applies anything it checks that the
+key file's public half is the one `manifest.toml` names, and that every value
+opens with it. A wrong key fails with `wrong key: … is the private key of
+age1…, but this export's secrets are sealed to age1…`, and the new cluster
+stays empty.
+
+One ordering problem hides in there. A namespace with `secret_key = true`
+gets its key from the leader a few seconds after it's applied, and the leader
+re-seals the namespace's values when it does. If the import sealed an app's
+secret to the cluster key just before that, the value would be stranded under
+a key the namespace no longer reads. So the import applies `cluster.toml`
+first and waits until every such namespace has its key before it seals
+anything to it.
+
+### The closure that couldn't return a borrow
+
+`relish` walks every sealed value in a config, in apps, init containers,
+sidecars and jobs, and hands back mutable references so it can replace each
+one in place. The first version used a closure:
+
+```rust
+let sealed = |env: &mut BTreeMap<String, EnvValue>| {
+    env.iter_mut()
+        .filter(|(_, value)| value.is_encrypted())
+        .map(|(key, value)| (key.clone(), value))
+        .collect::<Vec<_>>()
+};
+```
+
+The compiler refused it: "lifetime may not live long enough". A closure's
+signature is inferred, and Rust doesn't infer that the references it returns
+borrow from its argument. It gives the input and the output two unrelated
+lifetimes. A plain `fn` gets the elision rule instead: one reference in, so
+the references out borrow from it. Moving the same body into a nested
+`fn sealed(env: &mut BTreeMap<String, EnvValue>) -> Vec<(String, &mut EnvValue)>`
+fixed it without a single lifetime annotation. In C you'd return the pointers
+and hope; in Go the garbage collector would keep the map alive. Rust wants
+to know which borrow the result came from, and a `fn` tells it.
+
+### Tests
+
+`src/bun/cluster_export.rs` tests the server's passes: every kind goes in
+with apps grouped by namespace, the declared spec wins over the stored one,
+one-shot jobs and hooks are named, a scheduled task array is named rather
+than squeezed, every secret is dropped and named without a key, sealed to it
+with one (in apps, init containers, sidecars and jobs), an unreadable one is
+named, and the JSON answer never holds the plaintext. `src/relish/cluster_export.rs`
+tests the files: the layout, that every file but the manifest is one `relish
+apply` takes, the manifest's format and left-out list, an unknown format and
+a missing manifest refused, a wrong key refused, and `keygen`'s file readable
+by its owner only.
+
+`tests/suite/cluster_export.rs` runs the round trip on two real councils,
+each behind the real API on a loopback port with its own wrapping key. It
+fills the first with two namespaces (one with a quota and its own secret
+key), an app called `web` in each with a sealed secret, a permission, a
+policy and a scheduled job; exports it with and without a key; tries the
+wrong key on the second cluster and checks nothing landed; imports; checks
+the second cluster opens each secret with its own keys; and exports again.
+Without secrets the two exports are equal byte for byte. With them they're
+equal value for value once opened, since age seals at random, and no file of
+either holds the plaintext.
+
+### What we decided not to do
+
+We didn't make it a migration. A tool that reads an old state format and
+writes a new one is exactly the compatibility code the pre-1.0 rule rules
+out, and it would have to know every format we ever shipped.
+
+We didn't test it across a real format bump yet. That needs an old build
+with `relish cluster export`, and the first one is 0.3.6 itself. 0.4.0's
+gate is the first that can export on the release before and import on the
+candidate.
+
+We didn't let `relish apply DIR` read the directory. A sealed export's
+values open with the operator's key, not a cluster's, so applying them as
+they are would deploy apps that fail at launch. The files do apply one by
+one, and each one with sealed values says at its top to use the import.
+
+### Doing it cold
+
+Then we did it the way a reader of the manual would: a key, an export, a
+wiped cluster, an import, on a one-node process-runtime cluster on a Mac. It
+worked first time, and the secret came back as the app's environment. The
+friction was all in the gaps between the steps.
+
+The first gap nearly hurt. `relish` talks to the cluster its saved context
+names, and on the laptop we used, that was a real lab cluster, not the one
+we'd just started. `relish cluster import` would have applied a test stack
+to it. The manual said "point relish at it" and stopped there, so now it
+says how, and puts `relish status` right before the import.
+
+The others were smaller. `--seal-to export.key` is the obvious thing to type,
+and the error only said the file's path wasn't an age key; now it says
+that's the private half and where the public one is. An export without
+`--seal-to` said "secrets: none written", true but not much help when there
+were secrets; now it counts them and says how to carry them. `keygen` printed
+a public key and nothing about where each half goes. A standalone node
+refused the export with "this node is standalone" and no next step.
+
+And one we only saw by running the import twice: every app with a secret
+rolled again. age seals with a fresh random key each time, so the second
+import's ciphertext differs from the first, and a different `env` value is a
+changed spec. The manual says so now. Comparing plaintexts instead would
+mean the import reading the cluster's secrets back, which is exactly what it
+shouldn't be able to do.

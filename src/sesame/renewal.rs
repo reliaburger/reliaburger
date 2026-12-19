@@ -139,10 +139,12 @@ pub struct TrustAcknowledgement {
 /// The most Node CAs an acknowledgement may list. A rotation trusts two.
 const MAX_ACKNOWLEDGED_NODE_CAS: usize = 8;
 
-/// Record that the authenticated node trusts the active Node CA. Refused
-/// unless the node lists every Node CA the council trusts, so the record
-/// can't run ahead of what the node really installed. Returns the
-/// acknowledged generation.
+/// Record that the authenticated node trusts the active Node CA, and which
+/// Node CA signed the leaf it authenticated with (#2720). Refused unless the
+/// node lists every Node CA the council trusts, so the record can't run ahead
+/// of what the node really installed. The leaf's generation comes from the
+/// TLS peer certificate, which only its key's holder can present. Returns
+/// the acknowledged generation.
 pub async fn acknowledge_trust(
     council: &CouncilNode,
     peer: &TlsPeerCertificate,
@@ -161,7 +163,10 @@ pub async fn acknowledge_trust(
         .security_state_confirmed(crate::council::LEADER_CONFIRMATION)
         .await
         .map_err(|error| RenewalError::Unavailable(error.to_string()))?;
-    let node_id = validate_peer(peer, &state)?;
+    let PeerLeaf {
+        node_id,
+        node_ca_generation: leaf_generation,
+    } = validate_peer_leaf(peer, &state)?;
     let trusted = state.trusted_cas(super::types::CaRole::Node);
     let generation = trusted
         .first()
@@ -180,6 +185,7 @@ pub async fn acknowledge_trust(
         .write(RaftRequest::AcknowledgeNodeTrust {
             node_id,
             generation,
+            leaf_generation,
         })
         .await
         .map_err(|error| RenewalError::Unavailable(error.to_string()))?
@@ -195,6 +201,22 @@ pub(crate) fn validate_peer(
     peer: &TlsPeerCertificate,
     state: &SecurityState,
 ) -> Result<String, RenewalError> {
+    validate_peer_leaf(peer, state).map(|leaf| leaf.node_id)
+}
+
+/// What [`validate_peer_leaf`] proved about a node's TLS leaf.
+struct PeerLeaf {
+    /// The node the leaf names.
+    node_id: String,
+    /// The generation of the trusted Node CA that signed it.
+    node_ca_generation: u64,
+}
+
+/// [`validate_peer`], also saying which trusted Node CA signed the leaf.
+fn validate_peer_leaf(
+    peer: &TlsPeerCertificate,
+    state: &SecurityState,
+) -> Result<PeerLeaf, RenewalError> {
     // Every Node CA the council trusts, so a node holding a leaf from a
     // retiring CA can still renew onto the new one (F04 R2).
     let trust = TrustSet::from_state(state)
@@ -202,6 +224,12 @@ pub(crate) fn validate_peer(
     let chain = trust
         .validate_node_leaf(&peer.0)
         .map_err(|error| RenewalError::Identity(error.to_string()))?;
+    let node_ca_generation = state
+        .trusted_cas(super::types::CaRole::Node)
+        .iter()
+        .find(|ca| ca.certificate_der == chain.node_ca)
+        .map(|ca| ca.generation)
+        .ok_or_else(|| RenewalError::Unavailable("the vouching Node CA is not on record".into()))?;
     for certificate in [peer.0.as_ref(), chain.node_ca, chain.root] {
         let (_, parsed) = x509_parser::parse_x509_certificate(certificate)
             .map_err(|error| RenewalError::Identity(error.to_string()))?;
@@ -229,7 +257,10 @@ pub(crate) fn validate_peer(
     if state.crl.retired_nodes.contains_key(&node_id) {
         return Err(RenewalError::Identity("node identity is retired".into()));
     }
-    Ok(node_id)
+    Ok(PeerLeaf {
+        node_id,
+        node_ca_generation,
+    })
 }
 
 #[cfg(test)]

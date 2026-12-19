@@ -596,6 +596,19 @@ impl ProcessGrill {
         }
     }
 
+    /// Remove what a crash or power loss left in the owners' directories:
+    /// stale unpublished preparations, and each finished launch's abandoned
+    /// write temporaries and unused exec helper directories (#2363). Bun
+    /// calls it once at startup, before recovery. Nothing a live launch or
+    /// a live exec helper uses is touched. Without an owner there's nothing
+    /// to tidy.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        match &self.control {
+            Some(control) => control.remove_leftovers().await,
+            None => Ok(()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn executor_directory(&self) -> Result<PathBuf, GrillError> {
         self.log_dir
@@ -1458,6 +1471,49 @@ impl super::Grill for ProcessGrill {
             output: result,
             // A signal-killed command has no code; report a plain failure.
             exit_code: status.code().unwrap_or(1),
+            start_failure: None,
+        })
+    }
+
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        if request.command.is_empty() {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "no command specified".to_string(),
+            });
+        }
+        // An owned workload's owner holds the command, so the command can't
+        // outlive the session or Bun (#710). Bun itself runs the command only
+        // for a runtime without owners (tests and embedded nodes).
+        if let Some(control) = &self.control {
+            return control
+                .attach(instance, &request.command, request)
+                .await
+                .map_err(|error| owner_error(instance, error));
+        }
+        let environment = {
+            let procs = self.processes.lock().await;
+            let entry = procs.get(instance).ok_or_else(|| GrillError::NotFound {
+                instance: instance.clone(),
+            })?;
+            if entry.state != ContainerState::Running {
+                return Err(GrillError::StartFailed {
+                    instance: instance.clone(),
+                    reason: format!("instance is not running (state: {})", entry.state),
+                });
+            }
+            host_environment(&entry.spec.process.env)
+        };
+        // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
+        super::exec_stream::spawn_unowned(&request.command, environment, request).map_err(|error| {
+            GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: format!("exec failed: {error}"),
+            }
         })
     }
 
@@ -1714,8 +1770,11 @@ mod tests {
         spec_with_args(vec!["sleep".to_string(), secs.to_string()])
     }
 
+    /// Poll until `instance` reaches `expected`. The 30 s bound only catches
+    /// a hang: a real process on a loaded host took over 2 s to be reaped
+    /// (#2086, #2801).
     async fn wait_for_state(grill: &ProcessGrill, instance: &InstanceId, expected: ContainerState) {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if grill.state(instance).await.unwrap() == expected {
                     return;
@@ -2057,7 +2116,9 @@ mod tests {
                 .unwrap();
             grill.start(&id).await.unwrap();
 
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // Hang guards of seconds: a shell on a loaded host can take
+            // more than 2 s to start or to be reaped (#2801).
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while !pid_file.is_file() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -2074,7 +2135,7 @@ mod tests {
             .trim()
             .parse::<u32>()
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while records::process_start_time(descendant_pid).is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
@@ -2173,7 +2234,7 @@ mod tests {
 
         grill.create(&id, &echo_spec("to file")).await.unwrap();
         grill.start(&id).await.unwrap();
-        let logged = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let logged = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let logs = grill.logs(&id).await.unwrap();
                 if logs.contains("to file") {
@@ -2380,6 +2441,116 @@ mod tests {
             "{private} leaked: {env}"
         );
         assert_eq!(resolved.unwrap().output.trim(), "found");
+    }
+
+    /// #634: an exec health check on the process runtime runs with the
+    /// workload's own environment, so a check that reads its settings
+    /// (a port, a password file) sees what the workload does.
+    #[tokio::test]
+    async fn an_exec_health_check_runs_with_the_workloads_environment() {
+        use std::time::Duration;
+        let grill = ProcessGrill::new();
+        let id = InstanceId("exec-probe-env-1".to_string());
+        let mut spec = sleep_spec("30");
+        spec.process.env = vec!["DB_READY=yes".into(), "PATH=/usr/bin:/bin".into()];
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let check = |script: &str| crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            },
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        };
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill: &grill,
+            instance: &id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+            slot_patience: Duration::from_secs(60),
+        };
+        let ready =
+            crate::bun::probe::probe_instance(&check("test \"$DB_READY\" = yes"), &target).await;
+        let not_ready =
+            crate::bun::probe::probe_instance(&check("echo not yet; exit 3"), &target).await;
+        grill.kill(&id).await.unwrap();
+        assert_eq!(
+            ready.unwrap().status,
+            crate::bun::health::HealthStatus::Healthy
+        );
+        let not_ready = not_ready.unwrap();
+        assert_eq!(
+            not_ready.status,
+            crate::bun::health::HealthStatus::Unhealthy
+        );
+        assert_eq!(not_ready.output.as_deref(), Some("exited 3: not yet"));
+    }
+
+    /// #634: an exec health check that hangs fails at its timeout, and its
+    /// command is gone soon after: a hung check every ten seconds mustn't
+    /// leave a process behind each time.
+    #[tokio::test]
+    async fn a_hanging_exec_health_check_leaves_no_process_behind() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("probe.pid");
+        let grill = ProcessGrill::new();
+        let id = InstanceId("exec-probe-hang-1".to_string());
+        grill.create(&id, &sleep_spec("30")).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let config = crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo $$ > {}; exec sleep 30", pid_file.display()),
+                ],
+            },
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(1),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        };
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill: &grill,
+            instance: &id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+            slot_patience: Duration::from_secs(60),
+        };
+        let report = crate::bun::probe::probe_instance(&config, &target).await;
+        assert_eq!(
+            report.unwrap().status,
+            crate::bun::health::HealthStatus::Timeout
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut alive = true;
+        while alive && std::time::Instant::now() < deadline {
+            alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+            if alive {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        grill.kill(&id).await.unwrap();
+        assert!(
+            !alive,
+            "the hung check's command {pid} outlived its timeout"
+        );
     }
 
     /// #2392: past 1 MiB an exec's output is cut, and the caller gets the

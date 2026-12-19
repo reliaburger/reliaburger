@@ -345,13 +345,138 @@ pub struct Compatibility {
 /// (`DesiredState::unschedulable`) and in `RaftRequest::Unschedulable`: no
 /// node that could run a host app has its port free (#2611).
 ///
+/// 0.3.6 (63/79): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.3.6 change adds its line below this one.
+/// The node's egress ownership checkpoint (`egress-owners.checkpoint`,
+/// schema 3) records each owner's sidecar cgroups, and refuses a schema 2
+/// checkpoint (#2693).
+/// `DeploymentRecord` carries a `sequence`, the order deployments began in,
+/// so a re-apply of an earlier manifest after a later one is a new
+/// deployment; the record refuses unknown fields, so an older replica can't
+/// read it (#2637).
+/// A process owner's exec helper record carries `stdio`, the stdio a
+/// streaming exec handed in, and refuses unknown fields; owners take an
+/// `attach` request with descriptors beside it. On the wire, `POST /v1/exec`
+/// takes an `instance`, and `GET /v1/ws/exec` (relayed as
+/// `/v1/nodes/{node}/relay/v1/ws/exec`) is new; this release's state bump
+/// already keeps an older node out of the cluster (#710, #2682). Every
+/// container's OCI spec mounts its own `/dev/pts`, which `runc exec --tty`
+/// needs (#710).
+/// Each node leaf record carries `NodeLeafRecord::installed_generation`, and
+/// `RaftRequest::AcknowledgeNodeTrust` carries `leaf_generation`, the Node CA
+/// that signed the leaf the acknowledging node authenticated with, so a Node
+/// CA rotation finalises only once each node has shown its new leaf (#2720).
+///
+/// `relish port-forward` (#2111) adds routes and changes no existing format,
+/// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
+/// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
+/// streams as a WebSocket. A node without them answers `404`, and an entry
+/// node without the streaming relay refuses the handshake.
+/// `FaultSummary` carries optional `started_at_unix_secs`, `duration_secs`
+/// and `reason` (#2843), which need no bump: the fault registry is in memory
+/// only, the summary crosses the wire only as JSON that ignores unknown
+/// fields and defaults missing ones, and the `FaultRequest` in the council's
+/// node-fault reservation is unchanged.
+/// `PlacementSpec` (an app's `[placement]`, inside every `AppSpec` in council
+/// state and on `POST /v1/apply`) takes an optional `strategy`, `"spread"`
+/// or `"pack"` (#2859). It's written only when it's `"pack"`, so a spec that
+/// doesn't set it encodes as before; `PlacementSpec` refuses unknown fields,
+/// so an older node can't read one that does, and this release's state bump
+/// already keeps an older node out of the cluster.
+/// One injection, one id (#2876): `FaultRule` and `FaultSummary` carry an
+/// optional `injection` stamp and the summary an optional `nodes` list; a
+/// forwarded `POST /v1/fault` takes `injection_node` and `injection_id`,
+/// and `DELETE /v1/fault` takes them and `node` (#2877). The summary's
+/// `FaultBrief` carries an optional `injection` and `AppsSection` an
+/// optional `namespace`, read by `GET /v1/cluster/summary?namespace=NS`
+/// (#2878). None needs a bump: the registry is in memory only, these cross
+/// the wire only as JSON that ignores unknown fields and defaults missing
+/// ones, and the council's node-fault reservation is unchanged.
+/// A `set_env` proposal kind (#2858): `ProposalKind::SetEnv` in council
+/// state, and `RequestKind::SetEnv` with the request's `set` and `unset` on
+/// `POST /v1/proposals`. An older node can't read the kind; this release's
+/// state bump already keeps it out of the cluster.
+/// `SkipReason` in a job definition's `skipped` occurrence has `overlap` and
+/// `unknown_outcome` variants, each naming the run that held a cron
+/// occurrence back, and applying a `JobWrite::Fire` that such a run holds
+/// back now records the skip (#2879). An older node can't read the variants
+/// and applies the same entry differently; this release's state bump already
+/// keeps it out of the cluster.
+/// `GET /v1/version` carries an optional `runc_version`, and a process
+/// owner's exec answer an optional `runc_missed_exit` (#2897). Neither needs
+/// a bump: both are JSON read with missing fields defaulted and unknown ones
+/// ignored, and neither is stored.
+///
+/// The 0.4.0 train, "The front door" (64/80): one more bump on top of the
+/// one above, which shipped in 0.3.6. ACME certificates for the ingress
+/// (#1667): `DesiredState::acme` (settings, the sealed account, pending
+/// HTTP-01 challenges, issued certificates with sealed keys, and failure
+/// records) and the `RaftRequest::Acme` entry that changes it. The leader's
+/// `SecurityView` carries the ACME state, less the account, for nodes with
+/// no Raft seat (#2751), and only when the node's generation is behind.
+/// `AcmeState` records account failures and a CA pause, `AcmeAccount` the
+/// contact on file, and `AcmeChange` gains `AccountFailed`, `PauseCa` and
+/// `Forget` (review of #2740). Each Bun records the spec it last deployed
+/// for each app in `{records_dir}/apps/{namespace}__{app}.json`, which
+/// adoption reads after a restart (#2802); a node of an older state version
+/// never sees it, because this bump refuses that node's data directory.
+/// The image catalogue stores its tables as `BTreeMap`s, so they serialise
+/// in a fixed order, and `RaftRequest::PruneTag` untags what `[images]
+/// keep_tags` retention finds beyond a repository's newest tags (#2539). An
+/// older node can't read the entry or the reordered snapshot; this bump
+/// already keeps it out of the cluster.
+/// `StopPolicy::signal` is optional in every `OciSpec` (instance records,
+/// runtime intents, process owner records), left out when unset, and a
+/// runtime intent gains `image_stop_signal`, the image's `STOPSIGNAL`, left
+/// out when unset (#1309). The intent's own `version` stays 5: an older
+/// binary refuses an intent that carries the new field, and this bump
+/// already refuses its data directory.
+/// `RaftRequest::RevisionFenced` carries a stored-spec change (`relish
+/// scale`, `relish set env`) fenced on the app's revision, and
+/// `CouncilResponse::RevisionMoved` answers one built from a spec that has
+/// changed since (#2872). An older node can't read the entry; this bump
+/// already keeps it out of the cluster.
+/// The health lifecycle (#634): `HealthSpec`, inside every `AppSpec` in
+/// council state, instance records and `POST /v1/apply`, has an optional
+/// `path` (a `tcp` check has none), `protocol` values `tcp` and `exec`, and
+/// optional `command`, `startup_timeout`, `restart_after` and `restart`.
+/// An older node can't read a spec without a path or with the new
+/// protocols; this bump already keeps it out of the cluster. Each
+/// instance's status (`/v1/status`, the cluster status relay) also gains
+/// an optional `health` object and `runtime_state`, its `state` says
+/// `starting`, `ready` or `not-ready` where it said `health-wait`, `running`
+/// or `unhealthy` (an older reader counts no instance as running), and
+/// decisions gain the `health.*` rules
+/// and a `probe_output` evidence key: both additive JSON an older reader
+/// ignores, recorded here with the rest of #634.
+///
+/// Failover addresses (#2109): `DesiredState::addresses` (each declared
+/// address, its holder and generation, with no serde default) and the
+/// `RaftRequest::Address` entry that changes it; `[address.<name>]` in an
+/// applied config; the leader's `POST /v1/addresses/renew` and
+/// `/v1/addresses/release` between nodes; and `front_door` in the cluster
+/// summary's leader view. An older node can't read the entry or the
+/// snapshot; this bump already keeps it out of the cluster.
+///
+/// Reporting connections (#2605): a worker keeps one connection open to the
+/// leader's report listener and sends every report over it, each frame
+/// acknowledged before the next. A frame is unchanged, but a listener from
+/// before serves one frame a connection, so a newer worker would see each
+/// reused connection closed under it; and a newer listener checks the CRL
+/// per frame, which an older one, trusting its handshake, doesn't. This
+/// bump already keeps an older node out of the cluster. An open connection
+/// rechecks only the CRL and its leaf certificate's expiry before each
+/// frame, not a CA rotation: a worker whose CA was rotated out keeps
+/// reporting over a connection it already holds until the listener closes
+/// it, at most `SERVER_CONNECTION_MAX_AGE` (60 s) after it opened.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 63,
-    state: 78,
+    protocol: 64,
+    state: 80,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

@@ -19,6 +19,9 @@ pub(super) enum DeployOp {
         instance_id: InstanceId,
         created_at: Instant,
         status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
+        /// What an exec probe's command said, as evidence; `None` for the
+        /// network kinds.
+        output: Option<String>,
     },
     /// Enforce the image trust policy on one image reference (an app's or an
     /// init container's); returns the digest-pinned image, if any.
@@ -29,6 +32,14 @@ pub(super) enum DeployOp {
     /// Admit the app kind before recording the deployed spec for the Brioche UI.
     /// Answers the spec the app's instances ran before, if the node knows it.
     StoreDeployedSpec {
+        app_name: String,
+        namespace: String,
+        spec: Box<AppSpec>,
+        reply: oneshot::Sender<Result<Option<AppSpec>, BunError>>,
+    },
+    /// The deployed spec's record landed: now memory takes the spec, so a
+    /// failed write leaves the spec the replicas run (#2802).
+    CommitDeployedSpec {
         app_name: String,
         namespace: String,
         spec: Box<AppSpec>,
@@ -279,6 +290,15 @@ pub(super) enum DeployOp {
         old_id: InstanceId,
         reply: oneshot::Sender<Result<(), BunError>>,
     },
+    /// Whether the committed endpoint catalogue this node last received
+    /// names every replacement, on this node at its host port, as a healthy
+    /// backend (#2714). Asked before a blue-green cut-over retires blue.
+    ReplacementsRouted {
+        app_name: String,
+        namespace: String,
+        replacements: Vec<(InstanceId, u16)>,
+        reply: oneshot::Sender<bool>,
+    },
     /// Hand a stopped old instance whose addresses still await remote
     /// withdrawal confirmations to the agent loop, so the rollout can finish.
     DeferRetire {
@@ -307,6 +327,7 @@ impl DeployOp {
             DeployOp::HealthProbeResult { .. } => "health_probe_result",
             DeployOp::EnforceImageSignature { .. } => "enforce_image_signature",
             DeployOp::StoreDeployedSpec { .. } => "store_deployed_spec",
+            DeployOp::CommitDeployedSpec { .. } => "commit_deployed_spec",
             DeployOp::ListExistingOwned { .. } => "list_existing_owned",
             DeployOp::ShareChangeInPlace { .. } => "share_change_in_place",
             DeployOp::NoteOutdatedInstances { .. } => "note_outdated_instances",
@@ -337,6 +358,7 @@ impl DeployOp {
             DeployOp::FinishRetire { .. } => "finish_retire",
             DeployOp::BeginRetire { .. } => "begin_retire",
             DeployOp::AwaitRemoteWithdrawal { .. } => "await_remote_withdrawal",
+            DeployOp::ReplacementsRouted { .. } => "replacements_routed",
             DeployOp::DeferRetire { .. } => "defer_retire",
             DeployOp::PushDeployHistory { .. } => "push_deploy_history",
             DeployOp::RebuildRoutingTable { .. } => "rebuild_routing_table",
@@ -469,6 +491,20 @@ pub(super) const PRODUCER_RELEASE_RETRY: std::time::Duration = std::time::Durati
 /// the rollout waits on this one, so the answer is collected sooner.
 pub(super) const REMOTE_WITHDRAWAL_RETRY: std::time::Duration =
     std::time::Duration::from_millis(500);
+
+/// How long a blue-green cut-over waits for the leader's catalogue to name
+/// every green backend healthy before it retires blue anyway (#2714).
+/// Green reaches the catalogue through this node's next state report
+/// (every `report_interval_secs`, 5 s by default), the leader's next
+/// reconcile tick (2 s) and this node's next placement poll, so a healthy
+/// cluster answers in well under ten seconds. A leader that can't commit
+/// anything holds the cut-over up for this long, no longer.
+pub(super) const REPLACEMENT_ROUTING_PATIENCE: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Pause between two asks whether the catalogue routes to green yet.
+pub(super) const REPLACEMENT_ROUTING_RETRY: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 /// Run `attempt` until it stops reporting a pending producer release, or
 /// until `patience` runs out; returns the last outcome either way.
@@ -1253,6 +1289,53 @@ impl DeployOps {
         }
     }
 
+    /// Wait until every node routing by the leader's catalogue can reach
+    /// `replacements`, for at most [`REPLACEMENT_ROUTING_PATIENCE`] (#2714).
+    /// Returns whether they were routed in time.
+    ///
+    /// Publishing a replacement changes only this node's routing table.
+    /// Other nodes route by the committed catalogue, which learns of the
+    /// replacement only from this node's next report. Retiring the old
+    /// instances asks the leader to fence them, which takes them out of the
+    /// catalogue at once. Retiring before the catalogue names the
+    /// replacements would leave every other node with no backend until the
+    /// next report lands. Once this node has received a committed
+    /// catalogue with them healthy, every later catalogue that drops an old
+    /// instance still has them, so no node's view goes empty.
+    pub(super) async fn await_replacements_routed(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        replacements: &[(InstanceId, u16)],
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + REPLACEMENT_ROUTING_PATIENCE;
+        loop {
+            let routed = self
+                .call(
+                    |reply| DeployOp::ReplacementsRouted {
+                        app_name: app_name.to_string(),
+                        namespace: namespace.to_string(),
+                        replacements: replacements.to_vec(),
+                        reply,
+                    },
+                    // A closed loop retires nothing either: don't wait on it.
+                    true,
+                )
+                .await;
+            if routed {
+                return true;
+            }
+            if tokio::time::Instant::now() + REPLACEMENT_ROUTING_RETRY > deadline {
+                crate::diag!(
+                    "bun: retiring the old {namespace}/{app_name} instances before the \
+                     cluster's catalogue routes to every replacement"
+                );
+                return false;
+            }
+            tokio::time::sleep(REPLACEMENT_ROUTING_RETRY).await;
+        }
+    }
+
     /// Let the agent loop finish releasing a stopped old instance's addresses
     /// once every node has confirmed the withdrawal.
     pub(super) async fn defer_retire(&self, old_id: &InstanceId) {
@@ -1299,6 +1382,21 @@ impl DeployOps {
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
+    /// Make `spec` the app's deployed spec in memory, forgetting any
+    /// adoption evidence, and answer the spec its instances ran before.
+    fn commit_deployed_spec(
+        &mut self,
+        app_name: &str,
+        namespace: &str,
+        spec: AppSpec,
+    ) -> Option<AppSpec> {
+        let adopted = self.adopted_spec(app_name, namespace);
+        self.forget_adopted_app(app_name, namespace);
+        self.deployed_specs
+            .insert((app_name.to_string(), namespace.to_string()), spec)
+            .or(adopted)
+    }
+
     /// Remember what an app admission on this node says about capacity, so
     /// the next state report tells the leader (#681, #967).
     ///
@@ -1351,8 +1449,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 instance_id,
                 created_at,
                 status,
+                output,
             } => {
-                self.complete_health_probe(instance_id, created_at, status)
+                self.complete_probe(instance_id, created_at, status, output)
                     .await;
             }
             DeployOp::EnforceImageSignature { image, reply } => {
@@ -1366,12 +1465,56 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 spec,
                 reply,
             } => {
-                let adopted = self.adopted_spec(&app_name, &namespace);
-                self.forget_adopted_app(&app_name, &namespace);
-                let previous = self
-                    .deployed_specs
-                    .insert((app_name, namespace), *spec)
-                    .or(adopted);
+                let Some(directory) = self.records_dir.clone() else {
+                    let previous = self.commit_deployed_spec(&app_name, &namespace, *spec);
+                    let _ = reply.send(Ok(previous));
+                    return;
+                };
+                // A restarted Bun takes the app's current spec from this
+                // record, not from its instances' records (#2802). The worker
+                // waits for the reply before it launches or retires anything,
+                // so the record is on disk first; the loop doesn't wait.
+                // Memory takes the spec only once the record landed, in
+                // `CommitDeployedSpec`: a failed write fails the deploy and
+                // must leave the spec the replicas run.
+                let write = self.app_spec_writes.prepare(
+                    directory,
+                    app_name.clone(),
+                    namespace.clone(),
+                    (*spec).clone(),
+                );
+                let commits = self.deploy_ops_tx.clone();
+                tokio::spawn(async move {
+                    let written = tokio::task::spawn_blocking(write)
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|written| written.map_err(|error| error.to_string()));
+                    let reason = match written {
+                        Ok(true) => {
+                            let commit = DeployOp::CommitDeployedSpec {
+                                app_name,
+                                namespace,
+                                spec,
+                                reply,
+                            };
+                            // A closed channel means the loop is gone; the
+                            // dropped reply tells the worker.
+                            let _ = commits.send(commit).await;
+                            return;
+                        }
+                        Ok(false) => "a newer deploy recorded its spec first".to_string(),
+                        Err(reason) => format!("cannot record the deployed spec: {reason}"),
+                    };
+                    let _ = reply.send(Err(BunError::DeployFailed { app_name, reason }));
+                });
+            }
+            DeployOp::CommitDeployedSpec {
+                app_name,
+                namespace,
+                spec,
+                reply,
+            } => {
+                let previous = self.commit_deployed_spec(&app_name, &namespace, *spec);
                 let _ = reply.send(Ok(previous));
             }
             DeployOp::ListExistingOwned {
@@ -1836,6 +1979,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             DeployOp::AwaitRemoteWithdrawal { old_id, reply } => {
                 let result = self.confirm_producer_release(&old_id).await.map(|_| ());
                 let _ = reply.send(result);
+            }
+            DeployOp::ReplacementsRouted {
+                app_name,
+                namespace,
+                replacements,
+                reply,
+            } => {
+                let routed = self.committed_view_routes(&namespace, &app_name, &replacements);
+                let _ = reply.send(routed);
             }
             DeployOp::DeferRetire { old_id, reply } => {
                 self.defer_retirement(&old_id);

@@ -29,6 +29,11 @@ pub const PACKAGES: [&str; 7] = [
     "curl",
 ];
 
+/// What a node needs to build images: setup doesn't install it, as it's
+/// large and only `relish build` uses it, but the agent playbook's
+/// cloud-init does, and setup warns when no node has it (#2557).
+pub const BUILD_PACKAGES: [&str; 1] = ["buildah"];
+
 /// Reports what [`Facts`] needs as `key=value` lines. It runs as the login
 /// user, which is what lets it see `SSH_CLIENT`, and changes nothing.
 pub const PREFLIGHT: &str = r#"[ -r /etc/os-release ] && . /etc/os-release
@@ -46,6 +51,7 @@ if sudo -n true 2>/dev/null; then
   sudo -n ufw status 2>/dev/null | grep -q '^Status: active' && echo ufw=yes
   sudo -n iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP' && echo forward_drop=yes
 fi
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin buildah --version >/dev/null 2>&1 && echo buildah=yes
 echo "addresses=$(hostname -I 2>/dev/null)"
 echo "operator=${SSH_CLIENT%% *}"
 "#;
@@ -66,6 +72,9 @@ pub struct Facts {
     used: bool,
     ufw: bool,
     forward_drop: bool,
+    /// `buildah --version` works with the `PATH` systemd gives Bun, which
+    /// is how Bun decides it can build.
+    buildah: bool,
     addresses: Vec<Ipv4Addr>,
     /// The address this machine sees the operator connecting from.
     pub operator: Option<Ipv4Addr>,
@@ -98,6 +107,7 @@ impl Facts {
             used: flag("used"),
             ufw: flag("ufw"),
             forward_drop: flag("forward_drop"),
+            buildah: flag("buildah"),
             addresses: text("addresses")
                 .split_whitespace()
                 .filter_map(|word| word.parse().ok())
@@ -196,6 +206,21 @@ impl Facts {
         warnings
     }
 
+    /// The warning for a cluster in which no machine can build images, as
+    /// none has Buildah: `relish build` then answers 503 (#2557, gap 2).
+    /// Setup doesn't install it, as it's large and only builds need it.
+    pub fn no_builder_warning(machines: &[Facts]) -> Option<String> {
+        if machines.iter().any(|facts| facts.buildah) {
+            return None;
+        }
+        Some(
+            "no node can build images: none has Buildah, so `relish build` fails until one \
+             does. Install it on one or more machines with `sudo apt-get install -y buildah`; \
+             Bun finds it without a restart"
+                .to_owned(),
+        )
+    }
+
     /// The address peers should use for this machine.
     ///
     /// The address we reached it on can be a public one or a port forward, so
@@ -256,6 +281,25 @@ mod tests {
 
     fn target(text: &str) -> SshTarget {
         text.parse().unwrap()
+    }
+
+    /// Buildah is optional, but without it on any node nothing builds:
+    /// setup says so rather than leave it to the first `relish build`.
+    #[test]
+    fn a_cluster_with_no_buildah_anywhere_is_warned_about() {
+        let warning = Facts::no_builder_warning(&[Facts::parse(GOOD), Facts::parse(GOOD)]);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("apt-get install -y buildah")),
+            "{warning:?}"
+        );
+        assert_eq!(
+            Facts::no_builder_warning(&[Facts::parse(GOOD), with("buildah=yes")]),
+            None
+        );
+        assert!(Facts::parse(GOOD).problems(false, Standard).is_empty());
+        assert!(PREFLIGHT.contains("buildah --version"));
     }
 
     #[test]

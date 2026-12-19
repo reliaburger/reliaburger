@@ -1,4 +1,4 @@
-.PHONY: build test warm-executables test-cargo test-doc test-slow test-images test-linux test-rootless-runc test-cluster test-hollow test-upgrade test-upgrade-node test-upgrade-cluster test-apple test-standard-clients test-gym test-gym-user test-gpu test-s3 test-ci-scripts check-ignored coverage check fmt lint lint-macos audit outdated clean pdf loc help bench bench-large ci ci-bench rollout-demo gitops-demo observability-demo kubernetes-demo toml-demo reference-commands agent-docs bench-task-arrays fuzz-tools fuzz-build fuzz-smoke fuzz-corpus-check fuzz-corpus-seed coverage-html test-macos mcp-registry-publish features-page
+.PHONY: build test warm-executables test-cargo test-doc test-slow test-images test-linux linux-root test-rootless-runc test-cluster test-failover-bridge test-acme test-hollow test-upgrade test-upgrade-node test-upgrade-cluster test-apple test-standard-clients test-gym test-gym-user test-gpu test-s3 test-ci-scripts check-ignored coverage check fmt lint lint-macos audit outdated clean pdf loc help bench bench-large ci ci-bench rollout-demo gitops-demo observability-demo kubernetes-demo toml-demo reference-commands agent-docs bench-task-arrays fuzz-tools fuzz-build fuzz-smoke fuzz-corpus-check fuzz-corpus-seed coverage-html test-macos mcp-registry-publish features-page
 
 CARGO = cargo
 NEXTEST_PROFILE ?= default
@@ -30,6 +30,21 @@ TARGET_DIR = $(or $(CARGO_TARGET_DIR),$(CURDIR)/target)
 # --binaries-metadata, and the archive already holds the binary.
 NEXTEST_REUSES_BUILD ?=
 only_test = $(if $(NEXTEST_REUSES_BUILD),,--test $(1))
+# On arm64 Linux the lib test binary's code outgrew the 128 MiB a direct
+# branch reaches, and GNU ld can't link it ("relocation truncated to fit:
+# R_AARCH64_CALL26"). rustup's rust-lld inserts the range-extension thunks
+# GNU ld doesn't here, so the Linux test targets link with it on arm64 Linux
+# when the toolchain has it (#2928). x86-64, where CI runs them, is left
+# alone, and so is a RUSTFLAGS or target RUSTFLAGS already set in the
+# environment: cargo reads RUSTFLAGS first.
+ifeq ($(shell uname -s)/$(shell uname -m),Linux/aarch64)
+RUST_GCC_LD := $(shell rustc --print sysroot 2>/dev/null)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld
+ifneq ($(wildcard $(RUST_GCC_LD)/ld.lld),)
+ifndef CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+test-linux test-rootless-runc: export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = -Clink-arg=-B$(RUST_GCC_LD) -Clink-arg=-fuse-ld=lld
+endif
+endif
+endif
 
 # --- Rust targets ---
 
@@ -86,10 +101,24 @@ test-images: ## Fetch the pinned test images (with retries) into the local mirro
 # into a stall (#1943).
 # The same-node container test in binary(ebpf) is owned by #2617 and fails
 # until that's fixed, so the gate leaves it out.
-test-linux: ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah tests
+# The cgroup, runc and network tests need root: as a plain user six cgroup
+# tests failed with EACCES after the whole build (#2928). CI runs it as root
+# in a delegated scope through scripts/ci/as-root, which keeps PATH and
+# cargo's variables where sudo would drop them. LINUX_AS_USER=1 runs it as
+# you anyway, for a subset that doesn't need root.
+LINUX_AS_USER ?=
+test-linux: linux-root ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah tests
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)'
+	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)'
+
+linux-root:
+	@if [ "$$(id -u)" != 0 ] && [ -z "$(LINUX_AS_USER)" ]; then \
+		echo "make test-linux needs root for its cgroup, runc and network tests; run it as CI does:" >&2; \
+		echo "  scripts/ci/as-root systemd-run --scope --quiet -p Delegate=yes make test-linux" >&2; \
+		echo "or set LINUX_AS_USER=1 to run it as $$(id -un) anyway" >&2; \
+		exit 1; \
+	fi
 
 # The same split build as test-linux: in CI this is the 24.04 privileged
 # job's first, cold build, and a parallel build of the lib beside its lib
@@ -101,6 +130,12 @@ test-rootless-runc: ## Prove rootless runc networking and port adoption as a non
 
 test-cluster: ## Run all real multi-node cluster acceptance suites and the scripted feature demos
 	RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos))'
+
+test-failover-bridge: ## Run the failover address test on a real bridge (#2109): root, creates network namespaces and interfaces, so only in a throwaway VM
+	RELIABURGER_BRIDGE_TESTS=1 $(NEXTEST) --test failover_address --run-ignored=only
+
+test-acme: ## Run the ACME certificate tests against Pebble, Let's Encrypt's test CA (#1667); fetches the pinned Pebble binaries first
+	RELIABURGER_PEBBLE_DIR="$$(scripts/pebble/fetch.sh)" $(NEXTEST) $(call only_test,acme_pebble) --run-ignored=only -E 'binary(acme_pebble)'
 
 test-hollow: ## Run the 20-node hollow-node harness check (#1401), the 100-node, 1,000-app summary budget and the 500-worker report storm (#1411); measured fleets run through scripts/release/qualify-hollow-nodes.sh
 	$(NEXTEST) $(call only_test,hollow_nodes) $(call only_test,reporting_tcp) --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))'
@@ -175,10 +210,15 @@ lint: ## Run clippy for every target, with all features and with none, warnings 
 lint-macos: ## Run clippy once on the library, relish and bun, with all features (the macOS CI job; `lint` runs both passes on every target)
 	$(CARGO) clippy --lib --bin relish --bin bun --all-features -- -D warnings
 
+# The review date for every exception in .cargo/audit.toml (YYYY-MM-DD). Its
+# "Next review:" line must name the same date; tests/suite/dependency_audit.rs
+# checks. The latest review is docs/qualification/2026-12-07-dependency-exceptions-review.md.
+AUDIT_REVIEW_DUE := 2027-02-10
+
 audit: ## Fail on new RustSec findings or an expired advisory exception
-	@today=$$(date -u +%Y%m%d); expiry=20261210; \
+	@today=$$(date -u +%Y%m%d); expiry=$(subst -,,$(AUDIT_REVIEW_DUE)); \
 	if [ "$$today" -gt "$$expiry" ]; then \
-		echo "dependency advisory exceptions expired on 2026-12-10; review .cargo/audit.toml" >&2; \
+		echo "dependency advisory exceptions expired on $(AUDIT_REVIEW_DUE); review .cargo/audit.toml" >&2; \
 		exit 1; \
 	fi
 	$(CARGO) audit

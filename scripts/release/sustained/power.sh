@@ -15,8 +15,10 @@
 #   settle_probe              one settle check; status 0 when the cluster is clean
 #   settle_between            after each check, whatever its result
 #   settle_succeeded LABEL S  settled after S seconds
-#   settle_timed_out LABEL DEADLINE S
-#                             not settled within DEADLINE seconds
+#   settle_timed_out LABEL DEADLINE S [DISPOSITION]
+#                             not settled within DEADLINE seconds; settle
+#                             passes its own third argument on, `probation`
+#                             for a lane on probation
 # settle_streak (default 2) clean checks in a row settle it; settle_interval
 # (default 10) seconds pass between checks.
 
@@ -43,14 +45,14 @@ power_on() {
 }
 
 # Wait until settle_probe passes settle_streak times in a row, or DEADLINE
-# seconds pass: settle LABEL DEADLINE.
+# seconds pass: settle LABEL DEADLINE [DISPOSITION].
 settle() {
-    local label=$1 deadline=$2 started streak=0 elapsed
+    local label=$1 deadline=$2 disposition=${3:-open} started streak=0 elapsed
     started=$(date +%s)
     while :; do
         elapsed=$(( $(date +%s) - started ))
         if [ "$elapsed" -ge "$deadline" ]; then
-            settle_timed_out "$label" "$deadline" "$elapsed"
+            settle_timed_out "$label" "$deadline" "$elapsed" "$disposition"
             return 1
         fi
         if settle_probe; then streak=$(( streak + 1 )); else streak=0; fi

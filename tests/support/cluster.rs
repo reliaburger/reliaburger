@@ -351,6 +351,10 @@ pub struct WiredNode {
     /// Cancelling this token stops only the node's agent: gossip and Raft
     /// carry on, but its reports stop, as when a report worker wedges.
     pub agent_shutdown: CancellationToken,
+    /// The node's readiness evidence, as its reporting worker sends it to
+    /// the leader. A test degrades a subsystem here to drain the node, as
+    /// `relish fault node-drain` does.
+    pub readiness: reliaburger::bun::readiness::ReadinessTracker,
     pub _runtime: runtime::ClusterRuntime,
     pub _tasks: TestTasks,
 }
@@ -361,6 +365,26 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
     try_start_wired_node(options)
         .await
         .unwrap_or_else(|error| panic!("cannot start wired node {name}: {error}"))
+}
+
+/// Stand in for an app listening on `port` on this host: accept every
+/// connection to `127.0.0.1:port`, and close it at once, for the rest of
+/// the test process.
+///
+/// An app with a `port` and no `[health]` is routed only once that port
+/// accepts a connection (#634). The in-process cluster's nodes share one
+/// host, so every replica's check probes the same `127.0.0.1:port`, and one
+/// listener answers for all of them. Calling it again for the same port, or
+/// for a port something else already listens on, changes nothing.
+pub fn listen_on(port: u16) {
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
 }
 
 /// Whether a node failed to start only because a port in its block was
@@ -429,6 +453,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     });
     let readiness = reliaburger::bun::readiness::ReadinessTracker::new();
     readiness.register("agent", true).await;
+    let node_readiness = readiness.clone();
 
     let (handle, cluster_runtime) = runtime::start(
         ClusterParams {
@@ -618,7 +643,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         reliaburger::cluster::orchestrate::spawn_autoscaler(
             Arc::clone(&council),
             Arc::clone(&rollup_store),
+            aggregated_rx.clone(),
             Duration::from_millis(500),
+            Some(Arc::clone(&event_store)),
             shutdown.clone(),
         );
     }
@@ -821,6 +848,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         reconciler,
         shutdown: shutdown.clone(),
         agent_shutdown,
+        readiness: node_readiness,
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
     })

@@ -838,10 +838,29 @@ enabled = true
     .unwrap();
 }
 
+/// Start BusyBox's web server on the app's port, in the background. It binds
+/// the port before it detaches, so the port accepts by the time the next
+/// command runs.
+#[cfg(feature = "ebpf")]
+const LISTEN_ON_APP_PORT: &str = "/bin/busybox httpd -p 8080 -h /work";
+
+/// A service app: [`manifest`]'s workload, published on port 8080 and
+/// listening there. An app with a `port` and no `[health]` takes traffic
+/// only once that port accepts a connection (#634), so one that never
+/// listened would never be ready or resolve to a healthy backend.
 #[cfg(feature = "ebpf")]
 fn durable_app(name: &str) -> Config {
     let mut config = manifest(false, name);
-    config.app.get_mut(name).unwrap().port = Some(8080);
+    let app = config.app.get_mut(name).unwrap();
+    app.port = Some(8080);
+    app.command = vec![
+        "/bin/busybox".into(),
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "{LISTEN_ON_APP_PORT}; printf 'main\\n' >> /work/main; trap 'exit 0' TERM; while :; do /bin/busybox sleep 1; done"
+        ),
+    ];
     config
 }
 
@@ -957,13 +976,7 @@ async fn service_cgroup_kill_of_bun_and_owners_retires_the_launch_and_redeploys(
     std::fs::remove_file(root.join("shared/main")).unwrap();
     recovered.client.apply(&durable_app(&name)).await.unwrap();
     wait_file(&root.join("shared/main")).await;
-    let running = recovered.client.status().await.unwrap();
-    assert!(
-        running
-            .iter()
-            .any(|instance| instance.app_name == name && instance.state == "running"),
-        "{running:?}"
-    );
+    wait_ready(&recovered.client, &name).await;
     recovered.client.stop(&name, "default").await.unwrap();
     recovered.crash().await;
     // A helper Bun started just before the crash (an `nft` apply, say)
@@ -995,8 +1008,12 @@ async fn automatic_restart_bun_death_before_adoption_retires_the_unrecorded_succ
     let name = name.as_str();
     let mut config = durable_app(name);
     config.app.get_mut(name).unwrap().command = vec![
-        "/bin/busybox".into(), "sh".into(), "-c".into(),
-        "printf 'main\\n' >> /work/main; while [ ! -f /work/exit ]; do /bin/busybox sleep 0.1; done; /bin/busybox rm /work/exit; exit 7".into(),
+        "/bin/busybox".into(),
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "{LISTEN_ON_APP_PORT}; printf 'main\\n' >> /work/main; while [ ! -f /work/exit ]; do /bin/busybox sleep 0.1; done; /bin/busybox rm /work/exit; exit 7"
+        ),
     ];
     let mut node = Node::start(&root).await;
     node.client.apply(&config).await.unwrap();
@@ -1488,6 +1505,30 @@ async fn normal_clustered_bun_recovers_enrolled_consumer_before_adoption() {
     retire_kernel(&root);
 }
 
+/// Wait for `name` to have a ready instance. The workload is ready once its
+/// implicit TCP check connects to its port (#634), a probe or two after it
+/// starts, not as soon as it writes its marker.
+#[cfg(feature = "ebpf")]
+async fn wait_ready(client: &BunClient, name: &str) {
+    let mut last = vec![];
+    let ready = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let Ok(running) = client.status().await {
+                if running
+                    .iter()
+                    .any(|instance| instance.app_name == name && instance.is_ready())
+                {
+                    return;
+                }
+                last = running;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "{name} never became ready: {last:?}");
+}
+
 #[cfg(feature = "ebpf")]
 async fn wait_placement_applied(root: &Path, name: &str) {
     let checkpoint = root.join("data/applied-placements.json");
@@ -1724,6 +1765,7 @@ async fn three_enrolled_oci_nodes_preserve_ownership_through_upgrade_and_rollbac
     app.app.get_mut(&name).unwrap().placement = Some(reliaburger::config::app::PlacementSpec {
         required: vec!["fixture=rolling-0".into()],
         preferred: vec![],
+        strategy: Default::default(),
     });
     nodes[0].client.apply(&app).await.unwrap();
     for node in &nodes {

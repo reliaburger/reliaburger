@@ -94,6 +94,7 @@ fn desired_apps() {
         volume_homes: Vec::new(),
         rollout_failed: None,
         owner: Some("db-failover".into()),
+        cpu_autoscale: None,
     }];
     insta::assert_json_snapshot!(rows);
 }
@@ -105,7 +106,7 @@ fn app_spec() {
     let config = crate::config::Config::parse(
         "[app.db-a]\nimage = 'postgres:17'\nnamespace = 'pg'\nowner = 'db-failover'\n\
          replicas = 1\nport = 5432\nmemory = '512Mi'\n\
-         [app.db-a.env]\nPGPASSWORD = 'hunter2'\nVAULT = 'PROVIDER[vault:kv/pg]'\n",
+         [app.db-a.env]\nPGPASSWORD = 'hunter2'\nPOOL_SIZE = '5'\nVAULT = 'PROVIDER[vault:kv/pg]'\n",
     )
     .unwrap();
     let declared = config.app["db-a"].clone();
@@ -115,7 +116,12 @@ fn app_spec() {
     let mut desired = crate::council::types::DesiredState::default();
     desired.apps.insert(id.clone(), effective);
     desired.declared_apps.insert(id.clone(), declared);
-    let view = crate::bun::spec_read::app_spec_view(&desired, &id).unwrap();
+    let view = crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
+    .unwrap();
     insta::assert_json_snapshot!(view);
 }
 
@@ -128,7 +134,7 @@ fn cluster_instance_status() {
             id: "db-a-0".into(),
             app_name: "db-a".into(),
             namespace: "pg".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: Some(31_002),
             exit_code: None,
@@ -140,6 +146,8 @@ fn cluster_instance_status() {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         },
     }];
     insta::assert_json_snapshot!(rows);
@@ -189,6 +197,7 @@ fn event_kinds_and_severities() {
         EventKind::Operation,
         EventKind::Refusal,
         EventKind::Placement,
+        EventKind::Autoscale,
     ];
     let severities = [
         EventSeverity::Info,

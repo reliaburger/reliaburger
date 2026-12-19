@@ -232,6 +232,13 @@ impl ExecutionBudget {
         );
         CapacityRefusalKind::Yielding
     }
+    /// The room `app` claims here, if it holds a live claim.
+    #[cfg(test)]
+    pub(crate) fn claim_of(&self, app: &AppId) -> Option<Resources> {
+        let mut state = self.lock();
+        state.expire(Instant::now());
+        state.claims.get(app).map(|claim| claim.resources)
+    }
     /// Forget `app`'s claim and cooldown: it was admitted here. Admission is
     /// the only thing that clears a cooldown; leaving the node uses
     /// [`Self::withdraw_app_claim`].

@@ -365,7 +365,7 @@ mod tests {
                 id: id.into(),
                 app_name: "web".into(),
                 namespace: "default".into(),
-                state: "running".into(),
+                state: "ready".into(),
                 restart_count: 0,
                 host_port: None,
                 exit_code: None,
@@ -377,10 +377,14 @@ mod tests {
                 data_on_node: false,
                 reason: None,
                 sidecars: Vec::new(),
+                health: None,
+                runtime_state: None,
             },
             cpu_percent: None,
             memory_bytes: None,
+            cpu_throttled_percent: None,
             tasks: None,
+            latency: None,
         }
     }
 

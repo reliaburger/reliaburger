@@ -93,7 +93,7 @@ chose (option C).
 
 Host workloads exist for work that has to see the host: a log shipper that
 reads `/var/log`, a backup agent, a build tool that uses the host's
-compilers, a GPU job before 0.6.0, and the throughput story's host batches
+compilers, a GPU job before 1.1.0, and the throughput story's host batches
 (1.81 billion tasks in a day in 0.2.3). The operator has already said they
 trust the binary, by allowlisting its absolute path. What they haven't said
 is that it should see Bun's own keys, every other workload's environment and

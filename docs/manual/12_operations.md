@@ -278,6 +278,78 @@ up, so setup refuses and names both versions:
 cluster "laptop" was set up with v0.1.0, and this installer is v0.1.1. Before 1.0, a release that changes the cluster's protocol or state format can't take over an older cluster: run `relish local destroy --yes` and set it up again, then re-apply your apps. …
 ```
 
+### Carrying your configuration to a fresh cluster
+
+From 0.3.6, `relish cluster export` writes what you declared on a cluster as
+the TOML `relish apply` takes, and `relish cluster import` applies it to
+another. So crossing a format change doesn't depend on having kept every
+file you ever applied:
+
+```sh
+relish secret keygen --out export.key      # once: prints the public key, age1…
+relish cluster export prod-export --seal-to age10vfftdwus47pahduz3u0yhv3c7x5ns9aaxu5e2yu8dlact0jheqq5shdwq
+# set up the new cluster and point relish at it, then:
+relish status                              # check it names the new cluster
+relish cluster import prod-export --key export.key
+```
+
+Pass `--seal-to` the public key `keygen` printed (yours, not the one above),
+not the file: the file holds the private half. Lost the printout? The file's
+first line, `# public key: age1…`, has it. Keep `export.key` somewhere safe and
+apart from the export: anyone with both can read every secret.
+
+"Point relish at it" depends on the cluster. A laptop cluster is
+`relish local destroy --yes` and `relish setup --quickstart` again, and relish
+follows the new one. On servers, it's the steps in `cluster-basics`, then the
+new cluster's endpoint, CA and first admin token. The import applies to
+whichever cluster relish talks to, which is why `relish status` comes first.
+
+The export needs an Admin token for the whole cluster; the import needs one
+that may apply everything in the export, so on a new cluster use its first
+admin token. Export from a cluster, not a standalone node: a standalone node
+keeps no cluster configuration, so keep and re-apply the files you gave it.
+
+The export holds apps, scheduled jobs, namespaces with their quotas,
+permissions, policies and failover addresses, in one directory per namespace:
+
+```text
+prod-export/
+  manifest.toml               export format, the secrets' key, what was left out
+  cluster.toml                namespaces, permissions, policies, addresses
+  namespaces/prod/apps.toml
+  namespaces/prod/jobs.toml
+```
+
+It changes nothing on the old cluster, though the audit log records it, and
+it takes an unscoped Admin token. Each app is written as you declared it, so
+policy defaults and image digests are filled in again on the new cluster.
+
+Secrets travel sealed to the key you pass with `--seal-to`: never to the old
+cluster's keys and never in plaintext, so the directory is safe to keep in
+git. The import opens them with the private key and seals each one to the new
+cluster's key before it applies it, and it refuses the wrong key before
+applying anything. Without `--seal-to` the export drops every secret, names
+each one, and says how to export again with a key. `age-keygen` makes a key
+just as well. A sealed export isn't for `relish
+apply` on its own: its secrets open with your key, not a cluster's.
+
+It's a copy of configuration, not of the cluster. The command prints what it
+left out, and `manifest.toml` keeps the list: one-shot jobs (applying one runs
+it again), deploy hooks (declare them again with their apps), stopped apps
+(they start again), the autoscaler's adjustments and the GitOps settings, and
+the state no export carries: tokens, deploy history, volumes' data and
+snapshots, images in the built-in registry, job runs, logs and metrics,
+proposals and leases, and the cluster's own CAs and keys. Move volume data
+with [snapshots](11_images-and-volumes.md#snapshots) and images with your
+build pipeline. Running the import again is safe: it applies the same
+configuration again. Apps with secrets roll once more, though, because each
+import seals their values afresh and the new ciphertext counts as a change.
+
+`manifest.toml` carries `format = 1`, the export's own version, not the
+cluster's protocol or state format. A cluster format change doesn't touch it,
+so an export from 0.3.6 imports into 0.4.0. An import refuses a format it
+doesn't know and says which one it reads.
+
 ### A walk through an upgrade
 
 The same steps in order, for a three-node cluster moving to a release that
@@ -399,7 +471,7 @@ holds the `bun-<platform>` binaries for the signature check and
 `--release-url` points at a mirror of the release downloads instead.
 
 ```sh
-gh release download v0.3.5 --repo reliaburger/reliaburger --pattern metadata.json --pattern cli-metadata.json --pattern 'bun-*' --dir release
+gh release download v0.4.0 --repo reliaburger/reliaburger --pattern metadata.json --pattern cli-metadata.json --pattern 'bun-*' --dir release
 relish verify --metadata release/metadata.json --cli-metadata release/cli-metadata.json --artefacts release
 ```
 
@@ -466,6 +538,35 @@ your own unit, copy `OOMScoreAdjust=-900` from
 [Linux servers](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md);
 without it Bun runs at 0 and can lose to any daemon that asked for less.
 
+### Small devices
+
+Bun reads all of its code, and the code of the libraries it links, into memory
+at startup and locks it there. Without the lock, a node short of memory has
+the kernel drop pages of Bun's own code and read them back from disk when they
+next run, and Bun's agent loop stalls while it waits. The lock costs memory
+the kernel can't reclaim: about 120 MiB, which is 6% of a 2 GB node.
+
+On a node where that 120 MiB matters more than the stalls, turn the lock off:
+
+```toml
+[node]
+lock_code_in_memory = false
+```
+
+Bun says so once at startup (`bun: not locking its code in memory`). The
+trade-off is the stalls: under memory pressure, agent-loop turns can run long
+again, and the loop-stall watchdog may write snapshots to the journal.
+
+Keeping the lock and raising the memory alerts is the other way. Every alert
+threshold is in `[alerts.thresholds]` ([alerts](04_observability.md#alerts));
+on a fleet of 2 GB nodes, for example:
+
+```toml
+[alerts.thresholds]
+memory_high = 90
+oom_risk = 97
+```
+
 ## GitOps
 
 Point the config at a repository and the council leader keeps the cluster in
@@ -521,7 +622,10 @@ can and records a partial result naming each refused one in the sync status.
 The applied commit doesn't move until everything applies, so the next poll
 retries the rest.
 
-GitOps reconciles apps, namespaces and permissions. Any `[job.*]` declaration,
+GitOps reconciles apps, namespaces, permissions, policies and failover
+addresses (`[address.NAME]`). An address removed from the repository is given
+up by its holder first, as `relish addresses remove` does; who holds an
+address is the cluster's business, not the repository's. Any `[job.*]` declaration,
 including a cron registration or a `run_before = ["app.web"]` migration, refuses
 the whole commit before desired-state writes. The failed sync names the jobs;
 the applied SHA stays at the previous successful commit. Use `relish apply`

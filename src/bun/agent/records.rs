@@ -7,6 +7,47 @@ use super::*;
 /// before Bun stops waiting for it and fences the instance instead (#2541).
 const ADOPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Which of an app's recorded specs reached the disk, so an older write
+/// that lands late never replaces a newer one (#2802). Each write runs in a
+/// task of its own; a deploy cancelled while its write was in flight could
+/// otherwise see the next deploy's write land first.
+#[derive(Debug, Default)]
+pub(super) struct AppSpecWrites {
+    next: u64,
+    /// The newest write that landed, per app. A `std::sync::Mutex`, because
+    /// only the blocking write takes it, never across an await.
+    landed: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), u64>>>,
+}
+
+impl AppSpecWrites {
+    /// The write of `spec` as `namespace/app_name`'s recorded spec under
+    /// `directory`, to run on the blocking pool. It writes nothing, and
+    /// answers `false`, when a write prepared later has already landed.
+    pub(super) fn prepare(
+        &mut self,
+        directory: PathBuf,
+        app_name: String,
+        namespace: String,
+        spec: AppSpec,
+    ) -> impl FnOnce() -> std::io::Result<bool> + Send + 'static {
+        self.next += 1;
+        let sequence = self.next;
+        let landed = Arc::clone(&self.landed);
+        move || {
+            let mut landed = landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (app_name, namespace);
+            if landed.get(&key).is_some_and(|newest| *newest > sequence) {
+                return Ok(false);
+            }
+            crate::grill::records::write_app_spec(&directory, &key.1, &key.0, &spec)?;
+            landed.insert(key, sequence);
+            Ok(true)
+        }
+    }
+}
+
 impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Commit permission to execute only after the runtime has prepared this attempt.
     pub(super) async fn transition_deploy_state(
@@ -74,6 +115,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         Ok(())
     }
 
+    /// The app spec `id` was launched from, which its restarts and its
+    /// record keep (#2619). An instance adopted from a record that names no
+    /// spec falls back to its app's recorded spec, as every record used to.
+    pub(super) fn launch_spec_of(&self, id: &InstanceId) -> Option<AppSpec> {
+        let instance = self.supervisor.get_instance(id)?;
+        instance.launch_spec.clone().or_else(|| {
+            self.deployed_specs
+                .get(&(instance.app_name.clone(), instance.namespace.clone()))
+                .cloned()
+        })
+    }
+
     /// The adoption record for a fresh or restarted instance.
     fn instance_record(
         &self,
@@ -100,8 +153,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         } else {
             evidence.pid
         };
+        // No pid almost always means the process had already exited (#2689).
         let Some(pid) = pid else {
-            return Err(fail("runtime process identity is unavailable"));
+            return Err(fail(
+                "it has no running process to record: it exited as it started, \
+                 or the runtime couldn't read its pid",
+            ));
         };
         let Some(pid_started_at) = crate::grill::records::process_start_time(pid) else {
             return Err(fail("runtime process identity could not be observed"));
@@ -130,10 +187,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .then(|| instance_id.0.clone()),
             log_stem: evidence.log_stem.clone(),
             host_port: instance.host_port,
-            app_spec: self
-                .deployed_specs
-                .get(&(instance.app_name.clone(), instance.namespace.clone()))
-                .cloned(),
+            // The spec this instance was launched from, which a restart
+            // keeps: the app's recorded spec may be a newer version that a
+            // halted rollout never brought to this instance (#2619).
+            app_spec: self.launch_spec_of(instance_id),
             oci_spec,
             rootless_network: evidence.rootless_network.clone(),
             sidecar_restarts: None,
@@ -244,9 +301,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         } else {
             instance.launch.pid
         }
+        // The runtime names a pid for every instance whose process runs, so
+        // none almost always means it had already exited (#2689).
         .ok_or_else(|| {
             fail(
-                "runtime did not expose a process identity for durable replacement adoption".into(),
+                "the replacement has no running process to record for adoption: \
+                 it exited as it started, or the runtime couldn't read its pid"
+                    .into(),
             )
         })?;
         let pid_started_at = crate::grill::records::process_start_time(pid).ok_or_else(|| {
@@ -393,6 +454,56 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             stale,
             kept_sidecars,
         })
+    }
+
+    /// Set each adopted app's current spec from the spec this node recorded
+    /// for it, never from its instances' records (#2802). Those name the
+    /// version each instance was launched from, and a halted rollout leaves
+    /// instances of two versions: which record adoption read last used to
+    /// decide what the node said it ran. The council's desired spec isn't
+    /// here to ask: adoption runs before the agent loop, and a node cut off
+    /// from the council must still come back knowing what it runs.
+    ///
+    /// The recorded specs of apps with nothing left to adopt are dropped.
+    async fn restore_recorded_specs(
+        &mut self,
+        directory: &std::path::Path,
+        app_specs: Vec<crate::grill::records::AppSpecRecord>,
+    ) {
+        let mut recorded: std::collections::HashMap<(String, String), AppSpec> = app_specs
+            .into_iter()
+            .map(|record| ((record.app_name, record.namespace), record.spec))
+            .collect();
+        let adopted: Vec<(String, String)> = self.adopted_apps.keys().cloned().collect();
+        for key in adopted {
+            // An app with no recorded spec falls back on its instances'
+            // records, but only when they all name the same spec, so the
+            // answer never depends on the order they were read in.
+            let spec = recorded
+                .remove(&key)
+                .or_else(|| self.adopted_spec(&key.0, &key.1));
+            if let Some(spec) = spec {
+                self.deployed_specs.insert(key, spec);
+            }
+        }
+        if recorded.is_empty() {
+            return;
+        }
+        let directory = directory.to_path_buf();
+        let removed = tokio::task::spawn_blocking(move || {
+            for (app_name, namespace) in recorded.into_keys() {
+                crate::grill::records::remove_app_spec(&directory, &namespace, &app_name)?;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        // A spec left behind is harmless: nothing reads it until the app is
+        // adopted here again, and its next deploy replaces it first.
+        match removed {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => crate::diag!("bun: could not drop a retired app's spec: {error}"),
+            Err(error) => crate::diag!("bun: could not drop a retired app's spec: {error}"),
+        }
     }
 
     /// Adopt the recorded sidecars of `parent`, an instance just adopted,
@@ -609,11 +720,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let mut adopted_count = 0;
 
         let records_dir = dir.clone();
-        let records =
-            tokio::task::spawn_blocking(move || crate::grill::records::load_records(&records_dir))
-                .await
-                .map_err(|error| BunError::AdoptionState(error.to_string()))?
-                .map_err(|error| BunError::AdoptionState(error.to_string()))?;
+        let (records, app_specs) = tokio::task::spawn_blocking(move || {
+            Ok::<_, std::io::Error>((
+                crate::grill::records::load_records(&records_dir)?,
+                crate::grill::records::load_app_specs(&records_dir)?,
+            ))
+        })
+        .await
+        .map_err(|error| BunError::AdoptionState(error.to_string()))?
+        .map_err(|error| BunError::AdoptionState(error.to_string()))?;
         let sidecar_directory = crate::grill::records::sidecar_records_dir(&dir);
         let sidecar_records = load_sidecar_records(sidecar_directory.clone()).await;
         self.require_discovery_recovery(!records.is_empty(), false)?;
@@ -818,6 +933,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 retry_pending: false,
                 image: record.image.clone(),
                 oci_spec: Some(record.oci_spec.clone()),
+                launch_spec: record.app_spec.clone(),
                 identity,
                 identity_mount,
                 launch_failure: None,
@@ -864,15 +980,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 record.app_spec.clone(),
                 record.image.clone(),
             ));
-            if let Some(spec) = record.app_spec {
-                self.deployed_specs.insert(key, spec);
-            }
             // Keep the adopted instance's output flowing into the log store.
             // Logs are captured under the runtime id (the container's name).
             self.spawn_log_forwarder(&runtime_id, &record.app_name, &record.namespace);
             adopted_count += 1;
         }
 
+        self.restore_recorded_specs(&dir, app_specs).await;
         self.mark_outdated_adoptions(&adopted_launches);
         self.finish_sidecar_adoption(sidecar_directory, &kept_sidecars, &sidecar_adoption)
             .await?;

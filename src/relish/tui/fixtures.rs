@@ -89,6 +89,7 @@ impl TestScenario {
                 volume_homes: Vec::new(),
                 rollout_failed: None,
                 owner: None,
+                cpu_autoscale: None,
             });
             for replica in 0..2 {
                 let degraded = matches!(self, Self::DegradedApp) && app_index == 0 && replica == 1;
@@ -98,7 +99,7 @@ impl TestScenario {
                         id: format!("{name}-{replica}"),
                         app_name: name.clone(),
                         namespace: "default".into(),
-                        state: if degraded { "unhealthy" } else { "running" }.into(),
+                        state: if degraded { "not-ready" } else { "ready" }.into(),
                         restart_count: u32::from(degraded) * 4,
                         host_port: Some(8000 + app_index as u16),
                         exit_code: None,
@@ -110,6 +111,8 @@ impl TestScenario {
                         data_on_node: false,
                         sidecars: Vec::new(),
                         reason: None,
+                        health: None,
+                        runtime_state: None,
                     },
                 });
             }
@@ -117,6 +120,7 @@ impl TestScenario {
         if !matches!(self, Self::Empty) {
             let members: Vec<NodeStatus> = (0..3)
                 .map(|index| NodeStatus {
+                    unreachable_since_unix_ms: None,
                     node_id: format!("node-{}", index + 1),
                     address: format!("10.0.0.{}:9118", index + 1),
                     api_address: None,
@@ -161,6 +165,8 @@ impl TestScenario {
                 },
                 total_backends: 2,
                 websocket: true,
+                body_limit: Some(10 * 1024 * 1024),
+                max_request_body: None,
             });
             data.jobs.push(NodeTagged {
                 node: "node-1".into(),
@@ -256,6 +262,7 @@ impl TestScenario {
                 state: AppState::Degraded,
                 desired: 2,
                 running: 1,
+                unseen: Vec::new(),
             }]
         } else {
             Vec::new()
@@ -366,6 +373,7 @@ impl TestScenario {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 }
@@ -391,7 +399,11 @@ fn fixture_web_spec() -> Option<crate::bun::spec_read::AppSpecView> {
     let id = crate::meat::AppId::new("web", "default");
     let mut desired = crate::council::types::DesiredState::default();
     desired.apps.insert(id.clone(), spec);
-    crate::bun::spec_read::app_spec_view(&desired, &id)
+    crate::bun::spec_read::app_spec_view(
+        &desired,
+        &id,
+        crate::bun::spec_read::SpecRedaction::Secrets,
+    )
 }
 
 /// Render styles-agnostic terminal text for assertions and snapshots.

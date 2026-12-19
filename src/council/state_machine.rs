@@ -371,6 +371,18 @@ fn refuse_replacing(
     }
 }
 
+/// The app a spec write changes, through the policy and lease fences
+/// around it: what a `RevisionFenced` entry may carry (#2872).
+fn fenced_spec_write(write: &RaftRequest) -> Option<&crate::meat::types::AppId> {
+    match write {
+        RaftRequest::AppSpec { app_id, .. } => Some(app_id),
+        RaftRequest::PolicyFenced { change, .. } | RaftRequest::LeaseFenced { change, .. } => {
+            fenced_spec_write(change)
+        }
+        _ => None,
+    }
+}
+
 fn proposal_response(outcome: crate::proposal::ProposalOutcome) -> Option<CouncilResponse> {
     Some(CouncilResponse::Proposal(Box::new(outcome)))
 }
@@ -1034,6 +1046,14 @@ impl StateMachineInner {
                     .manifest_catalog
                     .apply_expire_manifest(expire, &pinned)
                 {
+                    return Some(CouncilResponse::Refused { reason });
+                }
+            }
+            RaftRequest::PruneTag(prune) => {
+                // Recheck at apply time: a push, deploy or upgrade may have
+                // landed between the leader's plan and this entry.
+                let pins = self.state.tag_pins();
+                if let Err(reason) = self.state.manifest_catalog.apply_prune_tag(prune, &pins) {
                     return Some(CouncilResponse::Refused { reason });
                 }
             }
@@ -1927,6 +1947,26 @@ impl StateMachineInner {
                     return Some(CouncilResponse::LeaseGenerationMoved {
                         current: self.state.agent_leases.generation,
                     });
+                }
+                return self.apply_request_at(change, position);
+            }
+            RaftRequest::RevisionFenced {
+                app_id,
+                revision,
+                change,
+            } => {
+                if fenced_spec_write(change) != Some(app_id) {
+                    return Some(CouncilResponse::Refused {
+                        reason: format!(
+                            "a revision fence on app {} carries only a spec write to it",
+                            app_id.name
+                        ),
+                    });
+                }
+                // Hashing what's stored keeps this deterministic: every
+                // replica holds the same spec at this log index (#2872).
+                if *revision != crate::proposal::revision::current_revision(&self.state, app_id) {
+                    return Some(CouncilResponse::RevisionMoved);
                 }
                 return self.apply_request_at(change, position);
             }
@@ -2940,11 +2980,13 @@ impl StateMachineInner {
             RaftRequest::AcknowledgeNodeTrust {
                 node_id,
                 generation,
+                leaf_generation,
             } => {
                 return match crate::sesame::ca_rotation::acknowledge_trust(
                     &mut self.state.security_state,
                     node_id,
                     *generation,
+                    *leaf_generation,
                 ) {
                     Ok(()) => None,
                     Err(error) => Some(CouncilResponse::Refused {
@@ -3121,6 +3163,24 @@ impl StateMachineInner {
                 }
                 self.state.gitops_config = config.as_deref().cloned();
             }
+            RaftRequest::Acme(change) => {
+                if let Err(refusal) = self.state.acme.apply(change) {
+                    return Some(CouncilResponse::Refused {
+                        reason: refusal.to_string(),
+                    });
+                }
+            }
+            RaftRequest::Address(change) => {
+                if let Err(refusal) = self.state.addresses.apply(change) {
+                    return Some(CouncilResponse::Refused {
+                        reason: refusal.to_string(),
+                    });
+                }
+                // A removal forgets ownership, as a manual delete does.
+                if let crate::address::AddressChange::Remove { name } = change.as_ref() {
+                    self.state.gitops_owned.addresses.remove(name.as_str());
+                }
+            }
             RaftRequest::TestLeaseAppDelete { lease_id, app_id } => {
                 if !self
                     .state
@@ -3205,11 +3265,25 @@ impl StateMachineInner {
             RaftRequest::PolicyDelete { name } => {
                 (!owned.policies.contains(name)).then(|| format!("policy {name}"))
             }
+            RaftRequest::Address(address) => match address.as_ref() {
+                crate::address::AddressChange::Declare { .. } => None,
+                crate::address::AddressChange::Remove { name } => {
+                    (!owned.addresses.contains(name.as_str())).then(|| format!("address {name}"))
+                }
+                // Grants, releases and moves are the leader's and the
+                // holder's, never a repository's.
+                _ => {
+                    return Some(CouncilResponse::Refused {
+                        reason: "a GitOps write declares or removes an address, nothing else"
+                            .into(),
+                    });
+                }
+            },
             _ => {
                 return Some(CouncilResponse::Refused {
-                    reason:
-                        "a GitOps write carries only app, namespace, permission and policy changes"
-                            .into(),
+                    reason: "a GitOps write carries only app, namespace, permission, policy \
+                             and address changes"
+                        .into(),
                 });
             }
         };
@@ -3237,6 +3311,11 @@ impl StateMachineInner {
             }
             RaftRequest::PolicySpec { name, .. } => {
                 owned.policies.insert(name.clone());
+            }
+            RaftRequest::Address(address) => {
+                if let crate::address::AddressChange::Declare { name, .. } = address.as_ref() {
+                    owned.addresses.insert(name.to_string());
+                }
             }
             _ => {}
         }
@@ -3797,6 +3876,7 @@ pub struct CouncilStateMachine {
     inner: Arc<RwLock<StateMachineInner>>,
     gitops_triggers: Arc<tokio::sync::watch::Sender<(u64, u64)>>,
     api_tokens: Arc<tokio::sync::watch::Sender<Vec<crate::sesame::types::ApiToken>>>,
+    acme: Arc<tokio::sync::watch::Sender<Arc<crate::wrapper::acme::AcmeState>>>,
     /// The durable snapshot store, open while any handle holds it; `None`
     /// for an in-memory state machine.
     snapshot_store: Option<SnapshotStoreHandle>,
@@ -3820,6 +3900,7 @@ impl CouncilStateMachine {
             api_tokens: Arc::new(
                 tokio::sync::watch::channel(inner.state.security_state.api_tokens.clone()).0,
             ),
+            acme: Arc::new(tokio::sync::watch::channel(inner.state.acme.to_arc()).0),
             inner: Arc::new(RwLock::new(inner)),
             snapshot_store: None,
             #[cfg(test)]
@@ -3852,6 +3933,45 @@ impl CouncilStateMachine {
                 false
             } else {
                 current.clone_from(tokens);
+                true
+            }
+        });
+    }
+
+    /// Observe the applied ACME state (#1667): challenges every node answers
+    /// on port 80 and certificates every node serves. A receiver sees each
+    /// change as soon as an entry or a snapshot applies it, so a challenge
+    /// the leader just committed is answerable without waiting for a timer.
+    pub fn acme_updates(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<crate::wrapper::acme::AcmeState>> {
+        self.acme.subscribe()
+    }
+
+    /// Hand receivers the applied ACME state when it's a different
+    /// allocation from the one they hold. Copy-on-write means an entry that
+    /// didn't touch it leaves the pointer alone, so this costs a compare.
+    fn publish_acme(&self, state: &DesiredState) {
+        let applied = state.acme.to_arc();
+        self.acme.send_if_modified(|current| {
+            if Arc::ptr_eq(current, &applied) {
+                false
+            } else {
+                *current = applied;
+                true
+            }
+        });
+    }
+
+    /// Hand receivers the leader's ACME state, on a node with no Raft seat
+    /// whose own replica applies none (#2751). Compared by value: each
+    /// view is a fresh copy.
+    pub fn publish_leader_acme(&self, acme: Arc<crate::wrapper::acme::AcmeState>) {
+        self.acme.send_if_modified(|current| {
+            if **current == *acme {
+                false
+            } else {
+                *current = acme;
                 true
             }
         });
@@ -4153,6 +4273,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
         }
         self.publish_gitops_triggers(&guard.state);
         self.publish_api_tokens(&guard.state);
+        self.publish_acme(&guard.state);
         Ok(responses)
     }
 
@@ -4193,6 +4314,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
             guard.state.last_membership = meta.last_membership.clone();
             self.publish_gitops_triggers(&guard.state);
             self.publish_api_tokens(&guard.state);
+            self.publish_acme(&guard.state);
             guard.snapshot_index += 1;
             guard.snapshot_data = Some(Arc::clone(&data));
             guard.snapshot_last_log_id = meta.last_log_id;
@@ -7570,6 +7692,77 @@ mod tests {
         );
     }
 
+    /// #2539: tag retention untags through Raft, and apply rechecks what
+    /// pins the tag. An app that names it, or an active upgrade whose
+    /// binary its image references, keeps it; with both gone, it goes.
+    #[test]
+    fn prune_tag_refuses_a_tag_an_app_or_an_upgrade_pins() {
+        use crate::pickle::types::TagPins;
+        let mut inner = StateMachineInner::default();
+        let old = test_manifest_commit();
+        let digest = old.manifest.digest.clone();
+        inner.apply_request(&RaftRequest::ManifestCommit(old.clone()));
+        let mut newer = old;
+        newer.manifest.digest = test_digest("m2");
+        newer.manifest.pushed_at =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        newer.tag = "v2".into();
+        inner.apply_request(&RaftRequest::ManifestCommit(newer));
+        let plan = inner.state.manifest_catalog.tags_beyond_keep(
+            std::num::NonZeroU32::MIN,
+            120_000,
+            &TagPins::default(),
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].tag, "latest");
+        let prune = || RaftRequest::PruneTag(plan[0].clone());
+
+        inner.state.apps.insert(
+            AppId::new("web", "prod"),
+            AppSpec {
+                image: Some("myapp".into()),
+                ..default_spec()
+            },
+        );
+        let response = inner.apply_request(&prune());
+        assert!(
+            matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
+        );
+        inner.state.apps.clear();
+
+        let mut upgrade = upgrade_state("up-1");
+        upgrade.binaries = vec![crate::upgrade::types::PlatformBinary {
+            platform: "linux-x86_64".into(),
+            sha256: test_digest("cfg").hex().into(),
+            embedded_signature: String::new(),
+            external_signature: None,
+        }];
+        inner.state.active_upgrade = Some(upgrade);
+        let response = inner.apply_request(&prune());
+        assert!(
+            matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
+        );
+        inner.state.active_upgrade = None;
+
+        assert_eq!(inner.apply_request(&prune()), None);
+        assert!(
+            inner
+                .state
+                .manifest_catalog
+                .get_manifest_by_tag("myapp", "latest")
+                .is_none()
+        );
+        assert_eq!(
+            inner
+                .state
+                .manifest_catalog
+                .untagged_since("myapp", &digest),
+            Some(120_000)
+        );
+    }
+
     /// #697: an app in desired state that pins the digest keeps the
     /// manifest, however long it has been untagged.
     #[test]
@@ -7902,6 +8095,7 @@ mod tests {
             inner.apply_request(&RaftRequest::AcknowledgeNodeTrust {
                 node_id: "node-a".into(),
                 generation: 1,
+                leaf_generation: 0,
             }),
             None
         );
@@ -7916,6 +8110,24 @@ mod tests {
         inner.apply_request(&RaftRequest::AllocateNodeSerial {
             node_id: "node-a".into(),
         });
+        // #2720: an allocation isn't an installed leaf. Finalise waits until
+        // node-a acknowledges with a leaf the new CA signed.
+        let allocated_only = inner.apply_request(&RaftRequest::CaRotationFinalize {
+            role: CaRole::Node,
+            now_unix_ms,
+        });
+        assert!(
+            matches!(&allocated_only, Some(CouncilResponse::Refused { reason }) if reason.contains("node-a")),
+            "{allocated_only:?}"
+        );
+        assert_eq!(
+            inner.apply_request(&RaftRequest::AcknowledgeNodeTrust {
+                node_id: "node-a".into(),
+                generation: 1,
+                leaf_generation: 1,
+            }),
+            None
+        );
         let done = inner.apply_request(&RaftRequest::CaRotationFinalize {
             role: CaRole::Node,
             now_unix_ms,
@@ -8001,6 +8213,7 @@ mod tests {
         let stranger = inner.apply_request(&RaftRequest::AcknowledgeNodeTrust {
             node_id: "stranger".into(),
             generation: 0,
+            leaf_generation: 0,
         });
         assert!(matches!(stranger, Some(CouncilResponse::Refused { .. })));
 
@@ -12989,6 +13202,72 @@ mod tests {
         assert!(matches!(&responses[0], CouncilResponse::Refused { .. }));
     }
 
+    /// #2109: GitOps owns the addresses it declares, removes only those,
+    /// and can't carry a grant or a release, which only the leader makes.
+    /// A manual removal forgets ownership.
+    #[tokio::test]
+    async fn gitops_owns_the_addresses_it_declares_and_removes_only_those() {
+        use crate::address::{AddressChange, AddressPurpose, AddressSpec};
+        let declare = |name: &str, network: &str| {
+            RaftRequest::Address(Box::new(AddressChange::Declare {
+                name: name.parse().unwrap(),
+                spec: AddressSpec {
+                    network: network.parse().unwrap(),
+                    serves: AddressPurpose::Ingress,
+                },
+            }))
+        };
+        let remove = |name: &str| {
+            RaftRequest::Address(Box::new(AddressChange::Remove {
+                name: name.parse().unwrap(),
+            }))
+        };
+        let mut sm = CouncilStateMachine::new();
+        let responses = sm
+            .apply_fixture(vec![
+                normal_entry(1, 1, gitops_write(1, declare("front", "192.168.1.50/24"))),
+                normal_entry(1, 2, declare("manual", "192.168.1.60/24")),
+                normal_entry(1, 3, gitops_write(1, remove("manual"))),
+                normal_entry(
+                    1,
+                    4,
+                    gitops_write(
+                        1,
+                        RaftRequest::Address(Box::new(AddressChange::Grant {
+                            name: "front".parse().unwrap(),
+                            node: crate::meat::NodeId("n1".into()),
+                            generation: 0,
+                            at_unix_ms: 0,
+                        })),
+                    ),
+                ),
+            ])
+            .await
+            .unwrap();
+        assert!(
+            matches!(&responses[2], CouncilResponse::Refused { reason } if reason.contains("address manual")),
+            "{responses:?}"
+        );
+        assert!(
+            matches!(&responses[3], CouncilResponse::Refused { .. }),
+            "{responses:?}"
+        );
+        let state = sm.desired_state().await;
+        assert!(state.gitops_owned.addresses.contains("front"));
+        assert!(!state.gitops_owned.addresses.contains("manual"));
+        assert!(state.addresses.records.len() == 2);
+        assert_eq!(
+            state.addresses.records[&"front".parse().unwrap()].holder,
+            None
+        );
+
+        sm.apply_fixture(vec![normal_entry(1, 5, remove("front"))])
+            .await
+            .unwrap();
+        let state = sm.desired_state().await;
+        assert!(state.gitops_owned.addresses.is_empty());
+    }
+
     /// A manual delete of a GitOps resource (`relish delete --force`)
     /// leaves the ownership set describing only resources that exist.
     #[tokio::test]
@@ -13128,6 +13407,148 @@ mod tests {
             seed: false,
         });
         assert_eq!(repo(&inner), None);
+    }
+
+    fn acme_settings() -> crate::wrapper::acme::AcmeSettings {
+        crate::wrapper::acme::AcmeSettings {
+            directory: "https://127.0.0.1:14000/dir".to_string(),
+            contact: "ops@example.com".to_string(),
+            directory_roots_pem: None,
+        }
+    }
+
+    fn acme_challenge(token: &str) -> RaftRequest {
+        RaftRequest::Acme(Box::new(crate::wrapper::acme::AcmeChange::AddChallenge {
+            token: token.to_string(),
+            challenge: crate::wrapper::acme::state::AcmeChallenge {
+                host: "shop.example.com".to_string(),
+                key_authorization: format!("{token}.thumbprint"),
+                expires_at_unix: i64::MAX,
+            },
+        }))
+    }
+
+    /// #2109: a grant decided at an old generation is answered `Refused`
+    /// and changes nothing, so a stale leader's decision can't put the
+    /// address on a second node.
+    #[test]
+    fn a_stale_address_grant_is_answered_and_changes_nothing() {
+        use crate::address::{AddressChange, AddressPurpose, AddressSpec};
+        let mut inner = StateMachineInner::default();
+        let name: crate::address::AddressName = "front".parse().unwrap();
+        let declare = RaftRequest::Address(Box::new(AddressChange::Declare {
+            name: name.clone(),
+            spec: AddressSpec {
+                network: "192.168.1.50/24".parse().unwrap(),
+                serves: AddressPurpose::Ingress,
+            },
+        }));
+        assert!(inner.apply_request(&declare).is_none());
+        let grant = |node: &str| {
+            RaftRequest::Address(Box::new(AddressChange::Grant {
+                name: name.clone(),
+                node: crate::meat::NodeId(node.into()),
+                generation: 0,
+                at_unix_ms: 0,
+            }))
+        };
+        assert!(inner.apply_request(&grant("n1")).is_none());
+        let before = inner.state.addresses.clone();
+        assert!(matches!(
+            inner.apply_request(&grant("n2")),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert_eq!(inner.state.addresses, before);
+        assert_eq!(
+            inner.state.addresses.records[&name].holder,
+            Some(crate::meat::NodeId("n1".into()))
+        );
+    }
+
+    /// #1667: a refused ACME change is answered `Refused` and changes
+    /// nothing, as every other refused entry is.
+    #[test]
+    fn a_refused_acme_change_is_answered_and_changes_nothing() {
+        let mut inner = StateMachineInner::default();
+        let token = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+        // No settings yet: an account has nothing to belong to.
+        let response = inner.apply_request(&RaftRequest::Acme(Box::new(
+            crate::wrapper::acme::AcmeChange::Account(crate::wrapper::acme::state::AcmeAccount {
+                directory: acme_settings().directory,
+                account_url: "https://127.0.0.1:14000/my-account/1".to_string(),
+                sealed_credentials: crate::sesame::crypto::wrap_key(&[1; 32], b"{}", "x").unwrap(),
+                created_at_unix: 0,
+                contact: "ops@example.com".to_string(),
+            }),
+        )));
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        assert!(inner.state.acme.account.is_none());
+
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Acme(Box::new(
+                    crate::wrapper::acme::AcmeChange::Settings {
+                        settings: acme_settings(),
+                        seed: true,
+                    }
+                )))
+                .is_none()
+        );
+        assert!(inner.apply_request(&acme_challenge(token)).is_none());
+        assert!(inner.state.acme.challenges.contains_key(token));
+        assert!(matches!(
+            inner.apply_request(&acme_challenge("bad/token")),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert_eq!(inner.state.acme.challenges.len(), 1);
+    }
+
+    /// #1667: every node's ingress answers a challenge as soon as its replica
+    /// applies it, including a node that catches up from a snapshot.
+    #[tokio::test]
+    async fn acme_changes_are_published_on_apply_and_snapshot_install() {
+        let token = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+        let mut machine = CouncilStateMachine::new();
+        let mut updates = machine.acme_updates();
+        assert!(updates.borrow_and_update().challenges.is_empty());
+
+        machine
+            .apply(vec![normal_entry(1, 1, RaftRequest::AllocateSerial)])
+            .await
+            .unwrap();
+        assert!(!updates.has_changed().unwrap());
+
+        machine
+            .apply(vec![
+                normal_entry(
+                    1,
+                    2,
+                    RaftRequest::Acme(Box::new(crate::wrapper::acme::AcmeChange::Settings {
+                        settings: acme_settings(),
+                        seed: true,
+                    })),
+                ),
+                normal_entry(1, 3, acme_challenge(token)),
+            ])
+            .await
+            .unwrap();
+        assert!(updates.has_changed().unwrap());
+        assert!(updates.borrow_and_update().challenges.contains_key(token));
+
+        let snapshot = machine
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let mut follower = CouncilStateMachine::new();
+        let mut followed = follower.acme_updates();
+        follower
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        assert!(followed.has_changed().unwrap());
+        assert!(followed.borrow_and_update().challenges.contains_key(token));
     }
 
     fn owned_spec(owner: Option<&str>, image: &str) -> Box<AppSpec> {
@@ -13453,6 +13874,8 @@ mod tests {
             of: None,
             fault: None,
             node: None,
+            set: Default::default(),
+            unset: Vec::new(),
             reason: "p99 over the SLO".to_string(),
             ttl_seconds: None,
             idempotency_key: None,
@@ -13532,6 +13955,8 @@ mod tests {
             of: None,
             fault: None,
             node: None,
+            set: Default::default(),
+            unset: Vec::new(),
             reason: "the restart is failing".to_string(),
             ttl_seconds: None,
             idempotency_key: None,
@@ -13804,6 +14229,61 @@ mod tests {
         ));
     }
 
+    /// A stored-spec change fenced on the app's revision applies while the
+    /// app is still at the revision it was built from, and changes nothing
+    /// once another write moved it (#2872): writing the spec built from
+    /// the old one back would undo that write.
+    #[test]
+    fn a_revision_fenced_write_applies_only_at_the_revision_it_was_built_from() {
+        use crate::proposal::revision::current_revision;
+        let mut inner = StateMachineInner::default();
+        let web = AppId::new("web", "shop");
+        let spec_write = |image: &str| RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: web_spec(image),
+        };
+        let fenced = |revision: String, change: RaftRequest| RaftRequest::RevisionFenced {
+            app_id: web.clone(),
+            revision,
+            change: Box::new(change),
+        };
+        inner.apply_request(&spec_write("web:1"));
+        let read = current_revision(&inner.state, &web);
+        // An apply lands between the read and the fenced write.
+        inner.apply_request(&spec_write("web:2"));
+        assert!(matches!(
+            inner.apply_request(&fenced(read, spec_write("web:1"))),
+            Some(CouncilResponse::RevisionMoved)
+        ));
+        assert_eq!(inner.state.apps[&web].image.as_deref(), Some("web:2"));
+        // Built from the current revision, through the lease fence, it lands.
+        let read = current_revision(&inner.state, &web);
+        let through_lease = RaftRequest::LeaseFenced {
+            lease_generation: 0,
+            change: Box::new(spec_write("web:3")),
+        };
+        assert!(inner.apply_request(&fenced(read, through_lease)).is_none());
+        assert_eq!(inner.state.apps[&web].image.as_deref(), Some("web:3"));
+        // It carries only a spec write to its own app.
+        let read = current_revision(&inner.state, &web);
+        for change in [
+            RaftRequest::AppDelete {
+                app_id: web.clone(),
+            },
+            RaftRequest::AppSpec {
+                app_id: AppId::new("api", "shop"),
+                spec: web_spec("api:1"),
+            },
+        ] {
+            assert!(matches!(
+                inner.apply_request(&fenced(read.clone(), change)),
+                Some(CouncilResponse::Refused { .. })
+            ));
+        }
+        assert!(inner.state.apps.contains_key(&web));
+        assert!(!inner.state.apps.contains_key(&AppId::new("api", "shop")));
+    }
+
     /// A fixed state serialises to the same snapshot bytes, whatever the
     /// in-memory layout of `DesiredState` (#2435): sharing its collections
     /// behind `Arc` must not change the snapshot format.
@@ -13872,7 +14352,7 @@ mod tests {
     #[test]
     fn a_placement_pass_does_not_copy_state_it_does_not_touch() {
         let mut inner = state_with_a_manifest();
-        let before = inner.state.manifest_catalog.manifests.as_ptr();
+        let before = std::ptr::from_ref(&*inner.state.manifest_catalog);
         assert!(
             inner
                 .apply_request(&RaftRequest::SchedulingDecisions {
@@ -13889,7 +14369,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(inner.state.scheduling.len(), 1);
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
     }
 
     /// #2435: the other three staged entries, a deployment's begin and
@@ -13899,7 +14379,7 @@ mod tests {
     fn deployments_and_proposals_do_not_copy_state_they_do_not_touch() {
         use crate::meat::task_array_store::TaskArrayWrite;
         let mut inner = state_with_a_manifest();
-        let before = inner.state.manifest_catalog.manifests.as_ptr();
+        let before = std::ptr::from_ref(&*inner.state.manifest_catalog);
         let op = "0123456789abcdef0123456789abcdef".to_string();
         let config = crate::config::Config::parse(
             "[app.web]\nimage='web:v1'\n[job.once]\nruntime='process'\nexec='/bin/true'",
@@ -13917,7 +14397,7 @@ mod tests {
             !matches!(begin, Some(CouncilResponse::Refused { .. })),
             "{begin:?}"
         );
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
         let commit = inner.apply_request(&RaftRequest::JobApplyCommit {
             operation_id: op,
             now_epoch_secs: 11,
@@ -13927,7 +14407,7 @@ mod tests {
             "{commit:?}"
         );
         assert!(inner.state.apps.contains_key(&AppId::new("web", "default")));
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
 
         inner.apply_request(&RaftRequest::AppSpec {
             app_id: web_app(),
@@ -13939,6 +14419,6 @@ mod tests {
             crate::proposal::ProposalOutcome::Applied { .. } => {}
             other => panic!("{other:?}"),
         }
-        assert_eq!(inner.state.manifest_catalog.manifests.as_ptr(), before);
+        assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
     }
 }

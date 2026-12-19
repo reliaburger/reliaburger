@@ -366,6 +366,7 @@ mod tests {
             namespaces: NAMESPACES.get_or_init(Default::default),
             permissions: PERMISSIONS.get_or_init(Default::default),
             policies: POLICIES.get_or_init(Default::default),
+            addresses: &super::diff::NO_ADDRESSES,
             owned: OWNED.get_or_init(Default::default),
         }
     }
@@ -693,6 +694,7 @@ mod tests {
                 namespaces: &namespaces,
                 permissions: &permissions,
                 policies: &policies,
+                addresses: &super::diff::NO_ADDRESSES,
                 owned: &owned,
             },
             &[],
@@ -968,6 +970,7 @@ mod tests {
             namespaces: &namespaces,
             permissions: &permissions,
             policies: &policies,
+            addresses: &super::diff::NO_ADDRESSES,
             owned: &ownership,
         };
         let mut config = repository.config();

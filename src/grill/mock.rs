@@ -54,6 +54,9 @@ pub struct MockGrill {
     cgroup_paths: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     rootless_network: Arc<Mutex<Option<crate::grill::records::RootlessNetworkRecord>>>,
     exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Whole answers for successive `exec()` calls, taken before
+    /// `exec_outputs`: an exit code and a start failure as well as output.
+    exec_results: Arc<Mutex<std::collections::VecDeque<super::ExecOutput>>>,
     /// Deterministic gate for tests that need `exec()` to remain in flight.
     block_exec: Arc<AtomicBool>,
     block_network_release: Arc<AtomicBool>,
@@ -95,6 +98,9 @@ pub struct MockGrill {
     /// Cgroup ids a workload cgroup read names, for a test on a host that
     /// can't resolve a real cgroup path.
     workload_cgroups: Arc<Mutex<HashMap<InstanceId, u64>>>,
+    /// How many times each instance's workload cgroup was read. On runc
+    /// every read is a journalled `runc state`, with an fsync (#2727).
+    workload_cgroup_reads: Arc<Mutex<HashMap<InstanceId, usize>>>,
     /// Per-instance pid delays, on top of `pid_delay`.
     instance_pid_delays: Arc<Mutex<HashMap<InstanceId, std::time::Duration>>>,
     /// Make pid reads fail, as an owner that doesn't answer does.
@@ -137,6 +143,10 @@ pub struct MockGrill {
     call_delays: Arc<Mutex<HashMap<MockCall, std::time::Duration>>>,
     /// What `logs` returns per instance; empty when unset.
     captured_logs: Arc<Mutex<HashMap<InstanceId, String>>>,
+    /// Whether `follow_logs` never ends: it sends a line every millisecond
+    /// for as long as its receiver is open, as a follower that never sees
+    /// its source stop does (#2879).
+    endless_follow: Arc<AtomicBool>,
     /// The spec each instance was last created from.
     created_specs: Arc<Mutex<HashMap<InstanceId, OciSpec>>>,
     /// Each identity's current launch generation, as a journalling runtime
@@ -170,6 +180,7 @@ impl Default for MockGrill {
             cgroup_paths: Arc::default(),
             rootless_network: Arc::default(),
             exec_outputs: Arc::default(),
+            exec_results: Arc::default(),
             block_exec: Arc::new(AtomicBool::new(false)),
             block_network_release: Arc::new(AtomicBool::new(false)),
             network_release_started: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -196,6 +207,7 @@ impl Default for MockGrill {
             workload_cgroup_delay: Arc::default(),
             prompt_workload_cgroup_reads: Arc::default(),
             workload_cgroups: Arc::default(),
+            workload_cgroup_reads: Arc::default(),
             instance_pid_delays: Arc::default(),
             fail_pid: Arc::default(),
             fail_create: Arc::default(),
@@ -217,6 +229,7 @@ impl Default for MockGrill {
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
+            endless_follow: Arc::default(),
             created_specs: Arc::default(),
             generations: Arc::default(),
             last_generation: Arc::default(),
@@ -268,6 +281,11 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone(), stem);
+    }
+
+    /// Make `follow_logs` never end on its own (#2879).
+    pub fn set_endless_follow(&self, value: bool) {
+        self.endless_follow.store(value, Ordering::SeqCst);
     }
 
     /// Keep reporting the existing state after an acknowledged kill.
@@ -456,6 +474,12 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_exec_outputs(&self, outputs: impl IntoIterator<Item = String>) {
         *self.exec_outputs.lock().unwrap() = outputs.into_iter().collect();
+    }
+
+    /// Queue a whole answer, exit code included, for the next `exec()` call
+    /// that finds none queued before it.
+    pub fn push_exec_result(&self, result: super::ExecOutput) {
+        self.exec_results.lock().unwrap().push_back(result);
     }
 
     /// Hold future `exec()` calls until [`Self::release_execs`] is called.
@@ -650,6 +674,16 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone(), cgroup_id);
+    }
+
+    /// How many times `instance`'s workload cgroup has been read.
+    pub fn workload_cgroup_reads(&self, instance: &InstanceId) -> usize {
+        self.workload_cgroup_reads
+            .lock()
+            .unwrap()
+            .get(instance)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Make every pid read fail, as a runtime that can't say does.
@@ -1073,6 +1107,28 @@ impl super::Grill for MockGrill {
         self.log_stems.lock().unwrap().get(instance).cloned()
     }
 
+    async fn follow_logs(
+        &self,
+        _instance: &InstanceId,
+        lines_tx: tokio::sync::mpsc::Sender<crate::ketchup::types::CapturedLine>,
+        _resume: &crate::ketchup::types::CaptureOffsets,
+    ) {
+        if !self.endless_follow.load(Ordering::SeqCst) {
+            return;
+        }
+        loop {
+            let line = crate::ketchup::types::CapturedLine {
+                stream: crate::ketchup::types::LogStream::Stdout,
+                line: "still following".into(),
+                position: None,
+            };
+            if lines_tx.send(line).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     async fn container_ip(&self, _instance: &InstanceId) -> Option<std::net::Ipv4Addr> {
         *self.container_ip.lock().unwrap()
     }
@@ -1094,6 +1150,12 @@ impl super::Grill for MockGrill {
     }
 
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
+        *self
+            .workload_cgroup_reads
+            .lock()
+            .unwrap()
+            .entry(instance.clone())
+            .or_default() += 1;
         let prompt = {
             let mut prompt = self.prompt_workload_cgroup_reads.lock().unwrap();
             let answer_at_once = *prompt > 0;
@@ -1163,6 +1225,9 @@ impl super::Grill for MockGrill {
             let permit = self.exec_release.acquire().await.expect("exec gate closed");
             permit.forget();
         }
+        if let Some(result) = self.exec_results.lock().unwrap().pop_front() {
+            return Ok(result);
+        }
         self.exec_outputs
             .lock()
             .unwrap()
@@ -1170,10 +1235,52 @@ impl super::Grill for MockGrill {
             .map(|output| super::ExecOutput {
                 output,
                 exit_code: 0,
+                start_failure: None,
             })
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
             })
+    }
+
+    /// An echo session: the command line, then whatever stdin brings, then
+    /// exit code 0 once stdin closes (at once without stdin).
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &super::exec_stream::AttachRequest,
+    ) -> Result<super::exec_stream::ExecSession, GrillError> {
+        use super::exec_stream::{ExecEvent, ExecExit, OutputStream};
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("attach".to_string(), instance.clone()));
+        let (events_tx, events) = tokio::sync::mpsc::channel(super::exec_stream::EVENT_QUEUE);
+        let (stdin_tx, mut stdin) = tokio::sync::mpsc::channel(super::exec_stream::STDIN_QUEUE);
+        let (resize_tx, _resizes) = tokio::sync::mpsc::channel(super::exec_stream::STDIN_QUEUE);
+        let banner = format!("{}\n", request.command.join(" "));
+        tokio::spawn(async move {
+            let output = |bytes: Vec<u8>| ExecEvent::Output {
+                stream: OutputStream::Stdout,
+                bytes,
+            };
+            if events_tx.send(output(banner.into_bytes())).await.is_err() {
+                return;
+            }
+            while let Some(bytes) = stdin.recv().await {
+                if events_tx.send(output(bytes)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = events_tx
+                .send(ExecEvent::Exit(ExecExit::exited(Some(0))))
+                .await;
+        });
+        Ok(super::exec_stream::ExecSession::from_channels(
+            request.stdin.then_some(stdin_tx),
+            request.terminal.map(|_| resize_tx),
+            events,
+            tokio_util::sync::CancellationToken::new(),
+        ))
     }
 
     async fn rootless_network_record(
@@ -1225,4 +1332,28 @@ impl super::Grill for MockGrill {
         }
         Ok(adopted)
     }
+}
+
+/// A port on 127.0.0.1 that accepts every connection, for test fixtures
+/// whose app declares a `port`.
+///
+/// An app with a `port` and no `[health]` is ready only once that port
+/// accepts a connection (#634, decision 6), and the probe is a real TCP
+/// connect even when the runtime is this mock. A fixture that declares this
+/// port is an app that listens; one that declares a port nothing listens on
+/// is an app that never becomes ready. One listener serves the whole test
+/// process: a thread accepts each connection and closes it at once.
+#[cfg(test)]
+pub fn listening_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    })
 }

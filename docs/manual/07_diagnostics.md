@@ -14,13 +14,15 @@ app inside 15 minutes; Bun records one for every restart, so `relish events`
 shows the same history `wtf` read. A high lifetime restart count in
 `relish apps` on its own isn't one.
 
-You only need to reach one node. `wtf`, `inspect`, `path`, `test` and `exec`
-send every per-node request through the node you're connected to
+You only need to reach one node. `wtf`, `inspect`, `path`, `test`, `exec` and
+`port-forward` send every per-node request through the node you're connected to
 (`/v1/nodes/<node>/relay/...`), carrying your own credential, so they work
 from a laptop whose VMs sit behind Lima's private network. The relay forwards
 only the handful of read-only diagnostic calls these commands make, plus two
 `POST`s: the path probe (`POST /v1/path`) and `relish exec` into an instance
-on another node (`POST /v1/exec/<app>/<namespace>`). Each target repeats every
+on another node (`POST /v1/exec/<app>/<namespace>`). An exec session (`relish
+exec` at a terminal) is a WebSocket, which the relay passes through as it is
+(`GET /v1/ws/exec/<app>/<namespace>`). Each target repeats every
 authentication and authorisation check, so an exec through the relay needs
 the same Deployer role and `exec` permission as one sent straight to the
 node. The relay builds the target's path one segment at a time and refuses a
@@ -28,7 +30,12 @@ path that would need any percent-encoding, and a node-only route on the
 target refuses a relayed request. A relayed request ends within 30 seconds,
 body included, or answers 504, and the relay refuses a followed event stream
 (`v1/events?follow=true`) with 400: `/v1/events?follow=true` on the node
-you're connected to already follows every node.
+you're connected to already follows every node. One stream does go through:
+`relish port-forward`'s tunnel (`/v1/ws/port-forward/<app>/<namespace>`), a
+WebSocket. The relay repeats its handshake to the target with your
+credential, and once the target accepts, joins the two connections byte for
+byte until either side closes; the 30-second limit covers only the
+handshake.
 
 ```sh
 relish wtf                       # diagnose the whole cluster: one row per check
@@ -62,8 +69,9 @@ Summary: 1 critical, 2 warning, 1 unknown, 2 OK
 
 A check that had nothing to look at gives no row: `gitops` without a GitOps
 configuration, `policies` without a policy, `os` on nodes that aren't
-appliances. `exports`, `images` and `rollouts` show up only when something is
-wrong.
+appliances. `exports`, `images`, `rollouts` and `jobs` show up only when
+something is wrong. `runc` shows up only with a note, and the table prints it
+([a runc that loses exec exits](#a-runc-that-loses-exec-exits)).
 
 `--short` prints the counts and then only what isn't OK, each finding with its
 `next:` step. When everything is OK, it's the counts line alone, which suits a
@@ -151,6 +159,35 @@ that can't unseal the cluster's GitOps credentials (no master key) gets a
 of these, the `gitops` OK row says so. See
 [GitOps](12_operations.md#gitops).
 
+When the cluster declares failover addresses, `wtf` asks the leader who holds
+each. An address nobody holds is an `address-unheld` critical, with the
+leader's reason: no eligible node, and each node's own reason (a rootless
+Bun, no interface on the address's segment, an ingress that isn't ready). An
+address another device answered for when a node probed it is an
+`address-conflict` critical naming that device's MAC; the cluster doesn't
+fight it, so pick another address or move the device. A held address is
+watched too: every 30 seconds the other ingress nodes probe it, and a device
+answering that isn't the holder is an `address-intruder` critical, naming the
+device and the node that heard it; for 30 seconds after a move another cluster node's answer doesn't count.
+Those nodes also send the address a plain HTTP request; when none gets an
+answer from the holder, and at least two checked, it's an
+`address-unreachable` critical, and a warning when only some don't or only
+one node checks, with each node's error. With every address held and
+reached, the `addresses` OK row says so. See
+[An address that moves](03_networking.md#an-address-that-moves).
+
+For `tls = "acme"` routes, `wtf` reads the cluster's ACME state. An account
+the leader can't create or open (a contact the CA refuses, a directory it
+can't reach, no master key to seal it with) is a critical `acme-no-account`
+with the reason. A host with
+no certificate whose last order failed is a critical `acme-no-certificate`
+naming the CA's error: its clients get the cluster CA's certificate and warn.
+The leader renews in the CA's suggested window or two-thirds of the way
+through a certificate's life, so a certificate a third of its remaining life
+past that point is an `acme-renewal-overdue` warning, and one with seven days
+or less left is a critical `acme-expiring`. `relish acme` shows each
+host's dates and last failure. See [Ingress](03_networking.md#ingress).
+
 `wtf` asks every node what its council backup loop is doing. A node with
 `[cluster.backup]` set whose loop can't run (no master key, or a destination
 the object store can't open) is a critical `backup-disabled` finding with the
@@ -201,6 +238,59 @@ host binary, or no room. `relish apps` prints the same reason, and `wtf`
 reports it as an `unschedulable` warning with that reason (see
 `deploy-an-app`).
 
+A replica placed on a node gossip calls suspect or dead is a different
+matter: it may still be running there, and nobody can see it. That's typical
+of a network partition, and of an app pinned to the node with a required
+label, which the scheduler keeps where it is because no other node may take
+it. While such replicas make up what an app is missing, the app is
+`unknown`, not `down`, and isn't counted as unschedulable. `relish status`
+names where they were last seen on its `apps` line, `relish apps` prints the
+same as the reason, and `wtf` reports a `replicas-unknown` warning instead of
+`unschedulable`:
+
+```text
+apps     3: 2 running, 1 unknown; ledger: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The time is when the node you asked first saw `gym-3` stop being alive. Look
+at the node and the network to it, not at the app's labels or capacity.
+`unschedulable` is kept for a real shortfall: replicas that have no node at
+all.
+
+`wtf` asks every node directly, so a node cut off from the cluster may still
+answer it and say the replica runs. On a node gossip calls dead, `wtf`
+doesn't count that replica, because the cluster can't use it.
+
+`relish inspect` and the Brioche dashboard read it the same way. `inspect`
+counts such replicas as unknown and names their last-known node instead of
+printing `Unplaced:` for them (`-o json` lists them under `unseen`):
+
+```text
+App: ledger (namespace default)
+  Replicas:  1 desired, 0 running, 1 unknown
+  Placed:    gym-3 1
+  Unknown:   1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable)
+```
+
+The dashboard's app table and the app's page show `unknown` with the same
+line under it, not `down`.
+
+The scheduler still records such an app as short, since it can't move the
+replica elsewhere. Every reader of that record treats it as detail, not as
+the app's state. `relish apps ledger` prints the app as unknown, not
+unschedulable:
+
+```text
+ledger (namespace default) is unknown: 1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node unreachable); can't move it elsewhere: no ready node has its required labels
+```
+
+`relish agent explain --placement ledger` leaves `unplaced_reason` null and
+says the same in `unknown`, with the node under `unseen` and the scheduler's
+reason, `no_label_match`, in `cannot_move_reason`. The scheduler's own event
+in the timeline reads `default/ledger is unknown: 1 replica on gym-3, which
+the leader can't reach; can't move it elsewhere: ...`, and its
+`placement.short` decision names the node under `unreachable`.
+
 An app whose current spec failed to roll out on a node is marked
 `RolloutFailed`: the leader holds its other nodes on the previous version and
 won't try the failed spec again. `wtf` reports it as a `rollout-failed`
@@ -213,6 +303,96 @@ with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
 `relish apps NAME` prints it under the instance table, and `wtf` reports a critical
 `launch-failed` finding naming each instance, its node and the reason, in place
 of a generic under-replication (see `deploy-an-app`).
+
+When a node dies, an app pinned to it has nowhere to go, so it also reports
+`replicas-unknown` while its replicas may still run there (`unschedulable`
+or `under-replicated` for a real shortfall) and, if it serves traffic,
+`no-backends`. `wtf` ties them to the node: the `node-dead` finding gets a
+`strands app api/default (pinned to it)` line for each such app, and each of
+the app's findings ends with `caused by node node-3, which is dead: ...`, its
+next step starts with the node, and it sorts after every finding of its
+severity that has no cause. `replicas-unknown` already names the node and
+what to do, so it gains only the `cause`. `--short` adds a `caused by:`
+line, and `--output json` carries `cause` and `strands` (see
+`working-with-an-ai-agent`). The ids don't change. A `cause` looks like
+`{"id": "node-dead", "affected_resource": "node.node-3", "relation":
+"pinned"}`, and `relation` is one of `pinned` (no live node has the app's
+required labels), `no_other_placement` (no other node can take it, for room
+or another reason), `volume_home` (the node holds its volume) or
+`awaiting_replacement` (the scheduler will move it soon). `relish agent
+diagnose` gives each such finding `relish nodes --unhealthy` as its first
+next step, and starts its answer's `next` with the node that causes the most.
+
+A Smoker fault is linked the same way. An app a fault acts on, as its target
+or as the caller a `delay` or `partition` is limited to with `--from`, gets a
+`fault-on-app` warning: "calls from web to api are delayed 300 ms by fault 4,
+injected by dana at 2026-12-09T07:00:00Z, for 30 m (20 m left)". The
+cluster-wide `active-faults` warning lists every fault with its namespace,
+start and duration, and names the apps in `strands`. An app finding the fault
+explains (a crash loop or missing replicas after a `kill`, throttling under
+a `cpu` fault, an alert under any of them) ends with `caused by a fault: ...`
+and carries a `cause` with `"id": "fault-on-app"` and `"relation":
+"fault"`; `relish agent diagnose` gives it `relish fault list` as its first
+step. A fault doesn't explain an app that can't be placed or launched, so
+those keep no cause. `relish wtf --app web` keeps the faults on web and its
+calls, and none of the others.
+
+`cpu-throttling` reads each instance's stored CPU throttling counters
+minute by minute, as kubernetes-mixin's `CPUThrottlingHigh` alert does: "web
+throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit
+250m". It's a warning only when the share over the last 5 minutes has stayed
+at 25% or more for 15, so a burst raises nothing, and it clears within 5
+minutes of the throttling stopping. It's never critical. While a CPU
+autoscaler on the app has room to add replicas, it isn't raised at all, and
+its OK row says so (why: `observability`). `fault-on-app` is why an app
+misbehaves, so `relish agent context` ranks it with the other causes, ahead
+of `no-backends` or an alert on the same app, and points `next` at `relish
+fault list`. Throttling ranks with the symptoms, as an alert does: a
+critical on the same app keeps its own step, a crash loop's step answers
+it, and its own step is `relish metrics web --name
+process_cpu_throttled_percent`.
+
+`latency-knee` reads each instance's stored latency histogram over the last
+20 minutes, adds an app's instances up minute by minute and groups the
+minutes by request rate, as `relish metrics web --by-load` does: "web p99
+rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s". It's
+a warning when the busiest rate band holds 3 or more whole minutes, its rate
+is at least 1.5 times the quieter half of the minutes', and its p99 is at
+least 100 ms, 3 times the quieter half's and twice what the extra load
+explains. So a steady load, one slow minute, a fast app and latency that
+merely grows in step with load raise nothing. A histogram whose name says
+neither `_seconds` nor `_milliseconds` isn't judged, since the 100 ms floor
+needs a unit. Its details list every band's p99, and its next step is
+`relish metrics web --by-load`. `relish agent context` and `relish agent
+diagnose` run the check too.
+
+### A runc that loses exec exits
+
+runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose the exit of a `runc exec`
+command that finishes in a millisecond or so
+([runc#5208](https://github.com/opencontainers/runc/issues/5208)): the
+command has ended, and runc waits for it for ever. Ubuntu 24.04 ships 1.3.4,
+and Ubuntu 26.04 ships 1.4.0. The appliance doesn't use Ubuntu's runc: it
+builds a pinned upstream release with the fix, so an appliance node never
+has this row. On a Linux server, Reliaburger works around it. When a
+command stays a zombie under runc for 2 seconds, `relish exec` and `relish
+test` get its exit code and output anyway, and the node's log says so each
+time:
+
+```text
+bun: runc missed the exit of an exec in default__redis-0; its owner answered with the command's own exit (runc#5208, #2881); runc 1.3.6 or 1.4.2 fixes it
+```
+
+Bun also logs a note when it starts on such a runc, and `wtf` names the
+nodes in its `runc` row. It's an OK row, not a warning, because nothing
+needs doing now:
+
+```text
+runc  ok  node-1, node-2: runc 1.3.4 can miss a fast exec's exit (runc#5208, https://github.com/opencontainers/runc/issues/5208); Reliaburger works around it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it
+```
+
+Upgrade runc when your distribution ships 1.3.6, 1.4.2 or later. A node on
+any other runc gives no row.
 
 ### Every finding
 
@@ -237,7 +417,8 @@ means, the numbers that decide it and the line of code that does (see
 | `no-leader` | critical | The council has no leader. After 60 s, service calls and ingress routes with no instance on the same node fail ([why](03_networking.md#when-the-council-has-no-leader)) |
 | `quorum-loss` | critical | Fewer than a majority of council members answer. After 60 s without a leader, service calls and ingress routes with no instance on the same node fail ([why](03_networking.md#when-the-council-has-no-leader)) |
 | `council-member-down` | warning | A council member is missing, quorum holds |
-| `active-faults` | warning | Smoker faults are active |
+| `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
+| `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
@@ -254,6 +435,14 @@ means, the numbers that decide it and the line of code that does (see
 | `gitops-plaintext-secret` | warning | A secret is plaintext in the GitOps repository |
 | `gitops-local-config` | warning | A node's own `[gitops]` is ignored |
 | `gitops-config-unreadable` | warning | A node can't unseal the GitOps credentials |
+| `address-unheld` | critical | No node holds a failover address |
+| `address-conflict` | critical | Another device answers for a failover address |
+| `address-intruder` | critical | Another device answers for a failover address a node holds |
+| `address-unreachable` | warning, critical | Other nodes get no HTTP answer from a held failover address |
+| `acme-no-account` | critical | The leader can't create or open the cluster's ACME account |
+| `acme-no-certificate` | critical | A `tls = "acme"` host has no certificate and its last order failed |
+| `acme-renewal-overdue` | warning | An ACME certificate passed its renewal point a third of its remaining life ago |
+| `acme-expiring` | critical | An ACME certificate has 7 days or less left, or has expired |
 | `backup-disabled` | critical | A node has `[cluster.backup]` but its backup loop can't run |
 | `backup-not-configured` | warning | One council member lacks `[cluster.backup]` while others have it |
 | `backup-failing` | warning | The leader's last backup failed, or none for 3 intervals |
@@ -262,16 +451,21 @@ means, the numbers that decide it and the line of code that does (see
 | `policy-audit` | warning | A committed app or job breaks an audit policy |
 | `crashloop` | critical | An app restarted 3 times in 15 minutes |
 | `no-backends` | critical | A service has no healthy backend |
+| `never-ready` | warning | A node gave an instance up: it never passed its health check within its `startup_timeout` |
+| `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |
 | `launch-failed` | critical | The runtime refused to launch an app |
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
+| `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
+| `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned by an upgrade or OS rollout |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
-| `cpu-throttling` | warning | An app was CPU throttled |
+| `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |
+| `latency-knee` | warning | An app's p99 at its busiest request rates (3 or more whole minutes) is at least 3 times the quieter half of its minutes', twice what the extra load explains and at least 100 ms, over the last 20 minutes |
 
 ## `relish timeline`: what changed, and why did it do that?
 
@@ -300,6 +494,8 @@ A node that didn't answer is named, and a token that may not read the audit
 log gets the rest of the timeline with the audit source marked unknown. `-o
 json` prints the same data `relish agent timeline` returns.
 
+An app's spec (`relish history`, `GET /v1/apps/{app}/{namespace}/spec`) shows plain env config such as `WORKERS = "4"` and hides secret-looking values, saying why in `reasons`; `[security] spec_redaction = "all"` hides every value (see `security`).
+
 ### Decisions and their rules
 
 Some entries are decisions, with a `rule` and the evidence it compared. The
@@ -311,6 +507,7 @@ back:
 ```sh
 relish agent explain --restart web-0
 relish agent explain --placement web-1 --namespace payments
+relish agent explain --placement reports
 relish agent explain --refusal web
 relish agent explain --rules
 ```
@@ -318,7 +515,10 @@ relish agent explain --rules
 Each answer gives the rule, what it means, the evidence, the line of code
 that decides it and what happened on the same node in the two minutes before.
 A decision the records no longer hold comes back with `not_found`, saying how
-far back the records reach: unknown, not "it didn't happen".
+far back the records reach: unknown, not "it didn't happen". `--placement`
+given an app, `reports`, answers for every replica: each one's newest
+placement, how many the scheduler wants and has placed now, and why the rest
+have no node.
 
 | Rule | Means |
 |------|-------|
@@ -326,14 +526,18 @@ far back the records reach: unknown, not "it didn't happen".
 | `placement.jobs_yield_to_apps` | No node had free room, so a replica went to the node with the most room after apps, where job work gives it back at the next task boundary |
 | `placement.daemon` | A daemon set runs on every node that passes the filter |
 | `placement.volume_home` | An app with managed volumes went back to the nodes that hold them |
-| `placement.short` | Some replicas found no node, and why: the first constraint none met |
+| `placement.short` | Some replicas found no node, and why: the first constraint none met. With `unreachable`, the only ones missing sit on that node, which the leader can't reach: the app is unknown there, not short |
 | `placement.quota_blocked` | The namespace quota has no room for the app |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
-| `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node restarted it |
+| `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node withdrew it from traffic, and it went on failing for `restart_after`, so the node restarted it. The evidence names the probe, `not_ready_seconds` and `restart_after_seconds` |
 | `restart.budget_exhausted` | The instance used its whole restart budget, so the node gave up and marked it failed |
-| `restart.never_healthy` | The instance never passed its health check in its startup grace, so the node stopped it and marked it failed instead of restarting it |
+| `restart.never_healthy` | The instance never passed its health check within its `startup_timeout` (in the evidence as `startup_timeout_seconds`), so the node stopped it and marked it failed instead of restarting it. When the node couldn't run the probe at all, `probe_error` says why |
+| `restart.identity_missing` | The instance never passed its health check within its `startup_timeout` while it still had no workload identity, so the node restarted it instead of failing it |
 | `restart.sidecar_exited` | A sidecar exited and was restarted on its own |
+| `health.not_ready` | A ready instance failed `threshold` health probes in a row, so the node withdrew it from traffic. It keeps running; it's restarted only if it stays not ready for `restart_after` |
+| `health.ready` | A not-ready instance passed `threshold_healthy` probes in a row, so the node put it back in service without a restart |
+| `health.flapping` | An instance was withdrawn 4 times in an hour without a restart. The node records the first three withdrawals and returns of each hour and this one, then stops, so a flapping app can't flood the event log; `relish wtf` raises `health-flapping` |
 | `deploy.refused.policy` | An enforcing policy denied the apply |
 | `deploy.refused.owner` | The apply named an owner the caller can't speak for |
 | `deploy.refused.council` | The council refused the write: a lease, an owner elsewhere, a quota |
@@ -354,6 +558,11 @@ experiments active on the path, and a TCP connect from inside the source's
 network namespace. Each step is labelled `observed`, `inferred` or
 `unavailable`; incomplete evidence can't turn green. It isn't request tracing:
 it follows one connection's route, not a request through your services.
+
+The probe runs on the node you're connected to when that node runs the source
+app, and otherwise on the lowest-named node that does; the first line of the
+answer (`source_node` with `-o json`) names it. To see the path from one
+node's instance, point `relish` at that node with `--endpoint`.
 
 Right after `relish apply`, a destination may not have a healthy backend in
 the source node's view yet. `path` waits up to 30 s for one and says so on
@@ -414,7 +623,9 @@ overall verdict, then `DEGRADED`, then `UNKNOWN`.
 service discovery, deployments, health checks, secrets and config, firewall,
 workload identity, ingress, volumes, process workloads, jobs, the image
 registry and cluster coordination. Each case runs in its own leased `rbtest-*`
-namespace and cleans up after itself. While the council changes leader, the
+namespace and cleans up after itself. Only an apply carrying that case's
+lease changes an app in its namespace: anything else, `relish scale` and
+`relish set env` included, is refused with 409 before it starts. While the council changes leader, the
 server refuses new leases with a 503 "retry shortly"; the runner asks again
 for up to 30 seconds before it gives up on the case. The image-registry cases
 do the same with the registry: a push the registry refuses with 503, because
@@ -446,16 +657,24 @@ a known reason, such as a capability this node lacks. A node with
 host workloads, because it refuses them until #714 lands; its host
 `process-workloads` and `jobs` cases skip with that reason rather than
 waiting for work that never starts. The workload cases launch
-`bun testapp` as an `exec` app of `/usr/local/bin/bun`, so on the process
-runtime the node's `allowed_binaries` must name that path. Bun doesn't add it
-for you: that would let anyone who can deploy run the node agent's own binary
-as root.
+`bun testapp` as an `exec` app of `/usr/local/bin/bun`, and the job cases run
+`/bin/sh`, so on the process runtime the node's `allowed_binaries` must name
+both. Bun doesn't add them for you: that would let anyone who can deploy run
+the node agent's own binary, or a shell, as root.
 
 ```toml
 [process_workloads]
-allowed_binaries = ["/usr/local/bin/bun"]
+allowed_binaries = ["/usr/local/bin/bun", "/bin/sh"]
 mount_isolation = false
 ```
+
+The `image-registry` cases need the cluster's mTLS: the registry refuses
+replication over plaintext transports. On a one-node cluster, also set
+`[images] redundancy = 1`, or a push waits for a second copy that no node
+can hold. A probe that hangs from the start is given up on after 60 failed
+probes. At the cases' 1 s interval and 1 s timeout that's about three
+minutes, longer than the default `--timeout 120s`, so the full profiles
+want `--timeout 300s`.
 
 The full profiles
 (`full-runc`, `process-grill`) fail on required skips, unknown evidence,
@@ -524,6 +743,10 @@ and each cause has its own fix:
   `RELIABURGER_*` variables from another cluster are still exported. The
   error names them; `unset` them, or check with `relish wtf`
   ([variables and the saved context](10_security.md#variables-and-the-saved-context)).
+- A 503 "can't verify credentials while partitioned from the council" is
+  not a token problem: that node is cut off from the council and doesn't
+  know tokens created since. Look for the partition with
+  `relish council status` and `relish fault list`, or ask another node.
 - "the relish context for … can't be used: its CA certificate … is gone"
   means `context.json` still points at a cluster whose directory was
   deleted. Remove `~/.reliaburger/context.json` if that cluster is gone,
@@ -537,3 +760,32 @@ and each cause has its own fix:
   cluster even though the other nodes keep running.
 - A node's own logs are in its service manager's journal; on a laptop cluster,
   `relish local status` prints the VM names for `limactl shell`.
+
+## When Bun's memory looks high
+
+Bun allocates through the C library's `malloc`. On Linux, glibc keeps memory
+that Bun has freed, ready for its next allocation, so after a burst (a slow
+disk that queued writes, a big log query) `top` and `relish nodes` can show
+Bun's resident memory well above what it's using. Bun hands those pages back
+every ten minutes. To see the split at once, send Bun `SIGUSR2` on the node:
+
+```sh
+sudo kill -USR2 "$(systemctl show -p MainPID --value reliaburger.service)"
+journalctl -u reliaburger.service -n 30 -o cat
+```
+
+Bun writes glibc's `malloc_stats()` report to its journal, then gives every
+free page back and logs `bun: malloc point on SIGUSR2:` with how long the
+trim took. In the report, `in use bytes` is what Bun holds and `system bytes`
+is what malloc had from the kernel. Resident memory that falls after the
+signal was free memory, not a leak; `in use bytes` that keeps rising from one
+signal to the next is worth an issue. The trim locks each of malloc's arenas
+while it walks it, so Bun's threads wait to allocate for that long, usually
+a few milliseconds and rarely over 100 ms on a big heap. It's the same call
+Bun makes every ten minutes anyway. On macOS there's no glibc to ask, and
+Bun just says so.
+
+Bun catches `SIGUSR2` from the moment it starts, but a Bun from before
+0.4.0 doesn't, and the signal's default action ends the process. If you
+aren't sure which you're running, check first: the hex mask on the `SigCgt`
+line of `/proc/<pid>/status` must have bit 11 set (`0x800`).

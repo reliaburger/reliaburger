@@ -599,31 +599,41 @@ pub(super) fn trace_dns_step(
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
-    /// Execute a command inside a running instance of an app.
-    ///
-    /// Finds the first running instance of the app in the given namespace
-    /// and delegates to `grill.exec()`. In Phase 1 (ProcessGrill), this
-    /// just spawns the command directly. Phase 3+ will add namespace entry.
-    /// Resolve the id of a running instance of `app_name` in `namespace`, or
-    /// `AppNotFound`. Cheap and synchronous, so it runs on the command loop
-    /// before the actual exec is spawned off it (H3).
-    pub(super) fn resolve_running_instance(
+    /// The instance of `namespace/app_name` on this node an exec or attach
+    /// runs in: the one named `instance`, or any when it's `None` (#2682),
+    /// preferring a `Running` one. Any instance whose process is up counts,
+    /// not only a ready one: a not-ready instance stays up, withdrawn from
+    /// routing, precisely so an operator can get in and fix it (#634), and a
+    /// slow starter in `HealthWait` is worth debugging too. Otherwise
+    /// `NotRunningHere`, which the API turns into a 404 naming this node
+    /// (#2764). Cheap and synchronous, so it runs on the command loop
+    /// before the exec itself is spawned off it (H3).
+    pub(super) fn resolve_exec_target(
         &self,
         app_name: &str,
         namespace: &str,
+        instance: Option<&str>,
     ) -> Result<InstanceId, BunError> {
-        self.supervisor
+        let candidates: Vec<_> = self
+            .supervisor
             .list_instances()
             .into_iter()
-            .find(|i| {
+            .filter(|i| {
                 i.app_name == app_name
                     && i.namespace == namespace
-                    && i.state == ContainerState::Running
+                    && process_is_up(i.state)
+                    && instance.is_none_or(|wanted| i.id.0 == wanted)
             })
+            .collect();
+        candidates
+            .iter()
+            .find(|i| i.state == ContainerState::Running)
+            .or_else(|| candidates.first())
             .map(|i| i.id.clone())
-            .ok_or_else(|| BunError::AppNotFound {
+            .ok_or_else(|| BunError::NotRunningHere {
                 app_name: app_name.to_string(),
                 namespace: namespace.to_string(),
+                instance: instance.map(str::to_string),
             })
     }
 
@@ -757,5 +767,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .collect();
         faults.sort_by_key(|fault| fault.id);
         faults
+    }
+}
+
+/// Whether an instance in `state` has a live main process an exec can run
+/// in: started and not yet being stopped, ready or not.
+fn process_is_up(state: ContainerState) -> bool {
+    match state {
+        ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy => true,
+        ContainerState::Pending
+        | ContainerState::Preparing
+        | ContainerState::Initialising
+        | ContainerState::Starting
+        | ContainerState::Stopping
+        | ContainerState::Stopped
+        | ContainerState::Failed => false,
     }
 }

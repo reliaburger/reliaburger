@@ -396,20 +396,66 @@ mod tests {
     /// How long the fixture's timer task asks to sleep.
     const NAP: Duration = Duration::from_millis(100);
 
+    /// How long the fixture watches the control's nap, which never ends.
+    const CONTROL_WATCH: Duration = Duration::from_secs(3);
+
+    /// How long the fixture waits for the `diag!` nap before it calls the
+    /// worker stuck. Not a bound on how long the nap may take: a nap that
+    /// ends at all proves the worker wasn't stuck in `write(2)` (#2680).
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    /// Fill this process's stderr, a pipe nobody reads, until not one
+    /// more byte fits, so the next write to it waits for good. Without
+    /// this, the fixture's nap raced the printing: a loaded host could
+    /// leave the worker short of a full pipe for the whole nap, and the
+    /// control's nap ended on time.
+    fn fill_stderr() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::os::fd::AsFd;
+        let stderr = std::io::stderr();
+        let fd = stderr.as_fd();
+        let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+        fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        let block = [b'.'; 4096];
+        // Large writes fill it fast; single bytes fill the last gap, which
+        // a large write that doesn't fit leaves.
+        for size in [block.len(), 1] {
+            loop {
+                match nix::unistd::write(fd, &block[..size]) {
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::EAGAIN) => break,
+                    Err(error) => panic!("filling stderr: {error}"),
+                }
+            }
+        }
+        fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
+    }
+
     /// A Bun-sized runtime worker printing to a stderr nobody reads: a pipe
-    /// whose buffer fills, so `write(2)` waits for good. On a runtime with
-    /// one worker, the printing task holds that worker, so the only thread
-    /// that could fire the timer is the one stuck. Prints how long a
-    /// [`NAP`] took, or that it never ended.
+    /// already full before the runtime starts, so the first `write(2)` to
+    /// it waits for good. On a runtime with one worker, the printing task
+    /// holds that worker, so the only thread that could fire the timer is
+    /// the one stuck. Prints how long a [`NAP`] took, or that it never
+    /// ended.
     #[test]
     #[ignore = "subprocess fixture for a stderr nobody reads"]
     fn stderr_nobody_reads_fixture() {
         let Ok(mode) = std::env::var(FIXTURE) else {
             return;
         };
+        fill_stderr();
         if mode == "diag" {
             start().unwrap();
         }
+        // The control's worker is stuck for good, so watching it for
+        // [`CONTROL_WATCH`] is enough. With `diag!` the nap ends; however
+        // late a loaded host makes it, it isn't counted as stuck until
+        // [`HANG_GUARD`] has passed.
+        let patience = if mode == "diag" {
+            HANG_GUARD
+        } else {
+            CONTROL_WATCH
+        };
         let (slept, nap) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -419,7 +465,8 @@ mod tests {
                 .unwrap();
             runtime.block_on(async move {
                 let printing = tokio::spawn(async move {
-                    // 2 MB of lines: far more than any pipe buffer holds.
+                    // The pipe is full, so the first `eprintln!` waits
+                    // for good. `diag!` drops what its queue can't hold.
                     for line in 0..20_000 {
                         if mode == "diag" {
                             crate::diag!("bun: diagnostic {line} {:>80}", "padding");
@@ -437,7 +484,7 @@ mod tests {
                 let _ = tokio::join!(printing, napping);
             });
         });
-        match nap.recv_timeout(Duration::from_secs(3)) {
+        match nap.recv_timeout(patience) {
             Ok(took) => println!("diag-fixture nap_ms={}", took.as_millis()),
             Err(_) => println!("diag-fixture nap_ms=never"),
         }
@@ -492,16 +539,20 @@ mod tests {
     fn printing_to_a_stderr_nobody_reads_holds_the_runtime_but_diag_does_not() {
         // The control: `eprintln!` on the worker waits in `write(2)` for
         // good, so the timer never fires. Without it, a passing `diag`
-        // run could mean the pipe never filled.
+        // run could mean the write never blocked.
         let printed = nap_with_stderr_unread("eprintln");
         assert!(
-            printed.is_none_or(|nap| nap >= 1000),
+            printed.is_none(),
             "eprintln! to a full pipe let a {NAP:?} nap end in {printed:?} ms"
         );
-        let queued = nap_with_stderr_unread("diag").expect("the nap never ended with diag!");
+        // With `diag!` the same nap ends. How late isn't the question: a
+        // loaded host can stretch a 100 ms sleep past a second, and a
+        // fixed bound measured the host (#2680). A worker stuck in
+        // `write(2)` never fires the timer at all, as the control shows.
+        let queued = nap_with_stderr_unread("diag");
         assert!(
-            queued < 1000,
-            "with diag! to a full pipe a {NAP:?} nap took {queued} ms"
+            queued.is_some(),
+            "with diag! to a full pipe a {NAP:?} nap never ended in {HANG_GUARD:?}"
         );
     }
 }

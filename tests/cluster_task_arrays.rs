@@ -995,6 +995,214 @@ async fn cron_in_one_namespace_fires_while_another_fills_the_bulk_cap() {
     root.cancel();
 }
 
+/// #2754: a cron run due while the node it would land on is drained goes
+/// to another ready node. Every node is idle, so without the drain the
+/// leader grants the run to `common0`, the first by name. The drain is
+/// the one `relish fault node-drain` applies: a critical readiness
+/// subsystem degraded on the node, which its reports carry to the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a real multi-node cluster; run with make test-cluster"]
+async fn a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node() {
+    assert!(cluster_tests_enabled());
+    let start = reliaburger::meat::batch_ids::epoch_now_secs() / 60 * 60;
+    let clock = CronClock::manual(start);
+    let (root, _data, _ports, nodes, token) =
+        common_cluster_with_cron_clock(Duration::from_secs(2), clock.clone()).await;
+    let drained = reliaburger::meat::NodeId::new("common0");
+    assert_eq!(nodes[0].name, drained.0);
+    nodes[0].readiness.register("node:chaos-drain", true).await;
+    nodes[0]
+        .readiness
+        .degraded("node:chaos-drain", "node drain fault is active")
+        .await;
+    let leader = nodes
+        .iter()
+        .position(|node| *node.thinks_leader.borrow())
+        .unwrap();
+    wait_until(
+        "the leader hears that common0 is drained",
+        Duration::from_secs(30),
+        async || {
+            nodes[leader]
+                .aggregated_rx
+                .borrow()
+                .readiness
+                .get(&drained)
+                .is_some_and(|report| !report.evidence.ready)
+        },
+    )
+    .await;
+
+    let occurrence = start + 30 * 60;
+    let next = time::OffsetDateTime::from_unix_timestamp(occurrence as i64).unwrap();
+    let expression = format!(
+        "{} {} {} {} *",
+        next.minute(),
+        next.hour(),
+        next.day(),
+        u8::from(next.month())
+    );
+    let http = reqwest::Client::new();
+    let response = http
+        .post(format!(
+            "http://127.0.0.1:{}/v1/jobs/runs",
+            nodes[leader].api_port
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"name":"drained-cron","definition":{"template":{"runtime":"process","exec":BINARY},"cron":{"expression":expression}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    clock.set(occurrence);
+
+    let mut id = None;
+    wait_until(
+        "the cron run finishes",
+        Duration::from_secs(60),
+        async || {
+            let arrays = nodes[leader].council.desired_state().await.task_arrays;
+            id = arrays
+                .jobs()
+                .runs()
+                .find(|(_, run)| run.name == "drained-cron")
+                .map(|(id, _)| id);
+            id.and_then(|id| arrays.get(id))
+                .is_some_and(|record| record.state.summary().succeeded == 1)
+        },
+    )
+    .await;
+    let id = id.unwrap();
+    assert!(
+        chunks_accepted_from(&nodes[leader], id, &drained)
+            .await
+            .is_empty(),
+        "the cron run ran on the drained node"
+    );
+    let mut elsewhere = 0;
+    for node in &nodes[1..] {
+        let owner = reliaburger::meat::NodeId::new(node.name.clone());
+        elsewhere += chunks_accepted_from(&nodes[leader], id, &owner).await.len();
+    }
+    assert_eq!(elsewhere, 1, "the run's one chunk ran on a ready node");
+    root.cancel();
+}
+
+/// #2763: a run waiting because every node is drained says so, naming each
+/// node and why, and a follower's read gets the leader's answer. Once one
+/// node is ready again the run runs and the reason goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a real multi-node cluster; run with make test-cluster"]
+async fn a_run_waiting_on_drained_nodes_names_them_from_any_node() {
+    assert!(cluster_tests_enabled());
+    let (root, _data, _ports, nodes, token) = common_cluster(Duration::from_secs(2)).await;
+    for node in &nodes {
+        node.readiness.register("node:chaos-drain", true).await;
+        node.readiness
+            .degraded("node:chaos-drain", "node drain fault is active")
+            .await;
+    }
+    let leader = nodes
+        .iter()
+        .position(|node| *node.thinks_leader.borrow())
+        .unwrap();
+    let follower = (leader + 1) % nodes.len();
+    wait_until(
+        "the leader hears that every node is drained",
+        Duration::from_secs(30),
+        async || {
+            nodes.iter().all(|node| {
+                nodes[leader]
+                    .aggregated_rx
+                    .borrow()
+                    .readiness
+                    .get(&reliaburger::meat::NodeId::new(node.name.clone()))
+                    .is_some_and(|report| !report.evidence.ready)
+            })
+        },
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let response = http
+        .post(format!(
+            "http://127.0.0.1:{}/v1/jobs/runs",
+            nodes[leader].api_port
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"name":"waits-for-a-node","request_id":"first","definition":{"template":{"runtime":"process","exec":BINARY}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let id = response.json::<Value>().await.unwrap()["batch_id"]
+        .as_u64()
+        .unwrap();
+    let read = async |path: &str| -> Value {
+        http.get(format!(
+            "http://127.0.0.1:{}{path}",
+            nodes[follower].api_port
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    let mut summary = Value::Null;
+    wait_until(
+        "a follower's status read names the withheld nodes",
+        Duration::from_secs(30),
+        async || {
+            summary = read(&format!("/v1/batch/{id}")).await;
+            summary["withheld_reason"].is_string()
+        },
+    )
+    .await;
+    let mut withheld: Vec<(String, String)> = summary["withheld_nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                node["node"].as_str().unwrap().to_string(),
+                node["cause"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    withheld.sort();
+    let mut expected: Vec<(String, String)> = nodes
+        .iter()
+        .map(|node| (node.name.clone(), "not_ready".to_string()))
+        .collect();
+    expected.sort();
+    assert_eq!(withheld, expected, "{summary}");
+    assert_eq!(
+        summary["held"], 0,
+        "nothing is granted while every node is drained"
+    );
+    let listing = read("/v1/batch/summaries").await;
+    let row = listing["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["batch_id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("run {id} missing from {listing}"));
+    assert_eq!(row["withheld_reason"], summary["withheld_reason"]);
+
+    nodes[follower].readiness.ready("node:chaos-drain").await;
+    wait_until("the run finishes", Duration::from_secs(60), async || {
+        summary = read(&format!("/v1/batch/{id}")).await;
+        summary["succeeded"] == 1
+    })
+    .await;
+    assert_eq!(summary["withheld_reason"], Value::Null, "{summary}");
+    root.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a real multi-node cluster; run with make test-cluster"]
 async fn losing_a_singleton_worker_requires_exact_operator_replay_before_another_attempt() {
@@ -1140,8 +1348,9 @@ async fn losing_a_singleton_worker_requires_exact_operator_replay_before_another
 /// Ports one wired node binds: gossip, Raft, reporting and the API.
 const HUNG_ARRAYS: usize = 16;
 // 16 arrays of 4,000 tasks at 20 ms each on 3 × 16 slots take at least
-// 27 s however fast the host is: three times the ~9 s from submitting them
-// to the end of the hung window, and 13 s less than 6,000 tasks took (#760).
+// 27 s however fast the host is: about twice the ~14 s from submitting them
+// to the end of the longest hung window (#2801), and 13 s less than 6,000
+// tasks took (#760).
 const HUNG_TASKS: u32 = 4_000;
 const HUNG_SYNC_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -1388,10 +1597,18 @@ async fn hung_worker_api_does_not_stall_other_nodes_arrays() {
 
     // While the victim's API hangs, the leader still hears from the healthy
     // node every tick: what it has run, summed over every array, keeps
-    // moving several times a second, not once per sync timeout.
+    // moving several times a second, not once per sync timeout. Waiting on
+    // the hung node's 3 s sync timeout every tick would allow at most five
+    // readings in 9 s (the first, then one per timeout); the healthy node
+    // ticks 45 times in that window. The test stops sampling once it has
+    // eight, so a quiet host takes a second or two, and a busy one, whose
+    // own syncs are slow (each flushes its moved control fence, and its
+    // grants and ledger), has the whole 9 s (#2801).
+    const WANTED: usize = 8;
+    let window = Duration::from_secs(9);
     let mut seen = BTreeSet::new();
     let started = tokio::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(4) {
+    while seen.len() < WANTED && started.elapsed() < window {
         let mut total = 0;
         for batch_id in &batches {
             total += status(&http, &nodes[leader], *batch_id)
@@ -1402,21 +1619,18 @@ async fn hung_worker_api_does_not_stall_other_nodes_arrays() {
         seen.insert(total);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let took = started.elapsed();
     let listed = nodes[leader].membership_table.read().await.len();
     // Release before asserting: a reader still blocked on the FIFO would
     // keep the test's runtime from shutting down after a failure.
     release_sync(control).await;
     eprintln!(
-        "hung_worker: the healthy node's view changed {} times in 4 s",
+        "hung_worker: the healthy node's view changed {} times in {took:?}",
         seen.len()
     );
-    // Waiting on the hung node's 3 s sync timeout every tick would allow at
-    // most two fresh readings in 4 s. The healthy node's own syncs can be
-    // slow on a busy host (each flushes its moved control fence, and its
-    // grants and ledger), so don't demand all twenty ticks.
     assert!(
-        seen.len() >= 5,
-        "the healthy node was heard {} times in 4 s",
+        seen.len() >= WANTED,
+        "the healthy node was heard {} times in {took:?}",
         seen.len()
     );
     assert_eq!(listed, 3, "gossip still lists the hung node");

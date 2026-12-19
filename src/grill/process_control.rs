@@ -15,7 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::InstanceId;
 use super::oci::OciSpec;
-use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch};
+use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch, remove_control_socket};
 use crate::durable::validate_directory;
 use crate::file_lock::{FileLock, FileLockError};
 
@@ -37,6 +37,7 @@ pub(crate) const OWNER_SOCKET_EXEC_TIMEOUT: Duration = Duration::from_secs(310);
 /// line in the journal and nothing else.
 const EXEC_REPORT_AFTER: Duration = Duration::from_secs(30);
 
+mod leftovers;
 mod prune;
 
 /// How many times `prepare` starts again after a concurrent forget removed
@@ -50,6 +51,11 @@ pub(crate) struct ProcessControl {
     inventory_reader: super::inventory::InventoryReader,
     /// Blocking owner operations still running, shared by every clone.
     in_flight: Arc<AtomicUsize>,
+    /// Nonces of generations this process published and flushed, not yet
+    /// started or cancelled, shared by every clone. Their start needn't
+    /// flush the publication again (#2628). A `std` mutex: it is only taken
+    /// on the blocking pool, briefly, and never across an `.await`.
+    published: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Counts one blocking operation for as long as its closure exists, so a
@@ -76,7 +82,25 @@ impl ProcessControl {
             executable,
             inventory_reader: Default::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            published: Arc::default(),
         }
+    }
+
+    /// Remember that this generation's publication is durable.
+    fn remember_published(&self, nonce: &str) {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(nonce.to_owned());
+    }
+
+    /// Whether this process flushed this generation's publication, forgetting
+    /// it: a nonce is started or cancelled once.
+    fn take_published(&self, nonce: &str) -> bool {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(nonce)
     }
 
     /// Blocking owner operations that have not finished, including ones
@@ -262,6 +286,7 @@ impl ProcessControl {
                     spec,
                 },
                 gate: None,
+                stdio: None,
             };
             match std::fs::symlink_metadata(&directory) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -282,7 +307,9 @@ impl ProcessControl {
                     process_owner::persist(temporary.path(), &record)?;
                     std::fs::rename(temporary.path(), &directory)?;
                     let _unpublished_path = temporary.keep();
-                    File::open(&this.root)?.sync_all()
+                    sync_directory(&this.root)?;
+                    this.remember_published(&record.nonce);
+                    Ok(())
                 }
                 Err(error) => Err(error),
                 Ok(_) => {
@@ -330,8 +357,11 @@ impl ProcessControl {
                 ));
             }
             // A prior preparer could have died after rename but before its
-            // directory sync. Re-establish publication before any execution.
-            File::open(&this.root)?.sync_all()?;
+            // directory sync. Re-establish publication before any execution,
+            // unless this process flushed it when it prepared it.
+            if !this.take_published(&record.nonce) {
+                sync_directory(&this.root)?;
+            }
             if process_owner::from_previous_boot(&record)? {
                 return Err(io::Error::other(
                     "process generation belongs to a previous kernel boot",
@@ -575,6 +605,7 @@ impl ProcessControl {
                     "process generation changed before cancellation",
                 ));
             }
+            this.take_published(&nonce);
             this.cancel_locked(&id)
         })
         .await
@@ -727,6 +758,7 @@ impl ProcessControl {
             if let Some(error) = response.get("error") {
                 return Err(io::Error::other(format!("process exec refused: {error}")));
             }
+            log_missed_exit(id, &response);
             serde_json::from_value::<super::ExecOutput>(response)
                 .map_err(|error| io::Error::other(format!("invalid process exec answer: {error}")))
         })
@@ -734,9 +766,109 @@ impl ProcessControl {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process exec timed out"))?
     }
 
+    /// Start a streaming exec of `command` through the durable owner, with
+    /// the stdio `request` asks for (#710).
+    ///
+    /// The owner, not Bun, holds the command, so it answers for it even if
+    /// Bun goes away. The returned session holds the owner socket; dropping
+    /// it closes the socket, and the owner kills the command.
+    pub(crate) async fn attach(
+        &self,
+        id: &InstanceId,
+        command: &[String],
+        request: &super::exec_stream::AttachRequest,
+    ) -> io::Result<super::exec_stream::ExecSession> {
+        let record = self.record(id).await?;
+        if !matches!(record.phase, OwnerPhase::Running { .. }) {
+            return Err(io::Error::other("instance is not running"));
+        }
+        let path = process_owner::socket_path(&record);
+        let request_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "nonce": record.nonce,
+                "action": "attach",
+                "command": command,
+                "tty": request.terminal.is_some(),
+            })
+        );
+        if request_line.len() > process_owner::exec::REQUEST_LIMIT {
+            return Err(io::Error::other("exec request exceeds size limit"));
+        }
+        // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
+        let (local, child) = super::exec_stream::command_stdio(request)?;
+        let socket = tokio::time::timeout(
+            OWNER_ATTACH_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                // `child` drops when this returns: once the owner has its
+                // copies, Bun must hold none.
+                send_attach_request(&path, &request_line, child)
+            }),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process attach timed out"))?
+        .map_err(io::Error::other)??;
+        let mut reader = tokio::io::BufReader::new(socket);
+        let started = tokio::time::timeout(OWNER_ATTACH_TIMEOUT, read_owner_line(&mut reader))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process attach timed out"))??;
+        if let Some(error) = started.get("error") {
+            return Err(io::Error::other(format!("process exec refused: {error}")));
+        }
+        if started.get("started") != Some(&serde_json::Value::Bool(true)) {
+            return Err(io::Error::other("invalid process attach answer"));
+        }
+        // The owner's second line is the command's exit. The reader holds the
+        // socket, so dropping this future (the session ending) closes it.
+        let instance = id.clone();
+        let exit = async move {
+            let answer = read_owner_line(&mut reader).await?;
+            if let Some(error) = answer.get("error") {
+                return Err(io::Error::other(format!("process exec failed: {error}")));
+            }
+            log_missed_exit(&instance, &answer);
+            let mut exit = match answer.get("exit_code") {
+                Some(serde_json::Value::Null) => super::exec_stream::ExecExit::exited(None),
+                Some(code) => code
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok())
+                    .map(|code| super::exec_stream::ExecExit::exited(Some(code)))
+                    .ok_or_else(|| io::Error::other("invalid process exec exit code"))?,
+                None => return Err(io::Error::other("invalid process exec answer")),
+            };
+            // The command never started (#2830); absent for one that ran.
+            exit.start_failure = answer
+                .get("start_failure")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| {
+                    io::Error::other(format!("invalid process exec start failure: {error}"))
+                })?;
+            Ok(exit)
+        };
+        Ok(super::exec_stream::spawn_fd_session(local, exit))
+    }
+
     pub(crate) fn log_stem(&self, id: &InstanceId) -> io::Result<PathBuf> {
         Ok(self.directory(id)?.join("output"))
     }
+}
+
+/// Log that runc missed the exit of an exec in `id` and the process owner
+/// answered for it, when the owner's `answer` says so (#2881). One line each
+/// time, so a node's log shows how often its runc does it (#2897). Returns
+/// whether it did.
+fn log_missed_exit(id: &InstanceId, answer: &serde_json::Value) -> bool {
+    let missed =
+        answer.get(process_owner::exec::RUNC_MISSED_EXIT) == Some(&serde_json::Value::Bool(true));
+    if missed {
+        crate::diag!(
+            "bun: runc missed the exit of an exec in {id}; its owner answered with the \
+             command's own exit (runc#5208, #2881); runc 1.3.6 or 1.4.2 fixes it"
+        );
+    }
+    missed
 }
 
 /// Wait for `work`, running `report` once if it hasn't finished after
@@ -821,18 +953,49 @@ fn create_parent_directories(path: &Path) -> io::Result<()> {
 fn create_directory(path: &Path) -> io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {
-            File::open(path)?.sync_all()?;
+            sync_directory(path)?;
             if let Some(parent) = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
             {
-                File::open(parent)?.sync_all()?;
+                sync_directory(parent)?;
             }
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     validate_directory(path)
+}
+
+/// Flush a directory's entries to disk. Blocking I/O.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    record_flush(path);
+    File::open(path)?.sync_all()
+}
+
+/// Every directory flushed through [`sync_directory`], so a test can count
+/// the flushes under its own temporary directory while others run.
+#[cfg(test)]
+static FLUSHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_flush(path: &Path) {
+    FLUSHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_path_buf());
+}
+
+/// How many directory flushes there have been under `root`.
+#[cfg(test)]
+fn flushes_under(root: &Path) -> usize {
+    FLUSHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|path| path.starts_with(root))
+        .count()
 }
 
 /// Serialise operations on one process directory, waiting up to two seconds
@@ -869,21 +1032,6 @@ fn wait_for_owner_lock(directory: &Path) -> io::Result<FileLock> {
     }
 }
 
-fn remove_control_socket(record: &OwnerRecord) -> io::Result<()> {
-    let socket = process_owner::socket_path(record);
-    let parent = socket
-        .parent()
-        .ok_or_else(|| io::Error::other("invalid socket path"))?;
-    match process_owner::validate_socket_directory(parent) {
-        Ok(()) => {
-            process_owner::remove_socket(&socket)?;
-            std::fs::remove_dir(parent)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// Requests made to a live owner before a dropped connection is an error.
 const OWNER_REQUEST_ATTEMPTS: u32 = 10;
 
@@ -915,6 +1063,67 @@ fn dropped_connection(error: &io::Error) -> bool {
 /// owner can't have started a command it never read, so sending again is
 /// safe. A failure after the request is sent is never retried: by then the
 /// command may be running.
+/// How long starting a streaming exec may take: connecting to the owner,
+/// handing it the stdio and hearing that it launched the command.
+pub(crate) const OWNER_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest line an owner answers a streaming exec with.
+const OWNER_ATTACH_ANSWER_LIMIT: u64 = 4096;
+
+/// Read one JSON line from an owner, at most [`OWNER_ATTACH_ANSWER_LIMIT`]
+/// bytes.
+async fn read_owner_line(
+    reader: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+) -> io::Result<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut bytes = Vec::new();
+    (&mut *reader)
+        .take(OWNER_ATTACH_ANSWER_LIMIT)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(io::Error::other("the process owner closed the exec early"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::from)
+}
+
+/// Connect to the owner at `path` and send it `request`, with the
+/// command's stdio as SCM_RIGHTS beside it. Blocking: run it off the
+/// runtime. Returns the connected socket, non-blocking, for Tokio.
+fn send_attach_request(
+    path: &Path,
+    request: &str,
+    stdio: super::exec_stream::ChildStdio,
+) -> io::Result<tokio::net::UnixStream> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let mut attempt = 1;
+    let mut socket = loop {
+        match connect_owner(path) {
+            Err(error) if dropped_connection(&error) && attempt < OWNER_REQUEST_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            connected => break connected?,
+        }
+    };
+    let descriptors = stdio.each_ref().map(|fd| fd.as_raw_fd());
+    let bytes = request.as_bytes();
+    let sent = sendmsg::<()>(
+        socket.as_raw_fd(),
+        &[io::IoSlice::new(bytes)],
+        &[ControlMessage::ScmRights(&descriptors)],
+        MsgFlags::empty(),
+        None,
+    )
+    .map_err(io::Error::from)?;
+    // The descriptors went with the first byte; the rest is plain bytes.
+    socket.write_all(&bytes[sent..])?;
+    socket.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(socket)
+}
+
 async fn deliver_exec_request(path: &Path, request: &str) -> io::Result<tokio::net::UnixStream> {
     deliver_exec_request_observed(path, request, |_| {}).await
 }
@@ -1036,6 +1245,24 @@ mod tests {
     use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
 
+    /// #2897: Bun logs each exec runc missed the exit of, and only those.
+    #[test]
+    fn a_missed_exit_in_an_exec_answer_is_logged() {
+        let id = InstanceId("default__redis-0".to_string());
+        assert!(log_missed_exit(
+            &id,
+            &serde_json::json!({"output": "", "exit_code": 0, "runc_missed_exit": true})
+        ));
+        assert!(!log_missed_exit(
+            &id,
+            &serde_json::json!({"output": "", "exit_code": 0})
+        ));
+        assert!(!log_missed_exit(
+            &id,
+            &serde_json::json!({"exit_code": 0, "runc_missed_exit": false})
+        ));
+    }
+
     // Under a paused clock the timer below advances only when everything
     // else waits, so these show the order exactly, with no real sleeping.
     #[tokio::test(start_paused = true)]
@@ -1098,7 +1325,7 @@ mod tests {
         );
     }
 
-    fn spec() -> OciSpec {
+    pub(super) fn spec() -> OciSpec {
         use super::super::oci::{OciLinux, OciProcess, OciRoot, OciUser};
         OciSpec {
             managed_volumes: Vec::new(),
@@ -1600,5 +1827,170 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < OWNER_REQUEST_TIMEOUT * 2);
+    }
+
+    /// A command identity that pruning accepts: `command-` and 32 hex digits.
+    fn command_id(n: u8) -> InstanceId {
+        InstanceId(format!("command-{n:032x}"))
+    }
+
+    /// Publish a command that never ran and retire it at once, as a cleanup
+    /// command whose output was read leaves it.
+    async fn retired_command(control: &ProcessControl, n: u8) -> InstanceId {
+        let id = command_id(n);
+        control.prepare(&id, &spec()).await.unwrap();
+        assert!(control.cancel_unstarted(&id).await.unwrap());
+        id
+    }
+
+    /// #2628: every owned command prunes the ones before it. Deleting what
+    /// is already out of the inventory needs no flush, because the next
+    /// pass reaps whatever a crash leaves, so a pass with nothing to prune
+    /// must not flush the disk. On btrfs each flush is a log commit.
+    #[tokio::test]
+    async fn pruning_with_nothing_to_prune_flushes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let control =
+            ProcessControl::new(root.path().join("commands"), PathBuf::from("/bin/false"));
+        // The first pass creates the garbage directory, durably.
+        retired_command(&control, 1).await;
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        let before = flushes_under(root.path());
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 0);
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 0);
+        assert_eq!(flushes_under(root.path()), before);
+    }
+
+    /// #2628: a pruned command costs the two flushes that make it leave the
+    /// inventory, not a third for deleting its garbage.
+    #[tokio::test]
+    async fn pruning_a_retired_command_flushes_only_its_removal_from_the_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let control =
+            ProcessControl::new(root.path().join("commands"), PathBuf::from("/bin/false"));
+        // The first pass creates the garbage directory, durably.
+        retired_command(&control, 1).await;
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        retired_command(&control, 2).await;
+        retired_command(&control, 3).await;
+        let before = flushes_under(root.path());
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 2);
+        assert_eq!(flushes_under(root.path()) - before, 2 * 2);
+        assert!(control.inventory().await.unwrap().is_empty());
+        let garbage = root.path().join("retired-commands");
+        assert!(std::fs::read_dir(garbage).unwrap().next().is_none());
+    }
+
+    /// The crash the dropped flush allows: the deletion of a pruned
+    /// command is lost, so its garbage comes back after a restart. It never
+    /// reappears in the inventory, and the next pass deletes it.
+    #[tokio::test]
+    async fn garbage_a_crash_brings_back_stays_out_of_the_inventory_and_is_reaped() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let control = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = retired_command(&control, 4).await;
+        let nonce = control.load(&id).unwrap().nonce;
+        let kept = root.path().join("kept");
+        copy_tree(&control.directory(&id).unwrap(), &kept);
+        assert_eq!(control.prune_retired_commands().await.unwrap(), 1);
+        // The rename into the garbage was flushed; the deletion was not.
+        let garbage = root.path().join("retired-commands");
+        std::fs::rename(&kept, garbage.join(format!("{}-{nonce}", id.0))).unwrap();
+
+        let restarted = ProcessControl::new(commands, PathBuf::from("/bin/false"));
+        assert!(restarted.inventory().await.unwrap().is_empty());
+        retired_command(&restarted, 5).await;
+        assert_eq!(restarted.prune_retired_commands().await.unwrap(), 1);
+        assert!(std::fs::read_dir(&garbage).unwrap().next().is_none());
+        assert!(restarted.inventory().await.unwrap().is_empty());
+    }
+
+    /// #2628: an executor pool forgets each executor's process generation
+    /// when it retires it, every run. Deleting the generation once it is out
+    /// of the inventory needs no flush, and an empty garbage directory needs
+    /// none either.
+    #[tokio::test]
+    async fn forgetting_a_retired_generation_flushes_only_its_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
+        let first = InstanceId("executor-0".into());
+        let second = InstanceId("executor-1".into());
+        for id in [&first, &second] {
+            control.prepare(id, &spec()).await.unwrap();
+            assert!(control.cancel_unstarted(id).await.unwrap());
+        }
+        control.forget_retired(&first, None).await.unwrap();
+        let before = flushes_under(root.path());
+        control.forget_retired(&second, None).await.unwrap();
+        // The owners' directory and the garbage, after the rename.
+        assert_eq!(flushes_under(root.path()) - before, 2);
+        assert_eq!(control.generation(&second).await.unwrap(), None);
+        let garbage = root.path().join("forgotten-process-owners");
+        assert!(std::fs::read_dir(garbage).unwrap().next().is_none());
+    }
+
+    /// How many times `start` flushed `root`'s entries for one command.
+    /// The owner executable here is `/bin/false`, so the start itself fails
+    /// once it has made publication durable; only the flush matters.
+    async fn flushes_starting(control: &ProcessControl, root: &Path, id: &InstanceId) -> usize {
+        let before = flushes_under(root);
+        let _ = control.start(id).await;
+        flushes_under(root) - before
+    }
+
+    /// #2628: an owned command is prepared and started at once, by the
+    /// same Bun. The prepare already flushed its publication, so the start
+    /// needn't flush it again: one filesystem commit fewer per command.
+    #[tokio::test]
+    async fn starting_a_command_this_control_published_does_not_flush_it_again() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let control = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = command_id(1);
+        control.prepare(&id, &spec()).await.unwrap();
+        assert_eq!(flushes_starting(&control, &commands, &id).await, 0);
+    }
+
+    /// The crash the flush in `start` exists for: a preparer that died
+    /// after its rename, before its flush. A restarted Bun, which didn't
+    /// prepare the command itself, flushes before any execution.
+    #[tokio::test]
+    async fn starting_a_command_another_process_published_flushes_it_first() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = root.path().join("commands");
+        let preparer = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        let id = command_id(2);
+        preparer.prepare(&id, &spec()).await.unwrap();
+        let restarted = ProcessControl::new(commands.clone(), PathBuf::from("/bin/false"));
+        assert_eq!(flushes_starting(&restarted, &commands, &id).await, 1);
+    }
+
+    /// A generation prepared over a retired one, in place, never flushed
+    /// the directory entry itself, so its start still does.
+    #[tokio::test]
+    async fn starting_a_generation_prepared_in_place_flushes_it_first() {
+        let root = tempfile::tempdir().unwrap();
+        let owners = root.path().join("owners");
+        let control = ProcessControl::new(owners.clone(), PathBuf::from("/bin/false"));
+        let id = InstanceId("executor-0".into());
+        control.prepare(&id, &spec()).await.unwrap();
+        assert!(control.cancel_unstarted(&id).await.unwrap());
+        control.prepare(&id, &spec()).await.unwrap();
+        assert_eq!(flushes_starting(&control, &owners, &id).await, 1);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir(to).unwrap();
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
     }
 }

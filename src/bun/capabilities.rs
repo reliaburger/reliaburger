@@ -102,6 +102,13 @@ pub struct StaticCapabilities {
     /// `[resources] profile`: what this node is sized for (#2561). Reported
     /// in its share of the cluster summary.
     pub profile: crate::config::node::NodeProfile,
+    /// `[security] spec_redaction`: what the spec read and the deploy
+    /// history leave out of an app's env (#2857).
+    pub spec_redaction: crate::config::node::SpecRedaction,
+    /// `[metrics] app_scrape_interval_secs`: how often this node scrapes
+    /// its apps. Not reported as a capability; `relish top` widens its
+    /// window to hold three scrapes (#2849). Zero means unknown.
+    pub app_scrape_interval_secs: u64,
 }
 
 /// The subsystems whose presence shows up as `Some(..)` on `ApiState`.

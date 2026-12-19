@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -439,6 +440,8 @@ fn daemonset_spec(command_seconds: u32) -> reliaburger::config::app::AppSpec {
 /// A single-replica app with a port, so it lands on exactly one node and
 /// becomes a resolvable service with a backend.
 fn ported_service_spec(name_port: u16) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(name_port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -608,6 +611,8 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
 /// A ported service with an ingress route on `host`, plus `extra` ingress
 /// settings.
 fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -622,7 +627,7 @@ fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::conf
 }
 
 /// #700: one app with an ingress route no node can install (`tls =
-/// "acme"`) made every node refuse every later catalogue, so discovery and
+/// "acme"` before 0.4.0) made every node refuse every later catalogue, so discovery and
 /// ingress froze cluster-wide. `relish apply` now refuses that spec; the
 /// test writes it straight to the council to stand for one admitted before
 /// the check. Every node must skip that one route and keep publishing.
@@ -665,7 +670,11 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("broken", "default"),
-            spec: Box::new(ingress_service_spec(6380, "broken.local", "tls = \"acme\"")),
+            spec: Box::new(ingress_service_spec(
+                6380,
+                "broken.local",
+                "tls = \"letsencrypt\"",
+            )),
         },
     )
     .await;
@@ -746,6 +755,8 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// its own address, so it rolls surge-first. A host app with a port shares
 /// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
     toml::from_str(&format!(
         r#"
         image = "cheese:{version}"
@@ -888,6 +899,691 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
         gaps.join("\n")
     );
 
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// A two-replica blue-green service at `version`, pinned by the `bg=yes`
+/// label, with an ingress route on `bg.local`. Like
+/// [`versioned_service_spec`] it ignores SIGTERM, so blue keeps serving
+/// through its whole `drain_timeout` while it retires.
+fn blue_green_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    // The app listens on its port, so its implicit TCP check passes (#634).
+    cluster_support::listen_on(port);
+    toml::from_str(&format!(
+        r#"
+        image = "bg:{version}"
+        command = ["/bin/sh", "-c", "trap '' TERM; while true; do sleep 0.2; done"]
+        replicas = 2
+        port = {port}
+        [env]
+        VERSION = "{version}"
+        [ingress]
+        host = "bg.local"
+        [placement]
+        required = ["bg=yes"]
+        [deploy]
+        strategy = "blue-green"
+        drain_timeout = "3s"
+        "#
+    ))
+    .unwrap()
+}
+
+/// The host ports `node` resolves `bg` to, once it resolves to `replicas`
+/// healthy backends.
+async fn serving_bg_ports(node: &WiredNode, replicas: usize) -> Option<BTreeSet<u16>> {
+    let info = node.resolve("bg").await?;
+    (info.healthy_backends == replicas
+        && info.backends.len() == replicas
+        && info.backends.iter().all(|backend| backend.healthy))
+    .then(|| {
+        info.backends
+            .iter()
+            .map(|backend| backend.host_port)
+            .collect()
+    })
+}
+
+/// Sample every node's service view and ingress route for `bg` every 50 ms
+/// until each one names only backends outside `before`, all healthy.
+/// Returns every sample that had no healthy backend: each is a moment a
+/// request through that node's ingress would have got a 502.
+async fn sample_blue_green_switch(nodes: &[WiredNode], before: &BTreeSet<u16>) -> Vec<String> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(120);
+    let mut gaps = Vec::new();
+    loop {
+        let mut switched = 0;
+        for node in nodes {
+            let view = node.resolve("bg").await;
+            let route = node
+                .routes()
+                .await
+                .into_iter()
+                .find(|route| route.host == "bg.local");
+            let at = started.elapsed();
+            if !view.as_ref().is_some_and(|info| info.healthy_backends >= 1) {
+                gaps.push(format!("{} view at {at:?}: {view:?}", node.name));
+            }
+            if !route
+                .as_ref()
+                .is_some_and(|route| route.healthy_backends >= 1)
+            {
+                gaps.push(format!("{} ingress route at {at:?}: {route:?}", node.name));
+            }
+            if view.is_some_and(|info| {
+                !info.backends.is_empty()
+                    && info
+                        .backends
+                        .iter()
+                        .all(|backend| backend.healthy && !before.contains(&backend.host_port))
+            }) {
+                switched += 1;
+            }
+        }
+        if switched == nodes.len() {
+            return gaps;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the blue-green switch never reached every node's view; gaps: {gaps:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #2714: a blue-green switch, and the rollback after it, must keep a
+/// healthy backend in every node's view and ingress route the whole way
+/// through. The soak polled a two-replica blue-green app, pinned to one
+/// node, through another node's ingress, and every switch failed 2 to 9 s
+/// of requests with 502: retiring blue fenced it out of the leader's
+/// catalogue at once, and green arrived there only with the pinned node's
+/// next report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+
+    let mut fixture = Fixture::new();
+    const N: usize = 3;
+    const PORT: u16 = 6392;
+    let all: Vec<usize> = (0..N).collect();
+    let mut nodes = Vec::with_capacity(N);
+    nodes.push(fixture.start_node(310, vec![], true, None).await);
+    let seed = fixture.gossip(310);
+    nodes.push(fixture.start_node(311, vec![seed], true, None).await);
+    // Both replicas on one node, as in the soak: no other node's replica
+    // can serve while this one switches.
+    let pinned = NodePlacement {
+        labels: BTreeMap::from([("bg".to_string(), "yes".to_string())]),
+        ..NodePlacement::default()
+    };
+    nodes.push(
+        fixture
+            .start_node_with(312, vec![seed], true, None, pinned)
+            .await,
+    );
+    wait_until(
+        "three settled voters",
+        Duration::from_secs(60),
+        async || settled_voters(&pick(&nodes, &all)).is_some_and(|voters| voters.len() == N),
+    )
+    .await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == N)
+        },
+    )
+    .await;
+
+    let app_id = AppId::new("bg", "default");
+    let mut serving = BTreeSet::new();
+    for (step, version) in ["v1", "v2", "v1"].into_iter().enumerate() {
+        write_through_leader(
+            &nodes,
+            &all,
+            RaftRequest::AppSpec {
+                app_id: app_id.clone(),
+                spec: Box::new(blue_green_service_spec(PORT, version)),
+            },
+        )
+        .await;
+        if step > 0 {
+            // v1 to v2 is the switch, v2 back to v1 the rollback.
+            let gaps = sample_blue_green_switch(&nodes, &serving).await;
+            assert!(
+                gaps.is_empty(),
+                "the switch to {version} left nodes without a healthy bg backend \
+                 ({} samples):\n{}",
+                gaps.len(),
+                gaps.join("\n")
+            );
+        }
+        let mut settled = None;
+        wait_until(
+            "bg resolves to two healthy backends on every node",
+            Duration::from_secs(90),
+            async || {
+                let mut seen = None;
+                for node in &nodes {
+                    let Some(ports) = serving_bg_ports(node, 2).await else {
+                        return false;
+                    };
+                    if seen.get_or_insert_with(|| ports.clone()) != &ports {
+                        return false;
+                    }
+                }
+                settled = seen;
+                true
+            },
+        )
+        .await;
+        let next = settled.expect("bg settled");
+        assert!(
+            next.is_disjoint(&serving),
+            "{version} still serves from an earlier fleet: {next:?} after {serving:?}"
+        );
+        serving = next;
+    }
+
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// A one-replica service pinned by the `health=yes` label whose `tcp`
+/// health check probes `check_port`, a listener the test opens and closes
+/// (#634). The process itself only sleeps, so the check alone decides.
+fn health_checked_spec(
+    port: u16,
+    check_port: u16,
+    version: &str,
+    strategy: &str,
+) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        image = "ready:{version}"
+        command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.2; done"]
+        replicas = 1
+        port = {port}
+        [env]
+        VERSION = "{version}"
+        [placement]
+        required = ["health=yes"]
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_unhealthy = 1
+        threshold_healthy = 1
+        restart_after = 300
+        [deploy]
+        strategy = "{strategy}"
+        drain_timeout = "2s"
+        health_timeout = "10s"
+        "#
+    ))
+    .unwrap()
+}
+
+/// Three nodes, the third labelled `health=yes`, settled and reporting.
+async fn health_cluster(fixture: &mut Fixture, first: usize) -> Vec<WiredNode> {
+    let all: Vec<usize> = (0..3).collect();
+    let mut nodes = Vec::with_capacity(3);
+    nodes.push(fixture.start_node(first, vec![], true, None).await);
+    let seed = fixture.gossip(first);
+    nodes.push(fixture.start_node(first + 1, vec![seed], true, None).await);
+    let pinned = NodePlacement {
+        labels: BTreeMap::from([("health".to_string(), "yes".to_string())]),
+        ..NodePlacement::default()
+    };
+    nodes.push(
+        fixture
+            .start_node_with(first + 2, vec![seed], true, None, pinned)
+            .await,
+    );
+    wait_until(
+        "three settled voters",
+        Duration::from_secs(60),
+        async || settled_voters(&pick(&nodes, &all)).is_some_and(|voters| voters.len() == 3),
+    )
+    .await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+    nodes
+}
+
+/// Whether every node's view of `app` has exactly `healthy` healthy
+/// backends.
+async fn every_node_sees_healthy(nodes: &[WiredNode], app: &str, healthy: usize) -> bool {
+    for node in nodes {
+        if node
+            .resolve(app)
+            .await
+            .is_none_or(|info| info.healthy_backends != healthy)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The restart count of `app`'s instances on `node`.
+async fn restarts_of(node: &WiredNode, app: &str) -> Vec<u32> {
+    let (response, answer) = tokio::sync::oneshot::channel();
+    if node
+        .cmd_tx
+        .send(reliaburger::bun::agent::AgentCommand::Status { response })
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    answer
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|instance| instance.app_name == app)
+        .map(|instance| instance.restart_count)
+        .collect()
+}
+
+/// #634: an instance whose check starts failing leaves every node's view
+/// (and so Onion and the ingress on every node) within one report, comes
+/// back once the check passes again, and isn't restarted: withdrawing is
+/// cheap and undoes itself, restarting comes only after `restart_after`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let nodes = health_cluster(&mut fixture, 320).await;
+    let all: Vec<usize> = (0..3).collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let check_port = listener.local_addr().unwrap().port();
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("ready", "default"),
+            spec: Box::new(health_checked_spec(6393, check_port, "v1", "rolling")),
+        },
+    )
+    .await;
+    wait_until(
+        "ready is routable on every node",
+        Duration::from_secs(90),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    let before = restarts_of(&nodes[2], "ready").await;
+    assert_eq!(before.len(), 1, "one instance on the labelled node");
+
+    // The check fails: the node withdraws it, and the leader's next
+    // catalogue takes it out of the other nodes' views.
+    drop(listener);
+    wait_until(
+        "ready is withdrawn on every node",
+        Duration::from_secs(30),
+        async || every_node_sees_healthy(&nodes, "ready", 0).await,
+    )
+    .await;
+
+    // The check passes again: back everywhere, with no restart.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    wait_until(
+        "ready is routable on every node again",
+        Duration::from_secs(30),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    assert_eq!(
+        restarts_of(&nodes[2], "ready").await,
+        before,
+        "the instance was restarted while it was only not ready"
+    );
+    drop(listener);
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// #634: a blue-green deploy whose green set never becomes ready never takes
+/// traffic: every node keeps routing to blue alone through the attempt and
+/// after the rollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let nodes = health_cluster(&mut fixture, 330).await;
+    let all: Vec<usize> = (0..3).collect();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let check_port = listener.local_addr().unwrap().port();
+    // A port nothing listens on: green's check can never pass.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let app_id = AppId::new("ready", "default");
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: app_id.clone(),
+            spec: Box::new(health_checked_spec(6394, check_port, "v1", "blue-green")),
+        },
+    )
+    .await;
+    wait_until(
+        "blue is routable on every node",
+        Duration::from_secs(90),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    let blue: BTreeSet<u16> = nodes[0]
+        .resolve("ready")
+        .await
+        .expect("ready resolves")
+        .backends
+        .into_iter()
+        .map(|backend| backend.host_port)
+        .collect();
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id,
+            spec: Box::new(health_checked_spec(6394, closed_port, "v2", "blue-green")),
+        },
+    )
+    .await;
+    // Past green's 10 s health_timeout and its rollback: every sample must
+    // route only to blue, and to blue healthy.
+    let started = tokio::time::Instant::now();
+    let mut wrong = Vec::new();
+    while started.elapsed() < Duration::from_secs(25) {
+        for node in &nodes {
+            let view = node.resolve("ready").await;
+            let routed: BTreeSet<u16> = view
+                .iter()
+                .flat_map(|info| info.backends.iter())
+                .filter(|backend| backend.healthy)
+                .map(|backend| backend.host_port)
+                .collect();
+            if routed != blue {
+                wrong.push(format!(
+                    "{} at {:?}: {view:?}",
+                    node.name,
+                    started.elapsed()
+                ));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        wrong.is_empty(),
+        "green took traffic or blue left it ({} samples):\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    drop(listener);
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// A one-replica rolling service pinned by `health=yes`, like
+/// [`health_checked_spec`], whose `tcp` check on `check_port` has a minute
+/// to pass once (`health_timeout`, the bound a replacement is waited for,
+/// and `startup_timeout`), and a `restart_after` far shorter than its slow
+/// start (#634). `max_unavailable = 0`, so the old instance serves until
+/// the new one is ready.
+fn slow_start_spec(port: u16, check_port: u16, version: &str) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        image = "ready:{version}"
+        command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.2; done"]
+        replicas = 1
+        port = {port}
+        [env]
+        VERSION = "{version}"
+        [placement]
+        required = ["health=yes"]
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_unhealthy = 1
+        threshold_healthy = 1
+        startup_timeout = 60
+        restart_after = 3
+        [deploy]
+        strategy = "rolling"
+        max_surge = 1
+        max_unavailable = 0
+        drain_timeout = "2s"
+        health_timeout = "60s"
+        "#
+    ))
+    .unwrap()
+}
+
+/// `app`'s instances on `node`, as (id, state, restart count, host port).
+async fn instances_of(node: &WiredNode, app: &str) -> Vec<(String, String, u32, Option<u16>)> {
+    let (response, answer) = tokio::sync::oneshot::channel();
+    if node
+        .cmd_tx
+        .send(reliaburger::bun::agent::AgentCommand::Status { response })
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    answer
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|instance| instance.app_name == app)
+        .map(|instance| {
+            (
+                instance.id,
+                instance.state,
+                instance.restart_count,
+                instance.host_port,
+            )
+        })
+        .collect()
+}
+
+/// The host ports each node routes `app` to as healthy, one set per node.
+async fn healthy_ports(nodes: &[WiredNode], app: &str) -> Vec<BTreeSet<u16>> {
+    let mut views = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let view = node.resolve(app).await;
+        views.push(
+            view.iter()
+                .flat_map(|info| info.backends.iter())
+                .filter(|backend| backend.healthy)
+                .map(|backend| backend.host_port)
+                .collect(),
+        );
+    }
+    views
+}
+
+/// #634: a rolling deploy whose new instance opens its port only 20 s after
+/// it starts. Through those 20 s the new instance is starting: it isn't
+/// killed or replaced, no node routes to it, and the old instance keeps
+/// serving everywhere. Once the port opens, every node moves to the new
+/// instance with no sample lacking a healthy backend, and the deploy isn't
+/// rolled back. With `health_timeout = "15s"` it fails: the deploy gives
+/// the new instance up and rolls back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let nodes = health_cluster(&mut fixture, 340).await;
+    let all: Vec<usize> = (0..3).collect();
+    let old_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let old_check = old_listener.local_addr().unwrap().port();
+    // The new version's check port: free now, opened 20 s into the rollout.
+    let late = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let late_check = late.local_addr().unwrap().port();
+    drop(late);
+    let app_id = AppId::new("ready", "default");
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: app_id.clone(),
+            spec: Box::new(slow_start_spec(6395, old_check, "v1")),
+        },
+    )
+    .await;
+    wait_until(
+        "v1 is routable on every node",
+        Duration::from_secs(90),
+        async || every_node_sees_healthy(&nodes, "ready", 1).await,
+    )
+    .await;
+    let old: BTreeSet<u16> = healthy_ports(&nodes[..1], "ready").await.remove(0);
+    assert_eq!(old.len(), 1, "one v1 backend: {old:?}");
+
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id,
+            spec: Box::new(slow_start_spec(6395, late_check, "v2")),
+        },
+    )
+    .await;
+
+    // The port stays shut for 20 s. Every sample must route to v1 alone,
+    // and once v2's instance appears it must stay the same instance,
+    // starting, never restarted.
+    let started = tokio::time::Instant::now();
+    let mut wrong = Vec::new();
+    let mut starter: Option<(String, Option<u16>)> = None;
+    while started.elapsed() < Duration::from_secs(20) {
+        for (node, routed) in nodes.iter().zip(healthy_ports(&nodes, "ready").await) {
+            if routed != old {
+                wrong.push(format!(
+                    "{} at {:?} routes to {routed:?}, not v1's {old:?}",
+                    node.name,
+                    started.elapsed()
+                ));
+            }
+        }
+        for (id, state, restarts, host_port) in instances_of(&nodes[2], "ready").await {
+            if host_port.is_some_and(|port| old.contains(&port)) {
+                continue;
+            }
+            match &mut starter {
+                None => starter = Some((id.clone(), host_port)),
+                Some((first, _)) if *first != id => wrong.push(format!(
+                    "at {:?} a second new instance {id} replaced {first}",
+                    started.elapsed()
+                )),
+                Some((_, port)) => *port = port.or(host_port),
+            }
+            // Before its process is up it may still be pending, preparing
+            // or starting; never ready, not-ready or restarted.
+            let early = matches!(state.as_str(), "pending" | "preparing" | "starting");
+            if !early || restarts != 0 {
+                wrong.push(format!(
+                    "at {:?} the new instance {id} is {state} with {restarts} restarts",
+                    started.elapsed()
+                ));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (starter_id, starter_port) = starter.expect("v2's instance appeared within 20 s");
+    let starter_port = starter_port.expect("v2's instance has a host port");
+
+    // The port opens: every node moves to the starter, never without a
+    // healthy backend on the way.
+    let late = std::net::TcpListener::bind(("127.0.0.1", late_check)).unwrap();
+    let opened = tokio::time::Instant::now();
+    loop {
+        let views = healthy_ports(&nodes, "ready").await;
+        for (node, routed) in nodes.iter().zip(&views) {
+            if routed.is_empty() {
+                wrong.push(format!(
+                    "{} at {:?} after the port opened has no healthy backend",
+                    node.name,
+                    opened.elapsed()
+                ));
+            }
+        }
+        if views
+            .iter()
+            .all(|routed| *routed == BTreeSet::from([starter_port]))
+        {
+            break;
+        }
+        assert!(
+            opened.elapsed() < Duration::from_secs(60),
+            "the nodes never moved to v2 once its port opened: {views:?}; {wrong:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Not rolled back: a few seconds on, the starter still serves, ready,
+    // with no restart.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for routed in healthy_ports(&nodes, "ready").await {
+        assert_eq!(
+            routed,
+            BTreeSet::from([starter_port]),
+            "v2 left traffic after it became ready"
+        );
+    }
+    let now = instances_of(&nodes[2], "ready").await;
+    assert!(
+        now.iter().any(|(id, state, restarts, _)| *id == starter_id
+            && state == "ready"
+            && *restarts == 0),
+        "v2's instance {starter_id} isn't ready and unrestarted: {now:?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "the slow starter took traffic, was replaced, or left a node without a backend \
+         ({} samples):\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    drop((old_listener, late));
     fixture.root.cancel();
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
@@ -2086,29 +2782,40 @@ mod controller;
 
 const POSTGRES_PAIR: &str = include_str!("../examples/controller/postgres-pair.toml");
 
+/// The port the stand-in for Postgres listens on, in place of the
+/// template's 5432, which a developer's own Postgres may hold.
+const STAND_IN_PORT: u16 = 6397;
+
 /// The published Postgres pair template with a stand-in for Postgres. The
 /// fixture's nodes run each container's command as a host process and pull
 /// nothing, so the image can't run, and a host process can't enforce a
 /// memory limit, so the template's limit has to go too. The stand-in keeps
 /// the rest of the shape, one instance per member, a port, pinned to its
-/// rack, owned by the controller, and runs `sleep`. Its image comes from a
+/// rack, owned by the controller, and listens on its port with Python's
+/// HTTP server: the app has a `port` and no `[health]`, so it's ready only
+/// once that port accepts a connection (#634). Its image comes from a
 /// registry the platform policies trust, so the controller's writes pass
 /// them.
 fn stand_in_pair() -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
-    assert!(
-        POSTGRES_PAIR.contains(image),
-        "the template's image line moved"
-    );
-    assert!(
-        POSTGRES_PAIR.contains(memory),
-        "the template's memory line moved"
-    );
-    POSTGRES_PAIR.replace(memory, "").replace(
-        image,
-        "image = \"registry.example.com/postgres:${version}\"\ncommand = [\"/bin/sleep\", \"600\"]\n",
-    )
+    let port = "port = 5432\n";
+    for (line, what) in [(image, "image"), (memory, "memory"), (port, "port")] {
+        assert!(
+            POSTGRES_PAIR.contains(line),
+            "the template's {what} line moved"
+        );
+    }
+    POSTGRES_PAIR
+        .replace(memory, "")
+        .replace(port, &format!("port = {STAND_IN_PORT}\n"))
+        .replace(
+            image,
+            &format!(
+                "image = \"registry.example.com/postgres:${{version}}\"\n\
+                 command = [\"python3\", \"-m\", \"http.server\", \"{STAND_IN_PORT}\", \"--bind\", \"127.0.0.1\"]\n"
+            ),
+        )
 }
 
 /// The node, by name, whose report lists `app` running, as the leader in
@@ -2217,10 +2924,27 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         },
     )
     .await;
-
-    kill(&nodes[0]).await;
     let db_a = AppId::new("db-a", "pg");
     let db_b = AppId::new("db-b", "pg");
+
+    // Healthy, it's left alone: more checks than the threshold, and every
+    // one waits. A controller that read the runtime's `running` from
+    // `state`, which now says `ready` (#634), counted a healthy db-a as
+    // down and failed it over every CHECK_THRESHOLD checks.
+    for check in 0..=CHECK_THRESHOLD {
+        let decision = check_once(&mut db_failover, &api).await;
+        assert!(
+            matches!(decision, Some(controller::Decision::Wait { .. })),
+            "steady check {check}: {decision:?}"
+        );
+    }
+    let state = nodes[1].council.desired_state().await;
+    assert!(
+        state.apps.contains_key(&db_a) && !state.apps.contains_key(&db_b),
+        "the controller failed a healthy db-a over"
+    );
+
+    kill(&nodes[0]).await;
     wait_until(
         "the controller fails over to db-b, running on rack b",
         Duration::from_secs(150),
@@ -3471,4 +4195,220 @@ async fn a_node_whose_address_was_handed_out_keeps_its_block() {
     let _holder = std::net::UdpSocket::bind(seed).unwrap();
 
     fixture.start_node(801, vec![], false, None).await;
+}
+
+/// One node's failover address loops, with a recording fake for the kernel
+/// and the wire, as Bun runs them with the real layer (#2109).
+struct AddressNode {
+    layer: Arc<reliaburger::address::layer::RecordingLayer>,
+    handover: reliaburger::bun::addresses::HandoverHandle,
+    holder: tokio::task::JoinHandle<()>,
+}
+
+fn front_address() -> reliaburger::address::AddressNetwork {
+    "192.168.77.50/24".parse().unwrap()
+}
+
+/// Start the leader loop and the holder loop on `node`, on a fake segment
+/// where the node's own address is `192.168.77.<index>`.
+fn start_address_loops(node: &WiredNode, index: u8) -> AddressNode {
+    use reliaburger::address::layer::{InterfaceAddress, RecordingLayer};
+    use reliaburger::bun::addresses::{
+        HolderSettings, HolderTask, HttpLeaderLink, run_address_leader, spawn_address_holder,
+    };
+    tokio::spawn(run_address_leader(
+        Arc::clone(&node.council),
+        NodeId(node.name.clone()),
+        node.shutdown.clone(),
+    ));
+    let layer = Arc::new(RecordingLayer::new(vec![InterfaceAddress {
+        interface: "fake0".into(),
+        address: format!("192.168.77.{index}").parse().unwrap(),
+        prefix: 24,
+        managed: false,
+    }]));
+    let link = HttpLeaderLink::new(
+        reliaburger::cluster::ClusterHttp::plaintext()
+            .with_bearer(Some(RETIREMENT_SERVICE_TOKEN.to_string())),
+        node.metrics_rx.clone(),
+        node.directory_rx.clone(),
+        // The API port is two above the Raft port in a wired node's block.
+        2,
+    );
+    // The holder gets a token of its own, so a test can crash it (abort,
+    // no handover) or stop it (handover) apart from the node.
+    let (handover, holder) = spawn_address_holder(
+        HolderTask::new(
+            HolderSettings::new(NodeId(node.name.clone())),
+            link,
+            Arc::clone(&layer),
+        ),
+        CancellationToken::new(),
+    );
+    AddressNode {
+        layer,
+        handover,
+        holder,
+    }
+}
+
+/// The nodes whose fake interface has the address now.
+fn holding(addresses: &[AddressNode]) -> Vec<usize> {
+    (0..addresses.len())
+        .filter(|index| addresses[*index].layer.is_present(front_address().address))
+        .collect()
+}
+
+/// Wait until exactly one node other than `not` has the address, checking
+/// every 100 ms that no two ever have it at once. Returns the node and how
+/// long it took.
+async fn wait_for_new_holder(
+    addresses: &[AddressNode],
+    not: &[usize],
+    within: Duration,
+) -> (usize, Duration) {
+    let started = tokio::time::Instant::now();
+    loop {
+        let now = holding(addresses);
+        assert!(
+            now.len() <= 1,
+            "two nodes hold the address at once: {now:?}"
+        );
+        if let [one] = now.as_slice()
+            && !not.contains(one)
+        {
+            return (*one, started.elapsed());
+        }
+        assert!(
+            started.elapsed() < within,
+            "no new holder within {within:?}; holding: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn address_generation(nodes: &[WiredNode], among: &[usize]) -> u64 {
+    let leader = wait_for_leader(nodes, among, Duration::from_secs(30)).await;
+    nodes[leader]
+        .council
+        .read_desired(|desired| {
+            desired
+                .addresses
+                .records
+                .values()
+                .next()
+                .map(|record| record.generation)
+                .unwrap_or_default()
+        })
+        .await
+}
+
+/// #2109: five nodes share one failover address. Exactly one node holds it
+/// at every sample, and it moves within the budget when its holder crashes
+/// (the lease runs out), when its holder hands it over (at once), and when
+/// the holder that was also the leader crashes (an election, then the
+/// lease). Generations only go up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    const N: usize = 5;
+    let mut nodes = Vec::with_capacity(N);
+    nodes.push(fixture.start_node(110, vec![], false, None).await);
+    for index in 111..(110 + N) {
+        let seed = fixture.gossip(110);
+        nodes.push(fixture.start_node(index, vec![seed], false, None).await);
+    }
+    let mut alive: Vec<usize> = (0..N).collect();
+    wait_until("five settled voters", Duration::from_secs(90), async || {
+        settled_voters(&pick(&nodes, &alive)).is_some_and(|voters| voters.len() == N)
+    })
+    .await;
+    let addresses: Vec<AddressNode> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| start_address_loops(node, 11 + index as u8))
+        .collect();
+    write_through_leader(
+        &nodes,
+        &alive,
+        RaftRequest::Address(Box::new(reliaburger::address::AddressChange::Declare {
+            name: "front".parse().unwrap(),
+            spec: reliaburger::address::AddressSpec {
+                network: front_address(),
+                serves: reliaburger::address::AddressPurpose::Ingress,
+            },
+        })),
+    )
+    .await;
+    let (first, took) = wait_for_new_holder(&addresses, &[], Duration::from_secs(30)).await;
+    eprintln!("{} took the address in {took:?}", nodes[first].name);
+    let leader = wait_for_leader(&nodes, &alive, Duration::from_secs(30)).await;
+    assert_ne!(first, leader, "the leader prefers another node");
+    let mut generation = address_generation(&nodes, &alive).await;
+
+    // 1. The holder crashes: no handover, its address stays until the
+    //    lifetime runs out, and the leader waits out the lease.
+    addresses[first].holder.abort();
+    kill(&nodes[first]).await;
+    alive.retain(|index| *index != first);
+    let (second, took) = wait_for_new_holder(&addresses, &[first], Duration::from_secs(15)).await;
+    eprintln!("after a crash, {} took it in {took:?}", nodes[second].name);
+    let next = address_generation(&nodes, &alive).await;
+    assert!(next > generation, "generation {next} after {generation}");
+    generation = next;
+
+    // 2. The holder hands it over: drain, remove, release, and the next node
+    //    takes it at once, without waiting out a lease.
+    addresses[second]
+        .handover
+        .hand_over(
+            reliaburger::address::ReleaseReason::Stopping,
+            Duration::from_secs(10),
+        )
+        .await;
+    let (third, took) =
+        wait_for_new_holder(&addresses, &[first, second], Duration::from_secs(5)).await;
+    eprintln!(
+        "after a handover, {} took it in {took:?}",
+        nodes[third].name
+    );
+    let next = address_generation(&nodes, &alive).await;
+    assert!(next > generation, "generation {next} after {generation}");
+    generation = next;
+
+    // 3. The address moves to the leader by hand, then the leader crashes:
+    //    a new leader waits the whole lease from its election, then grants.
+    let leader = wait_for_leader(&nodes, &alive, Duration::from_secs(30)).await;
+    write_through_leader(
+        &nodes,
+        &alive,
+        RaftRequest::Address(Box::new(reliaburger::address::AddressChange::RequestMove {
+            name: "front".parse().unwrap(),
+            to: Some(NodeId(nodes[leader].name.clone())),
+        })),
+    )
+    .await;
+    let (moved, _) =
+        wait_for_new_holder(&addresses, &[first, second, third], Duration::from_secs(15)).await;
+    assert_eq!(moved, leader, "a move by hand goes to the node it names");
+    addresses[leader].holder.abort();
+    kill(&nodes[leader]).await;
+    alive.retain(|index| *index != leader);
+    let (last, took) = wait_for_new_holder(
+        &addresses,
+        &[first, second, leader],
+        Duration::from_secs(25),
+    )
+    .await;
+    eprintln!(
+        "after the leader-holder crashed, {} took it in {took:?}",
+        nodes[last].name
+    );
+    let next = address_generation(&nodes, &alive).await;
+    assert!(next > generation, "generation {next} after {generation}");
 }

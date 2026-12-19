@@ -219,6 +219,17 @@ pub fn validate_and_sign_csr(
 // Identity bundle assembly
 // ---------------------------------------------------------------------------
 
+/// The `ca.pem` a workload trusting `ca_bundle` holds: each CA in order, as
+/// PEM. Bun compares a running workload's `ca.pem` with the one the
+/// council's current trust set gives, to tell when a Workload CA rotation
+/// has begun or been finalised since the workload's identity was issued.
+pub fn ca_bundle_pem(ca_bundle: &[Vec<u8>]) -> String {
+    ca_bundle
+        .iter()
+        .map(|der| cert::der_to_pem(der, "CERTIFICATE"))
+        .collect()
+}
+
 /// Build a complete workload identity bundle from a signed certificate.
 ///
 /// `ca_bundle` is every CA the workload should trust, in order: the trusted
@@ -233,10 +244,7 @@ pub fn build_identity_bundle(
     jwt_token: String,
     api_jwt_token: String,
 ) -> WorkloadIdentity {
-    let ca_chain_pem: String = ca_bundle
-        .iter()
-        .map(|der| cert::der_to_pem(der, "CERTIFICATE"))
-        .collect();
+    let ca_chain_pem = ca_bundle_pem(ca_bundle);
 
     let now = SystemTime::now();
     WorkloadIdentity {
@@ -563,9 +571,7 @@ const ATOMIC_WRITE_PREFIX: &str = ".reliaburger-";
 ///
 /// A writer killed between creating its temporary and renaming it leaves
 /// the temporary in place. Call this only once nothing can still be writing
-/// into `directory`, before removing it.
-// Only the Linux runc runtime needs it today.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// into `directory`.
 pub(crate) fn remove_abandoned_atomic_writes(directory: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;

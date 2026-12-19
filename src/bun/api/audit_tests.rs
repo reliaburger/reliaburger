@@ -102,6 +102,7 @@ async fn answering_agent_router(
                     let _ = response.send(Ok(crate::grill::ExecOutput {
                         output: "ok".into(),
                         exit_code: 0,
+                        start_failure: None,
                     }));
                 }
                 AgentCommand::Stop { response, .. } => {
@@ -434,6 +435,257 @@ async fn fault_injected_audit_carries_namespace_and_override_flags() {
         record.source_address.as_deref(),
         Some(caller().to_string().as_str())
     );
+    shutdown.cancel();
+}
+
+/// A DNS fault on `service` in `namespace`, which the agent applies with no
+/// running instance, so a test can hold faults in several tenants at once.
+fn dns_fault_in(service: &str, namespace: &str) -> String {
+    serde_json::to_string(&crate::smoker::types::FaultRequest {
+        workload: Default::default(),
+        task_index: None,
+        fault_type: crate::smoker::types::FaultType::DnsNxdomain,
+        target_service: service.to_string(),
+        namespace: Some(namespace.to_string()),
+        target_instance: None,
+        target_node: None,
+        duration: std::time::Duration::from_secs(300),
+        injected_by: String::new(),
+        reason: None,
+        include_leader: false,
+        override_safety: false,
+        acknowledged: true,
+    })
+    .unwrap()
+}
+
+/// The `service@namespace` of every fault a listing body holds, sorted.
+fn fault_targets(body: &str) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    let faults = value.get("faults").unwrap_or(&value).clone();
+    let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_value(faults).unwrap();
+    let mut targets: Vec<String> = faults
+        .iter()
+        .map(|fault| {
+            format!(
+                "{}@{}",
+                fault.target_service,
+                fault.namespace.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    targets.sort();
+    targets
+}
+
+/// A router holding faults on `web` and `api` in `team-a` and on `web` in
+/// `team-b`, with an admin and a Deployer scoped to `team-a` (#2844).
+async fn two_tenants_with_faults() -> (
+    Router,
+    tokio_util::sync::CancellationToken,
+    Audited,
+    String,
+    String,
+) {
+    let (admin, admin_key) = named_user_token("root", ApiRole::Admin);
+    let (mut scoped, scoped_key) = named_user_token("team-a-chaos", ApiRole::Deployer);
+    scoped.scope.namespaces = Some(vec!["team-a".into()]);
+    let audit = audited();
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![admin, scoped],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        Some(Arc::clone(&audit.events)),
+    )
+    .await;
+    for (service, namespace) in [("web", "team-a"), ("api", "team-a"), ("web", "team-b")] {
+        let body = dns_fault_in(service, namespace);
+        let (status, reply) = call(&app, "POST", "/v1/fault", &admin_key, &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    (app, shutdown, audit, admin_key, scoped_key)
+}
+
+/// A team's chaos token checks its game day left nothing behind: the
+/// cluster-wide list answers it, with only its own namespace's faults.
+#[tokio::test]
+async fn a_scoped_token_lists_only_its_own_faults_across_the_cluster() {
+    let (app, shutdown, _audit, admin_key, scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(&app, "GET", "/v1/fault?cluster=true", &scoped_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fault_targets(&body), vec!["api@team-a", "web@team-a"]);
+    // An unscoped token still sees every tenant's faults.
+    let (status, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fault_targets(&body),
+        vec!["api@team-a", "web@team-a", "web@team-b"]
+    );
+    shutdown.cancel();
+}
+
+/// `relish agent fault list`, the `fault_list` MCP tool, run with an
+/// agent's read-only token scoped to `team-a`, sees `team-a`'s faults and
+/// not `team-b`'s (#2846). The filter is the API's (#2844); this holds the
+/// agent command to it over real HTTP.
+#[tokio::test]
+async fn the_agent_fault_list_shows_a_scoped_agent_only_its_namespaces_faults() {
+    let (mut agent, agent_key) = named_user_token("holmes", ApiRole::ReadOnly);
+    agent.kind = crate::sesame::types::TokenKind::Agent;
+    agent.scope.namespaces = Some(vec!["team-a".into()]);
+    let (admin, admin_key) = named_user_token("root", ApiRole::Admin);
+    let (app, shutdown) = setup_with_auth_readiness_leases_and_events(
+        vec![admin, agent],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        workload_fault_static_capabilities(),
+        None,
+        None,
+    )
+    .await;
+    for (service, namespace) in [("web", "team-a"), ("api", "team-a"), ("web", "team-b")] {
+        let body = dns_fault_in(service, namespace);
+        let (status, reply) = call(&app, "POST", "/v1/fault", &admin_key, &body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { serving.cancelled().await })
+        .await
+        .ok();
+    });
+    let client = crate::relish::client::BunClient::new(&url).with_token(&agent_key);
+    let build = crate::relish::agent::BuildInfo {
+        version: "0.4.0".to_string(),
+        commit: None,
+        dirty: None,
+        source_digest: None,
+    };
+    let rendered = crate::relish::agent::fault::run_with(
+        &Default::default(),
+        &client,
+        build,
+        crate::relish::agent::DEFAULT_MAX_BYTES,
+        "relish agent fault list",
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&rendered.json).unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    let mut targets: Vec<String> = value["data"]["faults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fault| {
+            let target = fault["target"].as_str().unwrap();
+            let service = target.split(" (on ").next().unwrap();
+            format!("{service}@{}", fault["namespace"].as_str().unwrap())
+        })
+        .collect();
+    targets.sort();
+    assert_eq!(targets, ["api@team-a", "web@team-a"], "{value}");
+    assert_eq!(value["data"]["active"], 2);
+    shutdown.cancel();
+}
+
+/// A scoped clear that names no service reverses every fault in the
+/// token's scope, leaves the other tenant's alone, and is audited with the
+/// ids it cleared.
+#[tokio::test]
+async fn a_scoped_clear_reverses_only_in_scope_faults_and_is_audited() {
+    let (app, shutdown, audit, admin_key, scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(&app, "DELETE", "/v1/fault", &scoped_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("cleared 2 fault(s)"), "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(fault_targets(&body), vec!["web@team-b"]);
+
+    let records = audit.records("fault.cleared-in-scope").await;
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.details.get("count").map(String::as_str), Some("2"));
+    assert_eq!(
+        record.details.get("fault_ids").map(String::as_str),
+        Some("1,2")
+    );
+    assert_eq!(
+        record.details.get("token_name").map(String::as_str),
+        Some("team-a-chaos")
+    );
+    shutdown.cancel();
+}
+
+/// `?namespace=NS` with no service clears that namespace's faults, for a
+/// scoped token only inside its scope.
+#[tokio::test]
+async fn a_namespace_clear_stays_in_the_named_namespace_and_the_tokens_scope() {
+    let (app, shutdown, audit, admin_key, scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/fault?namespace=team-b",
+        &scoped_key,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("scope"), "{body}");
+    let (status, body) = call(&app, "DELETE", "/v1/fault?namespace=", &scoped_key, "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/fault?namespace=team-a",
+        &scoped_key,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(fault_targets(&body), vec!["web@team-b"]);
+
+    // An unscoped token clears one namespace too, and nothing outside it.
+    let body = dns_fault_in("web", "team-a");
+    assert_eq!(
+        call(&app, "POST", "/v1/fault", &admin_key, &body).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = call(&app, "DELETE", "/v1/fault?namespace=team-b", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert_eq!(fault_targets(&body), vec!["web@team-a"]);
+
+    let records = audit.records("fault.cleared-in-scope").await;
+    let namespaces: Vec<_> = records
+        .iter()
+        .map(|record| record.namespace.clone())
+        .collect();
+    assert_eq!(
+        namespaces,
+        vec![Some("team-a".to_string()), Some("team-b".to_string())]
+    );
+    shutdown.cancel();
+}
+
+/// An unscoped token's clear with no target still reverses every
+/// workload fault, recorded as before.
+#[tokio::test]
+async fn an_unscoped_clear_still_reverses_every_tenants_faults() {
+    let (app, shutdown, audit, admin_key, _scoped_key) = two_tenants_with_faults().await;
+    let (status, body) = call(&app, "DELETE", "/v1/fault", &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/v1/fault?cluster=true", &admin_key, "").await;
+    assert!(fault_targets(&body).is_empty(), "{body}");
+    assert_eq!(audit.records("fault.cleared-all-workload").await.len(), 1);
+    assert!(audit.records("fault.cleared-in-scope").await.is_empty());
     shutdown.cancel();
 }
 
@@ -847,6 +1099,79 @@ async fn refused_requests_never_write_a_token_plaintext() {
     assert!(
         !on_disk.contains("test:v1"),
         "the audit log holds a request body"
+    );
+    shutdown.cancel();
+}
+
+/// A node with no Raft seat whose last copy of the leader's view is a
+/// minute old: out of touch with the council (#2822).
+async fn out_of_touch_council() -> Arc<crate::council::CouncilNode> {
+    use crate::council::CouncilNode;
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::CouncilConfig;
+
+    let node = CouncilNode::new(
+        9,
+        CouncilConfig::default(),
+        InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+        MemLogStore::new(),
+        CouncilStateMachine::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    node.backdate_leader_view(std::time::Duration::from_secs(60));
+    assert!(node.out_of_touch_for().is_some());
+    Arc::new(node)
+}
+
+/// #2822: a token a node out of touch can't check gets a 503, and that
+/// refusal is audited and rate-limited like a 401, so guessing tokens at a
+/// cut-off node isn't a quiet way in. The record keeps how long the node
+/// had been silent; the caller's answer doesn't.
+#[tokio::test]
+async fn an_unverifiable_token_on_a_node_out_of_touch_is_audited() {
+    let (token, _) = named_user_token("alice", ApiRole::Deployer);
+    let audit = audited();
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![token],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        Some(Arc::clone(&audit.events)),
+        Some(out_of_touch_council().await),
+    )
+    .await;
+    let unknown = format!("rbrg_{}", "ab".repeat(32));
+
+    let (status, body) = call(&app, "POST", "/v1/delete/web/b", &unknown, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, crate::sesame::auth::OUT_OF_TOUCH_MESSAGE);
+    let records = audit.records("api.refused").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let refusal = &records[0];
+    assert_eq!(refusal.principal, "anonymous");
+    assert_eq!(detail(refusal, "reason"), Some("unverifiable"));
+    assert_eq!(
+        detail(refusal, "route"),
+        Some("POST /v1/delete/{app}/{namespace}")
+    );
+    let silence: u64 = detail(refusal, "council_silence_seconds")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(silence >= 60, "{silence}");
+
+    for _ in 0..30 {
+        let (status, _) = call(&app, "POST", "/v1/delete/web/b", &unknown, "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(
+        audit.records("api.refused").await.len(),
+        crate::bun::audit::refusals::REFUSALS_PER_WINDOW as usize
     );
     shutdown.cancel();
 }

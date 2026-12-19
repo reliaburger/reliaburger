@@ -18,18 +18,30 @@
 //! writes one marked block to stderr, which the journal keeps. For a thread
 //! in `D` whose syscall takes a file descriptor (`read`, `close`, `fsync`
 //! and so on), it also reads the link `fd/<fd>`, so the line names the file
-//! (#2565):
+//! (#2565). Each thread line carries the thread's major page faults so far
+//! (`majflt`, from `stat`), and the block opens with the node's memory and
+//! I/O pressure from `/proc/pressure` (#2726): a worker stuck reading a page
+//! of Bun's own code back from disk is in `D` with no syscall at all, and
+//! those two say why.
 //!
 //! ```text
 //! bun: agent loop stalled 812 ms in follow_up (consumer_sync/journal), 312 ms past its turn deadline; thread snapshot (pid 4242, 4 threads):
-//! bun:   tid 4250 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=openat(0xffffff9c, 0xffff8000, 0x80241) [ran the agent loop]
+//! bun:   pressure memory: some avg10=31.20 avg60=9.48 avg300=2.10 total=81234567; full avg10=24.00 avg60=7.02 avg300=1.55 total=60211345
+//! bun:   pressure io: some avg10=58.31 avg60=20.75 avg300=5.12 total=190345678; full avg10=50.02 avg60=17.80 avg300=4.40 total=160123456
+//! bun:   tid 4250 tokio-rt-worker D majflt=1412 wchan=folio_wait_bit_common syscall=not in a syscall [ran the agent loop]
+//! bun:     folio_wait_bit_common+0x17c/0x3f8
+//! bun:     filemap_fault+0x5fc/0x998
+//! bun:   tid 4252 tokio-blocking D majflt=3 wchan=jbd2_log_wait_commit syscall=fsync(0x90, 0x0, 0x0) fd 144 -> /var/lib/reliaburger/logs/web/0.log
 //! bun:     jbd2_log_wait_commit+0xc4/0x120
-//! bun:   tid 4252 tokio-runtime-w D wchan=jbd2_log_wait_commit syscall=read(0x90, 0xffff8000, 0x2000) fd 144 -> /var/lib/reliaburger/logs/web/0.log
-//! bun:     jbd2_log_wait_commit+0xc4/0x120
-//! bun:   tid 4251 tokio-runtime-w S wchan=futex_wait_queue syscall=futex(0xaaaa0000, 0x189, 0x0)
+//! bun:   tid 4251 tokio-rt-worker S majflt=980 wchan=futex_wait_queue syscall=futex(0xaaaa0000, 0x189, 0x0)
 //! bun:   tid 4260 loop-watchdog R [this watchdog]
 //! bun: end of thread snapshot
 //! ```
+//!
+//! Bun names its runtime workers `tokio-rt-worker` and its blocking-pool
+//! threads `tokio-blocking` ([`super::runtime_threads`]), so a snapshot tells
+//! a worker blocked in a syscall, which is a bug, from a `spawn_blocking`
+//! closure doing the same, which is the design.
 //!
 //! One stall gets one snapshot, however long it lasts; the watchdog re-arms
 //! once the loop finishes that turn, and takes at most
@@ -61,8 +73,14 @@ pub const MAX_SNAPSHOTS_PER_HOUR: usize = 10;
 /// Threads listed in one snapshot, at most.
 const MAX_THREADS: usize = 256;
 
-/// Kernel stack frames kept per thread.
+/// Kernel stack frames kept per thread from the top of the stack.
 const MAX_STACK_FRAMES: usize = 12;
+
+/// Kernel stack frames kept per thread from the bottom of the stack, after
+/// the top [`MAX_STACK_FRAMES`]. They say how the thread entered the
+/// kernel, such as `el0_ia` (a fault on an instruction fetch) or `el0_da`
+/// (one on data) on arm64 (#2726).
+const STACK_TAIL_FRAMES: usize = 3;
 
 /// One snapshot's size cap, so a process with hundreds of threads can't
 /// flood the journal.
@@ -358,9 +376,11 @@ fn report(
         )),
         Verdict::Capture { age_ms } => {
             let threads = read_threads(Path::new("/proc/self/task"));
+            let pressure = read_pressure(Path::new("/proc/pressure"));
             Some(render(
                 &stalled(age_ms),
                 std::process::id(),
+                &pressure,
                 threads,
                 turn.loop_thread,
                 current_thread_id(),
@@ -385,6 +405,9 @@ pub struct ThreadSnapshot {
     pub name: String,
     /// The scheduler state from `stat`: `R`, `S`, `D` and so on.
     pub state: Option<char>,
+    /// Major page faults so far, from `stat`: each one a page the thread
+    /// waited to read from disk, its own code included (#2726).
+    pub major_faults: Option<u64>,
     /// The kernel function the thread sleeps in, if it sleeps.
     pub wait_channel: Option<String>,
     /// The syscall in flight, described.
@@ -475,7 +498,8 @@ pub fn read_threads(task_directory: &Path) -> Result<Vec<ThreadSnapshot>, String
 
 fn read_thread(directory: &Path, tid: u32) -> ThreadSnapshot {
     let read = |name: &str| std::fs::read_to_string(directory.join(name));
-    let state = read("stat").ok().as_deref().and_then(parse_state);
+    let stat = read("stat").ok();
+    let state = stat.as_deref().and_then(parse_state);
     let raw_syscall = read("syscall").ok();
     // Only a thread in D: one sleeping in read() is waiting on a pipe or a
     // socket, not on the disk.
@@ -489,6 +513,7 @@ fn read_thread(directory: &Path, tid: u32) -> ThreadSnapshot {
             .map(|name| name.trim_end().to_string())
             .unwrap_or_else(|_| "?".to_string()),
         state,
+        major_faults: stat.as_deref().and_then(parse_major_faults),
         wait_channel: read("wchan").ok().as_deref().and_then(parse_wait_channel),
         syscall: raw_syscall.as_deref().map(describe_syscall),
         file,
@@ -512,6 +537,39 @@ fn describe_error(error: &std::io::Error) -> String {
 pub fn parse_state(stat: &str) -> Option<char> {
     let (_, rest) = stat.rsplit_once(')')?;
     rest.trim_start().chars().next()
+}
+
+/// The major fault count from a `stat` line: the tenth field after the
+/// name, as `proc(5)` numbers them (`majflt`, field 12).
+pub fn parse_major_faults(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(9)?.parse().ok()
+}
+
+/// The resources whose pressure a snapshot reports, as `/proc/pressure`
+/// names them.
+const PRESSURE_RESOURCES: &[&str] = &["memory", "io"];
+
+/// One line per resource in [`PRESSURE_RESOURCES`], read from
+/// `directory` (normally `/proc/pressure`): its `some` and `full` lines
+/// joined, or why they couldn't be read. A kernel without PSI, or with it
+/// switched off, has no such files.
+pub fn read_pressure(directory: &Path) -> Vec<String> {
+    PRESSURE_RESOURCES
+        .iter()
+        .map(|resource| {
+            let reading = std::fs::read_to_string(directory.join(resource))
+                .map(|text| {
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .unwrap_or_else(|error| describe_error(&error));
+            format!("pressure {resource}: {reading}")
+        })
+        .collect()
 }
 
 /// A `wchan` entry, or `None` for a thread that isn't waiting (`0`).
@@ -544,7 +602,8 @@ pub fn describe_syscall(raw: &str) -> String {
 }
 
 /// The kernel stack's frames, without the `[<0>] ` address prefix the
-/// kernel hides behind, at most [`MAX_STACK_FRAMES`] of them.
+/// kernel hides behind: the top [`MAX_STACK_FRAMES`] and the bottom
+/// [`STACK_TAIL_FRAMES`], with a `... N more` line for any in between.
 pub fn parse_stack(stack: &str) -> Vec<String> {
     let frames: Vec<&str> = stack
         .lines()
@@ -555,14 +614,16 @@ pub fn parse_stack(stack: &str) -> Vec<String> {
         })
         .filter(|frame| !frame.is_empty())
         .collect();
-    let mut kept: Vec<String> = frames
+    if frames.len() <= MAX_STACK_FRAMES + STACK_TAIL_FRAMES {
+        return frames.iter().map(|frame| frame.to_string()).collect();
+    }
+    let tail_start = frames.len() - STACK_TAIL_FRAMES;
+    let mut kept: Vec<String> = frames[..MAX_STACK_FRAMES]
         .iter()
-        .take(MAX_STACK_FRAMES)
         .map(|frame| frame.to_string())
         .collect();
-    if frames.len() > MAX_STACK_FRAMES {
-        kept.push(format!("... {} more", frames.len() - MAX_STACK_FRAMES));
-    }
+    kept.push(format!("... {} more", tail_start - MAX_STACK_FRAMES));
+    kept.extend(frames[tail_start..].iter().map(|frame| frame.to_string()));
     kept
 }
 
@@ -574,26 +635,31 @@ fn shows_stack(thread: &ThreadSnapshot, loop_thread: u32) -> bool {
     thread.tid == loop_thread || !matches!(thread.state, Some('S') | Some('I'))
 }
 
-/// The snapshot block: `header`, one line per thread (with the kernel stack
-/// where [`shows_stack`] says), and the end marker, at most
-/// [`MAX_SNAPSHOT_BYTES`] before the marker.
+/// The snapshot block: `header`, the `pressure` lines, one line per thread
+/// (with the kernel stack where [`shows_stack`] says), and the end marker,
+/// at most [`MAX_SNAPSHOT_BYTES`] before the marker.
 pub fn render(
     header: &str,
     pid: u32,
+    pressure: &[String],
     threads: Result<Vec<ThreadSnapshot>, String>,
     loop_thread: u32,
     own_thread: u32,
 ) -> String {
+    let pressure_lines = pressure
+        .iter()
+        .map(|line| format!("\n{LINE_PREFIX}  {line}"))
+        .collect::<String>();
     let threads = match threads {
         Ok(threads) => threads,
         Err(reason) => {
             return format!(
-                "{header}; thread snapshot (pid {pid}):\n{LINE_PREFIX}  threads unreadable: {reason}\n{SNAPSHOT_END}"
+                "{header}; thread snapshot (pid {pid}):{pressure_lines}\n{LINE_PREFIX}  threads unreadable: {reason}\n{SNAPSHOT_END}"
             );
         }
     };
     let mut block = format!(
-        "{header}; thread snapshot (pid {pid}, {} threads):",
+        "{header}; thread snapshot (pid {pid}, {} threads):{pressure_lines}",
         threads.len()
     );
     let mut lines = Vec::new();
@@ -635,6 +701,9 @@ fn thread_line(thread: &ThreadSnapshot, loop_thread: u32, own_thread: u32) -> St
     if thread.tid == own_thread {
         line.push_str(" [this watchdog]");
         return line;
+    }
+    if let Some(major_faults) = thread.major_faults {
+        line.push_str(&format!(" majflt={major_faults}"));
     }
     if let Some(wait_channel) = &thread.wait_channel {
         line.push_str(&format!(" wchan={wait_channel}"));
@@ -886,9 +955,29 @@ mod tests {
             .map(|frame| format!("[<0>] frame_{frame}+0x10/0x20\n"))
             .collect();
         let parsed = parse_stack(&frames);
-        assert_eq!(parsed.len(), MAX_STACK_FRAMES + 1);
+        assert_eq!(parsed.len(), MAX_STACK_FRAMES + 1 + STACK_TAIL_FRAMES);
         assert_eq!(parsed[0], "frame_0+0x10/0x20");
-        assert_eq!(parsed[MAX_STACK_FRAMES], "... 8 more");
+        assert_eq!(parsed[MAX_STACK_FRAMES], "... 5 more");
+        // The bottom frames say how the thread entered the kernel: el0_ia
+        // is a fault on an instruction fetch, el0_da one on data (#2726).
+        assert_eq!(
+            &parsed[MAX_STACK_FRAMES + 1..],
+            [
+                "frame_17+0x10/0x20",
+                "frame_18+0x10/0x20",
+                "frame_19+0x10/0x20"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kernel_stack_just_over_the_head_is_kept_whole() {
+        let frames: String = (0..MAX_STACK_FRAMES + STACK_TAIL_FRAMES)
+            .map(|frame| format!("[<0>] frame_{frame}\n"))
+            .collect();
+        let parsed = parse_stack(&frames);
+        assert_eq!(parsed.len(), MAX_STACK_FRAMES + STACK_TAIL_FRAMES);
+        assert!(parsed.iter().all(|frame| !frame.starts_with("...")));
     }
 
     /// Lay out a fake `/proc/self/task` with one directory per thread.
@@ -977,6 +1066,7 @@ mod tests {
         let block = render(
             "bun: agent loop stalled 800 ms in command",
             7,
+            &[],
             missing,
             0,
             0,
@@ -996,6 +1086,7 @@ mod tests {
         let block = render(
             "bun: agent loop stalled 812 ms in follow_up (consumer_sync/journal), 312 ms past its turn deadline",
             4242,
+            &[],
             Ok(threads),
             4250,
             4260,
@@ -1022,7 +1113,7 @@ mod tests {
     fn the_loop_threads_stack_is_shown_even_while_it_sleeps() {
         let root = fixture();
         let threads = read_threads(root.path()).unwrap();
-        let block = render("bun: stalled", 1, Ok(threads), 4251, 4260);
+        let block = render("bun: stalled", 1, &[], Ok(threads), 4251, 4260);
         assert!(block.contains("bun:     futex_wait_queue+0x60/0x90"));
     }
 
@@ -1033,6 +1124,7 @@ mod tests {
                 tid,
                 name: "tokio-runtime-w".to_string(),
                 state: Some('D'),
+                major_faults: None,
                 wait_channel: Some("io_schedule".to_string()),
                 syscall: Some("fsync(0x5, 0x0, 0x0)".to_string()),
                 file: None,
@@ -1041,7 +1133,7 @@ mod tests {
                     .collect()),
             })
             .collect();
-        let block = render("bun: stalled", 1, Ok(threads), 0, u32::MAX);
+        let block = render("bun: stalled", 1, &[], Ok(threads), 0, u32::MAX);
         assert!(block.len() <= MAX_SNAPSHOT_BYTES + 200);
         assert!(block.contains("... snapshot truncated"));
         assert!(block.ends_with(SNAPSHOT_END));
@@ -1129,7 +1221,7 @@ mod tests {
                 target: Ok("/var/lib/reliaburger/logs/web/segment-17.log".to_string()),
             })
         );
-        let block = render("bun: stalled", 1, Ok(threads), 0, 0);
+        let block = render("bun: stalled", 1, &[], Ok(threads), 0, 0);
         let line = block.lines().nth(1).unwrap();
         assert!(
             line.ends_with(
@@ -1151,7 +1243,7 @@ mod tests {
             7,
             Some("/var/lib/reliaburger/metrics/chunk-3 (deleted)"),
         );
-        let block = render("bun: stalled", 1, read_threads(root.path()), 0, 0);
+        let block = render("bun: stalled", 1, &[], read_threads(root.path()), 0, 0);
         assert!(
             block.contains("fd 7 -> /var/lib/reliaburger/metrics/chunk-3 (deleted)"),
             "{block}"
@@ -1174,7 +1266,7 @@ mod tests {
                 target: Err("not open: a close has already released it".to_string()),
             })
         );
-        let block = render("bun: stalled", 1, Ok(threads), 0, 0);
+        let block = render("bun: stalled", 1, &[], Ok(threads), 0, 0);
         assert!(
             block.contains("fd 79 -> not open: a close has already released it"),
             "{block}"
@@ -1212,6 +1304,7 @@ mod tests {
             tid: 9,
             name: "tokio-runtime-w".to_string(),
             state: Some('D'),
+            major_faults: None,
             wait_channel: Some("jbd2_log_wait_commit".to_string()),
             syscall: Some("read(0x90, 0x1, 0x2000)".to_string()),
             file: Some(BlockedFile {
@@ -1235,5 +1328,110 @@ mod tests {
         let me = threads.iter().find(|thread| thread.tid == own).unwrap();
         assert_eq!(me.state, Some('R'));
         assert!(!me.name.is_empty());
+    }
+
+    /// A full `stat` line, as the kernel writes it for a worker that has
+    /// faulted 1,412 pages in from disk.
+    const FULL_STAT: &str = "4250 (tokio-rt-worker) D 1 4242 4242 0 -1 4194624 52710 0 1412 0 \
+                             3071 1280 0 0 20 0 115 0 1729 2160123904 20480";
+
+    #[test]
+    fn the_major_fault_count_is_read_from_stat() {
+        assert_eq!(parse_major_faults(FULL_STAT), Some(1412));
+        // A name with a parenthesis and a space doesn't shift the fields.
+        assert_eq!(
+            parse_major_faults("7 (odd) name) S 1 2 3 0 -1 0 10 0 99 0 1 1"),
+            Some(99)
+        );
+        assert_eq!(parse_major_faults("4250 (short) D 1 4242"), None);
+    }
+
+    #[test]
+    fn a_thread_line_shows_its_major_faults_after_its_state() {
+        let root = tempfile::tempdir().unwrap();
+        fixture_task(
+            root.path(),
+            4250,
+            &[
+                ("comm", "tokio-rt-worker\n"),
+                ("stat", &format!("{FULL_STAT}\n")),
+                ("wchan", "folio_wait_bit_common"),
+                ("syscall", "-1 0xffffc0000 0xaaaa0000\n"),
+                (
+                    "stack",
+                    "[<0>] folio_wait_bit_common+0x17c/0x3f8\n[<0>] filemap_fault+0x5fc/0x998\n",
+                ),
+            ],
+        );
+        let threads = read_threads(root.path()).unwrap();
+        assert_eq!(threads[0].major_faults, Some(1412));
+        let block = render("bun: stalled", 1, &[], Ok(threads), 4250, 0);
+        assert_eq!(
+            block.lines().nth(1).unwrap(),
+            "bun:   tid 4250 tokio-rt-worker D majflt=1412 wchan=folio_wait_bit_common \
+             syscall=not in a syscall [ran the agent loop]"
+        );
+    }
+
+    #[test]
+    fn pressure_is_read_per_resource_or_said_to_be_missing() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("memory"),
+            "some avg10=31.20 avg60=9.48 avg300=2.10 total=81234567\n\
+             full avg10=24.00 avg60=7.02 avg300=1.55 total=60211345\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_pressure(root.path()),
+            vec![
+                "pressure memory: some avg10=31.20 avg60=9.48 avg300=2.10 total=81234567; \
+                 full avg10=24.00 avg60=7.02 avg300=1.55 total=60211345"
+                    .to_string(),
+                "pressure io: not available".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn pressure_lines_open_the_snapshot_even_when_threads_are_unreadable() {
+        let pressure = vec![
+            "pressure memory: some avg10=1.00".to_string(),
+            "pressure io: not available".to_string(),
+        ];
+        let root = fixture();
+        let block = render(
+            "bun: stalled",
+            1,
+            &pressure,
+            read_threads(root.path()),
+            0,
+            4260,
+        );
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines[1], "bun:   pressure memory: some avg10=1.00");
+        assert_eq!(lines[2], "bun:   pressure io: not available");
+        assert!(lines[3].starts_with("bun:   tid 4250 "));
+        let unreadable = render("bun: stalled", 1, &pressure, Err("gone".to_string()), 0, 0);
+        assert_eq!(
+            unreadable,
+            "bun: stalled; thread snapshot (pid 1):\n\
+             bun:   pressure memory: some avg10=1.00\n\
+             bun:   pressure io: not available\n\
+             bun:   threads unreadable: gone\n\
+             bun: end of thread snapshot"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_process_major_faults_and_pressure_are_readable_from_proc() {
+        let threads = read_threads(Path::new("/proc/self/task")).unwrap();
+        let own = current_thread_id();
+        let me = threads.iter().find(|thread| thread.tid == own).unwrap();
+        assert!(me.major_faults.is_some());
+        let pressure = read_pressure(Path::new("/proc/pressure"));
+        assert_eq!(pressure.len(), 2);
+        assert!(pressure[0].starts_with("pressure memory: "));
     }
 }

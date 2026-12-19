@@ -39,6 +39,11 @@ pub struct DashboardApp {
     pub instances_running: usize,
     pub instances_desired: usize,
     pub state: String,
+    /// Replicas placed on a suspect or dead node: they may still run, but
+    /// nobody can see them, which is why the state may read `unknown`
+    /// (#2835).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<crate::bun::summary::UnseenReplicas>,
 }
 
 /// A node row in the dashboard.
@@ -199,9 +204,13 @@ pub fn render_summary_fragment(summary: Option<&ClusterSummary>) -> String {
 /// Return a coloured dot span based on state.
 pub fn status_dot(state: &str) -> &'static str {
     match state.to_lowercase().as_str() {
-        "running" | "alive" | "healthy" => "<span class=\"dot-green\">●</span>",
-        "pending" | "preparing" | "degraded" | "troubled" => "<span class=\"dot-amber\">●</span>",
-        "failed" | "unhealthy" | "dead" | "blocked" | "down" => "<span class=\"dot-red\">●</span>",
+        "running" | "alive" | "healthy" | "ready" => "<span class=\"dot-green\">●</span>",
+        "pending" | "preparing" | "degraded" | "troubled" | "starting" => {
+            "<span class=\"dot-amber\">●</span>"
+        }
+        "failed" | "unhealthy" | "dead" | "blocked" | "down" | "not-ready" => {
+            "<span class=\"dot-red\">●</span>"
+        }
         _ => "<span class=\"dot-grey\">●</span>",
     }
 }
@@ -480,6 +489,7 @@ mod tests {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 
@@ -493,6 +503,7 @@ mod tests {
                     instances_running: 3,
                     instances_desired: 3,
                     state: "running".to_string(),
+                    unseen: Vec::new(),
                 },
                 DashboardApp {
                     name: "api".to_string(),
@@ -500,6 +511,7 @@ mod tests {
                     instances_running: 1,
                     instances_desired: 2,
                     state: "pending".to_string(),
+                    unseen: Vec::new(),
                 },
             ],
             ..Default::default()
@@ -571,6 +583,7 @@ mod tests {
                 instances_running: 1,
                 instances_desired: 1,
                 state: "running".to_string(),
+                unseen: Vec::new(),
             }],
             ..Default::default()
         };

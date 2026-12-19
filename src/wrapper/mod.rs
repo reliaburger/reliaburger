@@ -7,6 +7,7 @@
 /// Reads the routing table from the Onion `ServiceMap`. Supports
 /// host/path routing, round-robin load balancing, WebSocket upgrade,
 /// connection draining, and per-IP rate limiting.
+pub mod acme;
 pub mod draining;
 pub mod metrics;
 pub mod proxy;

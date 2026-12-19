@@ -1,0 +1,49 @@
+# Staged install 1, 17 December 2026: what `relish agent setup claude-code codex --yes` wrote
+# (from the install's evidence, agent/setup-yes.json, each change's diff),
+# and the probation check that read it (scripts/release/staged_agent_check.py, configured()).
+
+## claude-code mcpServers.reliaburger add written
+--- $EVIDENCE/agent/home/.claude.json
++++ $EVIDENCE/agent/home/.claude.json
+@@ -0,0 +1,14 @@
++{
++  "mcpServers": {
++    "reliaburger": {
++      "args": [
++        "mcp"
++      ],
++      "command": "/tmp/rbq.TIlQ6w/bin/relish",
++      "env": {
++        "RELIABURGER_HOME": "/tmp/rbq.TIlQ6w"
++      },
++      "type": "stdio"
++    }
++  }
++}
+
+## codex mcp_servers.reliaburger add written
+--- $EVIDENCE/agent/home/.codex/config.toml
++++ $EVIDENCE/agent/home/.codex/config.toml
+@@ -0,0 +1,6 @@
++[mcp_servers.reliaburger]
++args = ["mcp"]
++command = "/tmp/rbq.TIlQ6w/bin/relish"
++
++[mcp_servers.reliaburger.env]
++RELIABURGER_HOME = "/tmp/rbq.TIlQ6w"
+
+## The check
+
+def configured(home, name):
+    """None when NAME's config runs `relish mcp` as `reliaburger`, else why not."""
+    path = home / SETUP_FILES[name]
+    try:
+        text = path.read_text()
+        config = tomllib.loads(text) if path.suffix == ".toml" else json.loads(text)
+    except (OSError, ValueError) as error:
+        return f"{name}: cannot read {SETUP_FILES[name]}: {error}"
+    servers = config.get("mcp_servers" if name == "codex" else "mcpServers") or {}
+    entry = servers.get("reliaburger") or {}
+    if entry.get("command") != "relish" or entry.get("args", [])[:1] != ["mcp"]:
+        return f"{name}: {SETUP_FILES[name]} has no reliaburger entry running `relish mcp`"
+    return None

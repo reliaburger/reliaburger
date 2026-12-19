@@ -616,6 +616,44 @@ mod tests {
         assert_eq!(n1[0].spec.image.as_deref(), Some("web:v1"));
     }
 
+    /// #2700: v2's rollout failed and both nodes stayed on v1. Then n1 lost
+    /// its instances (a power-off): its report shows nothing of the app.
+    /// The leader hands it v1, held, to start again, never the failed v2.
+    #[test]
+    fn a_node_that_lost_a_held_apps_share_is_handed_the_held_spec() {
+        let start = Instant::now();
+        let desired = desired_state(&[AppCase {
+            spec: Some(1),
+            placements: vec![(0, 0), (1, 1)],
+            released: vec![0],
+            failed: Some(1),
+        }]);
+        let on_v1 = ReportCase {
+            running: vec![(0, 0)],
+            converged: vec![(0, 0)],
+            stale: false,
+            deadline_secs: 60,
+        };
+        let lost = ReportCase {
+            running: Vec::new(),
+            converged: Vec::new(),
+            stale: false,
+            deadline_secs: 60,
+        };
+        let (_tx, rx) = watch::channel(aggregated(&[Some(on_v1), Some(lost)], start));
+        let mut index = PlacementIndex::new(Some(rx));
+        let inputs = PlacementInputs::of(&desired);
+        for name in ["n0", "n1"] {
+            let assignments = index.node_assignments(&inputs, &NodeId::new(name), start);
+            assert!(assignments[0].held, "{name}");
+            assert_eq!(
+                assignments[0].spec.image.as_deref(),
+                Some("web:v1"),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_report_that_goes_stale_between_publishes_is_read_as_stale() {
         let start = Instant::now();

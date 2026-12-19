@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::meat::types::PlacementStrategy;
+
 use super::types::{
     ConfigFileSpec, EnvValue, MAX_REPLICAS, PidsLimit, Replicas, ResourceRange, VolumeSpec,
 };
@@ -316,37 +318,62 @@ pub fn default_metrics_path() -> String {
 
 /// Health check configuration.
 ///
-/// Probes the app's HTTP endpoint to determine health status.
-/// Only `path` is required; all other fields have sensible defaults.
+/// One check decides three things (#634): when a new instance has finished
+/// starting, when an instance may receive traffic, and when a failing
+/// instance is restarted. `protocol` says how it probes; `path` is required
+/// for `http` and `https` and refused for the others, `command` is required
+/// for `exec` and refused for the others. Everything else has a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthSpec {
-    /// HTTP path to probe, e.g. "/healthz".
-    pub path: String,
+    /// HTTP path to probe, e.g. "/healthz". `http` and `https` only.
+    pub path: Option<String>,
     /// Port to probe. Defaults to the app's declared port.
     pub port: Option<u16>,
-    /// Protocol for the probe.
+    /// How the check probes: `http` (the default), `https`, `tcp` or `exec`.
     #[serde(default)]
     pub protocol: HealthProtocol,
+    /// The command an `exec` check runs inside the instance; exit status 0
+    /// passes. `exec` only.
+    pub command: Option<Vec<String>>,
     /// Probe interval in seconds. Default: 10.
     pub interval: Option<u64>,
     /// Probe timeout in seconds, at most `interval`. Default: 5, or the
     /// interval when that's shorter.
     pub timeout: Option<u64>,
-    /// Consecutive failures before marking unhealthy. Default: 3.
+    /// Consecutive failures before a ready instance stops receiving
+    /// traffic. Default: 3.
     pub threshold_unhealthy: Option<u32>,
-    /// Consecutive successes before marking healthy. Default: 1.
+    /// Consecutive passes before an instance receives traffic, at the end
+    /// of its startup or again after it was not ready. Default: 1.
     pub threshold_healthy: Option<u32>,
     /// Seconds to wait before first probe. Default: 0.
     pub initial_delay: Option<u64>,
+    /// Seconds a new instance has to pass its first check. Failures before
+    /// then neither withdraw nor restart it; if it hasn't passed by then
+    /// it's given up and marked failed. Default: 300.
+    pub startup_timeout: Option<u64>,
+    /// Seconds an instance may stay not ready before it's restarted; only
+    /// a return to ready (`threshold_healthy` passes) resets the clock.
+    /// Default: 60, or the interval when that's longer.
+    pub restart_after: Option<u64>,
+    /// Whether a failing check ever restarts the instance. `false`
+    /// withdraws it from traffic and leaves it running. Default: true.
+    pub restart: Option<bool>,
 }
 
-/// Protocol for health check probes.
+/// How a health check probes an instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HealthProtocol {
+    /// `GET` on `path`; a 2xx answer passes.
     #[default]
     Http,
+    /// `GET` on `path` over TLS, certificate unchecked; a 2xx answer passes.
     Https,
+    /// A TCP connect to the port; an accepted connection passes.
+    Tcp,
+    /// A command run inside the instance; exit status 0 passes.
+    Exec,
 }
 
 impl fmt::Display for HealthProtocol {
@@ -354,6 +381,8 @@ impl fmt::Display for HealthProtocol {
         match self {
             HealthProtocol::Http => write!(f, "http"),
             HealthProtocol::Https => write!(f, "https"),
+            HealthProtocol::Tcp => write!(f, "tcp"),
+            HealthProtocol::Exec => write!(f, "exec"),
         }
     }
 }
@@ -370,8 +399,10 @@ impl<'de> Deserialize<'de> for HealthProtocol {
         match s.as_str() {
             "http" => Ok(HealthProtocol::Http),
             "https" => Ok(HealthProtocol::Https),
+            "tcp" => Ok(HealthProtocol::Tcp),
+            "exec" => Ok(HealthProtocol::Exec),
             other => Err(serde::de::Error::custom(format!(
-                "invalid health protocol {other:?}: expected \"http\" or \"https\""
+                "invalid health protocol {other:?}: expected \"http\", \"https\", \"tcp\" or \"exec\""
             ))),
         }
     }
@@ -449,10 +480,10 @@ pub struct IngressSpec {
     pub host: String,
     /// URL path prefix. Default: "/".
     pub path: Option<String>,
-    /// TLS mode: `"cluster"`, `"explicit"`, or `"none"`.
+    /// TLS mode: `"cluster"`, `"explicit"`, `"acme"` or `"none"`.
     ///
-    /// Automatic ACME (`"auto"`/`"acme"`) is deferred and rejected during
-    /// ingress route validation.
+    /// `"acme"` needs the cluster to have an ACME contact (`[ingress]
+    /// acme_contact` on a node); `relish apply` refuses it otherwise.
     pub tls: Option<String>,
     /// Enable WebSocket upgrade support.
     pub websocket: Option<bool>,
@@ -460,6 +491,20 @@ pub struct IngressSpec {
     pub rate_limit_rps: Option<u32>,
     /// Rate limit: burst size.
     pub rate_limit_burst: Option<u32>,
+    /// How long the backend may send nothing, before its first byte or
+    /// between two chunks, before Wrapper gives up on it, e.g. `"10m"`.
+    /// [`crate::wrapper::routing::DEFAULT_IDLE_TIMEOUT`] when unset, at most
+    /// [`crate::wrapper::routing::MAX_IDLE_TIMEOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<String>,
+    /// Largest request body this route accepts, e.g. `"512Mi"`; a larger one
+    /// gets 413. The node's `[ingress] max_request_body_bytes` when unset,
+    /// and never more than it: a node serves a larger value with its own
+    /// cap and records a warning event. A body past the first MiB streams
+    /// to the backend instead of being held whole, so the limit costs no
+    /// memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body: Option<String>,
 }
 
 /// Placement constraints for scheduling.
@@ -473,6 +518,10 @@ pub struct PlacementSpec {
     /// Soft constraints — scheduler prefers matching nodes.
     #[serde(default)]
     pub preferred: Vec<String>,
+    /// Emptiest node first (`"spread"`, the default) or fullest first
+    /// (`"pack"`), among nodes running as few of the app's replicas (#2859).
+    #[serde(default, skip_serializing_if = "PlacementStrategy::is_spread")]
+    pub strategy: PlacementStrategy,
 }
 
 /// Deploy strategy configuration.
@@ -768,7 +817,7 @@ mod tests {
 
         // Health
         let h = app.health.as_ref().unwrap();
-        assert_eq!(h.path, "/healthz");
+        assert_eq!(h.path.as_deref(), Some("/healthz"));
         assert_eq!(h.port, Some(8081));
         assert_eq!(h.protocol, HealthProtocol::Https);
         assert_eq!(h.interval, Some(15));
@@ -1023,7 +1072,7 @@ mod tests {
         "#,
         );
         let h = app.health.unwrap();
-        assert_eq!(h.path, "/healthz");
+        assert_eq!(h.path.as_deref(), Some("/healthz"));
         assert_eq!(h.port, Some(8081));
         assert_eq!(h.protocol, HealthProtocol::Https);
         assert_eq!(h.interval, Some(15));
@@ -1045,7 +1094,7 @@ mod tests {
         "#,
         );
         let h = app.health.unwrap();
-        assert_eq!(h.path, "/healthz");
+        assert_eq!(h.path.as_deref(), Some("/healthz"));
         assert_eq!(h.port, None);
         assert_eq!(h.protocol, HealthProtocol::Http);
         assert_eq!(h.interval, None);
@@ -1053,6 +1102,65 @@ mod tests {
         assert_eq!(h.threshold_unhealthy, None);
         assert_eq!(h.threshold_healthy, None);
         assert_eq!(h.initial_delay, None);
+        assert_eq!(h.startup_timeout, None);
+        assert_eq!(h.restart_after, None);
+        assert_eq!(h.restart, None);
+        assert_eq!(h.command, None);
+    }
+
+    #[test]
+    fn a_tcp_health_check_parses_without_a_path() {
+        let app = parse_app(
+            r#"
+            image = "redis:7"
+            port = 6379
+
+            [health]
+            protocol = "tcp"
+        "#,
+        );
+        let h = app.health.unwrap();
+        assert_eq!(h.protocol, HealthProtocol::Tcp);
+        assert_eq!(h.path, None);
+    }
+
+    #[test]
+    fn an_exec_health_check_parses_with_its_command_and_lifecycle_fields() {
+        let app = parse_app(
+            r#"
+            image = "postgres:17"
+            port = 5432
+
+            [health]
+            protocol = "exec"
+            command = ["pg_isready", "-q"]
+            startup_timeout = 600
+            restart_after = 120
+            restart = false
+        "#,
+        );
+        let h = app.health.unwrap();
+        assert_eq!(h.protocol, HealthProtocol::Exec);
+        assert_eq!(
+            h.command,
+            Some(vec!["pg_isready".to_string(), "-q".to_string()])
+        );
+        assert_eq!(h.startup_timeout, Some(600));
+        assert_eq!(h.restart_after, Some(120));
+        assert_eq!(h.restart, Some(false));
+    }
+
+    #[test]
+    fn an_unknown_health_protocol_names_every_kind() {
+        let error = toml::from_str::<AppSpec>(
+            "image = \"a:1\"\nport = 80\n[health]\nprotocol = \"grpc\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(r#"expected "http", "https", "tcp" or "exec""#),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1088,6 +1196,25 @@ mod tests {
         let p = app.placement.unwrap();
         assert_eq!(p.required, vec!["region=us-east", "zone=a"]);
         assert_eq!(p.preferred, vec!["ssd=true"]);
+        assert_eq!(p.strategy, PlacementStrategy::Spread);
+    }
+
+    /// #2859: spread is the default; `strategy = "pack"` opts an app into
+    /// bin-packing, and anything else is refused.
+    #[test]
+    fn placement_strategy_defaults_to_spread_and_takes_pack() {
+        let pack = parse_app("image = \"a:1\"\n[placement]\nstrategy = \"pack\"\n");
+        assert_eq!(pack.placement.unwrap().strategy, PlacementStrategy::Pack);
+
+        let refused: Result<AppSpec, _> =
+            toml::from_str("image = \"a:1\"\n[placement]\nstrategy = \"fill\"\n");
+        assert!(refused.is_err());
+
+        // The default isn't written, so a spec that never set it encodes
+        // as it did before.
+        let spread = parse_app("image = \"a:1\"\n[placement]\nstrategy = \"spread\"\n");
+        let json = serde_json::to_string(&spread.placement).unwrap();
+        assert!(!json.contains("strategy"), "{json}");
     }
 
     #[test]

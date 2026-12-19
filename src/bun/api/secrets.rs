@@ -104,6 +104,7 @@ pub(super) async fn secret_public_key_handler(
 pub(super) async fn secret_rotate_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
+    headers: HeaderMap,
     body: String,
 ) -> Response {
     // AUTH4: rotating the cluster's secret-encryption keys is user-admin
@@ -164,6 +165,21 @@ pub(super) async fn secret_rotate_handler(
         )
             .into_response();
     };
+
+    // Only the leader can write the new key (#2701). A follower forwards
+    // the request with the caller's own credential, so the leader repeats
+    // every check above, and the namespace check below too, against its
+    // own state rather than this node's replica, which can lag.
+    if let Some(council) = crate::bun::leadership::council_to_forward_to(&state).await {
+        return crate::bun::batch::forward_to_leader(
+            &state,
+            council,
+            "/v1/secret/rotate",
+            body,
+            &headers,
+        )
+        .await;
+    }
 
     let scope = match &req.namespace {
         Some(namespace) => crate::sesame::types::AgeKeyScope::Namespace(namespace.clone()),

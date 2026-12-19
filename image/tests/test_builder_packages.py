@@ -24,7 +24,7 @@ def run(*args):
 
 # What a good build lists, Buildah's dependencies included.
 BUILDER = ("buildah", "golang-github-containers-common", "golang-github-containers-image",
-           "netavark", "gpg", "runc", "uidmap")
+           "netavark", "gpg", "uidmap")
 
 
 class Config(unittest.TestCase):
@@ -47,14 +47,14 @@ class Config(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_a_config_with_buildah_and_its_named_dependencies_passes(self):
-        self.write(["systemd", "gpg", "netavark", "runc", "uidmap", "buildah"])
+        self.write(["systemd", "gpg", "netavark", "uidmap", "buildah"])
         done = run("config", self.image)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_each_missing_package_fails_naming_it(self):
-        for missing in ("buildah", "netavark", "gpg", "runc", "uidmap"):
+        for missing in ("buildah", "netavark", "gpg", "uidmap"):
             with self.subTest(missing=missing):
-                self.write([p for p in ("gpg", "netavark", "runc", "uidmap", "buildah")
+                self.write([p for p in ("gpg", "netavark", "uidmap", "buildah")
                             if p != missing])
                 done = run("config", self.image)
                 self.assertEqual(done.returncode, 1)
@@ -62,7 +62,7 @@ class Config(unittest.TestCase):
 
     def test_keeping_buildah_s_test_helpers_fails(self):
         # 97 MB of test binaries Buildah never runs, twice over.
-        self.write(["gpg", "netavark", "runc", "uidmap", "buildah"], remove=("/etc/ssh/ssh_host_*",))
+        self.write(["gpg", "netavark", "uidmap", "buildah"], remove=("/etc/ssh/ssh_host_*",))
         done = run("config", self.image)
         self.assertEqual(done.returncode, 1)
         self.assertIn("/usr/libexec/buildah", done.stdout)

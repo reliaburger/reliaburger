@@ -1,0 +1,14 @@
+before 2026-12-13T12:51:08Z
+12:51  up 38 days, 15:16, 4 users, load averages: 4.79 10.34 7.78
+ %CPU COMM
+100.0 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd
+  1.8 /opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python
+  1.6 (bash)
+  1.5 claude
+  1.1 bash
+  1.1 /System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor
+  1.0 /usr/libexec/sysmond
+  0.9 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  0.2 /sbin/launchd
+  0.2 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+  0.2 /System/Library/DriverExtensions/AppleCentauriAlpha.dext/AppleCentauriAlpha

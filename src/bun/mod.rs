@@ -3,6 +3,8 @@
 /// Manages workload instances on a single node: deploying containers,
 /// supervising their lifecycle, running health checks, computing restart
 /// backoff, detecting GPU hardware, and serving a local HTTP API.
+pub mod acme;
+pub mod addresses;
 pub mod agent;
 pub mod api;
 pub mod audit;
@@ -10,6 +12,7 @@ pub mod authz;
 pub mod batch;
 pub mod build_runner;
 pub mod capabilities;
+pub mod cluster_export;
 pub mod cluster_view;
 pub mod consumer_owners;
 mod control_fence;
@@ -20,6 +23,7 @@ pub mod discovery_owners;
 pub mod disk_pressure;
 mod egress_owners;
 pub mod events;
+pub mod exec_wire;
 pub mod execution_budget;
 mod fence_file;
 pub mod gpu;
@@ -35,11 +39,14 @@ pub mod loop_meter;
 pub mod loop_watchdog;
 pub mod malloc_trim;
 pub mod namespace_keys;
+pub mod port_forward;
 pub mod probe;
 pub mod proposals;
 pub mod readiness;
+pub mod resident_code;
 pub mod restart;
 pub mod reusable_executor;
+pub mod runtime_threads;
 pub mod snapshot_worker;
 pub mod spec_read;
 pub mod summary;
@@ -58,7 +65,9 @@ pub mod task_runtime;
 pub mod testapp;
 pub mod token_sweep;
 pub mod top;
+mod unanswered;
 pub mod volume_maintenance;
+pub mod withheld;
 
 pub use gpu::{GpuDetector, GpuInfo, NvidiaGpuDetector, StubGpuDetector};
 pub use health::{HealthCheckConfig, HealthChecker, HealthCounters, HealthStatus, evaluate_result};
@@ -108,7 +117,8 @@ pub enum BunError {
 
     /// The leader hasn't confirmed a producer release yet: its request is
     /// still in flight, or other nodes haven't confirmed the endpoint's
-    /// withdrawal. Asking again shortly is expected to succeed.
+    /// withdrawal, or this node's runtime inventory didn't answer in time
+    /// (#2710). Asking again shortly is expected to succeed.
     #[error("cannot retire artifacts for {instance_id} yet: {reason}")]
     ProducerReleasePending {
         instance_id: InstanceId,
@@ -159,6 +169,16 @@ pub enum BunError {
     /// The requested app does not exist in the given namespace.
     #[error("app {app_name:?} not found in namespace {namespace:?}")]
     AppNotFound { app_name: String, namespace: String },
+
+    /// This node runs no running instance of the app (or not the one named
+    /// `instance`). It says nothing about other nodes: an exec runs only in
+    /// the answering node's own instances (#2764).
+    #[error("{}", no_running_instance(.app_name, .namespace, .instance.as_deref(), None))]
+    NotRunningHere {
+        app_name: String,
+        namespace: String,
+        instance: Option<String>,
+    },
 
     /// A deployment still owns mutations for the requested workload.
     #[error(
@@ -256,6 +276,27 @@ pub enum BunError {
     /// Self-upgrade is not configured on this node.
     #[error("self-upgrade is not available on this node (no upgrade manager)")]
     UpgradesUnavailable,
+}
+
+/// What a node says when it has no running instance to exec in (#2764):
+/// `no running instance of app "web" in namespace "default" on node
+/// "node-1"`, with the instance after "instance" when one was asked for.
+/// `node` is `None` for a node with no cluster name, which says "this node".
+pub fn no_running_instance(
+    app_name: &str,
+    namespace: &str,
+    instance: Option<&str>,
+    node: Option<&str>,
+) -> String {
+    let instance = instance
+        .map(|instance| format!(" {instance:?}"))
+        .unwrap_or_default();
+    let node = node
+        .map(|node| format!("node {node:?}"))
+        .unwrap_or_else(|| "this node".to_string());
+    format!(
+        "no running instance{instance} of app {app_name:?} in namespace {namespace:?} on {node}"
+    )
 }
 
 crate::error_chain::cause_from!(

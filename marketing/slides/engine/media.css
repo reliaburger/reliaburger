@@ -1,0 +1,30 @@
+/* reliaburger.com/media: the timeline. Colours come from style.css's
+   variables, so the dark theme needs nothing of its own. */
+.media-intro { padding: 40px 0 8px; max-width: 760px; }
+.timeline { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--line); }
+.timeline li { position: relative; padding: 0 0 0 28px; }
+.tl-month h3 { margin: 34px 0 14px; font: 500 .75rem var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--accent); }
+.tl-month:first-child h3 { margin-top: 4px; }
+.tl-talk, .tl-release { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 20px; align-items: baseline; }
+.tl-talk::before, .tl-release::before { content: ""; position: absolute; left: -4px; top: .62em; width: 7px; height: 7px; border-radius: 50%; background: var(--paper); border: 1px solid var(--muted); }
+.tl-talk::before { background: var(--accent); border-color: var(--accent); }
+.timeline time { font: 500 .8125rem var(--mono); color: var(--muted); white-space: nowrap; }
+.tl-talk { margin: 0 0 14px; padding-top: 16px; padding-bottom: 14px; border: 1px solid var(--line); border-left: 3px solid var(--line); margin-left: 28px; padding-left: 20px; padding-right: 20px; transition: border-color .15s, transform .15s; }
+.tl-talk::before { left: -33px; top: 1.6em; }
+.tl-talk:hover { border-left-color: var(--accent); transform: translateX(3px); }
+.tl-talk h4 { margin: 4px 0 4px; font-size: 1.125rem; line-height: 1.3; font-weight: 650; letter-spacing: -.02em; }
+.tl-talk p { margin: 0; color: var(--muted); font-size: .875rem; }
+.tl-talk .filetype { color: var(--accent); }
+.tl-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px !important; }
+.tl-links .pdf-link { color: var(--ink); }
+.tl-links .pdf-link:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.tl-release { margin: 0 0 10px; }
+.tl-release p { margin: 0; color: var(--muted); font-size: .875rem; }
+.tl-release strong { color: var(--ink); font-weight: 600; }
+@media (max-width: 640px) {
+  .tl-talk, .tl-release { grid-template-columns: 1fr; gap: 2px; }
+  .tl-talk { margin-left: 18px; }
+  .tl-talk::before { left: -23px; }
+  .timeline li { padding-left: 18px; }
+  .tl-talk { padding-left: 16px; }
+}

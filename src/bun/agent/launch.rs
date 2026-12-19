@@ -163,8 +163,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             drains: self.drains.clone(),
             operation: Some(operation),
             stop_confirmation_timeout: self.stop_confirmation_timeout,
+            init_wait: self.init_wait,
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
+            budget: self.execution_budget(),
         };
         let worker_task = tokio::spawn(async move {
             worker.run_deploy(config, forward_tx).await;
@@ -673,6 +675,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Some(instance) = self.supervisor.get_instance_mut(instance_id) {
             instance.container_ip = evidence.container_ip;
             instance.state = state;
+            if state == ContainerState::HealthWait {
+                // Its startup window starts now (#634).
+                instance.health_counters.start_startup(Instant::now());
+            }
         }
         self.service_map = candidate;
         self.finish_journalled_networking(&service_id).await
@@ -729,6 +735,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 retry_pending: false,
                 image: spec.image.clone().unwrap_or_default(),
                 oci_spec: None,
+                launch_spec: Some(spec.clone()),
                 identity: None,
                 identity_mount: None,
                 launch_failure: None,
@@ -891,8 +898,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
         for old_id in existing {
             match self.finish_retire_bookkeeping(old_id).await {
-                // The tick finishes either: one waits on the leader, the
-                // other on disk cleanup running off the loop.
+                // The tick finishes either: one waits on the leader or on a
+                // runtime inventory that didn't answer within the turn
+                // (#2710), the other on disk cleanup running off the loop.
+                // Neither is a reason to fail a rollout whose replacements
+                // already serve: a retry would start another fleet.
                 Err(BunError::ProducerReleasePending { .. } | BunError::StillRunning { .. }) => {
                     self.defer_retirement(old_id)
                 }
@@ -954,6 +964,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     retry_pending: false,
                     image: spec.image.clone().unwrap_or_default(),
                     oci_spec: new_specs.remove(new_id),
+                    launch_spec: Some(spec.clone()),
                     identity,
                     identity_mount,
                     launch_failure: None,

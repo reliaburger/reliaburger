@@ -9,11 +9,11 @@ expression: "render_to_string(&app, 80, 25)"
 │ Overview  │ [Workloads] │  Maintenance                                       │
 │←/→ or Tab: switch tabs · ↑/↓: select · Enter: open the app                   │
 │                                                                              │
-│APP     NAMESPACE  INSTANCE  STATE    RESTARTS  IMAGE                         │
-│app-2   default    app-2-0   running         0  registry.example/app-2:v1     │
-│cache   default    cache-0   running         0  registry.example/cache:v2     │
-│web     default    web-0     running         0  registry.example/web:v1       │
-│worker  default    worker-0  running         0  registry.example/worker:v1    │
+│APP     NAMESPACE  INSTANCE  STATE  RESTARTS  IMAGE                           │
+│app-2   default    app-2-0   ready         0  registry.example/app-2:v1       │
+│cache   default    cache-0   ready         0  registry.example/cache:v2       │
+│web     default    web-0     ready         0  registry.example/web:v1         │
+│worker  default    worker-0  ready         0  registry.example/worker:v1      │
 │                                                                              │
 │                                                                              │
 │                                                                              │

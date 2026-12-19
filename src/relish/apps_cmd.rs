@@ -18,7 +18,10 @@ use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::bun::agent::{ClusterInstanceStatus, NodeStatus};
 use crate::bun::diagnostics::DesiredAppEvidence;
-use crate::bun::summary::{AppState, app_state};
+use crate::bun::spec_read::AppSpecView;
+use crate::bun::summary::{
+    AppState, app_state, describe_unknown, unseen_cover_shortfall, unseen_replicas,
+};
 
 /// How long each node gets to answer before it's reported as not answering.
 pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -39,6 +42,8 @@ pub struct AppsArgs {
     pub node: Option<String>,
     /// List every instance of every app.
     pub instances: bool,
+    /// Show `name`'s spec instead of its instances (#2792).
+    pub spec: bool,
 }
 
 /// One app, rolled up from its instances.
@@ -72,6 +77,9 @@ pub struct Instances {
     pub rows: Vec<ClusterInstanceStatus>,
     /// `(node, why)` for each node that didn't.
     pub unanswered: Vec<(String, String)>,
+    /// The members gossip calls suspect or dead, each with since when; what
+    /// is placed there is unknown, not down (#2826).
+    pub unreachable: std::collections::BTreeMap<String, Option<u64>>,
 }
 
 /// Run `relish apps` against the configured endpoint.
@@ -85,6 +93,13 @@ pub async fn run_with_client(
     output: OutputFormat,
     client: &BunClient,
 ) -> Result<(), RelishError> {
+    if args.spec {
+        let name = args.name.as_deref().unwrap_or_default();
+        let namespace = args.namespace.as_deref().unwrap_or("default");
+        let view = client.app_spec(name, namespace).await?;
+        print!("{}", spec_output(&view, output)?);
+        return Ok(());
+    }
     let instances = collect_instances(client).await?;
     for (node, why) in &instances.unanswered {
         eprintln!("warning: node {node} didn't answer ({why}); its instances aren't listed");
@@ -98,11 +113,65 @@ pub async fn run_with_client(
             .into_iter()
             .filter(|app| app_matches(&app.app, &app.namespace, args))
             .collect();
-        return print(&rows, output, || render_instances(&rows, &desired));
+        return print(&rows, output, || {
+            render_instances(&rows, &desired, &instances)
+        });
     }
     let desired = client.desired_apps().await?;
     let rows = filter_apps(rollup(&desired, &instances), args);
     print(&rows, output, || render_apps(&rows, &desired))
+}
+
+/// `relish apps NAME --spec`: the app's spec as the API answers it, with
+/// its secret values left out. A person gets the TOML `relish
+/// apply` reads, under a comment saying what was left out; `-o json` and
+/// `-o yaml` get the answer whole, `redacted` paths included.
+pub fn spec_output(view: &AppSpecView, output: OutputFormat) -> Result<String, RelishError> {
+    match output {
+        OutputFormat::Json => serde_json::to_string_pretty(view)
+            .map(|json| json + "\n")
+            .map_err(RelishError::SerialiseJson),
+        OutputFormat::Yaml => yaml_serde::to_string(view).map_err(RelishError::SerialiseYaml),
+        OutputFormat::Human => Ok(render_spec(view)),
+    }
+}
+
+fn render_spec(view: &AppSpecView) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# {}/{}: the spec the cluster runs",
+        view.namespace, view.app
+    );
+    if let Some(owner) = &view.owner {
+        let _ = writeln!(out, "# owned by the controller token {owner}");
+    }
+    if view.gitops_owned {
+        let _ = writeln!(out, "# owned by GitOps");
+    }
+    if !view.redacted.is_empty() {
+        let _ = writeln!(
+            out,
+            "# {} values read {REDACTED:?}: secret values are left out, and apply \
+             refuses them back (-o json lists each)",
+            view.redacted.len(),
+            REDACTED = crate::redact::REDACTED
+        );
+    }
+    out.push_str(&spec_toml(&view.app, &view.spec));
+    if let Some(declared) = &view.declared {
+        out.push_str("\n# as declared, before policy defaults and image digests\n");
+        out.push_str(&spec_toml(&view.app, declared));
+    }
+    out
+}
+
+/// `spec` under `[app.NAME]`, as a manifest holds it.
+fn spec_toml(app: &str, spec: &crate::config::AppSpec) -> String {
+    let apps = std::collections::BTreeMap::from([(app, spec)]);
+    let root = std::collections::BTreeMap::from([("app", apps)]);
+    toml::to_string_pretty(&root)
+        .unwrap_or_else(|error| format!("# the spec can't be shown as TOML: {error}\n"))
 }
 
 fn print<T: Serialize>(
@@ -180,6 +249,7 @@ pub async fn collect_instances(client: &BunClient) -> Result<Instances, RelishEr
         return Ok(Instances {
             rows: client.cluster_status().await?,
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         });
     }
     let (answered, unanswered) =
@@ -202,7 +272,11 @@ pub async fn collect_instances(client: &BunClient) -> Result<Instances, RelishEr
             &b.instance.id,
         ))
     });
-    Ok(Instances { rows, unanswered })
+    Ok(Instances {
+        rows,
+        unanswered,
+        unreachable: crate::bun::summary::unreachable_nodes(&nodes),
+    })
 }
 
 /// One row per app the council wants, worst first, then by namespace and
@@ -219,22 +293,36 @@ pub fn rollup(desired: &[DesiredAppEvidence], instances: &Instances) -> Vec<AppR
                     row.instance.app_name == app.app && row.instance.namespace == app.namespace
                 })
                 .collect();
-            let running = own
-                .iter()
-                .filter(|row| row.instance.state == "running")
-                .count();
+            let running = own.iter().filter(|row| row.instance.is_ready()).count();
             let running = u32::try_from(running).unwrap_or(u32::MAX);
             let nodes: BTreeSet<&str> = own.iter().map(|row| row.node.as_str()).collect();
+            let unseen = unseen_replicas(&app.placements, &instances.unreachable);
+            let unseen_count = unseen.iter().map(|u| u.replicas).sum();
+            let state = app_state(
+                app.desired_replicas,
+                running,
+                unseen_count,
+                nodes_unanswered,
+                false,
+            );
+            // Replicas on an unreachable node that make up the shortfall
+            // are the reason, ahead of the scheduler's: it can't move them,
+            // but they may still run (#2826). Why it can't is detail (#2867).
+            let reason = if unseen_cover_shortfall(app.desired_replicas, running, &unseen) {
+                Some(describe_unknown(&unseen, app.unschedulable.as_ref()))
+            } else {
+                reason(app, &own)
+            };
             AppRow {
                 namespace: app.namespace.clone(),
                 app: app.app.clone(),
-                state: app_state(app.desired_replicas, running, nodes_unanswered, false),
+                state,
                 desired: app.desired_replicas,
                 running,
                 restarts: own.iter().map(|row| row.instance.restart_count).sum(),
                 nodes: nodes.into_iter().map(str::to_string).collect(),
                 age_seconds: own.iter().filter_map(|row| row.instance.age_seconds).max(),
-                reason: reason(app, &own),
+                reason,
             }
         })
         .collect();
@@ -307,7 +395,7 @@ pub fn filter_instances(
     rows.iter()
         .filter(|row| app_matches(&row.instance.app_name, &row.instance.namespace, args))
         .filter(|row| args.node.as_deref().is_none_or(|node| node == row.node))
-        .filter(|row| !args.unhealthy || row.instance.state != "running")
+        .filter(|row| !args.unhealthy || !row.instance.is_ready())
         .cloned()
         .collect()
 }
@@ -376,10 +464,14 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
 }
 
 /// One row per instance, as `relish apps NAME` and `relish apps
-/// --instances` list them, then why any app isn't fully placed.
+/// --instances` list them, then why any app isn't fully placed. `cluster`
+/// is every instance the nodes listed and which nodes are unreachable: an
+/// app short only by the replicas on an unreachable node is unknown there,
+/// not unschedulable (#2867).
 pub fn render_instances(
     statuses: &[ClusterInstanceStatus],
     desired: &[DesiredAppEvidence],
+    cluster: &Instances,
 ) -> String {
     let mut output = String::new();
     if statuses.is_empty() {
@@ -404,6 +496,21 @@ pub fn render_instances(
                 s.restart_count,
                 age_cell(s.age_seconds)
             );
+            // How long it's been starting or not ready, and why (#634).
+            if let Some(health) = s.health.as_ref().filter(|health| {
+                health.phase != crate::bun::health::HealthPhase::Ready
+                    || health.withdrawals_last_hour > 0
+            }) {
+                let mut note = format!("{:<24} {:<20} {}", "", "", health.describe());
+                if health.withdrawals_last_hour > 0 {
+                    let _ = write!(
+                        note,
+                        " [withdrawn {}x in the last hour]",
+                        health.withdrawals_last_hour
+                    );
+                }
+                let _ = writeln!(output, "{} ({})", note.trim_end(), health.probe);
+            }
             // Each sidecar under its instance, with its own state and
             // restarts (#1315). One the node refused to start again says
             // so, with why, in the last column (#2335).
@@ -438,10 +545,17 @@ pub fn render_instances(
         .iter()
         .filter_map(|app| app.rollout_failed.as_ref().map(|failure| (app, failure)))
         .collect();
-    let short: Vec<_> = desired
-        .iter()
-        .filter_map(|app| app.unschedulable.as_ref().map(|short| (app, short)))
-        .collect();
+    let mut short = Vec::new();
+    let mut unknown = Vec::new();
+    for app in desired {
+        let Some(shortfall) = &app.unschedulable else {
+            continue;
+        };
+        match unknown_on_unreachable(app, cluster) {
+            Some(why) => unknown.push((app, why)),
+            None => short.push((app, shortfall)),
+        }
+    }
     let refused: Vec<_> = statuses
         .iter()
         .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
@@ -450,6 +564,7 @@ pub fn render_instances(
         || !waiting.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
+        || !unknown.is_empty()
         || !refused.is_empty()
     {
         output.push('\n');
@@ -493,12 +608,89 @@ pub fn render_instances(
             app.app, app.namespace
         );
     }
+    // #2867: what it's short of sits on an unreachable node and may still
+    // run there; that the scheduler can't move it is detail.
+    for (app, why) in unknown {
+        let _ = writeln!(
+            output,
+            "{} (namespace {}) is unknown: {why}",
+            app.app, app.namespace
+        );
+    }
     output
+}
+
+/// `app`'s unseen replicas and why the scheduler can't move them, when
+/// they're all it's short of, as [`describe_unknown`] words it.
+fn unknown_on_unreachable(app: &DesiredAppEvidence, cluster: &Instances) -> Option<String> {
+    let unseen = unseen_replicas(&app.placements, &cluster.unreachable);
+    let running = cluster
+        .rows
+        .iter()
+        .filter(|row| {
+            row.instance.app_name == app.app
+                && row.instance.namespace == app.namespace
+                && row.instance.is_ready()
+        })
+        .count();
+    let running = u32::try_from(running).unwrap_or(u32::MAX);
+    unseen_cover_shortfall(app.desired_replicas, running, &unseen)
+        .then(|| describe_unknown(&unseen, app.unschedulable.as_ref()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn leaky_view() -> AppSpecView {
+        let config = crate::config::Config::parse(
+            "[app.payments]\nimage = 'payments:v3'\n\
+             [app.payments.env]\nSTRIPE_SECRET = 'sk_live_planted'\nLOG_LEVEL = 'info'\n",
+        )
+        .unwrap();
+        let (name, spec) = config.app.into_iter().next().unwrap();
+        let id = crate::meat::types::AppId::new(&name, "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.apps.insert(id.clone(), spec);
+        crate::bun::spec_read::app_spec_view(
+            &desired,
+            &id,
+            crate::config::node::SpecRedaction::Secrets,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_spec_for_a_person_is_toml_with_its_secrets_left_out() {
+        let text = spec_output(&leaky_view(), OutputFormat::Human).unwrap();
+        assert!(!text.contains("sk_live_planted"), "{text}");
+        assert!(text.starts_with("# default/payments: the spec the cluster runs\n"));
+        assert!(text.contains("# 1 values read \"[redacted]\""), "{text}");
+        // #2860: plain config is shown.
+        assert!(text.contains("LOG_LEVEL = \"info\""), "{text}");
+        assert!(text.contains("[app.payments]"), "{text}");
+        assert!(text.contains("STRIPE_SECRET = \"[redacted]\""), "{text}");
+        // What it prints is a manifest again.
+        let body: String = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let parsed = crate::config::Config::parse(&body).unwrap();
+        assert_eq!(parsed.app["payments"].image.as_deref(), Some("payments:v3"));
+    }
+
+    #[test]
+    fn a_spec_as_json_is_the_apis_answer_with_the_redacted_paths() {
+        let text = spec_output(&leaky_view(), OutputFormat::Json).unwrap();
+        assert!(!text.contains("sk_live_planted"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["spec"]["env"]["STRIPE_SECRET"], "[redacted]");
+        assert_eq!(
+            value["redacted"],
+            serde_json::json!(["spec.env.STRIPE_SECRET"])
+        );
+    }
 
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
@@ -514,6 +706,7 @@ mod tests {
             unschedulable: None,
             rollout_failed: None,
             volume_homes: Vec::new(),
+            cpu_autoscale: None,
         }
     }
 
@@ -536,6 +729,8 @@ mod tests {
                 data_on_node: false,
                 sidecars: Vec::new(),
                 reason: None,
+                health: None,
+                runtime_state: None,
             },
         }
     }
@@ -549,13 +744,14 @@ mod tests {
         ];
         let instances = Instances {
             rows: vec![
-                instance("node-1", "web", 0, "running"),
-                instance("node-2", "web", 1, "running"),
-                instance("node-3", "web", 2, "running"),
-                instance("node-1", "api", 0, "running"),
+                instance("node-1", "web", 0, "ready"),
+                instance("node-2", "web", 1, "ready"),
+                instance("node-3", "web", 2, "ready"),
+                instance("node-1", "api", 0, "ready"),
                 instance("node-2", "api", 1, "failed"),
             ],
             unanswered: Vec::new(),
+            unreachable: Default::default(),
         };
         (desired, instances)
     }
@@ -588,6 +784,76 @@ mod tests {
         let rows = rollup(&desired, &instances);
         let api = rows.iter().find(|r| r.app == "api").unwrap();
         assert_eq!(api.state, AppState::Unknown);
+    }
+
+    /// #2826: `db` is placed on node-3, which gossip has declared dead, and
+    /// the scheduler can't move it. Its replica may still run there.
+    #[test]
+    fn an_app_on_a_dead_node_is_unknown_and_says_where_it_was() {
+        let (mut desired, mut instances) = cluster();
+        let db = desired.iter_mut().find(|app| app.app == "db").unwrap();
+        db.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
+        db.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        instances.unreachable =
+            std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+        let rows = rollup(&desired, &instances);
+        let db = rows.iter().find(|r| r.app == "db").unwrap();
+        assert_eq!(db.state, AppState::Unknown);
+        assert_eq!(
+            db.reason.as_deref(),
+            Some(
+                "1 replica on node-3, state unknown since 2027-01-15T08:00:00Z (node unreachable); \
+                 can't move it elsewhere: no ready node has its required labels"
+            )
+        );
+    }
+
+    /// #2867: `relish apps db` agrees with the table: `db` is unknown on
+    /// node-3, not unschedulable, and why the scheduler can't move it is
+    /// the detail. An app short beyond what node-3 holds still says
+    /// unschedulable.
+    #[test]
+    fn apps_name_calls_an_app_on_an_unreachable_node_unknown() {
+        let (mut desired, mut instances) = cluster();
+        let pinned = |app: &mut DesiredAppEvidence, wanted: u32| {
+            app.desired_replicas = wanted;
+            app.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
+            app.unschedulable = Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            });
+        };
+        pinned(&mut desired[2], 1);
+        let mut short = evidence("ledger", 2);
+        pinned(&mut short, 2);
+        desired.push(short);
+        instances.unreachable =
+            std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
+        let output = render_instances(&[], &desired, &instances);
+        assert!(
+            output.contains(
+                "db (namespace prod) is unknown: 1 replica on node-3, state unknown since \
+                 2027-01-15T08:00:00Z (node unreachable); can't move it elsewhere: no ready \
+                 node has its required labels\n"
+            ),
+            "{output}"
+        );
+        assert!(
+            !output.contains("db (namespace prod) is unschedulable"),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "ledger (namespace prod) is unschedulable: placed 0 of 2 replicas: no ready \
+                 node has its required labels"
+            ),
+            "{output}"
+        );
     }
 
     #[test]
@@ -633,13 +899,13 @@ mod tests {
             restart_count,
             refused: None,
         };
-        let mut web = instance("node-1", "web", 0, "running");
+        let mut web = instance("node-1", "web", 0, "ready");
         web.instance.sidecars = vec![
             sidecar("proxy", SidecarState::Running, 0),
             sidecar("logs", SidecarState::Backoff, 3),
         ];
-        let rows = vec![web, instance("node-2", "api", 1, "running")];
-        insta::assert_snapshot!(render_instances(&rows, &[]));
+        let rows = vec![web, instance("node-2", "api", 1, "ready")];
+        insta::assert_snapshot!(render_instances(&rows, &[], &Instances::default()));
 
         // #2336: sidecars beside an app still starting say so, while one
         // the node refused (#2335) still says `refused` and why.
@@ -647,7 +913,7 @@ mod tests {
         let mut refused = sidecar("logs", SidecarState::Stopped, 4);
         refused.refused = Some("host path /srv/logs is no longer allowed".into());
         starting.instance.sidecars = vec![sidecar("proxy", SidecarState::Starting, 2), refused];
-        let text = render_instances(std::slice::from_ref(&starting), &[]);
+        let text = render_instances(std::slice::from_ref(&starting), &[], &Instances::default());
         let row = |name: &str| {
             text.lines()
                 .find(|line| line.contains(&format!("+ {name}")))
@@ -694,7 +960,7 @@ mod tests {
     #[test]
     fn a_refused_sidecar_is_listed_with_its_reason() {
         use crate::bun::agent::{SidecarState, SidecarStatus};
-        let mut web = instance("node-1", "web", 0, "running");
+        let mut web = instance("node-1", "web", 0, "ready");
         web.instance.sidecars = vec![SidecarStatus {
             name: "proxy".into(),
             id: "prod__web-0__sidecar-proxy".into(),
@@ -703,7 +969,7 @@ mod tests {
             refused: Some("restart of sidecar prod__web-0__sidecar-proxy refused".into()),
         }];
         let rows = vec![web];
-        let table = render_instances(&rows, &[]);
+        let table = render_instances(&rows, &[], &Instances::default());
         let line = table
             .lines()
             .find(|line| line.contains("+ proxy"))
@@ -730,12 +996,47 @@ mod tests {
         };
         let rows = filter_instances(&instances.rows, &args);
         assert_eq!(rows.len(), 2);
-        insta::assert_snapshot!(render_instances(&rows, &[]));
+        insta::assert_snapshot!(render_instances(&rows, &[], &Instances::default()));
         let unhealthy = AppsArgs {
             unhealthy: true,
             ..args
         };
         assert_eq!(filter_instances(&instances.rows, &unhealthy).len(), 1);
+    }
+
+    /// #634: the instance view names the three health phases, and says
+    /// how long a starting or not-ready instance has been there, and why.
+    #[test]
+    fn instances_show_starting_ready_and_not_ready() {
+        use crate::bun::health::{HealthPhase, InstanceHealth};
+        let health = |phase, for_seconds, limit_seconds, last_failure: Option<&str>, flips| {
+            Some(InstanceHealth {
+                phase,
+                for_seconds,
+                limit_seconds,
+                probe: "exec pg_isready -q".to_string(),
+                last_failure: last_failure.map(str::to_string),
+                withdrawals_last_hour: flips,
+            })
+        };
+        let mut starting = instance("node-1", "db", 0, "starting");
+        starting.instance.health = health(HealthPhase::Starting, Some(130), Some(600), None, 0);
+        let mut ready = instance("node-1", "db", 1, "ready");
+        ready.instance.health = health(HealthPhase::Ready, None, None, None, 0);
+        let mut not_ready = instance("node-2", "db", 2, "unhealthy");
+        not_ready.instance.health = health(
+            HealthPhase::NotReady,
+            Some(40),
+            Some(60),
+            Some("exited 2"),
+            5,
+        );
+        let plain = instance("node-2", "web", 0, "ready");
+        insta::assert_snapshot!(render_instances(
+            &[starting, ready, not_ready, plain],
+            &[],
+            &Instances::default()
+        ));
     }
 
     #[test]
@@ -771,7 +1072,7 @@ mod tests {
             }),
             ..evidence("greedy", 2)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), blocked]);
+        let output = render_instances(&[], &[evidence("fine", 1), blocked], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
@@ -810,7 +1111,11 @@ mod tests {
             }),
             ..evidence("web", 3)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), failed.clone()]);
+        let output = render_instances(
+            &[],
+            &[evidence("fine", 1), failed.clone()],
+            &Instances::default(),
+        );
         assert_eq!(
             output,
             "no instances\n\n\
@@ -831,7 +1136,7 @@ mod tests {
             volume_home_away: Some("node-2".to_string()),
             ..evidence("db", 1)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), waiting]);
+        let output = render_instances(&[], &[evidence("fine", 1), waiting], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
@@ -852,7 +1157,7 @@ mod tests {
             }),
             ..evidence("web", 3)
         };
-        let output = render_instances(&[], &[evidence("fine", 1), short]);
+        let output = render_instances(&[], &[evidence("fine", 1), short], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
@@ -869,7 +1174,7 @@ mod tests {
         row.instance.id = "default__ghost-0".to_string();
         row.instance.namespace = "default".to_string();
         row.instance.reason = Some("binary not found: /opt/ghost/server".to_string());
-        let output = render_instances(std::slice::from_ref(&row), &[]);
+        let output = render_instances(std::slice::from_ref(&row), &[], &Instances::default());
         assert!(
             output.ends_with(
                 "\ndefault__ghost-0 (ghost, namespace default) failed on node-1: \
@@ -884,6 +1189,7 @@ mod tests {
             &Instances {
                 rows: vec![row],
                 unanswered: Vec::new(),
+                unreachable: Default::default(),
             },
         );
         assert_eq!(

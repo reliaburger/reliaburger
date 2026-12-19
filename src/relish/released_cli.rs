@@ -159,7 +159,11 @@ impl ReleasedCli {
                     Some((flag, value)) => (flag, Some(value.to_string())),
                     None => (word.as_str(), None),
                 };
-                let option = self.option(&path, flag)?;
+                let option = match self.option(&path, flag) {
+                    Ok(option) => option,
+                    Err(_) if inline.is_none() => self.short_flag_group(&path, flag)?,
+                    Err(rejection) => return Err(rejection),
+                };
                 if !option.takes_value {
                     continue;
                 }
@@ -197,6 +201,33 @@ impl ReleasedCli {
                 command: path.to_string(),
                 option: flag.to_string(),
             })
+    }
+
+    /// `-it` is `-i -t`: clap lets short flags share one dash. Each letter
+    /// must be an option of its own, and only the last may take a value,
+    /// which is then the next word. Returns the last letter's option.
+    fn short_flag_group(&self, path: &str, group: &str) -> Result<&ReleasedOption, Rejection> {
+        let unknown = || Rejection::UnknownOption {
+            version: self.version.clone(),
+            command: path.to_string(),
+            option: group.to_string(),
+        };
+        let letters = group
+            .strip_prefix('-')
+            .filter(|letters| !letters.starts_with('-') && letters.chars().count() > 1);
+        let Some(letters) = letters else {
+            return Err(unknown());
+        };
+        let count = letters.chars().count();
+        let mut last = None;
+        for (position, letter) in letters.chars().enumerate() {
+            let option = self.option(path, &format!("-{letter}"))?;
+            if option.takes_value && position + 1 < count {
+                return Err(unknown());
+            }
+            last = Some(option);
+        }
+        last.ok_or_else(unknown)
     }
 
     fn check_value(
@@ -309,6 +340,7 @@ command\trelish help
 command\trelish manual
 command\trelish manual examples
 command\trelish batch
+command\trelish exec
 argument\trelish apply\t[PATH_OR_URL]
 argument\trelish batch\t<PATH>
 argument\trelish fault delay\t<TARGET>
@@ -320,6 +352,11 @@ option\trelish apply\t-f,--file\t<PATH_OR_URL>\t
 option\trelish apply\t--dry-run\t\t
 option\trelish bench\t--quick\t\t
 option\trelish fault delay\t--duration\t<DURATION>\t
+option\trelish exec\t-i,--interactive\t\t
+option\trelish exec\t-t,--tty\t\t
+option\trelish exec\t-n,--namespace\t<NAMESPACE>\t
+argument\trelish exec\t<APP>
+argument\trelish exec\t<COMMAND>...
 ";
 
     fn released() -> ReleasedCli {
@@ -348,6 +385,29 @@ option\trelish fault delay\t--duration\t<DURATION>\t
         ] {
             assert_eq!(cli.check(line), Ok(()), "{line}");
         }
+    }
+
+    #[test]
+    fn short_flags_written_together_are_each_checked() {
+        let cli = released();
+        assert_eq!(cli.check("relish exec -it web -- sh"), Ok(()));
+        assert_eq!(cli.check("relish exec -tin shop web -- sh"), Ok(()));
+        assert_eq!(
+            cli.check("relish exec -ix web -- sh"),
+            Err(Rejection::UnknownOption {
+                version: "v0.1.6".to_string(),
+                command: "relish exec".to_string(),
+                option: "-x".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_short_flag_that_takes_a_value_only_ends_a_group() {
+        assert!(matches!(
+            released().check("relish exec -ni shop web -- sh"),
+            Err(Rejection::UnknownOption { .. })
+        ));
     }
 
     #[test]

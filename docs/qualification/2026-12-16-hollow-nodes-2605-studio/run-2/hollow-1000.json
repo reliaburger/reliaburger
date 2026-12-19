@@ -1,0 +1,485 @@
+{
+  "plan": {
+    "hollow_nodes": 1000,
+    "council_members": 3,
+    "start_parallelism": 25,
+    "report_interval_secs": 5,
+    "steady_secs": 60,
+    "churn_fraction": 0.1
+  },
+  "host": "Apple M5 Max, 18 logical CPUs",
+  "started_at_unix": 1797388052,
+  "start_all_ms": 30569,
+  "gossip_converged_ms": 39355,
+  "council_sees_all_ms": 278,
+  "nodes_seeing_everyone": 1000,
+  "peers_seen_min": 1002,
+  "peers_seen_median": 1002,
+  "council_voters": 3,
+  "hollow_voters": 0,
+  "replicas": 1000,
+  "apply_ms": 22,
+  "first_replica_ms": 2046,
+  "all_replicas_ms": 10650,
+  "small_applies": {
+    "count": 20,
+    "errors": 0,
+    "p50": 14.963,
+    "p90": 20.54,
+    "p99": 34.904,
+    "max": 34.904
+  },
+  "raft_commit": [
+    {
+      "phase": "council-alone",
+      "latency": {
+        "count": 9,
+        "errors": 0,
+        "p50": 17.234,
+        "p90": 24.42,
+        "p99": 24.42,
+        "max": 24.42
+      }
+    },
+    {
+      "phase": "join",
+      "latency": {
+        "count": 70,
+        "errors": 0,
+        "p50": 17.879,
+        "p90": 26.15,
+        "p99": 34.846,
+        "max": 34.846
+      }
+    },
+    {
+      "phase": "deploy",
+      "latency": {
+        "count": 13,
+        "errors": 0,
+        "p50": 33.513,
+        "p90": 40.714,
+        "p99": 55.342,
+        "max": 55.342
+      }
+    },
+    {
+      "phase": "steady",
+      "latency": {
+        "count": 59,
+        "errors": 0,
+        "p50": 16.039,
+        "p90": 20.829,
+        "p99": 50.236,
+        "max": 50.236
+      }
+    },
+    {
+      "phase": "churn",
+      "latency": {
+        "count": 16,
+        "errors": 0,
+        "p50": 15.832,
+        "p90": 27.913,
+        "p99": 38.226,
+        "max": 38.226
+      }
+    }
+  ],
+  "fleet_runtime_lag": [
+    {
+      "phase": "council-alone",
+      "probes": 192,
+      "late_ms_total": 367.9792060000001,
+      "late_ms_max": 2.7906250000000004
+    },
+    {
+      "phase": "join",
+      "probes": 1367,
+      "late_ms_total": 1868.8237159999985,
+      "late_ms_max": 58.39725
+    },
+    {
+      "phase": "deploy",
+      "probes": 261,
+      "late_ms_total": 285.40391699999986,
+      "late_ms_max": 2.122875
+    },
+    {
+      "phase": "steady",
+      "probes": 1174,
+      "late_ms_total": 1309.3111330000008,
+      "late_ms_max": 2.272792
+    },
+    {
+      "phase": "churn",
+      "probes": 323,
+      "late_ms_total": 555.6559980000004,
+      "late_ms_max": 41.677959
+    }
+  ],
+  "join_timeline": [
+    {
+      "at_ms": 0,
+      "converged": 0,
+      "alive_min": 0,
+      "known_min": 0,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 5047,
+      "converged": 66,
+      "alive_min": 151,
+      "known_min": 151,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 10079,
+      "converged": 290,
+      "alive_min": 916,
+      "known_min": 916,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 15112,
+      "converged": 654,
+      "alive_min": 990,
+      "known_min": 990,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 20143,
+      "converged": 846,
+      "alive_min": 995,
+      "known_min": 995,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 25175,
+      "converged": 938,
+      "alive_min": 996,
+      "known_min": 996,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 30212,
+      "converged": 984,
+      "alive_min": 996,
+      "known_min": 996,
+      "holding_down": 0
+    },
+    {
+      "at_ms": 35021,
+      "converged": 997,
+      "alive_min": 1001,
+      "known_min": 1001,
+      "holding_down": 0
+    }
+  ],
+  "gossip_activity": [
+    {
+      "phase": "join",
+      "seconds": 39.620726125,
+      "membership_publishes_per_node_s": 3.2679360694074107,
+      "directory_publishes_per_node_s": 3.117812621865471,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "deploy",
+      "seconds": 13.354454333,
+      "membership_publishes_per_node_s": 2.879338911286088,
+      "directory_publishes_per_node_s": 2.8791142671392596,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "steady",
+      "seconds": 60.00170625,
+      "membership_publishes_per_node_s": 2.541494392919868,
+      "directory_publishes_per_node_s": 2.5415443914980336,
+      "suspicions_per_s": 0.0
+    },
+    {
+      "phase": "churn",
+      "seconds": 16.702188709,
+      "membership_publishes_per_node_s": 0.3407337864009042,
+      "directory_publishes_per_node_s": 0.0,
+      "suspicions_per_s": 30.77440980672373
+    }
+  ],
+  "resources": [
+    {
+      "phase": "council-alone",
+      "seconds": 9.115701083,
+      "council_cpu_percent": 0.8776066620832177,
+      "council_rss_mb_max": 48.09375,
+      "fleet_cpu_percent": 0.3291024982812066,
+      "fleet_rss_mb_max": 17.03125,
+      "load_average_max": 3.37
+    },
+    {
+      "phase": "join",
+      "seconds": 69.90986275,
+      "council_cpu_percent": 33.42875966381438,
+      "council_rss_mb_max": 1227.875,
+      "fleet_cpu_percent": 177.25682060504403,
+      "fleet_rss_mb_max": 5980.796875,
+      "load_average_max": 5.46
+    },
+    {
+      "phase": "deploy",
+      "seconds": 12.293953209,
+      "council_cpu_percent": 47.50302771385796,
+      "council_rss_mb_max": 1240.59375,
+      "fleet_cpu_percent": 261.02263002357915,
+      "fleet_rss_mb_max": 6496.0625,
+      "load_average_max": 5.63
+    },
+    {
+      "phase": "steady",
+      "seconds": 58.863041875,
+      "council_cpu_percent": 48.24759151983598,
+      "council_rss_mb_max": 1247.078125,
+      "fleet_cpu_percent": 235.7166663161,
+      "fleet_rss_mb_max": 8025.34375,
+      "load_average_max": 6.32
+    },
+    {
+      "phase": "churn",
+      "seconds": 15.258433625,
+      "council_cpu_percent": 48.62884475797562,
+      "council_rss_mb_max": 1249.90625,
+      "fleet_cpu_percent": 282.8599649264459,
+      "fleet_rss_mb_max": 8478.328125,
+      "load_average_max": 5.52
+    }
+  ],
+  "churn": {
+    "stopped_nodes": 100,
+    "replicas_lost": 104,
+    "detected_ms": 12226,
+    "rescheduled_ms": 13738,
+    "rejoined_ms": 2504,
+    "detection": {
+      "stop_ms": 634,
+      "observers": 900,
+      "fleet_first_down": {
+        "count": 100,
+        "errors": 0,
+        "p50": 1172.8329589999998,
+        "p90": 2214.7285,
+        "p99": 3259.329417,
+        "max": 5865.141542
+      },
+      "fleet_first_dead": {
+        "count": 100,
+        "errors": 0,
+        "p50": 6383.945292,
+        "p90": 7425.970834,
+        "p99": 8471.007709,
+        "max": 11083.397500000001
+      },
+      "fleet_half_down": {
+        "count": 100,
+        "errors": 0,
+        "p50": 3259.329417,
+        "p90": 4302.399584,
+        "p99": 5344.79825,
+        "max": 12128.473625
+      },
+      "fleet_all_down": {
+        "count": 100,
+        "errors": 0,
+        "p50": 7949.906167,
+        "p90": 9514.914667,
+        "p99": 11083.397500000001,
+        "max": 13172.897167000001
+      },
+      "council_not_alive": {
+        "count": 100,
+        "errors": 0,
+        "p50": 3158.605875,
+        "p90": 5173.705833999999,
+        "p99": 5676.795999999999,
+        "max": 12226.307459
+      },
+      "council_dead": {
+        "count": 100,
+        "errors": 0,
+        "p50": 8195.993166999999,
+        "p90": 8700.494292,
+        "p99": 9707.701625,
+        "max": 12226.307459
+      },
+      "timeline": [
+        {
+          "at_ms": 0,
+          "fleet_some_down": 0,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 0,
+          "fleet_all_down": 0,
+          "council_not_alive": 0,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 1000,
+          "fleet_some_down": 10,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 0,
+          "fleet_all_down": 0,
+          "council_not_alive": 0,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 2000,
+          "fleet_some_down": 84,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 0,
+          "fleet_all_down": 0,
+          "council_not_alive": 7,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 3000,
+          "fleet_some_down": 97,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 30,
+          "fleet_all_down": 0,
+          "council_not_alive": 39,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 4000,
+          "fleet_some_down": 99,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 79,
+          "fleet_all_down": 0,
+          "council_not_alive": 75,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 5000,
+          "fleet_some_down": 99,
+          "fleet_some_dead": 0,
+          "fleet_half_down": 96,
+          "fleet_all_down": 0,
+          "council_not_alive": 89,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 6000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 24,
+          "fleet_half_down": 99,
+          "fleet_all_down": 0,
+          "council_not_alive": 99,
+          "council_dead": 0
+        },
+        {
+          "at_ms": 7000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 84,
+          "fleet_half_down": 99,
+          "fleet_all_down": 18,
+          "council_not_alive": 99,
+          "council_dead": 12
+        },
+        {
+          "at_ms": 8000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 97,
+          "fleet_half_down": 99,
+          "fleet_all_down": 59,
+          "council_not_alive": 99,
+          "council_dead": 49
+        },
+        {
+          "at_ms": 9000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 99,
+          "fleet_half_down": 99,
+          "fleet_all_down": 88,
+          "council_not_alive": 99,
+          "council_dead": 91
+        },
+        {
+          "at_ms": 10000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 99,
+          "fleet_half_down": 99,
+          "fleet_all_down": 94,
+          "council_not_alive": 99,
+          "council_dead": 99
+        },
+        {
+          "at_ms": 11000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 99,
+          "fleet_half_down": 99,
+          "fleet_all_down": 98,
+          "council_not_alive": 99,
+          "council_dead": 99
+        },
+        {
+          "at_ms": 12000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 99,
+          "fleet_all_down": 99,
+          "council_not_alive": 99,
+          "council_dead": 99
+        },
+        {
+          "at_ms": 13000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 100,
+          "fleet_all_down": 99,
+          "council_not_alive": 100,
+          "council_dead": 100
+        },
+        {
+          "at_ms": 14000,
+          "fleet_some_down": 100,
+          "fleet_some_dead": 100,
+          "fleet_half_down": 100,
+          "fleet_all_down": 100,
+          "council_not_alive": 100,
+          "council_dead": 100
+        }
+      ],
+      "rumour_queue": {
+        "seconds": 11.592065417,
+        "nodes": 900,
+        "datagrams_per_node_s": 4.6329582885889575,
+        "updates_per_datagram": 28.100196544946726,
+        "full_share": 1.0,
+        "mean_queue_depth": 1111.0362884038482,
+        "down": {
+          "queued": 89719,
+          "first_sends": 89593,
+          "first_send_wait_ms_mean": 109.54009799872757,
+          "first_send_wait_ms_max": 1000,
+          "waited_over_1s": 6,
+          "waited_over_5s": 0,
+          "sends": 653504,
+          "spent": 0,
+          "superseded": 0,
+          "in_flight_at_end": 89719
+        },
+        "suspect": {
+          "queued": 89196,
+          "first_sends": 89065,
+          "first_send_wait_ms_mean": 140.64555100207713,
+          "first_send_wait_ms_max": 501,
+          "waited_over_1s": 0,
+          "waited_over_5s": 0,
+          "sends": 664228,
+          "spent": 0,
+          "superseded": 5001,
+          "in_flight_at_end": 84214
+        }
+      }
+    }
+  },
+  "stopped": null
+}

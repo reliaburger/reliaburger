@@ -41,8 +41,15 @@ pattern with `$` rather than `^`.
 
 `-f` follows every replica on every node and prefixes each line with its node
 and instance, like `[rb-4f2a9c1e07b3-2 default__web-0] GET /healthz 200`. It
-picks up replicas scheduled onto new nodes as they appear. If a node goes
-away mid-stream, you get a `warning:` on stderr and the rest keep streaming.
+picks up replicas scheduled onto new nodes as they appear. A node gossip
+marks suspect is still followed, since it usually still answers. If a node
+goes away mid-stream, you get one `warning:` on stderr naming what gossip
+says about it, like `warning: node rb-4f2a9c1e07b3-2: gossip marks it dead;
+no longer following its logs`, and the rest keep streaming. When it comes
+back, its new lines join the stream again. A node the app is placed on that
+is already down when you start gets the same warning, ending `not following
+its logs`. If a suspect node's stream fails, the warning says
+`(gossip marks it suspect)` after its name, once, while it stays suspect.
 
 Without `-f`, lines from one instance print bare. Once the tail spans more
 than one instance, each line starts with `[default__web-0]`, and an instance
@@ -51,12 +58,17 @@ that moved nodes keeps its name, so its two runs show as
 wrote them. Lines from different runs are interleaved by their nodes' clocks,
 so near-simultaneous lines from two runs can appear in either order.
 
-A node that contributes nothing gets a `warning:` line on stderr naming it and
-the reason, and you still get every other node's lines:
+The query asks every node gossip calls alive or suspect. A suspect node
+usually still answers, so its lines are in the answer; if it doesn't answer
+within 10 seconds, the rest still come back. A node that contributes nothing
+gets a `warning:` line on stderr naming it and the reason, and you still get
+every other node's lines. A suspect node's warning says so, like
+`warning: no logs from node rb-4f2a9c1e07b3-2 (gossip marks it suspect): timed out after 10s`.
 
 | Warning ends with | What to look at |
 |---|---|
-| `not in the membership table` | the app is placed there but gossip doesn't see the node; `relish nodes` |
+| `gossip marks it dead` or `gossip marks it left` | the app is placed there but the node is down, so it wasn't asked; `relish nodes` |
+| `not in the membership table` | the app is placed there but gossip has never heard of the node; `relish nodes` |
 | `timed out after 10s` | the node is up but slow or stuck; its journal, `relish wtf` |
 | `request failed (connect or TLS): …` | network, firewall or certificates between the nodes |
 | `answered HTTP 403: …` (or another status) | the node refused or failed; the body says why |
@@ -88,6 +100,23 @@ from the agent's own capture (an app the log store hasn't seen yet) has only
 its `text`; the other fields are `null` rather than guessed. `-o yaml` prints
 the same records as one list. `-f` doesn't take `-o json` yet: a followed
 line doesn't say when, or on which stream, it was written.
+
+`relish logs` keeps IP addresses as they are. `relish agent logs`, and the
+agent's `timeline`, `context` and `diagnose`, replace them after the secrets
+(#2810). An address of one of the cluster's own nodes becomes that node's
+name, which the answer already carries in its `node` fields, so `calling
+prices on 10.0.0.3:8080 timed out` reads `calling prices on node-3:8080 timed
+out`. Any other address becomes an alias, `ipv4-1` or `ipv6-1`, the same on
+every line of that answer, so lines stay comparable; the next call numbers
+them again. Loopback and unspecified addresses (`127.0.0.1`, `::`) stay.
+Each answer counts what it replaced, by rule, in `redactions`
+(`data.summary.redactions` for `logs`), with the rule names `relish agent
+report` uses:
+
+```json
+{"redactions": {"reliaburger_token": 1, "ipv4_address": 3,
+  "ipv6_address": 1, "node_address": 1}}
+```
 
 Retention and export are node config:
 
@@ -172,9 +201,16 @@ from them, but a crash or a power cut loses up to the last ten minutes. The
 council's cluster summaries are saved the same way.
 The TUI and the web dashboard (Brioche) chart live CPU and memory. The CLI
 `relish top` is a one-shot table of every workload on every node: node, app,
-namespace, state, PID, restarts, and the latest CPU and memory sample each
-node's collector took (`process_cpu_percent`, `process_memory_bytes`). A `-`
-means no sample yet. Array tasks run outside the app supervisor, so they get
+namespace, state, PID, restarts, the latest CPU and memory sample each
+node's collector took (`process_cpu_percent`, `process_memory_bytes`), and
+`THROTTLED`, the share of the instance's CPU periods that ran out of its CPU
+limit between the last two samples. For an app that exports a latency
+histogram, `REQ/S`, `P50` and `P99` are different: not one sample but the
+instance's request rate and latency over the last two minutes (three
+scrapes, when `[metrics] app_scrape_interval_secs` is over 40), all from
+that histogram, so the rate is the traffic the percentiles describe (see
+[Latency against load](#latency-against-load)). A `-` means no sample yet,
+or no latency histogram. Array tasks run outside the app supervisor, so they get
 one row per job definition and profile on each node instead: the PID column
 shows how many tasks run there (`tasks:27`), and CPU and memory come from the
 tasks' cgroups on Linux (`job_cpu_percent`, `job_memory_bytes`). A node that
@@ -183,6 +219,79 @@ doesn't answer becomes a `warning:` line rather than an error:
 ```sh
 relish top                       # every node's workloads, with CPU and memory
 ```
+
+### CPU throttling
+
+An app with a CPU limit gets that much CPU in every 100 ms period. Once it has
+used it, the kernel stops the app's threads until the next period starts, so
+an app held at its limit gets slower without its CPU chart ever passing the
+limit. On Linux, each node records this for every instance from its cgroup's
+`cpu.stat`, on the same 10-second cadence as CPU and memory, as three
+counters labelled `app`, `namespace`, `instance`, `node` and `pid`:
+
+| Metric | From `cpu.stat` | Meaning |
+|--------|-----------------|---------|
+| `process_cpu_periods_total` | `nr_periods` | periods in which the instance had work to run |
+| `process_cpu_throttled_periods_total` | `nr_throttled` | periods in which it ran out of CPU quota |
+| `process_cpu_throttled_seconds_total` | `throttled_usec` | time its threads spent throttled, in seconds summed over CPUs |
+
+The ratios aren't stored; they're worked out from the counters when you read
+them, over whatever window you ask for:
+
+- **Throttled periods**: the increase in throttled periods over the increase
+  in periods. `relish top` shows it in `THROTTLED`, `relish metrics` lists it
+  as `process_cpu_throttled_percent`, and the app's page in the dashboard
+  charts it as "CPU Throttled", one line per instance.
+- **Throttled time**: the rate of `process_cpu_throttled_seconds_total`, in
+  seconds throttled per second, which `relish metrics` shows as a counter.
+
+```sh
+relish metrics web --name process_cpu_throttled_percent --since 1h
+```
+
+An instance with no CPU limit runs no throttled periods, so it reads 0%. An
+instance without a cgroup (the process runtime, or a node that isn't Linux)
+has no throttling series at all, and shows `-`. cgroup v1 isn't supported.
+
+`relish wtf` reads the same counters from stored history, minute by minute,
+and judges each app the way kubernetes-mixin's widely used
+[`CPUThrottlingHigh`](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/alerts/resource_alerts.libsonnet)
+alert does. An app throttled in 25% or more of its periods over the last 5
+minutes, and at every minute for the last 15, is a `cpu-throttling` warning:
+
+```text
+web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m
+```
+
+The details name each instance, its node and its own share over the last 5
+minutes. Why these numbers:
+
+- **25%** is `CPUThrottlingHigh`'s default
+  ([config.libsonnet](https://github.com/kubernetes-monitoring/kubernetes-mixin/blob/master/config.libsonnet)).
+  Past it, a request that lands in a throttled period waits for the next one,
+  up to 100 ms, often enough to show in the tail latency.
+- **5 minutes** is the rate the alert judges. A single slow request doesn't
+  move it, and once the throttling stops, the finding clears within those 5
+  minutes.
+- **15 minutes** is the alert's `for`. A burst, or a spike an autoscaler
+  answers in a minute or two, never holds that long. Throttling that's
+  simply how the app runs does.
+- **Never critical.** An app can be healthy while it's throttled, and the
+  [runbook](https://runbooks.prometheus-operator.dev/runbooks/kubernetes/cputhrottlinghigh/)
+  calls the alert informative. When throttling does hurt, the failing health
+  checks, missing backends or alerts are critical findings of their own.
+
+While a CPU autoscaler (`[autoscale] metric = "cpu"`) on the app is below its
+`max`, adding replicas is the answer, and the autoscaler is already giving
+it. `wtf` reports nothing then. Its `cpu-throttling` OK row says "web
+throttled 100% of periods while its CPU autoscaler has room (1 of 3
+replicas)". At its `max`, it's a warning again, and the details say the
+autoscaler can't add more.
+
+A rate window with fewer than 100 periods (10 seconds of running) isn't
+judged. If every instance throttles, raise the CPU limit; if the load grew,
+add replicas. `relish metrics web --name process_cpu_throttled_percent`
+shows when.
 
 Each node also sends the council a one-minute summary of every series it
 has, which is what `/v1/metrics/cluster` sums. A node with many series sends
@@ -261,23 +370,85 @@ whichever node you talk to:
 relish metrics web                           # every metric, one number each
 relish metrics web --name http_requests_total   # per instance, with a trend
 relish metrics web --name http_request_duration_seconds --since 1h
+relish metrics web --name http_request_duration_seconds --quantile 0.999
+relish metrics web --by-load                 # latency by request rate
 ```
 
 ```text
 METRIC                         TYPE       SERIES  INSTANCES  VALUE
-http_request_duration_seconds  histogram       2          2  mean 11.9ms
+http_request_duration_seconds  histogram       2          2  mean 11.9ms  p50 52.5ms  p95 99.8ms  p99 500.0ms  at 8.40/s
 http_requests_total            counter         4          2  8.40/s
 up                             gauge           2          2  2
 ```
 
 A counter (`_total`) shows its per-second rate, a histogram its mean
-observation, anything else its latest value, each added up across instances.
-With `--name` you get one line per instance, a rate for counters and a
-sparkline; a histogram named by its base shows mean latency per instance.
+observation, its p50, p95 and p99 and the rate it observed at (for a latency
+histogram, the request rate), anything else its latest value, each added up
+across instances. With `--name` you get one line per instance, a
+rate for counters and a sparkline; a histogram named by its base shows mean
+latency and the percentiles per instance, over the whole `--since` window,
+with a sparkline of the mean. `--quantile` picks other percentiles, from 0 to
+1 (repeat it for several); they replace the default three.
+
+The percentiles come from the histogram's buckets, worked out the way
+Prometheus's
+[`histogram_quantile`](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+does: find the bucket the percentile falls in and assume its observations
+are spread evenly across it. So a percentile is only as precise as the
+buckets around it. One that falls above the highest finite bucket shows that
+bucket's bound: a p99 of `500.0ms` with a top bucket of `le="0.5"` means "more
+than 500 ms". A window with no observations, and a summary (which has no
+buckets), show `-`. A counter that went down counts as a restart, as with
+rates. Mean latency alone hides the tail: an app answering 99 requests in
+1 ms and one in 2 s has a mean of 21 ms and a p99 near 2 s.
 `up` is 1 while an instance's last scrape worked and 0 when it failed. The
-app's page in the web dashboard charts the same data, one line per instance.
+app's page in the web dashboard charts the same data, one line per instance,
+and adds a p99 latency chart when the latency histogram has buckets. The
+chart endpoint draws any percentile:
+`/v1/metrics/app/{app}/{namespace}/chart?name=X&kind=quantile&q=0.99` gives
+`X`'s p99 per instance for each scrape interval.
 Axes and legends pick a readable unit (`12 MiB`, `300 µs`, `1.5k req/s`),
 and the legend shows each line's newest value until you hover over a point.
+The requests chart sits beside the p99 chart, over the same fifteen minutes,
+so a p99 that climbs with the traffic reads straight across. An app with no
+request counter gets its rate from the latency histogram's `_count`.
+
+#### Latency against load
+
+"Slow at peak" asks a question about two series at once: at what request
+rate does p99 take off? `--by-load` answers it in one table. It cuts the
+window into whole minutes, groups them into five request-rate bands of equal
+width from the quietest minute to the busiest, and shows each band's p50 and
+p99:
+
+```sh
+relish metrics web --by-load --since 1h
+```
+
+```text
+default/web http_request_duration_seconds by request rate (last 1h, 59 whole minutes)
+REQ/S        MINUTES   REQUESTS        P50        P99
+5.00-12.00        22      11400     12.5ms     24.8ms
+12.00-19.00       14      12600     12.5ms     24.8ms
+19.00-26.00       12      16200     13.1ms     48.2ms
+26.00-33.00        0          0          -          -
+33.00-40.00       11      26400    550.0ms    991.0ms
+```
+
+Here p99 is flat up to about 26 req/s and forty times worse at 33 req/s and
+up: that's the knee. An empty band shows `-`, since nothing ran at that rate.
+Both the rate and the percentiles come from the app's latency histogram
+(`http_request_duration_seconds`, or the first histogram whose name says
+duration or latency): its `+Inf` bucket counts every request it timed, so the
+rate is exactly the traffic the latency describes. `--name` picks another
+histogram, `--quantile` other percentiles, and `-o json` carries each band's
+`low`, `high`, `minutes`, `requests` and `quantiles`. The minute the window
+opens in and the one still running are left out, because they hold only part
+of a minute's requests.
+
+`relish wtf` and `relish agent context` look for the same knee over the
+last twenty minutes; see `latency-knee` in
+[Diagnostics](07_diagnostics.md#every-finding).
 
 A scrape takes at most an 8 MiB response and 20,000 samples; one over either
 limit fails whole, so nothing from it is stored, `up` is 0 for that instance
@@ -286,7 +457,7 @@ and Bun logs the reason. The limits are fixed, not settings.
 An app can't use the names the node writes for itself: anything starting
 `node_`, `ingress_`, `ketchup_`, `bun_`, `mayo_` or
 `discovery_withdrawal_`, plus `up`, `process_cpu_percent`,
-`process_memory_bytes` and the `job_*` names the
+`process_memory_bytes`, the CPU throttling names above and the `job_*` names the
 [batch jobs chapter](14_batch-jobs.md#job-history-metrics-and-events) lists.
 A scraped sample with one of those names is stored as `exported_<name>`
 (`exported_node_cpu_usage_percent`), the way a clashing `app`, `namespace`,
@@ -303,9 +474,28 @@ exporter, list fixed URLs as `[[metrics.scrape_targets]]` with a `job` and a
 
 Each node evaluates four built-in rules against its own metrics every 30
 seconds (`[alerts] evaluation_interval_secs`; `[metrics] alerts_enabled = false`
-turns them off): CPU above 90% for 5 minutes and memory above 85% for 2 minutes
-(critical); memory above 70% for 10 minutes and disk above 80% for 5 minutes
-(warning). An idle node raises nothing: low CPU is spare capacity, not a fault.
+turns them off): `cpu_throttle`, CPU above 90% for 5 minutes, and `oom_risk`,
+memory above 95% for 2 minutes (critical); `memory_high`, memory above 85% for
+10 minutes, and `disk_high`, disk above 80% for 5 minutes (warning). Memory
+counts what the kernel can't hand out: page cache it can drop counts as free.
+An idle node raises nothing: low CPU is spare capacity, not a fault.
+
+Each node's `[alerts.thresholds]` sets the four percentages. A fleet of small
+nodes, where Bun alone is a few percent of memory, can let memory run higher
+before it warns:
+
+```toml
+[alerts.thresholds]
+memory_high = 90   # default 85
+oom_risk = 97      # default 95
+```
+
+Each value is a percentage above 0 and at most 100, and `memory_high` can't
+be above `oom_risk`: a warning that fires after the critical alert on the same
+metric warns of nothing. Bun refuses such a config at startup. The values are
+per node, like the rules, and each alert's description quotes the value its
+node used. Give every node the same values unless their hardware differs.
+
 The rules read only the node's own series, never one with an `app` label. A
 firing alert whose metric stops reporting resolves after 10 evaluations
 without a reading (5 minutes at the default interval), and at most 8

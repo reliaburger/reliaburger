@@ -9,6 +9,7 @@ pub mod alert;
 pub mod collector;
 pub mod flush_schedule;
 pub mod job_metrics;
+pub mod load;
 pub mod query_fanout;
 pub mod rollup;
 pub mod rollup_generator;

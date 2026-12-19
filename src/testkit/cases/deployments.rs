@@ -29,7 +29,7 @@ async fn rolling_deploy_keeps_the_app_running(ctx: TestContext) -> Result<(), St
         let running = ctx
             .cluster_instances(app)
             .await
-            .map(|v| v.iter().filter(|i| i.state == "running").count() as u32)
+            .map(|v| v.iter().filter(|i| i.is_ready()).count() as u32)
             .unwrap_or(0);
         min_running = min_running.min(running);
         if redeploy.is_finished() {
@@ -66,7 +66,7 @@ async fn failed_deploy_rolls_back_automatically(ctx: TestContext) -> Result<(), 
         .cluster_instances(app)
         .await?
         .iter()
-        .all(|i| i.state == "running");
+        .all(|i| i.is_ready());
     if !running_only {
         return Err("app did not return to a clean running state after auto-rollback".to_string());
     }
@@ -169,7 +169,9 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    async fn run_history_case(record_every_version: bool) -> Result<(), String> {
+    /// Run the history case against a mock that records the first version,
+    /// or every one, on a case deadline of `timeout`.
+    async fn run_history_case(record_every_version: bool, timeout: Duration) -> Result<(), String> {
         let recorded = Arc::new(Mutex::new(Vec::<
             crate::bun::cluster_view::NodeTagged<crate::meat::deploy_types::DeployHistoryEntry>,
         >::new()));
@@ -206,7 +208,7 @@ mod tests {
             }))
             .route("/v1/cluster/nodes", axum::routing::get(|| async { axum::Json(serde_json::json!([])) }))
             .route("/v1/status", axum::routing::get(|| async { axum::Json(serde_json::json!([
-                {"id":"history-0", "app_name":"history", "namespace":"rbtest-history-00", "state":"running", "restart_count":0,"host_port":null,"pid":null}
+                {"id":"history-0", "app_name":"history", "namespace":"rbtest-history-00", "state":"ready", "restart_count":0,"host_port":null,"pid":null}
             ])) }))
             .route("/v1/deploys/history/history", axum::routing::get(move || {
                 let reads = Arc::clone(&reads);
@@ -216,6 +218,7 @@ mod tests {
                         namespace: "rbtest-history-00".into(),
                         history: reads.lock().await.clone(),
                         warnings: Vec::new(),
+                        spec_redaction: Default::default(),
                     })
                 }
             }));
@@ -224,7 +227,6 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let timeout = Duration::from_millis(500);
         let context = TestContext {
             client: crate::relish::client::BunClient::new_with_token(
                 &format!("http://{address}"),
@@ -244,7 +246,7 @@ mod tests {
             .into_iter()
             .find(|case| case.name == "deploy_history_records_each_version")
             .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), (case.run)(context))
+        let result = tokio::time::timeout(timeout + Duration::from_secs(30), (case.run)(context))
             .await
             .unwrap();
         server.abort();
@@ -254,13 +256,20 @@ mod tests {
     #[tokio::test]
     async fn history_case_rejects_a_second_version_missing_from_history() {
         assert!(
-            run_history_case(false).await.is_err(),
+            // Failing at the deadline is the verdict, so a short one.
+            run_history_case(false, Duration::from_millis(500))
+                .await
+                .is_err(),
             "one completed version must not prove both versions were recorded"
         );
     }
 
     #[tokio::test]
     async fn history_case_accepts_both_completed_versions() {
-        run_history_case(true).await.unwrap();
+        // A case that must pass gets seconds: its requests cross HTTP,
+        // which a loaded host can slow past a sub-second budget (#2801).
+        run_history_case(true, Duration::from_secs(10))
+            .await
+            .unwrap();
     }
 }

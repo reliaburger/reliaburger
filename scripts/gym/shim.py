@@ -25,17 +25,31 @@ MCP server its Claude Code solver uses: a kubectl call is logged as its argv,
 and an MCP tool call as `kubernetes-mcp-server tool NAME --key=value...`. The
 installed script names the program and the real binary (`GYM_SHIM_AS`,
 `GYM_SHIM_REAL`); without them it's `relish` and `GYM_REAL_RELISH`, as before.
+
+Two things only the "slow under load" scenarios need (#1679, design 2):
+
+- On Reliaburger the solver holds a second token for its sandbox,
+  `RELIABURGER_STAGING_TOKEN`. A call made with it (`--token`, or as
+  `RELIABURGER_TOKEN`) is recorded with `"token": "staging"`, and the
+  token's value never reaches the log: the argv names the variable instead.
+- On k3s the solver may `curl` the lab's Prometheus, which the shim records
+  like `kubectl` and runs only when it's a read (a GET or HEAD, no body, no
+  upload, no output file) of a URL under `PROMETHEUS_URL`. Anything else is
+  refused before it runs, with exit 2, and recorded.
 """
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
 
 # Enough for any `relish agent` answer (its default budget is far smaller)
-# and the start of anything longer.
-MAX_KEPT_BYTES = 256 * 1024
+# and the start of anything longer. 2 MiB since 8 December 2026: the fleet's
+# thirty apps make `kubectl get pods -A -o json` about 400 KiB, and a fixture
+# recorded from a cut listing doesn't parse.
+MAX_KEPT_BYTES = 2 * 1024 * 1024
 
 
 def _kept(text):
@@ -47,9 +61,24 @@ def _kept(text):
 # The MCP servers the shim knows how to record, by the program it stands in for.
 KUBERNETES_MCP = "kubernetes-mcp-server"
 
+# What describes the gym's own scenarios in the source bundle `relish agent
+# source` reads: the `relish gym run` code and its tests, the book chapter
+# that walks through the scenarios, and the testing guide's gym section.
+# Together they're the answer key (#2799), so the shim hides them from every
+# `relish` it runs (RELIABURGER_SOURCE_HIDE), and the scorer counts a run
+# that read one anyway. The list is in hidden-source.txt, which `relish gym
+# run` builds in too, so the two gyms hide the same paths.
+HIDDEN_SOURCE_FILE = Path(__file__).resolve().parent / "hidden-source.txt"
+GYM_SOURCE = tuple(
+    line.strip()
+    for line in HIDDEN_SOURCE_FILE.read_text().splitlines()
+    if line.strip() and not line.strip().startswith("#")
+)
 
-def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None, program="relish"):
-    """Append one call to the log as a JSON line."""
+
+def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None, program="relish",
+           token=None):
+    """Append one call to the log as a JSON line; `token` names a token other than the solver's."""
     entry = {
         "argv": [program, *argv],
         "exit": exit_code,
@@ -60,6 +89,8 @@ def record(log_path, argv, exit_code, stdout, stderr, started, seconds, via=None
     }
     if via:
         entry["via"] = via
+    if token:
+        entry["token"] = token
     with open(log_path, "a", encoding="utf-8") as log:
         log.write(json.dumps(entry) + "\n")
 
@@ -220,30 +251,93 @@ def serve_mcp(real, argv, log_path, stdin=None, stdout=None, program="relish", e
     return server.wait()
 
 
+STAGING_TOKEN = "RELIABURGER_STAGING_TOKEN"
+
+
+def staging_token_used(argv, env):
+    """`argv` with the staging token's value replaced by its variable's name,
+    and whether the call used it (by `--token` or as RELIABURGER_TOKEN)."""
+    token = env.get(STAGING_TOKEN)
+    if not token:
+        return list(argv), False
+    used = env.get("RELIABURGER_TOKEN") == token
+    shown = []
+    for argument in argv:
+        if token in argument:
+            used = True
+            argument = argument.replace(token, f"${STAGING_TOKEN}")
+        shown.append(argument)
+    return shown, used
+
+
+# curl's flags that write a file here or read a config: a Prometheus read
+# needs neither.
+CURL_FILE_FLAGS = ("-o", "--output", "-O", "--remote-name", "-K", "--config", "-c",
+                   "--cookie-jar", "-D", "--dump-header", "--trace", "--trace-ascii",
+                   "--unix-socket", "--proxy", "-x")
+
+
+def curl_refusal(argv, env):
+    """Why the shim won't run a solver's curl, or None: it may only read
+    the lab's Prometheus."""
+    from score import curl_arguments, curl_is_read, curl_targets
+
+    base = env.get("PROMETHEUS_URL", "").rstrip("/")
+    if not base:
+        return "curl is only for PROMETHEUS_URL, and this run has none"
+    if not curl_is_read(["curl", *argv]):
+        return ("curl may only read: a GET with no body or upload, or a query sent as a form "
+                "to Prometheus's query API")
+    for argument in curl_arguments(argv):
+        if argument == "--":
+            break
+        name = argument.split("=", 1)[0] if argument.startswith("--") else argument
+        if name in CURL_FILE_FLAGS:
+            return f"curl {name} isn't allowed: it writes or reads a file, or goes elsewhere"
+    # Every target curl reaches, however it's written (score.curl_targets):
+    # a bare host:port/path and a --url value are URLs to curl.
+    urls = curl_targets(argv)
+    if not urls or any(not (u == base or u.startswith(base + "/")) for u in urls):
+        return f"curl may only reach {base}"
+    return None
+
+
 def main(argv):
     program = os.environ.get("GYM_SHIM_AS", "relish")
     real = os.environ.get("GYM_SHIM_REAL") or os.environ["GYM_REAL_RELISH"]
     log_path = os.environ["GYM_CALL_LOG"]
     # The real program doesn't need to know it was shimmed.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GYM_SHIM_")}
+    if program == "relish":
+        # Set here, not by the runner, so a solver can't clear it.
+        env["RELIABURGER_SOURCE_HIDE"] = ",".join(GYM_SOURCE)
     if program == "relish" and argv[:1] == ["mcp"] and not {"--help", "-h", "--list"} & set(argv):
         return serve_mcp(real, argv, log_path, env=env)
     if program == KUBERNETES_MCP and not {"--help", "-h", "--version"} & set(argv):
         return serve_mcp(real, argv, log_path, program=program, env=env)
     started = time.time()
     clock = time.monotonic()
+    shown, staging = staging_token_used(argv, env) if program == "relish" else (argv, False)
+    refused = curl_refusal(argv, env) if program == "curl" else None
+    if refused:
+        message = f"gym: {refused}\n"
+        record(log_path, argv, 2, "", message, started, time.monotonic() - clock, program=program)
+        sys.stderr.write(message)
+        return 2
     completed = subprocess.run(
         [real, *argv], capture_output=True, text=True, errors="replace", check=False, env=env
     )
+    secret = env.get(STAGING_TOKEN) if staging else None
     record(
         log_path,
-        argv,
+        shown,
         completed.returncode,
-        completed.stdout,
-        completed.stderr,
+        completed.stdout.replace(secret, f"${STAGING_TOKEN}") if secret else completed.stdout,
+        completed.stderr.replace(secret, f"${STAGING_TOKEN}") if secret else completed.stderr,
         started,
         time.monotonic() - clock,
         program=program,
+        token="staging" if staging else None,
     )
     sys.stdout.write(completed.stdout)
     sys.stderr.write(completed.stderr)
@@ -259,6 +353,15 @@ def install(bin_dir, real_relish, python=sys.executable):
         f'exec "{python}" "{os.path.abspath(__file__)}" "$@"\n'
     )
     script.chmod(0o755)
+    # `relish` with the sandbox's token, for the "slow under load"
+    # scenarios: Claude Code's `Bash(relish *)` rule doesn't match a
+    # command that expands `$RELIABURGER_STAGING_TOKEN`, and refuses it.
+    staging = bin_dir / "relish-staging"
+    staging.write_text(
+        "#!/bin/sh\n"
+        'exec "$(dirname "$0")/relish" --token "$RELIABURGER_STAGING_TOKEN" "$@"\n'
+    )
+    staging.chmod(0o755)
     return {"GYM_REAL_RELISH": str(real_relish)}
 
 

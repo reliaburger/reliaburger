@@ -64,6 +64,8 @@ fn request(kind: RequestKind, app: Option<&str>) -> ProposalRequest {
         of: None,
         fault: None,
         node: None,
+        set: Default::default(),
+        unset: Vec::new(),
         reason: "because".to_string(),
         ttl_seconds: None,
         idempotency_key: None,
@@ -182,6 +184,94 @@ fn an_apply_fills_in_policy_defaults_creates_and_changes_apps() {
             .contains("deletes cache, which it created")
     );
     insta::assert_snapshot!(proposal.summary.join("\n"));
+}
+
+/// #2857: a proposal's diff hides a plain secret, such as a
+/// `DB_PASSWORD` written in the clear, by the spec read's rule, and shows
+/// plain config.
+#[test]
+fn the_diff_hides_a_plain_secret_and_shows_plain_config() {
+    let before = spec("image = \"web:v1\"\n[env]\nDB_PASSWORD = \"hunter2\"\nPOOL_SIZE = \"5\"\n");
+    let after = spec("image = \"web:v1\"\n[env]\nDB_PASSWORD = \"hunter3\"\nPOOL_SIZE = \"50\"\n");
+    let change = AppChange {
+        app: crate::meat::types::AppId::new("web", "default"),
+        before: AppRevision::new(Some(before), false),
+        after: AppRevision::new(Some(after), false),
+    };
+    let diff = field_diff(&[change], crate::bun::spec_read::SpecRedaction::Secrets);
+    let field = |name: &str| {
+        diff.iter()
+            .find(|change| change.field.starts_with(name))
+            .unwrap()
+    };
+    assert_eq!(field("env.DB_PASSWORD").from.as_deref(), Some("(secret)"));
+    assert_eq!(field("env.DB_PASSWORD").to.as_deref(), Some("(secret)"));
+    assert_eq!(field("env.POOL_SIZE").to.as_deref(), Some("50"));
+}
+
+fn diff_between(
+    before: &str,
+    after: &str,
+    mode: crate::bun::spec_read::SpecRedaction,
+) -> Vec<FieldChange> {
+    let change = AppChange {
+        app: crate::meat::types::AppId::new("web", "default"),
+        before: AppRevision::new(Some(spec(before)), false),
+        after: AppRevision::new(Some(spec(after)), false),
+    };
+    field_diff(&[change], mode)
+}
+
+/// #2861: a secret inside a sidecar's or an init container's env, or in a
+/// config file, is hidden in a proposal's diff. Those fields are arrays,
+/// which the diff shows whole, so the diff is taken over the redacted
+/// specs, by the spec read's rule.
+#[test]
+fn the_diff_hides_secrets_in_sidecars_init_containers_and_config_files() {
+    let secrets = crate::bun::spec_read::SpecRedaction::Secrets;
+    let cases = [
+        (
+            "image = \"web:v1\"\n[[init]]\nimage = \"m:v1\"\nenv = { MYSQL_PWD = \"hunter2\", STEPS = \"3\" }\n",
+            "image = \"web:v1\"\n[[init]]\nimage = \"m:v1\"\nenv = { MYSQL_PWD = \"hunter3\", STEPS = \"4\" }\n",
+        ),
+        (
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { DB_PASS = \"hunter2\" }\n",
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { DB_PASS = \"hunter3\" }\n",
+        ),
+        (
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { GITHUB = \"ghp_hunter2hunter2hunter2hunter2x\" }\n",
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"p\"\nimage = \"p:v1\"\nenv = { GITHUB = \"ghp_hunter3hunter3hunter3hunter3x\" }\n",
+        ),
+        (
+            "image = \"web:v1\"\n[[config_file]]\npath = \"/etc/a.conf\"\ncontent = \"level hunter2\"\n",
+            "image = \"web:v1\"\n[[config_file]]\npath = \"/etc/a.conf\"\ncontent = \"level hunter3\"\n",
+        ),
+    ];
+    for (before, after) in cases {
+        let diff = diff_between(before, after, secrets);
+        assert!(!diff.is_empty(), "the change is still listed: {before}");
+        let text = format!("{diff:?}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("hunter3"),
+            "{text}"
+        );
+    }
+    // Plain config in an init container is still shown.
+    let diff = diff_between(cases[0].0, cases[0].1, secrets);
+    assert!(format!("{diff:?}").contains("STEPS"), "{diff:?}");
+}
+
+/// #2861: in strict mode a proposal's diff hides plain env values too.
+#[test]
+fn the_diff_follows_strict_mode() {
+    let before = "image = \"web:v1\"\n[env]\nPOOL_SIZE = \"5\"\n";
+    let after = "image = \"web:v1\"\n[env]\nPOOL_SIZE = \"50\"\n";
+    let strict = diff_between(before, after, crate::bun::spec_read::SpecRedaction::All);
+    let pool = strict.iter().find(|c| c.field == "env.POOL_SIZE").unwrap();
+    assert_eq!(pool.to.as_deref(), Some("(secret)"));
+    let lenient = diff_between(before, after, crate::bun::spec_read::SpecRedaction::Secrets);
+    let pool = lenient.iter().find(|c| c.field == "env.POOL_SIZE").unwrap();
+    assert_eq!(pool.to.as_deref(), Some("50"));
 }
 
 #[test]
@@ -370,8 +460,7 @@ fn rolled_out(current: &str, released: &str) -> (DesiredState, String, String) {
     let web = AppId::new("web", "shop");
     let current = spec(current);
     let released = spec(released);
-    let short =
-        |spec: &AppSpec| super::super::revision::revision_of(Some(spec), false)[..12].to_string();
+    let short = |spec: &AppSpec| super::super::revision::shown_revision(Some(spec), false);
     let names = (short(&current), short(&released));
     state.apps.insert(web.clone(), current);
     let mut rollouts = crate::meat::deploy_types::AppRollouts::default();
@@ -413,7 +502,8 @@ fn a_rollback_of_an_app_with_no_image_names_each_end_by_its_revision() {
 }
 
 /// Two specs with the same image (only the env changed) name each end by
-/// image and revision, so the two ends never read the same.
+/// image and revision. The shown revision leaves every env value out
+/// (#2865), so the two read alike and each end says which it is.
 #[test]
 fn a_rollback_between_specs_with_one_image_names_each_end_by_its_revision() {
     let (state, now, then) = rolled_out(
@@ -423,8 +513,33 @@ fn a_rollback_between_specs_with_one_image_names_each_end_by_its_revision() {
     let proposal = built_from(&state, RequestKind::Rollback);
     assert_eq!(
         proposal.summary[0],
-        format!("Roll shop/web back from web:1.5 at revision {now} to web:1.5 at revision {then}.")
+        format!(
+            "Roll shop/web back from web:1.5 at revision {now} with its current hidden values \
+             to web:1.5 at revision {then} with its earlier hidden values."
+        )
     );
+}
+
+/// Two specs that differ only in a secret show the same revision (#2865),
+/// so the summary says which end is which rather than reading the same
+/// twice, and names no secret.
+#[test]
+fn a_rollback_that_only_changes_a_secret_names_each_end_apart() {
+    let (state, now, then) = rolled_out(
+        "image = \"web:1.5\"\n[env]\nDB_PASSWORD = \"hunter3\"",
+        "image = \"web:1.5\"\n[env]\nDB_PASSWORD = \"hunter2\"",
+    );
+    assert_eq!(now, then);
+    let proposal = built_from(&state, RequestKind::Rollback);
+    assert_eq!(
+        proposal.summary[0],
+        format!(
+            "Roll shop/web back from web:1.5 at revision {now} with its current hidden values \
+             to web:1.5 at revision {then} with its earlier hidden values."
+        )
+    );
+    let text = format!("{:?}{:?}", proposal.summary, proposal.undo);
+    assert!(!text.contains("hunter"), "{text}");
 }
 
 /// Cancelling a rollout of an app with no image names the spec rolling out
@@ -451,7 +566,7 @@ fn cancelling_a_rollout_of_an_app_with_no_image_names_each_end_by_its_revision()
 }
 
 /// Cancelling a rollout that only changes the env names each end by image
-/// and revision.
+/// and revision, and says which end is which.
 #[test]
 fn cancelling_a_rollout_with_one_image_names_each_end_by_its_revision() {
     let (state, now, then) = rolled_out(
@@ -461,8 +576,9 @@ fn cancelling_a_rollout_with_one_image_names_each_end_by_its_revision() {
     let proposal = built_from(&state, RequestKind::CancelDeploy);
     assert!(
         proposal.summary[0].starts_with(&format!(
-            "Cancel the rollout of shop/web to web:1.5 at revision {now}: put it back on \
-             web:1.5 at revision {then}, "
+            "Cancel the rollout of shop/web to web:1.5 at revision {now} with its current \
+             hidden values: put it back on web:1.5 at revision {then} with its earlier hidden \
+             values, "
         )),
         "{}",
         proposal.summary[0]
@@ -513,6 +629,7 @@ fn clearing_a_fault_names_it_and_changes_no_spec() {
     let context = BuildContext {
         history_target: None,
         fault: Some(fault()),
+        ..Default::default()
     };
     let mut proposal =
         build_with_context(&desired(), &clear, &holmes(), NOW, as_declared, &context).unwrap();

@@ -11,7 +11,7 @@ expression: "render_to_string(&app, 120, 40)"
 │                                                                                                                      │
 │owner          -                                                                                                      │
 │gitops         no                                                                                                     │
-│redacted       1 value(s): env values, config file contents and secrets in commands                                   │
+│redacted       1 value(s): secrets in env and commands, config file contents                                          │
 │                                                                                                                      │
 │RESOLVED SPEC                                                                                                         │
 │image = "app:v1"                                                                                                      │

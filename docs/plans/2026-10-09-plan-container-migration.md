@@ -18,6 +18,10 @@ their memory by snapshot in 0.4.5, and 0.5.0's live moves target VMs only.
 0.3.0 already ships the rolling OS update this plan describes as future work.
 The review's section 2 lists fifteen places where the code has moved on.
 
+**Renumbered on 7 December 2026.** Live moves are now 0.4.6, the last of
+the 0.4.x series, and planned maintenance is 0.4.1. Below, read 0.5.0 as
+0.4.6, and 0.4.0 as planned maintenance, as they were on 9 October.
+
 ## Who this is for
 
 Picture a team of three running a dozen apps on four machines in a cupboard, or

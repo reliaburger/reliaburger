@@ -10,6 +10,8 @@ expression: "format_output(&routes, OutputFormat::Json).unwrap()"
     "namespace": "default",
     "healthy_backends": 2,
     "total_backends": 3,
-    "websocket": true
+    "websocket": true,
+    "body_limit": 10485760,
+    "max_request_body": 268435456
   }
 ]

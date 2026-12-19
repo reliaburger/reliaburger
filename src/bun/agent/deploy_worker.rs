@@ -9,6 +9,29 @@ use super::*;
 /// bounded rather than all at once.
 const RETIREMENT_CONCURRENCY: usize = 16;
 
+/// The pause between an init container's state reads while the runtime
+/// answers them.
+const INIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The pause after a state read the runtime didn't answer (#2293): a busy
+/// process owner isn't helped by being asked twenty times a second.
+const INIT_UNANSWERED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The pause before a rolling or blue-green replacement asks again for room
+/// job work on this node is giving back to it (#2699). Each ask is an
+/// in-memory check on the loop; the claim's own patience,
+/// [`CLAIM_PATIENCE`](crate::bun::execution_budget::CLAIM_PATIENCE), bounds
+/// how long the asking goes on.
+pub(super) const YIELDING_ROOM_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How an init container's state reads ended, short of its deadline.
+enum InitEnd {
+    /// It stopped: `None` if it exited 0, or why it failed.
+    Exited(Option<String>),
+    /// Its reads went unanswered past the wait's patience, for this reason.
+    Lost(String),
+}
+
 /// Runs one deploy on its own spawned task so the command loop keeps
 /// servicing health checks, restarts and other commands while an image pulls
 /// or a rolling deploy waits on health (DEP4/codex-M3).
@@ -28,11 +51,33 @@ pub(super) struct DeployWorker<G: Grill> {
     pub(super) operation: Option<crate::bun::deploy_operations::DeployOperationHandle>,
     /// The agent's `[runtime] stop_confirmation_timeout_secs`.
     pub(super) stop_confirmation_timeout: std::time::Duration,
+    /// How long each init container may run, and its reads go unanswered.
+    pub(super) init_wait: InitWait,
     /// Resolves an instance's egress allowlist before the loop programs
     /// it, so the loop never waits on DNS (#419).
     pub(super) egress: launch_evidence::EgressResolver,
     /// The node's secret providers, for `PROVIDER[...]` env values (#1123).
     pub(super) secrets: crate::sesame::secret_provider::SecretProviders,
+    /// The node's execution budget, so a cancelled deploy can drop the
+    /// claim its replacement left while job work made room (#2699).
+    pub(super) budget: std::sync::Arc<crate::bun::execution_budget::ExecutionBudget>,
+}
+
+/// The replacements in `ids` that other nodes route to, each with its host
+/// port: what a cut-over waits to see in the leader's catalogue before the
+/// last old instance retires (#2714, #2748). A portless app has no backend
+/// in the catalogue, so nothing to wait for.
+fn routable_replacements(
+    spec: &AppSpec,
+    ids: &[InstanceId],
+    ports: &std::collections::HashMap<InstanceId, Option<u16>>,
+) -> Vec<(InstanceId, u16)> {
+    if spec.port.is_none() {
+        return Vec::new();
+    }
+    ids.iter()
+        .filter_map(|id| Some((id.clone(), ports.get(id).copied().flatten()?)))
+        .collect()
 }
 
 /// The replacement instances a rollout, or the restoration of an aborted
@@ -619,27 +664,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             }
             self.start_or_fail(&init_id, instance_id).await?;
 
-            // Bounded wait: a hung init can't wedge the deploy forever (and
-            // no longer wedges the loop at all — this poll is off it).
-            let deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(INIT_TIMEOUT_SECS);
-            let failure = loop {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let state = self.grill.state(&init_id).await?;
-                if state == ContainerState::Stopped {
-                    break match self.grill.exit_code(&init_id).await? {
-                        Some(0) => None,
-                        Some(code) => Some(format!("exited with code {code}")),
-                        None => Some("stopped without an exit code".to_string()),
-                    };
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = self.grill.kill(&init_id).await;
-                    break Some(format!("did not finish within {INIT_TIMEOUT_SECS}s"));
-                }
-            };
-
-            if let Some(failure) = failure {
+            if let Some(failure) = self.wait_for_initialiser(&init_id).await? {
                 let _ = self
                     .ops
                     .transition_state(instance_id, ContainerState::Failed)
@@ -666,6 +691,77 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Wait for init container `init_id` to exit, within the agent's
+    /// [`InitWait`]. `None` when it exited 0, or why it failed.
+    ///
+    /// A read the runtime doesn't answer (`StateUnavailable`: a process
+    /// owner past its request timeout, or busy) is asked again, as one that
+    /// says the init still runs is (#2293). Reads unanswered in a row for
+    /// the wait's patience mean the init is lost, and fail it. So does its
+    /// deadline, even while a read hangs, and so does the deploy's
+    /// cancellation. Any other runtime error ends the wait at once.
+    async fn wait_for_initialiser(&self, init_id: &InstanceId) -> Result<Option<String>, BunError> {
+        // Bounded wait: a hung or lost init can't hold the deploy forever
+        // (and doesn't hold the loop at all: this poll is off it).
+        let InitWait { timeout, patience } = self.init_wait;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let observe = async {
+            let mut unanswered =
+                crate::bun::unanswered::UnansweredReads::new("state read", patience);
+            let mut pause = INIT_POLL_INTERVAL;
+            loop {
+                tokio::time::sleep(pause).await;
+                let read = match self.grill.state(init_id).await {
+                    Ok(ContainerState::Stopped) => self.grill.exit_code(init_id).await.map(Some),
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                pause = match read {
+                    Ok(Some(Some(0))) => return Ok(InitEnd::Exited(None)),
+                    Ok(Some(Some(code))) => {
+                        return Ok(InitEnd::Exited(Some(format!("exited with code {code}"))));
+                    }
+                    Ok(Some(None)) => {
+                        return Ok(InitEnd::Exited(Some(
+                            "stopped without an exit code".to_string(),
+                        )));
+                    }
+                    Ok(None) => {
+                        unanswered.answered();
+                        INIT_POLL_INTERVAL
+                    }
+                    Err(error @ crate::grill::GrillError::StateUnavailable { .. }) => {
+                        if let Err(reason) = unanswered.missed(&error) {
+                            return Ok(InitEnd::Lost(reason));
+                        }
+                        INIT_UNANSWERED_POLL_INTERVAL
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
+        };
+        let cancelled = async {
+            match &self.operation {
+                Some(operation) => operation.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let failure = tokio::select! {
+            biased;
+            () = cancelled => "deploy cancellation requested".to_string(),
+            () = tokio::time::sleep_until(deadline) => format!("did not finish within {timeout:?}"),
+            end = observe => match end {
+                Ok(InitEnd::Exited(outcome)) => return Ok(outcome),
+                Ok(InitEnd::Lost(reason)) => reason,
+                Err(error) => return Err(error.into()),
+            },
+        };
+        // A lost, late or cancelled init may still run: ask the runtime to
+        // kill it. Retirement confirms the stop either way.
+        let _ = self.grill.kill(init_id).await;
+        Ok(Some(failure))
     }
 
     /// Start `spec`'s sidecars beside `instance_id` (#1120), after its init
@@ -1117,6 +1213,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                             message: format!("stopping old instance {}", old_id.0),
                         })
                         .await;
+                    // The last old instance on this node leaves the cluster's
+                    // routing only once its replacements are in it (#2748):
+                    // retiring it fences it out of the catalogue at once,
+                    // while they get in only with this node's next report.
+                    // Until then, a replica still serves beside it.
+                    if retired + 1 == existing.len() {
+                        self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+                            .await;
+                    }
                     // Drain and stop the old instance on this spawned deploy
                     // task (M7), then send only the fast bookkeeping to the
                     // command loop — the wait no longer stalls every command.
@@ -1220,7 +1325,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     message: format!("starting new instance {}", new_id.0),
                 })
                 .await;
-            let wait = effective_health_wait(&deploy_config);
+            let wait = effective_health_wait(spec);
             if let Err(message) = self
                 .start_replacement(
                     app_name,
@@ -1277,7 +1382,13 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 })
                 .await;
         }
-        // The surplus retires as one batch, so their waits overlap (#1440).
+        // The surplus includes this node's last old instance, so it waits
+        // for the replacements to be routed (#2748), then retires as one
+        // batch, so their waits overlap (#1440).
+        if !outstanding.is_empty() {
+            self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+                .await;
+        }
         let outcomes = self
             .retire_old_instances(&outstanding, deploy_config.drain_timeout)
             .await;
@@ -1366,6 +1477,81 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         std::ops::ControlFlow::Continue(())
     }
 
+    /// Reserve room for the rolling or blue-green replacement `new_id`.
+    ///
+    /// Apps come first on node memory (#1967), and a replacement is an app
+    /// replica like any other (#2699). When job work holds the room, the
+    /// refusal is `Yielding` and the app holds a claim on just this
+    /// replacement's request: idle executors retire, busy ones retire when
+    /// their command ends, and no new job work starts into it. Nothing
+    /// running is stopped, so no task is retried or lost for it. This asks
+    /// again every [`YIELDING_ROOM_RETRY`] until the room is admitted. A
+    /// claim lapses [`CLAIM_PATIENCE`] after the first refusal, and the
+    /// next refusal is `Full`, so the wait is bounded; a `Full` refusal
+    /// (or any other error) ends it, and the rollout rolls back as before.
+    /// A cancelled deploy drops the claim and stops waiting.
+    ///
+    /// [`CLAIM_PATIENCE`]: crate::bun::execution_budget::CLAIM_PATIENCE
+    pub(super) async fn reserve_replacement(
+        &self,
+        new_id: &InstanceId,
+        app_name: &str,
+        namespace: &str,
+        spec: &AppSpec,
+        events: &mpsc::Sender<ApplyEvent>,
+    ) -> Result<Option<u16>, String> {
+        use crate::bun::execution_budget::{CLAIM_PATIENCE, CapacityRefusalKind};
+        let mut waited = false;
+        loop {
+            let error = match self
+                .ops
+                .reserve_rolling_instance(new_id, app_name, namespace, spec)
+                .await
+            {
+                Ok(port) => return Ok(port),
+                Err(error) => error,
+            };
+            let BunError::Capacity {
+                kind: CapacityRefusalKind::Yielding,
+                ..
+            } = error
+            else {
+                return Err(if waited && matches!(error, BunError::Capacity { .. }) {
+                    format!(
+                        "{error}; job work on this node did not give back the room within {}s",
+                        CLAIM_PATIENCE.as_secs()
+                    )
+                } else {
+                    error.to_string()
+                });
+            };
+            if self
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.cancellation_requested())
+            {
+                self.budget
+                    .withdraw_app_claim(&crate::meat::AppId::new(app_name, namespace));
+                return Err(format!(
+                    "deploy cancellation requested while job work made room for {}",
+                    new_id.0
+                ));
+            }
+            if !waited {
+                waited = true;
+                let _ = events
+                    .send(ApplyEvent::Progress {
+                        message: format!(
+                            "waiting for job work on this node to make room for {}: {error}",
+                            new_id.0
+                        ),
+                    })
+                    .await;
+            }
+            tokio::time::sleep(YIELDING_ROOM_RETRY).await;
+        }
+    }
+
     /// Start one rolling replacement under `new_id` from `spec`, wait for its
     /// health check, and publish it as a backend. Everything it reserves or
     /// learns goes into `started`, so an abort can clean it up. `Err` carries
@@ -1382,10 +1568,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         events: &mpsc::Sender<ApplyEvent>,
     ) -> Result<(), String> {
         let host_port = self
-            .ops
-            .reserve_rolling_instance(new_id, app_name, namespace, spec)
-            .await
-            .map_err(|error| error.to_string())?;
+            .reserve_replacement(new_id, app_name, namespace, spec, events)
+            .await?;
 
         started.ports.insert(new_id.clone(), host_port);
         started.prepared.push(new_id.clone());
@@ -1443,6 +1627,13 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             })
             .await
             .map_err(|error| error.to_string())?;
+        // Identity before health, as on the fresh path: an app that reads
+        // its certificate before it listens can't pass a health check
+        // without one (#3005). A failed signing doesn't fail the
+        // replacement; the rotation tick retries it.
+        self.ops
+            .provision_identity(app_name, namespace, new_id)
+            .await;
 
         let container_ip = self.grill.container_ip(new_id).await;
 
@@ -1459,9 +1650,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .send(ApplyEvent::Progress {
                 message: format!("{} healthy ✓", new_id.0),
             })
-            .await;
-        self.ops
-            .provision_identity(app_name, namespace, new_id)
             .await;
 
         started.specs.insert(new_id.clone(), oci_spec);
@@ -1735,8 +1923,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .next_deploy_gen(rollout.app_name)
             .await
             .map_err(|error| error.to_string())?;
-        let wait =
-            effective_health_wait(&crate::meat::deploy_types::DeployConfig::for_app(previous));
+        let wait = effective_health_wait(previous);
         let mut restored = Replacements::default();
         let mut to_retire: std::collections::VecDeque<InstanceId> =
             rollout.started.healthy.iter().cloned().collect();
@@ -1891,6 +2078,50 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         stop_runtime_instance(&self.grill, id, &stop, self.stop_confirmation_timeout).await
     }
 
+    /// Wait until the leader's catalogue routes to every healthy replacement
+    /// a rollout has started, before its last old instance on this node
+    /// retires (#2748). The same wait as a blue-green cut-over's, with the
+    /// same patience: see [`Self::cut_over`].
+    async fn await_rolled_replacements_routed(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        spec: &AppSpec,
+        started: &Replacements,
+    ) {
+        let routed = routable_replacements(spec, &started.healthy, &started.ports);
+        self.ops
+            .await_replacements_routed(app_name, namespace, &routed)
+            .await;
+    }
+
+    /// Retire `old` once the cluster routes to `replacements` (an instance
+    /// and its host port each), which are already published on this node.
+    /// One outcome per old instance, as [`Self::retire_old_instances`]
+    /// gives.
+    ///
+    /// The order is the blue-green promise (#2714): green is in every
+    /// node's routing before blue leaves any of it. Other nodes route by
+    /// the leader's catalogue, which hears of green only through this
+    /// node's next report, while retiring blue fences it out of the
+    /// catalogue at once. So the cut-over first waits, up to
+    /// [`super::deploy_ops::REPLACEMENT_ROUTING_PATIENCE`], until the
+    /// committed catalogue this node holds names every green backend
+    /// healthy; then it withdraws, drains and stops blue.
+    pub(super) async fn cut_over(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        replacements: &[(InstanceId, u16)],
+        old: &[InstanceId],
+        drain_timeout: std::time::Duration,
+    ) -> Vec<Result<(), BunError>> {
+        self.ops
+            .await_replacements_routed(app_name, namespace, replacements)
+            .await;
+        self.retire_old_instances(old, drain_timeout).await
+    }
+
     /// Retire a batch of old instances, each as [`Self::retire_old_instance`]
     /// does, up to [`RETIREMENT_CONCURRENCY`] at a time. Returns one outcome
     /// per instance, in the order given; one failure doesn't stop the rest.
@@ -2031,16 +2262,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 .await;
 
             let host_port = match self
-                .ops
-                .reserve_rolling_instance(&new_id, app_name, namespace, spec)
+                .reserve_replacement(&new_id, app_name, namespace, spec, events)
                 .await
             {
                 Ok(port) => port,
-                Err(error) => {
+                Err(message) => {
                     let _ = events
                         .send(ApplyEvent::Error {
                             status: None,
-                            message: error.to_string(),
+                            message,
                         })
                         .await;
                     new_failed = true;
@@ -2113,6 +2343,25 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 new_failed = true;
                 break;
             }
+            // `Starting`, as a rolling replacement is before its start: once
+            // published, only a starting instance reports `Running`, and the
+            // leader's catalogue counts nothing else healthy (#1353). Left
+            // `Preparing`, green stayed unhealthy in every other node's view
+            // until the switch had finished (#2714).
+            if let Err(e) = self
+                .ops
+                .transition_state(&new_id, ContainerState::Starting)
+                .await
+            {
+                let _ = events
+                    .send(ApplyEvent::Error {
+                        status: None,
+                        message: format!("failed to initialise {}: {e}", new_id.0),
+                    })
+                    .await;
+                new_failed = true;
+                break;
+            }
             if let Err(e) = self.grill.start(&new_id).await {
                 let _ = events
                     .send(ApplyEvent::Error {
@@ -2146,6 +2395,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 new_failed = true;
                 break;
             }
+            // Identity before health, as on the rolling path (#3005).
+            self.ops
+                .provision_identity(app_name, namespace, &new_id)
+                .await;
 
             let container_ip = self.grill.container_ip(&new_id).await;
 
@@ -2153,7 +2406,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             // once its configured HTTP probe passes, not merely on Running —
             // otherwise a green fleet that starts but can't serve replaces a
             // blue fleet that can.
-            let wait = effective_health_wait(&deploy_config);
+            let wait = effective_health_wait(spec);
             match self
                 .wait_for_deploy_health(&new_id, spec, container_ip, wait)
                 .await
@@ -2163,9 +2416,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         .send(ApplyEvent::Progress {
                             message: format!("{} healthy ✓", new_id.0),
                         })
-                        .await;
-                    self.ops
-                        .provision_identity(app_name, namespace, &new_id)
                         .await;
                 }
                 Err(message) => {
@@ -2243,9 +2493,17 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 return std::ops::ControlFlow::Break(());
             }
         }
-        // All of blue retires at once, so its waits overlap (#1440).
+        // Blue leaves the cluster's routing only once green is in it (#2714),
+        // then all of blue retires at once, so its waits overlap (#1440).
+        let routed = routable_replacements(spec, new_ids, new_ports);
         let outcomes = self
-            .retire_old_instances(&existing, deploy_config.drain_timeout)
+            .cut_over(
+                app_name,
+                namespace,
+                &routed,
+                &existing,
+                deploy_config.drain_timeout,
+            )
             .await;
         if let Some(error) = outcomes.into_iter().find_map(Result::err) {
             {
@@ -2321,15 +2579,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
     }
 }
 
-/// The health-wait deadline for a rolling redeploy: the configured
-/// `health_timeout`, uncapped (M7).
+/// The health-wait deadline for a rolling or blue-green replacement of
+/// `spec`: `[deploy] health_timeout` when it's set, or else the app's
+/// `startup_timeout` (#634), uncapped (M7).
 ///
 /// The rolling redeploy runs on a spawned per-deploy task, so a long wait
 /// doesn't stall the command loop; the previous `.min(5s)` cap silently
 /// clamped a configured 60s timeout to 5s and rolled back any container slower
 /// than that to become healthy.
-pub(super) fn effective_health_wait(
-    config: &crate::meat::deploy_types::DeployConfig,
-) -> std::time::Duration {
-    config.health_timeout
+pub(super) fn effective_health_wait(spec: &AppSpec) -> std::time::Duration {
+    crate::meat::deploy_types::DeployConfig::health_wait(spec)
 }

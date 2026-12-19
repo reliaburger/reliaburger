@@ -11,6 +11,8 @@
 //! one shape. The types here cross the wire; the assembly from what the
 //! node collected is kept free of I/O so the tests run it over fixtures.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,17 +22,18 @@ pub mod verdict;
 /// nodes). The summary is counts; `relish apps` and `relish nodes` list.
 pub const SUMMARY_LIST_MAX: usize = 5;
 
-/// How much of the cluster a section saw.
+/// How much of the cluster a section saw: `complete`, `partial` (counts
+/// are lower bounds; `coverage` says how many answered) or `missing`
+/// (nothing could be read, and `value` is null, which never means zero).
+// `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// Every source answered.
+    // Every source answered.
     Complete,
-    /// Some sources answered and some didn't: counts are lower bounds and
-    /// `coverage` says how many answered.
+    // Some sources answered and some didn't.
     Partial,
-    /// Nothing could be read. The section's `value` is absent, and absent
-    /// never means zero.
+    // Nothing could be read.
     Missing,
 }
 
@@ -79,12 +82,12 @@ pub struct Section<T> {
 
 /// What every section of the summary says about itself. Each section also
 /// has a `value`: what was seen, `null` exactly when `source` is `missing`.
-///
-/// For the schema only: each section's schema refers to this one
-/// definition and adds its own `value`. It mirrors `Section`'s fields and
-/// their serde attributes, and the doc comment above is what a reader of
-/// `relish agent schema` sees.
+// For the schema only: each section's schema refers to this one
+// definition and adds its own `value`. It mirrors `Section`'s fields and
+// their serde attributes, and the doc comment above is what a reader of
+// `relish agent schema` sees.
 #[derive(JsonSchema)]
+#[schemars(transform = require_value)]
 #[allow(dead_code)] // never built; schemars reads its shape
 struct SectionHeader {
     /// Whether `value` covers the whole cluster.
@@ -98,7 +101,15 @@ struct SectionHeader {
     coverage: Option<Coverage>,
 }
 
-/// A section's schema: [`SectionHeader`] by reference, plus a `value` of
+/// Every section has a `value`, so the header requires it once rather than
+/// each section's schema saying so.
+fn require_value(schema: &mut schemars::Schema) {
+    if let Some(serde_json::Value::Array(required)) = schema.get_mut("required") {
+        required.push("value".into());
+    }
+}
+
+/// A section's schema: a reference to [`SectionHeader`], plus a `value` of
 /// `T` or `null`. Inlined where it's used, so there's no definition per
 /// section either.
 impl<T: JsonSchema> JsonSchema for Section<T> {
@@ -117,11 +128,15 @@ impl<T: JsonSchema> JsonSchema for Section<T> {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let header = generator.subschema_for::<SectionHeader>();
         let value = generator.subschema_for::<Option<T>>();
-        schemars::json_schema!({
-            "allOf": [header],
+        // JSON Schema 2020-12 lets `$ref` sit beside other keywords, so
+        // the reference needs no `allOf` around it.
+        let mut schema = schemars::json_schema!({
             "properties": { "value": value },
-            "required": ["value"],
-        })
+        });
+        if let Some(reference) = header.get("$ref") {
+            schema.insert("$ref".to_string(), reference.clone());
+        }
+        schema
     }
 }
 
@@ -183,9 +198,9 @@ pub struct ClusterSummary {
     pub answered_by: String,
     /// That node's build version.
     pub version: String,
-    /// Whether the caller's token is confined to some apps or namespaces.
-    /// A scoped summary counts only what the token may see, and the
-    /// cluster-wide sections it can't vouch for are `missing`.
+    /// Whether the caller's token is confined to some apps or namespaces:
+    /// then it counts only what it may see, and cluster-wide sections are
+    /// `missing`.
     pub scoped: bool,
     /// Gossip membership by state.
     pub nodes: Section<NodesSection>,
@@ -195,8 +210,7 @@ pub struct ClusterSummary {
     pub gossip: Section<GossipSection>,
     /// Which build each node runs.
     pub versions: Section<VersionsSection>,
-    /// What each node is sized for (`[resources] profile`, #2561), the
-    /// most common first, among the nodes that answered.
+    /// Nodes per `[resources] profile`, the most common first (#2561).
     #[serde(default)]
     pub profiles: Vec<ProfileCount>,
     /// What the scheduler has committed: requests, not measured load.
@@ -219,6 +233,8 @@ pub struct ClusterSummary {
     pub certs: Section<CertsSection>,
     /// GitOps sync, `None` when GitOps isn't configured.
     pub gitops: Section<GitOpsSection>,
+    /// The failover addresses and who holds each (#2109).
+    pub front_door: Section<FrontDoorSection>,
     /// Agent leases held and proposals waiting for a person.
     pub agents: Section<AgentsSection>,
 }
@@ -234,8 +250,7 @@ pub struct NodesSection {
     pub dead: u32,
     /// Nodes that left the cluster.
     pub left: u32,
-    /// Alive nodes cordoned by a bun upgrade or an OS rollout, which take
-    /// no new work.
+    /// Alive nodes cordoned (taking no new work) by an upgrade or OS rollout.
     pub cordoned: u32,
     /// Of those, the ones a bun upgrade cordoned.
     #[serde(default)]
@@ -243,9 +258,8 @@ pub struct NodesSection {
     /// Of those, the ones an OS rollout cordoned (#2119).
     #[serde(default)]
     pub cordoned_by_os_rollout: u32,
-    /// Nodes with a data path at or above
-    /// [`DISK_PRESSURE_PERCENT`] full, among those whose usage sample
-    /// arrived.
+    /// Nodes with a data path at least [`DISK_PRESSURE_PERCENT`] full.
+    // Among those whose usage sample arrived.
     pub disk_pressure: u32,
 }
 
@@ -268,8 +282,7 @@ pub struct CouncilSection {
     pub quorum_ok: bool,
     /// Voters more than [`LAGGING_ENTRIES`] behind the leader's log.
     pub lagging: u32,
-    /// Leaders other serving nodes name besides `leader`: a split brain
-    /// when it isn't empty (#424).
+    /// Other leaders that serving nodes name: a split brain (#424).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_leaders: Vec<String>,
 }
@@ -285,12 +298,12 @@ pub struct GossipSection {
     pub members: u32,
     /// Membership updates the answering node has received since it started.
     pub updates_received: u64,
-    /// Membership updates the answering node has sent since it started.
-    /// A 0.3.4 node doesn't report it, and then it reads as 0.
+    /// Membership updates it has sent since it started.
+    // A 0.3.4 node doesn't report it, and then it reads as 0.
     #[serde(default)]
     pub updates_sent: u64,
-    /// When the answering node last saw a member join, change state or
-    /// leave, Unix milliseconds. `None` before the first change.
+    /// When it last saw a member join, change state or leave, Unix
+    /// milliseconds.
     pub last_change_unix_ms: Option<u64>,
 }
 
@@ -355,8 +368,8 @@ pub struct UsageSection {
     /// The nodes using the most CPU, busiest first, at most
     /// [`SUMMARY_LIST_MAX`].
     pub busiest: Vec<NodePercent>,
-    /// When the newest sample was taken, Unix milliseconds: proof the
-    /// metrics pipeline is live. `None` when there are no samples.
+    /// The newest sample's time, Unix milliseconds: proof the metrics
+    /// pipeline is live.
     pub newest_sample_unix_ms: Option<u64>,
 }
 
@@ -389,6 +402,10 @@ pub struct AppsSection {
     /// The worst apps, worst first, at most [`SUMMARY_LIST_MAX`]; only
     /// apps that aren't running or stopped.
     pub worst: Vec<AppBrief>,
+    /// The one namespace counted (`relish status -n NS`, #2878); absent
+    /// for every namespace the caller may see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// One app in a line.
@@ -404,26 +421,159 @@ pub struct AppBrief {
     pub desired: u32,
     /// Replicas running on the nodes that answered.
     pub running: u32,
+    /// Replicas on nodes gossip calls suspect or dead (#2826).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<UnseenReplicas>,
 }
 
-/// How an app is doing. The order is worst first.
+/// Replicas placed on a node gossip calls suspect or dead, so whether they
+/// still run is unknown (#2826).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnseenReplicas {
+    /// The node they're placed on.
+    pub node: String,
+    /// How many.
+    pub replicas: u32,
+    /// Since when the node has been unreachable, Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix_ms: Option<u64>,
+}
+
+impl UnseenReplicas {
+    /// `1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node
+    /// unreachable)`.
+    pub fn describe(&self) -> String {
+        let replicas = if self.replicas == 1 {
+            "1 replica".to_string()
+        } else {
+            format!("{} replicas", self.replicas)
+        };
+        let since = self
+            .since_unix_ms
+            .and_then(rfc3339_from_unix_ms)
+            .map(|at| format!(" since {at}"))
+            .unwrap_or_default();
+        format!(
+            "{replicas} on {}, state unknown{since} (node unreachable)",
+            self.node
+        )
+    }
+}
+
+/// `app`'s unseen replicas in one phrase, node by node: `ledger: 1 replica
+/// on gym-3, state unknown since … (node unreachable)`. An app outside the
+/// `default` namespace is named `app/namespace`, as `wtf` names it.
+pub fn describe_unseen(app: &str, namespace: &str, unseen: &[UnseenReplicas]) -> String {
+    let name = if namespace == "default" {
+        app.to_string()
+    } else {
+        format!("{app}/{namespace}")
+    };
+    let parts: Vec<String> = unseen.iter().map(UnseenReplicas::describe).collect();
+    format!("{name}: {}", parts.join("; "))
+}
+
+/// Unix milliseconds as RFC 3339 in UTC, to the second.
+fn rfc3339_from_unix_ms(unix_ms: u64) -> Option<String> {
+    let seconds = i64::try_from(unix_ms / 1000).ok()?;
+    time::OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+/// The members gossip calls suspect or dead, each with since when it has
+/// been unreachable, as far as the answering node knows. A member that
+/// left shut down on purpose and stopped what it ran, so it isn't one.
+pub fn unreachable_nodes(
+    members: &[crate::bun::agent::NodeStatus],
+) -> BTreeMap<String, Option<u64>> {
+    members
+        .iter()
+        .filter(|member| matches!(member.state.as_str(), "suspect" | "dead"))
+        .map(|member| (member.node_id.clone(), member.unreachable_since_unix_ms))
+        .collect()
+}
+
+/// The replicas in `placements` (replicas per node) that sit on an
+/// `unreachable` node, by node.
+pub fn unseen_replicas(
+    placements: &BTreeMap<String, u32>,
+    unreachable: &BTreeMap<String, Option<u64>>,
+) -> Vec<UnseenReplicas> {
+    placements
+        .iter()
+        .filter(|(_, replicas)| **replicas > 0)
+        .filter_map(|(node, replicas)| {
+            Some(UnseenReplicas {
+                node: node.clone(),
+                replicas: *replicas,
+                since_unix_ms: *unreachable.get(node)?,
+            })
+        })
+        .collect()
+}
+
+/// Whether an app's `unseen` replicas make up all it's short of: with
+/// `accounted` replicas seen (running, or placed on a reachable node), the
+/// rest of the `desired` sit on unreachable nodes. Such an app is
+/// `unknown`, not unplaceable, even when the scheduler records it as short
+/// because it can't move them (#2826, #2867).
+pub fn unseen_cover_shortfall(desired: u32, accounted: u32, unseen: &[UnseenReplicas]) -> bool {
+    let unseen_count = unseen
+        .iter()
+        .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+    unseen_count > 0 && accounted.saturating_add(unseen_count) >= desired
+}
+
+/// What every reader says about an app whose unseen replicas make up its
+/// shortfall: where they are and since when, then, when the scheduler
+/// recorded the app as short, why it can't move them, as detail (#2867).
+/// `1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node
+/// unreachable); can't move it elsewhere: no ready node has its required
+/// labels`.
+pub fn describe_unknown(
+    unseen: &[UnseenReplicas],
+    short: Option<&crate::meat::types::Unschedulable>,
+) -> String {
+    let mut text = unseen
+        .iter()
+        .map(UnseenReplicas::describe)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some(short) = short {
+        let replicas = unseen
+            .iter()
+            .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+        let them = if replicas == 1 { "it" } else { "them" };
+        text.push_str(&format!("; can't move {them} elsewhere: {}", short.reason));
+    }
+    text
+}
+
+/// How an app is doing, worst first: `down` (it wants replicas and none
+/// run), `degraded` (some run, not all), `troubled` (all run, but a `wtf`
+/// finding is about it; the summary never says so), `unknown` (some nodes
+/// didn't answer), `running` or `stopped` (it wants none).
+// The variants have `//` comments, not `///`: doc comments on them would
+// make the schema a `oneOf` with a description per variant (#2829).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AppState {
-    /// It wants replicas and none run.
+    // It wants replicas and none run.
     Down,
-    /// Some of its replicas run, not all.
+    // Some of its replicas run, not all.
     Degraded,
-    /// Every replica runs, but a finding is about it. Only a reader that
-    /// ran `wtf`'s checks can say so; the summary never does.
+    // Every replica runs, but a finding is about it. Only a reader that
+    // ran `wtf`'s checks can say so; the summary never does.
     Troubled,
-    /// Some nodes didn't answer, so what runs there isn't known.
+    // Some nodes didn't answer, so what runs there isn't known.
     Unknown,
-    /// Every replica runs and nothing is wrong with it.
+    // Every replica runs and nothing is wrong with it.
     Running,
-    /// It wants no replicas.
+    // It wants no replicas.
     Stopped,
 }
 
@@ -447,22 +597,26 @@ impl AppState {
 /// `running` counts replicas running on the nodes that answered; with
 /// `nodes_unanswered`, a low count may only mean a node's answer is
 /// missing, so the app is `unknown` rather than `down` or `degraded`.
-/// `has_findings` says a `wtf` finding is about the app.
+/// `unseen` counts its replicas placed on suspect or dead nodes, which may
+/// still run: when they make up the shortfall, the app is `unknown` too
+/// (#2826). `has_findings` says a `wtf` finding is about the app.
 pub fn app_state(
     desired: u32,
     running: u32,
+    unseen: u32,
     nodes_unanswered: bool,
     has_findings: bool,
 ) -> AppState {
+    let short = running.saturating_add(unseen) < desired;
     if desired == 0 {
         AppState::Stopped
-    } else if running == 0 && !nodes_unanswered {
+    } else if short && running == 0 && !nodes_unanswered {
         AppState::Down
-    } else if running < desired && !nodes_unanswered {
+    } else if short && !nodes_unanswered {
         AppState::Degraded
     } else if has_findings {
         AppState::Troubled
-    } else if nodes_unanswered {
+    } else if nodes_unanswered || running < desired {
         AppState::Unknown
     } else {
         AppState::Running
@@ -493,6 +647,10 @@ pub struct JobsSection {
     pub succeeded_last_hour: u32,
     /// Runs that failed, or finished with failed tasks, in the last hour.
     pub failed_last_hour: u32,
+    /// The last-hour counts are lower bounds: the cluster has dropped some
+    /// of a namespace's finished runs from the last hour (#2643).
+    // It keeps only each namespace's newest finished runs.
+    pub last_hour_at_least: bool,
     /// Job definitions with a schedule (`cron`).
     pub scheduled: u32,
 }
@@ -500,11 +658,9 @@ pub struct JobsSection {
 /// Whether log ingestion is live.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogsSection {
-    /// The newest line any node ingested, Unix milliseconds. `None` when no
-    /// node has ingested a line.
+    /// The newest line any node ingested, Unix milliseconds.
     pub newest_unix_ms: Option<u64>,
-    /// The node whose newest line is oldest: the one ingestion is behind
-    /// on. `None` when fewer than one node has ingested a line.
+    /// The node whose newest line is oldest: ingestion is behind there.
     pub slowest: Option<NodeTime>,
 }
 
@@ -538,6 +694,18 @@ pub struct FaultBrief {
     pub namespace: Option<String>,
     /// Seconds until it expires.
     pub remaining_seconds: u64,
+    /// When it started, in Unix seconds (#2843).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_secs: Option<u64>,
+    /// How long it was asked to run, in seconds; zero for a kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// Why it was injected: `--reason`, or a scenario step's description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The injection it copies, `node/id`; copies count once (#2876).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<String>,
 }
 
 /// Alerts firing now.
@@ -567,11 +735,45 @@ pub struct CertBrief {
     pub not_after_unix_seconds: u64,
 }
 
+/// The cluster's failover addresses (#2109): one entry per address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrontDoorSection {
+    /// Each declared address, by name.
+    pub addresses: Vec<FrontDoorAddress>,
+}
+
+/// One failover address and its holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrontDoorAddress {
+    /// Its name.
+    pub name: String,
+    /// The address.
+    pub address: String,
+    /// The node that holds it, if any.
+    pub holder: Option<String>,
+}
+
+impl FrontDoorSection {
+    /// The section from the council's records.
+    pub fn of(addresses: &crate::address::FailoverAddresses) -> Self {
+        Self {
+            addresses: addresses
+                .records
+                .iter()
+                .map(|(name, record)| FrontDoorAddress {
+                    name: name.to_string(),
+                    address: record.network.address.to_string(),
+                    holder: record.holder.as_ref().map(|node| node.0.clone()),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// GitOps sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitOpsSection {
-    /// Whether a GitOps repository is configured. When it isn't, the other
-    /// fields are empty and readers hide the line.
+    /// Whether GitOps is configured; when not, the rest is empty.
     pub configured: bool,
     /// The commit last applied.
     pub commit: Option<String>,
@@ -591,11 +793,11 @@ pub struct AgentsSection {
     pub first_leases: Vec<LeaseBrief>,
     /// Proposals waiting for approval.
     pub waiting: u32,
-    /// Waiting proposals that can't apply as they stand: an app they touch
-    /// changed after they were made, someone else's lease covers one, or
-    /// they outlived their TTL.
+    /// Waiting proposals that can't apply as they stand.
+    // An app they touch changed after they were made, someone else's lease
+    // covers one, or they outlived their TTL.
     pub stale: u32,
-    /// The waiting proposals, stale ones first, then oldest first, at most
+    /// Waiting proposals, stale then oldest first, at most
     /// [`SUMMARY_LIST_MAX`].
     pub first_proposals: Vec<ProposalBrief>,
 }
@@ -815,8 +1017,14 @@ pub struct LeaderView {
     pub upgrade_in_progress: bool,
     /// GitOps sync.
     pub gitops: GitOpsSection,
+    /// The failover addresses and their holders (#2109).
+    #[serde(default)]
+    pub front_door: FrontDoorSection,
     /// Job runs.
     pub jobs: Vec<JobRun>,
+    /// Namespaces that may have dropped runs that finished in the last
+    /// hour, so their counts there are a lower bound (#2643).
+    pub jobs_trimmed: Vec<String>,
     /// Every live agent lease.
     pub leases: Vec<crate::proposal::lease::LeaseView>,
     /// Every proposal waiting for approval.
@@ -988,7 +1196,16 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
         },
         apps: match leader {
             Ok(view) => Section::from_nodes(
-                apps_section(&view.apps, shares, !inputs.unanswered.is_empty()),
+                apps_section(
+                    &view.apps,
+                    shares,
+                    &inputs
+                        .members
+                        .as_deref()
+                        .map(unreachable_nodes)
+                        .unwrap_or_default(),
+                    !inputs.unanswered.is_empty(),
+                ),
                 coverage,
                 &reasons,
             ),
@@ -1001,7 +1218,11 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             Err(_) => Section::missing(leader_missing("desired replicas")),
         },
         jobs: match leader {
-            Ok(view) => Section::complete(jobs_section(&view.jobs, inputs.now_unix_ms / 1000)),
+            Ok(view) => Section::complete(jobs_section(
+                &view.jobs,
+                &view.jobs_trimmed,
+                inputs.now_unix_ms / 1000,
+            )),
             Err(_) => Section::missing(leader_missing("jobs")),
         },
         logs: if visibility.scoped {
@@ -1019,6 +1240,10 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
         gitops: match leader {
             Ok(view) => Section::complete(view.gitops.clone()),
             Err(_) => Section::missing(leader_missing("GitOps")),
+        },
+        front_door: match leader {
+            Ok(view) => Section::complete(view.front_door.clone()),
+            Err(_) => Section::missing(leader_missing("the failover addresses")),
         },
         agents: match leader {
             Ok(view) => Section::complete(agents_section(&view.leases, &view.proposals)),
@@ -1269,6 +1494,7 @@ fn running_per_app(shares: &[NodeSummary]) -> std::collections::HashMap<(&str, &
 fn apps_section(
     desired: &[crate::bun::diagnostics::DesiredAppEvidence],
     shares: &[NodeSummary],
+    unreachable: &BTreeMap<String, Option<u64>>,
     nodes_unanswered: bool,
 ) -> AppsSection {
     let running = running_per_app(shares);
@@ -1282,7 +1508,15 @@ fn apps_section(
             .get(&(app.app.as_str(), app.namespace.as_str()))
             .copied()
             .unwrap_or(0);
-        let state = app_state(app.desired_replicas, running, nodes_unanswered, false);
+        let unseen = unseen_replicas(&app.placements, unreachable);
+        let unseen_count = unseen.iter().map(|u| u.replicas).sum::<u32>();
+        let state = app_state(
+            app.desired_replicas,
+            running,
+            unseen_count,
+            nodes_unanswered,
+            false,
+        );
         match state {
             AppState::Down => section.down += 1,
             AppState::Degraded => section.degraded += 1,
@@ -1290,7 +1524,12 @@ fn apps_section(
             AppState::Running | AppState::Troubled => section.running += 1,
             AppState::Stopped => section.stopped += 1,
         }
-        if app.unschedulable.is_some() {
+        // The scheduler records an app pinned to a dead node as short,
+        // since it can't move it. While the replica it keeps there may still
+        // run, that's an unknown, not a shortfall (#2826).
+        if app.unschedulable.is_some()
+            && running.saturating_add(unseen_count) < app.desired_replicas
+        {
             section.unschedulable += 1;
         }
         if state < AppState::Running {
@@ -1300,6 +1539,7 @@ fn apps_section(
                 state,
                 desired: app.desired_replicas,
                 running,
+                unseen,
             });
         }
     }
@@ -1322,15 +1562,18 @@ fn instances_section(
 }
 
 /// How far back "the last hour" reaches, in seconds.
-const LAST_HOUR_SECONDS: u64 = 3600;
+pub(crate) const LAST_HOUR_SECONDS: u64 = 3600;
 
-fn jobs_section(runs: &[JobRun], now_unix_seconds: u64) -> JobsSection {
+fn jobs_section(runs: &[JobRun], trimmed: &[String], now_unix_seconds: u64) -> JobsSection {
     let recent = |run: &JobRun| {
         run.finished_at_unix_seconds
             .is_some_and(|at| now_unix_seconds.saturating_sub(at) <= LAST_HOUR_SECONDS)
     };
     let mut section = JobsSection::default();
     for run in runs {
+        if recent(run) && trimmed.contains(&run.namespace) {
+            section.last_hour_at_least = true;
+        }
         match run.state {
             JobRunState::Running => {
                 section.running += 1;
@@ -1366,7 +1609,15 @@ fn logs_section(shares: &[NodeSummary]) -> LogsSection {
 }
 
 fn faults_section(shares: &[NodeSummary]) -> FaultsSection {
-    let mut faults: Vec<FaultBrief> = shares.iter().flat_map(|s| s.faults.clone()).collect();
+    let mut faults: Vec<FaultBrief> = Vec::new();
+    for fault in shares.iter().flat_map(|s| &s.faults) {
+        // One injection on several nodes is one fault (#2876).
+        let seen = fault.injection.is_some()
+            && faults.iter().any(|kept| kept.injection == fault.injection);
+        if !seen {
+            faults.push(fault.clone());
+        }
+    }
     let active = count(faults.len());
     faults.sort_by(|a, b| {
         (a.remaining_seconds, &a.target, &a.kind).cmp(&(b.remaining_seconds, &b.target, &b.kind))
@@ -1517,17 +1768,18 @@ mod tests {
         let header = &definitions["SectionHeader"];
         assert!(header["properties"]["source"].is_object(), "{header}");
         assert!(header["properties"]["coverage"].is_object(), "{header}");
-        assert_eq!(header["required"], serde_json::json!(["source"]));
+        assert_eq!(header["required"], serde_json::json!(["source", "value"]));
 
         let nodes = &schema["properties"]["nodes"];
-        assert_eq!(
-            nodes["allOf"][0]["$ref"], "#/$defs/SectionHeader",
-            "{nodes}"
-        );
+        assert_eq!(nodes["$ref"], "#/$defs/SectionHeader", "{nodes}");
+        assert!(nodes.get("allOf").is_none(), "{nodes}");
         let value = nodes["properties"]["value"].to_string();
         assert!(value.contains("#/$defs/NodesSection"), "{value}");
         assert!(value.contains("null"), "absent never means zero: {value}");
-        assert_eq!(nodes["required"], serde_json::json!(["value"]), "{nodes}");
+        assert!(
+            nodes.get("required").is_none(),
+            "the header requires it: {nodes}"
+        );
         assert_eq!(
             nodes["description"], "Gossip membership by state.",
             "the field keeps its own description"
@@ -1654,26 +1906,37 @@ mod tests {
 
     #[test]
     fn an_app_that_wants_nothing_is_stopped() {
-        assert_eq!(app_state(0, 0, false, false), AppState::Stopped);
-        assert_eq!(app_state(0, 0, true, true), AppState::Stopped);
+        assert_eq!(app_state(0, 0, 0, false, false), AppState::Stopped);
+        assert_eq!(app_state(0, 0, 0, true, true), AppState::Stopped);
     }
 
     #[test]
     fn an_app_with_no_replicas_running_is_down_and_with_some_is_degraded() {
-        assert_eq!(app_state(3, 0, false, false), AppState::Down);
-        assert_eq!(app_state(3, 1, false, false), AppState::Degraded);
+        assert_eq!(app_state(3, 0, 0, false, false), AppState::Down);
+        assert_eq!(app_state(3, 1, 0, false, false), AppState::Degraded);
     }
 
     #[test]
     fn a_missing_node_makes_a_short_app_unknown_rather_than_down() {
-        assert_eq!(app_state(3, 0, true, false), AppState::Unknown);
-        assert_eq!(app_state(3, 1, true, false), AppState::Unknown);
+        assert_eq!(app_state(3, 0, 0, true, false), AppState::Unknown);
+        assert_eq!(app_state(3, 1, 0, true, false), AppState::Unknown);
+    }
+
+    /// #2826: replicas placed on a suspect or dead node may still run, so
+    /// they make a short app unknown, as long as they cover the shortfall.
+    #[test]
+    fn unseen_replicas_make_a_short_app_unknown_only_if_they_cover_it() {
+        assert_eq!(app_state(1, 0, 1, false, false), AppState::Unknown);
+        assert_eq!(app_state(3, 2, 1, false, false), AppState::Unknown);
+        assert_eq!(app_state(3, 1, 1, false, false), AppState::Degraded);
+        assert_eq!(app_state(3, 0, 2, false, false), AppState::Down);
+        assert_eq!(app_state(2, 2, 1, false, false), AppState::Running);
     }
 
     #[test]
     fn a_finding_makes_a_full_app_troubled() {
-        assert_eq!(app_state(2, 2, false, true), AppState::Troubled);
-        assert_eq!(app_state(2, 2, false, false), AppState::Running);
+        assert_eq!(app_state(2, 2, 0, false, true), AppState::Troubled);
+        assert_eq!(app_state(2, 2, 0, false, false), AppState::Running);
     }
 
     #[test]
@@ -1701,6 +1964,7 @@ mod tests {
 
     fn member(name: &str, state: &str) -> crate::bun::agent::NodeStatus {
         crate::bun::agent::NodeStatus {
+            unreachable_since_unix_ms: None,
             node_id: name.to_string(),
             address: "127.0.0.1:9000".to_string(),
             api_address: None,
@@ -1767,6 +2031,7 @@ mod tests {
             volume_homes: Vec::new(),
             rollout_failed: None,
             owner: None,
+            cpu_autoscale: None,
         }
     }
 
@@ -1802,7 +2067,9 @@ mod tests {
                 synced_at_unix_seconds: None,
                 error: None,
             },
+            front_door: FrontDoorSection::default(),
             jobs: Vec::new(),
+            jobs_trimmed: Vec::new(),
             leases: Vec::new(),
             proposals: Vec::new(),
         }
@@ -1961,6 +2228,147 @@ mod tests {
         // Gossip and capacity come from one place each, which answered.
         assert_eq!(summary.gossip.source, Source::Complete);
         assert_eq!(summary.capacity.source, Source::Complete);
+    }
+
+    /// #2826: `ledger` is pinned to node-3, and gossip has declared node-3
+    /// dead. The scheduler keeps the placement, since no other node can
+    /// take it, and records the app as short. Its replica may still run;
+    /// nobody can see it. So the app is unknown, its last known node and
+    /// since when are listed, and it doesn't count as unschedulable.
+    fn ledger_on_a_dead_node() -> SummaryInputs {
+        let mut inputs = healthy();
+        let mut dead = member("node-3", "dead");
+        dead.unreachable_since_unix_ms = Some(NOW_MS - 90_000);
+        inputs.members = Ok(vec![
+            member("node-1", "alive"),
+            member("node-2", "alive"),
+            dead,
+        ]);
+        inputs.shares.pop();
+        let mut ledger = desired("ledger", 1);
+        ledger.placements = BTreeMap::from([("node-3".to_string(), 1)]);
+        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        if let Ok(view) = &mut inputs.leader {
+            view.apps = vec![ledger];
+        }
+        inputs
+    }
+
+    #[test]
+    fn an_app_on_a_dead_node_is_unknown_with_its_last_known_node() {
+        let apps = assemble(&ledger_on_a_dead_node()).apps.value.unwrap();
+        assert_eq!((apps.unknown, apps.down, apps.unschedulable), (1, 0, 0));
+        assert_eq!(
+            apps.worst,
+            [AppBrief {
+                app: "ledger".to_string(),
+                namespace: "default".to_string(),
+                state: AppState::Unknown,
+                desired: 1,
+                running: 0,
+                unseen: vec![UnseenReplicas {
+                    node: "node-3".to_string(),
+                    replicas: 1,
+                    since_unix_ms: Some(NOW_MS - 90_000),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn the_apps_line_names_the_node_an_unseen_replica_was_last_on() {
+        let summary = assemble(&ledger_on_a_dead_node());
+        let line = verdict::section_lines(&summary)
+            .into_iter()
+            .find(|line| line.section == "apps")
+            .unwrap();
+        assert_eq!(
+            line.text,
+            "1: 0 running, 1 unknown; ledger: 1 replica on node-3, state unknown since \
+             2027-01-15T07:58:30Z (node unreachable)"
+        );
+        assert_eq!(line.mark, verdict::Mark::Problem);
+    }
+
+    /// #2867: every reader words an app on an unreachable node the same
+    /// way: where it is and since when, then why the scheduler can't move
+    /// it, as detail.
+    #[test]
+    fn an_unknown_app_names_its_node_then_why_it_cant_move() {
+        let unseen = [UnseenReplicas {
+            node: "gym-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }];
+        assert!(unseen_cover_shortfall(1, 0, &unseen));
+        assert!(unseen_cover_shortfall(3, 2, &unseen));
+        assert!(!unseen_cover_shortfall(3, 1, &unseen));
+        assert!(!unseen_cover_shortfall(1, 0, &[]));
+        let short = crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        };
+        assert_eq!(
+            describe_unknown(&unseen, Some(&short)),
+            "1 replica on gym-3, state unknown since 2027-01-15T08:00:00Z (node unreachable); \
+             can't move it elsewhere: no ready node has its required labels"
+        );
+        assert_eq!(
+            describe_unknown(&unseen, None),
+            "1 replica on gym-3, state unknown since 2027-01-15T08:00:00Z (node unreachable)"
+        );
+    }
+
+    /// The same app with a second replica that has no node at all is still
+    /// unschedulable: what's on node-3 doesn't cover the shortfall.
+    #[test]
+    fn an_app_short_beyond_its_unseen_replicas_stays_unschedulable() {
+        let mut inputs = ledger_on_a_dead_node();
+        if let Ok(view) = &mut inputs.leader {
+            view.apps[0].desired_replicas = 2;
+        }
+        let apps = assemble(&inputs).apps.value.unwrap();
+        assert_eq!((apps.down, apps.unknown, apps.unschedulable), (1, 0, 1));
+        assert_eq!(
+            apps.worst[0].unseen.len(),
+            1,
+            "the node-3 replica is still named"
+        );
+    }
+
+    /// A suspect node is unreachable too; an alive one isn't, so a replica
+    /// placed there and not running is down, as before.
+    #[test]
+    fn only_suspect_and_dead_members_hide_their_replicas() {
+        let mut members = vec![
+            member("node-1", "alive"),
+            member("node-2", "suspect"),
+            member("node-3", "left"),
+        ];
+        members[1].unreachable_since_unix_ms = Some(5);
+        let unreachable = unreachable_nodes(&members);
+        assert_eq!(
+            unreachable,
+            BTreeMap::from([("node-2".to_string(), Some(5))])
+        );
+        let placements = BTreeMap::from([
+            ("node-1".to_string(), 1),
+            ("node-2".to_string(), 2),
+            ("node-3".to_string(), 1),
+        ]);
+        assert_eq!(
+            unseen_replicas(&placements, &unreachable),
+            [UnseenReplicas {
+                node: "node-2".to_string(),
+                replicas: 2,
+                since_unix_ms: Some(5),
+            }]
+        );
     }
 
     #[test]
@@ -2235,9 +2643,44 @@ mod tests {
                 tasks_running: 2,
                 succeeded_last_hour: 1,
                 failed_last_hour: 1,
+                last_hour_at_least: false,
                 scheduled: 1,
             }
         );
+    }
+
+    /// #2643: a job running every minute showed "20 succeeded in the last
+    /// hour" all day, because the cluster keeps a namespace's newest 20
+    /// finished runs. When a namespace with a run in the last hour has
+    /// dropped some, the counts say they're a lower bound; another
+    /// namespace's trimming doesn't change this one's.
+    #[test]
+    fn last_hour_counts_are_a_lower_bound_once_a_namespace_drops_runs() {
+        let run = |namespace: &str, finished: u64| JobRun {
+            name: "tick".to_string(),
+            namespace: namespace.to_string(),
+            state: JobRunState::Succeeded,
+            tasks_queued: 0,
+            tasks_running: 0,
+            finished_at_unix_seconds: Some(finished),
+        };
+        let now = NOW_MS / 1000;
+        let mut inputs = healthy();
+        if let Ok(view) = &mut inputs.leader {
+            view.jobs = (0..20)
+                .map(|minute| run("default", now - minute * 60))
+                .collect();
+            view.jobs_trimmed = vec!["default".to_string()];
+        }
+        let jobs = assemble(&inputs).jobs.value.unwrap();
+        assert_eq!(jobs.succeeded_last_hour, 20);
+        assert!(jobs.last_hour_at_least);
+
+        if let Ok(view) = &mut inputs.leader {
+            view.jobs = vec![run("default", now - 10)];
+            view.jobs_trimmed = vec!["busy".to_string()];
+        }
+        assert!(!assemble(&inputs).jobs.value.unwrap().last_hour_at_least);
     }
 
     #[test]
@@ -2249,6 +2692,10 @@ mod tests {
                 target: format!("svc-{index}"),
                 namespace: Some("default".to_string()),
                 remaining_seconds: 100 - index,
+                started_at_unix_secs: None,
+                duration_secs: None,
+                reason: None,
+                injection: None,
             })
             .collect();
         inputs.shares[1].alerts = (0..7).map(|index| format!("alert-{index}")).collect();
@@ -2259,6 +2706,60 @@ mod tests {
         assert_eq!(faults.soonest[0].target, "svc-7");
         let alerts = summary.alerts.value.unwrap();
         assert_eq!((alerts.firing, alerts.first.len()), (7, SUMMARY_LIST_MAX));
+    }
+
+    /// #2876: copies of one injection on several nodes count once.
+    #[test]
+    fn copies_of_one_injection_count_once_in_the_faults_line() {
+        let mut inputs = healthy();
+        let copy = FaultBrief {
+            kind: "delay 200ms".to_string(),
+            target: "db".to_string(),
+            namespace: Some("shop".to_string()),
+            remaining_seconds: 60,
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injection: Some("node-1/3".to_string()),
+        };
+        inputs.shares[0].faults = vec![copy.clone()];
+        inputs.shares[1].faults = vec![
+            copy.clone(),
+            FaultBrief {
+                injection: Some("node-2/1".to_string()),
+                ..copy
+            },
+        ];
+        let faults = assemble(&inputs).faults.value.unwrap();
+        assert_eq!(faults.active, 2);
+    }
+
+    /// #2843: the faults line, which `relish status`, the TUI and the
+    /// dashboard all draw, says when the fault started, for how long and
+    /// why.
+    #[test]
+    fn the_faults_line_says_when_a_fault_started_for_how_long_and_why() {
+        let mut inputs = healthy();
+        inputs.shares[0].faults = vec![FaultBrief {
+            kind: "delay 300ms from web".to_string(),
+            target: "api".to_string(),
+            namespace: Some("shop".to_string()),
+            remaining_seconds: 20 * 60,
+            started_at_unix_secs: Some(NOW_MS / 1000 - 10 * 60),
+            duration_secs: Some(30 * 60),
+            reason: Some("game day".to_string()),
+            injection: None,
+        }];
+        let summary = assemble(&inputs);
+        let line = verdict::section_lines(&summary)
+            .into_iter()
+            .find(|line| line.section == "faults")
+            .unwrap();
+        assert_eq!(
+            line.text,
+            "1 active: delay 300ms from web on api (shop), started 10 m ago for 30 m, 20 m left \
+             (\"game day\")"
+        );
     }
 
     // -- agents -----------------------------------------------------------
@@ -2361,6 +2862,8 @@ mod tests {
             of: None,
             fault: None,
             node: None,
+            set: Default::default(),
+            unset: Vec::new(),
             reason: "p99 over the SLO".to_string(),
             ttl_seconds: None,
             idempotency_key: None,

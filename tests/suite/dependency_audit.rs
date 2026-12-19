@@ -67,9 +67,10 @@ fn lock_file_has_no_bincode_and_audit_needs_no_exception_for_it() {
 }
 
 /// RUSTSEC-2024-0370: proc-macro-error is unmaintained. It came in at build
-/// time through age 0.10's i18n-embed-fl 0.7. The age bump (#1026, now at
-/// 0.11.5) moved to i18n-embed-fl 0.9.4, which uses proc-macro-error2, so the lock
-/// file must not pull it back in and the audit needs no exception for it.
+/// time through age 0.10's i18n-embed-fl 0.7. Later age releases (#1026,
+/// #2568) moved to newer i18n-embed-fl releases that use its successors, so
+/// the lock file must not pull it back in and the audit needs no exception for
+/// it.
 #[test]
 fn lock_file_has_no_proc_macro_error_and_audit_needs_no_exception_for_it() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -171,63 +172,19 @@ fn lock_file_has_no_crypto_bigint_with_timing_leaks_and_audit_needs_no_exception
     );
 }
 
-/// RUSTSEC-2026-0391 and 0395 to 0406: zstd 0.13.3 and zstd-safe 7.3.0. The
-/// source bundle (#1570) and rust-embed's include-flate moved to zstd 0.14.3,
-/// so the only crates still allowed to depend on the old line are Arrow,
-/// Parquet and DataFusion 55, until DataFusion 56 moves them to arrow 60
-/// (#1366).
+/// RUSTSEC-2026-0391 and 0395 to 0406: 13 advisories against zstd 0.13.3
+/// and zstd-safe 7.3.0. Since DataFusion 56 moved Arrow and Parquet to zstd
+/// 0.14 (#1366), Cargo.lock holds one zstd line, every locked copy must be
+/// zstd 0.14.3 or zstd-safe 8.2.0 or newer, the releases that fix all 13, and
+/// the audit must not need an exception for any of them.
 #[test]
-fn only_arrow_parquet_and_datafusion_still_lock_zstd_0_13() {
+fn lock_file_has_only_zstd_0_14_3_and_audit_needs_no_exception_for_it() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    // zstd 0.13 itself is the one package that depends on zstd-safe 7.
-    let excused = [
-        "arrow-ipc",
-        "parquet",
-        "datafusion",
-        "datafusion-datasource",
-        "zstd",
-    ];
-    for package in lock.split("[[package]]") {
-        let Some(name) = package
-            .split("\nname = \"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-        else {
-            continue;
-        };
-        let old_zstd = package.contains("\"zstd 0.13") || package.contains("\"zstd-safe 7");
-        assert!(
-            !old_zstd || excused.contains(&name),
-            "{name} depends on zstd 0.13 or zstd-safe 7"
-        );
-        if name == "reliaburger" {
-            assert!(
-                package.contains("\"zstd 0.14"),
-                "reliaburger no longer depends on zstd 0.14"
-            );
-        }
-    }
-}
-
-/// The 13 zstd advisories again: Arrow, Parquet and DataFusion 55 still ask
-/// for zstd 0.13, but the patched 0.13.4 and zstd-safe 7.4.0 (published 1
-/// November 2026) satisfy that, so every locked copy of either line must be a
-/// patched release, and the audit must not need an exception for any of them.
-#[test]
-fn lock_file_has_only_patched_zstd_and_audit_needs_no_exception_for_it() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    // The first patched release of each line Cargo.lock holds.
-    let patched = [
-        ("zstd", [0, 13, 4]),
-        ("zstd", [0, 14, 3]),
-        ("zstd-safe", [7, 4, 0]),
-        ("zstd-safe", [8, 2, 0]),
-    ];
+    let first_patched = [("zstd", [0, 14, 3]), ("zstd-safe", [8, 2, 0])];
     let mut checked = 0;
     for package in lock.split("[[package]]") {
-        for (name, first_patched) in patched {
+        for (name, first_patched) in first_patched {
             if !package.contains(&format!("\nname = \"{name}\"\n")) {
                 continue;
             }
@@ -239,26 +196,36 @@ fn lock_file_has_only_patched_zstd_and_audit_needs_no_exception_for_it() {
                 .split('.')
                 .map(|part| part.parse().unwrap())
                 .collect();
-            if version[..2] != first_patched[..2] {
-                continue;
-            }
+            // Ordering compares 0.13.9 below 0.14.3, so an old line fails too.
             assert!(
                 version.as_slice() >= first_patched.as_slice(),
-                "Cargo.lock locks {name} {version:?}"
+                "Cargo.lock locks {name} {version:?}, older than {first_patched:?}"
             );
             checked += 1;
         }
     }
-    // A line that disappears should take its row out of `patched`, not let
-    // the test pass on nothing.
-    assert_eq!(checked, patched.len(), "Cargo.lock lost a zstd line");
+    // One copy of each: a second line would mean something pulls an old one
+    // back in, and none at all would let the test pass on nothing.
+    assert_eq!(
+        checked,
+        first_patched.len(),
+        "Cargo.lock holds {checked} zstd packages"
+    );
+    let ours = lock
+        .split("[[package]]")
+        .find(|package| package.contains("\nname = \"reliaburger\"\n"))
+        .unwrap();
+    assert!(
+        ours.contains("\n \"zstd\",\n"),
+        "reliaburger no longer depends on zstd"
+    );
     let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
     for id in [
         "0391", "0395", "0396", "0397", "0398", "0399", "0400", "0401", "0402", "0403", "0404",
         "0405", "0406",
     ] {
         assert!(
-            !audit.contains(&format!("\"RUSTSEC-2026-{id}\"")),
+            !audit.contains(&format!("RUSTSEC-2026-{id}\"")),
             ".cargo/audit.toml ignores RUSTSEC-2026-{id}"
         );
     }
@@ -298,51 +265,119 @@ fn only_dependencies_lock_the_unmaintained_time_crates_and_audit_excuses_only_th
     }
 }
 
-/// RUSTSEC-2026-0620: curve25519-dalek before 5.1.0 can compute a wrong scalar
-/// multiplication on its AVX-512 backend. In 4.1.3 that backend exists only
-/// when the crate is built with a nightly compiler (its build script emits
-/// `cfg(nightly)` only then), and our release builds use stable. Only
-/// x25519-dalek, through age, locks it, and x25519's x-only multiplication
-/// is unaffected anyway. Reliaburger must not depend on curve25519-dalek
-/// itself, nothing may force its backend or an AVX-512 target CPU, and the
-/// exception must go once no curve25519-dalek before 5.1.0 is locked.
+/// chrono (RUSTSEC-2026-0543) stays excused only while crates we can't
+/// replace without a rewrite still need it: Arrow, Parquet, DataFusion,
+/// object_store, oci-client and openraft 0.9. rmcp 3.13, schemars and
+/// prometheus-parse 0.3 moved to jiff or dropped it (#2036), so a crate
+/// outside this list that brings chrono back fails here, and the exception
+/// can't quietly gain new users.
 #[test]
-fn only_x25519_locks_curve25519_dalek_4_and_audit_excuses_it_only_while_locked() {
+fn only_known_dependencies_lock_chrono() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
-    let packages: Vec<&str> = lock.split("[[package]]").collect();
-    let vulnerable_locked = packages.iter().any(|package| {
-        package.contains("\nname = \"curve25519-dalek\"\n")
-            && (package.contains("\nversion = \"4.") || package.contains("\nversion = \"5.0."))
-    });
-    for package in &packages {
-        let depends = package.contains("\n \"curve25519-dalek\",\n")
-            || package.contains("\n \"curve25519-dalek ");
-        if depends {
-            assert!(
-                package.contains("\nname = \"x25519-dalek\"\n"),
-                "a crate other than x25519-dalek depends on curve25519-dalek:{package}"
-            );
+    let allowed_prefixes = ["arrow-", "datafusion", "openraft"];
+    let allowed = ["chrono-tz", "object_store", "oci-client", "parquet"];
+    for package in lock.split("[[package]]") {
+        if !package.contains("\n \"chrono\",\n") && !package.contains("\n \"chrono ") {
+            continue;
         }
+        let name = package
+            .split("\nname = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        assert!(
+            allowed.contains(&name) || allowed_prefixes.iter().any(|p| name.starts_with(p)),
+            "{name} depends on chrono, which is unmaintained (RUSTSEC-2026-0543)"
+        );
     }
-    let ignored = audit.contains("\"RUSTSEC-2026-0620\"");
+}
+
+/// RUSTSEC-2026-0620: curve25519-dalek before 5.1.0 can compute a wrong scalar
+/// multiplication on its AVX-512 backend. Only x25519-dalek 2, through age
+/// 0.11.5, locked 4.1.3, and the audit excused it while it was locked. age
+/// 0.13 moved to x25519-dalek 3 and curve25519-dalek 5 (#2568), so no
+/// vulnerable release may come back and the exception must stay gone.
+#[test]
+fn lock_file_has_no_curve25519_dalek_before_5_1_and_audit_needs_no_exception_for_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    for package in lock.split("[[package]]") {
+        if !package.contains("\nname = \"curve25519-dalek\"\n") {
+            continue;
+        }
+        let version: Vec<u64> = package
+            .split("\nversion = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert!(
+            version.as_slice() >= [5, 1, 0].as_slice(),
+            "Cargo.lock locks curve25519-dalek {version:?}"
+        );
+    }
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
     assert!(
-        vulnerable_locked || !ignored,
-        ".cargo/audit.toml ignores RUSTSEC-2026-0620 but Cargo.lock no longer locks curve25519-dalek before 5.1.0"
+        !audit.contains("\"RUSTSEC-2026-0620\""),
+        ".cargo/audit.toml ignores RUSTSEC-2026-0620"
     );
-    let config = std::fs::read_to_string(root.join(".cargo/config.toml")).unwrap_or_default();
-    for forced in ["curve25519_dalek_backend", "target-cpu", "avx512"] {
-        assert!(
-            !config.contains(forced),
-            ".cargo/config.toml sets {forced}, which could select curve25519-dalek's AVX-512 backend"
-        );
-    }
-    for file in ["rust-toolchain", "rust-toolchain.toml"] {
-        let toolchain = std::fs::read_to_string(root.join(file)).unwrap_or_default();
-        assert!(
-            !toolchain.contains("nightly"),
-            "{file} picks nightly, which compiles curve25519-dalek 4's AVX-512 backend"
-        );
-    }
+}
+
+/// RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. It came in at build
+/// time through age 0.11.5's i18n-embed-fl 0.9.4. age 0.13 takes
+/// i18n-embed-fl 0.10, which uses proc-macro-error3 (#2568), so the lock file
+/// must not pull it back in and the audit needs no exception for it.
+#[test]
+fn lock_file_has_no_proc_macro_error2_and_audit_needs_no_exception_for_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    assert!(
+        !lock.contains("name = \"proc-macro-error2\""),
+        "Cargo.lock contains proc-macro-error2 again"
+    );
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
+    assert!(
+        !audit.contains("\"RUSTSEC-2026-0173\""),
+        ".cargo/audit.toml still ignores RUSTSEC-2026-0173"
+    );
+}
+
+/// Every exception in `.cargo/audit.toml` carries one review date. The
+/// `Makefile` holds it once, as `AUDIT_REVIEW_DUE`, and `make audit` fails
+/// after it. The `Next review:` line in `.cargo/audit.toml` must name the same
+/// date, so a review that moves one can't forget the other.
+#[test]
+fn audit_review_date_is_one_date_in_the_makefile_and_audit_toml() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let makefile = std::fs::read_to_string(root.join("Makefile")).unwrap();
+    let due = makefile
+        .lines()
+        .find_map(|line| line.strip_prefix("AUDIT_REVIEW_DUE := "))
+        .expect("the Makefile sets AUDIT_REVIEW_DUE")
+        .trim();
+    let parts: Vec<&str> = due.split('-').collect();
+    assert!(
+        parts.len() == 3
+            && [4, 2, 2]
+                .iter()
+                .zip(&parts)
+                .all(|(len, part)| part.len() == *len && part.bytes().all(|b| b.is_ascii_digit())),
+        "AUDIT_REVIEW_DUE is {due:?}, not a YYYY-MM-DD date"
+    );
+    assert!(
+        !makefile.contains("expiry=20"),
+        "make audit hard-codes its expiry instead of reading AUDIT_REVIEW_DUE"
+    );
+    let audit = std::fs::read_to_string(root.join(".cargo/audit.toml")).unwrap();
+    let next = audit
+        .lines()
+        .find(|line| line.starts_with("# Next review:"))
+        .expect(".cargo/audit.toml has a Next review line");
+    assert!(
+        next.contains(due),
+        ".cargo/audit.toml says {next:?}, but the Makefile's AUDIT_REVIEW_DUE is {due}"
+    );
 }

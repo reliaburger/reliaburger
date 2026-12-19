@@ -21,12 +21,11 @@ const MAX_FUNCTION_REACH: usize = 200;
 /// The arguments of `relish agent source grep`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct GrepArgs {
-    /// A Rust regular expression (the `regex` crate's syntax), matched
-    /// against one line at a time.
+    /// A Rust regular expression (`regex` crate syntax), matched one line
+    /// at a time.
     pub pattern: String,
-    /// Only files whose repository-relative path matches this glob: `*` and
-    /// `?` within a path segment, `**` across them. A glob without `/`
-    /// matches file names, and a directory matches everything under it.
+    /// Only files matching this glob (`**` crosses directories); one
+    /// without `/` matches file names, a directory everything under it.
     #[arg(long)]
     pub path: Option<String>,
     /// Lines of context before and after each match.
@@ -59,6 +58,7 @@ pub struct GrepData {
     /// The regular expression.
     pub pattern: String,
     /// The `--path` glob, if one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Whether case was ignored.
     pub ignore_case: bool,
@@ -88,6 +88,7 @@ pub struct GrepMatch {
     pub after: Vec<String>,
     /// GitHub link to the line at the build's commit, when the build is
     /// clean.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 

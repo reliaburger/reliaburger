@@ -1531,8 +1531,50 @@ impl TaskArrays {
         }
     }
 
+    /// The namespaces where runs that finished at or after `since_epoch_secs`
+    /// may have been dropped already, so counting the finished runs the store
+    /// keeps from then on gives a lower bound, not the total (#2643).
+    ///
+    /// Retention drops each namespace's oldest finished runs first, once it
+    /// holds [`MAX_TERMINAL_PER_NAMESPACE`] or the cluster holds
+    /// [`MAX_TERMINAL_ARRAYS`]. A namespace at either cap whose oldest kept
+    /// run finished inside the window may have lost runs inside it too. One
+    /// whose oldest kept run is older lost only older runs.
+    pub fn namespaces_trimmed_since(
+        &self,
+        since_epoch_secs: u64,
+    ) -> std::collections::BTreeSet<String> {
+        let units = self.retention_units();
+        let at_global_cap = units.len() >= MAX_TERMINAL_ARRAYS;
+        // Oldest kept finish and count per namespace; `units` is sorted
+        // oldest first, so the first one seen is the oldest.
+        let mut namespaces: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
+        for unit in &units {
+            namespaces
+                .entry(unit.namespace)
+                .or_insert((unit.finished_at, 0))
+                .1 += 1;
+        }
+        namespaces
+            .into_iter()
+            .filter(|(_, (oldest, kept))| {
+                *oldest >= since_epoch_secs
+                    && (at_global_cap || *kept >= MAX_TERMINAL_PER_NAMESPACE)
+            })
+            .map(|(namespace, _)| namespace.to_string())
+            .collect()
+    }
+
     /// Finished retention units to drop, as `(id, is_manifest_parent)`.
     fn expired(&self, now_epoch_secs: u64, retention_secs: u64) -> Vec<(u64, bool)> {
+        let terminal = self.retention_units();
+        retention_evictions(&terminal, now_epoch_secs, retention_secs)
+    }
+
+    /// Every finished retention unit, oldest first: a run, or a manifest with
+    /// all its profiles once the last one finishes. Runs a deployment still
+    /// pins aren't units.
+    fn retention_units(&self) -> Vec<RetentionUnit<'_>> {
         let pinned: std::collections::BTreeSet<_> = self
             .deployments
             .values()
@@ -1575,7 +1617,7 @@ impl TaskArrays {
             }))
             .collect();
         terminal.sort_unstable_by_key(|unit| (unit.finished_at, unit.id));
-        retention_evictions(&terminal, now_epoch_secs, retention_secs)
+        terminal
     }
 
     /// Refuse a new run when its share of the active-run slots is full.
@@ -1688,6 +1730,43 @@ impl TaskArrays {
         self.deployments
             .iter()
             .map(|(id, record)| (id.as_str(), record))
+    }
+    /// The operation identity for an apply of `config` that carries no
+    /// `Idempotency-Key` (#2637).
+    ///
+    /// A retried apply must name the deployment it retries, so it admits
+    /// nothing twice. The identity starts as a hash of the content. When a
+    /// retained deployment has the same content, the newest one's identity
+    /// is the answer, unless a later deployment of one of its apps or jobs
+    /// made it stale: then this apply is a new deployment (A, B, then A
+    /// again runs A again), named by a hash of the stale one's identity, so
+    /// a retry of it finds it.
+    pub fn deployment_identity(
+        &self,
+        config: &crate::config::Config,
+        declared_images: &BTreeMap<String, String>,
+    ) -> Result<String, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes))[..32].to_string();
+        let Some((id, latest)) = self
+            .deployments
+            .iter()
+            .filter(|(_, record)| {
+                *record.config == *config && record.declared_images == *declared_images
+            })
+            .max_by_key(|(_, record)| record.sequence)
+        else {
+            return Ok(digest(&serde_json::to_vec(&(config, declared_images))?));
+        };
+        let stale = self
+            .deployments
+            .values()
+            .any(|other| other.sequence > latest.sequence && other.shares_workload(latest));
+        Ok(if stale {
+            digest(id.as_bytes())
+        } else {
+            id.clone()
+        })
     }
     /// Durable workload ownership, shared by apply, cron and direct run admission.
     pub fn deployment_owner(&self, name: &str, namespace: &str) -> Option<&str> {
@@ -1905,6 +1984,12 @@ impl TaskArrays {
                 }
                 // Leave room for this one's receipt once it settles.
                 self.trim_completed_deployments(MAX_COMPLETED_DEPLOYMENTS - 1);
+                let sequence = self
+                    .deployments
+                    .values()
+                    .map(|record| record.sequence)
+                    .max()
+                    .map_or(1, |latest| latest + 1);
                 let mut record = DeploymentRecord {
                     config: config.clone(),
                     declared_images: declared_images.clone(),
@@ -1916,6 +2001,7 @@ impl TaskArrays {
                     outcome: None,
                     finished_at: None,
                     submitted_at_epoch_secs: *now_epoch_secs,
+                    sequence,
                 };
                 // Ownership is recorded before prune can discard an earlier hook result.
                 self.deployments
@@ -2757,6 +2843,42 @@ mod tests {
         }
         assert_eq!(leader, follower);
         assert!(!leader.has_expired(201 + TERMINAL_RETENTION_SECS, TERMINAL_RETENTION_SECS));
+    }
+
+    /// #2643: once a namespace keeps only its newest finished runs, a count
+    /// of the runs that finished since a moment can miss the ones it
+    /// dropped. Each run here finishes one second after the last.
+    #[test]
+    fn a_namespace_at_its_cap_may_have_dropped_runs_inside_the_window() {
+        let finish = |arrays: &mut TaskArrays, ids: std::ops::RangeInclusive<u64>| {
+            for id in ids {
+                registered(arrays, &register(4, 4, 1000 + id), id);
+                arrays
+                    .apply(
+                        &TaskArrayWrite::Cancel {
+                            now_epoch_secs: 1000 + id,
+                            batch_id: id,
+                        },
+                        || 0,
+                    )
+                    .unwrap();
+            }
+        };
+        let mut few = TaskArrays::default();
+        finish(&mut few, 1..=5);
+        assert!(few.namespaces_trimmed_since(0).is_empty());
+
+        let mut many = TaskArrays::default();
+        finish(&mut many, 1..=(MAX_TERMINAL_PER_NAMESPACE as u64 + 5));
+        // A registration prunes the store down to the cap.
+        registered(&mut many, &register(4, 4, 2000), 1000);
+        // Runs 6 to 25 are kept, so 1 to 5 were dropped.
+        assert_eq!(
+            many.namespaces_trimmed_since(1006),
+            std::collections::BTreeSet::from(["default".to_string()])
+        );
+        // From after the oldest kept run, every dropped run is older still.
+        assert!(many.namespaces_trimmed_since(1007).is_empty());
     }
 
     #[test]

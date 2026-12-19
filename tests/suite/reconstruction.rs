@@ -24,11 +24,16 @@ use crate::admission_fixture::write_admission_fixture;
 use crate::cluster_support;
 use cluster_support::wait_for_leader;
 
-fn fast_council_config() -> CouncilConfig {
+/// Raft timings for councils these tests only need as a stable leader.
+/// The leader is taken once, and a heartbeat starved for a few hundred
+/// milliseconds on a busy or instrumented host would end a sub-second
+/// election timeout and depose it; one to two seconds leaves room for that
+/// (#2801).
+fn stable_council_config() -> CouncilConfig {
     CouncilConfig {
         heartbeat_interval_ms: 50,
-        election_timeout_min_ms: 200,
-        election_timeout_max_ms: 400,
+        election_timeout_min_ms: 1000,
+        election_timeout_max_ms: 2000,
         snapshot_threshold: 100,
         max_in_snapshot_log_to_keep: 50,
     }
@@ -57,7 +62,7 @@ async fn create_cluster(n: u64) -> (Vec<CouncilNode>, InMemoryRaftRouter) {
         let network = InMemoryRaftNetworkFactory::new(id, router.clone());
         let node = CouncilNode::new(
             id,
-            fast_council_config(),
+            stable_council_config(),
             network,
             MemLogStore::new(),
             CouncilStateMachine::new(),
@@ -130,7 +135,7 @@ async fn reconstruction_matching_state_no_corrections() {
     let (nodes, _router) = create_cluster(3).await;
     init_cluster(&nodes).await;
 
-    let leader_id = wait_for_leader(&nodes, Duration::from_secs(5))
+    let leader_id = wait_for_leader(&nodes, Duration::from_secs(30))
         .await
         .expect("leader should be elected");
     let leader = &nodes[(leader_id - 1) as usize];
@@ -193,7 +198,7 @@ async fn reconstruction_missing_app_detected() {
     let (nodes, _router) = create_cluster(3).await;
     init_cluster(&nodes).await;
 
-    let leader_id = wait_for_leader(&nodes, Duration::from_secs(5))
+    let leader_id = wait_for_leader(&nodes, Duration::from_secs(30))
         .await
         .expect("leader should be elected");
     let leader = &nodes[(leader_id - 1) as usize];

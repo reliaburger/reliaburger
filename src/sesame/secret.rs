@@ -41,7 +41,7 @@ pub fn generate_age_keypair(
     wrapping_ikm: &[u8],
     generation: u64,
 ) -> Result<(AgeKeypair, age::x25519::Identity), SecretError> {
-    let identity = age::x25519::Identity::generate();
+    let identity = crate::sesame::age_classic::generate_identity();
     let public_key = identity.to_public().to_string();
     let private_key_str = identity.to_string();
 
@@ -87,8 +87,7 @@ pub fn unwrap_age_identity(
 /// Returns the encrypted value in `ENC[AGE:...]` format, suitable
 /// for embedding in app config files.
 pub fn encrypt_secret(plaintext: &str, public_key: &str) -> Result<String, SecretError> {
-    let recipient: age::x25519::Recipient = public_key
-        .parse()
+    let recipient = super::age_classic::parse_recipient(public_key)
         .map_err(|e| SecretError::EncryptFailed(format!("invalid public key: {e}")))?;
 
     let encryptor =
@@ -233,8 +232,7 @@ pub fn reseal_namespace_values<'a>(
 
 /// Seal data with an age public key (used for sealing the root CA backup).
 pub fn seal_with_age(data: &[u8], public_key: &str) -> Result<Vec<u8>, SecretError> {
-    let recipient: age::x25519::Recipient = public_key
-        .parse()
+    let recipient = super::age_classic::parse_recipient(public_key)
         .map_err(|e| SecretError::EncryptFailed(format!("invalid public key: {e}")))?;
 
     let encryptor =
@@ -287,7 +285,7 @@ mod tests {
     use super::*;
 
     fn test_keypair() -> (age::x25519::Identity, String) {
-        let id = age::x25519::Identity::generate();
+        let id = crate::sesame::age_classic::generate_identity();
         let pk = id.to_public().to_string();
         (id, pk)
     }
@@ -561,5 +559,67 @@ mod tests {
             unseal_with_age(sealed, &fixture_identity()).unwrap(),
             b"fixture sealed bytes"
         );
+    }
+
+    // Values sealed by an age 0.11.5 build (Reliaburger 0.2.3 to 0.3.x),
+    // checked in before the move to age 0.13 (#2568). The key file is in
+    // `relish secret keygen`'s format.
+    fn age_0_11_identity() -> age::x25519::Identity {
+        include_str!("../../tests/fixtures/age/0.11/operator-key.txt")
+            .lines()
+            .find(|line| line.starts_with("AGE-SECRET-KEY-1"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_env_secret_sealed_by_age_0_11_still_decrypts() {
+        let sealed = include_str!("../../tests/fixtures/age/0.11/secret-env.txt").trim();
+        assert!(is_encrypted(sealed));
+        assert_eq!(
+            decrypt_secret(sealed, &age_0_11_identity()).unwrap(),
+            "fixture-secret-value"
+        );
+    }
+
+    #[test]
+    fn a_root_key_sealed_by_age_0_11_still_unseals() {
+        let sealed = include_bytes!("../../tests/fixtures/age/0.11/sealed-root-key.age");
+        assert_eq!(
+            unseal_with_age(sealed, &age_0_11_identity()).unwrap(),
+            b"fixture sealed bytes"
+        );
+    }
+
+    /// What we seal today must stay plain age v1 with one X25519 stanza,
+    /// which every age release since 0.10 opens, so a node or operator
+    /// tool on an older build can still read it. age 0.13 deprecates X25519
+    /// in favour of post-quantum recipients (`age1pq1...`), which older
+    /// releases can't open; moving to them is a format change (#2568).
+    #[test]
+    fn new_seals_use_the_age_v1_x25519_stanza_older_releases_read() {
+        let (identity, public_key) = test_keypair();
+        let sealed = seal_with_age(b"bytes", &public_key).unwrap();
+        let header = String::from_utf8_lossy(&sealed).into_owned();
+        let mut lines = header.lines();
+        assert_eq!(lines.next(), Some("age-encryption.org/v1"));
+        // age adds a random "grease" stanza now and then, which every
+        // reader skips; the rest must be the one X25519 stanza.
+        let stanzas: Vec<&str> = lines
+            .take_while(|line| !line.starts_with("---"))
+            .filter_map(|line| line.strip_prefix("-> "))
+            .filter_map(|stanza| stanza.split(' ').next())
+            .filter(|tag| !tag.ends_with("-grease"))
+            .collect();
+        assert_eq!(stanzas, ["X25519"], "{header}");
+        assert_eq!(unseal_with_age(&sealed, &identity).unwrap(), b"bytes");
+
+        let value = encrypt_secret("value", &public_key).unwrap();
+        let armored = base64::engine::general_purpose::STANDARD
+            .decode(parse_enc_age(&value).unwrap())
+            .unwrap();
+        assert!(armored.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----\n"));
+        assert_eq!(decrypt_secret(&value, &identity).unwrap(), "value");
     }
 }

@@ -3,17 +3,22 @@
 
 The manual's "Setting up a cluster for your human" playbook gives an agent a
 cloud-init file for new machines, tells it which fields of
-`relish setup -o json` to quote, and has it quote the report's `teardown`
-command to remove the cluster. qualify-ssh-setup.sh --agent-cloud-init and
+`relish setup -o json` to quote (over SSH, from the `relish.agent`
+envelope's `data`, `next` and `warnings`), and has it quote the report's
+`teardown` command to remove the cluster. qualify-ssh-setup.sh --agent-cloud-init and
 qualify-staged-install.sh --agent use them as the manual has them:
 
   agent_setup.py cloud-init MANUAL KEY_FILE   the agent-cloud-init block's
                                               YAML, with KEY_FILE's public key
-  agent_setup.py check REPORT --kind KIND     REPORT is setup's stdout; exits 1
-                                              with each problem on stderr
+  agent_setup.py check REPORT --kind KIND     REPORT is setup's stdout: the
+                                              report for a laptop, the
+                                              `relish.agent` envelope over SSH;
+                                              exits 1 with each problem on
+                                              stderr
   agent_setup.py next REPORT                  each `next` command, one a line
   agent_setup.py get REPORT FIELD[.FIELD]     one field, such as app or
-                                              teardown.run
+                                              teardown.run, from the report or
+                                              the envelope's data
   agent_setup.py not-found ENVELOPE           exits 0 only when ENVELOPE, a
                                               `relish local ... -o json`
                                               stdout, is a `not_found` failure
@@ -78,19 +83,71 @@ def cloud_init(manual, key):
     return yaml.replace(PLACEHOLDER_KEY, key.strip())
 
 
+ENVELOPE_SCHEMA = "relish.agent/v2"
+
+
+def is_envelope(document):
+    """Whether `document` is a `relish.agent` envelope."""
+    return isinstance(document, dict) and "schema" in document and "ok" in document
+
+
+def report_view(document):
+    """The report's fields: the document itself, or for an envelope its
+    `data` with the envelope's `next` and `warnings`, where setup over SSH
+    puts them (#2557)."""
+    if not is_envelope(document):
+        return document
+    view = dict(document.get("data") or {})
+    for field in ("next", "warnings"):
+        if field in document:
+            view[field] = document[field]
+    return view
+
+
+def envelope_problems(envelope):
+    """Why `envelope` isn't the answer `setup --ssh -o json` prints."""
+    if not is_envelope(envelope):
+        return ["over SSH, stdout is not the relish.agent envelope"]
+    problems = []
+    if envelope.get("schema") != ENVELOPE_SCHEMA:
+        problems.append(f"schema is {envelope.get('schema')!r}, not {ENVELOPE_SCHEMA!r}")
+    if envelope.get("command") != "setup ssh":
+        problems.append(f"command is {envelope.get('command')!r}, not 'setup ssh'")
+    if envelope.get("ok") is not True:
+        error = envelope.get("error") or {}
+        problems.append(f"not an answer: {error.get('code')!r}: {error.get('message')}")
+    problems += [
+        f"next step {number} doesn't say whether it's read_only"
+        for number, step in enumerate(envelope.get("next") or [], start=1)
+        if not isinstance(step, dict) or not isinstance(step.get("read_only"), bool)
+    ]
+    return problems
+
+
 def report_problems(text, kind):
-    """What's wrong with setup's stdout for a `kind` cluster: [] when nothing."""
+    """What's wrong with setup's stdout for a `kind` cluster: [] when nothing.
+
+    A laptop setup prints its report; a setup over SSH prints the
+    `relish.agent` envelope with the report's facts as `data`."""
     decoder = json.JSONDecoder()
     stripped = text.strip()
     try:
-        report, end = decoder.raw_decode(stripped)
+        document, end = decoder.raw_decode(stripped)
     except json.JSONDecodeError as error:
         return [f"stdout is not one JSON document: {error}"]
     if stripped[end:].strip():
         return ["stdout holds more than one JSON document"]
-    if not isinstance(report, dict):
+    if not isinstance(document, dict):
         return ["the report is not a JSON object"]
-    problems = [f"missing field {field}" for field in REQUIRED_FIELDS if field not in report]
+    problems = []
+    if kind == "servers":
+        problems += envelope_problems(document)
+        if problems:
+            return problems
+    elif is_envelope(document):
+        return ["a laptop setup prints its report, not an envelope"]
+    report = report_view(document)
+    problems += [f"missing field {field}" for field in REQUIRED_FIELDS if field not in report]
     problems += node_problems(report.get("nodes"), kind)
     problems += next_problems(report.get("next"))
     if "warnings" in report and not isinstance(report["warnings"], list):
@@ -231,10 +288,10 @@ def main(arguments=None):
                 print(problem, file=sys.stderr)
             return 1 if problems else 0
         elif options.command == "next":
-            for step in json.loads(options.report.read_text())["next"]:
+            for step in report_view(json.loads(options.report.read_text()))["next"]:
                 print(step["run"])
         else:
-            print(field(json.loads(options.report.read_text()), options.field))
+            print(field(report_view(json.loads(options.report.read_text())), options.field))
     except PlaybookError as error:
         print(f"agent_setup: {error}", file=sys.stderr)
         return 1

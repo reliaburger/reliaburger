@@ -209,7 +209,7 @@ let pause = match read {
 
 `error @ GrillError::StateUnavailable { .. }` is a *binding pattern*: the arm matches only that variant, and `error` binds the whole value so the arm can still use it. `{ .. }` ignores the fields. The exit code read goes through the same match, because a runtime that has said the workload exited can still miss the next question, what it exited with. Any other error, such as `NotFound`, still ends the attempt at once: that's an answer, and a bad one.
 
-Asking again can't go on for ever. A runtime that has really lost the instance would hold the attempt, and its slot, until the job's own timeout, and a job may not have one. `UnansweredPolls` counts the misses in a row and remembers when the first one came back, and any answer resets both. The attempt becomes `Unknown` once the polls have gone unanswered for `EXIT_POLL_PATIENCE`, 60 s, and at least `EXIT_POLL_MIN_MISSES`, three, have missed. The longest owner stall we've seen was 27 s, in #1902, so 60 s is twice that with room to spare. The minimum count means one read that hangs for a minute can't do it alone. After a miss the loop waits 100 ms instead of 10 ms, so a struggling owner isn't asked a hundred times a second. The outcome's reason, which the event carries, says what happened:
+Asking again can't go on for ever. A runtime that has really lost the instance would hold the attempt, and its slot, until the job's own timeout, and a job may not have one. `UnansweredPolls` (now `UnansweredReads`) counts the misses in a row and remembers when the first one came back, and any answer resets both. The attempt becomes `Unknown` once the polls have gone unanswered for `EXIT_POLL_PATIENCE`, 60 s, and at least three have missed. The longest owner stall we've seen was 27 s, in #1902, so 60 s is twice that with room to spare. The minimum count means one read that hangs for a minute can't do it alone. After a miss the loop waits 100 ms instead of 10 ms, so a struggling owner isn't asked a hundred times a second. The outcome's reason, which the event carries, says what happened:
 
 ```text
 no exit poll answered for 60.4s (31 in a row); last: container ... state unavailable: process owner request timed out
@@ -217,7 +217,7 @@ no exit poll answered for 60.4s (31 in a row); last: container ... state unavail
 
 The price is that a runtime that really has lost track takes a minute to say so, where it used to take 2 s. We'll take that: the old way turned healthy runs on a busy host into replays.
 
-The init container wait in `deploy_worker.rs` has the same `?` on its state and exit code reads, so one late answer fails a deploy. We left it alone for now. A test there injects an initialiser the runtime never answers about and expects the deploy to fail promptly, so asking again changes what a lost init costs a deploy, from one read to the init's whole 300 s bound. That's a decision of its own, not a copy of this one.
+The init container wait in `deploy_worker.rs` had the same `?` on its state and exit code reads, so one late answer failed a deploy. We left it alone at first. A test there injects an initialiser the runtime never answers about and expects the deploy to fail promptly, so asking again changed what a lost init costs a deploy, from one read to the init's whole 300 s bound. That was a decision of its own, not a copy of this one. 0.4.0 made it ([#2293](https://github.com/reliaburger/reliaburger/issues/2293)): `UnansweredPolls` became `UnansweredReads` in `src/bun/unanswered.rs`, shared by both loops, and the init wait gives up on 60 s of unanswered reads, well inside its 300 s. Chapter 1 has the details.
 
 Three tests in `src/bun/task_runtime.rs` use `MockGrill::set_state_unavailable_times`, which answers the next *n* state reads with `StateUnavailable`. `an_exit_poll_the_runtime_did_not_answer_is_asked_again` misses four polls and then lets the workload exit with code 3. The attempt must end `Exited { code: 3 }`; before the fix it ended `Unknown`. `an_exit_code_read_the_runtime_did_not_answer_is_asked_again` does the same for the exit code read. `exit_polls_unanswered_past_the_patience_end_the_attempt_unknown` cuts the patience to 200 ms and misses ten polls in a row: the attempt must end `Unknown`, with a reason that says for how long and why.
 
@@ -493,6 +493,55 @@ the late write's run back, every task of it runs exactly once, and the next
 new submission gets a fresh id. The `Idempotency-Key` is what makes "unavailable"
 safe to retry: one durable run identity, whichever side of the timeout the
 write landed on.
+
+#### A, B, then A again
+
+`relish apply` doesn't send an `Idempotency-Key`, so the leader makes up the
+deployment's operation id. Until 0.3.6 that id was a hash of the manifest's
+content, which made a retried apply safe for free: the same file gives the
+same id, `DeployBegin` finds the deployment it already recorded, and nothing
+runs twice. A client that timed out can send the file again without
+wondering whether the first attempt landed.
+
+It also made a rollback do nothing (#2637). Apply manifest A, then B, then A
+again: the third apply hashes to the first one's id, and `DeployBegin` finds
+A's settled receipt and answers "already done". The job keeps B's definition,
+nothing runs, and nothing says why. An overnight agent session found it by
+doing what people do: change a job, then change it back.
+
+The content hash wasn't wrong; it answered a bigger question than the one it
+was asked. "Have I seen this content?" isn't "is this a retry?". A retry is
+the same content *with nothing in between*. So the id now comes from
+`TaskArrays::deployment_identity`, which the leader reads under the same lock
+the apply stream uses. It finds the newest retained deployment with the same
+content. If no later deployment named one of its apps or jobs, this apply is
+a retry, and it gets that deployment's id back. If one did, the earlier
+deployment is stale and the apply is new: its id is a hash of the stale one's
+id, so a retry of *this* apply finds it the same way. With nothing retained,
+the content hash still does.
+
+"Later" needed an order, and the receipts didn't have one: two applies in the
+same second have the same `submitted_at_epoch_secs`. So `DeploymentRecord`
+gained a `sequence`, one more than the highest retained one when the
+deployment begins. It only has to order the receipts the store still holds,
+so a trimmed history doesn't matter. Why not keep the content id and let
+`DeployBegin` start a fresh run under it? Because the hook and job runs are
+deduplicated by their `RunTrigger::Hook { operation_id }` too: the old id
+would find A's old runs and hand those back. A new deployment needs a new
+name.
+
+Two cases keep the old answer on purpose. Applying the same file twice in a
+row still runs nothing the second time, because a GitOps loop or a retrying
+script does exactly that; `--rerun-jobs` is how you ask for a fresh run of
+unchanged jobs. And a deployment of *other* workloads in between doesn't make
+A stale. The tests in `job_deploy.rs` pin all of it:
+`reapplying_an_earlier_manifest_after_another_starts_a_new_run`,
+`a_retried_apply_names_the_same_deployment_and_admits_nothing` (a retry while
+it runs, after it settles, and of the re-apply itself) and
+`a_deployment_of_other_workloads_does_not_make_an_apply_run_again`.
+
+An explicit `Idempotency-Key` is unchanged: the caller named the operation,
+so the leader takes it at its word.
 
 Compact initial ranges can expand into sparse progress; admission
 reserves that representation before accepting work. Reopen validates the chunk
@@ -2038,6 +2087,181 @@ believed it and ran the host cases into the wall. The report now says no
 unless the allowlist is set *and* isolation is off, so those cases skip with a
 reason instead. A capability report that lies is worse than none.
 
+### A drained node that kept taking cron runs
+
+The 0.3.6 rehearsal of the 8-hour soak drained one node for 72 seconds with
+`relish fault node-drain`, and three cron runs landed on it during the drain
+(#2754). In fact every cron run in the snapshot had landed on that node,
+before the drain and during it. Why that one? A cron occurrence is a run of
+one task in one chunk. `plan_grants` serves the emptiest node first and
+breaks ties by name, and on an idle cluster every node is equally empty. So
+the node that sorts first gets every one-chunk run, which is fine, right up
+until that node shouldn't take any work at all.
+
+A drain withdraws the node's readiness: Smoker degrades a critical subsystem
+called `node:chaos-drain`, the node's reports carry that to the leader, and
+the app scheduler stops placing replicas there. Job grants never asked. The
+leader granted chunks to whoever offered free slots, and a drained node still
+offered them. The same was true of a node that reported itself not ready, a
+node whose egress enforcement had degraded, a retired node and a node a bun
+upgrade or OS rollout had cordoned. The scheduler's filter checks all five,
+and the task-array leader checked none.
+
+The fix puts the job path on the scheduler's terms. Each tick the leader
+works out the withheld nodes: the nodes whose latest readiness report says not
+ready or whose capability report says egress is degraded (`unready_in`), plus
+the retired and cordoned ones from the desired state. That function started
+as `withheld_nodes` in the leader; it's now `withheld_causes` in
+`src/bun/withheld.rs`, for a reason the next section gives. A review caught the
+egress one: our first version only read the readiness report, and the app
+scheduler reads both. It hands
+them to `plan_tick` in `TickInputs::withheld`, which plans each of their
+answers with zero free slots:
+
+```rust
+let quiet: Vec<(NodeId, ArrayProgress)> = for_array
+    .iter()
+    .filter(|(node, progress)| progress.slots > 0 && inputs.withheld.contains(node))
+    .map(|(node, progress)| {
+        (
+            node.clone(),
+            ArrayProgress {
+                slots: 0,
+                ..(*progress).clone()
+            },
+        )
+    })
+    .collect();
+```
+
+`..(*progress).clone()` is struct update syntax: build an `ArrayProgress`
+with `slots` set and every other field taken from a clone of the original.
+The `*` is there because `progress` is a reference to a reference (the
+`iter()` over a `Vec<(NodeId, &ArrayProgress)>` yields `&(NodeId,
+&ArrayProgress)`). Only the free slots change. The node's finished chunks
+still go into the `Sync` write, and the unrunnable and refusing-holder checks
+still read the answer as the node sent it. A drain stops new work. It doesn't
+take back what the node is already running: those chunks finish there and
+count. Disk pressure works the same way, from the node's side.
+
+What if every node is drained? Then the run waits in the queue. Zero slots
+isn't a refusal, so the run never fails as unrunnable; it starts as soon as a
+node is ready again. We considered having drained nodes advertise zero slots
+themselves, the way disk pressure does, and turned it down: a node knows
+about its own drain, but not about a retirement or a rollout's cordon. Those
+live in the leader's desired state. One check on the leader covers all of
+them.
+
+One more choice: a node whose readiness report hasn't reached the leader yet
+isn't withheld. The app scheduler fails closed there, but right after a
+leader change every node is unreported for a moment, and withholding them all
+would stall every job in the cluster for that moment. A node that has really
+gone stops answering syncs anyway, and the silence timeout deals with it.
+
+`a_run_due_while_its_usual_node_is_drained_goes_to_another_ready_node` in
+`src/bun/task_array_leader.rs` plans a one-task run on two idle nodes: the
+first by name gets it, and once that node is withheld the other one does.
+`a_run_waits_while_every_node_is_drained` and
+`a_drained_node_keeps_its_chunks_and_its_results_count` cover the other two
+edges, and
+`withheld_nodes_are_the_unready_the_retired_and_the_cordoned` and
+`unready_nodes_are_those_reporting_not_ready_or_degraded_egress` in
+`src/bun/withheld.rs` cover the reasons. On a real three-node cluster,
+`a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node`
+degrades `common0`'s readiness the way Smoker does, fires a cron occurrence
+and checks that the run's one chunk was accepted from another node.
+
+### A wait that says why
+
+The review of that fix found the next problem (#2763). With every node
+withheld, the run waits, and that's right. But the wait was silent. A quota
+wait records `quota_blocked`, and `relish batch-status` prints `waiting for
+quota: …`. A run waiting on withheld nodes printed nothing. On a one-node
+cluster whose node stayed unready, every job sat in the queue until its
+deadline, or for ever without one, and `relish` gave the operator no hint.
+
+Where should the reason live? The quota reason is stored: the leader writes
+it into the run's record through Raft. We could have done the same, but the
+withheld set changes whenever a readiness report does, so the leader would
+write to the log every time a node blinked, and the record's format would
+change, which means bumping the state version in `src/compatibility.rs`. The
+other way is to work the reason out when someone asks. Status reads already
+go to the leader (`GET /v1/batch/{id}` forwards there), and the leader holds
+everything the reason needs. The maintainer picked that: a leader round trip
+per status read, nothing new stored.
+
+So the decision moved out of the tick into its own module,
+`src/bun/withheld.rs`, and now says *why* as well as *who*. `withheld_causes`
+returns a `BTreeMap<NodeId, WithheldCause>` instead of a set, and the tick
+keeps only the keys:
+
+```rust
+withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+    .into_keys()
+    .collect(),
+```
+
+`into_keys()` consumes the map and yields its keys, already sorted, so
+`collect()` builds the `BTreeSet` the tick wanted all along. The tick and the
+status read call the same function, so what `relish` says is what the leader
+did. `WithheldCause` is a plain enum (not ready, egress degraded, retired,
+cordoned by the upgrade, cordoned by the OS rollout) with `#[serde(rename_all
+= "snake_case")]`, so the JSON says `not_ready` and the terminal says "not
+ready" through its `Display`. A node withheld for two reasons gets the more
+lasting one: a node an OS rollout is restarting is also unready, but "cordoned
+by the OS rollout" tells you when it ends.
+
+When does a run count as waiting on withheld nodes? `WithheldView::waiting`
+answers:
+
+```rust
+let mut nodes = Vec::new();
+for node in self.targets.iter().filter(|node| !refused.contains(node)) {
+    let cause = *self.causes.get(node)?;
+    nodes.push(WithheldNode {
+        node: node.clone(),
+        cause,
+    });
+}
+```
+
+The function returns `Option<WithheldWait>`, and `?` works on an `Option` the
+way it does on a `Result`: if `get` finds no cause for a node, the whole
+function returns `None` right there. One node free to take work means the run
+isn't waiting on withheld nodes, so that early return is exactly the rule. A
+node that refused the run (a host array on a node with `mount_isolation`,
+say) is left out first: it can't run the run whether it's withheld or not.
+Before the loop, the function returns `None` for a run with nothing queued, a
+finished or stopping run, one already refused as unrunnable, and one waiting
+on its quota. The quota reason stands; nobody needs two reasons at once.
+
+`GET /v1/batch/{id}` and `GET /v1/batch/summaries` add `withheld_reason` and
+`withheld_nodes` to each run. The run list used to answer from whichever node
+you asked, and the per-node views and rates it shows only exist on the
+leader, so a follower's list had them empty. It forwards to the leader now,
+like the single-run read. `relish batch-status` prints `waiting for a node:
+every node that could run it is withheld from new work: node-1 (not ready)`,
+`relish jobs` adds `| waiting: …` to the run's line, and `relish wtf` raises a
+`jobs-waiting-on-nodes` warning for each such run. `wtf` asks the node it
+talks to for the list and lets that node forward it. It first went through
+the node relay to the leader, but the relay carries only per-node reads, so
+whenever the entry node wasn't the leader the check came back unknown and
+`wtf` exited 3. Like the rollouts check,
+it has no OK row when nothing waits: most clusters run no jobs, and a row
+saying so would be noise.
+
+The unit tests in `src/bun/withheld.rs` cover each cause, a mix of causes, a
+node that refused the run, a run waiting on its quota, and the cut-off at
+eight named nodes. `a_run_waiting_on_an_unready_node_says_so_until_it_is_ready`
+in `tests/suite/task_arrays.rs` runs a one-node council whose aggregated
+reports say the node isn't ready: the run's status and the run list both name
+it, and once the report flips, the run finishes and the reason goes.
+`a_follower_forwards_the_run_list_to_the_leader` in `src/bun/api/tests.rs`
+checks the round trip itself. On the three-node cluster,
+`a_run_waiting_on_drained_nodes_names_them_from_any_node` drains every node,
+reads the reason through a follower, then readies one node and watches the
+run finish.
+
 ## Short jobs without fresh containers
 
 What does a job that runs for five milliseconds cost? Until now, a whole
@@ -3386,7 +3610,14 @@ harmless, but a `busybox true` takes well under one, so every command now cost
 about 11 ms. Host jobs fell from the roughly 4,000 a second we'd measured
 before to 1,233 a second, the same in every round. The check now runs before
 polling. A gated test times 200 quiet commands on one warm executor: 2.35
-seconds with the bug, 0.17 seconds without, against a two-second limit.
+seconds with the bug, 0.17 seconds without. It used to hold the whole run to
+two seconds, which a busy host could break with no bug at all, since every
+command it slows counts against the total ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)).
+Now it times each command and counts those under 10 ms. The bug was a `poll`
+timeout, and a `poll` with nothing to read never returns before its timeout,
+so with the bug not one command can beat 10 ms. Without it most take about a
+millisecond, and a loaded host slows some of them, never all. The test asks
+for 20 of the 200.
 
 The third bug showed up once on a CI runner (#715). The gated test runs
 `yes & sleep 0.2; exit 0` and expects the truncation line after 16 MiB. One
@@ -4728,6 +4959,78 @@ and refuses to start until each guest shows them off. A soak's guests are
 part of the experiment, and anything on them that runs on its own clock is
 a fault you didn't schedule.
 
+The ten-minute clock caused trouble of its own a few releases later
+([#2946](https://github.com/reliaburger/reliaburger/issues/2946)). A soak
+throttles one node's disk for up to three minutes (`node-slow-fsync`, which
+[Finding Friends](02-finding-friends.md) has more on), and queues fill
+behind the stuck writes and empty once the disk catches up. glibc keeps
+the freed pages until the next trim, but the soak's `leak-rss` check looked
+at the node again within a minute of the hold, so it measured where the
+allocator's high-water mark happened to be. Whether that read as a leak
+depended on where in its ten minutes the trim clock stood. The day tier's
+gdb attach would have settled it, but the gate tiers deliberately never stop
+Bun with a debugger. So Bun now takes the same malloc point itself when
+asked: `SIGUSR2` makes it call `malloc_stats()` and `malloc_trim(0)` and log
+one line saying how long the trim took. After every slow-disk hold the soak
+sends that signal to the node it throttled, then reads the node's memory
+(`malloc_point_after` in `qualify-sustained.sh`), so `leak-rss` judges what
+Bun holds rather than what glibc kept. Anyone else can do the same with
+`kill -USR2`.
+
+```rust
+#[cfg(unix)]
+pub fn listen_for_points() -> Option<tokio::signal::unix::Signal> {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::user_defined2()) {
+        Ok(requests) => Some(requests),
+        Err(error) => {
+            crate::diag!("bun: failed to install the SIGUSR2 malloc point handler: {error}");
+            None
+        }
+    }
+}
+```
+
+In C you'd install the handler with `sigaction` and then be careful: a
+signal handler may run between any two instructions of any thread, so it
+may call only async-signal-safe functions, and `malloc_stats` and
+`malloc_trim` are not among them. They take malloc's own locks, which the
+interrupted thread might be holding. Tokio does the careful part for us.
+`signal(SignalKind::user_defined2())` installs a tiny handler that only
+records that the signal arrived and wakes the runtime, and hands back a
+`Signal`, a stream whose `recv().await` completes once for each delivery
+(several deliveries close together may arrive as one). `run_point_loop`
+waits on that stream and runs each point later, as ordinary code, on the
+blocking pool like the timer's trim, timing only the trim. `use` inside a
+function body is allowed in Rust and keeps the Unix-only imports next to
+the only code that needs them, and `#[cfg(unix)]` leaves the whole function
+out of a build for any other platform.
+
+The handler is installed everywhere, glibc or not, for a reason that's easy
+to miss: `SIGUSR2`'s default action is to end the process. A Bun on macOS,
+where there is nothing to trim, logs that there's no glibc to ask instead of
+dying. That's also why installing the handler and running the loop are two
+steps. `run_agent` calls `listen_for_points` on its first line that's about
+being an agent, before it reads its config, and starts `run_point_loop`
+much later, once the shutdown token it needs exists. The review of the first
+version caught that it did both at the later spot, so a `SIGUSR2` sent in
+the seconds while Bun opened its stores killed it. Now a signal in between
+waits in the stream, and `a_signal_before_the_loop_starts_waits_for_it`
+raises one before the loop exists and expects its point once it runs.
+
+The same default is why the soak checks before it signals. An older Bun, say
+one mid upgrade walk, has no handler, so the script reads the `SigCgt` line
+of `/proc/PID/status`, the bitmask of signals the process catches, and sends
+nothing unless bit 11 (signal 12, `SIGUSR2`) is set. The Rust tests raise a
+real `SIGUSR2` in the test process, through `nix`'s safe `raise` wrapper.
+That's only safe because the `Signal` stream exists before the first
+`raise`; the other way round, the test runner would die. The script's own
+tests run it with `systemctl`, `journalctl`, `kill` and `date` replaced by
+shell functions and a fake `/proc`: a Bun that doesn't catch the signal
+isn't sent it, and a Bun that never logs its line gives up with exit 124.
+A point that fails is a harness error in the record, because `leak-rss`
+then judged a node nobody trimmed.
+
 Both 0.2.8 day runs still ended in FAIL, for a reason that had nothing to do
 with memory: "missing coverage: hook". The job campaign never saw the
 `shared-runc` and `process` deploy hooks finish. They had run, and they had
@@ -5455,6 +5758,19 @@ passes `Display` straight through to the wrapped error. One method,
 authorised (it may have run), `Refused` for a refusal or a spec the runtime
 won't accept, and `LaunchFailed` for the rest.
 
+The runc test that proves the revocation refusal,
+`runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_secrets`,
+needs one command running before it queues a second behind it. It used to
+give the first command 10 s to show as active, and on a loaded CI runner
+starting the container took longer (#2679). Freezing the executor's cgroup
+for 12 s, by writing `1` to its `cgroup.freeze`, fails it the same way every
+time. A longer budget would only move the line. The wait now ends on one of
+two events: the command shows as active, or its attempt ends, which it must
+by the attempt's own 30 s deadline. An attempt that ended can't become
+active, so the test then fails with that attempt's outcome, which says why.
+`JoinHandle::is_finished` asks a spawned task whether it has finished
+without waiting for it, so the loop can check it between polls.
+
 The reusable pools already had `ExecutorError::is_transient` for their own
 cold-start retry. Two changes made it agree. A runtime error now asks
 `refuses_spec` instead of counting as transient wholesale, and a pull failure
@@ -5589,6 +5905,115 @@ runner already starts every job process at 500. Nothing was raised, so the
 test couldn't tell a working gate from a missing one, and its guard caught
 that. Now it asks for halfway between its own score and the maximum. The unit
 test in `provision.rs` from #700 still pins the unit's -900.
+
+### A cron that stopped without a word
+
+Ninety minutes into 0.3.6's 8-hour jobs final, the soak's runc cron stopped
+firing. The leader was healthy. The process and shared-runc crons on the same
+node fired every minute. Yet the runc one, `* * * * *` with the default
+`overlap = "forbid"`, had a run stuck `pending` for eight minutes, so the
+leader recorded every later minute and started nothing. A second run stuck the
+same way, the runc memory-limit fixture, had been OOM-killed by the kernel and
+never reported `failed`. Both came loose only when the soak restarted that
+Bun ([#2879](https://github.com/reliaburger/reliaburger/issues/2879)). It
+happened twice in one night.
+
+Two things were wrong, and the second hid the first.
+
+The first was in how a single-task run forwards its logs. A fresh-container
+singleton spawns a forwarder that follows the container's capture files into
+the log store, and the attempt waited for it before reporting. The runc
+follower stops when the launcher's state says it isn't running. It reads that
+state through a *claim*, a shared handle on the container's runtime
+generation, and when the generation retires, the cleanup consumes that claim.
+Every later read through the follower's copy fails with "runtime command claim
+is unavailable". A failed read isn't proof the workload stopped, so the
+follower read on, for up to ten minutes, before giving up. The exit poll
+retires a finished container within milliseconds and the follower checks
+every 200, so the follower could lose that race on any run. The node's
+journal held the evidence: app followers giving up with exactly that error,
+ten minutes after their containers went. The OOM-killed run was stuck for
+590 seconds when the restart freed it.
+
+The fix has two halves. The follower now checks the intent journal when its
+claim stops answering, and a retired, replaced or forgotten generation is
+proof its source stopped. `IntentJournal::generation_ended` reads the record
+without taking the claim. And the attempt no longer trusts any follower to
+end. It gives the forwarder a bounded drain, then stops it:
+
+```rust
+if let Some(mut forwarder) = log_forwarder
+    && tokio::time::timeout(self.log_drain, &mut forwarder)
+        .await
+        .is_err()
+{
+    forwarder.abort();
+    crate::diag!(/* ... */);
+}
+```
+
+A `JoinHandle` is itself a future, and `timeout` takes any future by value.
+Passing `&mut forwarder` lends it instead: `&mut F` is a future whenever `F`
+is one that can't move (`Unpin`), which a `JoinHandle` is. So when the five
+seconds run out we still own the handle, and `abort` cancels the task. In Go
+you'd reach for a `context` and hope the goroutine checks it; here the
+runtime drops the task's future at its next `.await`, wherever it's stuck. The
+attempt already has its exit status and output by then, so the run reports
+`failed` with exit 137 on time. At most the last poll's worth of lines misses
+the log store, and the run's captured output still has them.
+
+The second problem was that nothing said any of this was happening. A `forbid`
+skip returned "recorded" from the state machine and left no trace, while a
+capacity skip was logged and raised a `job-skipped` event. Now the skip
+reason names the run that held the occurrence back:
+
+```rust
+pub enum SkipReason {
+    Capacity,
+    Overlap { run: u64 },
+    UnknownOutcome { run: u64 },
+}
+```
+
+`Overlap { run: u64 }` is a *struct variant*: an enum case that carries named
+fields, like a tagged union in C with the tag checked for you. Serde writes it
+as `{"overlap":{"run":33}}`, and `Capacity` stays the plain string
+`"capacity"`. The `Fire` transaction finds the blocking run with `find_map`,
+which walks the runs and stops at the first closure that returns `Some`:
+
+```rust
+let blocked = self
+    .runs
+    .iter()
+    .filter(|(_, run)| run.namespace == *namespace && run.name == *name)
+    .find_map(|(id, run)| {
+        if !run.replay_unknown && !run.unknown_owners.is_empty() {
+            Some(SkipReason::UnknownOutcome { run: *id })
+        } else if cron.overlap == OverlapPolicy::Forbid && active.contains(id) {
+            Some(SkipReason::Overlap { run: *id })
+        } else {
+            None
+        }
+    });
+```
+
+The leader's `report_skipped` already turned capacity skips into a log line and
+an event, so it now does the same for these, and `relish jobs` shows `skipped:
+run 33 still active` beside the schedule. A new variant changes the replicated
+state, which an older node can't read; 0.3.6 had already bumped the state
+version, so no second bump was needed.
+
+The tests follow the two halves.
+`a_singleton_reports_within_its_drain_when_its_log_follower_never_ends` and
+its sibling for a log sink that never accepts give the mock runtime a follower
+that never ends, OOM-kill the task, and expect exit 137 well inside the task's
+15-second timeout. Before the fix, both hang. `a_generation_has_ended_once_retired_replaced_or_forgotten`
+pins the journal check, `a_forbidden_overlap_is_durably_skipped` now asserts
+the skip names run 1, and
+`a_forbidden_overlap_skip_is_logged_and_raises_an_event_naming_the_run` checks
+the log line and the event. On Linux, `make test-linux` runs the real thing ten
+times: a fresh-runc singleton with a 32 MiB limit, killed by the kernel, beside
+a fresh-runc array.
 
 ## One budget, two schedulers
 
@@ -6043,6 +6468,135 @@ at placement: the cluster harness runs apps on the process runtime, which
 can't enforce resource limits and so refuses an app with requests before it
 gets to the budget. The agent test is where admission is proven.
 
+### Rolling replacements come first too
+
+"Apps first" covered every way an app replica lands on a node except one. The
+soak coverage plan's third fast pass on 0.3.5 found it (#2699). Its job
+campaign filled every node's budget from ten minutes in: 1,404 to 1,436 MiB of
+1,438 MiB, nearly all of it executors. From then on, every rolling replacement
+that landed on a full node failed straight away:
+
+```text
+RolloutFailed on rb-2ccb9c7e1d2e-3: node capacity cannot admit cpu=0m mem=16Mi;
+available cpu=445m mem=10Mi; rolled back — old instances preserved
+```
+
+A 16 MiB replacement, rolled back, on a node whose room was all job work. The
+soak's own rollouts got zero samples and five failures.
+
+Can you see why, from the last section? A fresh placement goes through
+`create_app_instances`, which asks `claim_for_app` what kind of refusal it is.
+A rolling or blue-green replacement goes through `reserve_rolling_instance`,
+which calls `Supervisor::reserve_execution`, and that one we'd left alone on
+purpose. Its comment said so: "A rolling replacement that can't start rolls
+back, so a refusal here is always a full one: it claims nothing." That was
+true of the code around it. The deploy worker turned any refusal into an
+abort, so a claim would only have held job work back for a rollout that had
+already given up. We wrote the rule down instead of questioning it.
+
+The fix has two halves. `reserve_execution` now does what fresh placement
+does:
+
+```rust
+let Some(lease) = self.budget.try_acquire_app(app, resources) else {
+    let available = self.budget.available();
+    return Err(BunError::Capacity {
+        requested: resources,
+        available,
+        kind: self.budget.claim_for_app(app, resources),
+    });
+};
+```
+
+`let ... else` is Rust's guard clause: if the pattern on the left doesn't
+match (here, if `try_acquire_app` returned `None`), the `else` block runs, and
+it must leave the function, so `lease` is always bound below it. The claim is
+`resources`, one replacement's request, not the whole share: a rolling deploy
+starts one replacement at a time, and the old replica it replaces is already
+counted among the apps. So the claim asks job work for exactly what the next
+step needs and nothing more.
+
+The other half is in the deploy worker, which used to give up on the first
+`Err`. `reserve_replacement` now asks again while the answer is `Yielding`:
+
+```rust
+let BunError::Capacity {
+    kind: CapacityRefusalKind::Yielding,
+    ..
+} = error
+else {
+    return Err(/* the refusal, and why the wait ended if there was one */);
+};
+// ...cancellation check, one progress line...
+tokio::time::sleep(YIELDING_ROOM_RETRY).await;
+```
+
+Every ask is an in-memory check on the agent's loop, so it asks every 500 ms
+rather than every 5 s as the placement reconciler does: the rollout is
+already waiting with someone watching it, and the claim keeps queued attempts
+out of the room in the meantime. What bounds the loop? The claim itself. It lapses `CLAIM_PATIENCE` after the first refusal,
+the next refusal is `Full` (the app is on cooldown), and the worker gives up
+with that refusal plus "job work on this node did not give back the room
+within 60s". The rollout then rolls back as it always did. A refusal that job
+work leaving couldn't fix, because other apps hold the room, is `Full` on the
+first ask and rolls back at once, also as before.
+
+One case needed thought: a deploy cancelled mid-wait. Its claim would sit
+there until it lapsed, and a lapsed claim puts the app on a five-minute
+cooldown, so the operator's next rollout, the one they cancelled to make,
+would be refused in full. So the worker holds the node's `ExecutionBudget`
+too, an `Arc` clone like the one the executors share, and calls
+`withdraw_app_claim` when it sees the cancellation. A claim withdrawn before
+it lapses leaves no cooldown.
+
+The leader's patience grew to match. `deploy_terminal_timeout` already gave
+each replica a health wait, a drain and its stop hooks, twice over for a
+rollback; it now adds `CLAIM_PATIENCE` to each, so a slow-yielding node isn't
+taken for a stalled deploy.
+
+Nothing about job work changes. The claim makes idle executors retire and busy
+ones retire after their command, exactly as for a fresh placement, and no
+running attempt is stopped. That's the answer to "does a task get lost or run
+twice?": nothing is pre-empted, so nothing is requeued, and `max_retries`
+never hears about it. `job_work_yielding_to_a_rolling_replacement_admits_every_attempt_once`
+checks the queue side. A running attempt holds the room and a second attempt
+waits behind it. The rollout claims the room; the running attempt ends; the
+replacement, not the queued attempt, gets the room (if the attempt had taken
+it, the replacement would wait out its claim and the test would fail on the
+rollback). The queued attempt is then admitted exactly once, when the old
+replica retires.
+
+The other tests follow the issue. `a_rolling_replacement_on_a_node_full_of_job_work_waits_for_it_to_yield`
+is the soak's failure in miniature: a replica of `web` and a running attempt
+fill a node, and a roll to `web:v2` must finish, after claiming exactly 500m
+and 64 MiB. Before the fix it rolled back at once. `a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once`
+puts another app where the attempt was and checks the old behaviour holds:
+a full refusal, an immediate rollback, no wait and no claim. Two tests drive
+the worker by hand, answering its ops themselves:
+`a_replacement_job_work_never_makes_room_for_gives_up_with_the_reason` runs on
+the paused clock and answers yielding, yielding, full, and
+`a_cancelled_rollout_stops_waiting_for_job_work_and_drops_its_claim` checks
+the claim goes and leaves no cooldown behind.
+
+The issue had one loose end. The same soak refused a brand-new app,
+`soak-secret-thief-ns`, with "RolloutFailed ... node capacity cannot admit
+cpu=0m mem=4Mi". A first deploy is a fresh placement, and fresh placement
+claims, so had a path slipped past `claim_for_app`? Tracing it said no. The
+soak applied that app once, and it's meant to fail: it asks for a secret from
+another namespace, so its start can't decrypt it. The failed start left the
+replica owned by the node, and the placement reconciler's retry found it
+there. A deploy that finds owned replicas rolls over them, so the retry went
+down the rolling path, the one that refused in full. Every way a replica gets
+room (fresh, added beside running ones, rolled or swapped blue-green) now
+reaches `claim_for_app`. `a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield`
+pins down that route: a first start fails, job work takes all the room, and
+the retry has to wait for it and finish rather than roll back.
+
+The lesson is about comments that state rules. "Always a full one" was a
+fact about the caller, written as if it were a fact about the world. When the
+caller's rule changed in #1967, the comment didn't, and it took a soak to
+notice.
+
 ### Retiring the batch engine from Chapter 12
 
 [Chapter 12](12-squeezing-every-drop.md) wired a batch engine: a leader-side `BatchTracker`,
@@ -6220,6 +6774,13 @@ them once), check a value against the listed choices, and count positionals.
 That last part catches the sneakiest case. 0.1.6's `batch` takes a manifest
 path, so `relish batch submit jobs.toml` reads to it as the path `submit`
 followed by a stray argument. That's a rejection, not a pass.
+
+clap also lets short flags share one dash, so `relish exec -it web -- sh` is
+`-i -t`. The checker missed that until 0.3.6's promotion, when the snapshot
+first had an `exec` with `-i` and `-t` and still rejected `-it` as one
+unknown option. A word like `-it` that isn't an option itself is now read
+letter by letter: each letter must be an option, and only the last may take
+a value, which is then the next word, as clap does.
 
 Two tests use it. `every_advertised_command_exists_in_the_installed_release`
 lets the tour use only released commands; everything else on the homepage,

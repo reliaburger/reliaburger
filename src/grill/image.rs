@@ -283,8 +283,8 @@ pub struct LocalMetadataBlob {
 pub struct PulledImage {
     /// The shared, read-only rootfs generation.
     pub rootfs: PathBuf,
-    /// The image's `Entrypoint`, `Cmd`, `Env`, `WorkingDir` and `User`,
-    /// parsed from the digest-verified config blob.
+    /// The image's `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` and
+    /// `StopSignal`, parsed from the digest-verified config blob.
     pub config: super::image_config::ImageConfig,
 }
 
@@ -1490,7 +1490,8 @@ fn own_implicit_directories(rootfs: &Path, base: u32) -> std::io::Result<()> {
 /// container id range.
 ///
 /// `chown` clears set-id bits on regular files, so the mode is restored
-/// afterwards. Symlinks are re-owned without following them.
+/// afterwards. Symlinks, including hard links to one, are re-owned
+/// without following them.
 fn shift_owner<R: std::io::Read>(
     entry: &tar::Entry<'_, R>,
     rootfs: &Path,
@@ -1511,7 +1512,12 @@ fn shift_owner<R: std::io::Read>(
     let gid = shifted(header.gid().map_err(|e| e.to_string())?)?;
     let target = rootfs.join(whiteout::relative_path(path).ok_or("unsafe path")?);
     std::os::unix::fs::lchown(&target, Some(uid), Some(gid)).map_err(|e| e.to_string())?;
-    if header.entry_type() != tar::EntryType::Symlink {
+    // Ask the disk, not the header: a hard link to a symlink is a symlink
+    // too, and `set_permissions` follows it. Its text resolves from the
+    // new link's directory, so `d/a -> ../x` (inside) hard-linked to `h`
+    // points out of the rootfs.
+    let on_disk = std::fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+    if !on_disk.file_type().is_symlink() {
         let mode = header.mode().map_err(|e| e.to_string())?;
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777))
             .map_err(|e| e.to_string())?;
@@ -2789,8 +2795,17 @@ mod tests {
     }
 
     fn create_test_layer_with_dirs(path: &Path, dirs: &[&str], files: &[(&str, &[u8])]) {
+        create_test_layer_compressed(path, dirs, files, flate2::Compression::fast());
+    }
+
+    fn create_test_layer_compressed(
+        path: &Path,
+        dirs: &[&str],
+        files: &[(&str, &[u8])],
+        compression: flate2::Compression,
+    ) {
         let file = std::fs::File::create(path).unwrap();
-        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let encoder = flate2::write::GzEncoder::new(file, compression);
         let mut tar = tar::Builder::new(encoder);
 
         for dir in dirs {
@@ -2880,6 +2895,249 @@ mod tests {
         );
     }
 
+    // -- Malicious layers: nothing lands outside the rootfs -----------------
+
+    /// One entry of a hand-built layer. Names and link targets go into the
+    /// header verbatim, so a test can write `..` and absolute paths that
+    /// `tar::Builder` refuses, as an attacker's registry could serve them.
+    enum RawEntry<'a> {
+        File(&'a str, &'a [u8]),
+        Directory(&'a str),
+        Symlink(&'a str, &'a str),
+        HardLink(&'a str, &'a str),
+    }
+
+    /// Write a layer of `entries`, every one owned by `owner` (uid, gid)
+    /// and with `mode`.
+    fn create_raw_layer(path: &Path, entries: &[RawEntry<'_>], mode: u32, owner: (u64, u64)) {
+        let file = std::fs::File::create(path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for entry in entries {
+            let (kind, name, target, content): (_, _, &str, &[u8]) = match entry {
+                RawEntry::File(name, content) => (tar::EntryType::Regular, name, "", content),
+                RawEntry::Directory(name) => (tar::EntryType::Directory, name, "", b""),
+                RawEntry::Symlink(name, target) => (tar::EntryType::Symlink, name, target, b""),
+                RawEntry::HardLink(name, target) => (tar::EntryType::Link, name, target, b""),
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(content.len() as u64);
+            header.set_mode(mode);
+            header.set_uid(owner.0);
+            header.set_gid(owner.1);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+            gnu.linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            tar.append(&header, content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    /// A tempdir holding `rootfs` (not yet created) and a sibling `outside`
+    /// directory with a `secret` file (mode 0600) for layers to aim at.
+    fn escape_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let secret = outside.join("secret");
+        std::fs::write(&secret, b"host secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        (tmp, rootfs, outside)
+    }
+
+    /// Assert `outside` still holds only the untouched `secret`, with its
+    /// own mode, content and link count, and keeps its own mode.
+    fn assert_outside_untouched(outside: &Path) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let names: Vec<_> = std::fs::read_dir(outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("secret")],
+            "a layer wrote outside"
+        );
+        let secret = outside.join("secret");
+        assert_eq!(std::fs::read(&secret).unwrap(), b"host secret");
+        let meta = std::fs::symlink_metadata(&secret).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o600,
+            "secret's mode changed"
+        );
+        assert_eq!(meta.nlink(), 1, "a layer hard-linked the secret");
+        let meta = std::fs::symlink_metadata(outside).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o700,
+            "outside's mode changed"
+        );
+    }
+
+    /// Unpack one layer of `entries` into `rootfs`, with mode 0777 and
+    /// owned by the test's own uid and gid, so `owner_shift` of `Some(0)`
+    /// works without root.
+    fn unpack_raw(
+        tmp: &Path,
+        rootfs: &Path,
+        layers: &[&[RawEntry<'_>]],
+        owner_shift: Option<u32>,
+    ) -> Result<(), ImageError> {
+        let owner = (
+            u64::from(nix::unistd::getuid().as_raw()),
+            u64::from(nix::unistd::getgid().as_raw()),
+        );
+        let paths: Vec<PathBuf> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, entries)| {
+                let path = tmp.join(format!("layer-{index}.tar.gz"));
+                create_raw_layer(&path, entries, 0o777, owner);
+                path
+            })
+            .collect();
+        unpack_layers_with_owner(&paths, rootfs, owner_shift, UnpackLimits::default())
+    }
+
+    /// `escape -> /outside` then `escape/passwd`: the file must not land in
+    /// `/outside`, whether the link comes from the same layer or a lower one.
+    #[test]
+    fn a_layer_cannot_write_through_a_symlink_out_of_the_rootfs() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let target = outside.to_str().unwrap();
+            let link = RawEntry::Symlink("escape", target);
+            let file = RawEntry::File("escape/passwd", b"pwned");
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&[link, file]], shift).is_err());
+            assert_outside_untouched(&outside);
+
+            let link = RawEntry::Symlink("escape", target);
+            let file = RawEntry::File("escape/passwd", b"pwned");
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&[link], &[file]], shift).is_err());
+            assert_outside_untouched(&outside);
+
+            // A relative link and a nested file take the same check.
+            let link = RawEntry::Symlink("up", "../outside");
+            let file = RawEntry::File("up/new/passwd", b"pwned");
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&[link, file]], shift).is_err());
+            assert_outside_untouched(&outside);
+        }
+    }
+
+    /// `../x` is skipped and `/abs/x` lands under the rootfs, never at the
+    /// host path it names.
+    #[test]
+    fn parent_and_absolute_entry_paths_stay_inside_the_rootfs() {
+        let (tmp, rootfs, outside) = escape_fixture();
+        let absolute = format!("{}/absolute", outside.display());
+        unpack_raw(
+            tmp.path(),
+            &rootfs,
+            &[&[
+                RawEntry::File("../outside/dotdot", b"pwned"),
+                RawEntry::File("a/../../outside/nested", b"pwned"),
+                RawEntry::File(&absolute, b"inside"),
+            ]],
+            None,
+        )
+        .unwrap();
+        assert_outside_untouched(&outside);
+        let landed = rootfs.join(absolute.trim_start_matches('/'));
+        assert_eq!(std::fs::read(landed).unwrap(), b"inside");
+    }
+
+    /// A hard link to a host file, named by absolute path or with `..`,
+    /// is refused: linking it would let a later layer write the host file.
+    #[test]
+    fn a_hard_link_to_a_file_outside_the_rootfs_is_refused() {
+        let (tmp, rootfs, outside) = escape_fixture();
+        let secret = format!("{}/secret", outside.display());
+        for target in [secret.as_str(), "../outside/secret"] {
+            let link = RawEntry::HardLink("h", target);
+            assert!(
+                unpack_raw(tmp.path(), &rootfs, &[&[link]], None).is_err(),
+                "{target}"
+            );
+            assert_outside_untouched(&outside);
+        }
+        // Through a symlink that points out of the rootfs, too.
+        let link = RawEntry::Symlink("s", &secret);
+        let hard = RawEntry::HardLink("h", "s");
+        assert!(unpack_raw(tmp.path(), &rootfs, &[&[link, hard]], None).is_err());
+        assert_outside_untouched(&outside);
+    }
+
+    /// A symlink then a file of the same name: the file replaces the link
+    /// in the rootfs, and the host file it pointed at keeps its content.
+    #[test]
+    fn a_file_over_a_symlink_replaces_the_link_not_its_target() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let secret = format!("{}/secret", outside.display());
+            let layers: [&[RawEntry<'_>]; 2] = [
+                &[RawEntry::Symlink("x", &secret)],
+                &[RawEntry::File("x", b"layer file")],
+            ];
+            unpack_raw(tmp.path(), &rootfs, &layers, shift).unwrap();
+            assert_outside_untouched(&outside);
+            let x = std::fs::symlink_metadata(rootfs.join("x")).unwrap();
+            assert!(x.is_file());
+            assert_eq!(std::fs::read(rootfs.join("x")).unwrap(), b"layer file");
+
+            let (tmp, rootfs, outside) = escape_fixture();
+            let secret = format!("{}/secret", outside.display());
+            let entries = [
+                RawEntry::Symlink("x", &secret),
+                RawEntry::File("x", b"layer file"),
+            ];
+            unpack_raw(tmp.path(), &rootfs, &[&entries], shift).unwrap();
+            assert_outside_untouched(&outside);
+        }
+    }
+
+    /// A directory entry over a symlink to a host directory must not take
+    /// the host directory as its own, nor change its mode.
+    #[test]
+    fn a_directory_over_a_symlink_does_not_reach_outside() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let entries = [
+                RawEntry::Symlink("d", outside.to_str().unwrap()),
+                RawEntry::Directory("d/"),
+            ];
+            assert!(unpack_raw(tmp.path(), &rootfs, &[&entries], shift).is_err());
+            assert_outside_untouched(&outside);
+        }
+    }
+
+    /// A hard link to a relative symlink copies the link text, which
+    /// resolves from the new link's directory. `d/a -> ../outside/secret`
+    /// points inside the rootfs, so the link passes the check, but `h` at
+    /// the top resolves the same text to the host's `outside/secret`. The
+    /// owner shift used to `chmod` through it and set the host file's mode.
+    #[test]
+    fn a_hard_linked_relative_symlink_cannot_change_a_host_files_mode() {
+        for shift in [None, Some(0)] {
+            let (tmp, rootfs, outside) = escape_fixture();
+            let entries = [
+                RawEntry::Directory("d/"),
+                RawEntry::Directory("outside/"),
+                RawEntry::File("outside/secret", b"image file"),
+                RawEntry::Symlink("d/a", "../outside/secret"),
+                RawEntry::HardLink("h", "d/a"),
+            ];
+            // Whether the unpack succeeds is not the point; the host is.
+            let _ = unpack_raw(tmp.path(), &rootfs, &[&entries], shift);
+            assert_outside_untouched(&outside);
+        }
+    }
+
     fn create_test_layer_with_symlinks(
         path: &Path,
         files: &[(&str, &[u8])],
@@ -2928,16 +3186,24 @@ mod tests {
         remaining: Arc<AtomicUsize>,
         delay: std::time::Duration,
         received: Arc<tokio::sync::Notify>,
-        /// Send the body in [`TRICKLE_PIECES`] pieces this far apart,
-        /// instead of the fault's status.
+        /// Send the body in pieces of [`LAYER_WRITE_BATCH`] bytes this far
+        /// apart, instead of the fault's status. The fixture pads the layer
+        /// so that it arrives in [`TRICKLE_PIECES`] pieces.
         trickle: Option<std::time::Duration>,
+        /// How many of the trickle's gaps the server has started waiting
+        /// out: the gap's timer is armed, so advancing the clock ends it.
+        gaps_started: Arc<AtomicUsize>,
         /// A disconnect sends a true prefix of the body, and the layer
         /// honours `Range: bytes=N-` requests, as a CDN-backed registry does.
         resumable: bool,
     }
 
-    /// How many pieces a trickled body arrives in.
-    const TRICKLE_PIECES: usize = 5;
+    /// How many pieces a trickled body arrives in. Each piece but the last
+    /// fills the puller's write batch, so the puller writes each one to its
+    /// upload file as it arrives: the test sees the piece was received.
+    const TRICKLE_PIECES: usize = 6;
+
+    use super::super::oci_pull::LAYER_WRITE_BATCH;
 
     fn registry_fault(
         layer: bool,
@@ -2958,6 +3224,7 @@ mod tests {
             delay: std::time::Duration::ZERO,
             received: Arc::new(tokio::sync::Notify::new()),
             trickle: None,
+            gaps_started: Arc::new(AtomicUsize::new(0)),
             resumable: false,
         }
     }
@@ -3068,17 +3335,23 @@ mod tests {
                     RegistryFaultTarget::Configuration => state.config.clone(),
                 };
                 let length = body.len();
-                let piece = length.div_ceil(TRICKLE_PIECES);
                 let pieces: Vec<axum::body::Bytes> = body
-                    .chunks(piece)
+                    .chunks(LAYER_WRITE_BATCH)
                     .map(axum::body::Bytes::copy_from_slice)
                     .collect();
+                let gaps_started = Arc::clone(&fault.gaps_started);
                 let stream = futures_util::stream::iter(pieces.into_iter().enumerate()).then(
-                    move |(index, piece)| async move {
-                        if index > 0 {
-                            tokio::time::sleep(gap).await;
+                    move |(index, piece)| {
+                        let gaps_started = Arc::clone(&gaps_started);
+                        async move {
+                            if index > 0 {
+                                // The sleep's timer is armed in this same poll.
+                                let sleep = tokio::time::sleep(gap);
+                                gaps_started.fetch_add(1, Ordering::SeqCst);
+                                sleep.await;
+                            }
+                            Ok::<_, std::io::Error>(piece)
                         }
-                        Ok::<_, std::io::Error>(piece)
                     },
                 );
                 return Response::builder()
@@ -3199,12 +3472,33 @@ mod tests {
     ) -> RegistryFixture {
         let dir = tempfile::tempdir().unwrap();
         let layer_path = dir.path().join("layer.tar.gz");
-        create_test_layer_with_dirs(
-            &layer_path,
-            &["bin/", "etc/"],
-            &[("bin/sh", b"fixture shell"), ("etc/os-release", b"fixture")],
-        );
+        let trickled = fault.as_ref().is_some_and(|fault| fault.trickle.is_some());
+        if trickled {
+            // Uncompressed padding, so that the layer arrives in
+            // TRICKLE_PIECES pieces of the puller's write batch, the last
+            // one about half full.
+            let padding = vec![0; (TRICKLE_PIECES - 1) * LAYER_WRITE_BATCH + LAYER_WRITE_BATCH / 2];
+            create_test_layer_compressed(
+                &layer_path,
+                &["bin/", "etc/"],
+                &[
+                    ("bin/sh", b"fixture shell"),
+                    ("etc/os-release", b"fixture"),
+                    ("padding", &padding),
+                ],
+                flate2::Compression::none(),
+            );
+        } else {
+            create_test_layer_with_dirs(
+                &layer_path,
+                &["bin/", "etc/"],
+                &[("bin/sh", b"fixture shell"), ("etc/os-release", b"fixture")],
+            );
+        }
         let mut layer = std::fs::read(layer_path).unwrap();
+        if trickled {
+            assert_eq!(layer.len().div_ceil(LAYER_WRITE_BATCH), TRICKLE_PIECES);
+        }
         let mut layer_media_type = "application/vnd.oci.image.layer.v1.tar+gzip";
         if matches!(integrity, Some(RegistryIntegrityCase::ZstdLayer)) {
             let mut tar = Vec::new();
@@ -4150,24 +4444,65 @@ mod tests {
 
     /// Let a trickled layer arrive one piece at a time, each gap inside the
     /// idle deadline but all of them past the old 120 s ceiling on a whole
-    /// attempt, then return to real time.
-    async fn trickle_past_the_old_attempt_ceiling(received: &tokio::sync::Notify) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
-            .await
-            .unwrap();
-        // One advance per piece, the first included: hyper may hold the
-        // first piece until the stream is polled again.
-        for _ in 0..TRICKLE_PIECES {
+    /// attempt. The paused clock moves on only once the puller has written
+    /// the last piece to its upload file and the server is waiting out the
+    /// next gap, so a slow host can't make a gap look longer to the puller
+    /// than it was (#2801).
+    async fn trickle_past_the_old_attempt_ceiling(fault: &RegistryFault, store_root: &Path) {
+        use super::super::oci_pull::LAYER_IDLE;
+        const OLD_ATTEMPT_CEILING: std::time::Duration = std::time::Duration::from_secs(120);
+        let gaps = TRICKLE_PIECES - 1;
+        assert!(TRICKLE_GAP < LAYER_IDLE);
+        assert!(TRICKLE_GAP * gaps as u32 > OLD_ATTEMPT_CEILING);
+        for gap in 1..=gaps {
+            let written = (gap * LAYER_WRITE_BATCH) as u64;
+            let hang_guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fault.gaps_started.load(Ordering::SeqCst) < gap
+                || uploaded_bytes(store_root) < written
+            {
+                assert!(
+                    std::time::Instant::now() < hang_guard,
+                    "piece {gap} of {TRICKLE_PIECES} never reached the upload file: \
+                     {} bytes written, {} gaps started",
+                    uploaded_bytes(store_root),
+                    fault.gaps_started.load(Ordering::SeqCst)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             tokio::time::pause();
             tokio::time::advance(TRICKLE_GAP).await;
             tokio::time::resume();
-            // Real time for the piece to cross the socket before the next gap.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
+    /// The bytes in every blob store upload file under `root`.
+    fn uploaded_bytes(root: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        let mut total = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().is_some_and(|name| name == "uploads") {
+                total += std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|upload| upload.metadata().ok())
+                    .map(|metadata| metadata.len())
+                    .sum::<u64>();
+            } else {
+                total += uploaded_bytes(&path);
+            }
+        }
+        total
+    }
+
     /// 40 s between pieces: inside the 60 s idle deadline, and the five
-    /// advances take 200 s, past the 120 s a whole attempt used to get.
+    /// gaps take 200 s, past the 120 s a whole attempt used to get.
     const TRICKLE_GAP: std::time::Duration = std::time::Duration::from_secs(40);
 
     /// #2424: a slow layer that keeps arriving is not abandoned and
@@ -4176,13 +4511,13 @@ mod tests {
     async fn a_layer_that_keeps_arriving_past_the_attempt_deadline_is_not_abandoned() {
         let mut fault = registry_fault(true, StatusCode::OK, "UNUSED", 1);
         fault.trickle = Some(TRICKLE_GAP);
-        let received = fault.received.clone();
+        let probe = fault.clone();
         let fixture = start_registry_fixture_with_fault(Some(fault)).await;
         let directory = tempfile::tempdir().unwrap();
         let store = ImageStore::new(directory.path().to_path_buf());
         let reference = fixture.reference.clone();
         let pull = tokio::spawn(async move { store.pull_and_unpack(&reference).await });
-        trickle_past_the_old_attempt_ceiling(&received).await;
+        trickle_past_the_old_attempt_ceiling(&probe, directory.path()).await;
         let pulled = tokio::time::timeout(std::time::Duration::from_secs(30), pull)
             .await
             .expect("the pull never completed")
@@ -4201,7 +4536,7 @@ mod tests {
         use crate::pickle::upstream::UpstreamRegistry;
         let mut fault = registry_fault(true, StatusCode::OK, "UNUSED", 1);
         fault.trickle = Some(TRICKLE_GAP);
-        let received = fault.received.clone();
+        let probe = fault.clone();
         let fixture = start_registry_fixture_with_fault(Some(fault)).await;
         let upstream = crate::pickle::upstream::OciUpstream::insecure_http(Default::default());
         let reference = ImageReference::parse(&fixture.reference).unwrap();
@@ -4213,7 +4548,7 @@ mod tests {
             let layer = layer.clone();
             tokio::spawn(async move { upstream.store_blob(&reference, &layer, &store).await })
         };
-        trickle_past_the_old_attempt_ceiling(&received).await;
+        trickle_past_the_old_attempt_ceiling(&probe, directory.path()).await;
         tokio::time::timeout(std::time::Duration::from_secs(30), read)
             .await
             .expect("the read never completed")

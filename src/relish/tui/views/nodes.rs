@@ -131,7 +131,7 @@ fn overview(app: &TuiApp, row: &NodeRow, lines: &mut Vec<Line<'static>>) {
     let instances = app.node_instances(&node.node_id);
     let running = instances
         .iter()
-        .filter(|row| row.instance.state == "running")
+        .filter(|row| row.instance.is_ready())
         .count();
     lines.extend([
         Line::raw(format!("address          {}", node.address)),

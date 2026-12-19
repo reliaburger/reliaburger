@@ -10,6 +10,10 @@ mod bundle;
 pub mod capture;
 pub mod cgroup;
 pub mod command;
+pub mod exec_stream;
+// Only runc stages host paths; the unit tests run everywhere.
+#[cfg(any(target_os = "linux", test))]
+pub mod host_mounts;
 pub mod image;
 pub mod image_config;
 mod inventory;
@@ -34,6 +38,8 @@ pub mod process;
 mod process_control;
 // Only the exec-deadline nesting test reads it from outside.
 #[cfg(test)]
+pub(crate) use process_control::OWNER_ATTACH_TIMEOUT;
+#[cfg(test)]
 pub(crate) use process_control::OWNER_SOCKET_EXEC_TIMEOUT;
 pub mod process_owner;
 pub mod process_workload;
@@ -45,6 +51,7 @@ pub mod rootless;
 #[cfg(target_os = "linux")]
 pub mod runc;
 pub mod runc_intent;
+pub mod runc_version;
 pub mod seccomp;
 pub mod snapshot;
 pub mod state;
@@ -220,8 +227,50 @@ impl fmt::Display for InstanceIdentity {
 pub struct ExecOutput {
     /// Standard output, then standard error.
     pub output: String,
-    /// The command's own exit code.
+    /// The command's own exit code. When `start_failure` is set, the code
+    /// is the runtime's, not the command's: the command never ran.
     pub exit_code: i32,
+    /// Why the command never started, when the runtime couldn't run it
+    /// (#2830). Absent for a command that ran, whatever its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failure: Option<StartFailure>,
+}
+
+/// Why an exec's command never started: the runtime's `exec` of it failed,
+/// so nothing of the command ran (#2830).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartFailure {
+    /// The OS error `exec` returned (`ENOENT`, `EACCES`, ...), or `None`
+    /// when the runtime failed before it got to `exec`.
+    #[serde(default)]
+    pub errno: Option<i32>,
+    /// What went wrong, for a person: the error's own text, such as
+    /// "No such file or directory" for `ENOENT`.
+    pub reason: String,
+}
+
+impl StartFailure {
+    /// A failure whose `exec` returned `errno`, with the system's text for
+    /// it as the reason.
+    pub fn from_errno(errno: i32) -> Self {
+        StartFailure {
+            errno: Some(errno),
+            reason: nix::errno::Errno::from_raw(errno).desc().to_string(),
+        }
+    }
+
+    /// Whether the command wasn't there: no such file at its path or on
+    /// `PATH` (`ENOENT`, or `ENOTDIR` for a path through a file).
+    pub fn not_found(&self) -> bool {
+        matches!(self.errno, Some(nix::libc::ENOENT | nix::libc::ENOTDIR))
+    }
+
+    /// The code a shell exits with for this failure: 127 for a command it
+    /// can't find, 126 for one it found but couldn't run.
+    pub fn shell_exit_code(&self) -> u8 {
+        if self.not_found() { 127 } else { 126 }
+    }
 }
 
 /// Errors from Grill operations.
@@ -423,9 +472,9 @@ pub struct RuntimeLaunch {
     pub generation: RuntimeGeneration,
     /// Canonical workload identity.
     pub instance_id: InstanceId,
-    /// Specification committed for this generation. A retired Runc generation
-    /// keeps environment variable names only, so compare it with
-    /// [`RuntimeLaunch::launched`], never `==`.
+    /// Specification committed for this generation. A retired generation,
+    /// runc or process, keeps environment variable names only, so compare it
+    /// with [`RuntimeLaunch::launched`], never `==`.
     pub spec: OciSpec,
     /// Original address hold or release receipt from the same durable runtime intent.
     /// Process runtimes have no reusable container address and return None.
@@ -810,6 +859,26 @@ pub trait Grill: Send + Sync {
             instance: InstanceId("exec not supported".to_string()),
         }))
     }
+
+    /// Start a streaming exec in a running instance: output arrives as the
+    /// command writes it, stdin and terminal resizes go in, and the last
+    /// event is its exit (#710).
+    ///
+    /// The command runs where a one-shot [`Grill::exec`] would, with the same
+    /// environment. Dropping the returned session kills it. The default
+    /// refuses: a runtime that can stream overrides this.
+    fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &exec_stream::AttachRequest,
+    ) -> impl std::future::Future<Output = Result<exec_stream::ExecSession, GrillError>> + Send
+    {
+        let _ = request;
+        std::future::ready(Err(GrillError::StartFailed {
+            instance: instance.clone(),
+            reason: "this runtime can't stream an exec".to_string(),
+        }))
+    }
 }
 
 /// Runtime-selected Grill implementation.
@@ -833,6 +902,19 @@ pub enum AnyGrill {
 }
 
 impl AnyGrill {
+    /// Remove what a crash or power loss left under the process runtime's
+    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes. A
+    /// runtime without process owners has nothing to tidy.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        match self {
+            Self::Process(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => runtime.host().remove_owner_leftovers().await,
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn runc_runtime(&self) -> Option<&runc::RuncGrill> {
         match self {
@@ -1293,6 +1375,22 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.exec(instance, command).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.exec(instance, command).await,
+        }
+    }
+
+    async fn attach(
+        &self,
+        instance: &InstanceId,
+        request: &exec_stream::AttachRequest,
+    ) -> Result<exec_stream::ExecSession, GrillError> {
+        match self {
+            AnyGrill::Process(g) => g.attach(instance, request).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.attach(instance, request).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.attach(instance, request).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.attach(instance, request).await,
         }
     }
 }

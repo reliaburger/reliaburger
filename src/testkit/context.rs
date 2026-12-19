@@ -320,7 +320,9 @@ impl ExecFailure {
                  no answer within {} s",
                 wait.as_secs()
             ),
-            ExecFailure::Failed(error) => format!("workload inspection failed on {node}: {error}"),
+            ExecFailure::Failed(error) => {
+                format!("{step}: exec in {namespace}/{app} failed on node {node}: {error}")
+            }
         }
     }
 }
@@ -334,6 +336,27 @@ impl TestContext {
     pub async fn exec_in_workload(&self, app: &str, command: &[String]) -> Result<String, String> {
         let step = format!("exec in {app}");
         self.step(&step, async {
+            let (node, client) = self.node_running(app).await?;
+            self.bounded_exec(&client, app, command)
+                .await
+                .map_err(|failure| {
+                    failure.describe("inspect workload contents", &self.namespace, app, &node)
+                })
+        })
+        .await?
+    }
+
+    /// The first node, in [`Self::node_clients`] order, that runs a
+    /// `running` instance of `app` in this namespace, with a client for its
+    /// API.
+    ///
+    /// A node's `POST /v1/exec` only runs a command in its own instances,
+    /// and answers `404` for an app that runs elsewhere. So an exec goes to
+    /// the node this names, never straight to the entry node: that worked
+    /// only while the scheduler put the app there (#2755). The search runs
+    /// under the case deadline.
+    pub async fn node_running(&self, app: &str) -> Result<(String, BunClient), String> {
+        let search = async {
             for (node, client) in self.node_clients().await? {
                 let instances = client
                     .status()
@@ -342,25 +365,38 @@ impl TestContext {
                 if instances.iter().any(|instance| {
                     instance.app_name == app
                         && instance.namespace == self.namespace
-                        && instance.state == "running"
+                        && instance.is_ready()
                 }) {
-                    return self
-                        .bounded_exec(&client, app, command)
-                        .await
-                        .map_err(|failure| {
-                            failure.describe(
-                                "inspect workload contents",
-                                &self.namespace,
-                                app,
-                                &node,
-                            )
-                        });
+                    return Ok((node, client));
                 }
             }
             Err(format!(
                 "no running instance of {}/{app} found",
                 self.namespace
             ))
+        };
+        self.deadline
+            .run(&format!("find the node running {app}"), search)
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    /// Run `command` in `app`'s instance on `node`, through `client`, under
+    /// the same bound as [`Self::exec_in_workload`]. For a case that chose
+    /// the node itself; `purpose` names what the exec was for in a failure.
+    pub async fn exec_on_node(
+        &self,
+        purpose: &str,
+        node: &str,
+        client: &BunClient,
+        app: &str,
+        command: &[String],
+    ) -> Result<String, String> {
+        let step = format!("exec in {app} on {node}");
+        self.step(&step, async {
+            self.bounded_exec(client, app, command)
+                .await
+                .map_err(|failure| failure.describe(purpose, &self.namespace, app, node))
         })
         .await?
     }
@@ -554,9 +590,7 @@ impl TestContext {
         self.wait_for(
             app,
             &format!("{replicas} running replica(s)"),
-            |instances| {
-                instances.iter().filter(|i| i.state == "running").count() as u32 >= replicas
-            },
+            |instances| instances.iter().filter(|i| i.is_ready()).count() as u32 >= replicas,
         )
         .await
     }
@@ -619,7 +653,8 @@ impl TestContext {
              interval = 1\n\
              timeout = 1\n\
              threshold_unhealthy = 3\n\
-             threshold_healthy = 1\n",
+             threshold_healthy = 1\n\
+             restart_after = 3\n",
             ns = self.namespace,
         )
     }
@@ -791,9 +826,7 @@ impl TestContext {
         self.wait_for_cluster(
             app,
             &format!("{replicas} running replica(s)"),
-            |instances| {
-                instances.iter().filter(|i| i.state == "running").count() as u32 >= replicas
-            },
+            |instances| instances.iter().filter(|i| i.is_ready()).count() as u32 >= replicas,
         )
         .await
     }
@@ -1475,10 +1508,15 @@ pub(crate) fn container_http_script(port: u16, startup_delay_secs: u32) -> Strin
     // SIGTERM instead of sitting out the stop grace.
     exit_on_sigterm(&format!(
         "{delay}/bin/busybox mkdir -p {HTTP_ROOT}; \
-         printf 'reliaburger-test' > {HTTP_ROOT}/hostname; \
+         printf '{HTTP_PAGE}' > {HTTP_ROOT}/hostname; \
          /bin/busybox httpd -f -p {port} -h {HTTP_ROOT}"
     ))
 }
+
+/// The page [`container_http_script`] serves at `/hostname`. It has no
+/// trailing newline, so whatever a client prints after it lands on the same
+/// line (#2910).
+pub(crate) const HTTP_PAGE: &str = "reliaburger-test";
 
 /// The directory [`container_http_script`] creates and serves.
 const HTTP_ROOT: &str = "/tmp/reliaburger-test-http";
@@ -1856,7 +1894,7 @@ mod tests {
                     get(|| async {
                         axum::Json(serde_json::json!([
                             {"id":"web-0", "app_name":"web", "namespace":"rbtest-nodes-00",
-                             "state":"running", "restart_count":0, "host_port":null, "pid":null}
+                             "state":"ready", "restart_count":0, "host_port":null, "pid":null}
                         ]))
                     }),
                 );
@@ -2018,7 +2056,7 @@ mod tests {
     fn exec_router(namespace: &str, exec: axum::routing::MethodRouter) -> axum::Router {
         let instances = serde_json::json!([{
             "id": "web-0", "app_name": "web", "namespace": namespace,
-            "state": "running", "restart_count": 0, "host_port": null, "pid": null
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": null
         }]);
         axum::Router::new()
             .route(
@@ -2075,7 +2113,7 @@ mod tests {
         let counted = reads.clone();
         let instances = serde_json::json!([{
             "id": "web-0", "app_name": "web", "namespace": "rbtest-wait",
-            "state": "running", "restart_count": 0, "host_port": null, "pid": null
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": null
         }]);
         let router = axum::Router::new()
             .route(
@@ -2648,7 +2686,7 @@ mod tests {
         let certificate =
             rcgen::generate_simple_self_signed(vec!["workload.example".into()]).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

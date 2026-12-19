@@ -38,15 +38,64 @@ if new_failed {
 for new_id in new_ids {
     self.ops.publish_new_backend(/* ... */).await;
 }
-// ...then drain and stop blue.
-for old_id in &existing {
-    self.retire_old_instance(old_id, deploy_config.drain_timeout).await;
-}
+// ...wait until the cluster routes to green, then retire all of blue.
+let outcomes = self
+    .cut_over(app_name, namespace, &routed, &existing, deploy_config.drain_timeout)
+    .await;
 ```
 
 `std::ops::ControlFlow` is a standard-library enum with two variants, `Continue` and `Break`, for a function whose caller needs to know whether to carry on. It reads better than a `bool` whose meaning you'd have to look up.
 
 The key insight: the abort doesn't need to "restore" anything. Blue was never touched. The routing table still points to blue. Aborting green is pure cleanup, which is why the closure that builds the `AbortedRollout` says nothing has retired.
+
+### Published isn't routed
+
+The 0.3.5 soaks polled a blue-green app through the ingress every 200 ms, with both replicas pinned to node 3 and the probe going in through node 1 ([#2714](https://github.com/reliaburger/reliaburger/issues/2714)). Every switch failed requests: ten 502s in 1.9 s in the quietest one, and 4 to 9 s of them in later passes. The 502s ended at the moment the probe first saw green. So for a few seconds node 1 had nowhere to send the request.
+
+"Publish green" meant node 3's routing table. Node 1 doesn't read that. It routes by the leader's endpoint catalogue, and Chapter 7 told how the catalogue learns about a new backend: from node 3's next state report, every five seconds by default, then the leader's next reconcile tick, then node 1's next placement poll. Blue left the catalogue by a faster road. Retiring blue starts with the producer release's early ask (Chapter 7's "Stopping only once nobody routes to it"), and the leader answers that by fencing blue's execution, which takes it out of the committed catalogue in the same Raft entry. No report needed. For one report interval or more the catalogue had neither, and node 3's own view lost both too, since a node routes to its own backends only once the catalogue lists them.
+
+When #1353 was fixed, the catalogue changed only through reports, and a report never showed blue stopping without green healthy beside it. The release's fence came later (#1355) and opened a second door that the argument didn't cover. Two replicas on two nodes would have hidden it, because each node's switch leaves the other node's replicas serving. Pinning both to one node, as the soak does, takes that cover away.
+
+The fix keeps the order the design always promised, on every node: green is in the cluster's routing before blue leaves any of it. `cut_over` waits before it retires anything:
+
+```rust
+pub(super) async fn cut_over(
+    &self,
+    app_name: &str,
+    namespace: &str,
+    replacements: &[(InstanceId, u16)],
+    old: &[InstanceId],
+    drain_timeout: std::time::Duration,
+) -> Vec<Result<(), BunError>> {
+    self.ops
+        .await_replacements_routed(app_name, namespace, replacements)
+        .await;
+    self.retire_old_instances(old, drain_timeout).await
+}
+```
+
+`await_replacements_routed` asks the agent loop every 250 ms, through a new `ReplacementsRouted` deploy op, and the loop answers from the newest committed catalogue the node has received. Every green instance must be there as a healthy backend on this node, at its host port, and, when the catalogue carries the execution, as that very instance. Why is node 3's own copy proof for node 1? Because the catalogue is one committed sequence. Once green is in it, every later catalogue that drops blue still has green, unless green itself fails. Node 1 may lag a view or two behind, but any view it gets that lacks blue has green.
+
+`replacements` is a slice of tuples, `&[(InstanceId, u16)]`: each element pairs an instance with its host port, like a Python tuple or a two-field C struct with no name. The closure that checks them uses `Option::is_none_or`, which answers `true` for `None` and runs the test on the value otherwise: "no execution recorded, or the recorded one is green". It's the mirror of the `is_some_and` from Chapter 7.
+
+The wait is bounded, as the release's own wait is. A leader that can't commit, a node that can't report, or ownership the node is unsure of costs the switch at most `REPLACEMENT_ROUTING_PATIENCE`, 30 seconds, and blue then retires as before, with a line in the log. A standalone node, or a cluster without durable discovery, has no catalogue to wait for and answers at once. The price on a healthy cluster is one report interval or so added to every switch. That's the time the old code spent serving 502s.
+
+The wait has a precondition, and the cluster test found it missing. The catalogue marks a backend healthy only when its node reports the instance `Running`, and Chapter 7's fix for #1353 promotes a published replacement to `Running` in the report only while its supervisor state is `Starting` or `HealthWait`. The rolling path moves its replacement to `Starting` before it starts the container. Blue-green never did: green stayed `Preparing`, the report called it unknown, and no catalogue named it healthy until finalisation, after blue had gone. On the three-node test cluster, which never fences, that alone left both fleets unhealthy in the other nodes' views for about four seconds per switch. With the fence it would have done worse: `cut_over` would have waited out its whole patience every time and then retired blue into the same gap. Green now goes to `Starting` before its start, exactly as a rolling replacement does.
+
+A rollback takes the same road. `relish rollback` redeploys the earlier spec, and under `strategy = "blue-green"` that's another switch, with the previous version as green.
+
+A rolling update has the same gap at its last step ([#2748](https://github.com/reliaburger/reliaburger/issues/2748)). Take one replica. The replacement is `Starting` and published, so node 3's next report would name it healthy, but retiring the old instance fences it out of the catalogue first, and for up to a report interval no node has a backend. Two replicas pinned to one node reach the same moment when the second old instance retires. Earlier steps are safe, since an old sibling still serves, so `rolling_redeploy` waits only before the last old instance on its node goes:
+
+```rust
+if retired + 1 == existing.len() {
+    self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+        .await;
+}
+```
+
+`await_rolled_replacements_routed` hands every healthy replacement started so far, with its host port, to the same `await_replacements_routed` the cut-over uses, with the same 30-second patience. The batch of surplus old instances that a scale-down retires after the loop waits the same way, since it holds the last one too. Both paths build their list with `routable_replacements`, which gives nothing for a portless app: no backend, nothing for the catalogue to route.
+
+Nobody had seen this one fail. The three-node test for #1353, `one_replica_rollout_keeps_a_healthy_backend_on_every_node`, passes either way, because the in-process cluster never fences. So the test models the catalogue instead. `FencingCatalogue` in `src/bun/agent/tests/cutover.rs` takes an old instance out at its first release ask, as the leader's fence does, and lets a replacement in only through a report, which lands only while the rollout waits for one: the worst case for a rollout that finishes inside a report interval. The test then runs a real rolling redeploy on an agent, with every deploy op answered by the agent except the catalogue's, and the model must never be left with no healthy backend. Without the wait it was, at the one-replica rollout's only retirement and at the pinned pair's second.
 
 There's one exception to "green beside blue". A managed volume must never have two writers, so a volume app rolls stop-first even under `strategy = "blue-green"`: `blue_green_volume_app_redeploys_stop_first` pins it.
 
@@ -209,9 +258,80 @@ The query averages each instance's per-minute mean across the evaluation window,
 
 Third, the tests. The integration test now feeds `process_cpu_percent` with collector-shaped labels. And a second one fakes nothing at all: a ProcessGrill replica runs `while :; do :; done`, each node samples its instances through `SystemCollector::collect_agent_instance_metrics` (the very call Bun's collection loop makes, extracted so the test can share it), the real rollup worker ships the per-minute aggregates to the leader, and the leader scales the app. It's slow, because rollups cover the previous *complete* minute, so it needs up to two minutes before the first signal lands. It's also the only test that would have caught this bug.
 
-Two limits remain, and we'd rather state them than bury them. The collector samples an instance's main process, not its children, so a shell that forks workers under-reports. And direct Apple Container instances (disabled in 0.1.0 anyway) run inside a VM with no host PID, so they produce no per-app metrics and can't autoscale.
+One limit remains, and we'd rather state it than bury it: direct Apple Container instances (disabled in 0.1.0 anyway) run inside a VM with no host PID, so they produce no per-app metrics and can't autoscale.
 
 Memory got its own real-path test later, and writing it taught us something the CPU one couldn't. Memory scaling needs a memory request, and ProcessGrill refuses any app that declares one (it can't enforce the limit). So the portable cluster harness can't run a memory-autoscaled app at all. The memory acceptance test (`tests/autoscale_memory.rs`) runs instead on one real Bun with runc, in the privileged Linux suite: a busybox shell holds 48 MiB in a variable against a 16 MiB request, Bun's own collection loop samples it, the rollup reaches the node's own leader, and the app goes from one replica to two. Nothing writes a metric row by hand.
+
+### The autoscaler that still never scaled
+
+That memory test passed, and it was still measuring the wrong process. We found out from the release soak, which runs an app called `soak-autoscale` on runc: `cpu = "50m"`, a 60% CPU target, one to three replicas. The harness tells it to spin for four minutes and expects a second replica within five. In two soak passes it never got one. The first time, the spin ran in a child of the app's shell, and we blamed the collector for counting only the main process. So the soak moved the spin into the main shell itself. It still sat at one replica.
+
+The utilisation maths was fine: 50m is 5.0 in percent of one core, and a shell pinned at its 50m limit is 100% of its request. The problem was which process the collector measured. It takes each instance's `pid` from Bun's status, and for runc that pid is the `runc run` launcher, not the container. Runc's `pid` returns the launcher Bun started and owns, because that's the process Bun supervises and adopts across its own restarts. The container's shell is that launcher's grandchild, and the launcher sits in `wait` doing nothing. So every runc app read about 0% CPU, whatever it did, and its memory was runc's own resident set. That's why the memory test passed: runc's resident set is bigger than half of the test's 16 MiB request. Chaos had tripped over the same pid before (#2079): a `pause` that froze the launcher left the container running.
+
+The fix measures what the kernel already accounts per instance: its cgroup. Bun puts every app instance in its own cgroup v2 directory, `/sys/fs/cgroup/reliaburger/<namespace>/<app>/<instance>`, to enforce its limits. That directory's `cpu.stat` has `usage_usec`, the microseconds of CPU every process in it has used, and `memory.current` has its memory. The job metrics already read those through `CgroupCpu`, so the collector uses the same reader:
+
+```rust
+let measured = match instance.cgroup.and_then(|path| cgroups.read(path)) {
+    Some((cpu, memory)) => usage_metrics(pid, &app_label, cpu, memory),
+    None => self.collect_process_metrics(pid, &app_label),
+};
+```
+
+`and_then` on an `Option` runs the closure only for `Some`, and the closure's own `Option` becomes the result. So `measured` comes from the cgroup when the instance has a path and the files read, and from the process otherwise: a node without cgroup v2, or ProcessGrill on macOS. CPU from a cgroup is a difference of two readings over the time between them, so `CgroupCpu` remembers each group's last reading. That's why `collect_instance_metrics` now takes `&mut CgroupCpu`: Bun's collection loop owns one and lends it to the collector mutably each tick. On a group's first tick there's no earlier reading, so it reports memory and no CPU.
+
+This also fixes the limit the last section admitted. A cgroup holds every process in the container, so a shell's children, nginx's workers and gunicorn's forks all count now.
+
+Two tests pin it. A unit test points an instance's cgroup at a temporary directory with a hand-written `cpu.stat` and `memory.current`, and checks that the samples come from there and not from the test's own pid. And a runc test in the Linux suite, `runc_a_spinning_container_reads_busy_through_its_cgroup`, starts a container running `while :; do :; done` and reads it both ways: through its cgroup it's about one core, and through the pid runc reports it's nearly idle. That second number is the bug, measured.
+
+The next soak, on a build with that fix, still sat at one replica. The CPU now reached the leader. The autoscaler just never looked at it, because of how a short window meets a per-minute rollup. Each node rolls up a minute once it's over and stamps it with the minute's *start*: the rollup for 12:00:00 to 12:01:00 says 12:00:00, and it leaves the node a little after 12:01:00. The autoscaler counted only stamps after `now - evaluation_window`. With the soak's `evaluation_window = "60s"`, at 12:01:10 that's anything after 12:00:10. The newest minute anywhere says 12:00:00, so a 60-second window was always empty. The app read as having no data yet, every tick, forever. The default five-minute window, and the three-minute one in the cluster test, hid it, because they always reach back past at least one complete minute.
+
+So the window now reaches one rollup further back, in `rollup_window_start`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    now.saturating_sub(window.as_secs())
+        .saturating_sub(crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS)
+}
+```
+
+`saturating_sub` stops at zero instead of wrapping around, which unsigned subtraction in C would do. A 60-second window now reads the newest complete minute, and never the one before it. The test that pins it, `a_one_minute_window_reads_the_newest_complete_minute`, uses fixed clock values, so it doesn't depend on when it runs. A second test, `a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up`, stamps a rollup the way a node does and reads it back through the store with the soak app's numbers: 50m pinned at its limit is 100% of its request.
+
+### The window that was empty a quarter of the time
+
+"Never the one before it" turned out to be the next bug. The soaks after that fix scaled `soak-autoscale` most of the time, and then the 0.3.6 final didn't, three burns out of eight (#2882). Nothing was logged. The first theory blamed the leader: the three failures all happened while node 2 led. The full table killed it, because a fourth burn scaled fine with node 2 leading and the burner on the same node as one that failed. What had changed between those two burns was the processes: both nodes had restarted in between.
+
+Here's why that matters. A node doesn't push its rollup the instant a minute ends. It pushes once a minute, on a 60-second `tokio::time::interval` that started when the node did, so node 1 might push at 17 seconds past every minute and node 3 at 52 past. The leader's autoscaler ticks every 30 seconds, on an interval that started when *it* did. And at any `now`, the window above holds exactly one minute stamp, the newest complete minute. The one before it is just outside, unless `now` lands exactly on a minute boundary. So a tick sees the app only if this minute's push has already landed. Say the burner's node pushes 52 seconds in and the leader ticks at 10 and 40 seconds past. Every tick comes before the push and reads an empty window, minute after minute, until one of the two processes restarts. With random phases that's about one pair in four. That's roughly what four soaks had shown all along (4 failed burns of 19), with each failing pair stuck until a restart.
+
+The fix counts the window back from the newest complete minute rather than from `now`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    let minute = crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS;
+    let newest_complete = (now - now % minute).saturating_sub(minute);
+    newest_complete.saturating_sub(window.as_secs())
+}
+```
+
+A 60-second window now reads the newest complete minute *and* the one before it. The newest may still be on its way, but the older one always reached the leader in the previous minute, so the window is never empty. The cost is up to one extra minute of averaging, which a decision with a 60-second cooldown doesn't notice.
+
+The old test had pinned the bug. Its comment said that just past a boundary "the one before it may still count", and then asserted `rollup_window_start(6005, window) > 5880`, which excludes exactly that minute. Now the test loops over every second of a minute and asserts the opposite. A second test, `every_tick_reads_a_minute_whatever_the_phases`, sweeps every second a rollup could land against every pair of tick seconds and checks that every tick's window holds a minute the leader already has. On the old function it fails for a quarter of the pairs. Two more tests go through real code. One reads a store where only the older minute has landed, five seconds into the next. The other has a follower push 50 seconds into the minute through the real `RollupWorker` and the leader's real `ReportAggregator`, then has the leader tick at 20 seconds into the next minute. That test only works because `RollupWorker::push_rollup_at` takes the instant to push at, a seam #2767 added so tests can't straddle a minute boundary. We gave the autoscaler's read the same seam, `apps_metric_utilisation_at`.
+
+The silence was the other half of the bug. An app with no data hit `continue; // no data yet`, so three failed burns left no trace anywhere. Now a small `MetricsGapTracker` remembers when each app's gap started. Once a gap outlasts the app's window plus two minutes (the most a minute's rollup can take to arrive), the leader logs one line and records one `autoscale` warning event. When the data comes back, it records one info event. It records nothing on every tick in between, because a warning repeated every 30 seconds is a warning nobody reads. The core of it is a function that returns `Option`:
+
+```rust
+if has_metrics {
+    let gap = self.gaps.remove(app_id)?;
+    return gap.reported.then_some(MetricsGapChange::Ended);
+}
+```
+
+The `?` works on `Option` as well as `Result`: if `remove` finds no gap, the function returns `None` right there. `bool::then_some(x)` is `Some(x)` when the bool is true and `None` otherwise, so a gap that never got reported ends without a word. A failed rollup-store read, which the loop also used to drop, now logs once when it starts failing and once when it recovers.
+
+### Leaving out the replicas still warming up
+
+Scaling up has a feedback loop in it. A new replica of a JVM service spends its first minute compiling, and a model server spends it loading weights; both burn CPU before they answer a single request. The autoscaler averages every replica's use, so the replicas it just added raise the average it added them to lower, and it adds more. Kubernetes' HPA sets not-ready pods aside for the same reason.
+
+The leader knows which replicas are starting: each node's report gives every instance a `ReportHealthStatus`, `Starting` until its first passing probe (#634). So the autoscaler takes the reports' watch channel as well, builds a `StartingInstances` set of `(node, namespace, app, ordinal)` in one statement (no watch borrow is held across the store read, the rule chapter 2 explained), and `app_utilisation` skips the metric rows whose `node` and `instance` labels name one. Only *starting* replicas go: one withdrawn because it's overloaded is exactly the load the autoscaler exists to see. `the_autoscaler_leaves_starting_instances_out_of_the_average` feeds it two rows, a ready replica at 10 % and a warming one at 90 %, and checks the average is the ready one's alone.
 
 ### What about zero?
 
@@ -238,6 +358,8 @@ The first wired autoscaler had four subtle bugs the review caught, and each one 
 **Clear an override the moment its baseline moves.** An override is a runtime adjustment *relative to a baseline*. Redeploy the app with a different replica count, or delete it entirely, and the old override is meaningless — worse than meaningless, because a stale "scale to 7" left sitting in Raft would quietly resize a freshly redeployed app. So the state machine clears the override in the same apply that changes the baseline: on `AppDelete`, and on an `AppSpec` whose replica count differs from the stored one. An image-only redeploy (same replica baseline) leaves the override alone — you don't want a routine version bump throwing away a legitimate scale-up.
 
 The baseline isn't the only thing an override leans on. It also lives inside the `[autoscale]` bounds, and the 0.2.1 audit found both edges unguarded (#701). Remove the `[autoscale]` block from an app scaled to 8 and the autoscaler stops looking at it, but the scheduler kept applying the override, so the app stayed at 8 with nothing left that could ever change it. Narrow `max` from 10 to 5 and the 8 stayed too. Now `apply_app_spec` drops the override when `autoscale` becomes `None` and clamps it into the new `[min, max]` otherwise, and applying an `AutoscaleOverride` refuses an app without the block and clamps into its bounds. The second guard matters because the autoscaler reads desired state, decides, then writes: a deploy that removes the block can commit in between. Both checks run in the Raft apply, so every council member reaches the same answer from the same log.
+
+Every reader of desired state has to lean on the override too, not only the scheduler. Until #2895 they didn't: `council_app_evidence`, which answers `/v1/diagnostics/apps` for `relish status`, `apps`, `inspect` and `wtf`, read the spec's `replicas` and ignored the override. An app the autoscaler had taken from 1 to 3 was judged against 1, so losing two of its three replicas looked whole. Now it takes the override first, the same order as the scheduler's `effective_replicas`, so both agree on what "whole" means. The test `council_app_evidence_desires_the_autoscalers_count` writes an override of 3 over a spec of 1 and expects 3, and two `wtf` tests check that 3 of 3 is fine and 1 of 3 is under-replicated. A stopped app is the exception. It runs nothing for the autoscaler to judge, so it shows the file's count, though the council keeps the override for when it's applied again; `council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app` pins that.
 
 **`min > max` is an error, not a clamp.** The old code fed `min` and `max` straight into `.clamp()`, which silently swaps them if they're out of order — so `min = 10, max = 3` quietly became "always 3", hiding an obvious operator typo. Now the `[autoscale]` block is validated at config time: `min > max`, a zero `max` or `min`, an unparseable or zero window, an out-of-range threshold — every one fails the deploy loudly with a message naming the field. A validation error the operator reads beats a clamp the operator never sees.
 
@@ -747,7 +869,7 @@ A Kubernetes Deployment becomes an `AppSpec`. The mapping isn't one-to-one, but 
 - `metadata.namespace` → `namespace`
 - the Service's `targetPort` (named or numeric), else `containers[0].ports[0].containerPort` → `port`
 - `env[].value` → `env` (plain values)
-- `readinessProbe.httpGet` → `health` (path, and the port when it isn't the app's)
+- `readinessProbe` (`httpGet`, `tcpSocket` or `exec`) → `health`, with the liveness and startup probes folded in (below)
 - `strategy.rollingUpdate.maxSurge` → `deploy.max_surge`
 - `terminationGracePeriodSeconds` → `stop_grace`, and the container's `lifecycle.stopSignal` and exec `preStop` → `stop_signal` and `pre_stop` (chapter 18 tells that story; until 0.2.4 the grace became `deploy.drain_timeout`, which is the drain before the signal, not the wait after it)
 - `nodeSelector` → `placement.required`
@@ -759,7 +881,9 @@ Three of those rows have a history: `command`, `namespace`, and env values used 
 
 `args` has a history of its own. For a long time the importer glued `command` and `args` into one vector, which was harmless while runc ignored the image's config anyway. Once runc started honouring `Entrypoint` and `Cmd` (Chapter 1), gluing became a bug: a manifest with only `args` would have replaced the image's entrypoint with its arguments. So they're separate fields now, on both sides (the exporter took longer to catch up than it should have; see the third pass below).
 
-Ports are the other place where a quiet mapping would lie. A Kubernetes Service can listen on port 80 and forward to container port 9898, and it can expose several ports. A Reliaburger app has one port, and `frontend:9898` reaches it on the same number. The importer follows the Service's `targetPort` (resolving names like `http` against the container's ports) to pick the app's port, and then says what it couldn't keep: the Service port that clients used to dial, any further Service ports, container ports nothing routes to, a readiness probe that runs a command or opens a TCP socket, and a Service that selects no workload.
+Ports are the other place where a quiet mapping would lie. A Kubernetes Service can listen on port 80 and forward to container port 9898, and it can expose several ports. A Reliaburger app has one port, and `frontend:9898` reaches it on the same number. The importer follows the Service's `targetPort` (resolving names like `http` against the container's ports) to pick the app's port, and then says what it couldn't keep: the Service port that clients used to dial, any further Service ports, container ports nothing routes to, and a Service that selects no workload. (A readiness probe that ran a command or opened a TCP socket was on that list until 0.4.0.)
+
+Probes were the next place a quiet mapping would have lied, and 0.4.0 gave them somewhere to go (#634). Kubernetes has three probes; Reliaburger has one check that decides startup, readiness and restart (chapter 1, "Withdraw early, restart late"). So `import_probes` folds three into one. The readiness probe is the check, whatever its kind. A liveness probe that asks the same question (`same_handler` compares the `httpGet`, `tcpSocket`, `exec` and `grpc` fields, which `k8s-openapi` derives `PartialEq` for) becomes `restart_after = failureThreshold × periodSeconds`; one that asks a different question is dropped with a warning, because we restart on the one check. A manifest with *no* liveness probe gets `restart = false`. That one surprised us while writing it: Kubernetes never restarts a pod for failing readiness, so an import that left our default `restart_after` in place would have quietly added restarts the manifest never asked for. A `startupProbe` becomes `startup_timeout`. gRPC probes stay out, with a warning that names `grpc_health_probe`, which runs as an exec check. Each mapping has its own test, and every one ends with `config.validate()`: an import that writes TOML `relish apply` refuses is a bug, not a warning.
 
 Env vars that use `valueFrom` (secret refs, configmap refs, field refs) still can't map automatically — there's no way to reach into another cluster's secret store. But now they land in the migration report as warnings naming each variable, instead of vanishing. The rule the importer follows: convert what you can, warn about what you can't, drop nothing silently.
 
@@ -865,6 +989,79 @@ It paid again on its first CI run, less politely. It passed in our VM and failed
 
 The frontend answering while the backend stayed out of reach was already a hint. Container to container traffic leaves one veth and enters another, so the host *forwards* it, and GitHub's runner has Docker installed. Docker sets the iptables FORWARD policy to DROP (so does ufw). Setting `iptables -P FORWARD DROP` in the VM reproduced the failure, and this time the test explained itself: all five containers running, the frontend's log saying `dial tcp 127.128.202.174:6379: i/o timeout`. Name resolution worked. The packets died between two containers. We couldn't fix it in our own nftables table, because netfilter doesn't work that way: an accept in one table just hands the packet to the next table on the same hook, and a drop anywhere is final. So `setup_container_network` now makes sure iptables' own FORWARD chain accepts what our `veth-…` interfaces send, and replies or DNATed published-port traffic towards them, ahead of whatever policy the host has. Every Ubuntu box with Docker or ufw would have hit this on day one. Better it was a CI runner.
 
+### Compose: the same report, a different walk
+
+More home labs have a `compose.yaml` than a Helm chart, so the next way in was obvious (#2110). `relish import -f compose.yaml` writes TOML and the same converted, approximated and dropped report, and `looks_like_compose` picks the importer the way `relish apply` picks Kubernetes: a top-level `services:` line and no `apiVersion:`.
+
+The Kubernetes importer taught us what goes wrong first. It read typed structs, and every field serde didn't map was a field the report never mentioned, until the walk over `serde_json::to_value` caught up with them. Compose has no `k8s-openapi`. There's a JSON Schema, but a typed model of it would have the same blind spot the first Kubernetes importer had. So the Compose importer never builds structs. It reads the file as a `yaml_serde::Value`, applies `<<: *anchor` merges with `Value::apply_merge`, and goes through each service's keys in one `match`:
+
+```rust
+match key {
+    _ if key.starts_with("x-") => {}
+    "image" => match scalar_string(value) {
+        Some(image) => app.image = Some(image),
+        None => self.drop_key(resource, key, "isn't a string"),
+    },
+    "entrypoint" => /* ... */,
+    "command" => /* ... */,
+    // ... one arm per key we map ...
+    other => self.drop_key(resource, other, unsupported_reason(other, &service.key)),
+}
+```
+
+The last arm is the whole design. A Rust `match` must cover every value, and for a `&str` that means a catch-all; here the catch-all reports instead of ignoring. A key nobody planned for, `cap_add` or something Compose adds next year, can only land in the report. The first arm is a *guard* (`_ if ...`): a pattern that matches anything, but only when the condition holds. Compose ignores `x-*` keys because they only hold YAML anchors, so we do too.
+
+The test side leans on that. The issue asked for a test per unsupported key, and forty near-identical functions would bury the point, so a `macro_rules!` macro writes them, one line each:
+
+```rust
+unsupported_service_key! {
+    cap_add_is_reported: "cap_add" => "    cap_add: [NET_ADMIN]\n",
+    a_named_network_is_reported: "networks media" => "    networks: [media]\n",
+    deploy_resources_are_reported: "deploy.resources" => "    deploy:\n      resources:\n        limits: {memory: 512M}\n",
+    // ...
+}
+```
+
+`macro_rules!` is Rust's pattern-matching macro: its rule `$($test:ident: $key:literal => $extra:literal,)*` matches each line as an identifier, a string, `=>` and another string, and the body inside `$( ... )*` is repeated once per match, at compile time, before type checking ever sees it. Each line becomes a `#[test]` with its own name, so a failure says which key went quiet. Six snapshot tests cover real files (a web app with Postgres and a migration, Docker's WordPress sample, a linuxserver.io media stack, every shape of health check, env files, the long forms), and one more feeds every fixture's TOML back through `Config::parse` and `validate()`: an importer whose output `relish apply` refuses hasn't imported anything.
+
+#### `depends_on`, honestly
+
+`depends_on` was the key we most wanted to map and mostly can't. Reliaburger has no start-up graph between apps. It starts them independently, routes to an app only once its health check passes, and restarts an instance that exits. Most Compose files use `depends_on` to paper over exactly the race those three things handle, but not all of them: an app that exits on its first failed connection and never retries will crash-loop until the database is up. That's a behaviour change, and the report says it in the app's own words: `web must retry until db answers`.
+
+There is one ordering, though, and it matches one Compose idiom exactly. A job with `run_before = ["app.web"]` must succeed before web's new revision goes out, and Compose's `condition: service_completed_successfully` means "this one-shot must finish first". That's a migration in both worlds. So the importer looks at every `depends_on` before it converts anything, and a service that something waits for that way becomes a `[job.migrate]` with `run_before` naming everything that waits. We considered the other obvious trick, an init container that loops until the database's port answers, and left it out. It needs a shell and `nc` in some image, it guesses the port, and it writes behaviour the user never asked for. A dropped line with a reason is more honest than a wait loop that looks like a translation.
+
+#### Two things we chose not to do
+
+Interpolation. `${POSTGRES_PASSWORD}` and `${PUID:-1000}` are everywhere in real files, and Compose fills them in from the shell and a `.env` file at `docker compose up`. The importer could read `.env` too, but then the TOML would depend on whose machine ran the import, and a secret from the shell would end up in a file someone commits. So it leaves the text as written, turns `$$` into `$` (Compose's escape) and names every string that uses a variable.
+
+Ports. A Compose service with no `ports` is still reachable on every port by its neighbours, because they share a bridge network. A Reliaburger app is reachable only on its `port`. The importer could guess 5432 for anything called `postgres`, but a guess that's right nine times in ten is the tenth user's mystery outage. It warns instead, and the TOML is one line short until someone adds it.
+
+#### What a first-time user tripped on
+
+We ran a realistic `compose.yaml` through it the way someone arriving from
+Compose would, and the first thing we typed was `relish apply compose.yaml`.
+It answered with a TOML parse error at `name: shop`, which tells a newcomer
+nothing. `manifest::parse` now checks, only once the TOML has failed, whether
+the text looks like Compose, and says to run `relish import` instead.
+Checking after the failure rather than before means a valid TOML file can
+never be mistaken for Compose.
+
+`looks_like_compose` lives in the importer, which only exists when `relish`
+is built with the `kubernetes` feature. So `is_compose` comes in two
+versions, each behind a `#[cfg(...)]` attribute that the compiler resolves
+before type checking: one calls the importer, the other returns `false`.
+That's how Rust does what C does with `#ifdef`, except that both versions
+must be complete functions with the same signature, and a build without the
+feature doesn't compile the importer at all.
+
+The migration job had a quieter problem. Its `depends_on db` line said
+Reliaburger "restarts migrate if it exits", which is what happens to an app.
+A `run_before` job gets one attempt unless it sets `max_attempts`, so the
+line now says to set one. And a missing file said only `No such file or
+directory`; it names the file now.
+
+
+Health checks came in two halves. A `healthcheck` that runs `curl` or `wget` against a local URL became an HTTP probe from the node from the start: cheaper than a process, and the same answer. Everything else (`pg_isready`, `redis-cli ping`, the three most common) was dropped until exec probes landed in 0.4.0 (#634). Now it runs as an exec check, the same command in the same container: `CMD` as written, `CMD-SHELL` or a bare string through `/bin/sh -c`, as Docker does. Compose never restarts a container for failing its check, so the import sets `restart = false`. `start_period`, the time in which Compose doesn't count failures, used to become `initial_delay`; it's now `startup_timeout`, plus the `retries` intervals Compose allows after it, because a five-second `start_period` on its own would give an app five seconds before it's given up.
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
@@ -949,6 +1146,8 @@ The other half was making `--strict` symmetrical. `relish export --strict` now e
 
 **Test the order, not just the outcome.** Blue-green's whole promise is an order: every green instance healthy and published before any blue instance stops. A test that only checks the end state (green running, blue gone) passes for a rollout that stopped blue first and caused an outage on the way. `blue_green_publishes_green_before_stopping_blue` holds an in-flight request on a blue instance, so blue can't finish draining, and checks that green is already published while blue still serves.
 
+**Published where?** That test checks green is in the node's own routing table, and for a year that was all "published" meant. Other nodes route by the leader's catalogue (#2714). `the_cut_over_begins_retiring_blue_only_once_green_is_routed` drives `cut_over` against scripted loop answers, three "not yet" and then "routed", and checks that `BeginRetire` comes only after the last ask. `green_counts_as_routed_only_once_the_committed_catalogue_names_it_healthy` feeds a real consumer five catalogues: green missing, unhealthy, on another node, from another execution, and finally healthy, and only the last one counts. `the_wait_for_green_to_be_routed_gives_up_at_its_patience` pins the bound on a paused clock. `a_published_green_instance_is_starting_while_blue_drains` holds blue's drain open and checks green is `Starting` once it's published; it said `preparing` before the fix. The cluster test, `blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node`, switches a pinned two-replica app from v1 to v2 and back on three real nodes, sampling every node's view and ingress route every 50 ms, and no sample may lack a healthy backend. It guards the report path, and on its first run it failed: about four seconds per switch in which the two other nodes listed all four backends, none healthy. That's how the `Preparing` green came to light. It can't catch the fence, though: the in-process cluster runs without durable discovery, so it never fences anything, which is why the order lives in the agent tests. The rolling tests, `a_one_replica_rollout_retires_the_old_instance_only_once_its_replacement_is_routed` and `a_rollout_pinned_to_one_node_keeps_a_routed_backend_as_its_last_old_instance_retires`, go one step further than scripted answers: they model what the fence and the reports do to the catalogue, and check the catalogue, not the order of the calls.
+
 **Hysteresis is not optional.** The first autoscaler version scaled down as soon as the metric dropped below target. It oscillated wildly. CPU drops, scale down, CPU spikes, scale up, CPU drops, scale down. The hysteresis threshold (scale down only below target * 0.8) eliminated the oscillation. The cooldown (3 minutes between scale events) added stability. Both are required. Neither is clever -- they're standard control theory, applied.
 
 **`toml_edit` was overkill for formatting.** We initially used `toml_edit` to preserve comments during formatting. It works, but the comment-preserving reserialisation introduced subtle ordering bugs that were painful to debug. We switched to a simpler approach: parse with `toml`, reserialise with canonical section ordering, accept that comments are lost. For machine-generated configs (which is what `relish compile` produces, and what Lettuce processes), comment loss is irrelevant. For hand-edited configs, `relish lint` validates without reformatting.
@@ -969,7 +1168,7 @@ Six features, and nearly all of them turn out to be pure functions hiding inside
 
 ### Unit tests by feature
 
-- **Blue-green**: the deploy worker against `MockGrill` (`blue_green_redeploy_swaps_to_the_green_fleet`, `blue_green_publishes_green_before_stopping_blue`, `blue_green_rolls_back_when_green_fails_its_probe`, `blue_green_volume_app_redeploys_stop_first`), plus the new state-machine transitions (`StartingGreen`, `HealthCheckingGreen`, `RoutingSwitching` and their failure paths).
+- **Blue-green**: the deploy worker against `MockGrill` (`blue_green_redeploy_swaps_to_the_green_fleet`, `blue_green_publishes_green_before_stopping_blue`, `blue_green_rolls_back_when_green_fails_its_probe`, `blue_green_volume_app_redeploys_stop_first`), the cut-over's order in `src/bun/agent/tests/cutover.rs` (green must be in the committed catalogue, healthy, before blue begins retiring, and the wait gives up at its patience), a three-node switch and rollback in `tests/cluster_failover.rs` (`make test-cluster`), plus the new state-machine transitions (`StartingGreen`, `HealthCheckingGreen`, `RoutingSwitching` and their failure paths).
 - **Autoscaling**: `compute_desired` with hysteresis and cooldown is the heart of it (scale-up, scale-down-only-below-threshold, clamping to min/max, oscillation), plus config parsing and the `AutoscaleTracker` baseline/override logic, and the metric mapping: `cpu`/`memory` to the collector series, utilisation of the request (or of one core), and refusing unsupported metrics or memory scaling without a request.
 - **WebSocket**: header detection edge cases (case-insensitive, multi-value `Connection`, opt-in routes) and the 4-byte close frame.
 - **Config tooling**: compilation and defaults merging, `fmt` idempotency and section ordering, structural `diff`.
@@ -1249,6 +1448,27 @@ that picks each reply from the request number, path and range: cut the body at
 byte 7, stall after byte 12, ignore the range, answer 503. The retry count
 shows up in the progress line, so a flaky download now reads `resumed at 113.1
 MiB (retry 2)` instead of `[FAIL]`.
+
+That server later caught a bug in the retry itself (#2789). Under the coverage
+build on CI, the test that cuts every connection at byte 7 published a file
+whose last eight bytes read `zstuvwxy` instead of `stuvwxyz`, and the digest
+check had passed. The cause was in how Tokio writes files. Most operating
+systems have no asynchronous file API that Tokio can use, so
+`tokio::fs::File::write_all` copies the bytes into a buffer, hands the real
+write to a blocking-pool thread, and returns `Ok` straight away. The file's
+next operation waits for that write. Dropping the file doesn't: the write
+finishes in the background whenever its thread gets to it. Our attempt wrote
+seven bytes, hit the cut connection and returned its error, dropping the file
+with the write still queued. The next attempt opened the file for appending
+and wrote its one byte, and on a busy machine that byte could land first. The
+running hash had seen the bytes in stream order, so it matched, while the file
+on disk had them in another. Now `attempt` calls `output.flush().await` on every
+exit, success or failure, before it returns, and Tokio's `flush` waits for the
+queued write. A test reads the partial file immediately after a failed attempt,
+with no `.await` in between to let a queued write finish; it found the bytes
+missing in 42 of 50 runs before the fix. In C or Go, `write(2)` has finished
+with your buffer when it returns. Tokio's `write_all` hasn't, so an async file
+needs a `flush` before you trust what's on disk.
 
 The other half of the fix was downloading less. The candidate's `relish` for
 macOS weighed 178 MB, and we assumed debug info. Wrong: since Rust 1.77 a
@@ -2017,7 +2237,7 @@ special runs once per soak.
 
 The checker fails a tier when a `relish wtf` warning outlasts ten minutes past the last settle. Candidate 6's 8 h jobs final failed that way on two warnings at once. One was a real bug (#1110, in Chapter 7). The other was Mayo's `cpu_throttle` alert, which fires once a guest's CPU stays above 90% for five minutes. The jobs soak drives 2-vCPU guests at the job target rate on purpose, so the alert fired nearly all run long, in passing runs too. It failed this one only because fourteen minutes went by without a settle to reset the clock (#1112).
 
-The alert said "the load is the load", which tells us nothing about the candidate, and whether it failed a tier came down to timing. So the checker now records `cpu_throttle` as an `info` finding instead of gating on it. `memory_high` stays gated, because a Bun that grows past 70% of its guest is the leak the soak exists to catch. The same fix caught a second bug: every cluster-wide alert shared one key, `warning|alerts-firing|cluster`, so an alert that had just started firing inherited the age of an older one. The key now ends in the rule's name, taken from the alert's title, so each alert keeps its own clock.
+The alert said "the load is the load", which tells us nothing about the candidate, and whether it failed a tier came down to timing. So the checker now records `cpu_throttle` as an `info` finding instead of gating on it. `memory_high` stays gated, because a Bun that grows past 70% of its guest (85% from 0.3.6, Chapter 6) is the leak the soak exists to catch. The same fix caught a second bug: every cluster-wide alert shared one key, `warning|alerts-firing|cluster`, so an alert that had just started firing inherited the age of an older one. The key now ends in the rule's name, taken from the alert's title, so each alert keeps its own clock.
 
 ### Following the appliance to Ubuntu 26.04
 
@@ -2129,11 +2349,13 @@ constant and an `if` in a validation function; here the type system holds the
 list of profiles, and every `match` on one has to handle both.
 
 Bun reads the profile for the one thing that had no key: its metrics buffer.
-A standard node flushes at 50,000 rows and keeps at most 1,000,000 unflushed
-before shedding the oldest. That second number is about 200 MB, and you only
-reach it when flushes keep failing, say on a full disk. That's a bad day on
-any node, and on a 1 GiB node it's an OOM kill. A lite node flushes at 10,000
-and keeps 100,000.
+A standard node keeps at most 1,000,000 unflushed rows before shedding the
+oldest. That's about 200 MB, and you only reach it when flushes keep failing,
+say on a full disk. That's a bad day on any node, and on a 1 GiB node it's an
+OOM kill. A lite node keeps 100,000. (At first a lite node also flushed at
+10,000 rows rather than 50,000. From 0.4.0 every node flushes at 10,000, for
+the memory reasons in "Writing less" in chapter 6, so that difference is
+gone.)
 
 The profile also travels to `relish status`. Each node's share of the cluster
 summary (chapter 19) now says which profile it runs, with
@@ -2199,6 +2421,60 @@ The biggest cost on a busy lite node, it turned out, isn't Bun at all. Each
 container keeps a `runc` process for its lifetime, about 10 MiB each: twelve
 containers, 117 MiB. That's the next thing to look at if 1 GiB nodes are to
 run more than a tour.
+
+#### A ceiling on the API's connections
+
+The measurement covered what a node does on a good day. The issue also asked
+about a bad one: a client, or a script gone wrong, that opens connections to
+the API faster than it closes them. Each open connection costs Bun its TLS
+session and Hyper's buffers, about 32 KB idle (chapter 3 measured it after
+fixing the write buffer that once made it megabytes), and a busy one more.
+Ten thousand of them is a third of a 1 GiB node.
+
+Chapter 3 gave the ingress a cap on open connections and kept the API
+uncapped on purpose: while you debug a flood, the last thing you want is an
+API that quietly turns you away. On a 2 GiB node with room to spare that
+still holds. On a 1 GiB node the flood doesn't end with a slow API, it ends
+with the kernel killing something, and an API that's gone is harder to debug
+than one that's full. So a lite node caps its API at 256 open connections,
+and a standard one still doesn't:
+
+```rust
+pub fn api_max_connections(self) -> Option<usize> {
+    match self {
+        NodeProfile::Standard => None,
+        NodeProfile::Lite => Some(LITE_API_MAX_CONNECTIONS),
+    }
+}
+```
+
+`Option<usize>` says "a number, or no limit" in the type, rather than with a
+sentinel like `0` or `usize::MAX` that every caller has to know about. Bun
+turns it into a `tokio::sync::Semaphore` and gives the standard case every
+permit tokio allows, `Semaphore::MAX_PERMITS`, so one accept loop serves
+both profiles and there's no second code path to test.
+
+The plain-TCP listener already had a capped version,
+`serve_router_plain_capped`, from the ingress work. The API normally runs
+over TLS, and its loop had none, so `serve_router_over_tls_capped` takes the
+same semaphore. It takes a permit with `try_acquire_owned` straight after
+`accept`, before the handshake, because the handshake is the expensive part:
+a cap that only counted finished handshakes would let a flood of half-open
+connections through. With no permit free, `continue` drops the socket, which
+closes it. With one, the permit moves into the connection's task and comes
+back when that task ends, however it ends. The test,
+`a_capped_tls_listener_closes_connections_over_the_cap`, holds the one slot
+with a bare TCP socket that never says hello, checks that a second connection
+is closed at once, then drops the first and waits for a third to be kept.
+
+Why 256? It's a judgement, not a measurement. At the idle cost it's about
+8 MB. The busiest API node we've measured, the 0.2.0 soak's, held 220 to 320
+descriptors under a job load no lite node is sized for, most of them idle
+connections Lima's port forwarder never closed; since chapter 3's deadlines,
+those close after 75 idle seconds. We haven't counted what a lite cluster
+holds, which the 12-hour soak on a 1 GiB node will tell us. A lite node
+lists the cap in `relish status`'s `profile` line, next to the metrics
+buffer, so an operator who's turned away can see why.
 
 ### Status from any node
 
@@ -2471,6 +2747,37 @@ call rewrites the status file to `Stopped`; when it doesn't, the status stays
 `Running` and the test passes a 300 ms deadline, then checks that the next
 call was `stop`. A third test makes the shell fail and expects the fallback
 straight away.
+
+`--no-block` narrows the race but doesn't close it. Re-recording the homepage
+tour for 0.3.6, the "Lose a node" step printed `could not power rb-…-3 off
+from inside (Lima command failed (exit status: 255): ); falling back to
+limactl stop` (#2935). The node had stopped, and the fallback did nothing
+harmful, but the message was wrong. Exit status 255 is ssh's own: the
+connection dropped, which is what happens when the guest beats ssh to
+closing the session. The request had worked.
+
+To tell that apart from a real failure, `power_off` needs the exit code, and
+an `anyhow::Error` only carries text. So `Lima::run` now returns a small
+typed error, `CommandFailed`, defined with `thiserror`, and wraps it in
+`anyhow` as before. Callers that only print it see the same message. The
+one caller that cares asks for it back with `downcast_ref`, which is
+`anyhow`'s way of checking "is the error inside this box a
+`CommandFailed`?", much as `errors.As` does in Go:
+
+```rust
+fn is_dropped_session(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailed>()
+        .is_some_and(|failed| failed.code == Some(SSH_CONNECTION_LOST))
+}
+```
+
+`code` is an `Option<i32>` because a process killed by a signal has no exit
+code at all. A dropped session is then handled like success: we wait for
+`Stopped`, and only print and fall back if the guest is still up at the
+deadline. Any other exit code still falls back at once. Two more tests make
+the fake `limactl` exit 255, once with a guest that stops, which must not
+call `stop`, and once with one that doesn't, which must.
 
 Numbers are the other trap. `relish fault --duration 5m` must fit the request's seconds field:
 

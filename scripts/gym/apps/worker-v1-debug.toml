@@ -1,0 +1,7 @@
+# worker with debug logging: the deployer's harmless change after the one
+# that broke web (what-changed).
+
+[app.worker]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "0"]
+env = { LOG_LEVEL = "debug" }

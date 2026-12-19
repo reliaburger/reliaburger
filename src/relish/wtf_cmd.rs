@@ -8,7 +8,10 @@ use super::client::BunClient;
 use super::overrides::ContextOverrides;
 use super::wtf::checks::{CheckKind, check_for};
 use super::wtf::findings::{Unit, finding};
-use super::wtf::{WtfFinding, WtfOk, WtfReport, WtfUnknown, check_environment, collect, diagnose};
+use super::wtf::{
+    WtfFinding, WtfOk, WtfReport, WtfUnknown, check_environment, check_latency,
+    collect_with_latency, diagnose,
+};
 use super::{CommandOutcome, OutputFormat, RelishError};
 
 /// Arguments accepted by the diagnostic command body.
@@ -67,7 +70,9 @@ async fn run_checked(
     if args.watch {
         return run_watch(&args, client, overrides).await;
     }
-    let mut report = diagnose(&collect(client, args.app.as_deref()).await?);
+    let (inputs, latency) = collect_with_latency(client, args.app.as_deref()).await?;
+    let mut report = diagnose(&inputs);
+    check_latency(&mut report, &inputs, &latency);
     if let Some(overrides) = overrides {
         check_environment(&mut report, overrides);
     }
@@ -114,11 +119,12 @@ async fn run_watch(
                 signal?;
                 return Ok(last_outcome);
             }
-            collected = collect(client, args.app.as_deref()) => collected,
+            collected = collect_with_latency(client, args.app.as_deref()) => collected,
         };
         let report = match collected {
-            Ok(inputs) => {
+            Ok((inputs, latency)) => {
                 let mut report = diagnose(&inputs);
+                check_latency(&mut report, &inputs, &latency);
                 if let Some(overrides) = overrides {
                     check_environment(&mut report, overrides);
                 }
@@ -267,6 +273,21 @@ impl CheckRow<'_> {
             format!("{first} (+{more} more)")
         })
     }
+
+    /// The first OK row of a check whose OK row is a note (see
+    /// [`NOTE_CHECKS`](super::wtf::checks::NOTE_CHECKS)), and how many more.
+    fn note(&self) -> Option<String> {
+        if !super::wtf::checks::NOTE_CHECKS.contains(&self.name) {
+            return None;
+        }
+        let first = self.ok.first()?;
+        let more = self.ok.len() - 1;
+        Some(if more == 0 {
+            first.description.clone()
+        } else {
+            format!("{} (+{more} more)", first.description)
+        })
+    }
 }
 
 /// One row per check, worst first, then in the order the checks run. A
@@ -358,7 +379,7 @@ fn render_table(report: &WtfReport) -> String {
     let mut lines = vec![format!("{:<width$}  {:<8}  SUMMARY", "CHECK", "STATUS")];
     for row in &rows {
         let summary = match row.status() {
-            Status::Ok => String::new(),
+            Status::Ok => row.note().unwrap_or_default(),
             _ => row.summary().unwrap_or_default(),
         };
         lines.push(format!(
@@ -386,9 +407,19 @@ fn render_short(report: &WtfReport) -> String {
         for finding in findings {
             let _ = write!(
                 output,
-                "\n{label} [{}] {} ({})\n  next: {}",
-                finding.id, finding.title, finding.affected_resource, finding.suggestion
+                "\n{label} [{}] {} ({})",
+                finding.id, finding.title, finding.affected_resource
             );
+            // #2809: a symptom says what it follows from, so the reader
+            // starts with the cause.
+            if let Some(cause) = &finding.cause {
+                let _ = write!(
+                    output,
+                    "\n  caused by: [{}] {}",
+                    cause.id, cause.affected_resource
+                );
+            }
+            let _ = write!(output, "\n  next: {}", finding.suggestion);
         }
     }
     for unknown in &report.unknown {
@@ -538,6 +569,28 @@ mod tests {
         }
     }
 
+    /// #2897: the `runc` check's OK row is a note, so the table shows it;
+    /// any other OK row stays blank.
+    #[test]
+    fn the_table_shows_a_runc_note_but_not_a_plain_pass() {
+        let mut report = report();
+        report.ok.push(WtfOk {
+            id: "runc".to_string(),
+            description: "node-1: runc 1.3.4 can miss a fast exec's exit".to_string(),
+        });
+        report.summary.ok_count = 2;
+        let table = render_table(&report);
+        assert!(
+            table
+                .lines()
+                .any(|line| line
+                    == "runc   ok        node-1: runc 1.3.4 can miss a fast exec's exit"),
+            "{table}"
+        );
+        assert!(table.lines().any(|line| line == "nodes  ok"), "{table}");
+        assert!(!table.contains("all 2 nodes alive"), "{table}");
+    }
+
     #[test]
     fn unknown_evidence_maps_to_warning_exit_and_is_rendered() {
         let mut report = report();
@@ -564,6 +617,8 @@ mod tests {
             suggestion: "inspect council".to_string(),
             correlated_events: Vec::new(),
             affected_resource: "council".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
         report.unknown.push(WtfUnknown {
             source: "events".to_string(),
@@ -650,6 +705,8 @@ mod tests {
                 message: "exit code 1".to_string(),
             }],
             affected_resource: "app.api/default".to_string(),
+            cause: None,
+            strands: Vec::new(),
         });
         for (node, percent) in [("node-1", "88.0"), ("node-2", "90.5")] {
             report.warnings.push(WtfFinding {
@@ -661,6 +718,8 @@ mod tests {
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{node}"),
+                cause: None,
+                strands: Vec::new(),
             });
         }
         report.unknown.push(WtfUnknown {
@@ -693,6 +752,35 @@ mod tests {
     #[test]
     fn short_lists_only_what_is_not_ok_with_its_next_step() {
         insta::assert_snapshot!(human(&mixed_report(), WtfView::Short));
+    }
+
+    /// #2809: `--short` says what a symptom follows from.
+    #[test]
+    fn short_names_a_findings_cause() {
+        let mut report = report();
+        report.critical.push(WtfFinding {
+            id: "no-backends".to_string(),
+            title: "service api/default has no healthy backends".to_string(),
+            details: Vec::new(),
+            suggestion: "start with node node-3".to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: "app.api/default".to_string(),
+            cause: Some(crate::relish::wtf::WtfCause {
+                id: "node-dead".to_string(),
+                affected_resource: "node.node-3".to_string(),
+                relation: crate::relish::wtf::CauseRelation::Pinned,
+            }),
+            strands: Vec::new(),
+        });
+        let short = human(&report, WtfView::Short);
+        assert!(
+            short.contains(
+                "CRITICAL [no-backends] service api/default has no healthy backends \
+                 (app.api/default)\n  caused by: [node-dead] node.node-3\n  next: start with \
+                 node node-3"
+            ),
+            "{short}"
+        );
     }
 
     #[test]

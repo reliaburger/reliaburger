@@ -13,7 +13,9 @@
 # fetches the master key with its new certificate, and the test passes when
 # relish sees both nodes alive, node 1 says its seed came from the stick and
 # was wiped from it, and no byte run of that seed is left on the stick
-# (seed_wiped.py), since it carried the master key. Node 1's console
+# (seed_wiped.py), since it carried the master key. Node 1's `runc
+# --version` must then name the release mkosi.conf pins (runc_pin.py,
+# #2909). Node 1's console
 # dashboard must then show the cluster's verdict on tty1, and every tab when
 # its key is typed on the VM's keyboard (#2150).
 #
@@ -132,6 +134,21 @@ if [ "$result" = pass ]; then
         result=fail
     fi
 fi
+# The runc on node 1's PATH is the one the image built from its pin (#2909),
+# not Ubuntu's.
+runc=skipped
+if [ "$result" = pass ]; then
+    runc=fail
+    if timeout 30 ssh -i "$work/ssh-key" -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR \
+            "root@${ips[0]}" runc --version >"$work/runc-version" 2>&1 \
+        && python3 "$(dirname "$0")/runc_pin.py" installed "$(dirname "$0")/.." "$work/runc-version"; then
+        runc=pass
+    else
+        cat "$work/runc-version" 2>/dev/null || true
+        result=fail
+    fi
+fi
 # The console dashboard on node 1's tty1 (#2150). The cluster's verdict is
 # what bun answers the console as its read-only principal, through the
 # node's TLS, so the line shows the console reaches its own bun. /dev/vcs1
@@ -206,6 +223,7 @@ fi
 {
     echo "### Seeded pair: $result after ${elapsed} s"
     echo "Console dashboard shows the cluster and every tab: $dashboard"
+    echo "Node 1's runc is the pinned build: $runc"
     echo "Burger built on the pair: $build after ${build_elapsed} s"
     echo '```'
     "$relish" nodes 2>&1 || true

@@ -21,7 +21,14 @@ impl TestHome {
         let root = fs::canonicalize(dir.path()).unwrap();
         TestHome {
             _dir: dir,
-            home: Home { root, macos: true },
+            home: Home {
+                root,
+                macos: true,
+                relish: Launcher {
+                    command: "/usr/local/bin/relish".to_string(),
+                    env: BTreeMap::new(),
+                },
+            },
         }
     }
 
@@ -363,7 +370,7 @@ fn someone_elses_entry_is_left_alone_unless_forced() {
     let written: Value = serde_json::from_str(&home.read(".cursor/mcp.json")).unwrap();
     assert_eq!(
         written["mcpServers"]["reliaburger"],
-        json!({"command": "relish", "args": ["mcp"]})
+        json!({"command": "/usr/local/bin/relish", "args": ["mcp"]})
     );
 }
 
@@ -438,8 +445,58 @@ fn a_named_agent_is_set_up_even_when_it_wasnt_found() {
     );
     assert_eq!(
         home.read(".codex/config.toml"),
-        "[mcp_servers.reliaburger]\nargs = [\"mcp\"]\ncommand = \"relish\"\n"
+        "[mcp_servers.reliaburger]\nargs = [\"mcp\"]\ncommand = \"/usr/local/bin/relish\"\n"
     );
+}
+
+/// Setup used to write a bare `relish`, which an agent's `PATH` may not
+/// find. A rerun replaces that entry with this `relish`'s path, without
+/// `--force`: it's setup's own (#2557, gap 9).
+#[test]
+fn an_entry_with_a_bare_relish_is_replaced_by_this_relishs_path() {
+    let home = TestHome::new();
+    let old = "{\n  \"mcpServers\": {\n    \"reliaburger\": {\n      \"type\": \"stdio\",\n      \"command\": \"relish\",\n      \"args\": [\"mcp\"],\n      \"env\": {}\n    }\n  }\n}\n";
+    home.write(".claude.json", old);
+    let answer = run_in(&home, "claude-code --yes", None);
+    assert_eq!(
+        statuses(&answer)[0],
+        ("claude-code".into(), "mcp_server".into(), "replace".into())
+    );
+    let written: Value = serde_json::from_str(&home.read(".claude.json")).unwrap();
+    assert_eq!(
+        written["mcpServers"]["reliaburger"]["command"],
+        "/usr/local/bin/relish"
+    );
+}
+
+/// A hand-written entry for a `relish` somewhere else is someone's, even
+/// shaped exactly as setup writes it: setup leaves it unless `--force`. One
+/// that starts this same `relish` through another path, such as a link on
+/// `PATH`, is setup's own (#2938).
+#[test]
+fn only_an_entry_that_starts_this_relish_is_setups_own() {
+    let mut home = TestHome::new();
+    let entry = |command: &str| {
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"reliaburger\": {{\n      \"type\": \"stdio\",\n      \
+             \"command\": \"{command}\",\n      \"args\": [\"mcp\"],\n      \"env\": {{}}\n    }}\n  }}\n}}\n"
+        )
+    };
+    let theirs = entry("/opt/x/relish");
+    home.write(".claude.json", &theirs);
+    let answer = run_in(&home, "claude-code --yes", None);
+    assert_eq!(statuses(&answer)[0].2, "conflict");
+    assert_eq!(home.read(".claude.json"), theirs);
+
+    let installed = home.path("store/bin/relish");
+    home.write("store/bin/relish", "#!/bin/sh\n");
+    std::fs::create_dir_all(home.path("local/bin")).unwrap();
+    std::os::unix::fs::symlink(&installed, home.path("local/bin/relish")).unwrap();
+    home.home.relish.command = installed.to_string_lossy().into_owned();
+    let linked = home.path("local/bin/relish");
+    home.write(".claude.json", &entry(&linked.to_string_lossy()));
+    let answer = run_in(&home, "claude-code --yes", None);
+    assert_eq!(statuses(&answer)[0].2, "replace");
 }
 
 #[test]
@@ -866,7 +923,13 @@ fn propose_wires_relish_mcp_propose_in_one_namespace() {
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["data"]["server"]["command"],
-        json!(["relish", "mcp", "--propose", "--namespace", "shop"])
+        json!([
+            "/usr/local/bin/relish",
+            "mcp",
+            "--propose",
+            "--namespace",
+            "shop"
+        ])
     );
     let claude: Value = serde_json::from_str(&home.read(".claude.json")).unwrap();
     assert_eq!(

@@ -196,6 +196,38 @@ impl Config {
                 }
             })?;
         }
+        self.validate_addresses()
+    }
+
+    /// `[address.<name>]` tables (#2109): DNS-label names, at most
+    /// [`crate::address::MAX_ADDRESSES`], no IP declared twice. The
+    /// council checks the same again against what is already declared.
+    fn validate_addresses(&self) -> Result<(), ConfigError> {
+        let refuse = |name: &str, reason: String| ConfigError::Validation {
+            field: format!("address.{name}"),
+            context: "address".into(),
+            reason,
+        };
+        if self.address.len() > crate::address::MAX_ADDRESSES {
+            return Err(refuse(
+                "*",
+                format!(
+                    "a cluster may declare at most {} addresses",
+                    crate::address::MAX_ADDRESSES
+                ),
+            ));
+        }
+        let mut seen = std::collections::BTreeMap::new();
+        for (name, spec) in &self.address {
+            name.parse::<crate::address::AddressName>()
+                .map_err(|error| refuse(name, error.to_string()))?;
+            if let Some(other) = seen.insert(spec.network.address, name) {
+                return Err(refuse(
+                    name,
+                    format!("{} is already address.{other}", spec.network.address),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -618,6 +650,7 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
         });
     }
 
+    validate_deploy_against_health(name, app)?;
     validate_app_stop(name, app)?;
     validate_app_inits(name, app)?;
     validate_app_sidecars(name, app)?;
@@ -791,6 +824,49 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
     Ok(())
 }
 
+/// Refuse a `[deploy] health_timeout` shorter than the deploy's gate needs
+/// to see `threshold_healthy` passes (its first probe at `initial_delay`,
+/// the rest at its cadence): every deploy would roll back before its check
+/// could pass (review of #2958).
+fn validate_deploy_against_health(
+    name: &str,
+    app: &super::app::AppSpec,
+) -> Result<(), ConfigError> {
+    let Some(written) = app
+        .deploy
+        .as_ref()
+        .and_then(|deploy| deploy.health_timeout.as_deref())
+        .and_then(crate::meat::deploy_types::parse_duration)
+    else {
+        return Ok(());
+    };
+    let Some(check) = crate::bun::health::HealthCheckConfig::for_app(app) else {
+        return Ok(());
+    };
+    // The gate's cadence (`wait_instance_healthy`): its own interval for an
+    // exec check, at most half a second for the others.
+    let cadence = match check.kind {
+        crate::bun::health::ProbeKind::Exec { .. } => check.interval,
+        _ => check.interval.min(std::time::Duration::from_millis(500)),
+    };
+    let needed = check
+        .initial_delay
+        .saturating_add(cadence.saturating_mul(check.threshold_healthy.saturating_sub(1)));
+    if written < needed {
+        return Err(ConfigError::Validation {
+            field: "deploy.health_timeout".to_string(),
+            context: format!("app {name:?}"),
+            reason: format!(
+                "health_timeout ({}s) is shorter than its health check can first pass: \
+                 initial_delay and threshold_healthy probes take {}s",
+                written.as_secs(),
+                needed.as_secs()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse an ingress route every node's routing rebuild would skip, so a
 /// typo like `tls = "acme"` fails at apply and lint instead of silently
 /// serving no route (#700).
@@ -844,17 +920,74 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
     let Some(health) = &app.health else {
         return Ok(());
     };
-    if health.port.or(app.port).is_none() {
+    validate_health(health, app.port, refuse)
+}
+
+/// Check an app's `[health]` block: the fields its `protocol` needs are
+/// there and the ones it can't use aren't, and every timing is in range.
+/// `refuse` builds the error for a field and a reason.
+fn validate_health(
+    health: &super::app::HealthSpec,
+    app_port: Option<u16>,
+    refuse: impl Fn(&str, String) -> ConfigError,
+) -> Result<(), ConfigError> {
+    use super::app::HealthProtocol;
+    let protocol = health.protocol;
+    match protocol {
+        HealthProtocol::Http | HealthProtocol::Https => {
+            let Some(path) = &health.path else {
+                return Err(refuse(
+                    "health.path",
+                    format!("a {protocol} health check needs a path"),
+                ));
+            };
+            // The probe URL is the instance's address followed by this
+            // path, so a path starting with `@` or `//` would move the
+            // probe to another host (#2401).
+            if let Err(reason) = check_http_path(path) {
+                return Err(refuse("health.path", reason));
+            }
+        }
+        HealthProtocol::Tcp | HealthProtocol::Exec => {
+            if health.path.is_some() {
+                return Err(refuse(
+                    "health.path",
+                    format!("a {protocol} health check has no path: path is for http and https"),
+                ));
+            }
+        }
+    }
+    match (protocol, &health.command) {
+        (HealthProtocol::Exec, None) => {
+            return Err(refuse(
+                "health.command",
+                "an exec health check needs a command".to_string(),
+            ));
+        }
+        (HealthProtocol::Exec, Some(command))
+            if command
+                .first()
+                .is_none_or(|program| program.trim().is_empty()) =>
+        {
+            return Err(refuse(
+                "health.command",
+                "an exec health check's command needs a program to run".to_string(),
+            ));
+        }
+        (HealthProtocol::Exec, Some(_)) => {}
+        (_, Some(_)) => {
+            return Err(refuse(
+                "health.command",
+                format!("a {protocol} health check has no command: command is for exec"),
+            ));
+        }
+        (_, None) => {}
+    }
+    if protocol != HealthProtocol::Exec && health.port.or(app_port).is_none() {
         return Err(refuse(
             "health",
             "no port to probe: set health.port or the app's port".to_string(),
         ));
-    }
-    // The probe URL is the instance's address followed by this path, so a
-    // path starting with `@` or `//` would move the probe to another host
-    // (#2401).
-    if let Err(reason) = check_http_path(&health.path) {
-        return Err(refuse("health.path", reason));
     }
     let zero = [
         ("health.interval", health.interval == Some(0)),
@@ -867,6 +1000,8 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
             "health.threshold_healthy",
             health.threshold_healthy == Some(0),
         ),
+        ("health.startup_timeout", health.startup_timeout == Some(0)),
+        ("health.restart_after", health.restart_after == Some(0)),
     ];
     if let Some((field, _)) = zero.iter().find(|(_, is_zero)| *is_zero) {
         return Err(refuse(field, format!("{field} must be at least 1")));
@@ -876,6 +1011,8 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
     let long = [
         ("health.interval", health.interval),
         ("health.initial_delay", health.initial_delay),
+        ("health.startup_timeout", health.startup_timeout),
+        ("health.restart_after", health.restart_after),
     ];
     if let Some((field, Some(value))) = long.iter().find(|(_, v)| v.is_some_and(|v| v > max)) {
         return Err(refuse(
@@ -886,7 +1023,28 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
     let interval = health
         .interval
         .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS);
+    // Each exec probe starts a process, on runc a `runc exec` too (#634).
+    let min_exec = crate::bun::health::MIN_EXEC_INTERVAL_SECS;
+    if protocol == HealthProtocol::Exec && interval < min_exec {
+        return Err(refuse(
+            "health.interval",
+            format!(
+                "an exec health check's interval ({interval}s) must be at least {min_exec}s: \
+                 each probe starts a process"
+            ),
+        ));
+    }
     let timeout = crate::bun::health::timeout_secs(health.timeout, interval);
+    let max_exec_timeout = crate::bun::health::MAX_EXEC_TIMEOUT_SECS;
+    if protocol == HealthProtocol::Exec && timeout > max_exec_timeout {
+        return Err(refuse(
+            "health.timeout",
+            format!(
+                "an exec health check's timeout ({timeout}s) must be at most \
+                 {max_exec_timeout}s: a running probe holds one of the node's exec slots"
+            ),
+        ));
+    }
     // A probe that may outlast the interval overlaps the next one. Equal is
     // allowed: seconds are whole, so a 1 s interval needs a 1 s timeout.
     // Only a timeout the user wrote can fail this: the default is cut to the
@@ -896,6 +1054,39 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
             "health.timeout",
             format!("timeout ({timeout}s) must not be longer than interval ({interval}s)"),
         ));
+    }
+    // The startup window has to hold the first probe, or every instance is
+    // given up before it's asked. Only a window the user wrote can fail
+    // this: the default stretches to cover it.
+    let initial_delay = health.initial_delay.unwrap_or(0);
+    if let Some(startup_timeout) = health.startup_timeout
+        && startup_timeout < initial_delay.saturating_add(timeout)
+    {
+        return Err(refuse(
+            "health.startup_timeout",
+            format!(
+                "startup_timeout ({startup_timeout}s) must cover initial_delay \
+                 ({initial_delay}s) plus one probe's timeout ({timeout}s)"
+            ),
+        ));
+    }
+    if let Some(restart_after) = health.restart_after {
+        if health.restart == Some(false) {
+            return Err(refuse(
+                "health.restart_after",
+                "restart_after has no effect with restart = false: set one or the other"
+                    .to_string(),
+            ));
+        }
+        if restart_after < interval {
+            return Err(refuse(
+                "health.restart_after",
+                format!(
+                    "restart_after ({restart_after}s) must be at least one interval \
+                     ({interval}s)"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -1126,6 +1317,7 @@ impl NodeConfig {
             });
         }
         self.node.validate()?;
+        self.alerts.validate()?;
         self.images.trust_policy.validate()?;
         // Storage paths must be absolute
         let paths = [
@@ -2961,6 +3153,64 @@ exec = "/usr/bin/python3""#,
     // -----------------------------------------------------------------------
 
     #[test]
+    fn address_tables_parse_and_validate() {
+        let config = Config::parse(
+            r#"
+            [address.front]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+
+            [address.front6]
+            network = "2001:db8::50/64"
+            serves = "ingress"
+            "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.address.len(), 2);
+    }
+
+    #[test]
+    fn address_tables_refuse_bad_names_duplicates_and_unknown_purposes() {
+        let duplicate = Config::parse(
+            r#"
+            [address.a]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+            [address.b]
+            network = "192.168.1.50/24"
+            serves = "ingress"
+            "#,
+        )
+        .unwrap();
+        let error = duplicate.validate().unwrap_err().to_string();
+        assert!(error.contains("already address.a"), "{error}");
+
+        let bad_name =
+            Config::parse("[address.Front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"")
+                .unwrap();
+        assert!(bad_name.validate().is_err());
+
+        for toml in [
+            "[address.front]\nnetwork = \"192.168.1.50/32\"\nserves = \"ingress\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"workload\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"",
+            "[address.front]\nnetwork = \"192.168.1.50/24\"\nserves = \"ingress\"\nport = 80",
+        ] {
+            assert!(Config::parse(toml).is_err(), "{toml}");
+        }
+
+        let mut many = String::new();
+        for index in 0..=crate::address::MAX_ADDRESSES {
+            many.push_str(&format!(
+                "[address.a{index}]\nnetwork = \"10.0.0.{}/24\"\nserves = \"ingress\"\n",
+                index + 10
+            ));
+        }
+        assert!(Config::parse(&many).unwrap().validate().is_err());
+    }
+
+    #[test]
     fn validate_namespace_negative_quota_rejected() {
         let config = Config::parse(
             r#"
@@ -3174,10 +3424,30 @@ exec = "/usr/bin/python3""#,
 
     #[test]
     fn ingress_with_unknown_tls_mode_is_rejected() {
-        // ACME is deferred: the route would be refused on every node, so
-        // apply and lint refuse it first (#700).
-        for mode in ["acme", "auto", "letsencrypt"] {
+        // An unknown mode would be refused on every node, so apply and lint
+        // refuse it first (#700).
+        for mode in ["auto", "letsencrypt"] {
             assert_ingress_refused(&format!("tls = \"{mode}\""), "tls");
+        }
+    }
+
+    /// #1667: an ACME CA issues HTTP-01 certificates for DNS names only.
+    #[test]
+    fn acme_ingress_needs_a_dns_name() {
+        validate_ingress("tls = \"acme\"").unwrap();
+        for host in [
+            "*.example.com",
+            "10.0.0.1",
+            "localhost",
+            "under_score.example.com",
+        ] {
+            let error = Config::parse(&format!(
+                "[app.web]\nimage = \"web:v1\"\nport = 8080\n[app.web.ingress]\nhost = \"{host}\"\ntls = \"acme\""
+            ))
+            .unwrap()
+            .validate()
+            .expect_err(host);
+            assert!(error.to_string().contains("DNS name"), "{host}: {error}");
         }
     }
 
@@ -3195,6 +3465,22 @@ exec = "/usr/bin/python3""#,
         assert_ingress_refused(&format!("rate_limit_rps = {}", u32::MAX), "burst");
     }
 
+    /// #1215: an idle timeout that is zero, unreadable or longer than an
+    /// hour, and a body limit that is zero or unreadable, would be skipped by
+    /// every node's routing rebuild, so apply refuses them.
+    #[test]
+    fn ingress_with_an_unusable_idle_timeout_or_body_limit_is_rejected() {
+        for value in ["0s", "soon", "1m30s", "61m", "2h"] {
+            assert_ingress_refused(&format!("idle_timeout = \"{value}\""), "idle_timeout");
+        }
+        for value in ["0", "lots", "-1Mi"] {
+            assert_ingress_refused(
+                &format!("max_request_body = \"{value}\""),
+                "max_request_body",
+            );
+        }
+    }
+
     #[test]
     fn ingress_with_supported_settings_is_valid() {
         for ingress in [
@@ -3202,6 +3488,9 @@ exec = "/usr/bin/python3""#,
             "tls = \"cluster\"",
             "tls = \"explicit\"\nrate_limit_rps = 50",
             "tls = \"none\"\nrate_limit_rps = 5\nrate_limit_burst = 20",
+            "idle_timeout = \"10m\"\nmax_request_body = \"512Mi\"",
+            "idle_timeout = \"1h\"\nmax_request_body = \"20Gi\"",
+            "idle_timeout = \"5s\"\nmax_request_body = \"4096\"",
         ] {
             validate_ingress(ingress).unwrap();
         }
@@ -3398,6 +3687,233 @@ exec = "/usr/bin/python3""#,
         }
         // A timeout the user wrote still may not outlast the interval.
         assert_app_refused(&format!("{health}\ninterval = 2\ntimeout = 3"), "timeout");
+    }
+
+    /// The error names the field, so a user can see which key to change.
+    fn assert_health_refused(body: &str, field: &str, reason_part: &str) {
+        let error = validate_app_toml(&format!(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\n{body}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(field), "{body}: {error}");
+        assert!(error.contains(reason_part), "{body}: {error}");
+    }
+
+    #[test]
+    fn a_tcp_health_check_needs_no_path() {
+        validate_app_toml("image = \"redis:7\"\nport = 6379\n[app.web.health]\nprotocol = \"tcp\"")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_tcp_health_check_still_needs_a_port() {
+        assert_app_refused(
+            "image = \"redis:7\"\n[app.web.health]\nprotocol = \"tcp\"",
+            "health",
+        );
+    }
+
+    #[test]
+    fn an_http_health_check_without_a_path_is_refused() {
+        assert_health_refused("interval = 5", "health.path", "needs a path");
+        assert_health_refused("protocol = \"https\"", "health.path", "https health check");
+    }
+
+    #[test]
+    fn a_path_on_a_tcp_or_exec_check_is_refused() {
+        assert_health_refused(
+            "protocol = \"tcp\"\npath = \"/healthz\"",
+            "health.path",
+            "tcp health check has no path",
+        );
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"true\"]\npath = \"/\"",
+            "health.path",
+            "exec health check has no path",
+        );
+    }
+
+    #[test]
+    fn a_command_on_an_http_or_tcp_check_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\ncommand = [\"true\"]",
+            "health.command",
+            "command is for exec",
+        );
+        assert_health_refused(
+            "protocol = \"tcp\"\ncommand = [\"true\"]",
+            "health.command",
+            "command is for exec",
+        );
+    }
+
+    #[test]
+    fn an_exec_check_without_a_command_is_refused() {
+        assert_health_refused("protocol = \"exec\"", "health.command", "needs a command");
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = []",
+            "health.command",
+            "needs a program",
+        );
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\" \"]",
+            "health.command",
+            "needs a program",
+        );
+    }
+
+    /// Review of #2958: an exec probe holds one of the node's four slots for
+    /// its whole timeout, so a day-long one could starve every other app's
+    /// probes. Its timeout is capped at a minute.
+    #[test]
+    fn an_exec_check_with_a_timeout_over_a_minute_is_refused() {
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"true\"]\ninterval = 600\ntimeout = 61",
+            "health.timeout",
+            "at most 60s",
+        );
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+             interval = 600\ntimeout = 60",
+        )
+        .unwrap();
+    }
+
+    /// Review of #2958: a `health_timeout` shorter than the deploy's gate
+    /// needs to see `threshold_healthy` passes rolls every deploy back. The
+    /// gate's first probe is at `initial_delay`, and the next ones come every
+    /// interval for exec, every half second otherwise.
+    #[test]
+    fn a_health_timeout_shorter_than_the_check_can_pass_is_refused() {
+        let exec = |timeout: &str| {
+            validate_app_toml(&format!(
+                "image = \"db:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+                 interval = 10\nthreshold_healthy = 3\ninitial_delay = 5\n[app.web.deploy]\n\
+                 health_timeout = \"{timeout}\""
+            ))
+        };
+        let error = exec("20s").unwrap_err().to_string();
+        assert!(error.contains("health_timeout"), "{error}");
+        assert!(error.contains("25s"), "{error}");
+        exec("25s").unwrap();
+        // An HTTP gate probes every half second: 5 s holds one pass.
+        validate_app_toml(
+            "image = \"web:1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n\
+             [app.web.deploy]\nhealth_timeout = \"5s\"",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_exec_check_with_a_command_is_accepted() {
+        validate_app_toml(
+            "image = \"postgres:17\"\nport = 5432\n[app.web.health]\nprotocol = \"exec\"\n\
+             command = [\"pg_isready\", \"-q\"]",
+        )
+        .unwrap();
+        // Exec probes nothing over the network, so it needs no port.
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]",
+        )
+        .unwrap();
+    }
+
+    /// An exec probe is a process, so it can't run more often than every
+    /// five seconds (#634, decision 7).
+    #[test]
+    fn an_exec_check_faster_than_every_five_seconds_is_refused() {
+        assert_health_refused(
+            "protocol = \"exec\"\ncommand = [\"true\"]\ninterval = 4\ntimeout = 2",
+            "health.interval",
+            "at least 5s",
+        );
+        validate_app_toml(
+            "image = \"worker:1\"\n[app.web.health]\nprotocol = \"exec\"\ncommand = [\"true\"]\n\
+             interval = 5",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn zero_startup_timeout_or_restart_after_is_refused() {
+        for field in ["startup_timeout", "restart_after"] {
+            assert_health_refused(
+                &format!("path = \"/\"\n{field} = 0"),
+                &format!("health.{field}"),
+                "at least 1",
+            );
+        }
+    }
+
+    #[test]
+    fn startup_timeout_and_restart_after_longer_than_a_day_are_refused() {
+        for field in ["startup_timeout", "restart_after"] {
+            assert_health_refused(
+                &format!("path = \"/\"\n{field} = 86401"),
+                &format!("health.{field}"),
+                "one day",
+            );
+            validate_app_toml(&format!(
+                "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n{field} = 86400"
+            ))
+            .unwrap_or_else(|error| panic!("{field} = 86400: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_startup_timeout_shorter_than_the_initial_delay_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\ninitial_delay = 60\nstartup_timeout = 30",
+            "health.startup_timeout",
+            "must cover initial_delay",
+        );
+        // It has to hold the first probe's timeout too.
+        assert_health_refused(
+            "path = \"/\"\ninitial_delay = 60\ntimeout = 5\nstartup_timeout = 64",
+            "health.startup_timeout",
+            "must cover initial_delay",
+        );
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\n\
+             initial_delay = 60\ntimeout = 5\nstartup_timeout = 65",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_long_initial_delay_alone_stretches_the_default_window() {
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninitial_delay = 600",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_after_shorter_than_an_interval_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\ninterval = 30\nrestart_after = 20",
+            "health.restart_after",
+            "at least one interval",
+        );
+        // A long interval alone stretches the default.
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\ninterval = 120",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_after_with_restart_false_is_refused() {
+        assert_health_refused(
+            "path = \"/\"\nrestart = false\nrestart_after = 60",
+            "health.restart_after",
+            "no effect with restart = false",
+        );
+        validate_app_toml(
+            "image = \"web:v1\"\nport = 8080\n[app.web.health]\npath = \"/\"\nrestart = false",
+        )
+        .unwrap();
     }
 
     #[test]

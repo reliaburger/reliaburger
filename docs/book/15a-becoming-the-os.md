@@ -58,7 +58,7 @@ Packages=
         linux-firmware-realtek
         systemd
         …
-        runc
+        libseccomp2
         uidmap
         btrfs-progs
         nftables
@@ -66,7 +66,7 @@ Packages=
         iproute2
 ```
 
-`resolute` is 26.04's codename. `Format=disk` produces a whole partitioned disk image, and `SplitArtifacts=` also writes the pieces an update needs as separate files. The boot artefact is a UKI (Unified Kernel Image): the kernel, the initrd and the kernel command line glued into one EFI executable, which systemd-boot starts like any other EFI program. `%i_%v` names it `reliaburger-os_<version>.efi`, a name that matters later. The locked root password means there's no console login at all. The last seven packages match the quickstart guest's list, `scripts/release/guest-images.json`, Buildah included, so an appliance cluster can run `relish build` too. It didn't always ("A tour that couldn't build", below). From 0.3.0 the quickstart guest runs Ubuntu 26.04 too, so the two channels install the same packages from the same archive and test the same userland. mkosi can't read a JSON file, so rather than generate one list from the other we let a test hold them together: `test_guest_images.py` parses the `Packages=` block and fails if its tail and the guest's list drift apart.
+`resolute` is 26.04's codename. `Format=disk` produces a whole partitioned disk image, and `SplitArtifacts=` also writes the pieces an update needs as separate files. The boot artefact is a UKI (Unified Kernel Image): the kernel, the initrd and the kernel command line glued into one EFI executable, which systemd-boot starts like any other EFI program. `%i_%v` names it `reliaburger-os_<version>.efi`, a name that matters later. The locked root password means there's no console login at all. The last six packages match the quickstart guest's list, `scripts/release/guest-images.json`, less its runc, which the image builds for itself ("A runc that couldn't wait", below), and Buildah included, so an appliance cluster can run `relish build` too. It didn't always ("A tour that couldn't build", below). From 0.3.0 the quickstart guest runs Ubuntu 26.04 too, so the two channels install the same packages from the same archive and test the same userland. mkosi can't read a JSON file, so rather than generate one list from the other we let a test hold them together: `test_guest_images.py` parses the `Packages=` block and fails if its tail and the guest's list drift apart.
 
 The kernel package drags in the full `linux-firmware` set, hundreds of megabytes, unless something else provides it. `linux-firmware-minimal` does, and we add back only the Wyse's Realtek NIC firmware (and its Intel graphics firmware on x86-64, in `mkosi.conf.d/10-x86-64.conf`, a drop-in whose `[Match] Architecture=` line applies it to one architecture only).
 
@@ -169,6 +169,8 @@ SizeMaxBytes=1100M
 The first four files in that directory match the partitions that already exist, and `40-root.conf` there is just `Type=root`, which lets the data partition grow over the free space behind it. The last two append an empty slot B and its verity partition, labelled `_empty`, the label systemd-sysupdate looks for when it needs somewhere to write. In the CI run that proved it, repart grew the data partition from 109 MB to 5.2 GB and added both halves of slot B, and bun was healthy 11.6 s into the boot.
 
 Getting there took one detour. With these definitions in the initrd's own tree, repart listed the four existing partitions, said "No changes", and did nothing, and we never found out why. Moving them into the image's `/usr/lib/repart.d` fixed it, because the initrd's repart also reads `/sysusr/usr/lib/repart.d`, which is slot A's `/usr` seen from the initrd.
+
+The second detour took longer to see, because it only showed up now and then. Every so often a first boot reset itself 8.9 s in, before any of our units had printed a line. The CI steps that print the whole console said why: `[FAILED] Failed to start systemd-validatefs@sysroot.service`, then `Rebooting immediately`. systemd 258 added `systemd-validatefs`, which checks that the root filesystem sits in the GPT partition it was built for, and its unit carries `FailureAction=reboot-immediate`. On a first boot it starts at the same moment as repart, and nothing orders the two. Usually it reads the partition table before repart writes slot B into it. When it reads the table mid-write, it finds no GPT entry, and the machine resets. The next boot has nothing to repartition, so it goes through. On a fresh install that costs one reboot. In `hung-check.sh`, whose first boot is also a counted try, it spent one of the two tries before the check under test ever ran (#2626). The fix is a two-line drop-in in the default initrd, which mkosi builds with whatever `mkosi.initrd.conf/` adds: it orders `systemd-validatefs@sysroot.service` after `systemd-repart.service`. When repart has nothing to do, it finishes at once, so the wait costs nothing.
 
 The finished image: 450.1 MB compressed for the whole x86_64 disk, 350.9 MB of that the `/usr` slot image, and a 76.5 MB UKI. A weekly update ships roughly the UKI plus `/usr`, about 430 MB on x86_64 or 380 MB on aarch64.
 
@@ -506,16 +508,58 @@ A disk that already holds Reliaburger OS never reaches the table: as before, the
 That opened a loop. A machine whose firmware tries the network first, as CI's reinstall test sets up on purpose, would ask relish on every boot, and `--reinstall` would install it every time. So `HttpState` keeps the machines that installed during this run, and `--reinstall` applies to each machine once:
 
 ```rust
-let reinstall = state.reinstall
-    && !state
-        .reinstalled
-        .lock()
-        .await
-        .iter()
-        .any(|machine| machine.same_machine(&client));
+let this_run = state
+    .reinstalled
+    .lock()
+    .await
+    .iter()
+    .any(|machine| machine.same_machine(&client));
 ```
 
+A machine in that list is treated as if `--reinstall` were off, so the record sends it to its disk.
+
 `same_machine` is the rule the declined list already used: the same MAC or the same UUID, and two machines that say nothing about themselves are never the same. It now lives on `BootClient`, and the declined list and the reinstall list both call it.
+
+The log lines lagged behind, and the Wyse lab noticed (#2624): with `--reinstall` on, a machine that had already reinstalled in this run was logged as `exit (installed already; --reinstall to install again)`, advice to pass the flag that was already passed. The `AlreadyInstalled` arm of the `match` now has a guard, `BootDecision::AlreadyInstalled if state.reinstall =>`, ahead of the plain arm. A match guard is an extra `if` on a pattern: the arm runs only when the pattern matches *and* the condition holds, otherwise Rust tries the next arm, so the two wordings sit side by side and the compiler still checks that every `BootDecision` is handled. Under `--reinstall` the line is now `exit (reinstalled already in this run)`, and the "installed" line says it gets exit "for the rest of this run", not "from now on".
+
+"Once per run" had a hole, and the 0.3.5 Wyse lab fell into it on 5 December (#2885). A `relish netboot --reinstall --wipe <mac>...` run stopped for a reason its log doesn't give, and was started again with the same command. The new run began with an empty `reinstalled` list, so every MAC that `--wipe` named was armed again. One of those machines had installed hours earlier, been claimed, and was by then the live cluster's leader. It rebooted, its firmware tried the network, and relish wiped it without a word, exactly as told. The list lived in memory, so it died with the process. The record on disk, `netboot-installed.json`, survived, but `--reinstall` ignored it on purpose.
+
+So a `--reinstall` run now writes to the record too. `InstalledMachine` gained a field:
+
+```rust
+/// When a `--reinstall` run last installed it, in seconds since the
+/// Unix epoch; `None` if none has.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reinstalled_at: Option<u64>,
+```
+
+`InstalledRecord::remember_reinstall` sets it, adding the machine if the record didn't have it, and a later `--reinstall` run gives `exit` to any machine whose `reinstalled_at` is less than 24 hours old (`REINSTALL_HOLD`). Why only installs from a `--reinstall` run, and not every recent install? Because installing a few machines, finding a bug in the image and reinstalling them an hour later is the usual reason to pass `--reinstall`, and it's deliberate. A restarted `--reinstall` run is the case that bites. For the times you really do want the same machines again, `--reinstall-again` lifts the hold. clap's `requires = "reinstall"` refuses it on its own, since without `--reinstall` there's nothing to lift.
+
+The boolean `decide` used to take couldn't hold three answers any more, so it became an enum:
+
+```rust
+pub enum Reinstall {
+    Off,
+    HoldRecent { now: u64 },
+    All,
+}
+```
+
+`HoldRecent` carries the time with it, so `decide` stays a pure function a test can call with any clock it likes. The HTTP handler picks the variant with one `match` on a tuple:
+
+```rust
+let reinstall = match (state.reinstall, this_run, state.reinstall_again) {
+    (false, _, _) | (true, true, _) => Reinstall::Off,
+    (true, false, false) => Reinstall::HoldRecent { now },
+    (true, false, true) => Reinstall::All,
+};
+```
+
+Matching on a tuple checks all three flags at once, `_` matches anything, and `|` joins two patterns into one arm. The compiler checks that the arms cover all eight combinations, which three nested `if`s wouldn't. A held-back machine gets its own `BootDecision::ReinstalledRecently { at }` and its own log line, `exit (a --reinstall run installed it 3 h 5 min ago, within the last 24 h; --reinstall-again to install it again)`, and the startup banner names the held-back machines before anything boots.
+
+The same evening showed a second problem, in the banner. With a terminal attached, it printed `--wipe: wiping the disk of <macs> without asking` and, two lines later, `a machine whose disk isn't blank asks here first`. Read together, the listed machines seem to get a question too. They don't. The question is for every *other* machine, and the line now says `any other machine whose disk isn't blank asks here first` whenever `--wipe` lists anything. Both lines come from `wipe_summary`, a plain function returning `Vec<String>`, so a unit test reads them side by side, not a person squinting at a terminal.
+
+What doesn't this fix? A machine more than a day past its install is still wiped if `--wipe` names it and it reaches the network while relish runs, and so is one installed from a different directory. The lab's run sheet keeps its own guard for that: a wipe script that refuses to run twice. A stronger rule, never wiping a claimed node's data volume without a question, is a decision for the maintainer, since it would cost unattended reinstalls of a running cluster.
 
 #### Why a machine can't approve its own wipe
 
@@ -884,6 +928,8 @@ With all that in place, we went back to #2143's number and asked where the 10 mi
 That left the cheap ways to win time on the list, and none of them was worth taking. One try would save about 3 minutes and roll back a good update over one slow disk. A shorter budget eats into the 16 s the slowest healthy boot has left. Failing fast when bun exits does nothing for the broken build we test with, whose bun never exits; and bun is `Restart=always`, so "exited" would really mean "restarted N times", which a good bun can do on its first start. Skipping the network wait on the fallback boot would help only if the *old* version skipped it, and the old version's units are whatever it shipped with.
 
 What the model didn't have was a reason to believe its 46 s. That was measured on a broken bun that's `sleep infinity`, which dies the moment it's asked. Between the check saying "rebooting" and the kernel restarting, though, a whole shutdown happens, and nothing bounds it. Once a shutdown starts, systemd stops the deadline's timer along with everything else (timers have `Conflicts=shutdown.target` by default), so the deadline can't step in. An orderly reboot then stops each unit in turn, each with its own stop timeout: bun's 30 s, everyone else's default 90 s. `hung-check.sh --failing` shows it. It fails both tries through the check itself, on a node that looks seeded (an empty `node.toml`, so the check waits for a bun that never answers), with one extra unit whose shell ignores SIGTERM, as a broken release's process might. On the 0.3.4 image, each try said "counted boot failed, rebooting" at 150 s, and the kernel restarted at 240 s. Ninety seconds a try, three more minutes on the Wyse, and the fallback over 10 minutes.
+
+Measuring that gap needed care too. The test first took it from the kernel's "reboot: Restarting system" line, and one December run failed with both tries rebooted within a second: the reset had come before the console printed the second try's line. The kernel's last words before a reset don't always reach the serial port. So `image/tests/boot_console.py` now takes the last line each try's boot printed, whatever it is. A shutdown held up for 90 s still shows, because systemd-shutdown prints its "Sending SIGKILL" line 90 s after the failure.
 
 The first fix we wrote was the deadline's own `systemctl reboot --force`, which skips stopping the units. The same test, with the check from the checkout: 150 s, then 240 s again. `--force` hands over to `systemd-shutdown`, which sends SIGTERM to every process left and then waits for them, for the manager's default stop timeout, 90 s, before it sends SIGKILL. The deadline had the same hole and nobody had noticed, because the process it was written for, a check stuck in a system call, dies on SIGKILL anyway. So both now do what a power button does, minus the risk: `sync`, then `systemctl reboot --force --force`, which calls the `reboot()` system call from systemctl itself with no shutdown at all. The `sync` writes every dirty page to the disk first, the journal's included, and Btrfs commits on it. That leaves a reboot no gentler than a power cut, on a version that has already failed. We first wrote that the node survives a power cut anyway, and the review was right to ask what backs that. bun's Raft log is fsynced on every append, so we know of nothing a reset loses. But our power-cut harnesses cut a one-node quickstart in a Lima VM and the exporter, lease and backup storage, not an appliance's Btrfs on eMMC or a council losing a voter mid-commit. That's for the three-Wyse smart-plug run (#2067).
 
@@ -1328,6 +1374,14 @@ Every appliance image sets its host name to `reliaburger` (mkosi's `Hostname=`),
 One more problem. Each node's perimeter firewall lets cluster ports through only from known nodes, the operator, and the bootstrap peers in `node.toml`. A machine claimed into a running cluster is none of those yet, so its enrolment request is dropped before it can show its token. Editing every node's `node.toml` for each new machine defeats the point of claiming.
 
 So `relish machines claim` first asks each node to open a *join window*: `POST /v1/perimeter/admit` with an address and up to 60 minutes. The agent keeps the windows in a map from address to closing time, and the firewall loop, which already rebuilt the ruleset whenever gossip membership changed, now also rebuilds it when the set of open windows changes, adding them to the bootstrap peers. When the window closes, the next tick drops it again. By then the machine has joined, and gossip lets it in for good. The window only lets packets in: enrolment still needs the token, and the cluster ports still need certificates. A stick seed gets no window, because it can sit in a drawer for a week.
+
+### An address networkd didn't configure
+
+0.4.0's failover address ([chapter 3](03-talking-to-each-other.md#one-address-one-owner)) puts a second address on the node's wired interface, one systemd-networkd never configured. That's a problem in waiting. networkd owns the link through `80-wired.network`, and when it reconfigures a link (a DHCP renewal that changes something, a `networkctl reconfigure`) it may remove addresses it doesn't know, and the holder would lose the cluster's front door behind Bun's back.
+
+Bun doesn't trust the address to stay. While it holds one, it looks at the interface every second, and an address that has gone missing goes straight back on, with what's left of its lease as its lifetime. A removal between two checks still costs up to a second of refused connections. Whether the image should also tell networkd to leave foreign addresses alone, with a `KeepConfiguration=` drop-in ([systemd.network(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html)), is a question for the spike on real hardware, so `80-wired.network` doesn't change yet.
+
+The image's own test of it is the appliance workflow's failover trio, `image/tests/failover-trio.sh`. Three appliance VMs boot from their seeds on one bridge, a fourth party (the runner) asks the address for an answer five times a second, and the test moves the address by hand, then kills the holder's QEMU outright, which is as close to pulling a power cord as a hypervisor gets, then boots that machine again. Each step has a budget: 10 s for the move, the exit test's 15 s for the power cut, and the address mustn't move back when the machine returns. The in-process cluster test and the bridge test in a Lima VM check the same rules, but only the image has the real networkd, the real capabilities and a kernel removing an expired address on a small, slow machine. The gaps are measured by a short Python script, `failover_gaps.py`, because a shell `while` loop around `curl` can't keep a steady five-a-second pace, and its arithmetic has unit tests of its own in `make test-ci-scripts`.
 
 ### When a claim goes half right
 
@@ -1882,6 +1936,56 @@ The eMMC was the other worry, and it turned out better than feared. Buildah's st
 Two things the price doesn't change. A build still runs the Dockerfile's `RUN` steps on a machine that holds the cluster's state, as it does on any node, and manual 17 says so. And an appliance has no emulator, so a multi-platform build can only run `RUN` steps for its own architecture. The burger's Dockerfile cross-compiles (its Go stage runs on `$BUILDPLATFORM` and only `COPY`s into the arm64 image), so the tour doesn't notice.
 
 `test_guest_images.py` used to hold the appliance to "the guest's packages less Buildah"; now it holds it to the guest's packages, full stop. A new check, `image/tests/builder_packages.py`, reads `mkosi.conf` in the unit tests and each built image's manifest in CI: Buildah, its configuration, `netavark`, `gpg` and runc have to be there, the test helpers gone, and GnuPG's agents, `fuse-overlayfs`, `crun` and `cpp` absent, so a dependency change upstream can't quietly bring them back. The manifest check proves the packages are there, not that they work. For that, CI's seeded-pair test, which already boots two appliances into a cluster, now runs the tour's `relish build burger/burger.toml` against them. The runner masquerades the test's bridge so the appliances can pull the Go toolchain image, and the build has to push both platforms into Pickle. The refusal stays for a cluster where no node has Buildah, minus its claim that appliances never do.
+
+### A runc that couldn't wait
+
+We picked Ubuntu over Debian "mostly for runc", and in December 2026 runc was the package we stopped taking from Ubuntu.
+
+A fast `runc exec` can lose its exit. runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 start listening for `SIGCHLD` on a background goroutine, and a command that exits before that goroutine gets going leaves runc waiting for a signal that has already come and gone ([runc#5208](https://github.com/opencontainers/runc/issues/5208)). Chapter 15 tells how bun works around it ([#2881](https://github.com/reliaburger/reliaburger/issues/2881)) and how `relish wtf` names an affected node. Upstream fixed it in 1.3.6 and 1.4.2. Ubuntu 26.04 still shipped 1.4.0, with no fixed package in sight. A workaround is fine for a Linux server someone else runs. On the appliance we own the OS, so an upstream fix shouldn't have to wait for a backport ([#2909](https://github.com/reliaburger/reliaburger/issues/2909)).
+
+So the image builds runc itself. The pin is two lines in `mkosi.conf`:
+
+```ini
+Environment=
+        RUNC_VERSION=1.4.4
+        RUNC_SHA256=d2a81455be48938b80ba512a9b472826de111aa8a63d50329ff5596ea97dd0a7
+```
+
+Why 1.4.4 and not 1.4.2, the first fixed one? By December 1.4.2 was eight months old. 1.4.3 fixed a low-severity CVE, and 1.4.4 a high-severity one in `runc restore` (CVE-2026-119101), plus a workaround for a kernel bug from Linux 6.17 to 7.1 that corrupted runc's memory when it set cgroup v2 device rules. 26.04's kernel sits in that range. Staying on 1.4, the series Ubuntu ships, keeps the jump small; 1.5 and 1.6 are out, and they can wait for a release of their own.
+
+The checksum is the SHA-256 of `runc.tar.xz`, the source tarball upstream attaches to each release. Three sources agree on it: GitHub's digest for the asset, the release's PGP-signed `runc.sha256sum`, and the file we downloaded. We could check the tag's signature instead, but then the build would have to fetch and trust the maintainers' keyring, and a key is a moving part. A pinned hash names the exact bytes. If upstream ever replaced the tarball, the build would stop, which is what we'd want.
+
+mkosi has a place for this. Build scripts run in an *overlay* on top of the image: a layer that sees the image's files, takes the writes, and is thrown away afterwards, along with the `BuildPackages=` installed into it. So Go, `libseccomp-dev`, `gcc` and `make` are there while runc builds and never reach a `/usr` slot. Only what the script puts in `$DESTDIR` gets copied into the image. The build script runs without a network, by design; the network belongs to the prepare script, which mkosi runs twice, once with `final` and once with `build`, in that same overlay. Ours only has work to do on the second run:
+
+```bash
+[ "${1:-}" = build ] || exit 0
+…
+curl -fsSL --retry 3 -o "$tarball" \
+    "https://github.com/opencontainers/runc/releases/download/v$RUNC_VERSION/runc.tar.xz"
+if ! echo "$RUNC_SHA256  $tarball" | sha256sum --check --status; then
+    echo "runc $RUNC_VERSION: runc.tar.xz doesn't match RUNC_SHA256 in mkosi.conf" >&2
+    exit 1
+fi
+```
+
+The `.chroot` suffix on `mkosi.prepare.chroot` and `mkosi.build.chroot` has mkosi run them inside the image, so they compile with 26.04's own Go and headers rather than the CI runner's. The release tarball vendors its Go modules, so the build sets `GOFLAGS=-mod=vendor` and `GOTOOLCHAIN=local` and never asks the network for anything. It has no git history either, which runc's Makefile uses to name the commit, so we pass `COMMIT=v$RUNC_VERSION`.
+
+Static or dynamic? Upstream's release binaries link libseccomp statically, a pinned 2.6.0 built from source. We link against the image's `libseccomp2` instead, as Ubuntu's own package does. Ubuntu patches libseccomp, and the weekly OS build picks those patches up without us touching the pin. A static binary would freeze libseccomp until our next runc bump, and the LGPL would have us ship libseccomp's source beside it, as upstream does. apt doesn't know our runc exists, so nothing would hold `libseccomp2` in the image if every package that pulls it in went away. `Packages=` names it.
+
+The runc lands at `/usr/bin/runc`, where 26.04's package put it. bun finds runc on its `PATH`, and so does Buildah for `RUN` steps, so neither changed. The package itself has to go, though, and stay gone: it ships a second runc at `/usr/sbin/runc`, which comes before `/usr/bin` on systemd's default `PATH`, so a dependency that dragged it back could quietly put Ubuntu's runc in front of ours. Nothing depends on it today (Buildah only recommends `crun`), which is why the check has to be explicit.
+
+Four checks hold it together, from cheapest to most real:
+
+- `image/tests/runc_pin.py config` reads `mkosi.conf`, as the unit tests do: a well-formed pin, no config (lab profile included) naming the `runc` package, `libseccomp2` named, every build package there, both scripts executable. Its tests also run the two scripts with a fake `curl` and a fake `make`, so a tarball that doesn't match the pin fails before anything unpacks, and a build that reports another version installs nothing. That last guard lives in `mkosi.build.chroot` itself: it runs the fresh binary's `--version` and refuses one whose first line isn't `runc version 1.4.4`.
+- In CI, `runc_pin.py manifest` reads each built image's package list: no `runc`, and `libseccomp2` present.
+- The seeded pair, which already boots two appliances into a cluster, asks node 1 for `runc --version` over the lab's SSH and checks it against the pin. That's the runc bun will find.
+- A Rust test reads the pin out of `mkosi.conf` with `include_str!` and runs it through `RuncVersion::parse`, the parser behind bun's log line and `relish wtf`. It checks that the version parses as the pin and that it isn't one that loses exec exits, so a bump into the affected range would fail in `cargo test`. That's also what `relish wtf` shows for an appliance: its runc check gives a row only for an affected runc, so a node on 1.4.4 gets none. The version itself is in bun's `/v1/version` answer and on the console's Versions tab.
+
+`test_guest_images.py` changed too. It used to hold the appliance's package list to the quickstart guest's, runc included; now it's the guest's list less runc, and runc must not be in the appliance's. `builder_packages.py` stopped naming runc among Buildah's needs, since a package check can't see a runc that isn't a package.
+
+The last piece is noticing a new release. The quiet-week check, which skips publishing when nothing changed, compares the package manifest and the git tree of `image/`, so a bump changes the tree and publishes. A new upstream release changes nothing on our side, though, so somebody has to look. `runc_pin.py newer` takes upstream's release tags (`gh release list -R opencontainers/runc`), fails when a newer patch of the pinned series is out and names any newer series. It's a step in the dependency refresh that opens every minor release in `docs/releasing.md`, and a bump is one PR: the version and its hash.
+
+What we left alone: Go. The build uses Ubuntu's `golang-go`, and a Go security update changes our runc without changing the manifest or the tree, so the quiet-week check won't publish for it alone. Any other change in that week's build ships it. We also left Linux servers as they were. `relish setup --ssh` and `docs/linux-servers.md` still install the distribution's runc and rely on `relish wtf`'s note. Whether they should get our build instead is a question about who owns a machine we didn't install, and it's still open.
 
 ### Reading it all again
 

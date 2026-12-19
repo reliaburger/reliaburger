@@ -94,7 +94,7 @@ impl GymCluster for FakeCluster {
             .map(|ordinal| Instance {
                 node: "node-1".into(),
                 id: format!("{namespace}__{app}-{ordinal}"),
-                state: "running".into(),
+                state: "ready".into(),
             })
             .collect())
     }
@@ -562,4 +562,15 @@ async fn the_token_and_planted_secrets_never_reach_the_evidence_files() {
         assert!(!text.contains("faketoken"), "{file}: {text}");
         assert!(!text.contains("testpass5d1c"), "{file}: {text}");
     }
+}
+
+/// A kill stays on Smoker's list, its replica counted as out of service,
+/// for `KILL_SETTLE` after it lands (#2151). With a 3 s gap, the second
+/// kill of `killed-instance` came while the first was still listed, and
+/// the replica-minimum rail refused it ("gym-api has 2 replicas, only 0
+/// would survive"), though both replicas were running again. The gap
+/// outlasts the settle now, so each kill is judged against what's running.
+#[test]
+fn the_default_gap_between_kills_outlasts_the_kill_settle() {
+    assert!(Pace::default().kill_gap > crate::smoker::types::KILL_SETTLE);
 }
