@@ -215,10 +215,9 @@ async fn ingress_routes_request_to_healthy_backend() {
 /// allocated port would answer 502 and the app's own reply never arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_reaches_a_host_app_on_the_port_it_listens_on() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // Leased, not from `bind(0)`: a port the test released can be another
+    // process's `127.0.0.1` listener by the time the app binds (#3030).
+    let port = crate::bun_process::reserve_port_block(1);
     let harness = IngressHarness::start().await;
 
     let config = Config::parse(&format!(

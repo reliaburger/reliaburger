@@ -21,12 +21,14 @@ import time
 import urllib.error
 import urllib.request
 import job_soak as jobs
+import leased_ports
 import job_soak_inventory as inventory
 
 
 def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1",0)); return sock.getsockname()[1]
+    # Leased, not from bind(0): Bun binds it later, and a released port can
+    # be another process's by then (#3030).
+    return leased_ports.lease_port()
 
 
 class API:

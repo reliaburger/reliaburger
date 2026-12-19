@@ -6,7 +6,6 @@ use reliaburger::council::types::RaftRequest;
 use reliaburger::meat::types::{AppId, NodeId, Placement, Resources};
 use reliaburger::{bun, config, council, meat, mustard};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use crate::admission_fixture::write_admission_fixture;
 
@@ -97,13 +96,7 @@ async fn initialized_leader(
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !leader.is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&leader).await;
     leader
         .write(RaftRequest::AppSpec {
             app_id: AppId::new("web", "default"),

@@ -61,6 +61,9 @@ pub(super) struct DeployWorker<G: Grill> {
     /// The node's execution budget, so a cancelled deploy can drop the
     /// claim its replacement left while job work made room (#2699).
     pub(super) budget: std::sync::Arc<crate::bun::execution_budget::ExecutionBudget>,
+    /// The perimeter's `published` set: each launch covers its host port
+    /// before the runtime creates it (#2537).
+    pub(super) perimeter: crate::firewall::published::PublishedPorts,
 }
 
 /// The replacements in `ids` that other nodes route to, each with its host
@@ -642,9 +645,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 app_name,
                 namespace,
             };
-            if let Err(error) =
-                super::launch::create_with_secrets(&self.grill, &self.secrets, target, &init_oci)
-                    .await
+            if let Err(error) = super::launch::create_with_secrets(
+                &self.grill,
+                &self.secrets,
+                &self.perimeter,
+                target,
+                &init_oci,
+            )
+            .await
             {
                 // A missing init binary fails its parent the way its own would.
                 if let Some(problem) = error.launch_problem() {
@@ -789,6 +797,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let Err(failure) = super::sidecars::launch_sidecars(
             &self.grill,
             &self.secrets,
+            &self.perimeter,
             app_name,
             namespace,
             &launches,
@@ -845,6 +854,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let error = match super::launch::create_with_secrets(
             &self.grill,
             &self.secrets,
+            &self.perimeter,
             target,
             spec,
         )
@@ -1591,10 +1601,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             app_name,
             namespace,
         };
-        let launch =
-            super::launch::create_with_secrets(&self.grill, &self.secrets, target, &oci_spec)
-                .await
-                .map_err(|error| format!("failed to create {}: {error}", new_id.0))?;
+        let launch = super::launch::create_with_secrets(
+            &self.grill,
+            &self.secrets,
+            &self.perimeter,
+            target,
+            &oci_spec,
+        )
+        .await
+        .map_err(|error| format!("failed to create {}: {error}", new_id.0))?;
         // Same create → program → start ordering as the fresh path (#86).
         self.prepare_network(new_id, app_name, Some(spec), &cgroup_path)
             .await
@@ -2317,9 +2332,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 app_name,
                 namespace,
             };
-            if let Err(e) =
-                super::launch::create_with_secrets(&self.grill, &self.secrets, target, &oci_spec)
-                    .await
+            if let Err(e) = super::launch::create_with_secrets(
+                &self.grill,
+                &self.secrets,
+                &self.perimeter,
+                target,
+                &oci_spec,
+            )
+            .await
             {
                 let _ = events
                     .send(ApplyEvent::Error {

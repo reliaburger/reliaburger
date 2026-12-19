@@ -13,9 +13,9 @@ use reliaburger::relish::client::BunClient;
 mod bun_process;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dir;
-#[path = "support/root_processes.rs"]
-mod root_processes;
+// `bun_process` includes `root_processes.rs` itself (#3017).
 use bun_process::PortBlockReservation;
+use bun_process::root_processes;
 
 /// Whether recovery left `state`'s instance retired. Once it has, the agent
 /// may already have asked the runtime to forget the instance (#738), which
@@ -513,6 +513,15 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 phase=$(cat "$root/phase")
 arguments=" $* "
+# Network setup and teardown run as `ip [options] -batch FILE` (#2621), so
+# the commands the phases wait for are that file's lines, not the argv.
+if [[ '{program}' == ip ]]; then
+    previous=''
+    for argument in "$@"; do
+        if [[ $previous == -batch ]]; then arguments+=" $(tr '\n' ' ' < "$argument") "; fi
+        previous=$argument
+    done
+fi
 if [[ '{program}' == runc && "$arguments" == *' run '* ]]; then
     previous=''
     for argument in "$@"; do
@@ -1147,7 +1156,11 @@ fn a_fixed_api_port_stays_out_of_reach_of_other_tests_while_bun_is_offline() {
     assert_eq!(listen.port(), reservation.base);
     // Linux hands out ephemeral ports from 32768 up.
     assert!(listen.port() < 32768, "{listen} is an ephemeral port");
-    assert!(PortBlockReservation::try_reserve(listen.port(), 1).is_none());
+    assert!(
+        PortBlockReservation::try_reserve(listen.port(), 1)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(feature = "ebpf")]

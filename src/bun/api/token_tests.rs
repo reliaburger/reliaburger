@@ -574,8 +574,27 @@ async fn an_open_event_stream_ends_once_its_token_is_revoked() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The revoke's own audit event may be delivered before the re-check
-    // notices; this one comes after it.
-    tokio::time::sleep(crate::sesame::auth::CREDENTIAL_RECHECK_INTERVAL * 3).await;
+    // notices. Read until the stream says its token ended, then record one
+    // that comes after it. Sleeping three re-check intervals instead let a
+    // busy host's late re-check deliver that event too (#2955).
+    let mut body = response.bytes_stream();
+    let mut decoder = crate::ketchup::sse::SseDecoder::default();
+    let mut events = Vec::new();
+    let ended = |events: &[crate::ketchup::sse::SseEvent]| {
+        events
+            .iter()
+            .any(|event| event.event.as_deref() == Some(crate::ketchup::sse::WARNING_EVENT))
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !ended(&events) {
+            let Some(chunk) = body.next().await else {
+                break;
+            };
+            events.extend(decoder.push(&chunk.unwrap()));
+        }
+    })
+    .await
+    .expect("the stream never noticed its token was revoked");
     fx.events.write().await.record(
         unix_seconds(SystemTime::now()),
         crate::bun::events::EventKind::Deploy,
@@ -586,9 +605,6 @@ async fn an_open_event_stream_ends_once_its_token_is_revoked() {
         "after the revoke".into(),
     );
 
-    let mut body = response.bytes_stream();
-    let mut decoder = crate::ketchup::sse::SseDecoder::default();
-    let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(chunk) = body.next().await {
             events.extend(decoder.push(&chunk.unwrap()));

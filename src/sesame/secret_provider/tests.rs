@@ -278,8 +278,11 @@ async fn a_slow_provider_is_killed_with_everything_it_started() {
         .resolve(&reference(), "DB_PASSWORD", context())
         .await
         .unwrap_err();
+    // The provider's child sleeps 30 s; 20 s leaves a busy host room to
+    // spawn and kill it, and a call the timeout didn't bound still fails
+    // (#2955).
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < Duration::from_secs(20),
         "the timeout didn't bound the call"
     );
     assert!(matches!(error, ProviderError::TimedOut { .. }), "{error:?}");

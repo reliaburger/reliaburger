@@ -73,7 +73,9 @@ async fn scheduler_repairs_a_catalogue_replaced_after_its_last_publication() {
         .await
         .unwrap();
     let mut metrics = council.metrics();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A one-voter council elects at once; the bound only catches one that
+    // never does (#2955).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while metrics.borrow().current_leader != Some(1) {
             metrics.changed().await.unwrap();
         }
@@ -230,7 +232,9 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
         .await
         .unwrap();
     let mut metrics = council.metrics();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A one-voter council elects at once; the bound only catches one that
+    // never does (#2955).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while metrics.borrow().current_leader != Some(1) {
             metrics.changed().await.unwrap();
         }
@@ -317,7 +321,8 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
         })
         .await
         .unwrap();
-    let placed = tokio::time::timeout(Duration::from_secs(10), async {
+    // A hang guard: the scheduler places it or never does (#2955).
+    let placed = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(placements) = council.desired_state().await.scheduling.get(&app)
                 && !placements.is_empty()
@@ -404,7 +409,9 @@ async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
         .await
         .unwrap();
     let mut metrics = council.metrics();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A one-voter council elects at once; the bound only catches one that
+    // never does (#2955).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while metrics.borrow().current_leader != Some(1) {
             metrics.changed().await.unwrap();
         }
@@ -511,7 +518,7 @@ async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
     let (_members, membership_rx) = watch::channel(members);
     let (_reports, reports_rx) = watch::channel(reports);
     let shutdown = CancellationToken::new();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let _admission = spawn_leader_scheduler(
         council.clone(),
         membership_rx,
@@ -526,8 +533,11 @@ async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
         shutdown.clone(),
     );
 
-    // The first tick fires at once; the second only after 2 s.
-    let placed = tokio::time::timeout(Duration::from_millis(1500), async {
+    // The first tick fires at once; the second only once the scheduler's
+    // 2 s interval, which starts after `started`, has passed. So anything
+    // placed by `started` + 2 s was placed by the first tick: the whole
+    // interval is the bound, not a guess at how long a tick takes (#2955).
+    let placed = tokio::time::timeout_at(started + Duration::from_secs(2), async {
         loop {
             let desired = council.desired_state().await;
             if desired.scheduling.get(&web).is_some_and(|p| !p.is_empty()) {
@@ -663,7 +673,9 @@ async fn agent_council_returns_raft_state() {
     council.initialize(members).await.unwrap();
 
     let mut metrics = council.metrics();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A one-voter council elects at once; the bound only catches one that
+    // never does (#2955).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while metrics.borrow().current_leader != Some(1) {
             metrics.changed().await.unwrap();
         }
@@ -753,7 +765,9 @@ async fn udp_gossip_transport_round_trip() {
 
     t1.send(t2_addr, &msg).await.unwrap();
 
-    let result = tokio::time::timeout(Duration::from_secs(1), t2.recv()).await;
+    // A hang guard on a loopback round trip, which takes milliseconds; a
+    // busy host can stretch it (#2955).
+    let result = tokio::time::timeout(Duration::from_secs(10), t2.recv()).await;
     assert!(result.is_ok());
     let (_from, received) = result.unwrap().unwrap();
     assert_eq!(received.sender, NodeId::new("sender"));
@@ -795,7 +809,8 @@ async fn tcp_reporting_transport_round_trip() {
         .unwrap();
     client.send(server_addr, &msg).await.unwrap();
 
-    let result = tokio::time::timeout(Duration::from_secs(2), server.recv()).await;
+    // A hang guard on a loopback round trip (#2955).
+    let result = tokio::time::timeout(Duration::from_secs(10), server.recv()).await;
     assert!(result.is_ok());
     let (_, _, received) = result.unwrap().unwrap();
     match received {
@@ -824,7 +839,9 @@ async fn mustard_node_publishes_membership_watch() {
     let node_shutdown = shutdown.clone();
     let handle = tokio::spawn(async move { node1.run(node_shutdown).await });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // A hang guard: the first 500 ms protocol tick publishes it or nothing
+    // does (#2955).
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !membership_rx
             .borrow()
             .iter()
@@ -891,7 +908,8 @@ async fn agent_snapshot_request_returns_instances() {
         .await
         .unwrap();
 
-    let snapshot = tokio::time::timeout(Duration::from_secs(2), resp_rx)
+    // A hang guard: the snapshot is answered or never is (#2955).
+    let snapshot = tokio::time::timeout(Duration::from_secs(10), resp_rx)
         .await
         .unwrap()
         .unwrap();
@@ -961,7 +979,9 @@ async fn worker_without_council_metrics_excludes_its_own_stale_endpoints() {
         (retired.clone(), 8080, vec![local]),
     ])
     .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    // Hang guards: the query and the actor's exit either happen or never do
+    // (#2955).
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
         let (response, confirmation) = oneshot::channel();
         commands
             .send(AgentCommand::SyncClusterCatalog {
@@ -987,7 +1007,7 @@ async fn worker_without_council_metrics_excludes_its_own_stale_endpoints() {
     .await;
     // Retire the actor before asserting so a regression cannot leak its tasks.
     shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(5), actor)
+    tokio::time::timeout(Duration::from_secs(30), actor)
         .await
         .unwrap()
         .unwrap();

@@ -147,12 +147,11 @@ fn runs_without_a_cluster(command: &str) -> bool {
 }
 
 /// A port nothing listens on, so a `relish` that looks for a cluster finds
-/// none at once instead of asking the developer's.
+/// none at once instead of asking the developer's. Port 1, below every
+/// ephemeral range: a port bound and dropped can be handed to another
+/// process that answers (#1844, #3030).
 fn closed_endpoint() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    format!("http://127.0.0.1:{port}")
+    "http://127.0.0.1:1".to_string()
 }
 
 /// What running `command` in `directory` prints: standard error, then

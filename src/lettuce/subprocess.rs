@@ -350,8 +350,10 @@ mod tests {
         }
     }
 
+    /// Wait (bounded) for `pid` to exit. A child that wasn't killed sleeps
+    /// for 300 s, so the bound leaves a busy host room to reap (#2955).
     fn wait_until_gone(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if !is_running(pid) {
                 return true;
@@ -381,7 +383,8 @@ mod tests {
         let started = Instant::now();
         let result = run_bounded(command, &short_budget(Duration::from_millis(300)), "hang");
 
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Unbounded, the call would last the child's 300 s (#2955).
+        assert!(started.elapsed() < Duration::from_secs(60));
         let error = result.unwrap_err().to_string();
         assert!(error.contains("timed out"), "got: {error}");
         // On a loaded host the deadline can fire before the shell records
@@ -414,7 +417,8 @@ mod tests {
         let started = Instant::now();
         let output = run_bounded(command, &short_budget(Duration::from_secs(30)), "leaky").unwrap();
 
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // Blocked, the call would last the descendant's 300 s (#2955).
+        assert!(started.elapsed() < Duration::from_secs(60));
         assert_eq!(output.stdout, b"done\n");
         let pid = read_pid(&pid_file).expect("the parent waited for the pid file");
         assert!(wait_until_gone(pid), "the descendant outlived the call");
@@ -468,7 +472,8 @@ mod tests {
         let started = Instant::now();
         let result = run_bounded(command, &budget, "sleep");
 
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Ignoring the cancel, the call would last the child's 300 s (#2955).
+        assert!(started.elapsed() < Duration::from_secs(60));
         assert!(result.unwrap_err().to_string().contains("cancelled"));
     }
 

@@ -110,9 +110,51 @@ pub fn agent_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     build(worker_count())
 }
 
+/// How long Bun's exit waits for blocking-pool work that is still running
+/// once the agent has stopped (#3017).
+pub const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Shut `runtime` down, waiting at most `patience` for its blocking pool.
+///
+/// Dropping a runtime waits for every `spawn_blocking` closure to return,
+/// however long that takes. By then Bun has taken SIGTERM, and tokio keeps
+/// its handler installed, so later SIGTERMs only wake a runtime that's gone:
+/// one wedged closure (a read that never ends, a stuck disk) kept Bun
+/// running with nothing but SIGKILL able to stop it. Returns `true` when
+/// work was still running after `patience` and was left behind.
+pub fn shut_down(runtime: tokio::runtime::Runtime, patience: Duration) -> bool {
+    let started = Instant::now();
+    runtime.shutdown_timeout(patience);
+    started.elapsed() >= patience
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutting_down_leaves_a_wedged_blocking_task_behind() {
+        let runtime = build(1).unwrap();
+        let (release, wedged) = mpsc::channel::<()>();
+        runtime.spawn_blocking(move || {
+            let _ = wedged.recv();
+        });
+        let started = Instant::now();
+        let left_behind = shut_down(runtime, Duration::from_millis(200));
+        let took = started.elapsed();
+        drop(release);
+        assert!(left_behind);
+        assert!(took < Duration::from_secs(5), "waited {took:?}");
+    }
+
+    #[test]
+    fn shutting_down_an_idle_runtime_returns_at_once() {
+        let runtime = build(1).unwrap();
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert!(!shut_down(runtime, Duration::from_secs(5)));
+    }
 
     fn thread_name() -> String {
         std::thread::current().name().unwrap_or("").to_string()

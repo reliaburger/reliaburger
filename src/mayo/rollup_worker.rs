@@ -330,9 +330,11 @@ mod tests {
 
             let handle = tokio::spawn(async move { worker.run().await });
 
-            // Council should receive a MetricsRollup within 1 second
+            // A MetricsRollup arrives after one 100 ms interval. The bound
+            // is a hang guard: each tick runs DataFusion queries, which a
+            // busy host or coverage slows past 2 s (#2955).
             let result =
-                tokio::time::timeout(Duration::from_secs(2), council_transport.recv()).await;
+                tokio::time::timeout(Duration::from_secs(30), council_transport.recv()).await;
             assert!(result.is_ok(), "should receive a rollup message");
 
             let (from, _, msg) = result.unwrap().unwrap();
@@ -717,8 +719,9 @@ mod tests {
         // Change council to c2 only
         council_tx.send(vec![(NodeId::new("c2"), addr(3))]).unwrap();
 
-        // c2 should receive a rollup
-        let result = tokio::time::timeout(Duration::from_secs(2), c2_transport.recv()).await;
+        // c2 should receive a rollup; a hang guard, as the five backfill
+        // windows' queries are slow on a busy host (#2955).
+        let result = tokio::time::timeout(Duration::from_secs(30), c2_transport.recv()).await;
         assert!(
             result.is_ok(),
             "c2 should receive a rollup after reassignment"

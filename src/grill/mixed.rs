@@ -892,8 +892,11 @@ mod tests {
             }
         });
         entered.notified().await;
+        // The operation holds its claim until released, so a read that
+        // waited for it would never finish: the bound is a hang guard. At
+        // 200 ms, a busy blocking pool failed a read that didn't wait (#2955).
         let snapshot =
-            tokio::time::timeout(Duration::from_millis(200), runtime.launch_inventory()).await;
+            tokio::time::timeout(Duration::from_secs(10), runtime.launch_inventory()).await;
         release.notify_one();
         held.await.unwrap().unwrap();
         let snapshot = snapshot
@@ -947,8 +950,9 @@ mod tests {
                 }
             });
             entered.notified().await;
+            // A hang guard, as above: the claim is held until released.
             let snapshot =
-                tokio::time::timeout(Duration::from_millis(200), runtime.launch_inventory()).await;
+                tokio::time::timeout(Duration::from_secs(10), runtime.launch_inventory()).await;
             release.notify_one();
             held.await.unwrap().unwrap();
             let launches = snapshot

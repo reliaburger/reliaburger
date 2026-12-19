@@ -5805,6 +5805,19 @@ ran. And Bun logs it:
 batch 26 task 20 attempt 1/3: launch failed, will retry: image pull failed: ...
 ```
 
+An unknown outcome went unlogged until #3025. A tester's once-a-minute job ended
+every run "unknown", and Bun's log was silent. The reason was in the attempt's
+output, but a job without `replay_unknown` stops at an unknown outcome and its
+task record keeps no output, so the reason was dropped. The choice of line is
+now a pure function, `attempt_log_line`, which takes the outcome, the attempt
+number, `max_attempts` and `replay_unknown` and returns the reason and verdict,
+or `None` for a command that ran. A pure function needs no runtime to test, so
+the tests just call it:
+
+```
+batch 7 task 0 attempt 1/4: outcome unknown, held for an operator (replay_unknown is off): ...
+```
+
 A million-task array whose image can't be pulled would write three million of
 those lines, so each array's pool logs at most twenty a minute and then
 counts. The next line it logs says how many it left out. The limiter's state
