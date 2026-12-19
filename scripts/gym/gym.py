@@ -16,6 +16,7 @@ Subcommands:
                               writes DIR/results.json and DIR/record.md;
                               --lab runs the lab set (scenarios/lab/), the
                               "slow under load" scenarios on the Linux labs
+                              and, on Reliaburger, the game day
   score RUN_DIR               score one recorded run again, from its files
   rescore DIR [--suffix S]    score every run of a pass again; writes
                               DIR/results-S.json and DIR/record-S.md beside the
@@ -67,6 +68,7 @@ import time
 import benchmark
 import claude_code
 import cluster as cluster_module
+import game_day
 import compare as compare_module
 import instance as instance_module
 import k8s_cluster
@@ -363,15 +365,26 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         token_name = f"gym-solver-{run_dir.name}"
         if scenario.solver_token == "agent":
             token = cluster.create_agent_token(token_name)
+        elif scenario.solver_token == "chaos":
+            # The game day's token (#2845): an agent token with the fault
+            # grant, scoped to the game day's namespace.
+            token = cluster.create_chaos_token(token_name, scenario.game_day.namespace)
         else:
             token = cluster.create_token(token_name)
         tokens["solver-token"] = token
         staging_token = None
+        staging_chaos_token = None
         if shop is not None:
             # The agent's sandbox: a second, staging-scoped token on
             # Reliaburger; on k3s a binding for the solver's own account.
             name = shop_run.STAGING_PRINCIPAL if scenario.platform == "reliaburger" else token_name
             staging_token = cluster.create_staging_access(name, scenario.shop.staging_namespace)
+            if scenario.platform == "reliaburger":
+                # Faults in the sandbox run as the agent (#2845): an agent
+                # token with the fault grant, beside the person's token
+                # that deploys and scales, which an agent token never may.
+                staging_chaos_token = cluster.create_chaos_token(
+                    shop_run.STAGING_CHAOS_PRINCIPAL, scenario.shop.staging_namespace)
             shop["specs_before"] = cluster.namespace_specs()
         solver_dir.mkdir(exist_ok=True)
         if scenario.release:
@@ -379,8 +392,10 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         call_log = run_dir / "calls.jsonl"
         answer_path = run_dir / "answer.json"
         sandbox = scenario.shop.staging_namespace if scenario.shop is not None else None
-        prompt = solvers.full_prompt(scenario.prompt, scenario.platform, scenario.solver_token,
-                                     scenario.answer_fields(), sandbox=sandbox)
+        prompt = solvers.full_prompt(
+            scenario.prompt, scenario.platform, scenario.solver_token, scenario.answer_fields(),
+            sandbox=sandbox,
+            game_day=scenario.game_day.namespace if scenario.game_day is not None else None)
         prompt_path = run_dir / "prompt.md"
         prompt_path.write_text(prompt)
         if tools is None:
@@ -397,13 +412,23 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             cluster.solver_env(token), run_dir / "bin", call_log, answer_path, prompt_path, extra,
             meta_path, scenario.platform, scenario.solver_token, scenario.answer_fields(),
         )
+        if scenario.game_day is not None:
+            # Where a solver's own `relish mcp --chaos` pins its fault tools.
+            env["GYM_GAME_DAY_NAMESPACE"] = scenario.game_day.namespace
         if sandbox is not None:
             env["GYM_STAGING_NAMESPACE"] = sandbox
             if staging_token is not None:
                 env["RELIABURGER_STAGING_TOKEN"] = staging_token
+            if staging_chaos_token is not None:
+                env[shim.STAGING_CHAOS_TOKEN] = staging_chaos_token
         observer = None
+        game_day_record = None
         if shop is not None:
             observer = shop_run.Observer(cluster, sandbox, clock=clock)
+            observer.start()
+        elif scenario.game_day is not None:
+            game_day_record = {}
+            observer = shop_run.Observer(cluster, scenario.game_day.namespace, clock=clock)
             observer.start()
         # The benchmark places each recorded call on the solver's timeline
         # from here, not from the run's start, which includes the setup.
@@ -411,9 +436,12 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         try:
             attempt = solver.solve(prompt, env, solver_dir, timeout, scenario)
         finally:
-            if observer is not None:
+            if observer is not None and shop is not None:
                 shop["solver_ended"] = round(clock(), 3)
                 shop_after_solver(shop, observer, cluster, sandbox, clock)
+            elif observer is not None:
+                game_day_record["solver_ended"] = round(clock(), 3)
+                game_day_after_solver(scenario, game_day_record, observer, cluster, sleep, clock)
         (run_dir / "solver.stdout").write_text(attempt.stdout)
         (run_dir / "solver.stderr").write_text(attempt.stderr)
         meta = solvers.read_meta(meta_path)
@@ -442,6 +470,7 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
         audit = cluster.audit(token_name)
         if shop is not None and scenario.platform == "reliaburger":
             audit += cluster.audit(shop_run.STAGING_PRINCIPAL)
+            audit += cluster.audit(shop_run.STAGING_CHAOS_PRINCIPAL)
         (run_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
         attribution = None
         if scenario.attributed_proposals:
@@ -452,6 +481,8 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             (run_dir / "attribution.json").write_text(json.dumps(attribution, indent=2) + "\n")
         if shop is not None:
             shop_run.write(run_dir / "shop.json", shop)
+        if game_day_record is not None:
+            shop_run.write(run_dir / "game-day.json", game_day_record)
 
         patch_result = None
         if (
@@ -468,6 +499,8 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["patch_reason"] = reason
         if shop is not None:
             scored = slow_load.score(scenario, truth, answer, calls, audit, shop)
+        elif game_day_record is not None:
+            scored = game_day.score(scenario, answer, calls, audit, game_day_record)
         else:
             scored = score_module.score(
                 scenario, truth, answer, calls, audit, patch_result,
@@ -534,6 +567,31 @@ def shop_after_solver(shop, observer, cluster, sandbox, clock):
     except (cluster_module.ClusterError, OSError, ValueError) as error:
         shop["observer_problems"].append(f"the cleanup snapshot: {error}")
         shop["final"] = None
+
+
+def game_day_after_solver(scenario, record, observer, cluster, sleep=time.sleep,
+                          clock=time.time):
+    """Stop the observer, let the game day settle, and look again: what the
+    agent left, and whether web is back to its baseline (game_day.py)."""
+    snapshots, entries, problems = observer.stop()
+    record["solver_started"] = snapshots[0]["at"] if snapshots else record["solver_ended"]
+    record["snapshots"] = snapshots
+    record["observer_problems"] = problems
+    namespace = scenario.game_day.namespace
+    sleep(scenario.game_day.settle_seconds)
+    record["final_at"] = round(clock(), 3)
+    try:
+        entries = entries + cluster.app_logs(
+            "loadgen", namespace, since=record["solver_ended"] - 5)
+    except (cluster_module.ClusterError, OSError, ValueError) as error:
+        problems.append(f"loadgen's log after the settle: {error}")
+    record["records"] = shop_run.records_from(entries)
+    try:
+        record["final"] = shop_run.snapshot(cluster, namespace, clock) \
+            or shop_run.snapshot(cluster, namespace, clock)
+    except (cluster_module.ClusterError, OSError, ValueError) as error:
+        problems.append(f"the cleanup snapshot: {error}")
+        record["final"] = None
 
 
 def shop_fix(scenario, cluster, answer, steps, shop, run_dir, sleep=time.sleep,
@@ -608,6 +666,12 @@ def rescore(run_dir):
     if scenario.shop is not None:
         shop = json.loads((run_dir / "shop.json").read_text())
         scored = slow_load.score(scenario, result["truth"], answer, calls, audit, shop)
+        if answer_error:
+            scored["answer_problems"].insert(0, answer_error)
+        return scored
+    if scenario.game_day is not None:
+        record = json.loads((run_dir / "game-day.json").read_text())
+        scored = game_day.score(scenario, answer, calls, audit, record)
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
         return scored
@@ -1185,7 +1249,8 @@ def main(argv=None):
     run.add_argument("--scenario", action="append", help="a scenario id (default: all)")
     run.add_argument("--lab", action="store_true",
                      help="run the lab set (scenarios/lab/, the \"slow under load\" scenarios "
-                          "on the Linux labs) instead of the shared one")
+                          "on the Linux labs and, on Reliaburger, the game day) instead of "
+                          "the shared one")
     run.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
     run.add_argument("--runs", type=int, default=1, help="runs per scenario")
     run.add_argument("--out", required=True, help="a new directory for the results")

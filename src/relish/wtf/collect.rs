@@ -15,6 +15,7 @@ use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 use crate::relish::council_view::CouncilNodeObservation;
 
+use super::findings::CRASHLOOP_WINDOW_SECONDS;
 use super::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
     CertificateObservation, ClusterEvidence, CouncilObservation, CpuThrottleObservation,
@@ -573,14 +574,17 @@ fn collect_restarts(
     collected: &[NodeCollection],
     observed_at: u64,
 ) -> Evidence<Vec<RestartObservation>> {
+    let window_start = observed_at.saturating_sub(CRASHLOOP_WINDOW_SECONDS);
     let mut builder = EvidenceBuilder::default();
     for node in collected {
         match &node.events {
             Ok(events) => {
-                if events.len() == EVENT_LIMIT {
+                if ring_may_miss_window(events, window_start) {
                     builder.unavailable(format!(
-                        "node {} event ring reached its {}-entry response limit",
-                        node.node_id, EVENT_LIMIT
+                        "node {} event ring reached its {}-entry response limit inside the {}-minute crash-loop window",
+                        node.node_id,
+                        EVENT_LIMIT,
+                        CRASHLOOP_WINDOW_SECONDS / 60
                     ));
                 }
                 builder.values.extend(events.iter().filter_map(|event| {
@@ -606,6 +610,23 @@ fn collect_restarts(
         observed_at,
         "restart history is held in node-local, bounded, non-durable event rings",
     )
+}
+
+/// Whether a node's events may have lost restarts from the crash-loop window.
+///
+/// A response below [`EVENT_LIMIT`] holds everything the ring still has. A
+/// full one dropped older events, but that only matters when they could fall
+/// inside the window: once the oldest event returned is older than
+/// `window_start`, everything the window holds came back (#3004). An oldest
+/// event at `window_start` itself may share its second with dropped ones, so
+/// it doesn't count as reaching past the window.
+fn ring_may_miss_window(events: &[crate::bun::events::ClusterEvent], window_start: u64) -> bool {
+    events.len() >= EVENT_LIMIT
+        && events
+            .iter()
+            .map(|event| event.timestamp)
+            .min()
+            .is_none_or(|oldest| oldest >= window_start)
 }
 
 fn collect_deploys(
@@ -903,8 +924,10 @@ pub(crate) fn fault_observation(fault: crate::smoker::types::FaultSummary) -> Fa
         target: format!("{target} (on {})", fault.nodes.join(", ")),
         source_app: target_app
             .as_ref()
-            .and_then(|_| source_app_of(&fault.fault_type)),
+            .and_then(|_| fault.kind.source_app())
+            .map(str::to_string),
         fault_type: fault.fault_type,
+        kind: fault.kind,
         target_app,
         namespace: fault.namespace,
         injected_by: fault.injected_by,
@@ -915,18 +938,6 @@ pub(crate) fn fault_observation(fault: crate::smoker::types::FaultSummary) -> Fa
         node: fault.node,
         nodes: fault.nodes,
     }
-}
-
-/// The caller a delay or partition is limited to (`--from`), read from
-/// the fault type Smoker shows: `delay 300ms from web`, `partition from
-/// web`. `None` when every caller is affected, or for any other fault.
-fn source_app_of(fault_type: &str) -> Option<String> {
-    let kind = fault_type.split_whitespace().next()?;
-    if !matches!(kind, "delay" | "partition") {
-        return None;
-    }
-    let (_, source) = fault_type.rsplit_once(" from ")?;
-    Some(source.trim().to_string()).filter(|source| !source.is_empty())
 }
 
 fn collect_alerts(
@@ -1280,6 +1291,7 @@ fn collect_registry(
                     lost_images: registry.lost_images,
                     lost_image_count: registry.lost_image_count,
                     needs_mtls: registry.needs_mtls,
+                    api_listen_mismatch: registry.api_listen_mismatch,
                 });
             }
         }
@@ -1417,7 +1429,7 @@ async fn collect_logs(
                 .to_string(),
         };
     };
-    let cutoff = observed_at.saturating_sub(15 * 60);
+    let cutoff = observed_at.saturating_sub(CRASHLOOP_WINDOW_SECONDS);
     let mut counts = BTreeMap::<(String, String), usize>::new();
     for restart in restarts
         .iter()
@@ -1516,6 +1528,7 @@ mod tests {
     use crate::bun::diagnostics::{
         CpuThrottleEvidence, DiagnosticSource, DiskUsageEvidence, PublicCertificateMetadata,
     };
+    use crate::smoker::types::FaultType;
 
     fn node(address: &str) -> NodeStatus {
         NodeStatus {
@@ -1938,11 +1951,12 @@ mod tests {
     /// start, duration and reason; a node fault names no app.
     #[test]
     fn a_fault_carries_its_app_caller_start_duration_and_reason() {
-        let fault = |id: u64, service: &str, node: Option<&str>, kind: &str| {
+        let fault = |id: u64, service: &str, node: Option<&str>, kind: FaultType| {
             crate::smoker::types::FaultSummary {
                 author: None,
                 id,
                 fault_type: kind.to_string(),
+                kind,
                 target_service: service.to_string(),
                 namespace: node.is_none().then(|| "shop".to_string()),
                 target_instance: None,
@@ -1967,8 +1981,17 @@ mod tests {
             deploys: Err("unused".to_string()),
             alerts: Err("unused".to_string()),
             faults: Ok(vec![
-                fault(4, "api", None, "delay 300ms from web"),
-                fault(5, "", Some("node-2"), "node-drain"),
+                fault(
+                    4,
+                    "api",
+                    None,
+                    FaultType::Delay {
+                        delay_ns: 300_000_000,
+                        jitter_ns: 0,
+                        source_app: Some("web".to_string()),
+                    },
+                ),
+                fault(5, "", Some("node-2"), FaultType::NodeDrain),
             ]),
             instances: Err("unused".to_string()),
             version: Err("unused".into()),
@@ -1986,23 +2009,6 @@ mod tests {
         assert_eq!(faults[0].reason.as_deref(), Some("game day"));
         assert_eq!(faults[1].target_app, None);
         assert_eq!(faults[1].source_app, None);
-    }
-
-    #[test]
-    fn only_a_delay_or_partition_names_its_caller() {
-        assert_eq!(
-            source_app_of("delay 300ms from web").as_deref(),
-            Some("web")
-        );
-        assert_eq!(
-            source_app_of("delay 300ms +/-50ms from web").as_deref(),
-            Some("web")
-        );
-        assert_eq!(source_app_of("partition from web").as_deref(), Some("web"));
-        assert_eq!(source_app_of("partition (all callers)"), None);
-        assert_eq!(source_app_of("delay 300ms"), None);
-        assert_eq!(source_app_of("council-partition from node-1,node-2"), None);
-        assert_eq!(source_app_of("kill"), None);
     }
 
     #[test]
@@ -2174,6 +2180,124 @@ mod tests {
             .unwrap_or_else(|| panic!("no crashloop finding: {report:?}"));
         assert_eq!(finding.title, "app web/default restarted repeatedly");
         assert!(finding.details[0].contains("5 restarts that name no instance"));
+    }
+
+    /// A node's collection whose only answered source is its event ring.
+    fn node_with_events(events: Vec<crate::bun::events::ClusterEvent>) -> NodeCollection {
+        NodeCollection {
+            node_id: "busy-1".to_string(),
+            reachable: true,
+            diagnostics: Err("unused".to_string()),
+            events: Ok(events),
+            deploys: Err("unused".to_string()),
+            alerts: Err("unused".to_string()),
+            faults: Err("unused".to_string()),
+            instances: Err("unused".to_string()),
+            version: Err("unused".into()),
+            council: Err("unused".into()),
+        }
+    }
+
+    /// A busy node's ring: `filler` job completions at `filler_at`, then five
+    /// restarts of `web` in the five minutes before `NOW`, read the way
+    /// `collect_node` reads it.
+    fn busy_ring(filler: usize, filler_at: u64) -> Vec<crate::bun::events::ClusterEvent> {
+        use super::super::diagnose::tests::NOW;
+        let mut store = crate::bun::events::EventStore::new();
+        for job in 0..filler {
+            store.record(
+                filler_at,
+                EventKind::JobCompleted,
+                crate::bun::events::EventSeverity::Info,
+                Some(format!("job-{job}")),
+                Some("default".to_string()),
+                None,
+                "job completed".to_string(),
+            );
+        }
+        for attempt in 1..=5u64 {
+            store.record(
+                NOW - 300 + attempt * 10,
+                EventKind::Restart,
+                crate::bun::events::EventSeverity::Warning,
+                Some("web".to_string()),
+                Some("default".to_string()),
+                None,
+                format!("instance default__web-0 restarted (attempt {attempt})"),
+            );
+        }
+        store.recent(EVENT_LIMIT, None, None)
+    }
+
+    /// A ring that filled up a day ago still covers the crash-loop window:
+    /// its oldest event is older than the window's start, so nothing the
+    /// check counts was pushed out (#3004).
+    #[test]
+    fn a_full_ring_that_reaches_past_the_window_is_complete_restart_evidence() {
+        use super::super::diagnose::tests::{NOW, healthy_inputs};
+        let events = busy_ring(EVENT_LIMIT * 2, NOW - 24 * 60 * 60);
+        assert_eq!(events.len(), EVENT_LIMIT);
+
+        let evidence = collect_restarts(&[node_with_events(events)], NOW);
+
+        assert!(
+            evidence.unknown_reason().is_none(),
+            "a full ring reaching past the window was judged incomplete: {evidence:?}"
+        );
+        let mut inputs = healthy_inputs();
+        inputs.applications.restarts = evidence;
+        let report = crate::relish::wtf::diagnose(&inputs);
+        assert!(
+            report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "crashloop"),
+            "no crashloop finding: {report:?}"
+        );
+        assert!(
+            !report
+                .unknown
+                .iter()
+                .any(|unknown| unknown.source == "restarts"),
+            "restarts reported unknown: {report:?}"
+        );
+    }
+
+    /// A ring that filled up inside the window may have dropped restarts the
+    /// check would have counted, so the evidence stays incomplete, with what
+    /// was seen kept.
+    #[test]
+    fn a_full_ring_whose_oldest_event_is_inside_the_window_is_incomplete() {
+        use super::super::diagnose::tests::NOW;
+        let events = busy_ring(EVENT_LIMIT * 2, NOW - CRASHLOOP_WINDOW_SECONDS);
+        assert_eq!(events.len(), EVENT_LIMIT);
+
+        let evidence = collect_restarts(&[node_with_events(events)], NOW);
+
+        let reason = evidence
+            .unknown_reason()
+            .unwrap_or_else(|| panic!("a ring full inside the window was complete: {evidence:?}"));
+        assert!(reason.contains("node busy-1"), "{reason}");
+        assert!(reason.contains("1024-entry response limit"), "{reason}");
+        assert!(
+            reason.contains("inside the 15-minute crash-loop window"),
+            "{reason}"
+        );
+        assert_eq!(evidence.value().map(Vec::len), Some(5));
+    }
+
+    /// A ring below the limit holds everything the node still has, however
+    /// recent its oldest event.
+    #[test]
+    fn a_ring_below_the_limit_is_complete_restart_evidence() {
+        use super::super::diagnose::tests::NOW;
+        let events = busy_ring(10, NOW - 60);
+        assert!(events.len() < EVENT_LIMIT);
+
+        let evidence = collect_restarts(&[node_with_events(events)], NOW);
+
+        assert!(evidence.unknown_reason().is_none(), "{evidence:?}");
+        assert_eq!(evidence.value().map(Vec::len), Some(5));
     }
 
     #[test]

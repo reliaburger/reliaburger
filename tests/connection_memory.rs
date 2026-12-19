@@ -137,9 +137,18 @@ async fn an_idle_connection_does_not_keep_a_copy_of_its_largest_answer() {
         get_and_keep_open(&mut socket).await;
         open.push(socket);
     }
-    // Let every server task finish writing and go idle.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let held = LIVE.load(Ordering::Relaxed).saturating_sub(before) / CONNECTIONS;
+    // Wait for every server task to finish writing and go idle. A slow one
+    // still holds its buffers for a while, which a busy host stretches past
+    // any fixed pause (#2955). A connection that keeps a copy keeps it until
+    // the 75 s idle timeout, so it can't pass by waiting.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let held = loop {
+        let held = LIVE.load(Ordering::Relaxed).saturating_sub(before) / CONNECTIONS;
+        if held < PER_CONNECTION_CEILING || tokio::time::Instant::now() >= deadline {
+            break held;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     shutdown.cancel();
 
     assert!(

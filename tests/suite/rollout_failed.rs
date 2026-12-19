@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use reliaburger::council::log_store::MemLogStore;
 use reliaburger::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
@@ -54,12 +53,7 @@ async fn single_node_leader() -> Arc<CouncilNode> {
     );
     node.initialize(members).await.unwrap();
     let node = Arc::new(node);
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 

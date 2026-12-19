@@ -988,8 +988,10 @@ mod tests {
         assert_eq!(lines.len(), LINES);
         assert_eq!(ends(&lines[LINES - 1..]), vec![backlog.len() as u64]);
         assert_eq!(reader.read_offset(), backlog.len() as u64);
+        // The quadratic version took minutes; 30 s leaves a debug build on a
+        // busy host room and still fails it (#2955).
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
+            elapsed < std::time::Duration::from_secs(30),
             "splitting {LINES} lines took {elapsed:?}"
         );
     }
@@ -1354,7 +1356,9 @@ mod tests {
         let file = directory.path().join("app.stdout");
         std::fs::write(&file, b"one\ntwo\n").unwrap();
         let mut reader = CaptureReader::new(LogStream::Stdout, Some(file));
-        let stall = std::time::Duration::from_millis(600);
+        // Long enough that a timer a busy host fires late still beats it:
+        // the verdict is the order, not how late the timer was (#2955).
+        let stall = std::time::Duration::from_secs(3);
         reader.blocking_stall = Some(stall);
         let started = std::time::Instant::now();
         let read = reader.read_chunk();
@@ -1370,7 +1374,7 @@ mod tests {
         };
         let timer_fired = timer_fired.expect("the timer never fired before the read finished");
         assert!(
-            timer_fired < stall / 2,
+            timer_fired < stall,
             "a 20 ms timer fired after {timer_fired:?}: the read blocked the runtime thread"
         );
         assert_eq!(bytes, b"one\ntwo\n");

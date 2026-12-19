@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 /// hundreds of milliseconds (#809): with 32 copies of `job_runs_to_completion`
 /// beside 100 busy loops and 12 flushing loops on a 12-core Mac, half the runs
 /// missed the old 3 s, and whole runs took up to 13.3 s. Thirty seconds is
-/// the bound `bun_process::WAIT` gives a real Bun. A job that never runs
+/// more than twice the worst of those. A job that never runs
 /// still fails, later, naming the state it was stuck in.
 pub const JOB_COMPLETION_WAIT: Duration = Duration::from_secs(30);
 
@@ -240,7 +240,10 @@ impl TestHarness {
         options: &LogOptions,
         minimum_lines: usize,
     ) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // A hang guard: a shell spawn and its log capture take milliseconds,
+        // but each runs a process and writes a file on a host that may be
+        // busy, and the failure is lines that never come (#2955).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(logs) = self.client.logs(app_name, "default", options).await
                 && logs.lines().count() >= minimum_lines

@@ -1226,6 +1226,49 @@ half. Keep an offline backup of the private key
 with the release key's. Losing it costs nothing that matters: generate a
 new pair, replace the secret and the line, and the next night uses it.
 
+### Lab OS signing key
+
+The appliance workflow's lab builds (every `appliance.yml` run that doesn't
+publish) sign their OS images with a lab key of their own, so a Wyse lab
+installed from one run takes the next run's OS update
+([#2967](https://github.com/reliaburger/reliaburger/issues/2967)). Before it,
+each run made a throwaway key, and a unit refused every other run's update.
+
+- The private key is `RELIABURGER_LAB_OS_KEY`, a **repository** secret (not an
+  environment's: pull request runs read it, and the image job has no
+  environment), in the same format as the release key's secret. One step of
+  `appliance.yml`, "Lab signing key", reads it, and only when the run doesn't
+  publish. Anyone who can push a branch can reach it, which is why only lab
+  images trust it.
+- Its public half isn't committed anywhere. `os_release.py lab-key` derives it
+  from the secret in each run and writes it into the lab image and installer
+  as `os-signing-key.pub.pem`; every run's artefacts carry it as
+  `spike-signing-key.pub.pem` and `next/lab-signing-key.pub.pem`. A published
+  image keeps the committed release public key, and bun's compiled key lists
+  never hold the lab key, so released images and binaries refuse a lab build.
+- `os_release.py lab-key` refuses a secret whose key `src/upgrade/keys.rs`
+  lists as a release or nightly key, and refuses to run where
+  `RELIABURGER_RELEASE_KEY` or `RELIABURGER_NIGHTLY_KEY` is set.
+- Where the secret doesn't reach (a fork's pull request, Dependabot), the run
+  falls back to a throwaway key and its job summary says "Signed with the
+  throwaway key". That run's own CI update test still passes; only the lab's
+  cross-run update needs the lab key.
+
+The maintainer sets it up once, on a machine with `gh` signed in and a
+`relish` binary (any build), keeping the private key off the repository:
+
+```sh
+relish dev keygen --out ~/reliaburger-lab-os-key
+base64 < ~/reliaburger-lab-os-key/release.key | gh secret set RELIABURGER_LAB_OS_KEY --repo reliaburger/reliaburger
+```
+
+Then start a lab run (Actions → Appliance image → Run workflow, `publish`
+off) and check its summary says "Signed with the stable lab key". Units
+installed from earlier runs still trust their own run's throwaway key, so
+the lab reinstalls once, over the network, from a run signed with the lab
+key; after that, OS updates work across runs. Losing the key costs the same:
+generate a new pair, replace the secret, and reinstall the lab once.
+
 ## Checks a stranger can run
 
 The release key proves a binary to `relish` and `bun`, which carry its public
@@ -1827,6 +1870,31 @@ the full one is refused, so a change that tips a patch release into the full
 gate moves its nightlies and its freeze check with it
 ([#1428](https://github.com/reliaburger/reliaburger/issues/1428)). 0.2.4
 needs the full gate: it moves `CURRENT` and the agent loop.
+
+### The hardware lane
+
+Every minor release (`vX.Y.0`) also runs the hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/run-lab.sh), on real machines: the
+Wyse lab's three Dell Wyse 3040s today. It reinstalls them over netboot from
+a lab build of the candidate (or of the train tip it came from), claims
+them, and runs what QEMU can't show: the chaos suite after a cold boot, the
+OS fallback cases, a cable pull, an OS update with a stalled download, ten
+warm reboots, the drills, a power pull, a network cut, the #2109 failover
+address, and the start of a soak whose sampler measures eMMC writes
+([#2628](https://github.com/reliaburger/reliaburger/issues/2628)). Its
+last step writes `docs/qualification/DATE-vX.Y.Z-hardware.md`, and a lane
+with a passed record counts as the gate, like a CI lane (maintainer
+decision, 5 December 2026,
+[#2655](https://github.com/reliaburger/reliaburger/issues/2655)).
+
+The lab's machines, router and smart plugs are named in `image/lab/lab.toml`,
+which is never committed; [`image/lab/README.md`](../image/lab/README.md#9-the-hardware-lane)
+has the schema and a run. With plugs and a Mac that routes the lab, the
+power pull, the cable pull and the network cut run by themselves. Starting
+and stopping netboot, confirming the wipe, and the optional console check
+still need a person, so the lane is an afternoon with someone nearby, not a
+night. It doesn't need the quiet Studio: the machines are its own, and only
+the laptop that routes them is busy.
 
 ### Code freeze
 
