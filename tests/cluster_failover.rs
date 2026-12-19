@@ -2373,6 +2373,202 @@ async fn an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_rea
     fixture.root.cancel();
 }
 
+/// How many of `app`'s replicas the leader's reports show running, and on
+/// which nodes.
+async fn running_replicas(nodes: &[WiredNode], among: &[usize], app: &str) -> Vec<String> {
+    let Some(state) = leader_state(nodes, among).await else {
+        return Vec::new();
+    };
+    let mut running: Vec<String> = state
+        .reports
+        .iter()
+        .flat_map(|(node, report)| {
+            report
+                .running_apps
+                .iter()
+                .filter(|instance| instance.app_name == app)
+                .map(|_| node.0.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    running.sort();
+    running
+}
+
+/// #656: draining one node of three moves its replica of a three-replica
+/// app to the other two, starting the replacement before it stops the old
+/// one, so the app's committed placements never drop below three. The
+/// drain reports the node drained and it stays cordoned; uncordoning it
+/// lets new work back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again() {
+    use reliaburger::cluster::cordon::CordonReason;
+    use reliaburger::cluster::drain::DrainPhase;
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(340, vec![], true, None).await];
+    for index in 341..343 {
+        let seed = fixture.gossip(340);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2];
+    let (_, [first, second]) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    let web: reliaburger::config::app::AppSpec = toml::from_str(
+        r#"
+        script = "exec sleep 600"
+        replicas = 3
+        "#,
+    )
+    .unwrap();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("web", "default"),
+            spec: Box::new(web),
+        },
+    )
+    .await;
+    wait_until(
+        "three web replicas running",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 3,
+    )
+    .await;
+
+    // Drain a node that runs a replica and doesn't lead, so the leader
+    // that plans the moves stays put.
+    let running = running_replicas(&nodes, &all, "web").await;
+    let drained = [first, second]
+        .into_iter()
+        .find(|index| running.contains(&nodes[*index].name))
+        .expect("a non-leader runs a web replica");
+    let drained_name = nodes[drained].name.clone();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let response = write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::DrainStart {
+            node_id: drained_name.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+
+    // Surge, then stop: the committed placements never fall below three,
+    // and once the drain is done none is on the drained node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut surged = false;
+    loop {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        let placements = desired
+            .scheduling
+            .get(&AppId::new("web", "default"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(placements.len() >= 3, "below the budget: {placements:?}");
+        surged |= placements.len() > 3;
+        let status = reliaburger::cluster::drain::status(&desired, &drained_name, started)
+            .expect("the node is draining");
+        if status.phase == DrainPhase::Drained {
+            assert!(status.blocked.is_empty() && status.stopped.is_empty());
+            assert!(
+                placements.iter().all(|p| p.node_id.0 != drained_name),
+                "{placements:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain didn't finish: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        surged,
+        "the replacement started before the old replica stopped"
+    );
+    wait_until(
+        "three web replicas running off the drained node",
+        Duration::from_secs(90),
+        async || {
+            let running = running_replicas(&nodes, &all, "web").await;
+            running.len() == 3 && !running.contains(&drained_name)
+        },
+    )
+    .await;
+
+    // Drained, the node stays cordoned: a daemon set skips it.
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("ship", "default"),
+            spec: Box::new(daemonset_spec(600)),
+        },
+    )
+    .await;
+    wait_until("the daemon placed", Duration::from_secs(60), async || {
+        placed_nodes(&nodes, &all, "ship").await.len() == 2
+    })
+    .await;
+    assert!(
+        !placed_nodes(&nodes, &all, "ship")
+            .await
+            .contains(&drained_name)
+    );
+
+    // Uncordon: the drain ends, its mark goes and the daemon set reaches
+    // the node.
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::DrainEnd {
+            node_id: drained_name.clone(),
+        },
+    )
+    .await;
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+    let desired = nodes[leader].council.desired_state().await;
+    assert!(!desired.cordons.holds(&drained_name, CordonReason::Drain));
+    assert!(desired.drains.is_empty());
+    wait_until(
+        "the daemon placed on the uncordoned node",
+        Duration::from_secs(60),
+        async || {
+            placed_nodes(&nodes, &all, "ship")
+                .await
+                .contains(&drained_name)
+        },
+    )
+    .await;
+    fixture.root.cancel();
+}
+
 /// POST `manifest` to `node`'s apply route as `bearer`, answering the
 /// status and body, or `None` when the node is gone.
 async fn post_apply(node: &WiredNode, bearer: &str, manifest: &str) -> Option<(u16, String)> {

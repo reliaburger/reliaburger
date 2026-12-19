@@ -9521,6 +9521,36 @@
       ]
     },
     {
+      "id": "issue-656-drain-one-node-of-three",
+      "issue": 656,
+      "promise": "Draining a node moves each replica of an app that can restart elsewhere to another node, starting the replacement before it stops the old one, so the app's committed placements never fall below its replica count; the drain reports the node drained, the node stays cordoned until it is uncordoned, and then it takes new work again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, and the drain and its end written straight to the council as the API writes them"
+      ],
+      "cases": [
+        {
+          "id": "issue-656-draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "binary": "reliaburger::cluster_failover",
+          "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A workload whose data is on the node (a managed volume or a host path) blocks the drain by name and is never stopped unless the drain is forced; the unit tests in src/cluster/orchestrate.rs and src/cluster/drain.rs pin it, since process apps can't have volumes."
+      ],
+      "boundaries": [
+        "The availability budget is each app's replica count less its deploy's max_unavailable; the cluster-wide rollout budget (#1776) isn't spent yet.",
+        "The API routes and the relish commands are covered by the API and CLI unit tests, not by this case."
+      ]
+    },
+    {
       "id": "issue-634-readiness-withdraws-without-a-restart",
       "issue": 634,
       "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic; a rolling replacement whose port opens 20 s late is neither killed nor routed to before it's ready, then takes the traffic with no rollback.",

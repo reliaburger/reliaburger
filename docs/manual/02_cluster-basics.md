@@ -143,8 +143,11 @@ its probes, not yet declared dead), `dead`, or `left` (it shut down cleanly,
 which is often a reboot), with `cordoned` or `disk` (85%
 full or more) added to an alive node's state. A cordoned node takes no new
 work but keeps what it runs. The cluster keeps one cordon record, and a node
-can be cordoned for several reasons at once: by an operator, by a bun upgrade
-or an OS rollout restarting it, or by a `relish fault node-drain`. A line under
+can be cordoned for several reasons at once: by an operator (`relish
+cordon`), by a drain (`relish drain`, which also moves what it runs), by a bun
+upgrade or an OS rollout restarting it, or by a `relish fault node-drain`.
+[Taking a node out of service](12_operations.md#taking-a-node-out-of-service)
+covers the operator's verbs. A line under
 the table names every reason and who set it (`node-2 is cordoned by the OS
 rollout (set by OS rollout os-1)`), and the node stays cordoned until the last
 reason is cleared. Beside it are the node's Bun

@@ -253,18 +253,18 @@ pub struct NodesSection {
     /// Nodes that left the cluster.
     pub left: u32,
     /// Alive nodes the cordon record holds (taking no new work), for any
-    /// reason (#2106).
+    /// reason (#2106). The `cordoned_by_*` counts split them by reason; a
+    /// node held for two reasons counts under both.
     pub cordoned: u32,
-    /// Of those, the ones an operator cordoned. A node cordoned for two
-    /// reasons counts under both.
+    /// By an operator.
     pub cordoned_by_operator: u32,
-    /// Of those, the ones an operator is draining (#656).
+    /// By a drain (#656).
     pub cordoned_by_drain: u32,
-    /// Of those, the ones a bun upgrade cordoned.
+    /// By a bun upgrade.
     pub cordoned_by_upgrade: u32,
-    /// Of those, the ones an OS rollout cordoned (#2119).
+    /// By an OS rollout (#2119).
     pub cordoned_by_os_rollout: u32,
-    /// Of those, the ones a node-drain fault cordoned.
+    /// By a node-drain fault.
     pub cordoned_by_fault: u32,
     /// Nodes with a data path at least [`DISK_PRESSURE_PERCENT`] full.
     // Among those whose usage sample arrived.

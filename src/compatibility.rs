@@ -480,6 +480,8 @@ pub struct Compatibility {
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default)
 /// and `RaftRequest::Cordon` and `Uncordon`. An older node can't read the
 /// entry or the snapshot; this bump already keeps it out.
+/// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
+/// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

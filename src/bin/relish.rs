@@ -996,6 +996,45 @@ enum Command {
         #[arg(long)]
         unhealthy: bool,
     },
+    /// Keep new work off a node; what it already runs stays.
+    Cordon {
+        /// The node, as `relish nodes` names it.
+        node: String,
+    },
+    /// Empty a node for maintenance: cordon it, move what can restart
+    /// elsewhere, and name what can't.
+    ///
+    /// Each replica's replacement starts on another node before the old
+    /// one stops, so no app drops below its replica count less its
+    /// `max_unavailable`. An app whose data is on the node (a managed
+    /// volume or a host path) blocks the drain by name; `--force` stops it
+    /// and leaves its data where it is. Waits until the node is drained,
+    /// the timeout passes or only blocked work is left; only a drained
+    /// node exits 0. The node stays cordoned until `relish uncordon`.
+    #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+    Drain {
+        #[command(subcommand)]
+        action: Option<DrainAction>,
+        /// The node to drain.
+        node: Option<String>,
+        /// How long the drain may take before it counts as timed out (30m,
+        /// 1h, 90s). A timed-out drain leaves the node cordoned and stops
+        /// nothing.
+        #[arg(long, default_value = "30m")]
+        timeout: String,
+        /// Stop the workloads that can't move, leaving their data on the
+        /// node. They stay stopped until `relish uncordon`.
+        #[arg(long)]
+        force: bool,
+        /// Start the drain and return without following it.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Put a node back into service: end its drain and clear your cordon.
+    Uncordon {
+        /// The node.
+        node: String,
+    },
     /// Permanently retire a stopped or fenced node; return requires fresh enrolment.
     DecommissionNode {
         /// Old cluster identity to retire permanently.
@@ -2115,6 +2154,16 @@ fn parse_join_token_ttl(value: &str) -> Result<u64, String> {
 }
 
 #[derive(Subcommand)]
+enum DrainAction {
+    /// Where a node's drain stands: what's moving, what blocks it, what a
+    /// forced drain stopped, and the job work it waits for.
+    Status {
+        /// The node.
+        node: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum BatchAction {
     /// Submit a compact TOML manifest containing mixed resource profiles.
     Submit {
@@ -3173,6 +3222,35 @@ async fn main() -> ExitCode {
         Command::Nodes { unhealthy } => {
             reliaburger::relish::nodes_cmd::run(unhealthy, cli.output).await
         }
+        Command::Cordon { node } => reliaburger::relish::drain_cmd::cordon(&node, cli.output).await,
+        Command::Uncordon { node } => {
+            reliaburger::relish::drain_cmd::uncordon(&node, cli.output).await
+        }
+        Command::Drain {
+            action: Some(DrainAction::Status { node }),
+            ..
+        } => reliaburger::relish::drain_cmd::status(&node, cli.output).await,
+        Command::Drain {
+            action: None,
+            node,
+            timeout,
+            force,
+            no_wait,
+        } => match (node, reliaburger::relish::fault::parse_duration(&timeout)) {
+            (None, _) => Err(reliaburger::relish::RelishError::InvalidArgument {
+                argument: "node".into(),
+                reason: "name the node to drain: relish drain <node>".into(),
+            }),
+            (Some(_), Err(error)) => Err(error),
+            (Some(node), Ok(timeout)) => {
+                let options = reliaburger::relish::drain_cmd::DrainOptions {
+                    timeout,
+                    force,
+                    no_wait,
+                };
+                reliaburger::relish::drain_cmd::drain(&node, &options, cli.output).await
+            }
+        },
         Command::DecommissionNode {
             node_id,
             workloads_stopped,
@@ -4733,6 +4811,9 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::Metrics(_)
         | Command::Nodes { .. }
         | Command::DecommissionNode { .. }
+        | Command::Cordon { .. }
+        | Command::Drain { .. }
+        | Command::Uncordon { .. }
         | Command::Resolve { .. }
         | Command::Audit(_)
         | Command::Events(_)
@@ -4923,6 +5004,9 @@ mod tests {
         "release",
         "init",
         "decommission-node",
+        "cordon",
+        "drain",
+        "uncordon",
         "council",
         "join",
         "fault",
@@ -5775,6 +5859,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn cordon_drain_and_uncordon_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "cordon", "node-2"])
+                .unwrap()
+                .command,
+            Some(Command::Cordon { ref node }) if node == "node-2"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "uncordon", "node-2"])
+                .unwrap()
+                .command,
+            Some(Command::Uncordon { ref node }) if node == "node-2"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "drain", "node-2", "--timeout", "5m", "--force"])
+                .unwrap()
+                .command,
+            Some(Command::Drain {
+                action: None,
+                node: Some(ref node),
+                ref timeout,
+                force: true,
+                no_wait: false,
+            }) if node == "node-2" && timeout == "5m"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "drain", "status", "node-2"])
+                .unwrap()
+                .command,
+            Some(Command::Drain {
+                action: Some(DrainAction::Status { ref node }),
+                ..
+            }) if node == "node-2"
+        ));
+        // A drain names its node.
+        assert!(Cli::try_parse_from(["relish", "drain"]).is_err());
     }
 
     #[test]

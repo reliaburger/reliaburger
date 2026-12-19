@@ -501,6 +501,67 @@ cluster. Don't write a new `state-format.json` by hand; the stamp is the only
 thing standing between the new binary and data it can't read. The policy is
 in [docs/releasing.md](https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100).
 
+## Taking a node out of service
+
+A kernel wants patching, a disk wants swapping, a box wants moving to another
+rack. Three commands take a node out of service and put it back:
+
+```bash
+relish cordon node-2
+relish drain node-2 --timeout 30m
+relish drain status node-2
+relish uncordon node-2
+```
+
+`relish cordon` keeps new work off the node. What it already runs stays where
+it is. `relish nodes` names the cordon and who set it.
+
+`relish drain` cordons the node and moves what can move. For each replica on
+it, the leader starts a replacement on another node first and stops the old
+one only when the app still has enough serving replicas without it: its
+replica count less its deploy's `max_unavailable` (0 unless you set it). A
+single-replica app is never down while it moves. If no other node has room,
+the replica stays and the drain waits.
+
+Some work can't move, and the drain names it instead of breaking it:
+
+- An app with a managed volume or a host path keeps its data on the node, so
+  it **blocks** the drain. Moving a volume app is #657's cold move.
+- A daemon set's copy **stays**: it runs on every node by design.
+- Job work isn't moved. The node takes no new grants. Chunks of a run that
+  replays at least once (a task array, or a job with `replay_unknown`) go back
+  to the queue; a single-attempt run's chunks are waited for until they finish.
+
+`relish drain` follows the drain and prints a line whenever it changes. It
+stops when the node is drained (exit 0), when the timeout passes, or when only
+blocked work is left (both exit 1). Either way the node stays cordoned, and a
+timeout stops nothing: the moves carry on and `relish drain status` lists
+what's left. `--no-wait` starts the drain and returns.
+
+```text
+node-2: draining (started by alice, times out at unix 1765800000)
+  moving   default/web replica 1: its replacement starts elsewhere first
+  blocked  default/db replica 0: keeps its data in a managed volume on this node
+  stays    system/ship replica 2: a daemon set runs on every node
+only work that can't move is left: `relish drain node-2 --force` stops it and leaves its data, or `relish uncordon node-2` gives up
+```
+
+`--force` stops the blocked workloads. Their data stays on the node, and they
+stay stopped (not started anywhere else on an empty volume) until you
+uncordon the node; then a volume app goes back to its data. The status lists
+each under `stopped`, never as moved.
+
+`relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
+OS rollout or a fault also holds stays cordoned until that clears too, and the
+command says which. All three verbs need an unscoped admin token, like
+`relish decommission-node`.
+
+`relish fault node-drain` is a different thing: a [Smoker fault](05_chaos.md)
+that makes the node look unready for a while, to see how the cluster copes.
+The leader treats it like a failing node and replaces its work there and
+then, with no surge, no budget and no names. Use `relish drain` for
+maintenance, and the fault to rehearse an outage.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,

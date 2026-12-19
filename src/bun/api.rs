@@ -102,6 +102,7 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+pub use drain::DrainRequest;
 use drain::{
     node_cordon_handler, node_drain_handler, node_drain_status_handler, node_uncordon_handler,
 };
