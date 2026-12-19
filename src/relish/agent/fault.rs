@@ -11,18 +11,24 @@
 //! safety: `--namespace` and `--node` only narrow what the cluster already
 //! let through.
 //!
-//! It only reads. Injecting and clearing stay `relish fault`'s, run by a
-//! person or with a person's approval.
+//! `relish agent fault inject` and `clear` (#2845) change workloads, so
+//! they need an agent token a person made with `--faults`, and a lease on
+//! the app or its namespace to inject; the cluster holds them to the agent
+//! rails (`src/bun/api/agent_faults.rs`). Any other token gets the
+//! cluster's refusal, as `forbidden`.
+
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::budget::Rendered;
 use super::context::FaultLine;
-use super::envelope::{AgentError, BuildInfo, CommandName};
+use super::envelope::{AgentError, BuildInfo, CommandName, ErrorCode, NextStep};
 use super::source::{Answer, render_answer};
 use crate::bun::api::ClusterFaultList;
 use crate::relish::client::BunClient;
+use crate::smoker::types::{AGENT_FAULT_MAX_DURATION, FaultRequest, FaultSummary, FaultType};
 
 /// `relish agent fault`'s subcommand.
 #[derive(Debug, Clone, clap::Args)]
@@ -36,6 +42,10 @@ pub struct FaultOptions {
 pub enum FaultCommand {
     /// Every active fault you may see, on every node, soonest to expire first.
     List(ListArgs),
+    /// Inject a workload fault (a --faults agent token, under a lease).
+    Inject(InjectArgs),
+    /// Clear a fault, or every one in a namespace.
+    Clear(ClearArgs),
 }
 
 impl FaultCommand {
@@ -43,6 +53,8 @@ impl FaultCommand {
     pub fn name(&self) -> CommandName {
         match self {
             FaultCommand::List(_) => CommandName::FaultList,
+            FaultCommand::Inject(_) => CommandName::FaultInject,
+            FaultCommand::Clear(_) => CommandName::FaultClear,
         }
     }
 }
@@ -103,17 +115,238 @@ pub fn list_data(listing: ClusterFaultList, args: &ListArgs) -> Answer<FaultList
     }
 }
 
+/// What `relish agent fault inject` injects. Only workload faults: an
+/// agent token never injects a node fault (#2845).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum InjectKind {
+    /// Latency on calls to the app; `--value` is how much (`30ms`).
+    Delay,
+    /// Fail a share of connections to the app; `--value` is the share (`10%`).
+    Drop,
+    /// Answer NXDOMAIN when anything looks the app up.
+    Dns,
+    /// SIGKILL instances (`--count`, 1 when left out), under the replica rail.
+    Kill,
+    /// SIGSTOP instances until the fault ends.
+    Pause,
+    /// Cap the app's CPU; `--value` is the share it keeps (`50%`).
+    Cpu,
+    /// Fill the app's memory toward its limit; `--value` is how full (`90%`).
+    Memory,
+}
+
+/// `relish agent fault inject`'s arguments.
+#[derive(Debug, Clone, clap::Args)]
+pub struct InjectArgs {
+    /// What to inject.
+    #[arg(value_enum)]
+    pub kind: InjectKind,
+    /// The app.
+    pub app: String,
+    /// The app's namespace, one your token names.
+    #[arg(long)]
+    pub namespace: String,
+    /// How much: a delay (`30ms`), or a share for drop, cpu and memory (`10%`).
+    #[arg(long)]
+    pub value: Option<String>,
+    /// Only calls from this app, in the same namespace (delay only).
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Only this instance.
+    #[arg(long)]
+    pub instance: Option<String>,
+    /// How many instances a kill takes (1 when left out).
+    #[arg(long)]
+    pub count: Option<u32>,
+    /// How long it runs: 5m when left out, at most 15m. Not for a kill.
+    #[arg(long, value_parser = parse_agent_fault_duration)]
+    pub duration: Option<Duration>,
+    /// Why, in a sentence a person can check: it goes in the audit log.
+    #[arg(long)]
+    pub reason: String,
+}
+
+/// `relish agent fault clear`'s arguments.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ClearArgs {
+    /// The fault's id, from `fault list`. Leave it out to clear every
+    /// workload fault in `--namespace`.
+    pub id: Option<u64>,
+    /// Clear every workload fault in this namespace you may clear.
+    #[arg(long)]
+    pub namespace: Option<String>,
+}
+
+/// Parse an agent fault's duration: at most 15 minutes.
+fn parse_agent_fault_duration(value: &str) -> Result<Duration, String> {
+    let duration =
+        crate::relish::fault::parse_duration(value).map_err(|error| error.to_string())?;
+    if duration > AGENT_FAULT_MAX_DURATION {
+        return Err(format!("{value} is longer than an agent's 15m"));
+    }
+    Ok(duration)
+}
+
+/// `data` for `relish agent fault inject`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct FaultInjectData {
+    /// The fault, as `fault list` shows it.
+    pub fault: FaultLine,
+}
+
+/// `data` for `relish agent fault clear`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct FaultClearData {
+    /// What the cluster cleared, node by node, in its own words.
+    pub cleared: String,
+}
+
+/// The request `args` describe. Always acknowledged: running the command
+/// is the agent's consent, and through MCP the client's prompt is the
+/// person's.
+pub fn inject_request(args: &InjectArgs) -> Result<FaultRequest, AgentError> {
+    let usage = |message: String| AgentError::new(ErrorCode::Usage, message);
+    let value = || {
+        args.value
+            .as_deref()
+            .ok_or_else(|| usage(format!("{:?} needs --value", args.kind).to_lowercase()))
+    };
+    let percentage = |value: &str| {
+        crate::relish::fault::parse_percentage(value).map_err(|error| usage(error.to_string()))
+    };
+    if args.from.is_some() && args.kind != InjectKind::Delay {
+        return Err(usage("--from is for a delay".to_string()));
+    }
+    if args.count.is_some() && args.kind != InjectKind::Kill {
+        return Err(usage("--count is for a kill".to_string()));
+    }
+    let fault_type = match args.kind {
+        InjectKind::Delay => FaultType::Delay {
+            delay_ns: crate::relish::fault::parse_delay_ns(value()?)
+                .map_err(|error| usage(error.to_string()))?,
+            jitter_ns: 0,
+            source_app: args.from.clone(),
+        },
+        InjectKind::Drop => FaultType::Drop {
+            probability: percentage(value()?)?,
+        },
+        InjectKind::Dns => FaultType::DnsNxdomain,
+        InjectKind::Kill => FaultType::Kill {
+            count: args.count.unwrap_or(1),
+        },
+        InjectKind::Pause => FaultType::Pause,
+        InjectKind::Cpu => FaultType::CpuStress {
+            percentage: percentage(value()?)?,
+            cores: None,
+        },
+        InjectKind::Memory => FaultType::MemoryPressure {
+            percentage: percentage(value()?)?,
+        },
+    };
+    if fault_type.is_instantaneous() && args.duration.is_some() {
+        return Err(usage(
+            "a kill is instantaneous: it takes no --duration".to_string(),
+        ));
+    }
+    Ok(FaultRequest {
+        fault_type,
+        target_service: args.app.clone(),
+        namespace: Some(args.namespace.clone()),
+        target_instance: args.instance.clone(),
+        workload: Default::default(),
+        task_index: None,
+        target_node: None,
+        // Zero asks the cluster for an agent's default, five minutes.
+        duration: args.duration.unwrap_or_default(),
+        // The cluster fills both in from the token.
+        injected_by: String::new(),
+        author: None,
+        reason: Some(args.reason.clone()),
+        include_leader: false,
+        override_safety: false,
+        acknowledged: true,
+    })
+}
+
+/// The answer for an injected `fault`.
+pub fn inject_data(fault: FaultSummary) -> Answer<FaultInjectData> {
+    let id = fault.id;
+    let line = FaultLine::of(&crate::relish::wtf::fault_observation(fault));
+    let next = vec![
+        NextStep {
+            run: format!("relish agent fault clear {id}"),
+            why: "clear it as soon as you've measured what you came for".to_string(),
+            read_only: false,
+        },
+        NextStep {
+            run: "relish agent fault list".to_string(),
+            why: "check what's still running before you finish".to_string(),
+            read_only: true,
+        },
+    ];
+    Answer {
+        data: FaultInjectData { fault: line },
+        next,
+        warnings: Vec::new(),
+    }
+}
+
+pub(crate) async fn inject(
+    client: &BunClient,
+    args: &InjectArgs,
+) -> Result<Answer<FaultInjectData>, AgentError> {
+    let request = inject_request(args)?;
+    let summary = client
+        .inject_fault(&request)
+        .await
+        .map_err(|error| AgentError::from(&error))?;
+    Ok(inject_data(summary))
+}
+
+pub(crate) async fn clear(
+    client: &BunClient,
+    args: &ClearArgs,
+) -> Result<Answer<FaultClearData>, AgentError> {
+    let cleared = match (args.id, args.namespace.as_deref()) {
+        (Some(id), _) => {
+            crate::relish::fault::clear_with(client, Some(id.to_string()), None, None, true).await
+        }
+        (None, Some(namespace)) => client.clear_all_faults(Some(namespace), None).await,
+        (None, None) => {
+            return Err(AgentError::new(
+                ErrorCode::Usage,
+                "name a fault's id, or --namespace to clear every fault in it",
+            ));
+        }
+    }
+    .map_err(|error| AgentError::from(&error))?;
+    Ok(Answer {
+        data: FaultClearData { cleared },
+        next: vec![NextStep {
+            run: "relish agent fault list".to_string(),
+            why: "check nothing's left".to_string(),
+            read_only: true,
+        }],
+        warnings: Vec::new(),
+    })
+}
+
 /// Run `relish agent fault` against the configured cluster.
 pub async fn run(options: &FaultOptions, max_bytes: usize, rerun: &str) -> Rendered {
-    let FaultCommand::List(args) = &options.command;
-    run_with(
-        args,
-        &BunClient::local().await,
-        BuildInfo::current(),
-        max_bytes,
-        rerun,
-    )
-    .await
+    let client = BunClient::local().await;
+    let build = BuildInfo::current();
+    let command = options.command.name();
+    match &options.command {
+        FaultCommand::List(args) => run_with(args, &client, build, max_bytes, rerun).await,
+        FaultCommand::Inject(args) => {
+            let result = inject(&client, args).await;
+            render_answer(command, build, result, &[], max_bytes, rerun)
+        }
+        FaultCommand::Clear(args) => {
+            let result = clear(&client, args).await;
+            render_answer(command, build, result, &[], max_bytes, rerun)
+        }
+    }
 }
 
 /// `relish agent fault list` against `client`, for the tests.
@@ -171,6 +404,7 @@ mod tests {
         nodes: &[&str],
     ) -> FaultSummary {
         FaultSummary {
+            author: None,
             id,
             fault_type: kind.to_string(),
             kind,
@@ -394,6 +628,93 @@ mod tests {
             "relish agent fault list",
         );
         insta::assert_json_snapshot!(json(&rendered));
+    }
+
+    #[derive(Debug, Parser)]
+    struct InjectCli {
+        #[command(flatten)]
+        args: InjectArgs,
+    }
+
+    fn inject_args(line: &str) -> Result<InjectArgs, clap::Error> {
+        let mut argv = vec!["inject"];
+        argv.extend(line.split_whitespace());
+        InjectCli::try_parse_from(argv).map(|cli| cli.args)
+    }
+
+    /// The game day's first step: a delay on one caller, acknowledged by
+    /// the command itself, and no duration, so the cluster's five minutes.
+    #[test]
+    fn a_delay_from_one_caller_is_an_acknowledged_request() {
+        let args =
+            inject_args("delay api --namespace shop-staging --value 30ms --from web --reason r")
+                .unwrap();
+        let request = inject_request(&args).unwrap();
+        assert_eq!(
+            request.fault_type,
+            FaultType::Delay {
+                delay_ns: 30_000_000,
+                jitter_ns: 0,
+                source_app: Some("web".to_string()),
+            }
+        );
+        assert_eq!(request.namespace.as_deref(), Some("shop-staging"));
+        assert!(request.acknowledged);
+        assert!(!request.include_leader && !request.override_safety);
+        assert_eq!(request.duration, Duration::ZERO);
+        assert_eq!(request.reason.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn a_kill_takes_one_instance_unless_told_and_no_duration() {
+        let request =
+            inject_request(&inject_args("kill web --namespace s --reason r").unwrap()).unwrap();
+        assert_eq!(request.fault_type, FaultType::Kill { count: 1 });
+        let refused = inject_request(
+            &inject_args("kill web --namespace s --duration 1m --reason r").unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Usage);
+    }
+
+    #[test]
+    fn a_fault_that_needs_a_value_is_refused_without_one() {
+        for kind in ["delay", "drop", "cpu", "memory"] {
+            let refused = inject_request(
+                &inject_args(&format!("{kind} web --namespace s --reason r")).unwrap(),
+            )
+            .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Usage, "{kind}");
+            assert!(
+                refused.message.contains("--value"),
+                "{kind}: {}",
+                refused.message
+            );
+        }
+        let refused = inject_request(
+            &inject_args("drop web --namespace s --value 10% --from api --reason r").unwrap(),
+        )
+        .unwrap_err();
+        assert!(refused.message.contains("--from"), "{}", refused.message);
+    }
+
+    /// The cluster refuses an agent fault over 15 minutes; the command
+    /// refuses it first, and it needs a namespace and a reason.
+    #[test]
+    fn a_long_fault_or_one_without_a_namespace_or_reason_is_a_usage_error() {
+        assert!(inject_args("dns web --namespace s --duration 16m --reason r").is_err());
+        assert!(inject_args("dns web --namespace s --duration 15m --reason r").is_ok());
+        assert!(inject_args("dns web --reason r").is_err());
+        assert!(inject_args("dns web --namespace s").is_err());
+    }
+
+    #[test]
+    fn the_inject_answer_names_the_clear_to_run_next() {
+        let answer = inject_data(fault(7, FaultType::DnsNxdomain, "web", "shop", &["node-1"]));
+        assert_eq!(answer.data.fault.id, 7);
+        assert_eq!(answer.next[0].run, "relish agent fault clear 7");
+        assert!(!answer.next[0].read_only);
+        assert!(answer.next[1].read_only);
     }
 
     #[tokio::test]

@@ -2145,6 +2145,13 @@ class ReleaseSmokeTests(unittest.TestCase):
         self.assertIn('"${RELISH}" apply', script)
         self.assertIn("running", script)
 
+    def test_the_smoke_script_refuses_a_bun_without_2_mib_segments(self):
+        # #3012: build.rs links bun with -z max-page-size=0x200000; a build
+        # that lost it must not ship.
+        script = (REPO / "scripts" / "release" / "smoke-release-bun.sh").read_text()
+        self.assertIn('elf_alignment.py" "${BUN}"', script)
+        self.assertLess(script.index("elf_alignment.py"), script.index("demo_start"))
+
 
 class ReleaseKeyEnvironmentTests(unittest.TestCase):
     """RELIABURGER_RELEASE_KEY is a secret of the `release` environment and

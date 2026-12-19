@@ -295,6 +295,7 @@ mod tests {
 
     fn request(fault_type: FaultType) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type,
@@ -478,6 +479,7 @@ mod tests {
     #[test]
     fn network_faults_do_not_count_as_unavailable_replicas() {
         let fault = |kind: FaultType| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: kind.to_string(),
@@ -518,6 +520,7 @@ mod tests {
     #[test]
     fn a_recent_kill_counts_as_unavailable_replicas() {
         let fault = |kind: FaultType| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: kind.to_string(),
@@ -580,6 +583,7 @@ mod tests {
     #[test]
     fn settling_kills_are_the_target_services_recent_kills() {
         let fault = |id: u64, kind: FaultType, service: &str, namespace: &str| FaultSummary {
+            author: None,
             task_index: None,
             id,
             fault_type: kind.to_string(),
@@ -626,6 +630,7 @@ mod tests {
     #[test]
     fn replica_evidence_counts_faults_from_every_node() {
         let fault = |service: &str| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: "pause".to_string(),
@@ -661,6 +666,7 @@ mod tests {
     #[test]
     fn replica_evidence_ignores_pauses_in_another_namespace() {
         let pause = |namespace: &str| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: "pause".to_string(),

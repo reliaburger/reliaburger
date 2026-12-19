@@ -3637,6 +3637,19 @@ empty. There's a cost. A command that leaves a silent daemon holding its
 stdout now gets the line too, even if the daemon never writes again. The
 helper can't tell those two cases apart, so it warns in both.
 
+The same test failed again in December, with 52 bytes of output and an
+empty tail ([#3029](https://github.com/reliaburger/reliaburger/issues/3029)).
+The 52 bytes were exactly the line: on a loaded VM, `yes` hadn't written
+anything in the 0.2 s before the command exited, so the helper stopped after
+10 ms of silence and said so, as promised. The test was what broke.
+`CapturedOutput` keeps the first 2,048 bytes in `head` and starts filling
+`tail` only once `head` is full, so an output as short as the line lives
+entirely in `head`. The test looked for it in `tail`. It now checks the end of
+`head` and `tail` taken together, and a second case starts a writer that
+sleeps for 2 s before it writes anything, which made the old check fail on
+every run. Bun was never wrong here: it stores `head` and `tail` together, so
+the line was in the task's output all along.
+
 None of this keeps a *model* loaded. Each command is still a new process that
 loads whatever it loads. Keeping a model resident between requests is a
 separate piece of work, #641.
@@ -5906,6 +5919,30 @@ join.
 The dev cluster launches Bun with `nohup`, not a unit, so its shell writes -900
 to its own `oom_score_adj` first and Bun inherits it. The job benchmark passes
 `--property=OOMScoreAdjust=-900` to `systemd-run`.
+
+That launch line hid a hang. It read `echo -900 > ... && nohup
+bun ... > /var/log/bun.log 2>&1 &`, and the `&` at the end doesn't background
+Bun. It backgrounds the whole `&&` list, as a subshell. That subshell kept the
+`limactl shell` session's stdout open while it waited for Bun to exit, and
+`limactl` waits for end-of-file on its output, so `relish dev create` sat at
+"starting bun agents" for as long as Bun ran
+([#2975](https://github.com/reliaburger/reliaburger/issues/2975)). Bun's own
+redirect was fine. The process holding the pipe was the shell around it.
+
+The launch now writes the score as its own statement, `echo -900 > ... ||
+exit 1;`, and backgrounds only Bun, with stdin from `/dev/null` and stdout and
+stderr in the log. A failed write now fails the launch, where before it failed
+quietly in the background. `start_agent` also gives each launch a 60-second
+deadline. On the Rust side that's `tokio::time::timeout` around the child's
+`output()` future. When the timeout fires it drops that future, and
+`kill_on_drop(true)` on the `Command` makes dropping it kill `limactl` too.
+Without that, a hung `limactl` would outlive the `relish` that gave up on it.
+
+The test needs no Lima. `fake_lima` writes a `limactl` script that turns
+`limactl shell NODE sudo bash -c LAUNCH` into a local `bash -c LAUNCH`, and a
+`bun` script that sleeps. `starting_an_agent_returns_while_bun_keeps_running`
+runs the real launch line through `start_agent_with`. With the old line it
+timed out after 10 seconds; with the new one it returns at once.
 
 The tests come in three layers. `workloads_are_the_oom_killers_first_choice_before_bun`
 checks every spec generator carries the score, and

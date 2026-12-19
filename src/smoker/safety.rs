@@ -225,6 +225,7 @@ mod tests {
 
     fn node_kill_request(target_node: &str) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::NodeKill {
@@ -245,6 +246,7 @@ mod tests {
 
     fn node_pressure_request(target_node: &str) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::NodePressure {
@@ -266,6 +268,7 @@ mod tests {
 
     fn kill_request(service: &str, count: u32) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Kill { count },
@@ -348,6 +351,7 @@ mod tests {
         let mut ctx = default_context();
         ctx.council_nodes_with_active_faults = ctx.council_size;
         let req = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Partition {
@@ -448,6 +452,7 @@ mod tests {
     fn replica_minimum_applies_to_pause() {
         let ctx = default_context(); // 3 replicas
         let req = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Pause,
@@ -475,6 +480,7 @@ mod tests {
             ..default_context()
         };
         let request = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Pause,
@@ -514,6 +520,7 @@ mod tests {
     fn replica_minimum_does_not_apply_to_delay() {
         let ctx = default_context();
         let req = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Delay {
@@ -718,6 +725,7 @@ mod tests {
     fn all_rails_pass_for_safe_fault() {
         let ctx = default_context();
         let req = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Delay {

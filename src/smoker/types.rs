@@ -489,6 +489,9 @@ pub struct FaultRule {
     pub duration_ns: u64,
     /// Who injected this fault.
     pub injected_by: String,
+    /// The kind of credential that injected it, and an agent's sponsor.
+    #[serde(default)]
+    pub author: Option<FaultAuthor>,
     /// Human-readable reason (from --reason flag), at most
     /// [`MAX_FAULT_REASON_CHARS`] characters.
     pub reason: Option<String>,
@@ -672,6 +675,7 @@ impl FaultRule {
             expires_at_ns: now_ns.saturating_add(duration_ns),
             duration_ns,
             injected_by,
+            author: None,
             reason: None,
             injection: None,
             reversal: FaultReversal::None,
@@ -746,6 +750,37 @@ pub fn monotonic_now_ns() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// FaultAuthor
+// ---------------------------------------------------------------------------
+
+/// An agent token's fault when it asks for no duration (#2845).
+pub const AGENT_FAULT_DEFAULT_DURATION: Duration = Duration::from_secs(5 * 60);
+
+/// The longest fault an agent token may inject (#2845). A longer request is
+/// refused, not shortened.
+pub const AGENT_FAULT_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
+
+/// Who a fault's credential belongs to (#2845): a person's token or an
+/// agent's, and for an agent's, the person who minted it. Revoking an agent
+/// token clears the faults it injected, found by its name and this kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultAuthor {
+    /// `human` or `agent`.
+    pub kind: crate::sesame::types::TokenKind,
+    /// The token name of the person who minted the agent token; `None` for
+    /// a person's own fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor: Option<String>,
+}
+
+impl FaultAuthor {
+    /// Whether an agent's token injected the fault.
+    pub fn is_agent(&self) -> bool {
+        self.kind == crate::sesame::types::TokenKind::Agent
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FaultRequest
 // ---------------------------------------------------------------------------
 
@@ -780,6 +815,11 @@ pub struct FaultRequest {
     pub duration: Duration,
     /// Who is injecting this fault.
     pub injected_by: String,
+    /// What kind of credential injected it, and for an agent's the person
+    /// who minted it (#2845). Set by the API from the caller's credential,
+    /// never from the body; `None` for a fault no credential sent.
+    #[serde(default)]
+    pub author: Option<FaultAuthor>,
     /// Human-readable reason.
     pub reason: Option<String>,
     /// Allow targeting the cluster leader.
@@ -1038,6 +1078,10 @@ pub struct FaultSummary {
     pub reason: Option<String>,
     /// Who injected it.
     pub injected_by: String,
+    /// The kind of credential that injected it, and an agent's sponsor
+    /// (#2845). `None` for a fault no credential sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<FaultAuthor>,
     /// Node that holds the fault. Set by cluster-wide listings and by a
     /// routed injection, so `relish fault clear ID` can find the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1125,6 +1169,7 @@ impl From<&FaultRule> for FaultSummary {
             duration_secs: Some(Duration::from_nanos(rule.duration_ns).as_secs()),
             reason: rule.reason.clone(),
             injected_by: rule.injected_by.clone(),
+            author: rule.author.clone(),
             node: None,
             routed: Vec::new(),
             injection: rule.injection.clone(),
@@ -1549,6 +1594,7 @@ mod tests {
 
     fn listed_kill(fault_type: FaultType, remaining_secs: u64) -> FaultSummary {
         FaultSummary {
+            author: None,
             id: 3,
             fault_type: fault_type.to_string(),
             kind: fault_type,
@@ -1791,6 +1837,7 @@ mod tests {
     #[test]
     fn fault_request_serialization_round_trip() {
         let req = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Delay {

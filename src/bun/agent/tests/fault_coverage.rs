@@ -21,6 +21,7 @@ use crate::smoker::types::{FaultRequest, FaultSummary, FaultType};
 
 fn partition_from_frontend() -> FaultRequest {
     FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Partition {

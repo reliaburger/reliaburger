@@ -103,6 +103,18 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(leftover_processes.attribute([owner], []), ([], [owner]))
 
 
+def place_binary(path, program):
+    """Put `program` at `path` as the run's binary. Linux names a process's
+    executable by its real path in /proc, so a link would point the check at
+    /bin/sh: copy it there. On macOS a copy would wait for the system to
+    assess a new binary, and the check reads argv[0], so link it."""
+    source = shutil.which(program)
+    if sys.platform.startswith("linux"):
+        shutil.copy2(source, path)
+    else:
+        path.symlink_to(source)
+
+
 class EndToEndTests(unittest.TestCase):
     def run_check(self, since, under, run_tmpdir=None):
         command = [sys.executable, str(SCRIPT), "--since", str(since), "--under", str(under),
@@ -127,12 +139,11 @@ class EndToEndTests(unittest.TestCase):
             (target / "debug").mkdir(parents=True)
             run_tmpdir = Path(directory) / "run-tmp"
             run_tmpdir.mkdir()
-            # A link to `sh` stands in for a leaked test app whose command
-            # line names the run's TMPDIR, as a test Bun's config does. A
-            # copy would wait for macOS to assess a new binary first. The
-            # `; :` keeps the shell from exec'ing `sleep` in its place.
+            # `sh` stands in for a leaked test app whose command line names
+            # the run's TMPDIR, as a test Bun's config does. The `; :`
+            # keeps the shell from exec'ing `sleep` in its place.
             binary = target / "debug" / "testapp"
-            binary.symlink_to(shutil.which("sh"))
+            place_binary(binary, "sh")
             since = int(time.time())
             leaked = subprocess.Popen(
                 [str(binary), "-c", "sleep 300; :", f"{run_tmpdir}/node.toml"],
@@ -155,7 +166,7 @@ class EndToEndTests(unittest.TestCase):
             # A developer's own `target/debug/bun`, started while the run
             # was going: same target directory, but nothing of the run's.
             binary = target / "debug" / "bun"
-            binary.symlink_to(shutil.which("sleep"))
+            place_binary(binary, "sleep")
             since = int(time.time())
             mine = subprocess.Popen([str(binary), "300"], start_new_session=True)
             try:

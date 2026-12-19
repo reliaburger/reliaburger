@@ -77,6 +77,7 @@ fn attempt(job: &str, index: u32, handle: AttemptHandle, shared: bool) -> LiveAt
 /// the target is an app or a job, and `--instance` is a plain string.
 fn request(fault_type: FaultType, target: &str, instance: Option<&str>) -> FaultRequest {
     FaultRequest {
+        author: None,
         workload: WorkloadKind::App,
         task_index: None,
         fault_type,

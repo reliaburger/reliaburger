@@ -1182,7 +1182,11 @@ not), `spec` (an app's declared and running spec, every env value and secret
 redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
 events, the audit log and deploys, also `relish timeline` for people), `fault list`
 (every Smoker fault the token may see, on every node, soonest to expire first,
-so an agent can check a game day left nothing behind), `source`
+so an agent can check a game day left nothing behind; `fault inject` and
+`fault clear` run the game day itself with an agent token a person made with
+`relish token create --agent --faults`, held to the agent rails: workload
+faults only, in its namespaces, under a lease, at most 15 minutes, cleared
+when the token is revoked), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary
@@ -1233,7 +1237,8 @@ for the core gets its outline, the contents and the sections to read first,
 and `relish agent guide --section` reads one section, by its id or the name
 of a command it explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
-`--namespace`. See [Working with an AI
+`--namespace`, and `--chaos` the fault tools, `fault_inject` and
+`fault_clear`, annotated destructive so the client asks before each call. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source
 of everything agent-facing: `make agent-docs` generates
 [`llms.txt`](website/llms.txt), the website's [`/agents`](website/agents.md)

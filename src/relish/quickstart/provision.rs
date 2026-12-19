@@ -40,7 +40,7 @@ pub fn vm_config(
         "networks":[{"lima":"user-v2"}],
         "portForwards":forwards,
         "provision":[{"mode":"system","script": format!(
-            "#!/bin/bash\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\n{}{}{}{}{}{}",
+            "#!/bin/bash\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\n{}{}{}{}{}{}{}",
             // Lima changes the user manager during first boot. Reconnect logind
             // after that transition so subsequent PAM sessions do not stall.
             // A graceful stop sometimes spins until systemd's 90 s stop
@@ -48,6 +48,7 @@ pub fn vm_config(
             "systemctl kill --signal=SIGKILL systemd-logind.service || true\n\
              systemctl restart systemd-logind.service\n",
             ONE_CLOCK_SOURCE,
+            KEEP_LOCKED_CODE_MAPPED,
             NO_AUTOMATIC_UPDATES,
             install_missing_packages(&super::artifacts::guest_image_pins()?.packages)?,
             match profile {
@@ -96,6 +97,21 @@ fn vm_memory(profile: NodeProfile) -> &'static str {
 const ONE_CLOCK_SOURCE: &str = "for service in chrony.service systemd-timesyncd.service; do\n  \
      if systemctl cat \"$service\" >/dev/null 2>&1; then\n    \
      systemctl disable --now \"$service\"\n  fi\ndone\n";
+
+/// Shell that stops memory compaction moving locked pages (#3012).
+///
+/// Bun locks its code in memory so the agent loop never waits on the disk
+/// for an instruction. With the kernel's default
+/// `vm.compact_unevictable_allowed = 1`, compaction splits a large
+/// page-cache folio of that code it can't move whole, the split unmaps the
+/// pieces despite the lock, and reclaim takes them: in a 2 GiB guest under
+/// load, 55 MB of Bun's 129 MB of locked code went in 15 minutes, and each
+/// page came back through a disk read on an instruction fetch. With 0 none
+/// did. The file keeps it across reboots; `sysctl -e` skips the key on a
+/// kernel built without compaction, which has no such setting.
+/// `image/tests/test_sysctl.py` checks it against the appliance's file.
+const KEEP_LOCKED_CODE_MAPPED: &str = "echo 'vm.compact_unevictable_allowed = 0' | tee /etc/sysctl.d/60-reliaburger-memory.conf >/dev/null\n\
+     sysctl -q -e -p /etc/sysctl.d/60-reliaburger-memory.conf\n";
 
 /// Shell that stops Ubuntu updating and restarting services on its own.
 ///
@@ -236,6 +252,7 @@ pub fn laptop_test_policy() -> crate::testkit::safety::ClusterTestPolicy {
         safety_class: ClusterSafetyClass::Development,
         allowed_operations: [
             OperationPermission::InjectWorkloadFaults,
+            OperationPermission::InjectAgentWorkloadFaults,
             OperationPermission::AlterNodeState,
         ]
         .into(),
@@ -429,14 +446,15 @@ mod tests {
         assert!(kill < restart, "{script}");
     }
 
-    /// What the generated provision script asked of `apt-get` and
-    /// `systemctl`, and what it wrote through `tee`: the target path, then
+    /// What the generated provision script asked of `apt-get`, `systemctl`
+    /// and `sysctl`, and what it wrote through `tee`: the target path, then
     /// each line written.
     #[cfg(unix)]
     struct Provisioned {
         apt: Vec<String>,
         systemctl: Vec<String>,
         written: Vec<String>,
+        sysctl: Vec<String>,
     }
 
     /// Run the generated provision script with stub system tools and
@@ -464,11 +482,13 @@ mod tests {
         let apt_log = logs.path().join("apt.log");
         let systemctl_log = logs.path().join("systemctl.log");
         let tee_log = logs.path().join("tee.log");
+        let sysctl_log = logs.path().join("sysctl.log");
         let stubs = "dpkg-query() { for arg in \"$@\"; do case \"$arg\" in -*) ;; \"$MISSING\") ;; *) echo 'ii ' ;; esac; done; }\n\
                      apt-get() { echo \"$*\" >> \"$APT_LOG\"; }\n\
                      systemctl() { echo \"$*\" >> \"$SYSTEMCTL_LOG\"; }\n\
                      install() { true; }\n\
-                     tee() { echo \"$*\" >> \"$TEE_LOG\"; cat >> \"$TEE_LOG\"; }\n";
+                     tee() { echo \"$*\" >> \"$TEE_LOG\"; cat >> \"$TEE_LOG\"; }\n\
+                     sysctl() { echo \"$*\" >> \"$SYSCTL_LOG\"; }\n";
         let status = std::process::Command::new("bash")
             .arg("-c")
             .arg(format!("{stubs}{script}"))
@@ -477,6 +497,7 @@ mod tests {
             .env("APT_LOG", &apt_log)
             .env("SYSTEMCTL_LOG", &systemctl_log)
             .env("TEE_LOG", &tee_log)
+            .env("SYSCTL_LOG", &sysctl_log)
             .status()
             .unwrap();
         assert!(status.success());
@@ -489,6 +510,7 @@ mod tests {
             apt: lines(&apt_log),
             systemctl: lines(&systemctl_log),
             written: lines(&tee_log),
+            sysctl: lines(&sysctl_log),
         }
     }
 
@@ -560,23 +582,61 @@ mod tests {
         assert!(mask < yaml.find("apt-get update").unwrap());
     }
 
+    /// The lines `tee` wrote to `path`, from a [`Provisioned::written`] log
+    /// of one path line followed by its contents.
+    #[cfg(unix)]
+    fn written_to(written: &[String], path: &str) -> Vec<String> {
+        let Some(start) = written.iter().position(|line| line == path) else {
+            return Vec::new();
+        };
+        written[start + 1..]
+            .iter()
+            .take_while(|line| !line.starts_with('/'))
+            .cloned()
+            .collect()
+    }
+
     #[cfg(unix)]
     #[test]
     fn provisioning_sets_needrestart_to_list_only() {
         let written = run_provisioning(None).written;
         assert_eq!(
-            written,
-            vec![
-                "/etc/needrestart/conf.d/50-reliaburger.conf".to_string(),
-                "$nrconf{restart} = 'l';".to_string()
-            ]
+            written_to(&written, "/etc/needrestart/conf.d/50-reliaburger.conf"),
+            vec!["$nrconf{restart} = 'l';".to_string()]
         );
     }
 
     #[cfg(unix)]
     #[test]
     fn provisioning_writes_no_needrestart_config_without_needrestart() {
-        assert!(run_provisioning(Some("needrestart")).written.is_empty());
+        let written = run_provisioning(Some("needrestart")).written;
+        assert!(
+            !written
+                .iter()
+                .any(|line| line.starts_with("/etc/needrestart")),
+            "{written:?}"
+        );
+    }
+
+    /// Where provisioning writes the guest's memory setting, the name the
+    /// appliance image ships in `/usr/lib/sysctl.d`.
+    const MEMORY_SYSCTL_FILE: &str = "/etc/sysctl.d/60-reliaburger-memory.conf";
+
+    /// #3012: with compaction allowed to move locked pages, Bun's locked
+    /// code was unmapped and paged out under memory pressure. The guest
+    /// turns that off now and for every boot after.
+    #[cfg(unix)]
+    #[test]
+    fn provisioning_stops_compaction_moving_locked_code() {
+        let provisioned = run_provisioning(None);
+        assert_eq!(
+            written_to(&provisioned.written, MEMORY_SYSCTL_FILE),
+            vec!["vm.compact_unevictable_allowed = 0".to_string()]
+        );
+        assert_eq!(
+            provisioned.sysctl,
+            vec![format!("-q -e -p {MEMORY_SYSCTL_FILE}")]
+        );
     }
 
     #[test]
@@ -649,6 +709,7 @@ mod tests {
         };
         for allowed in [
             OperationPermission::InjectWorkloadFaults,
+            OperationPermission::InjectAgentWorkloadFaults,
             OperationPermission::AlterNodeState,
         ] {
             assert!(node.testing.authorise(allowed, &admin).is_ok(), "{allowed}");
@@ -679,7 +740,8 @@ mod tests {
     fn local_status_describes_the_live_fault_policy() {
         assert_eq!(
             describe_test_policy(&laptop_test_policy()),
-            "fault policy: development; allows inject_workload_faults, alter_node_state"
+            "fault policy: development; allows inject_workload_faults, \
+             inject_agent_workload_faults, alter_node_state"
         );
         assert_eq!(
             describe_test_policy(&crate::testkit::safety::ClusterTestPolicy::default()),

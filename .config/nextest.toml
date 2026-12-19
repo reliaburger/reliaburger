@@ -82,6 +82,14 @@ filter = 'binary(autoscale_memory)'
 test-group = "host-network"
 slow-timeout = { period = "120s", terminate-after = 4 }
 
+# An agent's game day pulls busybox, starts three runc replicas and waits
+# for a killed one to restart. The first matching override wins, so this
+# precedes the host-network timeout its `runc_` name also matches.
+[[profile.default.overrides]]
+filter = 'binary(agent_chaos)'
+test-group = "host-network"
+slow-timeout = { period = "120s", terminate-after = 4 }
+
 # The owned-runc capacity contract cold-starts five runc executors in turn
 # and retires each one. Alone it takes about 6 s; in an 8-vCPU VM at load
 # 8 to 17 it took up to 107 s, and beside a full `make test-linux` one
@@ -233,6 +241,14 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # so this precedes the host-network timeout its `runc_` name also matches.
 [[profile.ci.overrides]]
 filter = 'binary(autoscale_memory)'
+test-group = "host-network"
+slow-timeout = { period = "120s", terminate-after = 4 }
+
+# An agent's game day pulls busybox, starts three runc replicas and waits
+# for a killed one to restart. The first matching override wins, so this
+# precedes the host-network timeout its `runc_` name also matches.
+[[profile.ci.overrides]]
+filter = 'binary(agent_chaos)'
 test-group = "host-network"
 slow-timeout = { period = "120s", terminate-after = 4 }
 

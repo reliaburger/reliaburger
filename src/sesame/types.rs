@@ -497,6 +497,21 @@ pub struct ApiToken {
     /// rotated with no grace period.
     #[serde(default)]
     pub previous_secret: Option<PreviousSecret>,
+    /// An agent token's grant to inject and clear workload faults in its
+    /// namespaces (#2845), made with `relish token create --agent --faults`.
+    /// `None` for every other token.
+    #[serde(default)]
+    pub fault_grant: Option<FaultGrant>,
+}
+
+/// What an agent token's fault grant records: the person who made it, so
+/// every fault the agent injects names them in the audit log (#2845).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultGrant {
+    /// The minting token's name.
+    pub sponsor: String,
+    /// The minting credential's principal id (`token:<digest>`).
+    pub sponsor_principal: String,
 }
 
 /// A rotated-out token secret that keeps working until `valid_until`, so

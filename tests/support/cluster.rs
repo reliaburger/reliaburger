@@ -707,6 +707,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 allowed_operations: std::collections::BTreeSet::from([
                     reliaburger::testkit::safety::OperationPermission::AlterNodeState,
                     reliaburger::testkit::safety::OperationPermission::InjectWorkloadFaults,
+                    reliaburger::testkit::safety::OperationPermission::InjectAgentWorkloadFaults,
                     reliaburger::testkit::safety::OperationPermission::ProvisionIsolatedWorkloads,
                     reliaburger::testkit::safety::OperationPermission::SaturateCapacity,
                 ]),
