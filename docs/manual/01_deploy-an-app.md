@@ -504,6 +504,9 @@ A sidecar can have a health check of its own, written as an app's
 `[health]` is (see [Health checks](#health-checks)):
 
 ```toml
+[app.api]
+image = "ghcr.io/example/api:1.4.2"
+
 [[app.api.sidecar]]
 name = "proxy"
 image = "envoyproxy/envoy:v1.31.0"
