@@ -192,6 +192,15 @@ def make_selection(root, target, *, archived=False, partition=None):
     if all(wrapped):
         prefix = prefix.removeprefix(RUN_TMPDIR)
         suffix = suffix.removesuffix(LEFTOVER_ON_FAILURE)
+
+    # `$(TMP_GUARD)` (scripts/ci/tmp_leaks.py) runs the whole command with a
+    # private $TMPDIR and fails on leftovers (#3039). It changes no test
+    # selection or environment the plan audits, so it's approved only as
+    # the line's first word, once, and dropped like the image mirror.
+    if '$(TMP_GUARD)' in prefix + suffix:
+        c.require(prefix.startswith('$(TMP_GUARD) ') and (prefix + suffix).count('$(TMP_GUARD)') == 1,
+                  'the temporary directory guard must wrap the whole command once')
+        prefix = prefix[len('$(TMP_GUARD) '):]
     mirror = '$(WITH_TEST_IMAGES)' in prefix
     c.require(prefix.count('$(WITH_TEST_IMAGES)') <= 1, 'duplicate image mirror')
     # The job extracts its archive with `--target-dir-remap target`, so in CI

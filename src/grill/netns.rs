@@ -693,27 +693,56 @@ pub async fn teardown_container_network_with_commands(
 }
 
 /// Confirm that no link named `name` exists in the caller's network
-/// namespace, by asking `ip`.
-///
-/// Not `/sys/class/net`: sysfs lists the links of the namespace that
-/// mounted it, not the caller's, so under `unshare --net` (as the OCI
-/// interruption gate runs Bun) a link that survived looked gone. `ip link
-/// show` answers for the caller's namespace. Only its "does not exist"
-/// proves the link gone; a link it shows, or any other failure, is an error.
+/// namespace, by asking `ip` ([`link_presence`]).
 async fn confirm_link_absent(
     executor: &impl RuntimeCommandExecutor,
     name: &str,
 ) -> Result<(), String> {
-    let output = executor
-        .query("ip", &["link", "show", "dev", name])
-        .await
-        .map_err(|error| format!("cannot confirm that {name} is gone: {error}"))?;
+    match link_presence(executor, name).await {
+        LinkPresence::Absent => Ok(()),
+        LinkPresence::Present => Err(format!("{name} is still present after its deletion")),
+        LinkPresence::Unknown(reason) => {
+            Err(format!("cannot confirm that {name} is gone: {reason}"))
+        }
+    }
+}
+
+/// What `ip` says about a link in the caller's network namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkPresence {
+    /// `ip link show` showed it.
+    Present,
+    /// `ip link show` said it does not exist.
+    Absent,
+    /// Any other answer, or none, which proves nothing either way. Carries
+    /// why, for the caller's error.
+    Unknown(String),
+}
+
+/// Ask `ip link show dev <name>`, a read, through `executor`'s
+/// [`query`](RuntimeCommandExecutor::query), whether link `name` exists.
+///
+/// Not `/sys/class/net`: sysfs lists the links of the namespace that
+/// mounted it, not the caller's, so under `unshare --net` (as the OCI
+/// interruption gate runs Bun) a link that survived looked gone, and one
+/// the caller's namespace made looked missing. `ip` answers for the
+/// caller's namespace. Only its "does not exist" proves the link absent;
+/// any other failure is [`LinkPresence::Unknown`], and the caller must
+/// treat that as neither.
+pub(crate) async fn link_presence(
+    executor: &impl RuntimeCommandExecutor,
+    name: &str,
+) -> LinkPresence {
+    let output = match executor.query("ip", &["link", "show", "dev", name]).await {
+        Ok(output) => output,
+        Err(error) => return LinkPresence::Unknown(format!("ip link show failed: {error}")),
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     match output.exit_code {
-        Some(0) => Err(format!("{name} is still present after its deletion")),
-        Some(_) if stderr.contains("does not exist") => Ok(()),
-        _ => Err(format!(
-            "cannot confirm that {name} is gone: ip link show exited {:?}: {}",
+        Some(0) => LinkPresence::Present,
+        Some(_) if stderr.contains("does not exist") => LinkPresence::Absent,
+        _ => LinkPresence::Unknown(format!(
+            "ip link show exited {:?}: {}",
             output.exit_code,
             stderr.trim()
         )),
@@ -1512,6 +1541,39 @@ mod tests {
             assert!(error.contains(&network.host_veth), "{error}");
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// [`link_presence`] has three answers, not two: `ip` showing the link,
+    /// `ip` saying it doesn't exist, and everything else, which proves
+    /// nothing either way. A caller can then refuse on the third rather
+    /// than read it as "gone".
+    #[tokio::test]
+    async fn link_presence_counts_only_does_not_exist_as_absent() {
+        for (answer, expected) in [
+            ((0, ""), LinkPresence::Present),
+            (
+                (1, "Device \"veth\" does not exist.\n"),
+                LinkPresence::Absent,
+            ),
+        ] {
+            let commands = RecordingCommands {
+                link_show: Some(answer),
+                ..Default::default()
+            };
+            assert_eq!(link_presence(&commands, "veth").await, expected);
+        }
+        let commands = RecordingCommands {
+            link_show: Some((255, "Cannot open netlink socket: Permission denied\n")),
+            ..Default::default()
+        };
+        let LinkPresence::Unknown(reason) = link_presence(&commands, "veth").await else {
+            panic!("a refused netlink socket proved something");
+        };
+        assert!(reason.contains("Permission denied"), "{reason}");
+        assert_eq!(
+            *commands.queries.lock().unwrap(),
+            vec!["ip link show dev veth".to_string()]
+        );
     }
 
     /// An `ip -batch` file lives in the node's own directory, which only its

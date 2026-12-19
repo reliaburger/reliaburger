@@ -4517,7 +4517,7 @@ mod tests {
             axum::routing::get(|| async { axum::Json(NodeAssignments::default()) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         crate::cluster::applied::save(
             &checkpoint,
@@ -4640,7 +4640,7 @@ mod tests {
             axum::routing::get(|| async { axum::Json(NodeAssignments::default()) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let apps = ["first", "second", "third"];
         crate::cluster::applied::save(
@@ -4973,7 +4973,7 @@ mod tests {
         };
         let leader = ScriptedLeader::serve(assignment(vec![0, 1])).await;
         let (_, converged) = converged_web_share();
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let key = ("web".to_string(), "default".to_string());
         crate::cluster::applied::save(
@@ -5229,7 +5229,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let key = ("web".to_string(), "default".to_string());
         crate::cluster::applied::save(&checkpoint, &[(key, entry)].into_iter().collect()).unwrap();
@@ -5343,7 +5343,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         crate::cluster::applied::save(
             &checkpoint,
@@ -5423,7 +5423,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
         let deploys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5506,7 +5506,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
         let deployed = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
@@ -5540,7 +5540,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         crate::cluster::applied::save(
             &checkpoint,
@@ -5647,7 +5647,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
 
@@ -5738,7 +5738,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
 
@@ -5798,7 +5798,7 @@ mod tests {
         };
         let mut applied_spec = spec;
         applied_spec.replicas = Replicas::Fixed(1);
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         crate::cluster::applied::save(
             &checkpoint,
@@ -5895,7 +5895,7 @@ mod tests {
 
     #[tokio::test]
     async fn placement_deployment_waits_for_confirmed_cluster_publication() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let assignments = NodeAssignments {
             endpoint_generation: 7,
             apps: vec![NodeAssignment {
@@ -6007,7 +6007,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_deployment_does_not_block_consumer_updates() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let assignments = NodeAssignments {
             endpoint_generation: 7,
             apps: vec![NodeAssignment {
@@ -6100,7 +6100,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let acknowledgements = Arc::new(AtomicUsize::new(0));
         let retirement = serde_json::json!({
@@ -6221,7 +6221,7 @@ mod tests {
                 });
             }
         });
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let (commands, mut received) = mpsc::channel(8);
         let reconciler = reconciler_for_deadline_test(address, root.path(), commands);
         let AgentCommand::Status { response } = received.recv().await.unwrap() else {
@@ -6253,7 +6253,7 @@ mod tests {
             axum::routing::get(|| async { axum::Json(NodeAssignments::default()) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let blocked = ("a-stalled".into(), "default".into());
         let ready = ("b-ready".into(), "default".into());
@@ -6357,7 +6357,7 @@ command = ["false"]
             }),
             ..Default::default()
         });
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let (commands, mut received) = mpsc::channel(8);
         let shutdown = CancellationToken::new();
         let reconciler = spawn_placement_reconciler(
@@ -6465,7 +6465,7 @@ image = "busybox:latest"
             }),
             ..Default::default()
         });
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let key = ("writer".to_string(), "default".to_string());
         crate::cluster::applied::save(
@@ -6568,7 +6568,7 @@ image = "busybox:latest"
     async fn placement_ownership_is_durable_before_deployment_is_queued() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::process_scratch::ScratchDir::new();
         let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
         let refuse_next_write = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refusal = Arc::clone(&refuse_next_write);

@@ -1226,6 +1226,49 @@ half. Keep an offline backup of the private key
 with the release key's. Losing it costs nothing that matters: generate a
 new pair, replace the secret and the line, and the next night uses it.
 
+### Lab OS signing key
+
+The appliance workflow's lab builds (every `appliance.yml` run that doesn't
+publish) sign their OS images with a lab key of their own, so a Wyse lab
+installed from one run takes the next run's OS update
+([#2967](https://github.com/reliaburger/reliaburger/issues/2967)). Before it,
+each run made a throwaway key, and a unit refused every other run's update.
+
+- The private key is `RELIABURGER_LAB_OS_KEY`, a **repository** secret (not an
+  environment's: pull request runs read it, and the image job has no
+  environment), in the same format as the release key's secret. One step of
+  `appliance.yml`, "Lab signing key", reads it, and only when the run doesn't
+  publish. Anyone who can push a branch can reach it, which is why only lab
+  images trust it.
+- Its public half isn't committed anywhere. `os_release.py lab-key` derives it
+  from the secret in each run and writes it into the lab image and installer
+  as `os-signing-key.pub.pem`; every run's artefacts carry it as
+  `spike-signing-key.pub.pem` and `next/lab-signing-key.pub.pem`. A published
+  image keeps the committed release public key, and bun's compiled key lists
+  never hold the lab key, so released images and binaries refuse a lab build.
+- `os_release.py lab-key` refuses a secret whose key `src/upgrade/keys.rs`
+  lists as a release or nightly key, and refuses to run where
+  `RELIABURGER_RELEASE_KEY` or `RELIABURGER_NIGHTLY_KEY` is set.
+- Where the secret doesn't reach (a fork's pull request, Dependabot), the run
+  falls back to a throwaway key and its job summary says "Signed with the
+  throwaway key". That run's own CI update test still passes; only the lab's
+  cross-run update needs the lab key.
+
+The maintainer sets it up once, on a machine with `gh` signed in and a
+`relish` binary (any build), keeping the private key off the repository:
+
+```sh
+relish dev keygen --out ~/reliaburger-lab-os-key
+base64 < ~/reliaburger-lab-os-key/release.key | gh secret set RELIABURGER_LAB_OS_KEY --repo reliaburger/reliaburger
+```
+
+Then start a lab run (Actions → Appliance image → Run workflow, `publish`
+off) and check its summary says "Signed with the stable lab key". Units
+installed from earlier runs still trust their own run's throwaway key, so
+the lab reinstalls once, over the network, from a run signed with the lab
+key; after that, OS updates work across runs. Losing the key costs the same:
+generate a new pair, replace the secret, and reinstall the lab once.
+
 ## Checks a stranger can run
 
 The release key proves a binary to `relish` and `bun`, which carry its public
@@ -2640,6 +2683,59 @@ the real `curl … | sh` install against it on every host we advertise.
    inventory items (`rotate-jwt`, `rotate-node`, `finalise-node`,
    `rotate-workload`, `finalise-workload`, `retire-jwt`); a fast tier the
    first four.
+
+   0.4.1's gate adds three features (soak coverage plan chunks M, N and O),
+   all on probation in their first gate (question 11 of the
+   [0.4.1 plan](plans/2026-12-06-plan-0.4.1.md)). Two of them run a server
+   on the Mac that the guests reach as `host.lima.internal`, Lima's name for
+   the host. Each runs under
+   [`soak_host_service.py`](../scripts/release/soak_host_service.py), which
+   stops it (SIGTERM to its process group, SIGKILL after 10 s) when the
+   feature's finish hook asks, when the harness's PID goes, or after the
+   run's length plus six hours, so a killed harness can't leave one behind.
+   Both listen on loopback ports only, chosen once and kept in the metadata
+   so a resumed run serves the same address.
+
+   The `gitops` feature (chunk M) runs `git daemon` with one repository in
+   `gitops/` in the evidence, and points the cluster at
+   `git://host.lima.internal:PORT/soak.git` with `relish gitops set`,
+   polling every 15 s. The repository declares the namespace `soak-gitops`
+   and two busybox apps. Each cycle slot commits the next step (a changed
+   env on `soak-git-a`), cycles 2, 5 … delete `soak-git-b` and the next
+   puts it back, and cycles 1, 4, 7 commit an app with a `script` and no
+   signature, which the cluster must refuse while it keeps running the
+   commit before, then revert it. Every commit must be running (applied,
+   the spec at its step, ready instances, the deleted app gone from every
+   node) within 120 s of the push. A final owes 4 commits, 2 deletions and
+   2 refusals (inventory items `feature:gitops:commit`, `delete`,
+   `unsigned`); a fast tier one of each.
+
+   The `s3` feature (chunk N) runs SeaweedFS (`weed mini`, the pinned build
+   `make test-s3` uses; `scripts/test-s3.sh --fetch-weed` fetches it) with
+   one bucket, `soak-export`, and keys made for the run. Node 1 exports its
+   logs to `s3://soak-export/logs` instead of the soak's directory, its Bun
+   given the server's address and keys by a systemd drop-in, and a marker
+   (`/var/lib/reliaburger/soak-export/logs.elsewhere`) takes node 1's logs
+   out of the core's export check, which this feature then makes against
+   the bucket: every Parquet file that leaves node 1's store must be in the
+   bucket, byte for byte, read back and hashed. Each cycle slot runs
+   `relish logs-search` over the bucket from the Mac (`feature:s3:search`,
+   4 in a final, 1 in a fast tier). The server's data stays in `s3/data`
+   in the evidence until the finish removes it.
+
+   The `controller` feature (chunk O) runs
+   `soak-controller`, a host `script` app
+   ([`soak_controller.py`](../scripts/release/soak_controller.py), so each
+   node's allowlist gains `/bin/sh`) with a deployer token scoped to
+   `soak-ctl`. It follows the event stream and keeps `soak-owned`, which it
+   applies with `owner = "soak-controller"`, at the count the harness
+   writes to every node each cycle (2, 1, 2 …); the cluster must run that
+   count, owned by the controller, within 120 s. Cycles 0, 3 and 6 apply
+   `soak-owned` without its owner, which the cluster must skip, and the
+   controller's event stream must be open again within 120 s of every
+   leader kill (read from its own log, pulled from every node at each
+   check). A final owes 4 counts and 2 skipped applies
+   (`feature:controller:scale`, `owner`).
 
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from

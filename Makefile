@@ -3,6 +3,10 @@
 CARGO = cargo
 NEXTEST_PROFILE ?= default
 NEXTEST = $(CARGO) nextest run --profile $(NEXTEST_PROFILE) --no-tests=fail
+# The portable suites run with their own $TMPDIR, and fail when a test leaves
+# anything in it (#3039, docs/testing.md). macOS never cleans $TMPDIR, and
+# leaked test directories once reached 45 GB on the Studio.
+TMP_GUARD = python3 scripts/ci/tmp_leaks.py --
 COVERAGE_MIN_LINES ?= 87.60
 # Crash-recovery tests SIGKILL instrumented Bun, owner and workload processes
 # on purpose; one killed while it writes its profile at exit leaves a
@@ -66,13 +70,17 @@ release: ## Compile all crates (optimised release)
 # other process from this target directory (a hand-started
 # `target/debug/bun`, a `make test-cluster` beside the run) is only reported.
 # The directory's path goes through a file, since each recipe line runs in a
-# shell of its own; the tests remove their own temporary directories in it,
-# and the system's /tmp clean-up takes what's left. The gated suites start
-# Buns, owners and test apps too, so they run the same way, each target with
-# files of its own ($@): `make test` and `make test-cluster` side by side in
-# one checkout keep apart. The directory is sticky and world-writable like
-# /tmp itself, so a root-run suite's containers, running as another user,
-# reach what it holds as they would under /tmp.
+# shell of its own. Each target has files of its own ($@): `make test` and
+# `make test-cluster` side by side in one checkout keep apart.
+# `make test` runs under the leak guard (TMP_GUARD_RUN, as TMP_GUARD above),
+# which makes the directory, writes its path to the file, removes the
+# directory by the time the check runs, and fails the run if a test left
+# anything in it (#3039). The gated suites start Buns, owners and test apps
+# too, so they run the same way, with RUN_STARTED and RUN_TMPDIR; their
+# directory is sticky and world-writable like /tmp itself, so a root-run
+# suite's containers, running as another user, reach what it holds as they
+# would under /tmp, and the tests remove their own temporary directories in
+# it, the system's /tmp clean-up taking what's left.
 # RUN_TMP_PARENT moves it: Ubuntu 26.04 mounts /tmp as tmpfs, where the
 # disk-io fault test finds no block device, so run `make test-linux
 # RUN_TMP_PARENT=/var/tmp` there. Keep it short on macOS, for the sockets.
@@ -80,9 +88,10 @@ RUN_TMP_PARENT ?= /tmp
 RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && mktemp -d "$(RUN_TMP_PARENT)/rbt.XXXXXX" > "$(TARGET_DIR)/test-run-$@-tmpdir" && chmod 1777 "$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
 RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
 LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-$@-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-$@-tmpdir"
-test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that no test process outlived it
-	$(RUN_STARTED)
-	$(RUN_TMPDIR) $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py --parent "$(RUN_TMP_PARENT)" --root-file "$(TARGET_DIR)/test-run-$@-tmpdir" --
+test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that it left no temporary files and no test process outlived it
+	mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
+	$(TMP_GUARD_RUN) $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 # `cargo test --no-run` builds the binaries exactly as the suite does. A plain
@@ -108,13 +117,13 @@ test-macos: ## Run relish's tests and the macOS-only tests (the macOS CI job; `t
 	$(CARGO) test --no-run --lib
 	$(CARGO) test --no-run --lib --bin relish --test suite --test runtime_selection
 	python3 scripts/ci/warm_executables.py
-	$(NEXTEST) --lib --bin relish --test suite --test runtime_selection -E 'binary_id(reliaburger::bin/relish) | (binary_id(reliaburger) & (test(/^relish::/) | test(/^grill::apple::/) | test(/^grill::records::tests::absolute_start_time/))) | (binary_id(reliaburger::suite) & (test(/^relish_/) | test(/^user_directories::macos_/))) | binary_id(reliaburger::runtime_selection)'
+	$(TMP_GUARD) $(NEXTEST) --lib --bin relish --test suite --test runtime_selection -E 'binary_id(reliaburger::bin/relish) | (binary_id(reliaburger) & (test(/^relish::/) | test(/^grill::apple::/) | test(/^grill::records::tests::absolute_start_time/))) | (binary_id(reliaburger::suite) & (test(/^relish_/) | test(/^user_directories::macos_/))) | binary_id(reliaburger::runtime_selection)'
 
 test-cargo: ## Run the portable suite with Cargo's built-in runner
 	$(CARGO) test
 
 test-doc: ## Run doctests (nextest does not run them)
-	$(CARGO) test --doc
+	$(TMP_GUARD) $(CARGO) test --doc
 
 test-slow: ## Run required wall-clock acceptance tests
 	$(RUN_STARTED)
@@ -333,12 +342,12 @@ toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 
 test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
 	python3 scripts/release/require_python.py
-	python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 	python3 scripts/ci/filter_names.py
-	python3 -m unittest discover -s scripts/release -p 'test_*.py'
-	python3 -m unittest discover -s scripts/gym -p 'test_*.py'
-	python3 -m unittest discover -s scripts/record -p 'test_*.py'
-	python3 -m unittest discover -s image/tests -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/release -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/gym -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/record -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s image/tests -p 'test_*.py'
 
 check-ignored: ## Fail when an #[ignore] reason names no gate, script, fixture parent or issue
 	python3 scripts/ci/ignored_owners.py reasons

@@ -159,6 +159,32 @@ class WorkflowAssembly(unittest.TestCase):
             '--extract-to', '.', '--extract-overwrite', '--workspace-remap', '.',
             '--list-type', 'binaries-only', '--message-format', 'json'])
 
+    def test_the_temporary_directory_guard_wraps_the_run_without_changing_it(self):
+        # `$(TMP_GUARD)` runs the command with a private $TMPDIR and fails
+        # on leftovers (#3039). Make still runs it around the intercepted
+        # NEXTEST, so the selection is the plain recipe's.
+        self.root.joinpath('Makefile').write_text(
+            'test-macos:\n\t$(TMP_GUARD) $(NEXTEST) --lib -E \'test(/^relish::/)\'\n')
+        selectors, environment = self.w.make_selection(self.root, 'test-macos')
+        self.assertEqual(selectors, ['--profile', 'ci', '--lib', '-E', 'test(/^relish::/)'])
+        self.assertEqual(environment, {})
+
+    def test_the_guard_only_wraps_the_whole_command_once(self):
+        for line in ('$(TMP_GUARD) $(TMP_GUARD) $(NEXTEST) --lib',
+                     '$(NEXTEST) --lib $(TMP_GUARD)',
+                     'RELIABURGER_X=1 $(TMP_GUARD) $(NEXTEST) --lib'):
+            with self.subTest(line=line):
+                self.root.joinpath('Makefile').write_text(f'test-macos:\n\t{line}\n')
+                with self.assertRaises(c.Invalid):
+                    self.w.make_selection(self.root, 'test-macos')
+
+    def test_the_real_macos_owner_still_has_a_reviewed_selection(self):
+        # The portable macOS job refused the guarded recipe as an unknown
+        # Make expansion until the adapter knew it (#3039).
+        selectors, environment = self.w.make_selection(REPO, 'test-macos')
+        self.assertEqual(selectors[:3], ['--profile', 'ci', '--lib'])
+        self.assertEqual(environment, {})
+
     def test_linux_preserves_ebpf_exclusion_and_image_environment(self):
         selectors, environment = self.w.make_selection(self.root, 'test-linux')
         self.assertEqual(selectors[-1], '(binary(owned_runc) | binary(test_storage)) & not binary(owned_runc) & not binary(owned_network)')

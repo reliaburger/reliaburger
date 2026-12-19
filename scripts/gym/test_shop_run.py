@@ -30,6 +30,10 @@ import shim
 import shop_run
 import solvers
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 GYM_DIR = Path(__file__).resolve().parent
 FAKE = GYM_DIR / "fixtures" / "fake_shop.py"
 T0 = 1_800_000_000
@@ -87,6 +91,11 @@ class Baselines(unittest.TestCase):
                  .read_text())
         self.assertNotIn("staging-token", calls)
         self.assertIn("$RELIABURGER_STAGING_TOKEN", calls)
+        # The faults ran as the agent, with its own fault-grant token
+        # (#2845); the scaling as the person whose token it is.
+        self.assertNotIn("chaos-token", calls)
+        self.assertIn("$RELIABURGER_STAGING_CHAOS_TOKEN", calls)
+        self.assertEqual(scored["reported"]["fault_authors"], {"agent": 2})
 
     def test_v1_on_k3s_is_confirmed(self):
         result, _ = self.run_baseline("k8s", "slow-checkout-pool")
