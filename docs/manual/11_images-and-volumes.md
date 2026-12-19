@@ -645,7 +645,10 @@ node-3  prod       batch  /data   2.0 GiB    stopped
 
 A volume is orphaned when its app was deleted, when the app no longer
 declares that mount path, or when the app keeps its volume on other nodes now
-and this copy was left behind. `relish wtf` reports each one as a
+and this copy was left behind. Scaling a volume app down leaves copies behind
+this way: from three replicas to one, the two nodes it no longer runs on keep
+their copies, and they show as orphaned. Nothing removes them by itself, since
+scaling up again may use one. `relish wtf` reports each one as a
 `volume-orphaned` warning, with its node and size. A volume is `stopped` when
 its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
 says nothing, but you may remove it, and the app then starts on an empty

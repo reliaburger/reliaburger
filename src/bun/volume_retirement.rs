@@ -64,6 +64,15 @@ pub enum VolumeOwnership {
 /// named after its app, and no other app mounts it. When in doubt (no
 /// recorded home), the answer is that the app claims it, unless it's
 /// stopped: a stopped app's volume may be removed wherever it lies.
+///
+/// A drain (#656) relies on this: a volume app it waits for stays placed on
+/// the drained node, so its copy is claimed, and one a forced drain stops
+/// reads as stopped, which only an explicit removal clears. Cordoning a node
+/// changes no placement, so it changes no answer here.
+// TODO(#657): a cold move must claim both of its copies here until it's
+// done with them: the source until the move commits and its retention
+// passes, the target until the app is placed there. The move's record in
+// the desired state is what says so.
 pub fn volume_ownership(
     apps: &[DesiredAppEvidence],
     node: &str,

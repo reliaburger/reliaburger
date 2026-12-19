@@ -217,9 +217,13 @@ maps it into the node range and prepares every read-write volume:
   `retiring` set is never provisioned over; running the removal again
   finishes it. `GET /v1/volumes` lists a node's volumes (scope-filtered);
   `relish volumes` and `relish wtf` (`volume-orphaned`) ask every node through
-  the relay and classify each copy with the same function. The removal path
-  doesn't know why a copy is unclaimed, so a cold move's source copy (#657)
-  can be cleared through it under the move's retention rule.
+  the relay and classify each copy with the same function. A scale-down
+  leaves the copies on the nodes it drops behind, and they're reported. A
+  cold move (#657) clears its source copy through the same removal once its
+  retention passes; until then, and while the target is filling, the move's
+  record has to make `volume_ownership` count both copies as claimed. A
+  drain (#656) changes no answer by itself: an app it waits for stays
+  placed, and one a forced drain stops reads as stopped.
 - **Runtime knobs** (#1122) are a second host-reaching field with the same
   double gate: `host-exec` at apply, and the node's `[runtime]` allowlist at
   admission (`WorkloadSupervisor::admit_runtime_knobs`, also run before each
