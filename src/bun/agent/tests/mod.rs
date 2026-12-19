@@ -17911,3 +17911,36 @@ async fn a_host_apps_local_backend_follows_the_instance_not_the_new_spec() {
         (std::net::Ipv4Addr::LOCALHOST, 8080)
     );
 }
+
+/// #3102: a host workload the runtime killed because its process owner
+/// died is recorded as an `orphaned-workload` event once startup adoption
+/// is done, naming the instance and the outcome, and only once.
+#[tokio::test]
+async fn adoption_records_an_event_for_each_orphan_the_runtime_stopped() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    grill.report_orphan_stop(crate::grill::OrphanStop {
+        instance: InstanceId("default__web-0".into()),
+        process_group: 4242,
+        graceful: true,
+        outcome: crate::grill::OrphanOutcome::Killed {
+            cgroup: "/sys/fs/cgroup/reliaburger/default/web/0".into(),
+        },
+    });
+
+    agent.adopt_recorded_instances().await.unwrap();
+    // A later turn finds nothing new to record.
+    agent.record_orphan_stops().await;
+
+    let recorded = events.read().await.recent(100, None, None);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    let event = &recorded[0];
+    assert_eq!(event.kind, crate::bun::events::EventKind::OrphanedWorkload);
+    assert_eq!(event.severity, crate::bun::events::EventSeverity::Warning);
+    assert_eq!(event.app.as_deref(), Some("web"));
+    assert_eq!(event.details["instance"], "default__web-0");
+    assert_eq!(event.details["outcome"], "killed");
+}

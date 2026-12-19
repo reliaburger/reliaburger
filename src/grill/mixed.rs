@@ -781,6 +781,11 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
             self.container.rootless_network_record(id).await
         }
     }
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        let mut stops = self.host.take_orphan_stops();
+        stops.extend(self.container.take_orphan_stops());
+        stops
+    }
     async fn container_ip(&self, id: &InstanceId) -> Option<std::net::Ipv4Addr> {
         if self.selected(id).await.ok()?.runtime == RuntimeKind::Process {
             None

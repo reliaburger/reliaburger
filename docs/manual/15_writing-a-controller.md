@@ -315,7 +315,7 @@ dead instances.
 |-------|-------|
 | `sequence` | Increases per node; a restarted node starts again |
 | `timestamp` | Unix seconds |
-| `kind` | `deploy`, `restart`, `health`, `stop`, `job-completed`, `job-failed`, `job-skipped`, `job-cancelled`, `job-unknown`, `alert`, `fault`, `token`, `secret`, `identity`, `operation`, `refusal` or `placement` |
+| `kind` | `deploy`, `restart`, `health`, `stop`, `job-completed`, `job-failed`, `job-skipped`, `job-cancelled`, `job-unknown`, `alert`, `fault`, `token`, `secret`, `identity`, `operation`, `refusal`, `placement`, `autoscale`, `cordon` or `orphaned-workload` |
 | `severity` | `info`, `warning` or `critical` |
 | `app`, `namespace`, `node` | What it's about, or `null` |
 | `action`, `principal`, `details` | Present on audited actions: what was done, by which credential, and its facts |

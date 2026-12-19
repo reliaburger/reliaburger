@@ -465,6 +465,40 @@ pub struct RuntimeExecution {
     pub generation: RuntimeGeneration,
 }
 
+/// What Bun did with a host workload whose process owner had died (#3102).
+///
+/// The process runtime reports each one once, through
+/// [`Grill::take_orphan_stops`], so the agent can record it as a cluster
+/// event; the node's journal only ever had a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanStop {
+    /// The launch whose owner died.
+    pub instance: InstanceId,
+    /// The workload's process group, as the dead owner recorded it.
+    pub process_group: u32,
+    /// Whether the workload got its stop signal first, or was killed at once.
+    pub graceful: bool,
+    /// What came of it.
+    pub outcome: OrphanOutcome,
+}
+
+/// How stopping an orphaned host workload ended (#3102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanOutcome {
+    /// Its cgroup emptied and was removed, so the launch retired and the
+    /// instance can start again.
+    Killed {
+        /// The workload cgroup it was stopped through.
+        cgroup: std::path::PathBuf,
+    },
+    /// Bun couldn't stop it, so the workload may still run and the launch
+    /// stays unretired.
+    Refused {
+        /// Why, in words an operator can act on.
+        reason: String,
+    },
+}
+
 /// A durable runtime launch, written before user code can execute.
 #[derive(Debug, Clone)]
 pub struct RuntimeLaunch {
@@ -782,6 +816,14 @@ pub trait Grill: Send + Sync {
         instance: &InstanceId,
     ) -> impl std::future::Future<Output = Result<Vec<u32>, GrillError>> + Send {
         async move { Ok(self.pid(instance).await?.into_iter().collect()) }
+    }
+
+    /// Take what this runtime did, since the last call, with workloads
+    /// whose process owner had died (#3102). Each is reported once, and a
+    /// refusal only once per workload however often it's asked again.
+    /// Runtimes without process owners have nothing to report.
+    fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        Vec::new()
     }
 
     /// Get the runtime-assigned IP of a running instance's container, if any.
@@ -1315,6 +1357,18 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.workload_pids(instance).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.workload_pids(instance).await,
+        }
+    }
+
+    fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        match self {
+            AnyGrill::Process(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.take_orphan_stops(),
         }
     }
 

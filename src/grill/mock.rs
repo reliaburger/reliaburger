@@ -161,6 +161,9 @@ pub struct MockGrill {
     /// read of its exit code.
     park_forgets: Arc<AtomicBool>,
     parked_forgets: Arc<Mutex<Vec<(InstanceId, super::RuntimeGeneration)>>>,
+    /// What `take_orphan_stops` hands over next, as the process runtime's
+    /// state reads leave it (#3102).
+    orphan_stops: Arc<Mutex<Vec<super::OrphanStop>>>,
 }
 
 impl Default for MockGrill {
@@ -238,6 +241,7 @@ impl Default for MockGrill {
             last_generation: Arc::default(),
             park_forgets: Arc::default(),
             parked_forgets: Arc::default(),
+            orphan_stops: Arc::default(),
         }
     }
 }
@@ -776,6 +780,11 @@ impl MockGrill {
 }
 
 impl MockGrill {
+    /// Report `stop` at the next `take_orphan_stops`, as the process runtime
+    /// does after a state read kills a dead owner's workload (#3102).
+    pub fn report_orphan_stop(&self, stop: super::OrphanStop) {
+        self.orphan_stops.lock().unwrap().push(stop);
+    }
     /// Pause address release while a test inspects durable permission.
     pub fn block_network_releases(&self) {
         self.block_network_release.store(true, Ordering::SeqCst);
@@ -796,6 +805,9 @@ impl MockGrill {
 }
 
 impl super::Grill for MockGrill {
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        std::mem::take(&mut *self.orphan_stops.lock().unwrap())
+    }
     async fn forget_retired(&self, instance: &InstanceId) -> Result<(), GrillError> {
         self.calls
             .lock()

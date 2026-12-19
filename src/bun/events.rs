@@ -122,6 +122,9 @@ pub enum EventKind {
     Autoscale,
     /// A node was cordoned for a reason, or a reason was cleared (#2106).
     Cordon,
+    /// A host workload's process owner died while the workload ran, and
+    /// Bun killed the workload through its cgroup, or couldn't (#3102).
+    OrphanedWorkload,
 }
 
 /// Importance of an event.
