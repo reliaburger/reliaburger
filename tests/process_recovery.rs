@@ -2219,8 +2219,19 @@ async fn retirement_and_startup_remove_what_a_crash_left_behind() {
         .unwrap()
         .set_modified(long_ago)
         .unwrap();
+    // A sweep skips a launch whose owner lock is held, and the owner
+    // publishes Retired a moment before its process exits and lets the
+    // lock go. After a power cut no owner is left, so sweep again until
+    // this one has gone, as a later startup would.
     let recovered = runtime(directory.path());
-    recovered.remove_owner_leftovers().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        recovered.remove_owner_leftovers().await.unwrap();
+        if owner_leftovers(&owner).is_empty() || std::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(owner_leftovers(&owner), Vec::<String>::new());
     assert!(!staging.exists());
     assert_eq!(recovered.state(&id).await.unwrap(), ContainerState::Stopped);
