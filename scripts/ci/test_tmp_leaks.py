@@ -90,6 +90,22 @@ class TmpLeaksTests(unittest.TestCase):
         self.assertTrue((kept[0] / "evidence").is_dir())
         self.assertIn(str(kept[0].name), result.stderr)
 
+    def test_the_private_directory_can_live_under_another_parent_and_be_named_in_a_file(self):
+        # make test puts it under /tmp, short so an owner's socket path
+        # fits, and leftover_processes.py reads its name from a file (#3017).
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        named = self.parent / "test-run-tmpdir"
+        result = self.shell('echo "$TMPDIR"; echo "$RELIABURGER_SHARED_TMPDIR"',
+                            extra=("--parent", other.name, "--root-file", str(named)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private, shared = result.stdout.splitlines()
+        self.assertEqual(Path(private).parent.resolve(), Path(other.name).resolve())
+        self.assertEqual(named.read_text().strip(), private)
+        # Shared things stay in the caller's own directory.
+        self.assertEqual(Path(shared).resolve(), self.parent.resolve())
+        self.assertEqual(list(Path(other.name).iterdir()), [])
+
     def test_a_missing_command_is_a_usage_error(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
@@ -102,10 +118,11 @@ class TmpLeaksTests(unittest.TestCase):
         for target in ("test", "test-doc", "test-ci-scripts"):
             recipe = re.search(rf"^{re.escape(target)}:.*\n((?:\t.*\n)+)", makefile, re.M)
             self.assertIsNotNone(recipe, target)
-            for line in recipe.group(1).splitlines():
-                if "warm_executables" in line or "require_python" in line or "filter_names" in line:
-                    continue
-                self.assertIn("$(TMP_GUARD)", line, f"{target}: {line}")
+            runs = [line for line in recipe.group(1).splitlines()
+                    if any(word in line for word in ("$(NEXTEST)", "$(CARGO) test --doc", "unittest"))]
+            self.assertTrue(runs, target)
+            for line in runs:
+                self.assertIn("$(TMP_GUARD", line, f"{target}: {line}")
 
 
 if __name__ == "__main__":

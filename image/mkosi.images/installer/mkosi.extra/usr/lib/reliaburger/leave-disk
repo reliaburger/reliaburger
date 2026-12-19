@@ -1,0 +1,38 @@
+#!/bin/bash
+# Leave a disk alone, and get the machine out of the installer.
+#
+#   leave-disk <disk>
+#
+# The installer runs this when it won't write <disk>: relish netboot's
+# operator said no, nobody answered, or reliaburger.wipe=1 met a node's data
+# (holds-node). A netboot run can reach a live node by mistake, and switching
+# that node off is an outage nobody asked for (#3023), so:
+#
+#   - a disk that holds Reliaburger OS (a GPT partition named
+#     reliaburger-data, as the installer checks) boots: its boot entry goes
+#     first and BootNext points at it, the same way the installer boots an
+#     installed disk it wasn't asked to reinstall, then the machine reboots;
+#   - anything else, or a disk it can't read or make a boot entry for,
+#     powers the machine off after 60 s, time to read the screen. Rebooting
+#     without a boot entry would only network-boot the installer again.
+set -uo pipefail
+
+disk=${1:?usage: leave-disk <disk>}
+libexec=${BASH_SOURCE[0]%/*}
+
+# The console is the last console= on the command line, the serial port, and
+# a Wyse 3040 has none, so each line goes to the screen as well.
+screen=${RELIABURGER_SCREEN:-/dev/tty1}
+say() { echo "reliaburger-install: $*"; echo "reliaburger-install: $*" 2>/dev/null >>"$screen" || true; }
+
+if labels=$(lsblk -nlo PARTLABEL "$disk") && grep -qx reliaburger-data <<<"$labels"; then
+    if entry=$("$libexec/boot-entry" "$disk") && efibootmgr -q -n "$entry"; then
+        say "$disk is untouched, and it holds Reliaburger OS; booting it (boot entry $entry, now first)"
+        systemctl reboot
+        exit 0
+    fi
+    say "$disk is untouched, and it holds Reliaburger OS, but no boot entry could be made for it"
+fi
+say "$disk is untouched; powering off in 60 s"
+sleep 60
+systemctl poweroff

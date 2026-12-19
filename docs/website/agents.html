@@ -442,7 +442,10 @@ expire first. <code>context</code> shows only ten of them:</p>
 inside <code>untrusted</code>. <code>active</code> counts them all, even when the budget cuts the
 list. <code>complete</code> is <code>false</code> when a node didn't answer, and a warning names
 it. A token scoped to a namespace sees only that namespace's faults and
-never a node fault, so it can check that a game day left nothing behind.
+never a node fault, so it can check that a game day left nothing behind. A
+token with a <code>[permission]</code> block sees only the faults the block grants
+<code>fault</code> on, the ones it could clear, here and on <code>relish status</code>'s faults
+line alike.
 <code>--namespace</code> narrows the list to one namespace, and <code>--node</code> to the faults
 held on a node or aimed at it; neither is a permission. Each fault's
 <code>injected_by</code> names the token that injected it.</p>

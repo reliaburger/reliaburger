@@ -58,8 +58,27 @@ build: ## Compile all crates (debug)
 release: ## Compile all crates (optimised release)
 	$(CARGO) build --release
 
-test: warm-executables ## Run the portable suite with nextest (ignored suites are separate)
-	$(TMP_GUARD) $(NEXTEST)
+# A process a test started that outlives the run, such as a detached process
+# owner whose test was killed before its fixture's `Drop`, holds ports, files
+# and CPU for days (#3017). Nextest's leak check sees only a test's own
+# stdout and stderr. The suite runs under the leak guard (TMP_GUARD above)
+# with a TMPDIR of its own in /tmp, which every test's temporary directory,
+# and so every Bun config, data directory and owner it starts, sits under;
+# it's short, so an owner's socket path stays within the platform's limit.
+# After the suite, leftover_processes.py names and stops any process from
+# this target directory that started during the run and names that TMPDIR,
+# and fails the target if there was one. Any other process from this target
+# directory (a hand-started `target/debug/bun`, a `make test-cluster` beside
+# the run) is only reported. The guard writes the directory's path to a
+# file, since each recipe line runs in a shell of its own; the guard has
+# removed the directory by the time the check runs, and failed the run if a
+# test left anything in it (#3039).
+LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-tmpdir"
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py --parent /tmp --root-file "$(TARGET_DIR)/test-run-tmpdir" --
+test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that it left no temporary files and no test process outlived it
+	date +%s > "$(TARGET_DIR)/test-run-started"
+	$(TMP_GUARD_RUN) $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 # `cargo test --no-run` builds the binaries exactly as the suite does. A plain
 # `cargo build --bins` leaves out the dev-dependencies' features, so nextest

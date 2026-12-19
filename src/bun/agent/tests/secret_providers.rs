@@ -364,6 +364,10 @@ async fn an_encrypted_secret_that_looks_like_a_reference_reaches_the_workload_un
     super::super::launch::create_with_secrets(
         &grill,
         &providers,
+        &crate::firewall::published::PublishedPorts::new(
+            crate::grill::port::PortAllocator::new(30000, 31000),
+            Default::default(),
+        ),
         super::super::launch::LaunchTarget {
             instance_id: &instance,
             app_name: "api",

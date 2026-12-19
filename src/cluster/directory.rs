@@ -316,7 +316,11 @@ pub(crate) fn directory_write_waits_for_metrics_read(
         directory_tx.send_replace(NodeDirectory::default());
         let _ = done_tx.send(());
     });
-    let waited = done_rx.recv_timeout(Duration::from_millis(500)).is_err();
+    // A write that waits on the held borrow never finishes until the borrow
+    // is dropped, so a generous bound costs a regression time, not a
+    // verdict. 500 ms read a busy host's slow thread start as a deadlock
+    // (#2955).
+    let waited = done_rx.recv_timeout(Duration::from_secs(10)).is_err();
     drop(held);
     metrics_writer.join().unwrap();
     reader.join().unwrap();

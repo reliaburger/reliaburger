@@ -160,7 +160,8 @@ async fn an_upgrade_execs_only_after_its_answer_is_delivered() {
         started.elapsed()
     );
     delivered.cancel();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // A hang guard: the failure is an exec that never follows (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while marker_phase(&data).is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

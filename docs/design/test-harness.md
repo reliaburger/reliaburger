@@ -616,3 +616,37 @@ shared by `oci_crash`, `kubernetes_demo` and `autoscale_memory`:
 `setsid -f` (its own group, outside the test's tree) holds a file under the root. Next to it
 runs an owner that leads its own group. Teardown must kill the owner and its child and leave
 the sleeper running.
+
+That teardown was Linux-only, and the portable fixtures had none, so on a developer's Mac
+a failed or killed test could leave Bun's owners running for good (#3017). In December 2026
+three orphans with parent PID 1, and two test apps they'd started, were still running up to
+two days after their runs. An owner outlives Bun on purpose, so a restarted Bun can adopt
+its workload, and it leads a process group of its own, as does its workload. Neither a
+`Drop` that killed only Bun nor nextest's kill of the test's process group reaches them,
+and nextest's leak check only watches a test's own stdout and stderr. Three things close
+the gap:
+
+- `root_processes::stop_named(root, patience)` works on macOS too (it reads `ps` where
+  Linux has `/proc`). It sends SIGTERM to every process whose command line names the root,
+  because an owner's SIGTERM is its cancellation: it kills its workload's group and
+  retires. Only what is still there after `patience` gets SIGKILL, together with each
+  owner's workload group, noted while the owner was still its parent. A SIGKILL of the
+  owner alone would leave the workload running.
+- `BunProcess`'s `Drop` calls it on the config's `[storage] data` once Bun is gone, so a
+  test that killed Bun, or a Bun that crashed, leaves nothing behind.
+  `bun_teardown::dropping_a_killed_bun_stops_the_owners_and_apps_it_left` holds it to
+  that. The suites that run owners in the test process (`stop_hooks`, `paused_workloads`,
+  `exec_attach`, `owned_commands`, `process_owner`) take their directory from
+  `root_processes::tempdir()`, an `OwnedTempDir` that does the same when it is dropped.
+- A `Drop` can't help a test that is killed, as nextest kills one that runs past its
+  `slow-timeout`. So `make test` ends with
+  [`scripts/ci/leftover_processes.py`](../../scripts/ci/leftover_processes.py): any
+  process still running a binary from the run's target directory that started during the
+  run, and whose command line names the run's own `TMPDIR` (which `make test` sets to a
+  fresh `/tmp/rbt.XXXXXX`), is named, stopped and fails the target. A process from the same
+  target directory that doesn't name it, a hand-started `target/debug/bun` or a concurrent
+  `make test-cluster` in the same checkout, is only reported. Descent from nextest would
+  prove a process the run's too, but by the time the check runs nextest has exited and a
+  leftover's parent is PID 1. A workload that isn't one of our
+  binaries, a `/bin/sh` loop say, isn't attributed, but its owner is, and stopping the
+  owner stops it.

@@ -111,12 +111,7 @@ async fn single_node_leader() -> (Arc<CouncilNode>, MemLogStore) {
     );
     node.initialize(members).await.unwrap();
     let node = Arc::new(node);
-    for _ in 0..80 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     (node, log)
 }
 
@@ -387,7 +382,7 @@ async fn an_empty_leader_snapshot_still_reconciles_old_worker_files() {
     })
     .await;
     let orphan = harness.data.join("task-arrays/999");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while orphan.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -669,7 +664,10 @@ async fn host_runs_under_mount_isolation_are_refused_with_the_reason() {
             .contains("mount_isolation"),
         "{answer}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The 422 is the verdict; the bound only catches a submit that hangs
+    // before refusing, since one HTTP round trip can take seconds on a busy
+    // host (#2955).
+    assert!(started.elapsed() < Duration::from_secs(30));
 
     // With a council other nodes might run it, so the run is admitted and
     // the leader fails it once every node has refused it.
@@ -761,7 +759,9 @@ impl GossipPair {
     }
 
     /// Whether the leader has heard the peer advertising `peer`, and lists
-    /// itself and the peer as members.
+    /// itself and the peer as members, the peer as alive. A probe slower
+    /// than the 50 ms timeout makes it suspect for a while on a busy host,
+    /// and only alive members are published (#2955).
     fn heard(&self, peer: &JobCapabilities) -> bool {
         let node = reliaburger::meat::NodeId::new(PEER);
         let directory = self.directory.borrow();
@@ -769,17 +769,16 @@ impl GossipPair {
             && directory
                 .jobs
                 .contains_key(&reliaburger::meat::NodeId::new(NODE))
-            && self
-                .membership
-                .borrow()
-                .iter()
-                .any(|member| member.node_id == node)
+            && self.membership.borrow().iter().any(|member| {
+                member.node_id == node
+                    && member.state == reliaburger::mustard::state::NodeState::Alive
+            })
     }
 
     /// Wait until the leader's directory has learned the peer advertising
     /// `peer`, then publish the live members to `members` as `bun` does.
     async fn publish_once_peer_advertises(&self, peer: JobCapabilities, members: &Members) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !self.heard(&peer) {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -834,7 +833,9 @@ async fn a_cluster_refuses_a_run_no_live_node_can_take_at_submission() {
         1,
         "both nodes give one reason, quoted once: {error}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The 422 is the verdict; the bound only catches a submit that hangs
+    // before refusing (#2955).
+    assert!(started.elapsed() < Duration::from_secs(30));
     let response = harness
         .http
         .post(format!("{}/v1/jobs/runs", harness.base_url))
@@ -1258,9 +1259,8 @@ async fn an_idle_leader_with_no_schedules_writes_no_raft_entries() {
     let harness = Harness::start_with_cron_clock(Options::processes(true), clock.clone()).await;
     let council = harness.council.as_ref().unwrap();
     let log = harness.council_log.clone().unwrap();
-    // A few leader ticks (50 ms each) to settle whatever startup writes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = raft_writes::last_index(&log).await;
+    // Ten quiet leader ticks (50 ms each) settle whatever startup writes.
+    let before = raft_writes::settled_last_index(&log, Duration::from_millis(500)).await;
 
     for minute in 1..=5 {
         clock.set(start + minute * 60);
@@ -1378,9 +1378,9 @@ async fn a_schedule_added_after_an_idle_spell_never_fires_an_observed_minute() {
         .unwrap();
     assert_eq!(response.status(), 202);
 
-    // Idle minutes go by without a Raft write.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = raft_writes::last_index(&log).await;
+    // Idle minutes go by without a Raft write, once the stop's own writes
+    // and the run's have landed.
+    let before = raft_writes::settled_last_index(&log, Duration::from_millis(500)).await;
     for minute in 11..=15 {
         clock.set(start + minute * 60);
         tokio::time::sleep(Duration::from_millis(200)).await;

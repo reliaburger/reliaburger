@@ -1847,8 +1847,10 @@ mod tests {
         // or a second pull of it would.
         let lock = store.generation_lock(&generation).await;
         let _busy = lock.lock().await;
+        // The lock is held for good, so an unpack that waited for it never
+        // returns: the bound only catches that hang (#2955).
         let again = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             store.unpack_to(vec![layer], tag_root),
         )
         .await;
@@ -4259,8 +4261,11 @@ mod tests {
         .await;
         let tmp = tempfile::tempdir().unwrap();
         let store = ImageStore::new(tmp.path().to_path_buf());
+        // A hang guard over four attempts and their real 1 + 2 + 4 s
+        // backoff; the attempt count is the verdict. 15 s left a busy host
+        // under 2x of the backoff alone (#2955).
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(50),
             store.pull_and_unpack(&fixture.reference),
         )
         .await
@@ -4790,10 +4795,13 @@ mod tests {
                 tokio::spawn(async move { store.pull_and_unpack(&reference).await })
             })
             .collect();
+        // A hang guard: a pull that asked the registry fails on its 429s,
+        // and the request count below says so, whatever the host's load
+        // did to 32 local verifications (#2955).
         for pull in burst {
-            let pulled = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+            let pulled = tokio::time::timeout(std::time::Duration::from_secs(30), pull)
                 .await
-                .expect("a warm pull waited on the rate-limited registry")
+                .expect("a warm pull hung")
                 .unwrap()
                 .unwrap();
             assert!(pulled.rootfs.join("bin/sh").exists());

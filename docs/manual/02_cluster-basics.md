@@ -254,6 +254,10 @@ relish dev shell reliaburger-default-1
 relish dev destroy
 ```
 
+Each node's `bun` writes its log to `/var/log/bun.log` inside the VM. If the
+command that starts a node's agent hasn't returned within a minute, `relish
+dev create` (or `relish dev start`) stops with an error that names the node.
+
 ## Run a cluster on your own Linux servers
 
 Already have Linux VMs or bare-metal servers? You can run Reliaburger on them

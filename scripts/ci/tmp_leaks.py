@@ -1,6 +1,6 @@
 """Run a test suite under its own $TMPDIR and fail if the suite leaves anything there (#3039).
 
-Usage: tmp_leaks.py [--keep] -- COMMAND [ARGS...]
+Usage: tmp_leaks.py [--keep] [--parent DIR] [--root-file FILE] -- COMMAND [ARGS...]
 
 The suite gets a fresh directory inside the caller's $TMPDIR as its TMPDIR
 (and TMP and TEMP). When the command exits, anything still in that directory
@@ -8,7 +8,8 @@ is a leak: a temporary directory a test kept, a data directory under
 `std::env::temp_dir()` that nothing removes, a script's `mkdtemp()` with no
 cleanup. The guard lists the leftovers grouped by name, then removes the
 directory anyway, so a failed run doesn't leak either. `--keep` leaves it in
-place for a look.
+place for a look. `--parent` makes the directory somewhere other than the
+caller's $TMPDIR, and `--root-file` writes its path to a file.
 
 What a test must share with other runs, such as the test port leases, goes
 in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to the caller's own
@@ -77,9 +78,18 @@ def remove(root):
 
 
 def main(argv):
-    keep = False
-    if argv[:1] == ["--keep"]:
-        keep, argv = True, argv[1:]
+    keep, parent, root_file = False, None, None
+    while argv and argv[0] != "--":
+        if argv[0] == "--keep":
+            keep, argv = True, argv[1:]
+        elif argv[0] in ("--parent", "--root-file") and len(argv) > 1:
+            if argv[0] == "--parent":
+                parent = argv[1]
+            else:
+                root_file = argv[1]
+            argv = argv[2:]
+        else:
+            break
     if argv[:1] != ["--"] or len(argv) < 2:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
@@ -87,7 +97,13 @@ def main(argv):
 
     # A short name: tests put Unix sockets under $TMPDIR, which macOS caps
     # at 104 bytes, and absolute temporary paths in 100-byte tar headers.
-    root = tempfile.mkdtemp(prefix="rb-")
+    # `--parent /tmp` shortens it further.
+    root = tempfile.mkdtemp(prefix="rb-", dir=parent)
+    if root_file is not None:
+        # For leftover_processes.py, which names a process by the private
+        # directory on its command line (#3017).
+        with open(root_file, "w") as named:
+            named.write(root + "\n")
     # What must outlive a run or be seen by every run at once (the test port
     # leases, the shared fixture scripts) goes in the caller's directory,
     # named here. A nested guard keeps the outermost one's.

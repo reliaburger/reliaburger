@@ -5874,9 +5874,29 @@ applications that already have enough timestamped restart events to be
 crashloop candidates. It caps the number of candidates and lines, and accepts
 stderr or structured error levels rather than matching an alarming word in a
 perfectly ordinary sentence. The restart and terminal deploy stores remain
-bounded and process-local. Even an empty response therefore arrives as
-`Degraded`, because restarting Bun can erase relevant history. Honest, if a
-little annoying. That's better than green.
+bounded and process-local, because restarting Bun can erase relevant history.
+A clean collection therefore arrives as `AvailableWithCaveat`: the checks
+still judge it, and the caveat says what the stores can't promise.
+
+Bounded has a second edge. Relish asks each node for its newest 1,024 events,
+which is all the ring holds, and a full answer means older events have gone.
+At first `wtf` treated any full answer as possibly incomplete, so `restarts`
+went unknown, and `crashloops` with it. On a node running one job a minute
+that took about a day (#3004). But the crash-loop check only counts restarts
+from the last 15 minutes. If the oldest event a full ring returns is older
+than that, every event inside the window came back, and nothing the check
+counts is missing. Only a ring that filled up inside the window may have
+dropped a restart that matters, and only that one still makes `restarts`
+unknown, keeping the restarts it did see. An oldest event exactly at the
+window's start counts as inside: timestamps are whole seconds, so dropped
+events could share that second.
+
+We could have asked Bun for restart events only, or for events since the
+window's start. `/v1/events` filters by app and severity, not by kind or
+time, so that would have meant a new query on the agent, and a second request
+per node, since the same list also feeds the replica check's "gave up on this
+instance" decisions. The answer we already get says whether it reaches far
+enough.
 
 Finally, the shell contract is small enough to remember. `relish wtf` returns
 0 only when every selected source was observed and healthy, 1 for a critical
@@ -11238,6 +11258,166 @@ both instances are `Stopping` at once, which serial stops never are.
 And where everything the test waits on is a tokio timer, it runs on a
 paused clock, so "the status read took no time" means exactly that.
 
+The sweep's second tier (#2955) was the same bets at better odds, and
+mostly the same three routes. Every loop-harness scenario that asks "was
+status answered within the 1 s budget, and did no turn take longer?"
+now starts a `HostLateness` probe with the agent and adds its worst
+overrun to the budget. The slow work in those scenarios lasts 2.5 s, so
+on a quiet host the verdict is the 1 s it always was. Where a count says
+what the clock was standing in for, the test counts instead. A snapshot
+request has to jump a queue of twenty slow statuses: it now counts how
+many were answered while it waited, not how long it took. An abandoned
+snapshot request mustn't be built: the mock runtime now counts inventory
+reads, and one is allowed. A restart tick mustn't wait for a kill: the
+mock holds every kill until the tick is over, so a tick that waits never
+ends. And a test that read the wall clock for a minute's window, the
+autoscaler's, now takes a fixed instant. Run at the wrong moment, the
+minute turned between writing the sample and reading the window.
+
+Its neighbour in Mayo had the same flaw and a stranger one.
+`MayoStore::query_avg` read the clock itself, and its design doc said the
+autoscaler used it. Nothing did: the autoscaler reads the rollup store.
+So the function went, and the one thing its test checked that the real
+path's tests didn't, that a minute before the window stays out, moved to
+the autoscaler's test. A test of code nobody calls only proves that code
+works.
+
+The second batch, the grill, the cluster code and everything else,
+leaned on counting even harder. A reconciler test that waited "three
+cycles" waited six seconds, and a busy host's cycles are longer than
+two. The stand-in leader now counts its placement polls, one per cycle,
+so the test waits out cycles, however long they take. A refused-client
+test counts the clients its turn served: each takes at least 100 ms, so
+no more than three fit in a 250 ms budget, and a loaded host only makes
+that fewer. A registry test that wanted "refused before hashing" used to
+read that off a 100 ms deadline; the token code now counts the hashes on
+its thread, and the test asserts there were none. A slow close mustn't
+hold the runtime: the test checks that a 20 ms timer fired while the
+5 s close was still going, not how late it was. And a fake blob store
+that stalled for 1.5 s, racing a 0.3 s stall detector, now stays silent
+until the test lets it go.
+
+One budget doesn't use the wall clock at all.
+`a_large_consumer_view_change_takes_each_turn_well_within_the_budget`
+counts the CPU a turn uses (#1140), which a busy host can't inflate.
+Line coverage can: it adds a counter to every branch. A build
+instrumented with `cargo llvm-cov` runs its tests with
+`LLVM_PROFILE_FILE` set, so in that build the budget is the whole
+second instead of half of it. The worst turn ever measured used
+116 ms, and the mutant that adds 2 s of CPU still fails.
+
+The third batch, the API's tests, found that a fixed sleep is often a
+signal nobody wired up. Six tests check that a settled leader serves a
+request after its followers miss one heartbeat round. They used to heal
+the partition after 300 ms and hope that landed inside the request's 3 s
+budget, and after its first round. On a quiet host it usually landed
+before that round, so the test passed without ever missing one. Now the
+council node counts, under `#[cfg(test)]`, each time a request waits on
+the quorum: a round `confirm_leadership` has to retry, or a write handed
+to Raft. The test heals once that count moves. The first version counted
+only retried rounds, and the CA finalise route, which just writes,
+never moved it: the stress run hung there at once. A revoked token's event stream
+works the same way: the test reads until the stream's own warning frame,
+then records the event that mustn't arrive, instead of sleeping three
+re-check intervals. A host-path check that stalled for 300 ms, racing a
+20 ms timeout, now waits at a gate the test opens; the gate opens on drop
+too, so a failing test can't leave a blocking thread stuck. A token that
+lived 2 s is made after the three-node council is elected, not before.
+And two wall-clock budgets went. Assembling a 1,000-app summary had to
+take under 250 ms of CPU, which measures the build and the host, not the
+code; `make test-hollow` already holds a real summary to its 1 s budget.
+A refused peer had to cost under a second, but the peer timeout is
+700 ms, so that bound couldn't tell a refusal from a stall anyway.
+
+The summary's peer timeout had no test of its own, and the one test near
+it used a peer that refused at once, which never needs a timeout. The new
+peer accepts the connection and then says nothing. The cluster client has
+no overall request timeout, so `SUMMARY_PEER_TIMEOUT` is all that stops
+the summary waiting on it. With the timeout set to an hour, the test hits
+its 30 s hang guard; with it in place, the summary comes back partial,
+naming the peer, in under a second.
+
+The third tier was lower risk: about ninety entries whose bounds were
+already five to fifty times the work. For each, the first question was
+whether a busy host could fail it at all. A health probe loop on a
+listener bound before the server starts can't: connections queue in the
+backlog. Nor can a check that something does *not* happen within a short
+window, since a slow host only makes that easier. The rest were the
+familiar shapes. Where the failure is "never", a deploy held until the test
+releases it or a council that never elects, the bound became a hang guard
+of 10 to 60 s. Eight copies of a single-voter "wait for leader" loop fell
+through silently after two seconds and let a later write fail for no
+visible reason; they now share `wait_until_leading`, which panics with a
+clear message after a minute. Where the bound tells two outcomes apart,
+we moved the thing it's compared with rather than the bound. A stop must
+take the app's grace, not the default, so the default went from 30 s to
+120 s and the bound to 60. A future CA window that opened 30 s out now
+opens a day out. A relayed leader hint a second short of its 60 s expiry
+now has thirty seconds to spare. And a 600 ms stalled read that a timer
+had to beat by half became a 3 s read that the timer only has to beat.
+
+The second half of the tier went the same way, with a few new twists.
+Twenty-odd copies of "wait for the council to elect" now share one
+`ELECTION_HANG_GUARD`, and the single-voter ones call
+`council::wait_until_leading`, the unit-test twin of the suite's helper.
+Two tests had a timer standing in for an event. One healed a network
+partition 300 ms after it started, hoping the lease write landed inside
+that window; it now heals when the leader has the lease. The other swept
+a drain thirty times, 10 ms apart, and called it stuck if nothing
+finished, when the stuck drain only finishes at its 600 ms deadline. The
+deadline is now 3 s and the sweep runs until a second before it. The disk
+wipe's guard, which ignores a "y" typed within 300 ms of the question,
+now runs on paused time: the operator's clock only moves when nothing is
+runnable, so a busy host can't make an early answer look late. A reusable
+executor's cold start, cancelled while it waited for its helper to
+connect, had to end within 5 s. A start that ignored the cancellation
+waits out the 10 s accept timeout, and a timer never fires early, so the
+accept timeout itself is now the bound. And a
+Python test that read the wall clock twice now fixes the checker's
+clock with `unittest.mock`, so it can assert the exact `--since` it
+expects.
+
+Three more turned up outside the list. A leader without a quorum must
+answer 503 rather than forward to itself, and the test proved it for
+fourteen routes, each waiting out the 3 s `LEADER_CONFIRMATION`: 47 s,
+against nextest's 60 s kill. The council node now takes a test-only cap
+on that wait, the way the task-array service takes its write timeout,
+and at 300 ms the same fourteen 503s take under three seconds. Pickle's
+paced-peer tests sent a chunk every 50 ms against a 250 ms idle limit,
+so a 200 ms stall failed them. Now the gaps are 20 ms against limits of
+a second or more, and each test switches off the limit it isn't about:
+the idle tests get the production floor's 30 s grace, and the floor test
+a 30 s idle limit. Counting the idle limit from the request instead of
+the last chunk still fails the steady-peer test, and switching the floor
+off still fails the trickle test. The last one proved nothing at all. A
+cheap request had to answer within 5 s while a 16 MiB blob hashed, on
+two workers, so the second worker would have answered even with the
+hash on the first. The test now runs on a current-thread runtime, and
+under `#[cfg(test)]` the store holds the hash until the test lets it
+go. A hash on the async thread would hold the only thread, so the test
+could only go on once the hold gave up by itself, and it checks for
+that. We moved the hash onto the async thread to be sure, and the test
+failed.
+
+The gated suites, which only `make test-linux`, `make test-cluster` and
+their neighbours run, came last. Some of their bets were on who gets
+there first. A DNS test slept 100 ms "to let the responder bind"; now it
+binds the socket before it spawns the task that serves it. A status read
+mustn't queue behind four slow state reads, and the test timed it
+against 250 ms; now it checks that one of the four is still running when
+the answer comes, which a read that queued could never see. Others bet
+on the host. A spinning container had to read as more than half a core,
+but on a crowded host a spinner gets only its share, so the test now
+reads the cgroup's `usage_usec` around the collector's window and asks
+that the collector saw at least half of what the kernel counted. Where a
+bound has to stay tight, the `HostLateness` probe moved into
+`tests/support/`, and the bound grows by however late the host ran a
+thread. And some bet on production timing. A database controller fails
+over after seven missed checks, fourteen seconds, which a slow host can
+spend starting the app the first time. The test drives one controller
+through two thresholds: a patient one while an app it wrote starts, the
+real one where the failover is the point.
+
 Files aren't the only things with an inode behind them. The 0.3.6 gate
 caught an 826 ms turn whose worker sat in `close()`, under
 `ext4_evict_inode`, with the journal busy (#2924). By the time anyone
@@ -15342,3 +15522,147 @@ names the one copy. Tests that spawn `bun` or
 before their own deadline. No deadline changed, and the same thirteen tests
 passed all eight rounds we ran under the same conditions. The PR lists every
 test the audit found and what happened to each.
+
+### What a test starts, it stops
+
+In December 2026 a clean-up of a developer's laptop found three test
+processes whose parent was PID 1, and two test apps they'd started, still
+running up to two days after their test runs
+([#3017](https://github.com/reliaburger/reliaburger/issues/3017)). One of
+them ignored SIGTERM and took `kill -9`. Nobody had written down their
+command lines, so we had to work out which tests could leave them.
+
+The answer starts with a design decision from Chapter 1. Every process
+workload runs under a `bun __process-owner`, which Bun double-forks so that
+init becomes its parent. The owner outlives Bun on purpose: a Bun that
+crashes or upgrades comes back and adopts the workload instead of
+restarting it. Only Bun's own shutdown, on SIGTERM, tells the owners to
+stop. So a test that kills Bun with SIGKILL, or a Bun that crashes, leaves
+owners and workloads that nothing will ever stop. Both lead process groups
+of their own, so they're out of reach of nextest too: when a test runs past
+its `slow-timeout`, nextest kills the test's process group, and its leak
+check only notices a child that still holds the test's stdout or stderr.
+The owners write to their own files.
+
+`BunProcess`, the fixture that runs a real Bun, had a `Drop` that sent
+SIGTERM and waited. If Bun had already exited, it returned at once, and a
+test that had killed Bun on purpose left its owners behind. A one-line
+reproduction shows it: deploy a test app, `bun.child.kill()`, drop the
+fixture, and the app is still serving. Now the `Drop` finishes with
+`root_processes::stop_named` on the config's data directory. It finds
+every process whose command line names that directory, which an owner's
+`--directory` argument does, and sends each one SIGTERM. The order matters
+here. An owner's SIGTERM handler kills its workload's whole process group
+and retires; a SIGKILL of the owner would leave the workload running with
+nobody to stop it, because it leads a group of its own. Only what is still
+there after ten seconds gets SIGKILL, together with each owner's workload
+group, which the function noted while the owner was still its parent.
+
+The tests that run owners inside the test process (stop hooks, paused
+workloads, owned commands) had the same hole: a test that failed before it
+stopped its workload left it running. They now take their directory from
+`root_processes::tempdir()`, an `OwnedTempDir`:
+
+```rust
+pub struct OwnedTempDir {
+    directory: tempfile::TempDir,
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let killed = stop_named(self.directory.path(), PATIENCE);
+        // ...
+    }
+}
+```
+
+Rust runs a struct's own `drop` first and then drops its fields, so the
+processes stop before the `TempDir` field removes the directory they were
+using. And because `Drop` runs while a failed assertion's panic unwinds, a
+failing test cleans up exactly as a passing one does.
+
+A `Drop` can't help a test that is killed, though, and that's the case
+nextest's timeout produces. So `make test` ends with
+`scripts/ci/leftover_processes.py`. It lists every process still running a
+binary from the run's cargo target directory that started after the run
+began, and gives them ten seconds to finish on their own.
+
+Which of those may it kill? The first version killed them all, and a review
+caught the problem: "from this target directory, started during the run"
+also describes a `target/debug/bun` the developer started by hand to try
+something, or a `make test-cluster` running beside the suite in the same
+checkout. Both would have taken SIGTERM, then SIGKILL, and failed `make test`
+for good measure. The check needs proof that a process is the run's. Being a
+descendant of nextest would be proof, but it can't be seen afterwards: a
+leftover's parent died with its test, and init adopted it. So `make test`
+gives the suite a temporary directory of its own, `TMPDIR=/tmp/rbt.XXXXXX`
+(short, because an owner's Unix socket lives under it and macOS caps socket
+paths at 104 bytes). Every `tempfile` a test makes lands under it, and with it
+every test Bun's config and data directory, which Bun's and its owners'
+command lines name. The check stops, and fails on, only the processes whose
+command line names that directory. Anything else it reports and leaves
+alone.
+
+The SIGTERM that was ignored has several candidates, and we couldn't tell
+which one it was. A workload that Smoker's `pause` fault stopped with
+SIGSTOP doesn't act on SIGTERM until it runs again, and only SIGKILL
+reaches it; the paused-workload tests make exactly that. Several tests run
+workloads that `trap '' TERM` on purpose, to test the kill that follows a
+grace. And Bun itself had a gap. Tokio installs its SIGTERM handler for good,
+so after the first SIGTERM every later one is swallowed. After the agent
+stopped, `main` dropped the runtime, and dropping a tokio `Runtime` waits
+for every `spawn_blocking` closure to return, however long that takes. One
+wedged closure, a read that never ends or a disk that stopped answering,
+would have kept a Bun that had said `shutdown complete` running for good.
+`main` now calls `runtime_threads::shut_down`, which uses tokio's
+`Runtime::shutdown_timeout` with ten seconds of patience and logs when it
+had to leave work behind. Unlike `drop`, which every type has,
+`shutdown_timeout` takes the runtime by value (`self`, not `&self`), so the
+compiler guarantees nothing touches the runtime after it.
+
+A bound on the teardown is also a bound on everything still running in it,
+and the review found one thing that mustn't be cut off. On a clean stop the
+council writes Raft's committed pointer, the mark `relish council recover`
+replays up to (#2437). That write ran in a task the cluster runtime spawned
+when shutdown was cancelled, and nothing waited for it: if it hadn't
+finished, it finished during the runtime's teardown, or, now, didn't. On a
+slow eMMC, where one fsync can take seconds, ten seconds isn't a promise.
+Nothing gets corrupted when the write is lost. The next recovery just
+replays one batch short, which is exactly the loss #2437 was written to
+prevent.
+
+So the spawned task's `JoinHandle` now comes back to Bun, wrapped in a
+`CouncilStop` on the `ClusterRuntime`, and `run_agent` waits for it before
+it returns, beside the rollup store's final flush:
+
+```rust
+pub struct CouncilStop(Option<tokio::task::JoinHandle<()>>);
+
+impl CouncilStop {
+    pub async fn wait(&mut self, patience: Duration) -> bool {
+        let Some(stop) = &mut self.0 else {
+            return true;
+        };
+        if tokio::time::timeout(patience, stop).await.is_err() {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+```
+
+`timeout` takes the future by value, and passing `stop`, a `&mut
+JoinHandle`, works because a mutable reference to a future is a future too.
+When the timeout wins, only the reference is dropped, and the task keeps
+running. The `Option` is there because polling a `JoinHandle` again after
+it has finished panics, so a finished one is taken out. The task itself
+shuts Raft down, which ends openraft's core and replication tasks, the
+holders of the log store's handles, and then writes the pointer through the
+store's `CommittedFlusher`. The test gives the store a slow pointer write (a
+`#[cfg(test)]` hook that sleeps two seconds before the commit), waits for
+the stop, then shuts the runtime down with 100 ms of patience, as `main`
+would, and reopens the log. Without the wait, the reopen fails because the
+slow write still holds the file; with it, the pointer names the log's last
+entry. The wait has a bound of its own, twenty seconds, so the ten-second
+teardown is left only with work that is genuinely wedged.

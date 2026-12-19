@@ -2092,12 +2092,7 @@ mod tests {
             CouncilNodeInfo::new("127.0.0.1:9001".parse().unwrap(), "node-1".to_string()),
         )]);
         node.initialize(members).await.unwrap();
-        for _ in 0..40 {
-            if node.is_leader().await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        crate::council::wait_until_leading(&node).await;
 
         let hierarchy =
             crate::sesame::ca::generate_ca_hierarchy("test-cluster", wrapping_ikm).unwrap();
@@ -2255,12 +2250,7 @@ mod tests {
             CouncilNodeInfo::new("127.0.0.1:9002".parse().unwrap(), "node-1".to_string()),
         )]);
         node.initialize(members).await.unwrap();
-        for _ in 0..40 {
-            if node.is_leader().await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        crate::council::wait_until_leading(&node).await;
         let council = Arc::new(node);
 
         let cache = tokio::sync::Mutex::new(HashMap::new());
