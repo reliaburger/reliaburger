@@ -15,9 +15,18 @@ Subcommands, each run by .github/workflows/appliance.yml:
       the channel vouches for the whole release; bun and relish verify it
       (src/os/channel.rs).
   lab-channel --key KEY.der --version V --out DIR ARCH=SUMS...
-      The same channel for a CI lab build, signed with that run's throwaway
-      key (DER PKCS#8) instead of the release key, which it never reads. It
+      The same channel for a CI lab build, signed with the run's lab key
+      (DER PKCS#8, from lab-key) instead of the release key, which it never
+      reads. It
       names the run's next version, the one the lab updates to.
+  lab-key --out DIR
+      Write the key a lab build signs with: DIR/key.der (DER PKCS#8, owner
+      only) and its public half DIR/pub.pem. It's the stable lab key from
+      RELIABURGER_LAB_OS_KEY when that's set, so every lab run signs with
+      one key and a unit from one run takes the next run's OS update
+      (#2967), else a throwaway key for this run alone. It refuses a key
+      that src/upgrade/keys.rs lists, and refuses to run where the release
+      or nightly key is in the environment.
   compatibility --answer ANSWER --version V DIR
       Write DIR/reliaburger-os_V.compatibility.json from ANSWER, what the
       image's `bun --compatibility` printed, and list it in
@@ -193,6 +202,46 @@ def prune(tags, keep):
                   key=lambda t: (version_key(tag_version(t)), t), reverse=True)
 
 
+# The stable lab key's secret (#2967), in the release key's format.
+LAB_SECRET = "RELIABURGER_LAB_OS_KEY"
+
+
+def lab_key(out, encoded, trusted):
+    """Write the lab signing key to out/key.der and its public half to out/pub.pem.
+
+    `encoded` is the lab secret's value: the stable lab key, or empty for a
+    throwaway key. A key in `trusted`, the `ed25519:` keys that released or
+    nightly binaries trust, is refused before anything is written. Returns
+    what kind of key it wrote and its public key.
+    """
+    with tempfile.TemporaryDirectory(prefix="reliaburger-lab-key-") as temporary:
+        scratch = Path(temporary)
+        if encoded:
+            der = package.release_key_der(encoded, scratch, secret=LAB_SECRET)
+            kind = "stable lab key"
+        else:
+            der = package.openssl("genpkey", "-algorithm", "ed25519", "-outform", "DER")
+            kind = "throwaway key"
+        candidate = scratch / "key.der"
+        with candidate.open("xb") as stream:
+            os.chmod(candidate, 0o600)
+            stream.write(der)
+        spki = package.openssl("pkey", "-inform", "DER", "-in", candidate, "-pubout", "-outform", "DER")
+        public = "ed25519:" + base64.b64encode(spki[12:]).decode()
+        if public in trusted:
+            raise ValueError(f"{LAB_SECRET} holds a key trusted by released or nightly binaries; "
+                             "the lab needs a key of its own")
+        pem = package.openssl("pkey", "-inform", "DER", "-in", candidate, "-pubout")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    key = out / "key.der"
+    with key.open("xb") as stream:
+        os.chmod(key, 0o600)
+        stream.write(der)
+    (out / "pub.pem").write_bytes(pem)
+    return kind, public
+
+
 def with_key(action):
     encoded = os.environ.pop("RELIABURGER_RELEASE_KEY", None)
     if not encoded:
@@ -221,10 +270,12 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     c.add_argument("sums", nargs="+", help="ARCH=path/to/reliaburger-os_V.SHA256SUMS")
     lab = sub.add_parser("lab-channel")
-    lab.add_argument("--key", required=True, help="the run's throwaway Ed25519 key, DER PKCS#8")
+    lab.add_argument("--key", required=True, help="the run's lab Ed25519 key, DER PKCS#8 (lab-key writes it)")
     lab.add_argument("--version", required=True)
     lab.add_argument("--out", required=True)
     lab.add_argument("sums", nargs="+", help="ARCH=path/to/reliaburger-os_V.SHA256SUMS")
+    k = sub.add_parser("lab-key")
+    k.add_argument("--out", required=True, help="where to write key.der and pub.pem")
     f = sub.add_parser("compatibility")
     f.add_argument("--answer", required=True, help="what the image's `bun --compatibility` printed")
     f.add_argument("--version", required=True)
@@ -254,6 +305,15 @@ def main(argv=None):
             raise FileNotFoundError(f"no key at {key}")
         sums = dict(item.split("=", 1) for item in args.sums)
         print(write_channel(args.version, sums, args.out, key))
+    elif args.command == "lab-key":
+        for name in ("RELIABURGER_RELEASE_KEY", "RELIABURGER_NIGHTLY_KEY"):
+            if name in os.environ:
+                raise ValueError(f"lab-key refuses to run where {name} is set")
+        encoded = os.environ.pop(LAB_SECRET, "")
+        root = Path(__file__).resolve().parents[2]
+        trusted = re.findall(r'"(ed25519:[A-Za-z0-9+/=]+)"', (root / "src/upgrade/keys.rs").read_text())
+        kind, public = lab_key(args.out, encoded, trusted)
+        print(f"{kind} {public}")
     elif args.command == "compatibility":
         print(write_compatibility(Path(args.answer).read_text(), args.version, args.directory))
     elif args.command == "next-version":

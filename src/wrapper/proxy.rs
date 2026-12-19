@@ -29,11 +29,11 @@ pub struct ProxyState {
     /// whole lifetime of a request — including a WebSocket splice, which is
     /// released only when the splice ends, not at the 101 (ING2).
     pub connection_limit: Arc<Semaphore>,
-    pub client: reqwest::Client,
+    pub client: super::upstream::UpstreamClient,
     /// A client that never pools, for the one retry after a pooled
     /// connection turned out to be closed. It always dials a fresh socket, so
     /// the retry can't land on another stale connection from the same pool.
-    pub fresh_client: reqwest::Client,
+    pub fresh_client: super::upstream::UpstreamClient,
     /// Per-route, per-client-IP token buckets, sharded to avoid a single
     /// global lock (ING5: keyed on the route, not the IP alone).
     pub rate_limiter: ShardedRateLimiter,
@@ -325,19 +325,8 @@ pub async fn bind_proxy_with_acme(
     // the wait for a response head and the gap between body chunks, so a
     // model route can wait minutes where an ordinary app gives up after 30
     // seconds (#1215).
-    let client = crate::http_client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(UPSTREAM_POOL_IDLE_TIMEOUT)
-        .build()
-        .map_err(|e| WrapperError::ProxyFailed(format!("failed to build http client: {e}")))?;
-    let fresh_client = crate::http_client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(0)
-        .build()
-        .map_err(|e| WrapperError::ProxyFailed(format!("failed to build http client: {e}")))?;
+    let client = super::upstream::client(32, UPSTREAM_POOL_IDLE_TIMEOUT);
+    let fresh_client = super::upstream::client(0, UPSTREAM_POOL_IDLE_TIMEOUT);
 
     let state = Arc::new(ProxyState {
         routing_table,
@@ -1270,11 +1259,12 @@ struct UpstreamIdle;
 /// activity: the clock restarts at every request-body chunk `activity`
 /// announces, and runs out after `idle` without one (#1215).
 async fn send_within_idle(
-    request: reqwest::RequestBuilder,
+    client: &super::upstream::UpstreamClient,
+    request: Request<Body>,
     idle: std::time::Duration,
     activity: Option<&tokio::sync::Notify>,
-) -> Result<reqwest::Result<reqwest::Response>, UpstreamIdle> {
-    let send = request.send();
+) -> Result<Result<Response<hyper::body::Incoming>, super::upstream::UpstreamError>, UpstreamIdle> {
+    let send = client.request(request);
     tokio::pin!(send);
     loop {
         let progressed = async {
@@ -1605,11 +1595,14 @@ async fn do_proxy(
             None => continue,
         };
 
-        let (upstream_req, body_sent) = upstream.build(&state.client, &upstream_uri);
+        let (upstream_req, body_sent) = upstream.build(&upstream_uri);
+        let Some(upstream_req) = upstream_req else {
+            continue;
+        };
         let sent = tokio::select! {
             biased;
             _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            result = send_within_idle(upstream_req, idle_timeout, activity) => result,
+            result = send_within_idle(&state.client, upstream_req, idle_timeout, activity) => result,
         };
         let Ok(mut sent) = sent else {
             return StatusCode::GATEWAY_TIMEOUT.into_response();
@@ -1623,11 +1616,14 @@ async fn do_proxy(
             && is_closed_connection(e)
             && upstream.body.can_resend(&parts.method, &body_sent)
         {
-            let (retry_req, _) = upstream.build(&state.fresh_client, &upstream_uri);
+            let (retry_req, _) = upstream.build(&upstream_uri);
+            let Some(retry_req) = retry_req else {
+                break;
+            };
             let retried = tokio::select! {
                 biased;
                 _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                result = send_within_idle(retry_req, idle_timeout, activity) => result,
+                result = send_within_idle(&state.fresh_client, retry_req, idle_timeout, activity) => result,
             };
             let Ok(retried) = retried else {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
@@ -1636,9 +1632,7 @@ async fn do_proxy(
         }
         match sent {
             Ok(resp) => {
-                let status =
-                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut response = Response::builder().status(status);
+                let mut response = Response::builder().status(resp.status());
 
                 // Copy end-to-end response headers only. Drop hop-by-hop headers
                 // and the upstream framing headers (`Content-Length` /
@@ -1666,7 +1660,7 @@ async fn do_proxy(
                 // backend's drain holds or cancels the stream (T1.7): it is
                 // the only one captured.
                 let stream = guarded_body_stream(
-                    resp.bytes_stream(),
+                    Body::new(resp.into_body()).into_data_stream(),
                     idle_timeout,
                     permit,
                     drain_guard,
@@ -1751,12 +1745,10 @@ impl UpstreamRequest<'_> {
     /// Build one attempt against `uri`. The returned flag turns true once
     /// the HTTP client starts reading the body, which is the proxy's only
     /// evidence of whether the body may have reached the backend.
-    fn build(
-        &self,
-        client: &reqwest::Client,
-        uri: &Uri,
-    ) -> (reqwest::RequestBuilder, Arc<AtomicBool>) {
-        let mut request = client.request(self.method.clone(), uri.to_string());
+    fn build(&self, uri: &Uri) -> (Option<Request<Body>>, Arc<AtomicBool>) {
+        let mut request = Request::builder()
+            .method(self.method.clone())
+            .uri(uri.clone());
         for (name, value) in self.forward_headers {
             request = request.header(name, value);
         }
@@ -1779,6 +1771,8 @@ impl UpstreamRequest<'_> {
         }
         let body_sent = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&body_sent);
+        // The header names and values were valid on the way in, so building
+        // fails only on a URI the caller has already parsed.
         match self.body {
             UpstreamBody::Whole(bytes) if !bytes.is_empty() => {
                 let body = bytes.clone();
@@ -1788,9 +1782,9 @@ impl UpstreamRequest<'_> {
                     flag.store(true, Ordering::SeqCst);
                     Ok::<_, std::io::Error>(body)
                 });
-                request = request.body(reqwest::Body::wrap_stream(stream));
+                (request.body(Body::from_stream(stream)).ok(), body_sent)
             }
-            UpstreamBody::Whole(_) => {}
+            UpstreamBody::Whole(_) => (request.body(Body::empty()).ok(), body_sent),
             UpstreamBody::Streaming(slot) => {
                 use futures_util::StreamExt;
                 let slot = Arc::clone(slot);
@@ -1802,18 +1796,17 @@ impl UpstreamRequest<'_> {
                 })
                 .filter_map(std::future::ready)
                 .flat_map(StreamingBody::into_stream);
-                request = request.body(reqwest::Body::wrap_stream(stream));
+                (request.body(Body::from_stream(stream)).ok(), body_sent)
             }
         }
-        (request, body_sent)
     }
 }
 
 /// Whether an upstream error means the connection closed before the backend
 /// sent a response head: EOF or a reset on a socket the pool handed out.
 /// Connect failures and timeouts are handled elsewhere and don't count.
-fn is_closed_connection(error: &reqwest::Error) -> bool {
-    if error.is_connect() || error.is_timeout() {
+fn is_closed_connection(error: &super::upstream::UpstreamError) -> bool {
+    if error.is_connect() {
         return false;
     }
     let mut source = std::error::Error::source(error);
@@ -1851,10 +1844,7 @@ fn guarded_body_stream<S>(
     terminate: Vec<CancellationToken>,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>
 where
-    S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>>
-        + Unpin
-        + Send
-        + 'static,
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin + Send + 'static,
 {
     // A bounded pump can observe cancellation even when a slow client stops
     // polling its response body. Buffered bytes carry no backend reference.
@@ -4212,7 +4202,7 @@ mod tests {
         let notify = polled.clone();
         let inner = futures_util::stream::repeat_with(move || {
             notify.notify_one();
-            Ok::<_, reqwest::Error>(axum::body::Bytes::from_static(b"chunk"))
+            Ok::<_, axum::Error>(axum::body::Bytes::from_static(b"chunk"))
         });
         let body = guarded_body_stream(
             inner,
