@@ -104,7 +104,10 @@ fetches anything, here and in `relish os list` and `relish os upgrade`.
 
 To try a change to the image before it's released, take a CI lab build
 instead. The appliance workflow builds both architectures on every change,
-each run signed with a throwaway key of its own. For a lab day, start a run
+each run signed with the lab key: one key for every lab build, never trusted
+by a published image. (A run the lab key's secret doesn't reach, such as a
+fork's pull request, signs with a throwaway key of its own, and its job
+summary says so.) For a lab day, start a run
 by hand (Actions → Appliance image → Run workflow, with `publish` left off),
 so its artefacts last a week rather than a day. A pull request's run keeps
 them for a day, so download it the same day:
@@ -123,7 +126,7 @@ You only need the architecture of your machines. Each artefact holds:
 - iPXE and its boot script, in `netboot/`.
 
 The installer checks that signature before it writes anything. It carries the
-same run's public key. The x86_64 run also uploads `appliance-x86_64-next`,
+lab key's public half. The x86_64 run also uploads `appliance-x86_64-next`,
 the version to update to ("Updating a CI build").
 
 ## Serve them
@@ -135,8 +138,8 @@ directory. For a release from `relish image download --dir os`:
 sudo relish netboot os
 ```
 
-For a CI run's artefacts, name the run's throwaway key too, since they aren't
-signed with the release key:
+For a CI run's artefacts, name the lab key too, since they aren't signed with
+the release key. Every run carries its public half:
 
 ```sh
 sudo relish netboot art --key art/x86_64/spike-signing-key.pub.pem
@@ -1244,10 +1247,12 @@ from the new image; reinstall them to start clean.
 
 ### Updating a CI build
 
-A CI run's images trust only that run's throwaway key, so they can't update
-to a published release or to another run's build. So each x86_64 run also
-builds the next version, one build number on (`2026.41.7` → `2026.41.8`),
-signed with the same key, and uploads it as `appliance-x86_64-next`, laid out
+A CI run's images trust the lab key, so machines installed from one lab run
+take the next version from a later run's `appliance-x86_64-next` too, not
+only from their own run's. Published images never trust the lab key. Each
+x86_64 run also builds the next version, one build number on (`2026.41.7` →
+`2026.41.8`), signed with the same key, and uploads it as
+`appliance-x86_64-next`, laid out
 like a GitHub release beside a lab `os-channel.json` that names it. Serve it
 from your laptop, on the machines' network:
 
@@ -1256,9 +1261,10 @@ gh run download <run-id> -n appliance-x86_64-next -D next
 (cd next && python3 -m http.server 8000)
 ```
 
-The lab channel is signed with the run's throwaway key, not the release key,
-so relish refuses it unless you give it that key with `--key`. The run puts
-the public half beside the channel, as `next/lab-signing-key.pub.pem`:
+The lab channel is signed with the lab key, not the release key, so relish
+refuses it unless you give it that key with `--key`. The run puts the public
+half beside the channel, as `next/lab-signing-key.pub.pem`; it's the same
+file in every run, so you can keep one copy:
 
 ```sh
 channel=http://192.168.1.10:8000/releases/download/os-channel/os-channel.json
@@ -1271,7 +1277,7 @@ relish os status
 `relish os upgrade` rolls it out. relish checks the release's `SHA256SUMS`
 against the same key, for its bun's cluster formats. The nodes fetch the
 release from beside that channel and check it against the key their own
-image carries, which for a CI build is the same run's key.
+image carries, which for a CI build is the lab key.
 
 `--key` replaces the release keys rather than adding to them, and only for
 that one command: relish says so on stderr each time, and names the key file
@@ -1314,9 +1320,12 @@ across a cluster you care about.
 
 ## What's missing
 
-- **A CI build can only update to its own next version.** Each run's images
-  trust only that run's throwaway key. Published releases update to each
-  other, and to anything the release key signs.
+- **A CI build signed with a throwaway key can only update to its own next
+  version.** That's a run the lab key's secret didn't reach, such as a fork's
+  pull request; its job summary says "Signed with the throwaway key". Runs
+  signed with the lab key update to each other's next versions. Published releases
+  update to each other, and to anything the release key signs, never to a
+  lab build.
 - **CI builds no next version for arm64**, only for x86_64.
 - **Secure Boot** has to be off.
 - **Raspberry Pis** aren't supported yet. A Pi boots through its own

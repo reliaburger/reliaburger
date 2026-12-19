@@ -464,7 +464,7 @@ impl OsSlot {
     /// It trusts `keys` (the release keys) and the OS signing key the
     /// running image carries. dm-verity guards that key as it guards the
     /// rest of `/usr`, so an image vouches for its successors: a published
-    /// image names the release key, a lab build its own throwaway key.
+    /// image names the release key, a lab build the lab key (#2967).
     pub fn detect(mut keys: Vec<PublicKey>) -> Option<Arc<Self>> {
         if !Path::new(DEFINITIONS).is_dir() {
             return None;

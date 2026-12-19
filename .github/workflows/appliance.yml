@@ -3,8 +3,10 @@ name: Appliance image
 # The Reliaburger appliance: Ubuntu 26.04 built with mkosi, one native build
 # per architecture (docs/plans/archive/2026-10-01-plan-appliance-product.md, W1).
 #
-# Pull requests build the `lab` profile, boot-test it and sign it with a
-# throwaway key, for the QEMU lab. On x86-64 they also build a next version
+# Pull requests build the `lab` profile, boot-test it and sign it with the
+# lab key (RELIABURGER_LAB_OS_KEY, one key for every lab run, so the Wyse
+# lab updates across runs; a throwaway key where the secret doesn't reach),
+# for the QEMU lab. On x86-64 they also build a next version
 # and a lab os-channel.json naming it, signed with the same key, so the OS
 # update runs end to end in CI and in the Wyse lab; and a broken version
 # whose bun never starts, so CI proves a bad update falls back by itself
@@ -277,20 +279,28 @@ jobs:
           # Its boot tests would fail by design; skip them so it still uploads.
           echo "BROKEN_BUN=1" >> "$GITHUB_ENV"
 
-      - name: Throwaway signing key
-        # Lab builds only: a fresh Ed25519 key per run, whose public half
-        # replaces the release key in the image and the installer, so the lab
-        # can check its signatures. A published build keeps the committed
-        # release public key (image/**/os-signing-key.pub.pem), and the sign
-        # job signs it with the release key.
+      - name: Lab signing key
+        # Lab builds only. Its public half replaces the release key in the
+        # image and the installer, so the lab can check the build's
+        # signatures. It's the stable lab key, RELIABURGER_LAB_OS_KEY, so a
+        # unit installed from one lab run takes another run's OS update
+        # (#2967); where the secret doesn't reach (a fork's pull request),
+        # a throwaway key for this run alone. Only lab images carry it, and
+        # os_release.py refuses a key that released or nightly binaries
+        # trust. A published build keeps the committed release public key
+        # (image/**/os-signing-key.pub.pem), and the sign job signs it with
+        # the release key.
         if: env.PUBLISH != 'true'
+        env:
+          RELIABURGER_LAB_OS_KEY: ${{ secrets.RELIABURGER_LAB_OS_KEY }}
         run: |
           set -euo pipefail
-          openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/spike.key"
-          openssl pkey -in "$RUNNER_TEMP/spike.key" -pubout -out "$RUNNER_TEMP/spike.pub.pem"
-          install -D -m 0644 "$RUNNER_TEMP/spike.pub.pem" \
+          said=$(python3 "$GITHUB_WORKSPACE/scripts/release/os_release.py" lab-key --out "$RUNNER_TEMP/lab-key")
+          echo "$said"
+          echo "### Signed with the $said" >> "$GITHUB_STEP_SUMMARY"
+          install -D -m 0644 "$RUNNER_TEMP/lab-key/pub.pem" \
             image/mkosi.images/installer/mkosi.extra/usr/lib/reliaburger/os-signing-key.pub.pem
-          install -D -m 0644 "$RUNNER_TEMP/spike.pub.pem" \
+          install -D -m 0644 "$RUNNER_TEMP/lab-key/pub.pem" \
             image/bin-tree/usr/lib/reliaburger/os-signing-key.pub.pem
 
       - name: Build the image
@@ -325,7 +335,7 @@ jobs:
       - name: Build a broken version (x86-64 lab builds)
         # A third build, two versions on, whose bun never starts
         # (image/tests/broken-bun), for the fallback test. Signed with the
-        # run's key like the next version and uploaded beside it, so the Wyse
+        # lab key like the next version and uploaded beside it, so the Wyse
         # lab stages it from the same run (S5 runbook, step 7). Two on, not
         # one, so it also sorts above the next version once a node has it.
         if: env.NEXT_VERSION != ''
@@ -446,30 +456,30 @@ jobs:
           [ -z "${BROKEN_VERSION:-}" ] || "${formats[@]}" --version "$BROKEN_VERSION" "$RUNNER_TEMP/broken"
           cat "$sums"
 
-      - name: Sign (throwaway key)
+      - name: Sign with the lab key
         if: env.PUBLISH != 'true'
         run: |
           set -euo pipefail
           cd image/mkosi.output
-          cp "$RUNNER_TEMP/spike.pub.pem" spike-signing-key.pub.pem
+          key="$RUNNER_TEMP/lab-key/key.der"
+          cp "$RUNNER_TEMP/lab-key/pub.pem" spike-signing-key.pub.pem
           for sums in *.SHA256SUMS "$RUNNER_TEMP"/next/*.SHA256SUMS "$RUNNER_TEMP"/broken/*.SHA256SUMS; do
             [ -f "$sums" ] || continue
-            openssl pkeyutl -sign -inkey "$RUNNER_TEMP/spike.key" -rawin -in "$sums" -out "$sums.sig"
+            openssl pkeyutl -sign -keyform DER -inkey "$key" -rawin -in "$sums" -out "$sums.sig"
             openssl pkeyutl -verify -pubin -inkey spike-signing-key.pub.pem -rawin -in "$sums" -sigfile "$sums.sig"
           done
           if [ -n "${NEXT_VERSION:-}" ]; then
             # The lab channel: the published channel's format and signing
-            # (os_release.py), naming the next version, with this run's key.
+            # (os_release.py), naming the next version, with the lab key.
             next="$RUNNER_TEMP/next"
-            (umask 077 && openssl pkey -in "$RUNNER_TEMP/spike.key" -outform DER -out "$RUNNER_TEMP/spike.der")
             python3 "$GITHUB_WORKSPACE/scripts/release/os_release.py" lab-channel \
-              --key "$RUNNER_TEMP/spike.der" --version "$NEXT_VERSION" --out "$next" \
+              --key "$key" --version "$NEXT_VERSION" --out "$next" \
               "x86_64=$next/reliaburger-os_$NEXT_VERSION.SHA256SUMS"
             openssl pkeyutl -verify -pubin -inkey spike-signing-key.pub.pem -rawin \
               -in "$next/os-channel.json" -sigfile "$next/os-channel.json.sig"
             cp spike-signing-key.pub.pem "$next/"
           fi
-          rm -f "$RUNNER_TEMP/spike.key" "$RUNNER_TEMP/spike.der"
+          rm -rf "$RUNNER_TEMP/lab-key"
 
       - name: Lay out the next version as a release
         # As GitHub would: the next version's release beside the lab channel,
