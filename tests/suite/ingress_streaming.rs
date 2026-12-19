@@ -566,6 +566,13 @@ async fn a_client_that_hangs_up_mid_stream_closes_the_upstream_request() {
 /// A raw backend that reads the request head and `read` bytes of body,
 /// answers 401 in full, and resets the connection with the rest of the
 /// body unread, the way a server that closes on an unread upload does.
+///
+/// The answer says `connection: close`, as a server that means to close
+/// the connection should. Without it the proxy may pool the connection
+/// once it has written the whole body into the kernel's buffers, which on
+/// Linux hold all 4 MiB, and send the next request down it just before the
+/// reset lands: a 502 for a request the backend never saw. That is
+/// HTTP/1.1's keep-alive race, not the one under test (#2980).
 async fn early_answer_then_reset(read: usize) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -580,7 +587,7 @@ async fn early_answer_then_reset(read: usize) -> u16 {
                 let _ = socket.read_exact(&mut buffer).await;
                 let _ = socket
                     .write_all(
-                        b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 11\r\n\r\nwho are you",
+                        b"HTTP/1.1 401 Unauthorized\r\nconnection: close\r\ncontent-length: 11\r\n\r\nwho are you",
                     )
                     .await;
                 let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
@@ -613,28 +620,35 @@ async fn a_backend_answer_followed_by_a_reset_reaches_a_client_still_writing() {
             .await
             .unwrap();
         let (mut reader, mut writer) = socket.into_split();
-        let writing = tokio::spawn(async move {
+        // The write side stays open until the answer has been read. Dropping
+        // it would send a FIN, and the proxy takes a client that half-closes
+        // before its answer for one that hung up: hyper's `half_close` is
+        // off. When the proxy took the whole body before the backend's
+        // answer came back, which a loaded Linux VM managed about one time
+        // in three, the client read nothing at all (#2980).
+        let upload = async {
             let piece = vec![b'x'; 64 * 1024];
-            for _ in 0..64 {
-                if writer
-                    .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
-                    .await
-                    .is_err()
-                {
-                    return;
+            let send = async {
+                for _ in 0..64 {
+                    writer
+                        .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                        .await?;
+                    writer.write_all(&piece).await?;
+                    writer.write_all(b"\r\n").await?;
                 }
-                if writer.write_all(&piece).await.is_err() {
-                    return;
-                }
-                if writer.write_all(b"\r\n").await.is_err() {
-                    return;
-                }
-            }
-            let _ = writer.write_all(b"0\r\n\r\n").await;
-        });
+                writer.write_all(b"0\r\n\r\n").await
+            };
+            // A write that fails because the proxy has answered and closed
+            // is expected; only the answer matters.
+            let _ = send.await;
+            std::future::pending::<()>().await
+        };
         let mut response = Vec::new();
-        let _ = reader.read_to_end(&mut response).await;
-        writing.abort();
+        tokio::select! {
+            _ = reader.read_to_end(&mut response) => {}
+            _ = upload => {}
+        }
+        drop(writer);
         let response = String::from_utf8_lossy(&response).into_owned();
         if !response.starts_with("HTTP/1.1 401") {
             failures += 1;
