@@ -144,13 +144,29 @@ impl ClusterUpgradeState {
     }
 
     /// The nodes this run holds cordoned: those swapping their binary
-    /// (`Directed` or `Verifying`). The council writes them into the
-    /// cordon record in the entry that changes the run (#2106).
-    pub fn cordoned_nodes(&self) -> std::collections::BTreeSet<String> {
+    /// (`Directed` or `Verifying`), each with when it entered its phase, in
+    /// Unix milliseconds. The council writes them into the cordon record in
+    /// the entry that changes the run (#2106). The time comes from the run,
+    /// which the leader stamped, so every replica records the same one.
+    ///
+    /// A paused run still holds a node it directed: that node may still be
+    /// swapping, and `abort` refuses while any node is `Directed` or
+    /// `Verifying`, so an aborted run never holds one.
+    pub fn cordoned_nodes(&self) -> std::collections::BTreeMap<String, u64> {
         self.nodes
             .iter()
             .filter(|record| self.is_node_cordoned(&record.node_id))
-            .map(|record| record.node_id.clone())
+            .map(|record| {
+                // `set_phase` stamps every node it directs, so none here
+                // lacks a time; one that did would count from the epoch.
+                let since_unix_ms = record
+                    .since
+                    .and_then(|since| since.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |since| {
+                        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                    });
+                (record.node_id.clone(), since_unix_ms)
+            })
             .collect()
     }
 

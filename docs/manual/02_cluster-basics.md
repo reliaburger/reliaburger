@@ -142,12 +142,18 @@ that namespace, as `relish apps -n` lists it.
 its probes, not yet declared dead), `dead`, or `left` (it shut down cleanly,
 which is often a reboot), with `cordoned` or `disk` (85%
 full or more) added to an alive node's state. A cordoned node takes no new
-work but keeps what it runs. The cluster keeps one cordon record, and a node
-can be cordoned for several reasons at once: by an operator, by a bun upgrade
-or an OS rollout restarting it, or by a `relish fault node-drain`. A line under
-the table names every reason and who set it (`node-2 is cordoned by the OS
-rollout (set by OS rollout os-1)`), and the node stays cordoned until the last
-reason is cleared. Beside it are the node's Bun
+work. The cluster keeps one cordon record, and a node can be cordoned for
+several reasons at once: by an operator, by a bun upgrade or an OS rollout
+restarting it, or by a `relish fault node-drain`. An operator's cordon and a
+bun upgrade's leave what the node runs where it is. An OS rollout's and a
+node-drain fault's also move it: the rollout is about to reboot the node, and
+the fault withdraws the node's readiness, so the scheduler moves its replicas
+to other nodes. A line under the table names every reason, who set it and
+when (`node-2 is cordoned by the OS rollout (set by OS rollout os-1 at
+2026-12-19T10:00:00Z)`), and the node stays cordoned until the last reason is
+cleared. A node holds one operator cordon, whoever set it: a second operator's
+cordon replaces the first's name and time, and any operator's uncordon clears
+it. If every node is cordoned, an app that can't be placed says so. Beside it are the node's Bun
 version, its CPU, memory and disk use, and what the scheduler has allocated
 there. Nodes with a problem come first, and `--unhealthy` keeps only them. A dead or left node stays listed for up
 to a day after it was last heard from, so you can see what went missing and

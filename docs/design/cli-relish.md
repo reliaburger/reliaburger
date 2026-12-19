@@ -915,11 +915,11 @@ ALLOCATED`, problems first. `STATE` is the gossip state, with `cordoned` or
 `ALLOCATED` is what the scheduler has placed there (`cpu 75% mem 25%`). Under
 the table, a line names each cordoned node, every reason it's cordoned for
 (an operator, the bun upgrade, the OS rollout or a node-drain fault), who set
-each, and the commands that say more, and a
+each and when, and the commands that say more, and a
 line names each node that didn't answer and why. `--unhealthy` keeps nodes
 that aren't alive, are cordoned, are under disk pressure or didn't answer.
 `-o json` adds `version`, `cpu_percent`, `memory_percent`, `disk_percent`,
-`allocated`, `cordoned`, `cordoned_by` (a list of `reason` and `set_by`,
+`allocated`, `cordoned`, `cordoned_by` (a list of `reason`, `set_by` and `set_at_unix_ms`,
 empty when it isn't cordoned), `disk_pressure` and `unanswered` to each
 node's record. `relish status` counts cordons on its `nodes` line by reason
 (`1 cordoned by the OS rollout`), a node held for two reasons counted under

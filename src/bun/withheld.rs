@@ -460,14 +460,18 @@ mod tests {
     fn an_operator_or_fault_cordon_withholds_the_node() {
         use crate::cluster::cordon::CordonReason;
         let mut desired = crate::council::types::DesiredState::default();
-        desired.cordons.set("held", CordonReason::Operator, "alice");
         desired
             .cordons
-            .set("drained", CordonReason::Fault, "node-drain fault 2");
+            .set("held", CordonReason::Operator, "alice", 1);
         desired
             .cordons
-            .set("both", CordonReason::Fault, "node-drain fault 2");
-        desired.cordons.set("both", CordonReason::Operator, "alice");
+            .set("drained", CordonReason::Fault, "node-drain fault 2", 1);
+        desired
+            .cordons
+            .set("both", CordonReason::Fault, "node-drain fault 2", 1);
+        desired
+            .cordons
+            .set("both", CordonReason::Operator, "alice", 1);
         let unready = BTreeMap::from([(node("drained"), WithheldCause::NotReady)]);
         let targets: Vec<NodeId> = ["held", "drained", "both", "free"]
             .into_iter()

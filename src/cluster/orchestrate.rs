@@ -10905,6 +10905,7 @@ image = "web:v1"
             "up",
             crate::cluster::cordon::CordonReason::Upgrade,
             "upgrade up-1",
+            1,
         );
         crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
 
@@ -10930,7 +10931,8 @@ image = "web:v1"
 
     /// #2106: a cordon keeps new work off a node, not the work it runs. A
     /// replica already there stays, for every reason that doesn't move
-    /// work; the OS rollout's moves it, as its reboot needs.
+    /// work; the OS rollout's moves it, as its reboot needs, and so does the
+    /// node-drain fault's.
     #[test]
     fn a_cordon_keeps_what_the_node_runs_unless_its_reason_moves_work() {
         use crate::cluster::cordon::CordonReason;
@@ -10943,7 +10945,7 @@ image = "web:v1"
             let app = AppId::new("web", "default");
             desired.apps.insert(app.clone(), app_spec(100, 1));
             desired.scheduling.insert(app, placed_on(&["n1"]));
-            desired.cordons.set("n1", reason, "someone");
+            desired.cordons.set("n1", reason, "someone", 1);
 
             let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
 
@@ -10954,6 +10956,35 @@ image = "web:v1"
                 assert!(decisions.is_empty(), "{reason} moved work: {decisions:?}");
             }
         }
+    }
+
+    /// #2106: a node-drain fault withdraws its node's readiness on the node
+    /// itself, so the node reports not ready while the fault's mark holds
+    /// it. Its replicas move at once, as the fault means them to, and the
+    /// cordon says so too (`moves_work`), so the record and what happens
+    /// agree.
+    #[test]
+    fn a_node_drain_fault_moves_what_its_unready_node_runs() {
+        use crate::cluster::cordon::CordonReason;
+
+        assert!(CordonReason::Fault.moves_work());
+        let mut cache = ClusterStateCache::new();
+        let mut faulted = sched_node("n1", 4000, BTreeMap::new());
+        faulted.ready = false; // the node's own `node:chaos-drain` check
+        cache.set_node(faulted);
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        let mut desired = DesiredState::default();
+        let app = AppId::new("web", "default");
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app, placed_on(&["n1"]));
+        desired
+            .cordons
+            .set("n1", CordonReason::Fault, "node-drain fault 1", 1);
+
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
+
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["n2"]);
     }
 
     /// A scale-up keeps the replica on the cordoned node and puts the new
@@ -10971,6 +11002,7 @@ image = "web:v1"
             "n1",
             crate::cluster::cordon::CordonReason::Operator,
             "alice",
+            1,
         );
 
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
@@ -10993,11 +11025,13 @@ image = "web:v1"
             "n1",
             crate::cluster::cordon::CordonReason::Operator,
             "alice",
+            1,
         );
         desired.cordons.set(
             "n2",
             crate::cluster::cordon::CordonReason::Fault,
             "node-drain fault 1",
+            1,
         );
 
         let mut cache = ClusterStateCache::new();
@@ -11027,6 +11061,7 @@ image = "web:v1"
             "home",
             crate::cluster::cordon::CordonReason::Operator,
             "alice",
+            1,
         );
 
         let decisions = plan_with_cordons(&mut cache, &desired, &["busy", "home"]);
@@ -11050,13 +11085,13 @@ image = "web:v1"
 
         let mut seen = None;
         let mut record = Cordons::default();
-        record.set("n1", CordonReason::Upgrade, "upgrade up-1");
+        record.set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
         assert!(
             cordon_changes_since(&mut seen, &record).is_empty(),
             "seeding"
         );
 
-        record.set("n1", CordonReason::Operator, "alice");
+        record.set("n1", CordonReason::Operator, "alice", 1);
         let changes = cordon_changes_since(&mut seen, &record);
         assert_eq!(changes.len(), 1);
         assert!(
