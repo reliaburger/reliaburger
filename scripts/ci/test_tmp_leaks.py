@@ -106,6 +106,20 @@ class TmpLeaksTests(unittest.TestCase):
         self.assertEqual(Path(shared).resolve(), self.parent.resolve())
         self.assertEqual(list(Path(other.name).iterdir()), [])
 
+    def test_sticky_makes_the_private_directory_world_writable_like_tmp(self):
+        # A root-run gated suite's containers run as other users and must
+        # reach what the suite holds there, as they would under /tmp.
+        result = self.shell('ls -ld "$TMPDIR" | cut -c1-10',
+                            extra=("--sticky",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "drwxrwxrwt")
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_without_sticky_the_private_directory_is_the_owners_alone(self):
+        result = self.shell('ls -ld "$TMPDIR" | cut -c1-10')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "drwx------")
+
     def test_a_missing_command_is_a_usage_error(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
@@ -123,6 +137,23 @@ class TmpLeaksTests(unittest.TestCase):
             self.assertTrue(runs, target)
             for line in runs:
                 self.assertIn("$(TMP_GUARD", line, f"{target}: {line}")
+
+    def test_the_gated_suites_run_under_the_guard_too(self):
+        # The gated suites leak as the portable ones do, and nothing cleans
+        # $TMPDIR on macOS (#3039). Those that start Buns, owners or test
+        # apps run under TMP_GUARD_RUN, beside the leftover-process check
+        # (#3017); the rest under the plain guard.
+        makefile = (REPO / "Makefile").read_text()
+        for target in ("test-slow", "test-linux", "test-rootless-runc", "test-cluster",
+                       "test-failover-bridge", "test-acme", "test-hollow", "test-upgrade",
+                       "test-upgrade-node", "test-upgrade-cluster", "test-standard-clients",
+                       "test-apple", "test-gpu", "test-s3"):
+            recipe = re.search(rf"^{re.escape(target)}:.*\n((?:\t.*\n)+)", makefile, re.M)
+            self.assertIsNotNone(recipe, target)
+            [line] = [line for line in recipe.group(1).splitlines() if "$(NEXTEST)" in line]
+            self.assertIn("$(TMP_GUARD", line.split("$(NEXTEST)")[0], f"{target}: {line}")
+        guard_run = next(line for line in makefile.splitlines() if line.startswith("TMP_GUARD_RUN ="))
+        self.assertIn("--sticky", guard_run)
 
 
 if __name__ == "__main__":

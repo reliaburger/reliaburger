@@ -29,7 +29,7 @@ run it.
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
 | Filter test names | Every `test(NAME)` and `test(=NAME)` in a Makefile `-E` filter or a workflow's `filter:` line names a test the source still defines, so a gated target can't claim a deleted test ([#2589](https://github.com/reliaburger/reliaburger/issues/2589)). It greps the source for `fn NAME`, with no build; an exact name must sit in its module, and regex predicates are skipped | [`filter_names.py`](../scripts/ci/filter_names.py) and its tests | `make test-ci-scripts` |
-| Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests and every script suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts` |
+| Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests, every script suite and every gated suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts`, and each gated target |
 
 `make ci` runs the portable set locally, the same way CI does, quickest
 first: formatting, the ignored-test owner check and the CI scripts' tests
@@ -2452,11 +2452,16 @@ the gated suites and the script tests had left about 275,000 entries, some
 45 GB, on the Studio ([#3039](https://github.com/reliaburger/reliaburger/issues/3039)).
 
 [`scripts/ci/tmp_leaks.py`](../scripts/ci/tmp_leaks.py) keeps it that way.
-`make test`, `make test-macos`, `make test-doc` and each suite of
-`make test-ci-scripts` run under it: it gives the command a fresh directory
-inside your `$TMPDIR` (in `/tmp` for `make test`) as its `TMPDIR` (and `TMP` and `TEMP`), and when the
-command exits, anything left there fails the run, listed by name with the
-random tails folded:
+`make test`, `make test-macos`, `make test-doc`, each suite of
+`make test-ci-scripts` and every gated suite (`make test-slow`,
+`test-linux`, `test-rootless-runc`, `test-cluster`, `test-failover-bridge`,
+`test-acme`, `test-hollow`, `test-upgrade` and its halves,
+`test-standard-clients`, `test-apple`, `test-gpu`, `test-s3`) run under it:
+it gives the command a fresh directory inside your `$TMPDIR` (in `/tmp`, or
+`RUN_TMP_PARENT`, for `make test` and the gated suites that start
+processes) as its `TMPDIR` (and `TMP` and `TEMP`), and when the command
+exits, anything left there fails the run, listed by name with the random
+tails folded:
 
 ```text
 tmp_leaks: `cargo nextest run ...` left 3 entries in its temporary directory (#3039, docs/testing.md):

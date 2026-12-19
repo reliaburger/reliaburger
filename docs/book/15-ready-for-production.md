@@ -15327,7 +15327,10 @@ between runs, such as the port leases that keep two agents' suites off each
 other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
 the real one. It is the same shape as `make check-ignored`: a property every
 test should have, checked by a script, so it stays true without anyone
-remembering it.
+remembering it. At first only the portable suites ran under it, because they
+run on every change. But the gated suites leak in the same `$TMPDIR`, and
+`make test-cluster` makes a data directory for every Bun it starts, so now
+they run under it too: a leak in `make test-linux` fails `make test-linux`.
 
 ### Break the assertion's promise deliberately
 
@@ -15706,13 +15709,21 @@ target being built, means `test-cluster` inside `make test-cluster` and
 `test` inside `make test`:
 
 ```make
-RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && ...
-RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py ... --root-file "$(TARGET_DIR)/test-run-$@-tmpdir" --sticky --
+
+test-cluster:
+	$(RUN_STARTED)
+	RELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) ... || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 ```
 
-Each target gets its own start time and its own `TMPDIR`, so a `make test`
-and a `make test-cluster` side by side in one checkout don't read each
-other's files. The directory is made sticky and world-writable, as `/tmp`
+Each target gets its own start time and its own `TMPDIR`, which the leak
+guard makes and names in the file, so a `make test` and a `make test-cluster`
+side by side in one checkout don't read each other's files. The environment
+assignment goes before the guard, not after: the guard runs the rest of the
+line as a command, and `RELIABURGER_CLUSTER_TESTS=1` isn't one. The guard's
+`--sticky` makes the directory sticky and world-writable, as `/tmp`
 is, because `make test-linux` runs as root and its containers may run as
 another user that still needs to reach a volume under it. A rule nobody
 checks erodes, so a small Python test reads the `Makefile` and fails when a

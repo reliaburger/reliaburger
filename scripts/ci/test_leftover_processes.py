@@ -237,14 +237,11 @@ class MakefileTests(unittest.TestCase):
                 continue
             checked.append(target)
             with self.subTest(target=target):
-                if target == "test":
-                    # The portable suite's directory comes from the leak
-                    # guard (#3039), which writes it to the same file.
-                    self.assertIn('date +%s > "$(TARGET_DIR)/test-run-$@-started"', recipe)
-                    self.assertIn("$(TMP_GUARD_RUN) $(NEXTEST)", recipe)
-                else:
-                    self.assertIn("$(RUN_STARTED)", recipe)
-                    self.assertIn("$(RUN_TMPDIR)", recipe)
+                # Every suite's directory comes from the leak guard (#3039),
+                # which writes its path to the file the check reads.
+                self.assertIn("$(RUN_STARTED)", recipe)
+                self.assertRegex(recipe, r"\$\(TMP_GUARD_RUN\) (\$\(WITH_TEST_IMAGES\) )?\$\(NEXTEST\)")
+                self.assertNotIn("RUN_TMPDIR", recipe)
                 self.assertIn("|| { $(LEFTOVER_CHECK); exit 1; }", recipe)
                 self.assertEqual(lines[-1].strip(), "$(LEFTOVER_CHECK)")
         for gated in ("test", "test-slow", "test-linux", "test-cluster", "test-upgrade",
@@ -267,8 +264,8 @@ class MakefileTests(unittest.TestCase):
         # puts the run's directory on disk instead.
         text = MAKEFILE.read_text()
         self.assertIn("RUN_TMP_PARENT ?= /tmp", text.splitlines())
-        started = next(line for line in text.splitlines() if line.startswith("RUN_STARTED ="))
-        self.assertIn('mktemp -d "$(RUN_TMP_PARENT)/rbt.XXXXXX"', started)
+        guard = next(line for line in text.splitlines() if line.startswith("TMP_GUARD_RUN ="))
+        self.assertIn('--parent "$(RUN_TMP_PARENT)"', guard)
 
 
 if __name__ == "__main__":
