@@ -7,8 +7,11 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Its servers bind without a reverse lookup of their address (#3051).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "release"))
 
 import failover_gaps  # noqa: E402
+import no_lookup_http  # noqa: E402
 
 
 class LongestGap(unittest.TestCase):
@@ -77,7 +80,7 @@ class Probe(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)

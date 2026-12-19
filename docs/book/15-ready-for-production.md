@@ -927,6 +927,19 @@ order? Bun posts to its destinations one after another, three attempts each, so 
 powered-off receiver at the head of the list would hold every other delivery back by half a
 minute. A node's own receiver is up whenever the node is.
 
+The receiver also overrides one method you'd never think to look at. Python's
+`HTTPServer.server_bind` binds the socket, then asks `socket.getfqdn` for the name of the
+address it bound, and only then does `serve_forever` get a socket that listens. That
+lookup is normally instant. After a macOS upgrade, Homebrew's Python 3.13 on the Studio
+took 35 seconds over it for 127.0.0.1, while the C library's own `getnameinfo` answered at
+once (#3051). Every Python server in the repository listened 35 seconds late, and the
+failures turned up far from the cause, as a database stand-in failed over while it was
+healthy. Nobody reads the name it looked up. So the receiver, the jobs soak's ledger and
+`scripts/release/no_lookup_http.py`, which the other scripts and tests use, bind as
+`socketserver.TCPServer` does and name the server after its address. A unit test makes
+`getfqdn` raise while each server starts, so a server that still asks fails on every
+host, not only on a slow one.
+
 Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
 minutes, and every failed run in its history must reach a receiver as `job_run_failed`
 within 5 minutes. A run that ended within two minutes of a fault window is excused: a new
