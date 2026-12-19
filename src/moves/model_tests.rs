@@ -278,6 +278,8 @@ impl Simulation {
                 replica: record.replica.clone(),
                 epoch: record.epoch,
                 phase: record.phase,
+                volumes: Vec::new(),
+                peer: None,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());

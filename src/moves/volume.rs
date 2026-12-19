@@ -443,20 +443,41 @@ fn file_digest(path: &Path) -> Result<String, TransferError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Read `len` bytes of `path` inside `root` from `offset`, for a target
-/// fetching a chunk. `path` must be a file the manifest lists; the caller
-/// checks that. Blocking I/O.
+/// Read up to `len` bytes of the file at `path` inside `root` from
+/// `offset`, for a target fetching a chunk. Every component is opened
+/// relative to the one before, never following a symlink, so no path can
+/// leave the volume, through a symlinked directory or otherwise. Blocking.
 pub fn read_chunk(root: &Path, path: &str, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-    if plain_components(path).is_none() {
-        return Err(io::Error::new(
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+    let parts = plain_components(path).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{path:?} isn't a plain relative path"),
+        )
+    })?;
+    let walk = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut directory = open(root, walk, Mode::empty()).map_err(io::Error::from)?;
+    let (last, parents) = parts
+        .split_last()
+        .ok_or_else(|| io::Error::other("empty path"))?;
+    for part in parents {
+        directory = openat(&directory, *part, walk, Mode::empty()).map_err(io::Error::from)?;
+    }
+    let file = openat(
+        &directory,
+        *last,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut file = File::from(file);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{path:?} isn't a regular file"),
         ));
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(root.join(path))?;
     file.seek(SeekFrom::Start(offset))?;
     let mut buffer = Vec::with_capacity(len.min(CHUNK_BYTES) as usize);
     file.take(len.min(CHUNK_BYTES)).read_to_end(&mut buffer)?;
@@ -491,6 +512,25 @@ impl MovePaths {
             displaced: sibling(format!(".move-displaced-{id}")),
         }
     }
+}
+
+/// The provisioning record beside a volume (`<volume>.volume.json`), which
+/// says which backend made it. It travels with its directory: a record
+/// left at the live name would claim a volume that isn't there.
+fn sidecar_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".volume.json");
+    path.with_file_name(name)
+}
+
+/// Rename `from` to `to` with its provisioning record, if it has one.
+fn rename_with_sidecar(from: &Path, to: &Path) -> Result<(), TransferError> {
+    let record = sidecar_of(from);
+    if record.exists() {
+        fs::rename(&record, sidecar_of(to))
+            .map_err(io_error(format!("move {} aside", record.display())))?;
+    }
+    fs::rename(from, to).map_err(io_error(format!("rename {}", from.display())))
 }
 
 /// The source's labelled copy after it has handed the volume on.
@@ -774,8 +814,13 @@ pub fn switch(paths: &MovePaths, id: MoveId) -> Result<bool, TransferError> {
         (None, _) => Ok(false),
         (Some(_), true) => {
             if paths.live.exists() {
-                fs::rename(&paths.live, &paths.displaced)
-                    .map_err(io_error(format!("move {} aside", paths.live.display())))?;
+                rename_with_sidecar(&paths.live, &paths.displaced)?;
+                sync_dir(parent)?;
+            } else if sidecar_of(&paths.live).exists() {
+                // A record with no volume (an earlier copy that went): it
+                // would claim the moved copy was made by its backend.
+                fs::rename(sidecar_of(&paths.live), sidecar_of(&paths.displaced))
+                    .map_err(io_error("move a stale volume record aside"))?;
                 sync_dir(parent)?;
             }
             fs::rename(&paths.staged, &paths.live)
@@ -796,7 +841,7 @@ pub fn tombstone(live: &Path, id: MoveId, epoch: u64) -> Result<Option<PathBuf>,
     if !live.exists() {
         return Ok(None);
     }
-    fs::rename(live, &tomb).map_err(io_error(format!("tombstone {}", live.display())))?;
+    rename_with_sidecar(live, &tomb)?;
     sync_dir(live.parent().unwrap_or(Path::new(".")))?;
     Ok(Some(tomb))
 }
@@ -1095,11 +1140,52 @@ mod tests {
     }
 
     #[test]
+    fn a_volumes_record_travels_with_it() {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("data");
+        fs::create_dir(&live).unwrap();
+        fs::write(sidecar_of(&live), b"{}").unwrap();
+        let tomb = tombstone(&live, ID, 3).unwrap().unwrap();
+        assert!(
+            !sidecar_of(&live).exists(),
+            "no record claims the live name"
+        );
+        assert!(sidecar_of(&tomb).exists());
+
+        // The target: an old copy and its record move aside together.
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let live = target.path().join("data");
+        fs::create_dir(&live).unwrap();
+        fs::write(sidecar_of(&live), b"{}").unwrap();
+        let paths = MovePaths::of(&live, ID);
+        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
+        assert!(switch(&paths, ID).unwrap());
+        assert!(
+            !sidecar_of(&live).exists(),
+            "the old record doesn't claim the new copy"
+        );
+        assert!(sidecar_of(&paths.displaced).exists());
+    }
+
+    #[test]
     fn a_chunk_read_never_follows_a_symlink_or_leaves_the_root() {
         let root = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/etc/passwd", root.path().join("ln")).unwrap();
         assert!(read_chunk(root.path(), "ln", 0, 10).is_err());
         assert!(read_chunk(root.path(), "../x", 0, 10).is_err());
         assert!(read_chunk(root.path(), "/etc/passwd", 0, 10).is_err());
+        // Through a symlinked directory.
+        std::os::unix::fs::symlink("/etc", root.path().join("etc")).unwrap();
+        assert!(read_chunk(root.path(), "etc/passwd", 0, 10).is_err());
+        fs::create_dir(root.path().join("dir")).unwrap();
+        assert!(read_chunk(root.path(), "dir", 0, 10).is_err(), "not a file");
+        fs::write(root.path().join("dir/f"), b"hello").unwrap();
+        assert_eq!(read_chunk(root.path(), "dir/f", 1, 3).unwrap(), b"ell");
     }
 }

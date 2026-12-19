@@ -372,3 +372,165 @@ pub(super) async fn move_report_handler(
     }))
     .into_response()
 }
+
+/// What a target asks a source for, beyond the move.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct ChunkQuery {
+    /// The volume's mount path in the app's spec.
+    volume: String,
+    /// The file's path inside the volume.
+    path: String,
+    /// Where to start.
+    offset: u64,
+    /// How many bytes at most.
+    len: u64,
+}
+
+/// The move a source serves its frozen volumes for, after checking it may:
+/// the move carries volumes, this node is its source, the source has
+/// fenced and stopped the replica (the move is past `SourceFenced` and not
+/// yet activated), and over TLS the caller is the move's target.
+// `Response` is large but it IS the HTTP reply to send on failure.
+#[allow(clippy::result_large_err)]
+async fn served_move(
+    state: &ApiState,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
+    id: &str,
+) -> Result<(MoveRecord, Vec<String>, std::path::PathBuf), Response> {
+    let credential_free = super::internal::credential_free_development_cluster(auth, state).await;
+    if !credential_free {
+        crate::sesame::auth::require_system(auth)?;
+    }
+    let id: MoveId = id
+        .parse()
+        .map_err(|reason: String| refuse(StatusCode::BAD_REQUEST, reason))?;
+    let Some(council) = &state.council else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not running in cluster mode",
+        ));
+    };
+    let found = council
+        .read_desired(|desired| {
+            let record = desired.moves.records.get(&id)?.clone();
+            let volumes = desired
+                .apps
+                .get(&record.replica.app)
+                .map(crate::bun::volume_retirement::declared_managed_volumes)
+                .unwrap_or_default();
+            Some((record, volumes))
+        })
+        .await;
+    let Some((record, volumes)) = found else {
+        return Err(refuse(StatusCode::NOT_FOUND, format!("no move {id}")));
+    };
+    if !record.carries_volumes
+        || !matches!(
+            record.phase,
+            crate::moves::MovePhase::SourceFenced | crate::moves::MovePhase::StateReady
+        )
+    {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "move {id} is {}; its volumes aren't being carried now",
+                record.phase
+            ),
+        ));
+    }
+    if state.node_name.as_deref() != Some(record.source.0.as_str()) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!("move {id}'s source is {}, not this node", record.source),
+        ));
+    }
+    super::addresses::authorise_node(state, council, peer, &record.target.0).await?;
+    let volumes_dir = super::ask_agent(&state.cmd_tx, |response| AgentCommand::VolumesDir {
+        response,
+    })
+    .await?;
+    Ok((record, volumes, volumes_dir))
+}
+
+/// `GET /v1/moves/{id}/volumes` — the source's manifests of the replica's
+/// managed volumes, its frozen cut, for the move's target (#657).
+pub(super) async fn move_volumes_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Response {
+    let (record, volumes, volumes_dir) =
+        match served_move(&state, auth.as_deref(), peer.as_deref(), &id).await {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
+    let built = tokio::task::spawn_blocking(move || {
+        volumes
+            .iter()
+            .map(|volume| {
+                let live = crate::grill::volume::managed_host_path(
+                    &volumes_dir,
+                    &record.replica.app.namespace,
+                    &record.replica.app.name,
+                    std::path::Path::new(volume),
+                )
+                .map_err(|error| error.to_string())?;
+                crate::moves::volume::build_manifest(&live, record.id, record.epoch, volume)
+                    .map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .await;
+    match built {
+        Ok(Ok(manifests)) => Json(manifests).into_response(),
+        Ok(Err(reason)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, reason),
+        Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+/// `GET /v1/moves/{id}/volumes/chunk` — one chunk of one file of the
+/// source's frozen copy, for the move's target (#657).
+pub(super) async fn move_volume_chunk_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ChunkQuery>,
+) -> Response {
+    let (record, volumes, volumes_dir) =
+        match served_move(&state, auth.as_deref(), peer.as_deref(), &id).await {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
+    if !volumes.contains(&query.volume) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} isn't a managed volume of {}",
+                query.volume, record.replica.app
+            ),
+        );
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        let live = crate::grill::volume::managed_host_path(
+            &volumes_dir,
+            &record.replica.app.namespace,
+            &record.replica.app.name,
+            std::path::Path::new(&query.volume),
+        )
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        crate::moves::volume::read_chunk(&live, &query.path, query.offset, query.len)
+    })
+    .await;
+    match read {
+        Ok(Ok(bytes)) => (
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(error)) => refuse(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}

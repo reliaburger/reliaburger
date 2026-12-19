@@ -317,6 +317,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
     route(Post, "/v1/moves/report", System),
+    // A source serves its frozen volume copy to the move's target only.
+    route(Get, "/v1/moves/{id}/volumes", System),
+    route(Get, "/v1/moves/{id}/volumes/chunk", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin

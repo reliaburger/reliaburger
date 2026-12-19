@@ -742,6 +742,17 @@ fn write_sidecar(host_path: &Path, sidecar: &VolumeSidecar) -> Result<(), Volume
     Ok(())
 }
 
+/// Where `namespace/app`'s managed volume for `mount_path` lives on this
+/// node, below `volumes_dir` (#657: a cold move serves and imports it).
+pub(crate) fn managed_host_path(
+    volumes_dir: &Path,
+    namespace: &str,
+    app_name: &str,
+    mount_path: &Path,
+) -> Result<PathBuf, VolumeError> {
+    Ok(volumes_dir.join(managed_relative_path(namespace, app_name, mount_path)?))
+}
+
 /// The path of a managed volume below the volumes directory:
 /// `namespace/app/<mount path>`. Every component must be a plain name.
 fn managed_relative_path(

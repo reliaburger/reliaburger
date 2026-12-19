@@ -39,6 +39,14 @@ pub struct MoveOrder {
     pub epoch: u64,
     /// Where the move stands.
     pub phase: MovePhase,
+    /// The mount paths of the managed volumes the move carries; empty for a
+    /// replica with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    /// The other node of the move: the source for a target, the target for
+    /// a source. A target fetches the volumes from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<NodeId>,
 }
 
 /// The moves one node takes part in.
@@ -428,6 +436,8 @@ mod tests {
             replica: web(),
             epoch: 0,
             phase,
+            volumes: Vec::new(),
+            peer: None,
         }
     }
 

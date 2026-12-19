@@ -123,9 +123,14 @@ async fn web_on_node_a(council: &CouncilNode, router: &axum::Router) -> AppId {
 
 /// What `/v1/placements/{node}` would hand `node` about `web`.
 async fn assignment_for(council: &CouncilNode, node: &str) -> NodeAssignments {
+    assignment_of(council, node, "web").await
+}
+
+/// What `/v1/placements/{node}` would hand `node` about `app`.
+async fn assignment_of(council: &CouncilNode, node: &str, app: &str) -> NodeAssignments {
     let desired = council.desired_state().await;
     let node_id = NodeId::new(node);
-    let web = AppId::new("web", "default");
+    let web = AppId::new(app, "default");
     let ordinals: Vec<u32> = desired
         .scheduling
         .get(&web)
@@ -141,7 +146,7 @@ async fn assignment_for(council: &CouncilNode, node: &str) -> NodeAssignments {
     let mut apps = Vec::new();
     if !ordinals.is_empty() {
         apps.push(NodeAssignment {
-            name: "web".into(),
+            name: app.into(),
             namespace: "default".into(),
             ordinals,
             spec: desired.apps[&web].clone(),
@@ -482,4 +487,187 @@ fn replica(app: &AppId) -> reliaburger::moves::Replica {
         app: app.clone(),
         ordinal: 0,
     }
+}
+
+/// A node's API, serving as `node_name`, with an agent that knows only its
+/// volumes directory.
+async fn node_api(
+    council: &Arc<CouncilNode>,
+    node_name: &str,
+    volumes_dir: std::path::PathBuf,
+) -> (
+    std::net::SocketAddr,
+    mpsc::Sender<reliaburger::bun::agent::AgentCommand>,
+) {
+    let (tx, mut rx) = mpsc::channel::<reliaburger::bun::agent::AgentCommand>(32);
+    tokio::spawn(async move {
+        while let Some(command) = rx.recv().await {
+            if let reliaburger::bun::agent::AgentCommand::VolumesDir { response } = command {
+                let _ = response.send(volumes_dir.clone());
+            }
+        }
+    });
+    let router = reliaburger::bun::api::router_with_upgrade(
+        tx.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(council)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        Some(node_name.to_string()),
+        reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
+        reliaburger::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        reliaburger::bun::capabilities::StaticCapabilities::default(),
+        reliaburger::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (address, tx)
+}
+
+/// Step 2's end to end, on one host: a volume app's data travels from the
+/// source's volumes directory to the target's over the source's API, is
+/// switched in at activation, and the source keeps a labelled tombstone.
+#[tokio::test]
+async fn a_volume_travels_with_its_replica() {
+    let council = single_node_leader().await;
+    let router = api_router(&council);
+    let (status, body) = post(
+        &router,
+        "/v1/apply",
+        "[app.db]\nimage = 'db:v1'\nreplicas = 1\n[[app.db.volumes]]\npath = '/data'\n",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let db = AppId::new("db", "default");
+    let expected_log_id = council.desired_state().await.last_applied_log;
+    council
+        .write(RaftRequest::SchedulingDecisions {
+            expected_log_id,
+            decisions: vec![SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![Placement {
+                    node_id: NodeId::new("node-a"),
+                    resources: Resources::new(100, 0, 0),
+                    ordinal: 0,
+                }],
+            }],
+        })
+        .await
+        .unwrap();
+
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a_live = a_dir.path().join("default/db/data");
+    std::fs::create_dir_all(a_live.join("pg")).unwrap();
+    std::fs::write(a_live.join("pg/PG_VERSION"), b"16\n").unwrap();
+    std::fs::write(a_live.join("ledger"), b"write 1\nwrite 2\n").unwrap();
+    let (a_address, a_agent) = node_api(&council, "node-a", a_dir.path().to_path_buf()).await;
+    let (_b_address, b_agent) = node_api(&council, "node-b", b_dir.path().to_path_buf()).await;
+
+    let (status, body) = post(
+        &router,
+        "/v1/moves",
+        r#"{"app":"db","namespace":"default","to":"node-b"}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let record: MoveRecord = serde_json::from_str(&body).unwrap();
+    assert!(record.carries_volumes);
+
+    let mut directory = reliaburger::mustard::directory::NodeDirectory::default();
+    directory.endpoints.insert(
+        NodeId::new("node-a"),
+        reliaburger::mustard::directory::NodeEndpoints {
+            api_address: a_address,
+            reporting_address: a_address,
+        },
+    );
+    let (_directory_tx, directory_rx) = tokio::sync::watch::channel(directory);
+    let http = reliaburger::cluster::ClusterHttp::plaintext();
+    let links = |agent| reliaburger::cluster::move_guard::VolumeLinks {
+        cmd_tx: agent,
+        cluster_http: &http,
+        service_token: &None,
+        directory: &directory_rx,
+    };
+    let mut node_a = MoveGuard::load(None).unwrap();
+    let mut node_b = MoveGuard::load(None).unwrap();
+    let pass = async |guard: &mut MoveGuard, node: &str, agent| {
+        let mut assignments = assignment_of(&council, node, "db").await;
+        guard.admit(&mut assignments).await.unwrap();
+        guard.carry_volumes(&links(agent), &mut assignments).await;
+        let reports = guard.reports(node, &assignments, &[]);
+        council.move_reports().lock().await.extend(reports);
+        assignments
+    };
+
+    pass(&mut node_b, "node-b", &b_agent).await;
+    leader_until(&council, MovePhase::Prepared).await;
+    pass(&mut node_a, "node-a", &a_agent).await;
+    leader_until(&council, MovePhase::SourceFenced).await;
+    round(&council).await;
+    assert_eq!(
+        the_move(&council).await.phase,
+        MovePhase::SourceFenced,
+        "no activation before the target holds the copy"
+    );
+
+    // The target imports in the background; a later pass reports it.
+    let imported = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            pass(&mut node_b, "node-b", &b_agent).await;
+            round(&council).await;
+            if the_move(&council).await.phase != MovePhase::SourceFenced {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(imported.is_ok(), "the import never finished");
+    leader_until(&council, MovePhase::ActivationAuthorised).await;
+
+    let on_b = pass(&mut node_b, "node-b", &b_agent).await;
+    assert_eq!(on_b.apps[0].ordinals, vec![0], "the target may start it");
+    let b_live = b_dir.path().join("default/db/data");
+    assert_eq!(
+        std::fs::read(b_live.join("ledger")).unwrap(),
+        b"write 1\nwrite 2\n"
+    );
+    assert_eq!(
+        std::fs::read(b_live.join("pg/PG_VERSION")).unwrap(),
+        b"16\n"
+    );
+
+    pass(&mut node_a, "node-a", &a_agent).await;
+    assert!(!a_live.exists(), "the source's copy isn't live any more");
+    let tomb = a_dir
+        .path()
+        .join(format!("default/db/data.move-tombstone-{}-e0", record.id));
+    assert_eq!(
+        std::fs::read(tomb.join("ledger")).unwrap(),
+        b"write 1\nwrite 2\n"
+    );
 }

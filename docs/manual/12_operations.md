@@ -544,8 +544,17 @@ progress. After activation:
   would be without a move (a volume app waits for the node that holds its
   data, as it always does).
 
-The council refuses a move, and says why, for an app with a managed volume
-(carrying volumes comes in a later 0.4.1 step), one that reads a host path,
+A replica with a managed volume carries it: once the source has stopped,
+the target copies the volume from the source over the cluster's node
+certificates, checks every file against the source's digest, and only then
+lets the move activate; the source keeps its old copy as
+`<volume>.move-tombstone-<id>-e<epoch>` beside the volume, which
+`relish volumes` lists and `relish volumes delete` removes. On this train only
+plain-directory volumes move (not loop-ext4 or Btrfs yet).
+
+The council refuses a move, and says why, for a volume app with another
+replica on the source or the target (a volume belongs to its app on each
+node), one that reads a host path,
 a daemon set, an app whose rollout is in flight, a replica already moving,
 and a target that's retired or cordoned; `relish move` also refuses a target
 gossip doesn't see alive. An app may have as many replicas moving at once as

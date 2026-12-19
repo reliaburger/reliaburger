@@ -65,18 +65,36 @@ pub fn node_view(
         })
         .collect();
     let mut moves = node::NodeMoves::default();
-    for record in state.moves.live() {
-        let order = || node::MoveOrder {
+    for record in state.moves.records.values() {
+        let volumes = || {
+            if !record.carries_volumes {
+                return Vec::new();
+            }
+            state
+                .apps
+                .get(&record.replica.app)
+                .map(crate::bun::volume_retirement::declared_managed_volumes)
+                .unwrap_or_default()
+        };
+        let order = |peer: &crate::meat::NodeId| node::MoveOrder {
             id: record.id,
             replica: record.replica.clone(),
             epoch: record.epoch,
             phase: record.phase,
+            volumes: volumes(),
+            peer: Some(peer.clone()),
         };
-        if &record.source == node {
-            moves.outgoing.push(order());
+        let live = !record.phase.is_finished();
+        // A source also hears of a move that has just ended, so it labels
+        // its old copy as a tombstone even when the move finished between
+        // two of its polls.
+        let handed_on = record.carries_volumes
+            && matches!(record.phase, MovePhase::Completed | MovePhase::Released);
+        if &record.source == node && (live || handed_on) {
+            moves.outgoing.push(order(&record.target));
         }
-        if &record.target == node {
-            moves.incoming.push(order());
+        if &record.target == node && live {
+            moves.incoming.push(order(&record.source));
         }
     }
     (grants, moves)

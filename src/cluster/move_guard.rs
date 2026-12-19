@@ -8,22 +8,27 @@
 //! scaled in, and an app left with none retires. Once a pass has run, the
 //! guard tells the leader what it sees ([`MoveGuard::reports`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::bun::agent::InstanceStatus;
 use crate::cluster::orchestrate::NodeAssignments;
 use crate::grill::InstanceIdentity;
 use crate::meat::NodeId;
+use crate::moves::MovePhase;
 use crate::moves::fence::{self, MoveFence};
-use crate::moves::node::{self, MoveReport, NodeMoves, Observed};
+use crate::moves::node::{self, MoveOrder, MoveReport, NodeMoves, Observed};
 use crate::moves::types::Replica;
 
 /// The node's fence, and where it lives.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MoveGuard {
     /// Moves whose managed volumes this node, as their target, holds a
     /// durable, verified copy of.
     imported: std::collections::BTreeSet<crate::moves::MoveId>,
+    /// Imports in flight, one task per move.
+    imports: std::collections::HashMap<crate::moves::MoveId, ImportTask>,
+    /// The node's managed volumes directory, once the agent has said.
+    volumes_dir: Option<PathBuf>,
     /// `None` for an ephemeral test node with no state directory: its fence
     /// lives in memory only.
     path: Option<PathBuf>,
@@ -41,9 +46,9 @@ impl MoveGuard {
             None => MoveFence::default(),
         };
         Ok(Self {
-            imported: Default::default(),
             path,
             fence,
+            ..Self::default()
         })
     }
 
@@ -144,6 +149,306 @@ impl MoveGuard {
     }
 }
 
+type ImportTask = tokio::task::JoinHandle<Result<(), String>>;
+
+/// How a node reaches another to carry a volume.
+pub struct VolumeLinks<'a> {
+    /// The node's agent, for its volumes directory.
+    pub cmd_tx: &'a tokio::sync::mpsc::Sender<crate::bun::agent::AgentCommand>,
+    /// mTLS to other nodes.
+    pub cluster_http: &'a crate::cluster::ClusterHttp,
+    /// The node's service token.
+    pub service_token: &'a Option<String>,
+    /// Where every node's API is.
+    pub directory: &'a tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>,
+}
+
+impl MoveGuard {
+    /// Carry the volumes of this node's moves (#657, step 2), after
+    /// [`MoveGuard::admit`] and before the reconciler deploys anything:
+    ///
+    /// - as a target, import each move's volumes once its source has
+    ///   fenced (in the background; a finished import is reported
+    ///   `Imported`), and once the move has activated make the imported
+    ///   copy the live volume. A replica whose copy can't be switched in is
+    ///   left out of the assignment: it must never start on an empty volume;
+    /// - as a source, once the move has activated, rename its old copy to a
+    ///   labelled tombstone.
+    pub async fn carry_volumes(
+        &mut self,
+        links: &VolumeLinks<'_>,
+        assignments: &mut NodeAssignments,
+    ) {
+        let carrying = assignments
+            .moves
+            .incoming
+            .iter()
+            .chain(&assignments.moves.outgoing)
+            .any(|order| !order.volumes.is_empty());
+        if !carrying {
+            return;
+        }
+        let Some(volumes_dir) = self.volumes_dir(links).await else {
+            return;
+        };
+        self.reap_imports().await;
+        let incoming: Vec<_> = assignments
+            .moves
+            .incoming
+            .iter()
+            .filter(|order| !order.volumes.is_empty())
+            .cloned()
+            .collect();
+        for order in &incoming {
+            match order.phase {
+                MovePhase::SourceFenced
+                    if !self.imported.contains(&order.id)
+                        && !self.imports.contains_key(&order.id) =>
+                {
+                    self.start_import(links, &volumes_dir, order);
+                }
+                phase if phase.activated() => {
+                    let switched = switch_in(&volumes_dir, order).await;
+                    if let Err(reason) = switched {
+                        crate::diag!(
+                            "moves: {} can't start here yet: its moved volume isn't in place ({reason})",
+                            order.replica
+                        );
+                        strip_replica(assignments, &order.replica);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
+        self.imported.retain(|id| live.contains(id));
+        for order in assignments.moves.outgoing.iter().filter(|order| {
+            !order.volumes.is_empty()
+                && (order.phase.activated()
+                    || matches!(order.phase, MovePhase::Completed | MovePhase::Released))
+        }) {
+            if let Err(reason) = tombstone_source(&volumes_dir, order).await {
+                crate::diag!(
+                    "moves: can't label {}'s old volume: {reason}",
+                    order.replica
+                );
+            }
+        }
+    }
+
+    async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
+        if self.volumes_dir.is_none() {
+            let (response, answer) = tokio::sync::oneshot::channel();
+            let asked = links
+                .cmd_tx
+                .send(crate::bun::agent::AgentCommand::VolumesDir { response })
+                .await;
+            if asked.is_ok() {
+                self.volumes_dir = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+            }
+        }
+        self.volumes_dir.clone()
+    }
+
+    async fn reap_imports(&mut self) {
+        let done: Vec<_> = self
+            .imports
+            .iter()
+            .filter(|(_, task)| task.is_finished())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in done {
+            let Some(task) = self.imports.remove(&id) else {
+                continue;
+            };
+            match task.await {
+                Ok(Ok(())) => {
+                    crate::diag!("moves: {id}'s volumes are here, verified and durable");
+                    self.imported.insert(id);
+                }
+                Ok(Err(reason)) => {
+                    crate::diag!("moves: importing {id}'s volumes failed: {reason}; trying again")
+                }
+                Err(error) => {
+                    crate::diag!("moves: importing {id}'s volumes stopped: {error}; trying again")
+                }
+            }
+        }
+    }
+
+    fn start_import(&mut self, links: &VolumeLinks<'_>, volumes_dir: &Path, order: &MoveOrder) {
+        let Some(source) = order.peer.clone() else {
+            return;
+        };
+        // Copy the source's address out of the directory in one statement.
+        let address = links
+            .directory
+            .borrow()
+            .endpoints
+            .get(&source)
+            .map(|endpoints| endpoints.api_address);
+        let Some(address) = address else {
+            crate::diag!(
+                "moves: {source} has no known API address yet; importing {}'s volumes waits",
+                order.id
+            );
+            return;
+        };
+        let base = links.cluster_http.url(&address.to_string(), "");
+        let client = links.cluster_http.client();
+        let token = links.service_token.clone();
+        let id = order.id;
+        let order = order.clone();
+        let volumes_dir = volumes_dir.to_path_buf();
+        let task =
+            tokio::spawn(
+                async move { import_volumes(client, token, base, volumes_dir, order).await },
+            );
+        self.imports.insert(id, task);
+    }
+}
+
+/// Fetch a move's manifests from its source and import every volume into
+/// staging beside its live path, ending with a durable receipt each.
+async fn import_volumes(
+    client: reqwest::Client,
+    token: Option<String>,
+    base: String,
+    volumes_dir: PathBuf,
+    order: MoveOrder,
+) -> Result<(), String> {
+    let get = move |url: String| {
+        let mut request = client.get(url);
+        if let Some(token) = &token {
+            request = request.bearer_auth(token);
+        }
+        request
+    };
+    let manifests: Vec<crate::moves::volume::VolumeManifest> =
+        get(format!("{base}/v1/moves/{}/volumes", order.id))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| format!("manifests from the source: {error}"))?
+            .json()
+            .await
+            .map_err(|error| format!("manifests from the source: {error}"))?;
+    let handle = tokio::runtime::Handle::current();
+    for manifest in manifests {
+        if !order.volumes.contains(&manifest.volume) {
+            return Err(format!(
+                "the source sent volume {} the move doesn't carry",
+                manifest.volume
+            ));
+        }
+        let live = crate::grill::volume::managed_host_path(
+            &volumes_dir,
+            &order.replica.app.namespace,
+            &order.replica.app.name,
+            Path::new(&manifest.volume),
+        )
+        .map_err(|error| error.to_string())?;
+        let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+        let chunk_url = format!("{base}/v1/moves/{}/volumes/chunk", order.id);
+        let get = get.clone();
+        let handle = handle.clone();
+        let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
+        tokio::task::spawn_blocking(move || {
+            let fetch = |path: &str, offset: u64, len: u64| -> std::io::Result<Vec<u8>> {
+                let request = get(chunk_url.clone()).query(&[
+                    ("volume", volume.as_str()),
+                    ("path", path),
+                    ("offset", &offset.to_string()),
+                    ("len", &len.to_string()),
+                ]);
+                handle.block_on(async {
+                    let response =
+                        tokio::time::timeout(std::time::Duration::from_secs(60), request.send())
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::other("the source didn't answer within 60 s")
+                            })?
+                            .and_then(reqwest::Response::error_for_status)
+                            .map_err(std::io::Error::other)?;
+                    let bytes = response.bytes().await.map_err(std::io::Error::other)?;
+                    Ok(bytes.to_vec())
+                })
+            };
+            crate::moves::volume::import(&manifest, id, epoch, &paths, fetch, |_| false)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
+    Ok(())
+}
+
+/// Make each of a move's imported volumes live on this node, after
+/// activation. Done already is fine; a volume with no receipt is an error.
+async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    tokio::task::spawn_blocking(move || {
+        for volume in &order.volumes {
+            let live = crate::grill::volume::managed_host_path(
+                &volumes_dir,
+                &order.replica.app.namespace,
+                &order.replica.app.name,
+                Path::new(volume),
+            )
+            .map_err(|error| error.to_string())?;
+            let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+            if !crate::moves::volume::switch(&paths, order.id).map_err(|error| error.to_string())? {
+                return Err(format!("no imported copy of {volume} for {}", order.id));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Rename the source's copy of each of a move's volumes to its labelled
+/// tombstone, once the move has activated.
+async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    tokio::task::spawn_blocking(move || {
+        for volume in &order.volumes {
+            let live = crate::grill::volume::managed_host_path(
+                &volumes_dir,
+                &order.replica.app.namespace,
+                &order.replica.app.name,
+                Path::new(volume),
+            )
+            .map_err(|error| error.to_string())?;
+            if let Some(tomb) = crate::moves::volume::tombstone(&live, order.id, order.epoch)
+                .map_err(|error| error.to_string())?
+                && !tomb.exists()
+            {
+                return Err(format!("{} vanished", tomb.display()));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Leave one replica out of the assignment.
+fn strip_replica(assignments: &mut NodeAssignments, replica: &Replica) {
+    for app in &mut assignments.apps {
+        if app.name == replica.app.name && app.namespace == replica.app.namespace {
+            app.ordinals.retain(|ordinal| *ordinal != replica.ordinal);
+        }
+    }
+    assignments.apps.retain(|app| !app.ordinals.is_empty());
+}
+
 /// Remove from each app's ordinals every replica the fence doesn't let this
 /// node run at its granted epoch, and drop apps left with none.
 pub fn strip_fenced(assignments: &mut NodeAssignments, fence: &MoveFence) {
@@ -242,6 +547,8 @@ mod tests {
                 outgoing: phase
                     .map(|phase| MoveOrder {
                         id: MoveId(1),
+                        volumes: Vec::new(),
+                        peer: None,
                         replica: web(1),
                         epoch: 0,
                         phase,

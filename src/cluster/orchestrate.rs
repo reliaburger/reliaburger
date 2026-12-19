@@ -3763,6 +3763,20 @@ fn spawn_placement_reconciler_with_io_timeout(
                 );
                 continue;
             }
+            // Carry the moves' volumes: import as a target, switch the copy
+            // in at activation (or leave the replica out), label the old copy
+            // as a source (#657, step 2).
+            move_guard
+                .carry_volumes(
+                    &crate::cluster::move_guard::VolumeLinks {
+                        cmd_tx: &cmd_tx,
+                        cluster_http: &cluster_http,
+                        service_token: &service_token,
+                        directory: &directory_rx,
+                    },
+                    &mut assignments,
+                )
+                .await;
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -5051,6 +5065,8 @@ mod tests {
                     replica: replica.clone(),
                     epoch: 0,
                     phase: MovePhase::Prepared,
+                    volumes: Vec::new(),
+                    peer: None,
                 }],
                 incoming: vec![],
             },

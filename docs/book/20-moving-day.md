@@ -796,3 +796,51 @@ the node's fence now records which council its epochs belong to, the root
 CA and the recovery epoch, so a council recovered from an old backup, whose
 epochs start again from zero, doesn't find every replica a node once gave up
 stripped from it forever.
+
+### Carrying the data
+
+Step 2 is the bytes, and it reuses every idea from step 1: nothing counts
+until it's durable, and every step can be repeated after a crash.
+
+The source's copy is frozen the moment the replica stops, so the source can
+describe it exactly: `moves::volume::build_manifest` walks the volume and
+writes down every directory, file and symlink, with its mode, owner, size and
+SHA-256, and which files are hard links of each other. The manifest names the
+move and its epoch and carries a digest over all of it, so a target can't be
+handed a manifest for another move, or one altered on the way.
+
+The target treats that manifest as hostile until proven otherwise.
+`VolumeManifest::validate` refuses, before a single byte is written, any path
+that's absolute, has a `..` in it, goes through a symlink, or names a symlink
+pointing outside the volume. Then `import` writes into a staging directory
+next to the volume, never the volume itself, checks each file's digest as it
+arrives (a file changed in place to the same size and the same mtime is
+caught, which is why the issue says "never size-and-mtime alone"), syncs every
+file and every directory, and only then writes a receipt. The receipt is the
+whole point. A crash anywhere before it leaves staging that means nothing;
+the next attempt deletes it and starts again. A crash after it leaves a
+complete copy that the next pass picks up as done.
+
+The source's side of the conversation has its own trap. A target asks for
+"bytes 0 to 1 MiB of `pg/base/1`", and a naive server would open
+`volume/pg/base/1`. If `pg` were a symlink to `/etc`, that's a read outside
+the volume. So `read_chunk` opens every path component relative to the one
+before with `O_NOFOLLOW`, using `nix::fcntl::openat`: the kernel, not a
+string check, guarantees the path never leaves the directory it started in.
+
+At activation, `switch` makes the copy live with two renames: whatever was at
+the live name moves aside, labelled with the move, and the staging takes its
+place. A rename is atomic, so at every instant the live name points at one
+complete copy or another, and `switch` is written so running it again
+finishes whatever a crash interrupted. The source never deletes its copy:
+it renames it to a tombstone labelled with the move and its epoch, and its
+`.volume.json` record goes with it, so no record is left claiming a volume
+that isn't there.
+
+There's a small Rust lesson in how the target fetches chunks. The import is
+blocking file I/O, so it runs on `spawn_blocking`, but each chunk comes over
+HTTP, which is async. The blocking thread calls back into the runtime with
+`Handle::block_on`, which is allowed on a thread `spawn_blocking` started and
+would deadlock on one of the runtime's own worker threads. The import never
+holds the reconciler up: it runs in the background, and the reconciler
+reports `Imported` on the pass after it finishes.

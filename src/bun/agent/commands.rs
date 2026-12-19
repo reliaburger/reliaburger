@@ -290,6 +290,12 @@ pub enum AgentCommand {
     VolumeInventory {
         response: oneshot::Sender<Vec<crate::grill::volume::ManagedVolumeRecord>>,
     },
+    /// The node's managed volumes directory, for a cold move carrying a
+    /// volume (#657): the source serves its frozen copy from it, the target
+    /// imports beside it.
+    VolumesDir {
+        response: oneshot::Sender<std::path::PathBuf>,
+    },
     /// Remove one managed volume no app claims (#2121). The API has already
     /// asked the desired state; the agent refuses while an instance of the
     /// app is on this node or another operation holds its volumes.
@@ -485,6 +491,7 @@ impl AgentCommand {
             AgentCommand::SnapshotDelete { .. } => "snapshot_delete",
             AgentCommand::VolumeInventory { .. } => "volume_inventory",
             AgentCommand::VolumeRemove { .. } => "volume_remove",
+            AgentCommand::VolumesDir { .. } => "volumes_dir",
             AgentCommand::Resolve { .. } => "resolve",
             AgentCommand::ResolveAll { .. } => "resolve_all",
             AgentCommand::SyncClusterCatalog { .. } => "sync_cluster_catalog",
@@ -1007,6 +1014,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     let manager = crate::grill::volume::VolumeManager::new(volumes_dir);
                     let _ = response.send(manager.inventory());
                 });
+            }
+            AgentCommand::VolumesDir { response } => {
+                let _ = response.send(self.volumes_dir.clone());
             }
             AgentCommand::VolumeRemove {
                 namespace,

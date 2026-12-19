@@ -119,6 +119,57 @@ The target reports `Prepared` as soon as it sees the move; it pulls the image
 when it starts the replica. Pulling ahead, while the move is prepared, comes
 with the volume transfer in step 2.
 
+## Carrying a volume (step 2)
+
+`src/moves/volume.rs`, driven by `MoveGuard::carry_volumes` on each node.
+
+A volume app may move unless another of its replicas uses the app's volume
+on the source or the target (a managed volume is per app per node;
+`SharedVolume`). Its record says it `carries_volumes`, and the leader then
+takes `SourceFenced` to `StateReady` only on the target's `Imported` report.
+
+1. **The source's cut.** Once the source has fenced and stopped the replica,
+   its copy is frozen. `GET /v1/moves/{id}/volumes` (node-to-node, only to
+   the move's target, only while the move is `SourceFenced` or `StateReady`)
+   answers a `VolumeManifest` per volume: every directory, file and symlink
+   with its mode, owner, size and SHA-256, hard links named by their first
+   path, bound to the move, its epoch and a digest over everything.
+   `GET /v1/moves/{id}/volumes/chunk` serves a file's bytes, opening each
+   path component relative to the last and never following a symlink.
+2. **The target's import.** In the background, the target validates each
+   manifest before writing anything (absolute paths, `..`, paths through a
+   symlink, symlinks that point outside the volume and hard links to
+   anything but an earlier file are all refused), imports into
+   `<volume>.move-staged-<id>` beside the live path, checks every file's
+   digest (never size and mtime alone), leaves all-zero blocks as holes,
+   applies modes and (as root) owners, syncs every file and directory, and
+   only then writes a durable receipt, `<volume>.move-receipt-<id>.json`.
+   Without a receipt the staging is nothing; with one the target reports
+   `Imported`.
+3. **Activation.** Before the target's reconciler deploys the replica, it
+   switches each volume in: an earlier copy at the live path (and its
+   `.volume.json` record) moves aside to `<volume>.move-displaced-<id>`, and
+   the staging takes the live name. Every step is a rename, and the switch
+   runs again after a crash at any point. A replica whose copy can't be
+   switched in is left out of the assignment: it never starts on an empty
+   volume.
+4. **The source's tombstone.** Once the move has activated (or ended, which
+   the leader keeps telling the source about for a while), the source renames
+   its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.
+   Nothing mounts it again. It shows in `relish volumes` as a volume no app
+   declares, so `relish volumes delete` can remove it.
+5. **Claims.** While a move holds its replica, `relish volumes delete` and
+   `relish wtf` treat both copies as claimed (`VolumeClaim::Moving`).
+
+Crash tests stop the import after every directory, file sync, link,
+directory sync, receipt write and receipt rename, and check that exactly one
+copy is authoritative: before the receipt the source's; from it on the
+target's, which the switch completes.
+
+Not yet: loop-ext4 and Btrfs backends (step 3), xattrs and ACLs, the
+tombstone's retention and removal, pulling the image while the move is
+prepared, and a resumable transfer (an interrupted import starts again).
+
 ## Activation is a one-way door
 
 `ActivationAuthorised` commits before the target can start anything. After it,
