@@ -477,6 +477,18 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// A fault's type as data (#2353): `FaultSummary`, each row of `GET
+/// /v1/fault` and of a routed injection's answer, carries a required
+/// `kind`, the fault's `FaultType`, beside the `fault_type` text. The
+/// replica rail counts a peer's pauses and recent kills from it, and `relish
+/// wtf` and `relish agent` read what a fault does from it, instead of
+/// parsing the text. A list without `kind` doesn't decode, so a node from
+/// before can't hand the rail a list it would misread as "nothing out of
+/// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// Leader-coordinated rollouts (#1776): `AppRollouts::active`, `history`
+/// and `generation` in the council's rollout records, and the
+/// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
+/// can't read the entry; this bump already keeps it out of the cluster.
 /// Cold moves (#657): `DesiredState::moves` (every move record and each
 /// moved replica's ownership epoch) and the `RaftRequest::Move` entry that
 /// changes it. A node's `move-fence.json` is new durable node state at

@@ -22,7 +22,8 @@ async fn connect(
             .unwrap()
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // Hang guards on loopback TLS, which takes milliseconds (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         TlsConnector::from(Arc::new(config))
             .connect(
                 ServerName::try_from("web.example").unwrap(),
@@ -40,7 +41,8 @@ fn leaf(stream: &TlsStream<TcpStream>) -> CertificateDer<'static> {
 }
 
 async fn request(stream: &mut TlsStream<TcpStream>) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // A hang guard on a loopback request (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         stream
             .write_all(b"GET / HTTP/1.1\r\nHost: web.example\r\n\r\n")
             .await
@@ -94,7 +96,8 @@ async fn operator_files_reload_only_as_a_valid_pair_and_keep_existing_connection
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(leaf(&connect(address, &roots).await), *first.cert.der());
     std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A hang guard: the reload shows or never does (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if leaf(&connect(address, &roots).await) == *second.cert.der() {
                 break;

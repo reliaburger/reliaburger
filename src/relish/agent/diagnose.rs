@@ -521,11 +521,9 @@ pub(crate) fn show_step(path: &str, line: usize, why: &str) -> NextStep {
     }
 }
 
-/// The lines of `text` before its test module.
+/// The lines of `text`, with its `#[cfg(test)]` items blank.
 pub(crate) fn non_test_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .take_while(|line| line.trim() != "#[cfg(test)]")
-        .collect()
+    super::source::production_lines(text)
 }
 
 /// Every line in [`DECIDING_FILE`], outside its tests, that names `id` as a
@@ -764,7 +762,10 @@ pub fn constant_definitions(bundle: &Bundle, name: &str) -> Vec<SourceSite> {
     let needle = format!("const {name}:");
     bundle
         .texts()
-        .filter(|(path, _)| path.starts_with("src/") && path.ends_with(".rs"))
+        // Only a file that names it is worth reading as Rust.
+        .filter(|(path, text)| {
+            path.starts_with("src/") && path.ends_with(".rs") && text.contains(&needle)
+        })
         .flat_map(|(path, text)| {
             non_test_lines(text)
                 .into_iter()
@@ -1442,6 +1443,33 @@ mod tests {
                 "{id} isn't in wtf::findings"
             );
         }
+    }
+
+    /// #3024: a test-only item partway down a file doesn't hide the
+    /// production code below it, and the test module stays hidden.
+    #[test]
+    fn a_constant_below_a_test_only_item_is_found() {
+        let text = "\
+#[cfg(test)]
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+pub const BELOW_A_TEST_ITEM: u64 = 1;
+
+#[cfg(test)]
+mod tests {
+    const INSIDE_THE_TESTS: u64 = 2;
+}
+";
+        let bundle = fixture::bundle_with(&[("src/sesame/token.rs", text)]);
+        let found = constant_definitions(&bundle, "BELOW_A_TEST_ITEM");
+        assert_eq!(
+            found
+                .iter()
+                .map(|site| (site.path.as_str(), site.line))
+                .collect::<Vec<_>>(),
+            [("src/sesame/token.rs", 4)]
+        );
+        assert!(constant_definitions(&bundle, "INSIDE_THE_TESTS").is_empty());
     }
 
     #[test]

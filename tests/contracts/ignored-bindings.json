@@ -1441,6 +1441,12 @@
   },
   {
     "source": "tests/owned_network.rs",
+    "function": "a_batch_that_fails_part_way_is_torn_down_like_single_commands",
+    "binary": "reliaburger::owned_network",
+    "test": "a_batch_that_fails_part_way_is_torn_down_like_single_commands"
+  },
+  {
+    "source": "tests/owned_network.rs",
     "function": "a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it",
     "binary": "reliaburger::owned_network",
     "test": "a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it"
@@ -1450,6 +1456,12 @@
     "function": "a_sweep_releases_the_namespace_of_a_test_that_died",
     "binary": "reliaburger::owned_network",
     "test": "a_sweep_releases_the_namespace_of_a_test_that_died"
+  },
+  {
+    "source": "tests/owned_network.rs",
+    "function": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+    "binary": "reliaburger::owned_network",
+    "test": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones"
   },
   {
     "source": "tests/owned_rootless.rs",
@@ -1900,6 +1912,18 @@
     "function": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy",
     "binary": "reliaburger::placement",
     "test": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rollout_finishes_once_through_a_leader_kill",
+    "binary": "reliaburger::placement",
+    "test": "a_rollout_finishes_once_through_a_leader_kill"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+    "binary": "reliaburger::placement",
+    "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
   },
   {
     "source": "tests/placement.rs",

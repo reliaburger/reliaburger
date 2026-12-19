@@ -15,24 +15,36 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 > Bun performs the actual local rolling replacement, bounded by the app's
 > `[deploy]` table *per node*.
 >
-> The leader releases a spec change one node at a time (decision D10-C): its
-> `/v1/placements/{node}` answer hands the new spec to the first node, by node
-> id, that hasn't converged on it, and holds every later node on the app's last
-> fully rolled-out spec (`held = true`) until that node reports its share
-> healthy on the new one. Progress comes from the nodes' state reports (each
-> reconciler's converged version, `StateReport::rollouts`, plus instance
-> health), never from leader-held state, so a new leader resumes where the old
-> one stopped. The council holds only `DesiredState::rollouts`: per app, the
-> last ten distinct specs that rolled out healthy everywhere
-> (`RolloutReleased`) and the spec whose rollout failed (`RolloutFailed`,
-> decision D11-B). A node whose rollout aborts posts `/v1/rollouts/failed` to
-> the leader; the leader stops releasing that spec until a different one is
-> applied. A held node keeps what it runs: it starts the held spec only as a
-> first placement, or after it lost its share (a pending entry with no live
-> instance, after a restart or power cut, #2700), and follows a scale change
-> only of the version it already runs. A node reports only for itself: over mTLS the report's `node` must
-> match the caller's certificate identity, as for placements. Full leader-coordinated rollouts, with one cluster-wide surge and
-> unavailable budget, remain the target described below.
+> The leader coordinates each rollout with one cluster-wide budget held in
+> Raft (#1776, building on #692's decision D10-C). When an app's spec
+> changes, the leader starts a rollout in `AppRollouts::active` (the
+> version, the budget from the app's `[deploy]` table read for the whole
+> cluster, and the steps) and grants nodes steps, in node-id order, while
+> the budget lasts (`plan_advance` in `src/cluster/rollout.rs`). It commits
+> every change (`RaftRequest::RolloutsAdvanced`) before its
+> `/v1/placements/{node}` answer hands the new spec to the node; every node
+> without a step, that runs something of the app, is held on the app's last
+> fully rolled-out spec (`held = true`). A step finishes when its node
+> reports its share healthy on the step's version. Progress still comes
+> from the nodes' state reports (each reconciler's converged version,
+> `StateReport::rollouts`, plus instance health); the council holds the
+> plan and the ledger, so a new leader carries on with the same steps and
+> never grants the budget twice. A newer spec supersedes the rollout in
+> flight, and a rollback is a rollout that spends the same budget (§3.2).
+> Besides `active`, the council keeps per app the last ten ended rollouts
+> (`history`), the last ten distinct specs that rolled out healthy
+> everywhere (`RolloutReleased`) and the spec whose rollout failed
+> (`RolloutFailed`, decision D11-B). A node whose rollout aborts posts
+> `/v1/rollouts/failed` to the leader; the leader grants no new step for
+> that spec until a different one is applied. A held node keeps what it
+> runs: it starts the held spec only as a first placement, or after it lost
+> its share (a pending entry with no live instance, after a restart or
+> power cut, #2700), and follows a scale change only of the version it
+> already runs. A node reports only for itself: over mTLS the report's
+> `node` must match the caller's certificate identity, as for placements.
+> Each node still rolls its own share with the app's `[deploy]` table; the
+> leader grants a step only when that table's numbers for the node's share
+> fit in what's left of the cluster's budget.
 >
 > We expose each node's real work through a separate `DeployOperation`: a
 > stable ID, target set, current phase/target, timestamps and explicit terminal
@@ -164,15 +176,26 @@ The deploy lifecycle is modeled as an explicit state machine. Each deploy has ex
 
 ### 3.2 Leader-Node Coordination
 
-The leader doesn't send commands to nodes. Each node rolls its own share of an app with the app's `[deploy]` table, and the leader releases a spec change one node at a time (`src/cluster/rollout.rs`, #692):
+The leader doesn't send commands to nodes. Each node rolls its own share of an app with the app's `[deploy]` table, and the leader decides which nodes may roll, spending one budget for the whole app (`src/cluster/rollout.rs`, #692, #1776):
 
-1. The leader publishes placements. The first node (by node id) that doesn't run the new spec yet gets it; every node after it keeps the last spec that rolled out everywhere.
-2. Each node's placement reconciler polls the leader's `GET /v1/placements/{node}` and converges on what it finds there: it starts the new instances, health-checks them, and retires the old ones with draining (§3.4).
-3. Each node reports to the leader over the reporting connection which version it last converged on and whether its instances are healthy.
-4. When that node reports its share healthy on the new spec, the leader releases the spec to the next node.
-5. If a node's rollout fails, its reconciler posts a `RolloutFailureReport` to the leader's `POST /v1/rollouts/failed`, and the leader marks the spec `RolloutFailed`.
+1. When an app's spec changes, the leader's next tick starts a rollout: `AppRollouts::active` in Raft, with the target version (`rollout_fingerprint`), its kind (`deploy`, or `rollback` for a version that rolled out everywhere before) and its budget. The budget is the app's `[deploy]` `max_surge` and `max_unavailable` as `DeployConfig::for_app` reads them (so a managed-volume app rolls stop-first), counted across the whole cluster.
+2. The same tick grants steps. A node that runs something other than the target, has reported lately and has no step in flight gets one, in node-id order, if what its step spends fits in what's left of the budget. A rolling step spends the node's `[deploy]` numbers capped at its share; a blue-green step spends its whole share as surge, and when that's more than `max_surge` it runs alone. Unavailability counts, per node, the larger of the step's and the replicas already down there, and a step that would raise the total past `max_unavailable` waits. One that doesn't raise it (its node is already down by at least what it spends) may go ahead when failures have spent the budget, but only alone, so a broken replica doesn't wedge the rollout that fixes it and a health check that flaps on every node at once can't roll them all together.
+3. The leader commits the tick's changes for every app in one `RolloutsAdvanced` entry. Each app's advance names the record generation it was planned from and applies all or nothing; the state machine refuses a stale one, one for a spec that's no longer current, and one whose steps would spend more surge than the budget.
+4. The leader publishes placements: a node gets the new spec if it runs it already, runs nothing of the app yet (a first placement costs no capacity), or holds a step. Every other node keeps the last spec that rolled out everywhere (`held = true`).
+5. Each node's placement reconciler polls the leader's `GET /v1/placements/{node}` and converges on what it finds there: it starts the new instances, health-checks them, and retires the old ones with draining (§3.4). It reports to the leader over the reporting connection which version it last converged on and whether its instances are healthy.
+6. A step finishes when its node reports its share healthy on the step's version, or is no longer placed. The budget it spent is free for the next node. A node that reports nothing of the app is mid-way through a stop-first step (or lost its share and starts the current version as a first placement), so its step goes on.
+7. When every node runs the target healthy and no step is in flight, the rollout ends `Completed` and moves to `AppRollouts::history` (the last ten per app). Separately, the leader commits `RolloutReleased`, which makes the spec the newest rollback target.
+8. If a node's rollout fails, its reconciler posts a `RolloutFailureReport` to the leader's `POST /v1/rollouts/failed`, and the leader marks the spec `RolloutFailed`. No new step goes to it.
 
-So placements go down over the HTTP API, and state comes up over the reporting connection, which carries reports upward only. Deploy progress isn't persisted in Raft: Raft holds only each app's rollout targets (the last specs that rolled out everywhere) and its `RolloutFailed` mark. A new leader reads each node's converged version and health from its reports and carries on from there (see Section 7: Failure Modes).
+**Superseding.** A newer spec of the same app supersedes the rollout in flight at once:
+
+- the old rollout ends `Superseded` (or `Failed`, if its version was marked `RolloutFailed`) and goes into the history;
+- a new rollout starts for the newest spec, with its own budget;
+- a node's deploy can't be interrupted safely, so steps still in flight move to the new rollout with their own version and keep spending its budget until their nodes finish them; those nodes then roll to the newest spec in their turn;
+- a step whose version is no longer the rollout's finishes on a healthy share of *any* version (the node may finish or roll back), but only once it has been granted for `ORPHANED_STEP_GRACE_MS` (30 s), so a report sent before the node picked up its step can't end it early;
+- applying the last rolled-out spec again while a rollout is in flight is a rollback: it is gated, and spends the same budget, like any other rollout.
+
+So placements go down over the HTTP API, state comes up over the reporting connection, and the plan and the ledger live in Raft. A new leader waits out its learning period, reads the steps from the council and the progress from the reports, and carries on: it grants nothing a step in flight already spends, so it never doubles a rollout (see Section 7: Failure Modes).
 
 ### 3.3 Wrapper Routing Pool Updates During Transition
 
@@ -734,15 +757,22 @@ Result: web-1' (v1, Node A), web-2' (v1, Node B), web-3 (v1, Node C)
 
 ### 5.3 Deploy History Tracking
 
-There are three shipped histories. Bun's `DeployOperation` store describes the
+There are four shipped histories. Bun's `DeployOperation` store describes the
 worker which really ran: it stays visible after the SSE consumer disconnects
 and records `unknown` if that worker disappears without a terminal event. The
 per-app `DeployHistoryEntry` list on each node describes deploys, retries and
 aborts with their specs, capped at fifty per app and lost on restart. The
 council's `AppRollouts::released` list holds the last ten distinct specs that
 rolled out healthy on every node; cluster rollback reads it, so `relish
-rollback` survives every node restarting. None of them should be confused with
-the Raft-backed design below, which remains the target architecture.
+rollback` survives every node restarting. And from 0.4.1 (#1776) the council
+keeps each app's cluster-wide rollouts, `AppRollouts::history` (the last ten
+that ended) and `active`, each with its kind, version, budget, outcome and
+every node's step: when it was granted, what it spent and when it finished.
+`relish history` prints them under the per-node table (`rollouts` in `-o
+json`), and the leader records each rollout's start, steps and end as
+`deploy` events, which `relish events` and the timeline show. None of them
+should be confused with the Raft-backed design below, which remains the
+target architecture.
 
 Every deploy is recorded in the per-app deploy history stored in Raft. The history includes:
 
@@ -1363,7 +1393,7 @@ In a cluster either outcome marks the app `RolloutFailed` (Section 5.2), so the 
 
 **Mitigation (original design):** deploy state persisted in Raft after every phase transition, so a new leader could resume from the last committed phase.
 
-**Shipped (0.2.1):** there is no leader-held deploy state to persist. A node's own rollout carries on whatever happens to the leader, and a new leader reads each node's converged version and health from its reports and releases the next node from there (`new_leader_resumes_node_by_node_release_from_reports`).
+**Shipped (0.2.1, then 0.4.1):** a node's own rollout carries on whatever happens to the leader. From 0.4.1 (#1776) the rollout's plan and ledger are in Raft: the steps already granted, and the budget they spend. A new leader reads them from the council, reads each node's converged version and health from its reports, and grants new steps only from what's left (`a_new_leader_carries_on_from_the_councils_record`; the cluster test `a_rollout_finishes_once_through_a_leader_kill` in `tests/placement.rs`). A step on a node that dies stays in flight until the scheduler moves its replicas, which ends it (`a_rollout_waiting_on_a_stale_node_moves_on_after_the_grace`).
 
 ### 7.3 Drain Timeout Exceeded
 

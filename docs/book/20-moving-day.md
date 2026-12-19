@@ -279,11 +279,14 @@ has as many replicas moving as its `max_unavailable` allows (at least one,
 since a cold move always takes its replica down). Until volumes can travel,
 apps with a managed volume are refused too, by name.
 
-Two seams wait on work running beside this. The cluster-wide rollout budget
-(#1776) will refuse a move while the app rolls out; until it merges,
-`moves::rollout_in_flight` answers `false` and the leader cancels any move
-whose app gets a new spec before activation, which covers the same race. And
-the cordon record (#2106) will refuse a cordoned target.
+A move also stays out of a rollout's way. The cluster-wide rollout record
+from [chapter 7](07-ship-it.md) says whether an app is rolling out
+(`AppRollouts::active`), and `moves::rollout_in_flight` refuses a move while
+it is. A rollout that starts after the move is the leader's to catch: it
+cancels any move whose app gets a new spec before activation, because the
+target would start a version the source never ran. One seam waits on work
+running beside this: the cordon record (#2106) will refuse a cordoned
+target.
 
 The design doc, [`docs/design/moves.md`](../design/moves.md), keeps the full
 table of phases and who moves each one.

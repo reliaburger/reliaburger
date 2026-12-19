@@ -37,15 +37,17 @@ pub use types::{
     Replica,
 };
 
-/// Whether the app has a rollout in flight, which a move must not race: the
-/// target would start a version the source never ran, and the move and the
-/// rollout would both spend the app's unavailable budget.
-// TODO(#1776): read `AppRollouts::active` once the cluster-wide rollout
-// budget merges into the train; until then the leader's plan cancels a move
-// whose app gets a new spec before activation, which covers the race.
+/// Whether the app has a rollout in flight (#1776), which a move must not
+/// race: the target would start a version the source never ran, and the
+/// move and the rollout would both spend the app's unavailable budget. The
+/// leader's plan also cancels a move whose app gets a new spec before
+/// activation, for a rollout that starts after the move.
 pub fn rollout_in_flight(
-    _state: &crate::council::types::DesiredState,
-    _app: &crate::meat::types::AppId,
+    state: &crate::council::types::DesiredState,
+    app: &crate::meat::types::AppId,
 ) -> bool {
-    false
+    state
+        .rollouts
+        .get(app)
+        .is_some_and(|rollouts| rollouts.active.is_some())
 }

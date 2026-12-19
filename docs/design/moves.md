@@ -130,8 +130,9 @@ and every move must end: completed, cancelled or recovery-required.
 ## Open seams
 
 - **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):
-  `moves::rollout_in_flight` answers `false` until the cluster-wide rollout
-  record merges into the train; the leader's cancel-on-new-spec covers the
-  race until then.
+  a move is refused while the app has a rollout in flight
+  (`AppRollouts::active`), and the leader cancels a move whose app gets a
+  new spec before activation. A move doesn't yet hold a step of its own in
+  the rollout's per-app budget; a drain (#656) that moves replicas will.
 - **The cordon record** ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)):
   a cordoned target will be refused once the record merges.

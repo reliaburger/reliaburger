@@ -402,9 +402,10 @@ and adoption records. If any step fails, Bun reports the error and keeps
 ownership, so the cleanup can be retried; it never reports Stopped for a
 workload it can't prove has stopped. Rolling and blue-green deployments keep
 both generations when the old one's exit is uncertain, and a rollout that fails
-never ends with fewer replicas than it started with. In a cluster a spec change
-reaches one node at a time, and a spec whose rollout fails is marked
-`RolloutFailed` instead of being retried. A failed final kernel
+never ends with fewer replicas than it started with. In a cluster the leader
+rolls a spec change out within one surge and unavailable budget for the whole
+app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
+instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
 
 Each runtime confirmation step (accepting a stop request, accepting a
@@ -1042,7 +1043,10 @@ off until a cluster admin sets `[appliance] console_chaos = true` with
 `relish os settings --set FILE`; `relish os settings` shows it. Three Dell Wyse 3040s went from power-on to a
 working cluster in about 25 minutes in the exit test; its
 [record](qualification/2026-11-20-wyse-3040.md) has the go/no-go: go, after
-the lab's retests of the broken-update fallback on 0.3.5's builds.
+the lab's retests of the broken-update fallback on 0.3.5's builds. From 0.4.1
+the same lab is every minor release's hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/README.md#9-the-hardware-lane), which
+writes a `DATE-vX.Y.Z-hardware.md` record in `qualification/`.
 
 Keep `[cluster].name` identical on every node. `relish init`, `relish setup`
 and `relish dev create` write it for you; Bun validates it as a DNS-style SPIFFE trust domain.

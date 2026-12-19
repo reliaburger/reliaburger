@@ -348,12 +348,37 @@ pub(super) async fn cluster_deploy_history(
         }));
         warnings = failures;
     }
+    // The council's rollouts are the same on every member, so the node
+    // answering for the cluster reads them once.
+    let rollouts = match (&state.council, local_only) {
+        (Some(council), false) => {
+            let app_id = crate::meat::AppId::new(app, namespace);
+            council
+                .read_desired(|desired| {
+                    desired
+                        .rollouts
+                        .get(&app_id)
+                        .map(|rollouts| {
+                            rollouts
+                                .history
+                                .iter()
+                                .chain(rollouts.active.iter())
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .await
+        }
+        _ => Vec::new(),
+    };
     crate::bun::cluster_view::ClusterDeployHistory {
         app: app.to_string(),
         namespace: namespace.to_string(),
         history: crate::bun::cluster_view::merge_deploy_history(answers),
         warnings,
         spec_redaction,
+        rollouts,
     }
 }
 
