@@ -1384,6 +1384,9 @@ section api
 echo | timeout 5 openssl s_client -connect 127.0.0.1:9117 2>/dev/null | openssl x509 -noout -serial -enddate 2>/dev/null
 section export
 for kind in logs metrics; do
+    # A soak feature that exports this kind elsewhere checks it itself
+    # (features/s3.sh: node 1's logs go to an S3 bucket).
+    [ ! -e "/var/lib/reliaburger/soak-export/$kind.elsewhere" ] || continue
     source=/var/lib/reliaburger/$kind
     [ "$kind" = metrics ] || source=$source/parquet
     find "$source" -maxdepth 1 -name '*.parquet' -type f 2>/dev/null | while read -r file; do
