@@ -1680,6 +1680,74 @@ anything else reads as still present and Bun simply asks again later. Once the
 group is empty, Bun records retirement with an unknown exit code, because nobody
 saw the exit.
 
+"Asks again later" hid a trap, and the 0.4.1 gate rehearsal fell straight into
+it ([#3070](https://github.com/reliaburger/reliaburger/issues/3070)). Someone
+ran `systemctl kill -s KILL reliaburger` on a node with a host app. That
+signals every process in Bun's unit, the owners included. The app itself lived
+on, because the gate had moved it into its own cgroup, outside the unit's. Now
+nobody would ever empty that process group: the owner was dead, and Bun never
+signals a recorded PID. So the refusal never changed its answer. Worse, Bun's
+startup reads every launch before it adopts anything, and it treats a launch
+it can't read as a reason not to start at all. Every start exited with
+"process owner died while its workload still runs", and systemd started it
+again 181 times in seven minutes. One stray `python3` took the whole node
+down. An OOM kill of the owner would have done the same.
+
+Waiting was never going to work, so Bun has to stop the workload itself. The
+question is how, without the PID rule we just praised. The answer is the
+cgroup. The gate moves itself into the workload's cgroup before it `exec`s
+any user code, every descendant inherits it, and its leaf is named after this
+exact instance (`/sys/fs/cgroup/reliaburger/default/web/0`, or `g3-0` for a
+later generation), so the instance's next launch can't use it until this one
+retires. Everything in it belongs to this launch. A cgroup can't be recycled
+behind our back the way a PID can, so killing what's in it can't hit a
+stranger. `cgroup.kill` (Linux 5.14) kills the lot in one write; an older
+kernel gets the freezer, which stops the members forking, and a SIGKILL for
+each one in `cgroup.procs`. So the owner-is-dead branch of
+`finish_retirement` now reads:
+
+```rust
+if let OwnerPhase::Running { pid } = record.phase {
+    if !process_owner::process_group_absent(pid)? {
+        self.kill_orphaned_workload(id, &record, pid)?;
+    }
+    // Nobody observed the exit, so its code stays unknown.
+    record.phase = OwnerPhase::Retiring { exit_code: None };
+```
+
+`kill_orphaned_workload` kills the cgroup, then waits up to two seconds until
+the cgroup is empty *and* the process group has gone. Asking for both keeps the
+old proof: the kill is a new way to make the workload go, not a new way to
+declare it gone. Then it removes the empty cgroup, as the owner does on its own
+retirement, and the launch retires with an unknown exit code. Every caller gets
+this, because every caller goes through `finish_retirement`: startup adoption,
+the state polls, a stop. So a script app, an `exec` app, an init container and
+a host job all recover the same way. At startup the instance isn't adopted, so
+it starts again through the normal path, and the journal says why:
+
+```text
+bun: default__web-0: process owner died while its workload still runs; killing the workload through /sys/fs/cgroup/reliaburger/default/web/0
+```
+
+We considered adopting the workload instead. It runs, after all, so why kill
+it? But with no owner, nothing can stop it later, run `relish exec` in it, or
+see it exit, and a new owner can't take it on, because it isn't that owner's
+child. Adopting it would publish an instance Bun can't manage. A restart costs
+one instance a few seconds.
+
+One case is left. Where there's no workload cgroup (macOS, a rootless node,
+cgroup v1), nothing but the dead owner could tell the workload's processes
+from strangers, so the launch still refuses and Bun still won't start, with an
+error that names the process group to stop by hand. Production nodes run Bun
+as root on cgroup v2, where this can't happen. The unit tests stand a
+directory in for the cgroup mount (`ProcessControl::with_cgroup_mount`), with
+a real `sleep` as the orphan, and check that a status and a stop both kill it
+and retire the launch, and that without a cgroup the orphan is left alone.
+`cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts`, under
+`make test-linux`, does the real thing as root: it deploys a script app, kills
+Bun's agent and the owner together, and checks that the next startup adopts
+nothing, the `sleep` and its cgroup are gone and the journal is forgotten.
+
 A reboot is the cleanest owner death of all. Each record stores the boot that
 admitted it (`/proc/sys/kernel/random/boot_id` on Linux, the
 `kern.bootsessionuuid` sysctl on macOS), and a record from another boot retires

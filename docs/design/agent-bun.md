@@ -43,9 +43,13 @@ Daemonising, detached sessions/groups and hand-off to external service managers
 are unsupported. Use Linux containers for those workloads. This is a cooperative
 lifecycle contract, not containment. Production process mode uses a durable
 foreground owner: intent precedes execution, and startup reconciles every launch
-before adopting workloads or allowing replacements. Missing owners retain
-uncertainty; completed jobs preserve their exit code even without an agent PID
-record. C34 still tracks remaining runtime/discovery recovery and qualification.
+before adopting workloads or allowing replacements. A missing owner whose
+workload still runs is resolved through the workload's cgroup: Bun kills what
+is in it, waits until the process group is gone, and retires the launch with an
+unknown exit code, so the instance starts again (#3070). Without a workload
+cgroup (macOS, rootless, cgroup v1) a missing owner still retains uncertainty
+and refuses startup. Completed jobs preserve their exit code even without an
+agent PID record. C34 still tracks remaining runtime/discovery recovery and qualification.
 The broader process-isolation design below remains future work.
 
 **Key design decisions:**

@@ -44,6 +44,11 @@ mod prune;
 /// the identity it was replacing.
 const PREPARE_ATTEMPTS: usize = 3;
 
+/// How long Bun waits for a dead owner's workload to go once it has killed
+/// it through its cgroup (#3070). A SIGKILL'd group normally goes within
+/// milliseconds; init has to reap it first.
+const ORPHAN_KILL_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessControl {
     root: PathBuf,
@@ -56,6 +61,9 @@ pub(crate) struct ProcessControl {
     /// flush the publication again (#2628). A `std` mutex: it is only taken
     /// on the blocking pool, briefly, and never across an `.await`.
     published: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// A directory standing in for the cgroup v2 mount, for tests. `None`,
+    /// as in Bun, finds workload cgroups where the owner's gate put them.
+    cgroup_mount: Option<PathBuf>,
 }
 
 /// Counts one blocking operation for as long as its closure exists, so a
@@ -83,6 +91,88 @@ impl ProcessControl {
             inventory_reader: Default::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             published: Arc::default(),
+            cgroup_mount: None,
+        }
+    }
+
+    /// Look for workload cgroups under `mount` rather than the host's
+    /// cgroup v2 mount.
+    #[cfg(test)]
+    fn with_cgroup_mount(mut self, mount: PathBuf) -> Self {
+        self.cgroup_mount = Some(mount);
+        self
+    }
+
+    /// The cgroup `spec`'s workload runs in, which only that instance owns.
+    /// `None` where the gate puts workloads in no cgroup: macOS, rootless
+    /// and cgroup v1 nodes.
+    fn workload_cgroup(&self, spec: &OciSpec) -> Option<PathBuf> {
+        match &self.cgroup_mount {
+            Some(mount) => spec
+                .linux
+                .cgroup_path_under(mount)
+                .filter(|path| path.starts_with(mount.join("reliaburger"))),
+            None => process_owner::workload_cgroup(spec),
+        }
+    }
+
+    /// Kill the workload of a launch whose owner died, through the
+    /// workload's cgroup, and wait until its process group is gone (#3070).
+    ///
+    /// Nothing else can stop it: Bun never signals a recorded PID, and the
+    /// only process that could, the owner, is dead. The cgroup can be
+    /// trusted where a PID can't. The gate moved the workload into it
+    /// before any user code ran, every descendant inherits it, and its leaf
+    /// is named after this exact instance (an init container shares its
+    /// app's, and runs before the app starts). So what's in it is this
+    /// launch's, and a kill there can't reach a stranger that inherited a
+    /// recycled PID. Retirement still needs the old proof as well, an empty
+    /// process group, so the kill adds no new way to declare a workload
+    /// gone. The caller holds the owner lock.
+    fn kill_orphaned_workload(
+        &self,
+        id: &InstanceId,
+        record: &OwnerRecord,
+        leader: u32,
+    ) -> io::Result<()> {
+        let refused = |detail: &str| {
+            io::Error::other(format!(
+                "process owner died while its workload still runs (process group {leader}): {detail}"
+            ))
+        };
+        let Some(cgroup) = self.workload_cgroup(&record.launch.spec) else {
+            return Err(refused(
+                "it has no workload cgroup to stop it by; stop that group and ask again",
+            ));
+        };
+        crate::diag!(
+            "bun: {id}: process owner died while its workload still runs; killing the workload through {}",
+            cgroup.display()
+        );
+        let deadline = Instant::now() + ORPHAN_KILL_WAIT;
+        loop {
+            let emptied = kill_cgroup(&cgroup);
+            if emptied.is_ok() && process_owner::process_group_absent(leader)? {
+                // Empty now, and nothing can use it until this launch
+                // retires: remove it, as the owner does on its own
+                // retirement. One that stays must not stay frozen, or the
+                // instance's next launch would join a frozen cgroup.
+                if std::fs::remove_dir(&cgroup).is_err() {
+                    let _ = std::fs::write(cgroup.join("cgroup.freeze"), "0");
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let detail = match emptied {
+                    Err(error) => format!("killing {} failed: {error}", cgroup.display()),
+                    Ok(()) => format!(
+                        "{} is empty but the process group remains",
+                        cgroup.display()
+                    ),
+                };
+                return Err(refused(&detail));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -670,9 +760,7 @@ impl ProcessControl {
             record = self.load(id)?;
             if let OwnerPhase::Running { pid } = record.phase {
                 if !process_owner::process_group_absent(pid)? {
-                    return Err(io::Error::other(
-                        "process owner died while its workload still runs",
-                    ));
+                    self.kill_orphaned_workload(id, &record, pid)?;
                 }
                 // Nobody observed the exit, so its code stays unknown.
                 record.phase = OwnerPhase::Retiring { exit_code: None };
@@ -869,6 +957,52 @@ fn log_missed_exit(id: &InstanceId, answer: &serde_json::Value) -> bool {
         );
     }
     missed
+}
+
+/// Kill every member of `cgroup` and report whether it's empty.
+///
+/// `cgroup.kill` (Linux 5.14) kills the whole group at once. An older kernel
+/// has no such file, so the group is frozen, which stops its members
+/// forking, and each member in `cgroup.procs` gets SIGKILL. A cgroup that's
+/// already gone is empty. `Ok(())` once nothing is left; an error while
+/// members remain, so the caller asks again.
+fn kill_cgroup(cgroup: &Path) -> io::Result<()> {
+    // cgroupfs refuses to create files, so open without O_CREAT: a missing
+    // interface file then reads as missing, not as a permission error.
+    let write = |name: &str| -> io::Result<()> {
+        use std::io::Write;
+        OpenOptions::new()
+            .write(true)
+            .open(cgroup.join(name))?
+            .write_all(b"1")
+    };
+    match std::fs::symlink_metadata(cgroup) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    match write("cgroup.kill") {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            write("cgroup.freeze")?;
+            let members = std::fs::read_to_string(cgroup.join("cgroup.procs"))?;
+            for pid in members.lines().filter_map(|line| line.trim().parse().ok()) {
+                // A member of this instance's own cgroup, read while frozen.
+                match nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                ) {
+                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let events = std::fs::read_to_string(cgroup.join("cgroup.events"))?;
+    if !events.lines().any(|line| line == "populated 0") {
+        return Err(io::Error::other("cgroup still populated"));
+    }
+    Ok(())
 }
 
 /// Wait for `work`, running `report` once if it hasn't finished after
@@ -1484,6 +1618,140 @@ mod tests {
                 .map(String::as_str),
             Some("provider-value-1")
         );
+    }
+
+    /// A stand-in for a workload's cgroup v2 directory under `mount`, holding
+    /// `pid`: the freezer and `cgroup.procs` the kill uses, and an events
+    /// file that says it's empty, so the process group decides.
+    fn stand_in_cgroup(mount: &Path, relative: &str, pid: u32) -> PathBuf {
+        let cgroup = mount.join(relative);
+        std::fs::create_dir_all(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cgroup.freeze"), "0\n").unwrap();
+        std::fs::write(cgroup.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        std::fs::write(cgroup.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        cgroup
+    }
+
+    /// A launch whose owner died while its workload, a live process group of
+    /// its own, still runs: what `systemctl kill -s KILL reliaburger` or an
+    /// OOM kill of the owner leaves behind (#3070). Returns the workload.
+    async fn orphaned_launch(
+        control: &ProcessControl,
+        id: &InstanceId,
+        cgroups_path: Option<&str>,
+    ) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut spec = spec();
+        spec.linux.cgroups_path = cgroups_path.map(str::to_owned);
+        control.prepare(id, &spec).await.unwrap();
+        let workload = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let directory = control.directory(id).unwrap();
+        let mut record = control.load(id).unwrap();
+        // Nobody holds the owner lock: the owner is dead.
+        record.phase = OwnerPhase::Running { pid: workload.id() };
+        process_owner::persist(&directory, &record).unwrap();
+        workload
+    }
+
+    /// Reap `workload` on a thread of its own, as init reaps a real orphan,
+    /// so a killed workload's process group goes rather than staying a
+    /// zombie. Returns its exit signal once it ends.
+    fn reap(mut workload: std::process::Child) -> std::thread::JoinHandle<Option<i32>> {
+        use std::os::unix::process::ExitStatusExt;
+        std::thread::spawn(move || workload.wait().unwrap().signal())
+    }
+
+    /// #3070: an owner killed with its Bun, or by the OOM killer, leaves its
+    /// workload running in the workload's own cgroup. Every look at the
+    /// launch then refused, and Bun's startup with it, so systemd restarted
+    /// the whole node in a loop. Now the first look kills the workload
+    /// through its cgroup, which only that instance owns, and retires the
+    /// launch with an unknown exit code, so the instance starts again.
+    #[tokio::test]
+    async fn an_orphaned_workload_is_killed_through_its_cgroup_and_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), "/unused".into())
+            .with_cgroup_mount(mount.path().to_path_buf());
+        let id = InstanceId("default__orphan-0".into());
+        let workload = orphaned_launch(&control, &id, Some("/reliaburger/default/orphan/0")).await;
+        let pid = workload.id();
+        stand_in_cgroup(mount.path(), "reliaburger/default/orphan/0", pid);
+        let reaper = reap(workload);
+
+        let status = control.status(&id).await;
+        // Never leave the workload behind, whatever the answer.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let signal = reaper.join().unwrap();
+
+        let status = status.unwrap();
+        assert!(
+            matches!(status.phase, OwnerPhase::Retired { exit_code: None }),
+            "{:?}",
+            status.phase
+        );
+        assert_eq!(signal, Some(nix::libc::SIGKILL));
+        assert!(process_owner::process_group_absent(pid).unwrap());
+    }
+
+    /// Stopping and killing go through the same look, so a stop of an
+    /// orphaned launch finds it retired rather than failing (#3070).
+    #[tokio::test]
+    async fn a_stop_of_an_orphaned_workload_kills_it_through_its_cgroup() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), "/unused".into())
+            .with_cgroup_mount(mount.path().to_path_buf());
+        let id = InstanceId("default__orphan-1".into());
+        let workload = orphaned_launch(&control, &id, Some("/reliaburger/default/orphan/1")).await;
+        let pid = workload.id();
+        stand_in_cgroup(mount.path(), "reliaburger/default/orphan/1", pid);
+        let reaper = reap(workload);
+
+        let stopped = control.signal(&id, false).await;
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let signal = reaper.join().unwrap();
+
+        stopped.unwrap();
+        assert_eq!(signal, Some(nix::libc::SIGKILL));
+        assert!(matches!(
+            control.load(&id).unwrap().phase,
+            OwnerPhase::Retired { exit_code: None }
+        ));
+    }
+
+    /// Without a workload cgroup (macOS, a rootless node), nothing but the
+    /// dead owner could prove which processes are the workload's: a recorded
+    /// process group may by now be someone else's. So the launch still
+    /// refuses, and the workload runs on untouched (#3070).
+    #[tokio::test]
+    async fn an_orphan_without_a_workload_cgroup_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), "/unused".into())
+            .with_cgroup_mount(mount.path().to_path_buf());
+        let id = InstanceId("default__orphan-2".into());
+        let mut workload = orphaned_launch(&control, &id, None).await;
+        let pid = workload.id();
+
+        let status = control.status(&id).await;
+        let alive = !process_owner::process_group_absent(pid).unwrap();
+        let _ = workload.kill();
+        let _ = workload.wait();
+
+        let error = status.unwrap_err().to_string();
+        assert!(error.contains("owner died"), "{error}");
+        assert!(alive, "the workload was killed without a cgroup");
     }
 
     /// A live owner that hangs up on its first clients without answering, the
