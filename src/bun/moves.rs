@@ -1,26 +1,40 @@
 //! The leader's move loop (#657).
 //!
 //! Every node runs [`run_move_leader`]; only the leader acts. Each round it
-//! reads the moves in flight from the council, asks
-//! [`crate::moves::plan::next`] for each one's next step from the reports
-//! nodes have sent, and writes it. A refused write is a stale plan: the
-//! next round plans again from fresh state.
+//! reads the moves that hold a replica from the council (in flight, or
+//! needing recovery), asks [`crate::moves::plan::next`] for each one's next
+//! step from the reports nodes have sent and how it sees the source and
+//! target, and writes it. A refused write is a stale plan: the next round
+//! plans again from fresh state.
 //!
 //! The reports live in memory ([`CouncilNode::move_reports`]). A new leader
 //! starts with none and learns them within a reconciler pass, since every
-//! node sends its reports again on each pass while they hold.
+//! node sends its reports again on each pass while they hold. So do the
+//! deadline timers: this leader starts each one when it first sees a move in
+//! a phase, and forgets them all when it stops leading.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::council::node::CouncilNode;
 use crate::council::types::{CouncilResponse, RaftRequest};
-use crate::moves::plan;
+use crate::meat::NodeId;
+use crate::moves::node::MoveReport;
+use crate::moves::plan::{self, NodeHealth};
+use crate::moves::{MoveId, MovePhase, MoveRecord};
+use crate::mustard::membership::MembershipSnapshot;
+use crate::mustard::state::NodeState;
 
 /// How often the leader looks at its moves.
 pub const ROUND_EVERY: Duration = Duration::from_secs(1);
+
+/// The most reports the leader keeps. Every report names a move that holds
+/// a replica and a node it involves, so a cluster needs a handful per move.
+pub const MAX_REPORTS: usize = 4096;
 
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -29,26 +43,107 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// One move the leader plans for: the record, the app's spec fingerprint,
+/// and where its replica is placed.
+type Planned = (MoveRecord, Option<String>, Option<NodeId>);
+
+/// When this leader first saw each move in its current phase.
+#[derive(Debug, Default)]
+pub struct Watch {
+    since: HashMap<(MoveId, MovePhase), Instant>,
+}
+
+impl Watch {
+    /// How long this leader has watched `record` in its phase, starting the
+    /// clock now if it hasn't before.
+    pub fn waited(&mut self, record: &MoveRecord, now: Instant) -> Duration {
+        let started = *self.since.entry((record.id, record.phase)).or_insert(now);
+        now.saturating_duration_since(started)
+    }
+
+    /// Forget every clock: this node stopped leading.
+    pub fn clear(&mut self) {
+        self.since.clear();
+    }
+
+    fn retain(&mut self, live: &[Planned]) {
+        self.since.retain(|(id, phase), _| {
+            live.iter()
+                .any(|(record, _, _)| record.id == *id && record.phase == *phase)
+        });
+    }
+}
+
 /// The leader's loop. Every node runs it; followers only wait.
-pub async fn run_move_leader(council: Arc<CouncilNode>, shutdown: CancellationToken) {
+pub async fn run_move_leader(
+    council: Arc<CouncilNode>,
+    membership_rx: watch::Receiver<Vec<MembershipSnapshot>>,
+    shutdown: CancellationToken,
+) {
     let mut interval = tokio::time::interval(ROUND_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut clocks = Watch::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
-        leader_round(&council).await;
+        // Copy what's needed out of the borrow in one statement.
+        let alive: Vec<NodeId> = membership_rx
+            .borrow()
+            .iter()
+            .filter(|member| member.state == NodeState::Alive)
+            .map(|member| member.node_id.clone())
+            .collect();
+        leader_round(&council, &alive, &mut clocks).await;
     }
 }
 
-/// One pass of the leader's loop.
-pub async fn leader_round(council: &CouncilNode) {
-    let live = council
+/// Keep only the reports a live move can use: about a move that holds a
+/// replica, from that move's source (`Fenced`) or target (the rest). Bound
+/// the set.
+pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
+    reports.retain(|report| {
+        live.iter()
+            .any(|record| record.id == report.id() && report_fits(report, record))
+    });
+    while reports.len() > MAX_REPORTS {
+        reports.pop_first();
+    }
+}
+
+/// Whether `report` comes from the node its kind must come from in
+/// `record`.
+pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
+    match report {
+        MoveReport::Fenced { node, .. } => *node == record.source,
+        MoveReport::Prepared { node, .. }
+        | MoveReport::Started { node, .. }
+        | MoveReport::Healthy { node, .. } => *node == record.target,
+    }
+}
+
+/// One pass of the leader's loop. `alive` are the nodes gossip sees alive.
+pub async fn leader_round(council: &CouncilNode, alive: &[NodeId], clocks: &mut Watch) {
+    // A background loop: a round followers answer late only skips a tick
+    // (#1393).
+    if !council.is_leader().await {
+        clocks.clear();
+        return;
+    }
+    let (live, cordoned, retired) = council
         .read_desired(|desired| {
-            desired
+            let live: Vec<Planned> = desired
                 .moves
-                .live()
+                .records
+                .values()
+                .filter(|record| {
+                    desired.moves.holds(&record.replica)
+                        && desired
+                            .moves
+                            .latest_for(&record.replica)
+                            .is_some_and(|latest| latest.id == record.id)
+                })
                 .map(|record| {
                     let fingerprint = desired
                         .apps
@@ -65,26 +160,57 @@ pub async fn leader_round(council: &CouncilNode) {
                         .map(|placement| placement.node_id.clone());
                     (record.clone(), fingerprint, placed_on)
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            let involved: BTreeSet<String> = live
+                .iter()
+                .flat_map(|(record, _, _)| [record.source.0.clone(), record.target.0.clone()])
+                .collect();
+            let cordoned: BTreeSet<String> = involved
+                .iter()
+                .filter(|node| desired.cordons.is_cordoned(node))
+                .cloned()
+                .collect();
+            let retired: BTreeSet<String> = involved
+                .iter()
+                .filter(|node| desired.security_state.crl.retired_nodes.contains_key(*node))
+                .cloned()
+                .collect();
+            (live, cordoned, retired)
         })
         .await;
-    // A background loop: a round followers answer late only skips a tick
-    // (#1393).
-    if live.is_empty() || !council.is_leader().await {
-        return;
-    }
+    let records: Vec<MoveRecord> = live.iter().map(|(record, _, _)| record.clone()).collect();
+    clocks.retain(&live);
+    let health = |node: &NodeId| {
+        if retired.contains(&node.0) {
+            NodeHealth::Retired
+        } else if !alive.contains(node) {
+            NodeHealth::Down
+        } else if cordoned.contains(&node.0) {
+            NodeHealth::Cordoned
+        } else {
+            NodeHealth::Up
+        }
+    };
+    let now = Instant::now();
     let changes: Vec<_> = {
         let mut reports = council.move_reports().lock().await;
-        // Reports about moves that have ended can't matter any more.
-        reports.retain(|report| live.iter().any(|(record, _, _)| record.id == report.id()));
+        prune_reports(&mut reports, &records);
         live.iter()
             .filter_map(|(record, fingerprint, placed_on)| {
+                let waited_ms = clocks
+                    .waited(record, now)
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX);
                 plan::next(
                     record,
                     plan::Context {
                         reports: &reports,
                         spec_fingerprint: fingerprint.as_deref(),
                         placed_on: placed_on.as_ref(),
+                        source: health(&record.source),
+                        target: health(&record.target),
+                        waited_ms,
                         now_unix_ms: now_unix_ms(),
                     },
                 )
@@ -120,5 +246,82 @@ fn describe(change: &crate::moves::MoveChange) -> String {
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
         }
+        MoveChange::Resolve { id, reason, .. } => format!("{id} released: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meat::types::AppId;
+    use crate::moves::{MoveMode, Replica};
+
+    fn record(id: u64) -> MoveRecord {
+        MoveRecord {
+            id: MoveId(id),
+            replica: Replica {
+                app: AppId::new("web", "default"),
+                ordinal: 0,
+            },
+            source: NodeId("a".into()),
+            target: NodeId("b".into()),
+            mode: MoveMode::Cold,
+            epoch: 0,
+            spec_fingerprint: "v1".into(),
+            phase: MovePhase::Prepared,
+            requested_by: "alice".into(),
+            requested_at_unix_ms: 1,
+            changed_at_unix_ms: 1,
+            reason: None,
+            stopped_in: None,
+        }
+    }
+
+    #[test]
+    fn reports_about_unknown_moves_or_from_the_wrong_node_are_dropped() {
+        let mut reports = BTreeSet::from([
+            MoveReport::Fenced {
+                id: MoveId(1),
+                epoch: 0,
+                node: NodeId("a".into()),
+            },
+            // Fenced must come from the source.
+            MoveReport::Fenced {
+                id: MoveId(1),
+                epoch: 0,
+                node: NodeId("b".into()),
+            },
+            // Prepared must come from the target.
+            MoveReport::Prepared {
+                id: MoveId(1),
+                node: NodeId("c".into()),
+            },
+            // No such move.
+            MoveReport::Prepared {
+                id: MoveId(9),
+                node: NodeId("b".into()),
+            },
+        ]);
+        prune_reports(&mut reports, &[record(1)]);
+        assert_eq!(reports.len(), 1);
+        prune_reports(&mut reports, &[]);
+        assert!(reports.is_empty(), "nothing live keeps nothing");
+    }
+
+    #[test]
+    fn a_clock_starts_when_this_leader_first_sees_a_phase() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let mut moving = record(1);
+        assert_eq!(clocks.waited(&moving, start), Duration::ZERO);
+        let later = start + Duration::from_secs(30);
+        assert_eq!(clocks.waited(&moving, later), Duration::from_secs(30));
+        moving.phase = MovePhase::SourceFenced;
+        assert_eq!(clocks.waited(&moving, later), Duration::ZERO, "a new phase");
+        clocks.clear();
+        assert_eq!(
+            clocks.waited(&moving, later + Duration::from_secs(5)),
+            Duration::ZERO
+        );
     }
 }

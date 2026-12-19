@@ -520,6 +520,7 @@ pub(super) fn council_app_evidence(
                 .find(|(app, _)| *app == app_id.to_string())
                 .map(|(_, replicas)| *replicas);
             crate::bun::diagnostics::DesiredAppEvidence {
+                moving_copies: Vec::new(),
                 app: app_id.name.clone(),
                 namespace: app_id.namespace.clone(),
                 desired_replicas: override_replicas

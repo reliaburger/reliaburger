@@ -15,7 +15,7 @@ use crate::cluster::orchestrate::NodeAssignments;
 use crate::grill::InstanceIdentity;
 use crate::meat::NodeId;
 use crate::moves::fence::{self, MoveFence};
-use crate::moves::node::{self, MoveReport, Observed};
+use crate::moves::node::{self, MoveReport, NodeMoves, Observed};
 use crate::moves::types::Replica;
 
 /// The node's fence, and where it lives.
@@ -50,9 +50,22 @@ impl MoveGuard {
     /// untouched and must stop the pass: the node can't act on a move it
     /// couldn't fence.
     pub async fn admit(&mut self, assignments: &mut NodeAssignments) -> std::io::Result<()> {
-        let due = node::fences_due(&assignments.moves, &self.fence);
-        if !due.is_empty() {
-            let mut next = self.fence.clone();
+        let mut next = self.fence.clone();
+        let rebound = if assignments.move_generation.is_empty() {
+            None
+        } else {
+            next.bind(&assignments.move_generation)
+        };
+        if let Some(dropped) = rebound.filter(|dropped| *dropped > 0) {
+            crate::diag!(
+                "moves: this node's move fence belongs to another council (it was recovered or \
+                 restored, or this data directory came from another cluster); dropping its \
+                 {dropped} entries and following council {}",
+                assignments.move_generation
+            );
+        }
+        let due = node::fences_due(&assignments.moves, &next);
+        if rebound.is_some() || !due.is_empty() {
             for (replica, epoch) in &due {
                 next.retire(replica, *epoch);
             }
@@ -82,7 +95,7 @@ impl MoveGuard {
         if assignments.moves.is_empty() {
             return Vec::new();
         }
-        let observed = observed(statuses);
+        let observed = observed(statuses, &assignments.moves);
         let placed = |replica: &Replica| {
             assignments.apps.iter().any(|app| {
                 app.name == replica.app.name
@@ -128,30 +141,48 @@ pub fn strip_fenced(assignments: &mut NodeAssignments, fence: &MoveFence) {
     assignments.apps.retain(|app| !app.ordinals.is_empty());
 }
 
-/// The replicas the runtime has a live instance of: one starting, running
-/// or about to, as the reconciler counts them.
-fn observed(statuses: &[InstanceStatus]) -> Vec<Observed> {
-    statuses
-        .iter()
-        .filter(|status| {
-            matches!(
-                status.state.as_str(),
-                "pending" | "preparing" | "initialising" | "starting" | "ready" | "not-ready"
-            )
-        })
-        .filter_map(|status| {
-            let identity = InstanceIdentity::parse(&status.id)?;
-            (identity.app == status.app_name && identity.namespace == status.namespace).then(|| {
-                Observed {
-                    replica: Replica {
-                        app: crate::meat::types::AppId::new(&status.app_name, &status.namespace),
-                        ordinal: identity.ordinal,
-                    },
-                    healthy: status.state == "ready",
-                }
-            })
-        })
-        .collect()
+/// The replicas the runtime has an instance of that may still run: every
+/// instance but one the runtime says has stopped (#657 review, H1). A
+/// stopping instance, a failed one whose exit isn't confirmed and one the
+/// runtime can't account for all count, so a source never reports `Fenced`
+/// while any copy of its replica might still be alive. An instance of the
+/// app whose id doesn't name an ordinal counts against every replica of
+/// the app this node is giving up.
+fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
+    let mut seen = Vec::new();
+    for status in statuses {
+        if !node::may_still_run(
+            &status.state,
+            status.exit_code.is_some(),
+            status.runtime_unknown,
+        ) {
+            continue;
+        }
+        let app = crate::meat::types::AppId::new(&status.app_name, &status.namespace);
+        let healthy = status.state == "ready";
+        match InstanceIdentity::parse(&status.id).filter(|identity| {
+            identity.app == status.app_name && identity.namespace == status.namespace
+        }) {
+            Some(identity) => seen.push(Observed {
+                replica: Replica {
+                    app,
+                    ordinal: identity.ordinal,
+                },
+                healthy,
+            }),
+            None => seen.extend(
+                moves
+                    .outgoing
+                    .iter()
+                    .filter(|order| order.replica.app == app)
+                    .map(|order| Observed {
+                        replica: order.replica.clone(),
+                        healthy: false,
+                    }),
+            ),
+        }
+    }
+    seen
 }
 
 #[cfg(test)]
@@ -214,6 +245,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fence_from_another_council_never_strips_a_replica_for_good() {
+        let mut guard = MoveGuard::load(None).unwrap();
+        let mut first = assigned(vec![0, 1], Some(MovePhase::Prepared));
+        first.move_generation = "c1:0".into();
+        guard.admit(&mut first).await.unwrap();
+        assert_eq!(first.apps[0].ordinals, vec![0]);
+        // The council is recovered from a backup taken before the move: its
+        // epochs start over, and it places ordinal 1 here at epoch 0.
+        let mut restored = assigned(vec![0, 1], None);
+        restored.move_generation = "c1:1".into();
+        guard.admit(&mut restored).await.unwrap();
+        assert_eq!(restored.apps[0].ordinals, vec![0, 1]);
+    }
+
+    #[tokio::test]
     async fn a_move_still_preparing_changes_nothing_on_the_source() {
         let mut guard = MoveGuard::load(None).unwrap();
         let mut assignments = assigned(vec![0, 1], Some(MovePhase::Requested));
@@ -244,33 +290,48 @@ mod tests {
         assert_eq!(back.apps[0].ordinals, vec![0, 1]);
     }
 
+    fn status(id: &str, state: &str) -> InstanceStatus {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "app_name": "web", "namespace": "default", "state": state,
+            "restart_count": 0, "host_port": null, "pid": null,
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn only_live_instances_of_the_right_app_are_observed() {
-        let status = |id: &str, app: &str, state: &str| -> InstanceStatus {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "app_name": app, "namespace": "default", "state": state,
-                "restart_count": 0, "host_port": null, "pid": null,
-            }))
-            .unwrap()
-        };
-        let seen = observed(&[
-            status("default__web-0", "web", "ready"),
-            status("default__web-1", "web", "stopped"),
-            status("default__web-g3-2", "web", "starting"),
-            status("default__other-4", "web", "ready"),
-        ]);
-        assert_eq!(
-            seen,
-            vec![
-                Observed {
-                    replica: web(0),
-                    healthy: true
-                },
-                Observed {
-                    replica: web(2),
-                    healthy: false
-                },
-            ]
+    fn every_instance_not_confirmed_stopped_counts_as_running() {
+        let none = NodeMoves::default();
+        let seen = observed(
+            &[
+                status("default__web-0", "ready"),
+                status("default__web-1", "stopped"),
+                status("default__web-g3-2", "starting"),
+                status("default__web-3", "stopping"),
+                status("default__web-4", "failed"),
+                status("default__web-5", "some-new-word"),
+            ],
+            &none,
         );
+        let ordinals: Vec<u32> = seen.iter().map(|o| o.replica.ordinal).collect();
+        assert_eq!(ordinals, vec![0, 2, 3, 4, 5]);
+        assert!(seen[0].healthy && !seen[1].healthy);
+    }
+
+    #[tokio::test]
+    async fn a_source_whose_replica_is_still_stopping_doesnt_report_fenced() {
+        // The retirement timed out: the instance is still `stopping`, and
+        // the pass ends anyway.
+        let mut guard = MoveGuard::load(None).unwrap();
+        let mut assignments = assigned(vec![0, 1], Some(MovePhase::Prepared));
+        guard.admit(&mut assignments).await.unwrap();
+        let stopping = [status("default__web-1", "stopping")];
+        assert!(guard.reports("a", &assignments, &stopping).is_empty());
+        let unknown = [status("default__web-junk", "ready")];
+        assert!(
+            guard.reports("a", &assignments, &unknown).is_empty(),
+            "an instance with no ordinal might be the replica"
+        );
+        let gone = [status("default__web-1", "stopped")];
+        assert_eq!(guard.reports("a", &assignments, &gone).len(), 1);
     }
 }

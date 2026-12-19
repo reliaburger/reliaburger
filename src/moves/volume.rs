@@ -150,7 +150,9 @@ pub enum TransferError {
     #[error("manifest digest doesn't match its entries")]
     Digest,
     /// The manifest is for another move.
-    #[error("manifest is for move {found} at epoch {found_epoch}, not {expected} at {expected_epoch}")]
+    #[error(
+        "manifest is for move {found} at epoch {found_epoch}, not {expected} at {expected_epoch}"
+    )]
     WrongMove {
         /// The move it names.
         found: MoveId,
@@ -713,7 +715,13 @@ fn apply_metadata(manifest: &VolumeManifest, staged: &Path) -> Result<(), Transf
     };
     // Children before parents, so a read-only directory is closed last.
     for entry in manifest.entries.iter().rev() {
-        if matches!(entry.kind, EntryKind::File { link_of: Some(_), .. }) {
+        if matches!(
+            entry.kind,
+            EntryKind::File {
+                link_of: Some(_),
+                ..
+            }
+        ) {
             continue;
         }
         let link = matches!(entry.kind, EntryKind::Symlink { .. });
@@ -766,10 +774,8 @@ pub fn switch(paths: &MovePaths, id: MoveId) -> Result<bool, TransferError> {
         (None, _) => Ok(false),
         (Some(_), true) => {
             if paths.live.exists() {
-                fs::rename(&paths.live, &paths.displaced).map_err(io_error(format!(
-                    "move {} aside",
-                    paths.live.display()
-                )))?;
+                fs::rename(&paths.live, &paths.displaced)
+                    .map_err(io_error(format!("move {} aside", paths.live.display())))?;
                 sync_dir(parent)?;
             }
             fs::rename(&paths.staged, &paths.live)
@@ -810,8 +816,11 @@ mod tests {
         fs::write(root.join("empty"), b"").unwrap();
         let sparse = File::create(root.join("sparse")).unwrap();
         sparse.set_len(3 * CHUNK_BYTES).unwrap();
-        fs::set_permissions(root.join("db/PG_VERSION"), fs::Permissions::from_mode(0o640))
-            .unwrap();
+        fs::set_permissions(
+            root.join("db/PG_VERSION"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
     }
 
     fn local_fetch(root: &Path) -> impl FnMut(&str, u64, u64) -> io::Result<Vec<u8>> + '_ {
@@ -830,7 +839,10 @@ mod tests {
         sample(source.path());
         let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
         let paths = MovePaths::of(&target.path().join("data"), ID);
-        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| false).unwrap();
+        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
         assert!(switch(&paths, ID).unwrap());
 
         let live = &paths.live;
@@ -876,8 +888,10 @@ mod tests {
             .set_modified(mtime)
             .unwrap();
         let paths = MovePaths::of(&target.path().join("data"), ID);
-        let error = import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| false)
-            .unwrap_err();
+        let error = import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap_err();
         assert!(matches!(error, TransferError::FileDigest { .. }), "{error}");
         assert!(read_receipt(&paths.receipt).unwrap().is_none());
     }
@@ -1027,8 +1041,10 @@ mod tests {
                     // and the target's live path is untouched.
                     assert_eq!(fs::read(live.join("stale")).unwrap(), b"old");
                     // The import runs again from scratch and finishes.
-                    import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| false)
-                        .unwrap();
+                    import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+                        false
+                    })
+                    .unwrap();
                 }
                 assert!(switch(&paths, ID).unwrap());
                 let copy = build_manifest(&live, ID, 3, "/data").unwrap();
@@ -1051,7 +1067,10 @@ mod tests {
         let live = target.path().join("data");
         fs::create_dir(&live).unwrap();
         let paths = MovePaths::of(&live, ID);
-        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| false).unwrap();
+        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
         // The first rename happened, the second didn't.
         fs::rename(&paths.live, &paths.displaced).unwrap();
         assert!(switch(&paths, ID).unwrap());

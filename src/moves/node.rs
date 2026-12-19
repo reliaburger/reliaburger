@@ -162,17 +162,18 @@ pub enum NodeAction {
     Report(MoveReport),
 }
 
-/// What a node runs: each replica, the epoch it was started at, and
-/// whether it's healthy. Only the model knows the epoch; a real node
-/// doesn't need it (see [`decide`]).
+/// What a node runs, as the model in `model_tests` sees it: each replica,
+/// the epoch it was started at, and the runtime's word for its state
+/// (`starting`, `ready`, `stopping`, `failed`). A real node's runtime
+/// doesn't know the epoch; nothing but the model reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Running {
     /// The replica.
     pub replica: Replica,
     /// The epoch it was started at.
     pub epoch: u64,
-    /// Whether it passes its health checks.
-    pub healthy: bool,
+    /// The runtime's word for its state.
+    pub state: &'static str,
 }
 
 /// A replica the node has an instance of, as its runtime reports it.
@@ -182,6 +183,21 @@ pub struct Observed {
     pub replica: Replica,
     /// Whether it passes its health checks.
     pub healthy: bool,
+}
+
+/// Whether an instance the runtime reports in `state` may still run, for a
+/// source deciding whether it may report `Fenced` (#657 review, H1). Only an
+/// instance the runtime says has stopped is out; a failed one counts unless
+/// its exit is confirmed, and so does any state this code doesn't know.
+pub fn may_still_run(state: &str, exit_confirmed: bool, runtime_unknown: bool) -> bool {
+    if runtime_unknown {
+        return true;
+    }
+    match state {
+        "stopped" => false,
+        "failed" => !exit_confirmed,
+        _ => true,
+    }
 }
 
 /// The fences the node must write before anything else: each replica a
@@ -277,13 +293,19 @@ pub fn reports(
 }
 
 /// Decide what `node` does next about moves: the composition a real node
-/// carries out across its reconciler, as one list of actions, which the
+/// carries out across its reconciler pass, as one list of actions, which the
 /// model in `model_tests` runs.
 ///
 /// `grants` are the replicas the council places on the node, `moves` the
-/// moves it takes part in, `fence` its fence and `running` what it runs.
-/// `ready_for` says whether the node has what it needs to start an
-/// incoming replica (its image pulled).
+/// moves it takes part in, `fence` its fence and `running` its runtime's
+/// inventory now. `ready_for` says whether the node has what it needs to
+/// start an incoming replica (its image pulled).
+///
+/// Reports read the inventory as it is now, before this pass's stops and
+/// starts take effect, as a real node's do: a stop takes time, so a source
+/// reports `Fenced` only on a later pass, once nothing of the replica is
+/// left (#657 review, H1), and a target reports `Started` once its runtime
+/// lists the instance.
 pub fn decide(
     node: &NodeId,
     grants: &[ReplicaGrant],
@@ -294,6 +316,14 @@ pub fn decide(
 ) -> Vec<NodeAction> {
     let mut actions = Vec::new();
     let mut fence = fence.clone();
+    let observed: Vec<Observed> = running
+        .iter()
+        .filter(|run| may_still_run(run.state, false, false))
+        .map(|run| Observed {
+            replica: run.replica.clone(),
+            healthy: run.state == "ready",
+        })
+        .collect();
 
     // 1. Fence what the node gives up, durably, before anything else.
     for (replica, epoch) in fences_due(moves, &fence) {
@@ -305,7 +335,6 @@ pub fn decide(
     //    if the council places it here at an epoch the fence allows; one
     //    the node gave up and that isn't placed here stops too.
     let placed = |replica: &Replica| grants.iter().any(|grant| &grant.replica == replica);
-    let mut after: Vec<Observed> = Vec::new();
     for run in running {
         let allowed = if placed(&run.replica) {
             may_run(grants, &fence, &run.replica)
@@ -313,7 +342,9 @@ pub fn decide(
             fence.retired_at(&run.replica).is_none()
         };
         if !allowed {
-            actions.push(NodeAction::Stop(run.replica.clone()));
+            if run.state != "stopping" {
+                actions.push(NodeAction::Stop(run.replica.clone()));
+            }
             continue;
         }
         // The same execution, still this node's, now at the epoch granted.
@@ -324,10 +355,6 @@ pub fn decide(
                 epoch,
             });
         }
-        after.push(Observed {
-            replica: run.replica.clone(),
-            healthy: run.healthy,
-        });
     }
 
     // 3. Start what the council places here at an epoch the fence allows.
@@ -338,16 +365,11 @@ pub fn decide(
                 replica: grant.replica.clone(),
                 epoch: grant.epoch,
             });
-            // Tried, so possibly running, whatever the start answers.
-            after.push(Observed {
-                replica: grant.replica.clone(),
-                healthy: false,
-            });
         }
     }
 
-    // 4. Report.
-    for report in reports(node, grants, moves, &fence, &after, placed, ready_for) {
+    // 4. Report, from the inventory as it stands.
+    for report in reports(node, grants, moves, &fence, &observed, placed, ready_for) {
         actions.push(NodeAction::Report(report));
     }
     actions
@@ -382,7 +404,7 @@ mod tests {
         Running {
             replica: web(),
             epoch,
-            healthy: true,
+            state: "ready",
         }
     }
 
@@ -415,12 +437,28 @@ mod tests {
                     epoch: 0
                 },
                 NodeAction::Stop(web()),
-                NodeAction::Report(MoveReport::Fenced {
-                    id: MoveId(1),
-                    epoch: 0,
-                    node: node("a")
-                }),
             ]
+        );
+        // The stop takes time: while the runtime lists the replica as
+        // stopping, there's no report.
+        let mut fence = MoveFence::default();
+        fence.retire(&web(), 0);
+        let stopping = Running {
+            state: "stopping",
+            ..run(0)
+        };
+        let actions = decide(&node("a"), &[grant(0)], &moves, &fence, &[stopping], |_| {
+            true
+        });
+        assert!(actions.is_empty(), "{actions:?}");
+        let actions = decide(&node("a"), &[grant(0)], &moves, &fence, &[], |_| true);
+        assert_eq!(
+            actions,
+            vec![NodeAction::Report(MoveReport::Fenced {
+                id: MoveId(1),
+                epoch: 0,
+                node: node("a")
+            })]
         );
     }
 
@@ -516,17 +554,32 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![
-                NodeAction::Start {
-                    replica: web(),
-                    epoch: 1
-                },
-                NodeAction::Report(MoveReport::Started {
-                    id: MoveId(1),
-                    epoch: 1,
-                    node: node("b")
-                }),
-            ]
+            vec![NodeAction::Start {
+                replica: web(),
+                epoch: 1
+            }]
+        );
+        // Once its runtime lists the instance, whatever the start answered.
+        let starting = Running {
+            epoch: 1,
+            state: "starting",
+            ..run(1)
+        };
+        let actions = decide(
+            &node("b"),
+            &[grant(1)],
+            &moves,
+            &MoveFence::default(),
+            &[starting],
+            |_| true,
+        );
+        assert_eq!(
+            actions,
+            vec![NodeAction::Report(MoveReport::Started {
+                id: MoveId(1),
+                epoch: 1,
+                node: node("b")
+            })]
         );
     }
 

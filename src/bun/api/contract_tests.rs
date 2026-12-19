@@ -82,6 +82,7 @@ fn owner_refusal_body() {
 #[test]
 fn desired_apps() {
     let rows = vec![DesiredAppEvidence {
+        moving_copies: Vec::new(),
         app: "db-a".into(),
         namespace: "pg".into(),
         desired_replicas: 1,

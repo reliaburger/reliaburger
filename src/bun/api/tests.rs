@@ -52,6 +52,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         scoped_namespaces: Some(vec!["tenant-a".to_string()]),
     };
     let evidence = |app: &str, namespace: &str| crate::bun::diagnostics::DesiredAppEvidence {
+        moving_copies: Vec::new(),
         owner: None,
         app: app.to_string(),
         namespace: namespace.to_string(),
@@ -9856,6 +9857,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
 #[test]
 fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
     let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        moving_copies: Vec::new(),
         owner: None,
         app: "ledger".into(),
         namespace: "default".into(),
@@ -9907,6 +9909,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     failed.state = "failed".into();
     let desired = vec![
         crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: "web".into(),
             namespace: "default".into(),
@@ -9924,6 +9927,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             cpu_autoscale: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: "pending".into(),
             namespace: "default".into(),
@@ -15022,6 +15026,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
             match command {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
                         desired_replicas: 1,
@@ -15082,6 +15087,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
             match command {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
                         desired_replicas: 1,

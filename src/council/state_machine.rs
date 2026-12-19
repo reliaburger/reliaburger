@@ -542,6 +542,7 @@ impl StateMachineInner {
             } => (replica.clone(), Some(target.clone())),
             crate::moves::MoveChange::Advance { id, .. }
             | crate::moves::MoveChange::Cancel { id, .. }
+            | crate::moves::MoveChange::Resolve { id, .. }
             | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
                 match self.state.moves.records.get(id) {
                     Some(record) => (record.replica.clone(), Some(record.target.clone())),
@@ -610,6 +611,24 @@ impl StateMachineInner {
                 return Some(CouncilResponse::Refused {
                     reason: format!(
                         "{replica} is no longer placed on {source}, so move {id} can't activate"
+                    ),
+                });
+            }
+            // Never place a replica on a node that can't take it (#657
+            // review, H3): a retired target would also make every later
+            // placement pass of the app refused whole.
+            let target = record.target.clone();
+            if self
+                .state
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&target.0)
+                || self.state.cordons.is_cordoned(&target.0)
+            {
+                return Some(CouncilResponse::Refused {
+                    reason: format!(
+                        "target {target} is retired or cordoned, so move {id} can't activate"
                     ),
                 });
             }
@@ -15589,6 +15608,34 @@ mod tests {
                 .apply_request(&RaftRequest::SchedulingDecision(scaled_in))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_move_cannot_activate_onto_a_cordoned_target() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Cordon {
+                    node_id: "d".into(),
+                    reason: crate::cluster::cordon::CordonReason::Operator,
+                    set_by: "alice".into(),
+                    set_at_unix_ms: 1,
+                })
+                .is_none()
+        );
+        let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));
+        assert!(reason.contains("retired or cordoned"), "{reason}");
+        assert_eq!(node_of(&inner, &app_id, 1), "b");
     }
 
     #[test]

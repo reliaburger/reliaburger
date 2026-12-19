@@ -269,6 +269,7 @@ mod tests {
         homes: &[&str],
     ) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: namespace.to_string(),
             desired_replicas: placed.len() as u32,

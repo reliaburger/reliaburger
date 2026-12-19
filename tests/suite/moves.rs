@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use reliaburger::bun::agent::InstanceStatus;
-use reliaburger::bun::moves::leader_round;
+use reliaburger::bun::moves::{Watch, leader_round};
 use reliaburger::cluster::move_guard::MoveGuard;
 use reliaburger::cluster::orchestrate::{NodeAssignment, NodeAssignments};
 use reliaburger::council::log_store::MemLogStore;
@@ -197,13 +197,23 @@ async fn the_move(council: &CouncilNode) -> MoveRecord {
         .unwrap()
 }
 
+/// Both nodes, as gossip sees them.
+fn alive() -> Vec<NodeId> {
+    vec![NodeId::new("node-a"), NodeId::new("node-b")]
+}
+
+/// One round of the leader's loop.
+async fn round(council: &CouncilNode) {
+    leader_round(council, &alive(), &mut Watch::default()).await;
+}
+
 /// Run the leader's loop until the move reaches `phase`, or fail.
 async fn leader_until(council: &CouncilNode, phase: MovePhase) {
     for _ in 0..10 {
         if the_move(council).await.phase == phase {
             return;
         }
-        leader_round(council).await;
+        round(council).await;
     }
     panic!("the move stopped at {}", the_move(council).await.phase);
 }
@@ -241,7 +251,7 @@ async fn a_start_that_runs_and_then_errors_is_treated_as_possibly_active() {
     let on_a = node_pass(&council, &mut node_a, "node-a", &[instance("ready")]).await;
     assert!(on_a.apps.is_empty(), "the fenced replica is left out");
     assert_eq!(node_a.fence().retired_at(&replica(&web)), Some(0));
-    leader_round(&council).await;
+    round(&council).await;
     assert_eq!(
         the_move(&council).await.phase,
         MovePhase::Prepared,
@@ -326,14 +336,93 @@ async fn a_move_cancelled_after_the_source_stopped_hands_the_replica_back() {
 async fn a_node_reports_its_moves_to_the_leader() {
     let council = single_node_leader().await;
     let router = api_router(&council);
+    web_on_node_a(&council, &router).await;
+    let (status, body) = post(
+        &router,
+        "/v1/moves",
+        r#"{"app":"web","namespace":"default","to":"node-b"}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
     let report = r#"{"node":"node-b","reports":[{"report":"prepared","id":1,"node":"node-b"}]}"#;
     let (status, body) = post(&router, "/v1/moves/report", report).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(council.move_reports().lock().await.len(), 1);
 
+    // A report must name its sender...
     let forged = r#"{"node":"node-b","reports":[{"report":"prepared","id":1,"node":"node-c"}]}"#;
     let (status, body) = post(&router, "/v1/moves/report", forged).await;
     assert_eq!(status, 403, "{body}");
+    // ...come from the node its kind belongs to (only the source fences)...
+    let wrong_role =
+        r#"{"node":"node-b","reports":[{"report":"fenced","id":1,"epoch":0,"node":"node-b"}]}"#;
+    let (status, body) = post(&router, "/v1/moves/report", wrong_role).await;
+    assert_eq!(status, 409, "{body}");
+    // ...and be about a move that exists.
+    let unknown = r#"{"node":"node-b","reports":[{"report":"prepared","id":9,"node":"node-b"}]}"#;
+    let (status, body) = post(&router, "/v1/moves/report", unknown).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(council.move_reports().lock().await.len(), 1);
+}
+
+/// Drive a move of `web` from node-a to node-b to activation.
+async fn activated_move(council: &CouncilNode, router: &axum::Router) -> MoveRecord {
+    let mut node_a = MoveGuard::load(None).unwrap();
+    let mut node_b = MoveGuard::load(None).unwrap();
+    let (status, body) = post(
+        router,
+        "/v1/moves",
+        r#"{"app":"web","namespace":"default","to":"node-b"}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    node_pass(council, &mut node_b, "node-b", &[]).await;
+    leader_until(council, MovePhase::Prepared).await;
+    node_pass(council, &mut node_a, "node-a", &[]).await;
+    leader_until(council, MovePhase::ActivationAuthorised).await;
+    the_move(council).await
+}
+
+/// H2 of the review: a move that needs recovery holds its replica on the
+/// target, so `relish move resolve` releases it to ordinary scheduling.
+#[tokio::test]
+async fn resolving_a_move_that_needs_recovery_releases_its_replica() {
+    let council = single_node_leader().await;
+    let router = api_router(&council);
+    let web = web_on_node_a(&council, &router).await;
+    let record = activated_move(&council, &router).await;
+    let held = council
+        .write(RaftRequest::Move(Box::new(
+            reliaburger::moves::MoveChange::RecoveryRequired {
+                id: record.id,
+                reason: "target silent".into(),
+                at_unix_ms: 1,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(!matches!(held, CouncilResponse::Refused { .. }), "{held:?}");
+    let replica = replica(&web);
+    assert!(council.desired_state().await.moves.holds(&replica));
+
+    let (status, body) = post(&router, &format!("/v1/moves/{}/resolve", record.id), "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(the_move(&council).await.phase, MovePhase::Released);
+    assert!(!council.desired_state().await.moves.holds(&replica));
+}
+
+/// H2 of the review: a target lost after activation doesn't pin the
+/// replica; the leader releases it to ordinary scheduling.
+#[tokio::test]
+async fn a_target_lost_after_activation_releases_the_replica() {
+    let council = single_node_leader().await;
+    let router = api_router(&council);
+    web_on_node_a(&council, &router).await;
+    activated_move(&council, &router).await;
+    // Gossip now sees only node-a.
+    leader_round(&council, &[NodeId::new("node-a")], &mut Watch::default()).await;
+    assert_eq!(the_move(&council).await.phase, MovePhase::Released);
 }
 
 /// The API names the replica it means, and the council refuses what it

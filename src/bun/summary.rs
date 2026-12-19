@@ -1997,6 +1997,7 @@ mod tests {
 
     fn desired(app: &str, replicas: u32) -> crate::bun::diagnostics::DesiredAppEvidence {
         crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
             desired_replicas: replicas,

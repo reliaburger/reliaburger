@@ -2176,6 +2176,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 // Cold moves (#657): every node runs the leader's loop.
                 tokio::spawn(reliaburger::bun::moves::run_move_leader(
                     Arc::clone(council),
+                    membership_rx.clone(),
                     shutdown.clone(),
                 ));
             }

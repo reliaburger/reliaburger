@@ -4500,6 +4500,13 @@ impl BunClient {
             .map(|_| ())
     }
 
+    /// Release a move's hold on its replica (`POST /v1/moves/{id}/resolve`).
+    pub async fn move_resolve(&self, id: crate::moves::MoveId) -> Result<(), RelishError> {
+        self.post_json(&format!("/v1/moves/{id}/resolve"), String::new())
+            .await
+            .map(|_| ())
+    }
+
     pub async fn delete_policy(&self, name: &str) -> Result<(), RelishError> {
         self.post_json(
             &format!("/v1/policies/{}/delete", path_segment(name)?),

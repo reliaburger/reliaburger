@@ -77,6 +77,7 @@ impl TestScenario {
                 format!("app-{app_index}")
             };
             data.desired_apps.push(DesiredAppEvidence {
+                moving_copies: Vec::new(),
                 app: name.clone(),
                 namespace: "default".to_string(),
                 desired_replicas: 2,

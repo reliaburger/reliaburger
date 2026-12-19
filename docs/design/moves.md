@@ -45,7 +45,8 @@ Requested -> Prepared -> SourceFenced -> StateReady -> ActivationAuthorised
           -> Active -> SourceIndependent -> Completed
 ```
 
-with `Cancelled` before activation and `RecoveryRequired` from any phase. Each
+with `Cancelled` before activation, and `RecoveryRequired` and `Released`
+after it. Each
 change (`RaftRequest::Move`) names the move and the epoch it was decided at.
 It applies only from the phase just before the one it asks for; a repeat of a
 change already applied changes nothing; anything else is refused. So a late or
@@ -61,6 +62,13 @@ duplicated message can't take a move backwards or skip a step.
 | Active | the leader | the target reports it has tried to start the replica |
 | SourceIndependent | the leader | nothing on the source is needed (always true for a cold move) |
 | Completed | the leader | the target reports the replica healthy |
+| Cancelled | an operator, or the leader | before activation only: a cancel, a new spec, the replica stopped or scaled in, the target down, cordoned or retired, the source down before it fenced, or `PREPARE_DEADLINE_MS` without progress |
+| RecoveryRequired | the leader | after activation only: no start within `START_DEADLINE_MS`, or not healthy within `HEALTHY_DEADLINE_MS`. The target keeps the replica and keeps trying it; the move holds it there |
+| Released | an operator (`relish move resolve`), or the leader | after activation only: the move ends without completing and stops holding the replica, which ordinary scheduling then places. The leader releases a move whose target is down or retired, so a move never pins a replica to a node that can't run it |
+
+Deadlines run from when *this* leader first saw the move in its phase (an
+`Instant` in its memory, forgotten when it stops leading), never from a
+timestamp another leader's clock wrote into the record.
 
 ## Ownership epochs and the node fence
 
@@ -118,9 +126,10 @@ nothing puts the source's older state back: a cancel is refused, a start that
 reported an error still counts as possibly running (the runtime can resume a
 process before it answers), and a target that never says it tried to start
 holds the move as `RecoveryRequired` after `START_DEADLINE_MS`, never rolls it
-back. Before activation, the leader cancels a move whose app got a new spec or
-was deleted, or that waited longer than `PREPARE_DEADLINE_MS`; the source keeps
-(or gets back) the replica, which is always safe there.
+back. Before activation the leader cancels whenever the move can't go on
+(table above); the source keeps (or gets back) the replica, which is always
+safe there. The state machine also refuses activation onto a target that's
+retired or cordoned, so a placement never lands on a node that can't take it.
 
 ## What the council refuses
 
@@ -143,14 +152,50 @@ Activation is refused if the replica has left its source.
 Spike S12 is a property test, `src/moves/model_tests.rs`. It runs the real
 `apply`, the leader's `plan::next`, the node's `decide` and its fence over a
 three-node cluster with operators requesting and cancelling moves, new specs,
-leader crashes and slow elections, partitions, assignments and reports
-delayed, duplicated, reordered and lost, Buns crashing (before and after the
-fence write) while their containers keep running, starts that fail, and the
-clock jumping past every deadline. After every event it checks that at most
-one node runs the replica, that no node starts it at an epoch someone else
-has owned since (no stale replay), and that activation commits only once the
+leader crashes and slow elections (each new leader with fresh deadline
+clocks), partitions, reports delayed, duplicated, reordered and lost,
+assignments delayed and lost but in order per node, Buns crashing (before
+and after the fence write) while their containers keep running, stops that
+take several ticks while the runtime lists the replica as `stopping`, starts
+that fail, nodes that die with their containers and come back later or never
+(ordinary scheduling re-places a replica no move holds), and the clock
+jumping past every deadline. After every event it checks that at most one
+node runs the replica, that no node starts it at an epoch someone else has
+owned since (no stale replay), and that activation commits only once the
 source's fence is on disk and the replica has stopped. Then the faults stop,
-and every move must end: completed, cancelled or recovery-required.
+every move must end, and the replica must end running on exactly one live
+node, the one the council places it on.
+
+`node::decide` is the composition a real node carries out: fence, strip what
+the fence or the placement no longer allows, start what's granted, and report
+from the runtime's inventory as it stands. The real node splits that across
+`MoveGuard::admit` and `MoveGuard::reports` around its ordinary reconciler,
+and shares `fences_due`, `may_run`, `may_still_run` and `reports` with it.
+`may_still_run` is the rule a source reports `Fenced` by: any instance of the
+replica counts as running unless the runtime says it has stopped (a stopping
+instance counts, so does a failed one whose exit isn't confirmed, and so does
+one whose id names no ordinal).
+
+## The report endpoint
+
+`POST /v1/moves/report` takes a node's reports only about a move that holds a
+replica, and only from the node the report's kind belongs to: `Fenced` from
+the source, the rest from the target. Anything else is refused, not stored.
+The leader keeps at most `MAX_REPORTS` and drops those about moves that have
+ended, every round. Over TLS a report must name the node whose certificate
+sent it. A cluster with no credentials at all can't tell who sent a report,
+so it has no move safety against a hostile peer that can reach its API.
+
+## The fence across councils
+
+The fence records which council its epochs belong to: the root CA and the
+recovery epoch (`moves::council_generation`), which the leader serves with
+every assignment. A council recovered with `council recover --force`, or a
+data directory from another cluster, has another, and the node drops the
+fence's entries with a loud log line instead of stripping a replica for good
+on epochs the new council never handed out. `Moves::epochs` itself is never
+pruned: it stays monotonic, which the fences rely on, and grows by one entry
+per replica ever moved.
 
 ## Open seams
 
@@ -159,3 +204,6 @@ and every move must end: completed, cancelled or recovery-required.
   (`AppRollouts::active`), and the leader cancels a move whose app gets a
   new spec before activation. A move doesn't yet hold a step of its own in
   the rollout's per-app budget; a drain (#656) that moves replicas will.
+  A rollout that starts after activation isn't refused: the target's
+  replica may still be starting while the rollout spends `max_unavailable`.
+  That shared spending is #656's to settle.

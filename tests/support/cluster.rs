@@ -645,6 +645,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     // Bun's leader-only move loop (#657).
     tasks.push(tokio::spawn(reliaburger::bun::moves::run_move_leader(
         Arc::clone(&council),
+        membership_rx.clone(),
         shutdown.clone(),
     )));
     // Bun's leader-only proposal reaper (#1682).

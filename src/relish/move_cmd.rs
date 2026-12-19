@@ -69,6 +69,17 @@ fn parse_id(id: &str) -> Result<MoveId, RelishError> {
     })
 }
 
+/// `relish move resolve ID`: release a move's hold on its replica after
+/// activation, so ordinary scheduling takes it.
+pub async fn move_resolve(id: &str, output: OutputFormat) -> Result<(), RelishError> {
+    let id = parse_id(id)?;
+    BunClient::default_local().move_resolve(id).await?;
+    super::output::print_output(
+        &serde_json::json!({ "id": id, "status": "released" }),
+        output,
+    )
+}
+
 /// One move, as `relish move` and `relish move status ID` print it.
 #[derive(Debug, serde::Serialize)]
 #[serde(transparent)]
@@ -116,6 +127,7 @@ pub fn outcome(record: &MoveRecord) -> &'static str {
         MovePhase::Completed => "moved",
         MovePhase::Cancelled => "cancelled; it stays on its source",
         MovePhase::RecoveryRequired => "needs recovery",
+        MovePhase::Released => "released; ordinary scheduling places the replica",
         phase if phase.activated() => "activated on the target; finishing",
         _ => "in progress; the source still owns it",
     }
@@ -139,10 +151,11 @@ pub fn unresolved(record: &MoveRecord) -> Option<String> {
             )
         }
         RecoveryRequired => format!(
-            "nothing starts {} until someone resolves it; the fence and the data stay",
-            record.replica
+            "{} keeps {} and keeps trying it, and no other node gets it; \
+             `relish move resolve {}` releases it to ordinary scheduling",
+            record.target, record.replica, record.id
         ),
-        Completed | Cancelled => return None,
+        Completed | Cancelled | Released => return None,
     })
 }
 
