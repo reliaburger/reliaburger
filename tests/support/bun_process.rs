@@ -319,8 +319,10 @@ impl PortBlockReservation {
         }
         use reliaburger::file_lock::{FileLock, FileLockError};
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let directory =
-            std::env::temp_dir().join(format!("reliaburger-test-ports-{}", nix::unistd::geteuid()));
+        // Shared by every test process of this user, across runs and
+        // worktrees, so two runs never lease the same port.
+        let directory = first_launch::shared_temp_dir()
+            .join(format!("reliaburger-test-ports-{}", nix::unistd::geteuid()));
         match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

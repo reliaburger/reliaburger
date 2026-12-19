@@ -25,6 +25,10 @@ import k8s_cluster
 import rb_lab_cluster
 import scenario
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 GYM_DIR = Path(__file__).resolve().parent
 LAB = GYM_DIR / "rb-lab" / "lab.sh"
 PINS = k8s_cluster.read_versions()

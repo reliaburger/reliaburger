@@ -51,7 +51,10 @@ struct Harness {
     council_log: Option<MemLogStore>,
     /// The job capabilities this harness's node advertises (#788).
     job_capabilities: JobCapabilities,
-    _data: tempfile::TempDir,
+    /// The node's data. Not a `TempDir`: the leader loop and the executor
+    /// outlive the harness and would write their files again after it was
+    /// deleted, so it lasts until the test process exits (#3039).
+    data: std::path::PathBuf,
     _tasks: TestTasks,
 }
 
@@ -134,15 +137,15 @@ impl Harness {
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
         prepare: impl FnOnce(&std::path::Path),
     ) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        prepare(data.path());
+        let data = crate::process_scratch::process_scratch_dir();
+        prepare(&data);
         Self::start_in(options, tokens, data).await
     }
 
     async fn start_in(
         options: Options,
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
-        data: tempfile::TempDir,
+        data: std::path::PathBuf,
     ) -> Self {
         Self::start_in_with_cron_clock(options, tokens, data, CronClock::System, None, None).await
     }
@@ -153,7 +156,7 @@ impl Harness {
         Self::start_in_with_cron_clock(
             options,
             None,
-            tempfile::tempdir().unwrap(),
+            crate::process_scratch::process_scratch_dir(),
             CronClock::System,
             Some(membership),
             None,
@@ -167,7 +170,7 @@ impl Harness {
         Self::start_in_with_cron_clock(
             options,
             None,
-            tempfile::tempdir().unwrap(),
+            crate::process_scratch::process_scratch_dir(),
             CronClock::System,
             None,
             Some(reports),
@@ -180,7 +183,7 @@ impl Harness {
         Self::start_in_with_cron_clock(
             options,
             None,
-            tempfile::tempdir().unwrap(),
+            crate::process_scratch::process_scratch_dir(),
             clock,
             None,
             None,
@@ -191,7 +194,7 @@ impl Harness {
     async fn start_in_with_cron_clock(
         options: Options,
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
-        data: tempfile::TempDir,
+        data: std::path::PathBuf,
         cron_clock: CronClock,
         membership: Option<Members>,
         reports: Option<Reports>,
@@ -218,7 +221,7 @@ impl Harness {
         let node = TaskArrayNode::new(
             TaskArrayNodeConfig {
                 audit_dir: None,
-                root: data.path().join("task-arrays"),
+                root: data.join("task-arrays"),
                 policy: ProcessWorkloadsConfig {
                     allowed_binaries: options.allowed.iter().map(PathBuf::from).collect(),
                     mount_isolation: options.mount_isolation,
@@ -241,7 +244,7 @@ impl Harness {
             )
             .with_retention(options.retention)
             .with_cron_clock(cron_clock)
-            .with_storage(data.path())
+            .with_storage(&data)
             .await
             .unwrap(),
         );
@@ -300,7 +303,7 @@ impl Harness {
             council,
             council_log,
             job_capabilities,
-            _data: data,
+            data,
             _tasks: TestTasks::new(shutdown, vec![agent, server]),
         }
     }
@@ -383,7 +386,7 @@ async fn an_empty_leader_snapshot_still_reconciles_old_worker_files() {
         std::fs::write(orphan.join("ledger"), b"old worker evidence").unwrap();
     })
     .await;
-    let orphan = harness._data.path().join("task-arrays/999");
+    let orphan = harness.data.join("task-arrays/999");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while orphan.exists() {
         assert!(
@@ -1661,9 +1664,9 @@ async fn standalone_restart_retains_runs_requests_and_the_next_identity() {
         .as_u64()
         .unwrap();
     harness.wait_done(id, 10).await;
-    let Harness { _data, _tasks, .. } = harness;
+    let Harness { data, _tasks, .. } = harness;
     drop(_tasks);
-    let reopened = Harness::start_in(Options::processes(false), None, _data).await;
+    let reopened = Harness::start_in(Options::processes(false), None, data).await;
     assert_eq!(reopened.status(id).await["status"], "Succeeded");
     let response = reopened
         .http
@@ -1742,10 +1745,7 @@ async fn mass_failing_array_keeps_bounded_output_on_disk() {
 
     // Twenty chunks: one output segment each, holding at most sixteen
     // tasks' output, instead of twenty thousand files.
-    let output = harness
-        ._data
-        .path()
-        .join(format!("task-arrays/{batch_id}/output"));
+    let output = harness.data.join(format!("task-arrays/{batch_id}/output"));
     assert_eq!(files_under(&output), 20);
     let kept = reliaburger::bun::task_output::KEPT_FAILURES_PER_CHUNK as u64;
     assert!(bytes_under(&output) <= 20 * kept * (8 + 4096 + 64));
@@ -1782,7 +1782,7 @@ async fn node_disk_returns_to_baseline_after_runs_retire() {
         ..Options::processes(true)
     })
     .await;
-    let arrays = harness._data.path().join("task-arrays");
+    let arrays = harness.data.join("task-arrays");
     let baseline = bytes_under(&arrays);
     let mut array = shell_array(5_000, 500, "exit 0");
     array["spec"]["max_attempts"] = json!(1);

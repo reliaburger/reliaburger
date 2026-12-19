@@ -1,0 +1,110 @@
+"""Run a test suite under its own $TMPDIR and fail if the suite leaves anything there (#3039).
+
+Usage: tmp_leaks.py [--keep] -- COMMAND [ARGS...]
+
+The suite gets a fresh directory inside the caller's $TMPDIR as its TMPDIR
+(and TMP and TEMP). When the command exits, anything still in that directory
+is a leak: a temporary directory a test kept, a data directory under
+`std::env::temp_dir()` that nothing removes, a script's `mkdtemp()` with no
+cleanup. The guard lists the leftovers grouped by name, then removes the
+directory anyway, so a failed run doesn't leak either. `--keep` leaves it in
+place for a look.
+
+What a test must share with other runs, such as the test port leases, goes
+in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to the caller's own
+temporary directory.
+
+Exit status: the command's own when it failed, else 1 on a leak, else 0.
+
+macOS never cleans $TMPDIR short of a reboot, and leaks from a few weeks of
+`make ci` grew to about 275,000 entries and 45 GB on the Studio.
+"""
+import collections
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+# A random suffix as tempfile and mktemp make them: `.tmpAbC123`,
+# `gym-shop-run-9fv8_n4k`, `rb-placement-p1-41234`.
+RANDOM_TAIL = re.compile(r"[A-Za-z0-9_]*\d[A-Za-z0-9_]*$|[A-Za-z0-9_]{6,}$")
+
+
+def pattern(name):
+    """The name with its random or numeric tail folded to `*`."""
+    tempfile_default = re.match(r"(\.?tmp)[A-Za-z0-9_]{6,}$", name)
+    if tempfile_default:
+        return tempfile_default.group(1) + "*"
+    return RANDOM_TAIL.sub("*", name)
+
+
+def describe(leftovers):
+    counts = collections.Counter(pattern(name) for name in leftovers)
+    width = len(str(max(counts.values())))
+    return "\n".join(f"  {count:>{width}}  {name}" for name, count in counts.most_common())
+
+
+def remove(root):
+    # A test may leave a directory read-only (a chmod 0500 fixture), and
+    # rmtree can't delete inside it until it's writable again.
+    # Top-down, each subdirectory is opened up before os.walk lists it.
+    os.chmod(root, stat.S_IRWXU)
+    for directory, subdirectories, _ in os.walk(root, onerror=lambda _error: None):
+        for name in subdirectories:
+            try:
+                os.chmod(os.path.join(directory, name), stat.S_IRWXU)
+            except OSError:
+                pass
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def main(argv):
+    keep = False
+    if argv[:1] == ["--keep"]:
+        keep, argv = True, argv[1:]
+    if argv[:1] != ["--"] or len(argv) < 2:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    command = argv[1:]
+
+    # A short name: tests put Unix sockets under $TMPDIR, which macOS caps
+    # at 104 bytes, and absolute temporary paths in 100-byte tar headers.
+    root = tempfile.mkdtemp(prefix="rb-")
+    # What must outlive a run or be seen by every run at once (the test port
+    # leases, the shared fixture scripts) goes in the caller's directory,
+    # named here. A nested guard keeps the outermost one's.
+    shared = os.environ.get("RELIABURGER_SHARED_TMPDIR") or tempfile.gettempdir()
+    env = {**os.environ, "TMPDIR": root, "TMP": root, "TEMP": root,
+           "RELIABURGER_SHARED_TMPDIR": shared}
+    try:
+        status = subprocess.run(command, env=env).returncode
+    except FileNotFoundError as error:
+        print(f"tmp_leaks: {error}", file=sys.stderr)
+        status = 127
+    except KeyboardInterrupt:
+        status = 130
+
+    leftovers = sorted(os.listdir(root))
+    if leftovers:
+        entries = "entry" if len(leftovers) == 1 else "entries"
+        print(f"tmp_leaks: `{' '.join(command)}` left {len(leftovers)} {entries} in its "
+              f"temporary directory (#3039, docs/testing.md):\n{describe(leftovers)}",
+              file=sys.stderr)
+    if keep:
+        if leftovers:
+            print(f"tmp_leaks: kept them in {root}", file=sys.stderr)
+        else:
+            os.rmdir(root)
+    else:
+        remove(root)
+
+    if status != 0:
+        return status
+    return 1 if leftovers else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

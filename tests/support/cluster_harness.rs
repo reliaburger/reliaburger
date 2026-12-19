@@ -18,6 +18,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "process_scratch.rs"]
+mod process_scratch;
+
 use reliaburger::bun::agent::InstanceStatus;
 use reliaburger::bun::agent::{AgentCommand, BunAgent};
 use reliaburger::bun::api;
@@ -87,12 +90,14 @@ impl TestHarness {
         let event_store = Arc::new(RwLock::new(reliaburger::bun::events::EventStore::new()));
         agent.set_event_store(Arc::clone(&event_store));
 
-        let jobs = tempfile::tempdir().unwrap();
-        let runner = agent.delegated_task_runner(jobs.path()).unwrap();
+        // Not a `TempDir`: the agent and the leader loop outlive the
+        // harness, and wrote the tasks again after it was deleted (#3039).
+        let jobs = process_scratch::process_scratch_dir();
+        let runner = agent.delegated_task_runner(&jobs).unwrap();
         let node = reliaburger::bun::task_array_node::TaskArrayNode::new(
             reliaburger::bun::task_array_node::TaskArrayNodeConfig {
                 audit_dir: None,
-                root: jobs.path().join("tasks"),
+                root: jobs.join("tasks"),
                 policy: reliaburger::config::process_workloads::ProcessWorkloadsConfig {
                     allowed_binaries: ["/bin/echo", "/bin/false", "/bin/sh", "/usr/bin/true"]
                         .into_iter()
@@ -113,7 +118,7 @@ impl TestHarness {
                 Duration::from_millis(20),
                 Duration::from_secs(30),
             )
-            .with_storage(jobs.path())
+            .with_storage(&jobs)
             .await
             .unwrap(),
         );
@@ -172,7 +177,6 @@ impl TestHarness {
         let server_shutdown = shutdown.clone();
 
         let server_task = tokio::spawn(async move {
-            let _jobs = jobs;
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     server_shutdown.cancelled().await;

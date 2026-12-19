@@ -711,8 +711,7 @@ async fn hollow_council_member() {
                     vec![local(base)]
                 },
                 shutdown: shutdown.clone(),
-                data_dir_prefix: "rb-hollow-council",
-                data_root: Some(root.clone()),
+                data_root: root.clone(),
                 stale_report_timeout_secs: 30,
                 stale_node_grace: None,
                 metrics_rollup: None,
