@@ -5775,6 +5775,14 @@ async fn wait_for_web_rollout_of(
             let Some(rollouts) = web_rollouts(node).await else {
                 continue;
             };
+            // `web` rolls stop-first with one unavailable: never two steps
+            // at once, a superseded rollout's carried step included.
+            if let Some(active) = &rollouts.active {
+                assert!(
+                    active.in_flight().count() <= 1,
+                    "two nodes rolled web at once: {active:#?}"
+                );
+            }
             let released = rollouts.last_released().and_then(web_version) == Some(version);
             let completed = rollouts.history.last().is_some_and(|ended| {
                 ended.outcome == Some(reliaburger::meat::deploy_types::RolloutOutcome::Completed)

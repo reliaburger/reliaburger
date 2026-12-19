@@ -508,17 +508,13 @@ impl ClusterRollout {
         self.in_flight().find(|step| step.node == node)
     }
 
-    /// Whether the steps in flight fit the budget's surge. A single step
-    /// that needs more than the whole budget (a blue-green node, which
-    /// stands up its whole share at once) may run, but only alone.
-    pub fn surge_within_budget(&self) -> bool {
-        let mut steps = 0u32;
-        let mut surge = 0u32;
-        for step in self.in_flight() {
-            steps += 1;
-            surge = surge.saturating_add(step.surge);
-        }
-        steps <= 1 || surge <= self.budget.max_surge
+    /// Whether a new step that spends `surge` fits the budget: the surge in
+    /// flight after it stays within `max_surge`, or it runs alone (a
+    /// blue-green node that stands up more than the whole budget).
+    pub fn surge_fits(&self, surge: u32) -> bool {
+        let in_flight: u32 = self.in_flight().map(|step| step.surge).sum();
+        in_flight.saturating_add(surge) <= self.budget.max_surge
+            || self.in_flight().next().is_none()
     }
 
     /// Drop the oldest finished steps beyond [`ROLLOUT_STEPS_KEPT`].
@@ -625,18 +621,22 @@ impl AppRollouts {
                 }
             }
         }
+        // Only new steps are checked against the budget, one at a time, by
+        // the planner's own rule. What steps carried over from a superseded
+        // rollout spend never blocks a start, a finish or a completion
+        // (the review of #1776, finding 2).
         for step in &advance.grant {
             if active.in_flight_on(&step.node).is_some() {
                 return Err(RolloutAdvanceError::StepInFlight {
                     node: step.node.clone(),
                 });
             }
+            if !active.surge_fits(step.surge) {
+                return Err(RolloutAdvanceError::OverBudget);
+            }
             let mut step = step.clone();
             step.finished_at_unix_ms = None;
             active.steps.push(step);
-        }
-        if !active.surge_within_budget() {
-            return Err(RolloutAdvanceError::OverBudget);
         }
         active.trim_steps();
         if advance.complete

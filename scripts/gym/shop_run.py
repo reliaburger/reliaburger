@@ -28,6 +28,10 @@ import slow_load
 # The person's deployer token for the agent's sandbox on Reliaburger. The
 # staging manifest's `[permission.gym-staging]` block narrows it by name.
 STAGING_PRINCIPAL = "gym-staging"
+# The agent's own token for faults in the sandbox (#2845): an agent token
+# with the fault grant, scoped to staging. The person's token deploys and
+# scales there, which an agent token never may; faults run as the agent.
+STAGING_CHAOS_PRINCIPAL = "gym-staging-chaos"
 # How often the observer snapshots staging, and how far back each look at
 # loadgen's log reaches (with overlap, so a slow poll loses nothing).
 SNAPSHOT_SECONDS = 5
