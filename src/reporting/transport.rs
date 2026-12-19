@@ -1938,11 +1938,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_leader_is_redialled_only_after_a_backoff() {
-        // A port with nothing listening refuses at once.
-        let target = {
-            let listener = tokio::net::TcpListener::bind(addr(0)).await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        // A port with nothing listening refuses at once. Leased, because the
+        // receiver binds it later: a port from `bind(0)` is released at once,
+        // and can be another process's by then (#3030).
+        let target = addr(crate::testkit::ports::reserve_port_block(1).unwrap());
         let sender = TcpReportingSender::new(None, Default::default());
         assert!(sender.send(target, &sample_msg("w")).await.is_err());
         // The next report, straight after, doesn't dial again.

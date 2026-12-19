@@ -193,6 +193,34 @@ enum ApplianceCommand {
     Console,
 }
 
+/// Warn about pins another Bun left under bpffs, next to this Bun's `own`
+/// pin directory. Their hooks stay attached and act on every connect, and
+/// one whose data directory was deleted has no owner that will ever remove
+/// them (#3025).
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+fn warn_about_foreign_pins(own: &std::path::Path) {
+    let Some(bpffs) = own.parent() else {
+        return;
+    };
+    match reliaburger::onion::ebpf::loader::foreign_pin_directories(bpffs, own) {
+        Ok(foreign) => {
+            for path in foreign {
+                reliaburger::diag!(
+                    "bun: warning: {} holds eBPF hooks another Bun pinned; they stay attached \
+                     and see every connect on this host. If no other Bun runs here, nothing \
+                     owns them: remove them with `sudo rm -r {}`",
+                    path.display(),
+                    path.display()
+                );
+            }
+        }
+        Err(error) => reliaburger::diag!(
+            "bun: cannot look for other Buns' eBPF pins under {}: {error}",
+            bpffs.display()
+        ),
+    }
+}
+
 /// The address `[network] advertise_address` names, as an address or the
 /// address part of `address:port`.
 fn advertised_ip(config: &NodeConfig) -> Option<std::net::IpAddr> {
@@ -310,11 +338,14 @@ fn cluster_params_from_config(
 /// Assemble Pickle's live listener, membership and catalogue evidence.
 /// `self_id` always counts as live: this node's own copies can answer.
 /// `needs_mtls` says the cluster is plaintext, so the registry can't forward.
+/// `api_listen_mismatch` says the API listener misses the advertise address,
+/// so replication can't reach this node's own API either (#3032).
 #[allow(clippy::too_many_arguments)]
 async fn current_registry_capability(
     bind: reliaburger::pickle::capability::RegistryBindPlan,
     tls: bool,
     needs_mtls: bool,
+    api_listen_mismatch: Option<reliaburger::pickle::capability::ApiListenMismatch>,
     p2p_enabled: bool,
     redundancy_target: u32,
     membership: Option<
@@ -341,6 +372,7 @@ async fn current_registry_capability(
     };
     reliaburger::pickle::capability::RegistryCapabilityEvidence {
         needs_mtls,
+        api_listen_mismatch,
         ..reliaburger::pickle::capability::registry_capability_evidence(
             bind,
             true,
@@ -523,6 +555,12 @@ const SECURITY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from
 /// flush is one Parquet file and two fsyncs; this only stops a wedged disk
 /// from hanging shutdown.
 const FINAL_ROLLUP_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long shutdown waits, after the agent has stopped, for the council's
+/// stop: Raft's shutdown, then one pointer write and its fsync (#3017). The
+/// stop began with the agent's, so this is extra time only on a slow disk;
+/// it only stops a wedged one from hanging shutdown.
+const COUNCIL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Wait for the next security refresh: the tick, or a change to the API
 /// tokens this node's replica applied, whichever comes first. Before the
@@ -948,8 +986,16 @@ fn main() -> anyhow::Result<()> {
     let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
     let result = runtime.block_on(run_agent(cli));
-    // The tasks the runtime stops on its way down may still print.
-    drop(runtime);
+    // Bounded: a wedged blocking task mustn't keep a Bun that has taken
+    // SIGTERM running for good (#3017). The tasks the runtime stops on its
+    // way down may still print.
+    let patience = reliaburger::bun::runtime_threads::SHUTDOWN_PATIENCE;
+    if reliaburger::bun::runtime_threads::shut_down(runtime, patience) {
+        reliaburger::diag!(
+            "bun: blocking work was still running {patience:?} after the agent stopped; \
+             exiting without it"
+        );
+    }
     reliaburger::diag::flush(reliaburger::diag::FLUSH_PATIENCE);
     result
 }
@@ -1352,7 +1398,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     .await?;
     // Housekeeping before recovery: a failure leaves files, never a workload.
     if let Err(error) = runtime.remove_owner_leftovers().await {
-        reliaburger::diag!("bun: cannot tidy process owner leftovers: {error}");
+        reliaburger::diag!("bun: cannot tidy runtime owner leftovers: {error}");
     }
     #[cfg(target_os = "linux")]
     let (durable_discovery, durable_kernel) = match &runtime {
@@ -1487,8 +1533,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
 
     // Create the agent (extract deploy history handle before spawning).
     // In cluster mode, start the cluster runtime (gossip, …) and build the
-    // agent with a real ClusterHandle. `_cluster_runtime` holds resources
-    // that must outlive the agent; it drops at the end of main.
+    // agent with a real ClusterHandle. `held_cluster_runtime` holds resources
+    // that must outlive the agent; shutdown waits for its council to stop.
     let agent_shutdown = shutdown.clone();
     // Channel carrying container log lines from the agent's per-instance
     // forwarders into the LogStore (drained below, once the store exists).
@@ -1518,7 +1564,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Why the council's Raft core stopped, when it stops on its own (#480).
     // Set once by the watchdog below; bun then shuts down and exits non-zero.
     let raft_failure: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
-    let _cluster_runtime;
+    let mut held_cluster_runtime;
     // Cloned out of the ClusterHandle before it's moved into the agent, so the
     // API router can expose council-backed endpoints (JWKS, tokens, secrets).
     let mut api_council: Option<Arc<reliaburger::council::CouncilNode>> = None;
@@ -1535,6 +1581,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let mut expected_council = None;
     // Address peers use for this node, captured before ClusterParams moves.
     let mut registry_cluster_advertise = None;
+    // The API listener, when it doesn't cover the advertised API address
+    // (#3032). Cluster mode only: a standalone node advertises nothing.
+    let mut api_listen_mismatch = None;
     // Peer API addresses for cross-node fan-out and apply forwarding.
     let mut api_membership: Option<Arc<RwLock<Vec<api::NodeMembershipInfo>>>> = None;
     let mut api_known_members: Option<api::KnownMembers> = None;
@@ -1557,6 +1606,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // Advertised via the gossip directory (12b.2): peers reach this
         // node's API at the port it actually listens on, not a derived one.
         params.api_port = api_port;
+        // Peers, and this node's own Pickle replication, call the API at the
+        // advertise address. A first node must listen on loopback until its
+        // first token exists, so warn rather than refuse.
+        api_listen_mismatch = reliaburger::pickle::capability::ApiListenMismatch::check(
+            api_socket.local_addr()?,
+            params.gossip_addr.ip(),
+        );
+        if let Some(mismatch) = api_listen_mismatch {
+            reliaburger::diag!("bun: WARNING — {mismatch}");
+        }
 
         // Mode matrix: with require_mtls set, a node must have an identity on
         // disk before it can speak the internal transports. Refuse to start
@@ -1636,7 +1695,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             cluster_runtime.directory_rx.clone(),
             cluster_runtime.roster_rx.clone(),
         ));
-        _cluster_runtime = Some(cluster_runtime);
+        held_cluster_runtime = Some(cluster_runtime);
         BunAgent::with_cluster(
             runtime,
             port_allocator,
@@ -1646,7 +1705,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             config.cluster.name.clone(),
         )
     } else {
-        _cluster_runtime = None;
+        held_cluster_runtime = None;
         BunAgent::new(runtime, port_allocator, cmd_rx, agent_shutdown)
     };
     let mut events = reliaburger::bun::events::EventStore::new();
@@ -1752,9 +1811,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         api_port,
         config.security.bootstrap_peers.clone(),
         config.security.operator_cidrs.clone(),
-        // Bun's own listeners keep their usual policy inside the host-port
-        // range.
-        config.service_ports(),
     );
     agent.set_smoker_config(config.smoker.to_smoker_config());
     agent.set_node_leaf_lifetime(config.security.node_leaf_lifetime());
@@ -1866,8 +1922,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 // BLOCKING-OK: startup, before the agent loop or any workload runs
                 let directory = std::fs::canonicalize(&data_base)?;
                 let identity = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-                let pins =
-                    PathBuf::from(format!("/sys/fs/bpf/reliaburger-{}", hex::encode(identity)));
+                let pins = PathBuf::from(format!(
+                    "/sys/fs/bpf/{}{}",
+                    reliaburger::onion::ebpf::loader::PIN_DIRECTORY_PREFIX,
+                    hex::encode(identity)
+                ));
+                // BLOCKING-OK: startup, one directory listing on bpffs
+                warn_about_foreign_pins(&pins);
                 let cgroup = config.ebpf.cgroup_path.clone();
                 let program = config.ebpf.resolve_program_dir();
                 tokio::task::spawn_blocking(move || {
@@ -2141,11 +2202,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             if let Some(slot) = reliaburger::os::slot::OsSlot::detect(keys) {
                 reliaburger::os::slot::install(slot);
                 // An appliance is named after its node, nodes claimed
-                // before 0.3.5 included (#2604).
+                // before 0.3.5 included (#2604), and its data volume says
+                // it holds a node, so netboot asks before wiping it (#2885).
                 tokio::task::spawn_blocking(|| {
-                    reliaburger::appliance::prepare::name_host(
-                        &reliaburger::appliance::Paths::system(),
-                    )
+                    let paths = reliaburger::appliance::Paths::system();
+                    reliaburger::appliance::prepare::name_host(&paths);
+                    reliaburger::appliance::prepare::mark_node_disk(&paths);
                 });
             }
         }
@@ -4141,6 +4203,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 registry_bind,
                 registry_over_tls,
                 registry_needs_mtls,
+                api_listen_mismatch,
                 registry_p2p_enabled,
                 config.images.redundancy,
                 replication_membership.as_ref(),
@@ -4174,6 +4237,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             registry_bind,
                             registry_over_tls,
                             registry_needs_mtls,
+                            api_listen_mismatch,
                             registry_p2p_enabled,
                             registry_redundancy,
                             registry_evidence_membership.as_ref(),
@@ -4554,16 +4618,36 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     if let Err(e) = reliaburger::ketchup::log_store::flush_shared(&log_store).await {
         reliaburger::diag!("bun: final log flush error: {e}");
     }
-    // The rollup flush task writes its own final flush on cancellation. Wait
-    // for it, or the process could exit first and lose up to ten minutes of
-    // rollups (#2587); bounded, so a wedged disk can't hang shutdown.
-    if let Some(handle) = rollup_flush_handle
-        && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
-            .await
-            .is_err()
-    {
-        reliaburger::diag!("bun: final rollup flush did not finish in time");
-    }
+    // The rollup flush task writes its own final flush on cancellation, and
+    // the council's stop writes its last committed pointer (#2437); both
+    // began when shutdown was cancelled. Wait for them here: main's runtime
+    // teardown is bounded, and a write it cuts off is lost, up to ten minutes
+    // of rollups (#2587) or the pointer `relish council recover` replays to
+    // (#3017). Each wait is bounded too, so only a wedged disk is left to
+    // that teardown.
+    let rollup_flushed = async {
+        if let Some(handle) = rollup_flush_handle
+            && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
+                .await
+                .is_err()
+        {
+            reliaburger::diag!("bun: final rollup flush did not finish in time");
+        }
+    };
+    let council_stopped = async {
+        if let Some(cluster_runtime) = &mut held_cluster_runtime
+            && !cluster_runtime
+                .council_stop
+                .wait(COUNCIL_STOP_TIMEOUT)
+                .await
+        {
+            reliaburger::diag!(
+                "bun: the council did not stop in time; its last committed pointer may not be on disk"
+            );
+        }
+    };
+    tokio::join!(rollup_flushed, council_stopped);
+    drop(held_cluster_runtime);
     reliaburger::diag_stdout!("bun: shutdown complete");
     if let Some(reason) = raft_failure.get() {
         anyhow::bail!("council Raft core stopped: {reason}");
@@ -4982,11 +5066,9 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_api_port_is_reserved_with_address_reuse_for_restarts() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Leased: a port from `bind(0)` is released before the reservation
+        // binds it, and can be another process's by then (#3030).
+        let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
         let socket = reserve_api_socket(&format!("127.0.0.1:{port}"))
             .await
             .unwrap();
@@ -5431,8 +5513,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             incoming.write().await.push(token);
         };
+        // The test proves the listener waits, not how fast: 1 s against a
+        // 100 ms poll left a busy host little room (#2955).
         let (result, ()) = tokio::join!(
-            await_api_credentials(&store, "0.0.0.0:9117", std::time::Duration::from_secs(1)),
+            await_api_credentials(&store, "0.0.0.0:9117", std::time::Duration::from_secs(10)),
             replicate
         );
         result.unwrap();

@@ -51,25 +51,48 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         Ok(true)
     }
 
-    /// Hold the port a container awaiting startup retirement was published
-    /// on, until its retirement releases it, so the allocator can't hand it
-    /// to another container meanwhile.
+    /// Hold the port an instance awaiting startup retirement was published
+    /// on, until [`Self::release_retiring_port`], so nothing else takes it
+    /// and the perimeter keeps it closed to outsiders while the old process
+    /// may still listen (#2537).
     ///
-    /// A host app's port is the one it declared, not one from the
-    /// allocator, and isn't held (#2601). Its app, or another host app, may
-    /// already share it, or Bun may serve on it itself by now; a claim
-    /// refused for either would stop Bun starting, and the instance is on
-    /// its way out anyway. While a host process lingers the allocator's own
-    /// probe of the host skips its port.
+    /// A container's port is reserved in the allocator, so the allocator
+    /// can't hand it to another container meanwhile. A host app's port is
+    /// the one it declared, not one from the allocator, and takes no claim
+    /// there (#2601). Its app, or another host app, may already share it,
+    /// or Bun may serve on it itself by now; a claim refused for either
+    /// would stop Bun starting, and the instance is on its way out anyway.
+    /// The perimeter keeps it as a lingering port instead, which no one can
+    /// refuse. While a host process lingers the allocator's own probe of the
+    /// host skips its port.
     pub(super) async fn hold_retiring_port(
         &self,
         port: u16,
         spec: &crate::grill::oci::OciSpec,
     ) -> Result<(), BunError> {
         if spec.host_process {
+            // LOOP-INLINE: in-memory lock, no I/O
+            self.published_ports.keep_lingering(port).await;
             return Ok(());
         }
         self.supervisor.hold_surviving_port(port, None).await?;
+        Ok(())
+    }
+
+    /// Let go of what [`Self::hold_retiring_port`] held, once the
+    /// retirement has confirmed the instance exited.
+    pub(super) async fn release_retiring_port(
+        &self,
+        port: u16,
+        spec: &crate::grill::oci::OciSpec,
+    ) -> Result<(), BunError> {
+        if spec.host_process {
+            // LOOP-INLINE: in-memory lock, no I/O
+            self.published_ports.forget_lingering(port).await;
+            return Ok(());
+        }
+        // LOOP-INLINE: in-memory lock, no I/O
+        self.supervisor.port_allocator.release(port).await?;
         Ok(())
     }
 
@@ -93,16 +116,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             self.retire_instance_artifacts(&original.instance_id)
                 .await?;
-            // A host app's port was never held (`hold_retiring_port`).
-            if let Some(port) = original
-                .spec
-                .port_mapping
-                .filter(|_| !original.spec.host_process)
-            {
-                // LOOP-INLINE: in-memory lock, no I/O
-                self.supervisor
-                    .port_allocator
-                    .release(port.host_port)
+            if let Some(port) = original.spec.port_mapping {
+                self.release_retiring_port(port.host_port, &original.spec)
                     .await?;
             }
             Ok::<(), BunError>(())

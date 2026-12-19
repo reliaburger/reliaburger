@@ -114,6 +114,22 @@ pub async fn wait_for_leader<N: Borrow<CouncilNode>>(
     }
 }
 
+/// Wait until `node`, a council that has just initialised itself as its
+/// only voter, leads. That takes milliseconds, but a busy host can stretch
+/// it, so the bound is a minute and only catches a council that never
+/// elects (#2955). Missing it panics here, rather than surfacing later as a
+/// confusing refused write.
+pub async fn wait_until_leading(node: &CouncilNode) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !node.is_leader().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the single-voter council never became leader"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // In-memory council fixture
 // ---------------------------------------------------------------------------
@@ -165,6 +181,18 @@ pub fn fast_council_config() -> CouncilConfig {
         election_timeout_max_ms: 400,
         snapshot_threshold: 1000,
         max_in_snapshot_log_to_keep: 500,
+    }
+}
+
+/// Raft timings for a test that asserts no election happens. A heartbeat
+/// starved for a few hundred milliseconds on a busy or instrumented host
+/// ends a sub-second election timeout, and the election it starts is
+/// legitimate; one to two seconds leaves room for that (#2801, #2955).
+pub fn stable_council_config() -> CouncilConfig {
+    CouncilConfig {
+        election_timeout_min_ms: 1000,
+        election_timeout_max_ms: 2000,
+        ..fast_council_config()
     }
 }
 

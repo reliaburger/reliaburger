@@ -2395,14 +2395,40 @@ mod tests {
         assert_eq!(routable, 1);
     }
 
+    /// Three refused probes take it out. The test waits for that, not a
+    /// fixed 300 ms in which a busy host might not fit three (#2955).
     #[tokio::test]
     async fn a_backend_that_refuses_connections_is_taken_out_of_rotation() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let routable =
-            routable_after_probing(one_backend_table(port), Duration::from_millis(300)).await;
-        assert_eq!(routable, 0);
+        // Port 1 refuses at once: a port from `bind(0)`, once dropped, can be
+        // handed to another process that answers (#1844, #3030).
+        let port = crate::refused_address::refused_address().port();
+        let table = Arc::new(RwLock::new(one_backend_table(port)));
+        let shutdown = CancellationToken::new();
+        let probes = tokio::spawn(run_health_probes(
+            table.clone(),
+            HealthProbeConfig {
+                interval: Duration::from_millis(20),
+                timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            shutdown.clone(),
+        ));
+        let taken_out = tokio::time::timeout(Duration::from_secs(10), async {
+            while table
+                .read()
+                .await
+                .lookup("web.test", "/")
+                .unwrap()
+                .healthy_count()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        shutdown.cancel();
+        probes.await.unwrap();
+        assert!(taken_out.is_ok(), "a refusing backend stayed routable");
     }
 
     /// A listener that accepts connections and never answers them, so every
@@ -2455,8 +2481,11 @@ mod tests {
             shutdown.clone(),
         ));
         let started = tokio::time::Instant::now();
-        // One probe at a time took 8 x 200 ms = 1.6 s for this sweep.
-        let all_out = tokio::time::timeout(Duration::from_millis(800), async {
+        // One probe at a time took 8 x 200 ms = 1.6 s for this sweep, and
+        // can't take less, so 1.5 s still tells the two apart. It leaves a
+        // busy host seven times the 200 ms one sweep takes, where 800 ms
+        // left four (#2955).
+        let all_out = tokio::time::timeout(Duration::from_millis(1500), async {
             while table
                 .read()
                 .await

@@ -33,6 +33,17 @@ fn quick_timeouts() -> ConnectionTimeouts {
     }
 }
 
+/// [`quick_timeouts`], with handshake and request-head deadlines a client
+/// on a busy host, or a coverage build of rustls, still beats before its
+/// first request (#2955). Closing is still bounded by [`CLOSE_WITHIN`].
+fn patient_client_timeouts() -> ConnectionTimeouts {
+    ConnectionTimeouts {
+        tls_handshake: Duration::from_secs(2),
+        request_head: Duration::from_secs(2),
+        ..quick_timeouts()
+    }
+}
+
 /// Upper bound on how long any deadline above may take to close a socket.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
@@ -358,7 +369,7 @@ async fn tls_listener_drops_a_client_that_never_handshakes() {
 
 #[tokio::test]
 async fn tls_listener_closes_silent_and_idle_sessions() {
-    let server = TlsServer::start(quick_timeouts()).await;
+    let server = TlsServer::start(patient_client_timeouts()).await;
     let mut silent = Vec::new();
     let mut idle = Vec::new();
     for _ in 0..20 {
@@ -386,16 +397,11 @@ async fn forwarder_that_never_closes_upstream_does_not_accumulate_connections() 
         leaked.push(stream);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(quick_timeouts().request_head * 3).await;
-    let mut still_open = 0;
+    // Wait for each to close, within CLOSE_WITHIN, rather than probing
+    // them all after a fixed sleep a busy host could outlast (#2955).
     for mut stream in leaked {
-        let mut byte = [0u8; 1];
-        match tokio::time::timeout(Duration::from_millis(50), stream.read(&mut byte)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {}
-            _ => still_open += 1,
-        }
+        wait_for_close(&mut stream).await;
     }
-    assert_eq!(still_open, 0, "server still holds forwarded connections");
     shutdown.cancel();
 }
 
@@ -458,7 +464,7 @@ async fn unknown_host_request<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S)
 
 #[tokio::test]
 async fn ingress_closes_idle_and_silent_connections_on_both_listeners() {
-    let (proxy, connector, shutdown) = ingress(quick_timeouts()).await;
+    let (proxy, connector, shutdown) = ingress(patient_client_timeouts()).await;
     let http = (std::net::Ipv4Addr::LOCALHOST, proxy.http_addr.port());
     let https = (std::net::Ipv4Addr::LOCALHOST, proxy.https_addr.port());
     tokio::spawn(proxy.serve());
