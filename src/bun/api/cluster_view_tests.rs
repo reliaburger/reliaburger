@@ -1430,6 +1430,43 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
     );
 }
 
+/// An agent token's fault grant (#2845) is the one write it holds, so the
+/// list names it, and the person who made it; every other token has none.
+#[tokio::test]
+async fn token_list_shows_an_agent_tokens_fault_grant_and_its_sponsor() {
+    use crate::sesame::types::{ApiRole, FaultGrant, TokenKind, TokenScope};
+    let admin =
+        crate::sesame::token::create_token("admin", ApiRole::Admin, TokenScope::default(), None)
+            .unwrap();
+    let mut chaos = crate::sesame::token::create_token(
+        "holmes-chaos",
+        ApiRole::Deployer,
+        TokenScope {
+            apps: None,
+            namespaces: Some(vec!["shop-staging".into()]),
+        },
+        Some(SystemTime::now() + Duration::from_secs(3_600)),
+    )
+    .unwrap();
+    chaos.token.kind = TokenKind::Agent;
+    let grant = FaultGrant {
+        sponsor: "admin".into(),
+        sponsor_principal: crate::sesame::auth::token_principal_id(&admin.token),
+    };
+    chaos.token.fault_grant = Some(grant.clone());
+    let tokens = vec![admin.token.clone(), chaos.token.clone()];
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.council = Some(council_with_tokens("token-fault-grant", &tokens).await);
+    setup.tokens = tokens;
+    let app = setup.router().await;
+
+    let (status, body) = get(app, "/v1/token/list", Some(&admin.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: crate::bun::cluster_view::ClusterTokens = serde_json::from_slice(&body).unwrap();
+    assert_eq!(token_named(&view, "holmes-chaos").fault_grant, Some(grant));
+    assert_eq!(token_named(&view, "admin").fault_grant, None);
+}
+
 #[tokio::test]
 async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
     use crate::bun::cluster_view::{ClusterTokens, TokenSummary};
@@ -1454,6 +1491,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 created_at: 0,
                 expires_at: None,
                 last_used: Some(4_000_000_000),
+                fault_grant: None,
             },
             TokenSummary {
                 name: "stranger".into(),
@@ -1464,6 +1502,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 created_at: 0,
                 expires_at: None,
                 last_used: Some(4_000_000_001),
+                fault_grant: None,
             },
         ],
         warnings: Vec::new(),

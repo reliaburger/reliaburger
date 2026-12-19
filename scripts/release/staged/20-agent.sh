@@ -237,7 +237,7 @@ agent_setup() {
     HOME=$setup_home agent_run 'agent setup --yes' '' "$agent_dir/setup-yes.json" \
         agent setup claude-code codex --yes || true
     agent_verdict "$feature" '`--yes` writes both configs with a `relish mcp` entry' \
-        setup "$agent_dir/setup-yes.json" --phase apply --home "$setup_home"
+        setup "$agent_dir/setup-yes.json" --phase apply --home "$setup_home" --relish "$relish"
     HOME=$setup_home agent_run 'agent setup --yes again' '' "$agent_dir/setup-again.json" \
         agent setup claude-code codex --yes || true
     agent_verdict "$feature" 'running it again changes nothing' \

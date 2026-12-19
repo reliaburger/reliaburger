@@ -18,12 +18,15 @@ front_helper=$repository/scripts/release/soak_features/front_address.py
 front_row='Failover ingress address'
 
 # Run a command as root in one quickstart VM, for at most 60 s: perl's
-# alarm outlives the exec, and macOS has no `timeout`.
+# alarm outlives the exec, and macOS has no `timeout`. The guest gets no
+# stdin: `limactl shell` forwards it over ssh, so inside the `while read`
+# loop over the nodes the first call ate the rest of the list, and the step
+# saw one VM (#3022).
 front_guest() {
     local vm=$1
     shift
     LIMA_HOME=$home/lima perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' 60 \
-        "$front_limactl" shell --workdir / "$vm" sudo bash -c "$*"
+        "$front_limactl" shell --workdir / "$vm" sudo bash -c "$*" < /dev/null
 }
 
 # The holder in `relish addresses -o json`, or nothing.

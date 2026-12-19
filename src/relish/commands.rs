@@ -2627,7 +2627,8 @@ impl std::fmt::Display for Rollback<'_> {
 /// Validate a config file without deploying.
 ///
 /// Warnings go to stderr whatever the format, and also into the JSON and
-/// YAML report.
+/// YAML report. Advice is only in the report: printed, it would be a line
+/// for nearly every app with a port (#2971).
 pub fn lint(path: &Path, output: OutputFormat) -> Result<(), RelishError> {
     let report = lint_report(path)?;
     for warning in &report.warnings {
@@ -2645,6 +2646,9 @@ pub struct LintReport {
     pub jobs: usize,
     /// Things that are allowed but probably not meant.
     pub warnings: Vec<String>,
+    /// Things that are probably meant but worth knowing, such as an app
+    /// that gets the implicit health check.
+    pub advice: Vec<String>,
 }
 
 impl std::fmt::Display for LintReport {
@@ -2688,6 +2692,7 @@ fn lint_report(path: &Path) -> Result<LintReport, RelishError> {
         apps: config.app.len(),
         jobs: config.job.len(),
         warnings,
+        advice: config.advice(),
     })
 }
 
@@ -5329,7 +5334,8 @@ fn token_expiry_warnings(tokens: &[super::client::TokenSummary], now: u64) -> Ve
 }
 
 /// The `relish token list` table: UTC creation and expiry times, with how
-/// long a live token has left, when it was last used and its scope.
+/// long a live token has left, when it was last used, its scope, and for an
+/// agent token with the fault grant (#2845), who granted it.
 ///
 /// New columns go on the right, so a script that cuts the older ones out
 /// by position keeps working.
@@ -5339,8 +5345,8 @@ fn render_token_list(tokens: &[super::client::TokenSummary], now: u64) -> String
         return "no tokens\n".to_string();
     }
     let mut out = format!(
-        "{:<20} {:<12} {:<21} {:<31} {:<21} {}\n",
-        "NAME", "ROLE", "CREATED", "EXPIRES", "LAST USED", "SCOPE"
+        "{:<20} {:<12} {:<21} {:<31} {:<21} {:<29} {}\n",
+        "NAME", "ROLE", "CREATED", "EXPIRES", "LAST USED", "SCOPE", "FAULTS"
     );
     for token in tokens {
         let expires = match token.expires_at {
@@ -5354,13 +5360,17 @@ fn render_token_list(tokens: &[super::client::TokenSummary], now: u64) -> String
         // Writing to a String can't fail.
         let _ = writeln!(
             out,
-            "{:<20} {:<12} {:<21} {:<31} {:<21} {}",
+            "{:<20} {:<12} {:<21} {:<31} {:<21} {:<29} {}",
             token.name,
             token.role,
             format_utc(token.created_at),
             expires,
             last_used,
             render_token_scope(&token.scope),
+            token.fault_grant.as_ref().map_or_else(
+                || "-".to_string(),
+                |grant| format!("granted by {}", grant.sponsor)
+            ),
         );
     }
     out
@@ -6533,6 +6543,7 @@ mod tests {
                 created_at: now - 86_400,
                 expires_at: Some(now + 30 * 86_400),
                 last_used: Some(now - 600),
+                fault_grant: None,
             },
             TokenSummary {
                 name: "admin".to_string(),
@@ -6542,6 +6553,7 @@ mod tests {
                 created_at: now - 3 * 86_400,
                 expires_at: None,
                 last_used: Some(now),
+                fault_grant: None,
             },
             TokenSummary {
                 name: "old-reader".to_string(),
@@ -6554,6 +6566,7 @@ mod tests {
                 created_at: now - 90 * 86_400,
                 expires_at: Some(now - 3_600),
                 last_used: None,
+                fault_grant: None,
             },
             TokenSummary {
                 name: "short".to_string(),
@@ -6563,14 +6576,32 @@ mod tests {
                 created_at: now,
                 expires_at: Some(now + 5_400),
                 last_used: None,
+                fault_grant: None,
+            },
+            TokenSummary {
+                name: "holmes-chaos".to_string(),
+                role: "deployer".to_string(),
+                kind: crate::sesame::types::TokenKind::Agent,
+                scope: TokenScopeSummary {
+                    apps: None,
+                    namespaces: Some(vec!["shop-staging".to_string()]),
+                },
+                created_at: now,
+                expires_at: Some(now + 3_600),
+                last_used: None,
+                fault_grant: Some(crate::sesame::types::FaultGrant {
+                    sponsor: "operator".to_string(),
+                    sponsor_principal: "token:operator".to_string(),
+                }),
             },
         ];
         insta::assert_snapshot!(render_token_list(&tokens, now), @r"
-        NAME                 ROLE         CREATED               EXPIRES                         LAST USED             SCOPE
-        ci-bot               deployer     2026-09-24 12:00 UTC  2026-10-25 12:00 UTC (in 30d)   2026-09-25 11:50 UTC  namespaces=shop
-        admin                admin        2026-09-22 12:00 UTC  never                           2026-09-25 12:00 UTC  all
-        old-reader           read-only    2026-06-27 12:00 UTC  2026-09-25 11:00 UTC (expired)  never                 apps=web,api namespaces=shop
-        short                read-only    2026-09-25 12:00 UTC  2026-09-25 13:30 UTC (in 1h)    never                 all
+        NAME                 ROLE         CREATED               EXPIRES                         LAST USED             SCOPE                         FAULTS
+        ci-bot               deployer     2026-09-24 12:00 UTC  2026-10-25 12:00 UTC (in 30d)   2026-09-25 11:50 UTC  namespaces=shop               -
+        admin                admin        2026-09-22 12:00 UTC  never                           2026-09-25 12:00 UTC  all                           -
+        old-reader           read-only    2026-06-27 12:00 UTC  2026-09-25 11:00 UTC (expired)  never                 apps=web,api namespaces=shop  -
+        short                read-only    2026-09-25 12:00 UTC  2026-09-25 13:30 UTC (in 1h)    never                 all                           -
+        holmes-chaos         deployer     2026-09-25 12:00 UTC  2026-09-25 13:00 UTC (in 1h)    never                 namespaces=shop-staging       granted by operator
         ");
     }
 
@@ -6584,7 +6615,25 @@ mod tests {
         .unwrap();
         assert_eq!(listing.tokens[0].last_used, None);
         assert_eq!(listing.tokens[0].scope, Default::default());
+        assert_eq!(listing.tokens[0].fault_grant, None);
         assert!(listing.warnings.is_empty());
+    }
+
+    /// `relish token list -o json` prints the listing as it is, so an agent
+    /// token's fault grant and its sponsor are there for a script (#2845).
+    #[test]
+    fn token_listing_json_carries_the_fault_grant() {
+        let listing: super::super::client::TokenListing = serde_json::from_str(
+            r#"{"tokens":[{"name":"holmes-chaos","role":"deployer","kind":"agent",
+                "created_at":1,"expires_at":3601,
+                "fault_grant":{"sponsor":"operator","sponsor_principal":"token:abc"}}]}"#,
+        )
+        .unwrap();
+        let printed = serde_json::to_value(&listing).unwrap();
+        assert_eq!(
+            printed["tokens"][0]["fault_grant"],
+            serde_json::json!({"sponsor": "operator", "sponsor_principal": "token:abc"})
+        );
     }
 
     #[test]
@@ -6604,6 +6653,7 @@ mod tests {
             created_at: now - 80 * 86_400,
             expires_at,
             last_used: None,
+            fault_grant: None,
         };
         let tokens = [
             summary("soon", Some(now + 3 * 86_400)),
@@ -6639,6 +6689,7 @@ mod tests {
             created_at: now - 3_600,
             expires_at: Some(expires_at),
             last_used: None,
+            fault_grant: None,
         };
         let mut agent_token = summary("burger-agent", now + 3_000);
         agent_token.kind = crate::sesame::types::TokenKind::Agent;
@@ -6664,6 +6715,7 @@ mod tests {
             lifetime: super::super::client::TokenLifetime::Default,
             inherit_permissions: false,
             agent: false,
+            faults: false,
         };
         let result = token_create_with_client(&request, OutputFormat::Human, &bogus_client()).await;
         assert!(result.is_err(), "unreachable agent must be an error");
@@ -7447,6 +7499,12 @@ spec:
             image = "myapp:v1"
             port = 8080
 
+            [app.api]
+            image = "api:v1"
+            port = 9090
+            [app.api.health]
+            path = "/health/deps"
+
             [app.worker]
             exec = "/usr/bin/python3"
             command = ["worker.py"]
@@ -7459,7 +7517,7 @@ spec:
         );
         let report = lint_report(f.path()).unwrap();
         insta::assert_snapshot!(format_output(&report, OutputFormat::Json).unwrap());
-        assert_eq!(report.to_string(), "config valid: 2 app(s), 1 job(s)\n");
+        assert_eq!(report.to_string(), "config valid: 3 app(s), 1 job(s)\n");
     }
 
     #[test]

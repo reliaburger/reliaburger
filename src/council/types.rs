@@ -1828,6 +1828,7 @@ mod tests {
                 token_hash: [0xAB; 32],
             },
             RaftRequest::CreateApiToken(crate::sesame::types::ApiToken {
+                fault_grant: None,
                 name: "ci-deploy".to_string(),
                 token_hash: vec![1, 2, 3],
                 role: crate::sesame::types::ApiRole::Deployer,

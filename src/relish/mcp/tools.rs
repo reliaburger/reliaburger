@@ -21,6 +21,11 @@
 //! council. They change no workload. A person, or a policy an admin wrote,
 //! approves a proposal, and nothing in `relish agent` can approve, reject or
 //! undo directly, so the worst an injected instruction can do is ask.
+//!
+//! [`CHAOS`] is the second, only under `relish mcp --chaos` (#2845): the
+//! fault commands, which change a workload. They're annotated destructive,
+//! so a client asks its person before each call, and the cluster holds them
+//! to the agent rails, under an agent token a person made with `--faults`.
 
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -162,6 +167,17 @@ pub fn proposing(command: &str) -> Option<&'static Proposing> {
         .find(|entry| covers(entry.command, command))
 }
 
+/// The commands only `relish mcp --chaos` offers (#2845): they inject and
+/// clear workload faults, under an agent token a person made with
+/// `--faults`. Unlike [`PROPOSING`], they change a workload, so they're
+/// annotated destructive and a client asks its person before each call.
+pub const CHAOS: &[&str] = &["fault inject", "fault clear"];
+
+/// Whether `command` is one of the [`CHAOS`] commands.
+pub fn chaos(command: &str) -> bool {
+    CHAOS.iter().any(|entry| covers(entry, command))
+}
+
 /// Argument values `relish mcp` never passes, and why: `propose apply`
 /// reads a local TOML file, so through MCP it would read any file the
 /// server can.
@@ -273,6 +289,17 @@ pub fn derive_with(
     schema: &dyn Fn(&str) -> Option<Value>,
     propose: bool,
 ) -> Vec<ToolSpec> {
+    derive_selected(tree, schema, propose, false)
+}
+
+/// [`derive_with`], with the [`CHAOS`] commands and the lease tools they
+/// need too when `chaos` is set: `relish mcp --chaos`.
+pub fn derive_selected(
+    tree: clap::Command,
+    schema: &dyn Fn(&str) -> Option<Value>,
+    propose: bool,
+    chaos: bool,
+) -> Vec<ToolSpec> {
     let mut tree = tree;
     // Building copies global flags (`--max-bytes`, `source --offline`) into
     // every subcommand, so each leaf lists all the flags it accepts.
@@ -282,7 +309,12 @@ pub fn derive_with(
     leaves
         .into_iter()
         .filter(|(words, _)| exclusion(&words.join(" ")).is_none())
-        .filter(|(words, _)| propose || proposing(&words.join(" ")).is_none())
+        .filter(|(words, _)| {
+            let name = words.join(" ");
+            // An injection needs a lease, so `--chaos` brings the lease tools.
+            propose || proposing(&name).is_none() || (chaos && covers("lease", &name))
+        })
+        .filter(|(words, _)| chaos || !self::chaos(&words.join(" ")))
         .filter_map(|(words, command)| {
             let name = words.join(" ");
             let data = schema(&name)?;
@@ -332,11 +364,13 @@ fn tool_spec(words: &[String], command: &clap::Command, data: Value) -> ToolSpec
     tool.output_schema = Some(Arc::new(output_schema(data)));
     // A proposing tool writes a council record, never a workload, so it
     // isn't destructive; it isn't read-only or idempotent either.
-    let writes = proposing(&name).is_some_and(|entry| !entry.read_only);
+    // A chaos tool changes a workload: destructive, so a client asks first.
+    let destructive = chaos(&name);
+    let writes = destructive || proposing(&name).is_some_and(|entry| !entry.read_only);
     tool.annotations = Some(
         ToolAnnotations::with_title(format!("relish agent {name}"))
             .read_only(!writes)
-            .destructive(false)
+            .destructive(destructive)
             .idempotent(!writes)
             // The tool's world is this binary and the cluster it points at.
             .open_world(false),
@@ -569,6 +603,8 @@ pub struct Selection {
     pub namespace: Option<String>,
     /// Offer the [`PROPOSING`] tools too: `relish mcp --propose`.
     pub propose: bool,
+    /// Offer the [`CHAOS`] tools and the lease tools: `relish mcp --chaos`.
+    pub chaos: bool,
     /// Every tool's budget when a call names none: `relish mcp
     /// --max-bytes`. [`DEFAULT_MAX_BYTES`] when `None`.
     pub max_bytes: Option<ServerBudget>,

@@ -4934,6 +4934,7 @@ mod tests {
             boot_id: "boot-a".into(),
             cleanup_after_unix_ms: 1,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::NodeKill {
@@ -8048,6 +8049,7 @@ mod tests {
         inner.state.security_state = Shared::new(crate::sesame::types::SecurityState {
             certificate_authorities: vec![hierarchy.root.ca.clone()],
             api_tokens: vec![crate::sesame::types::ApiToken {
+                fault_grant: None,
                 name: "admin".to_string(),
                 token_hash: vec![1],
                 role: crate::sesame::types::ApiRole::Admin,
@@ -9259,6 +9261,7 @@ mod tests {
     fn apply_create_api_token() {
         let mut inner = StateMachineInner::default();
         let token = crate::sesame::types::ApiToken {
+            fault_grant: None,
             name: "ci".to_string(),
             token_hash: vec![1, 2, 3],
             role: crate::sesame::types::ApiRole::Deployer,
@@ -9277,6 +9280,7 @@ mod tests {
     fn apply_revoke_api_token() {
         let mut inner = StateMachineInner::default();
         let token = crate::sesame::types::ApiToken {
+            fault_grant: None,
             name: "ci".to_string(),
             token_hash: vec![1, 2, 3],
             role: crate::sesame::types::ApiRole::Deployer,
@@ -9302,6 +9306,7 @@ mod tests {
         expires_unix_ms: Option<u64>,
     ) -> crate::sesame::types::ApiToken {
         crate::sesame::types::ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: name.as_bytes().to_vec(),
             role,
@@ -9442,6 +9447,7 @@ mod tests {
     fn revoke_refuses_to_remove_the_last_admin_token() {
         use crate::sesame::types::{ApiRole, ApiToken, TokenScope};
         let api_token = |name: &str, role: ApiRole| ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: vec![1, 2, 3],
             role,
@@ -9520,6 +9526,7 @@ mod tests {
         const NOW_MS: u64 = 2_000_000_000_000;
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(NOW_MS);
         let admin = |name: &str, expires_at: Option<SystemTime>| ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: vec![1, 2, 3],
             role: ApiRole::Admin,
@@ -9572,6 +9579,7 @@ mod tests {
     fn revoke_refuses_to_remove_the_last_unscoped_admin_token() {
         use crate::sesame::types::{ApiRole, ApiToken, TokenScope};
         let admin = |name: &str, scope: TokenScope| ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: vec![1, 2, 3],
             role: ApiRole::Admin,
@@ -9617,6 +9625,7 @@ mod tests {
         use std::time::{Duration, SystemTime};
         let mut inner = StateMachineInner::default();
         inner.apply_request(&RaftRequest::CreateApiToken(ApiToken {
+            fault_grant: None,
             name: "old".to_string(),
             token_hash: vec![1],
             role: ApiRole::Admin,
@@ -9659,6 +9668,7 @@ mod tests {
         };
         let mut inner = StateMachineInner::default();
         inner.apply_request(&RaftRequest::CreateApiToken(ApiToken {
+            fault_grant: None,
             name: "ci".to_string(),
             token_hash: vec![1, 2, 3],
             role: ApiRole::Deployer,
@@ -9688,6 +9698,7 @@ mod tests {
         use crate::sesame::types::{ApiRole, ApiToken, TokenScope};
         let mut inner = StateMachineInner::default();
         inner.apply_request(&RaftRequest::CreateApiToken(ApiToken {
+            fault_grant: None,
             name: "root".to_string(),
             token_hash: vec![1, 2, 3],
             role: ApiRole::Admin,
@@ -11514,6 +11525,7 @@ mod tests {
 
     fn leased_token() -> crate::sesame::types::ApiToken {
         crate::sesame::types::ApiToken {
+            fault_grant: None,
             name: "rbtest-run1-scope".into(),
             token_hash: vec![1; 32],
             role: crate::sesame::types::ApiRole::Deployer,
@@ -12356,6 +12368,7 @@ mod tests {
             boot_id: "old-boot".into(),
             cleanup_after_unix_ms: 100,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::NodeKill {
@@ -13159,6 +13172,7 @@ mod tests {
     #[tokio::test]
     async fn token_changes_are_published_on_apply_and_snapshot_install() {
         let token = crate::sesame::types::ApiToken {
+            fault_grant: None,
             name: "agent".to_string(),
             token_hash: vec![1, 2, 3],
             role: crate::sesame::types::ApiRole::ReadOnly,

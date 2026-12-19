@@ -275,6 +275,7 @@ impl GymCluster for LiveCluster {
                 lifetime: TokenLifetime::Days(SOLVER_TOKEN_DAYS),
                 inherit_permissions: false,
                 agent: false,
+                faults: false,
             })
             .await?;
         Ok(issued.token)

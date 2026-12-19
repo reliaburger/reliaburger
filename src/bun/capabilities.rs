@@ -848,6 +848,7 @@ fn operation_policy(
         OperationPermission::ReadDiagnostics,
         OperationPermission::ProvisionIsolatedWorkloads,
         OperationPermission::InjectWorkloadFaults,
+        OperationPermission::InjectAgentWorkloadFaults,
         OperationPermission::AlterNodeState,
         OperationPermission::SaturateCapacity,
         OperationPermission::ProbeExternalDestination,
@@ -865,6 +866,7 @@ fn operation_policy(
             acknowledgement_required: matches!(
                 operation,
                 OperationPermission::InjectWorkloadFaults
+                    | OperationPermission::InjectAgentWorkloadFaults
                     | OperationPermission::AlterNodeState
                     | OperationPermission::SaturateCapacity
             ),
