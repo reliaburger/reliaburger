@@ -5818,6 +5818,26 @@ the tests just call it:
 batch 7 task 0 attempt 1/4: outcome unknown, held for an operator (replay_unknown is off): ...
 ```
 
+That line is on the node, though, and the operator asks the leader. A node
+holding an unknown outcome refuses its chunks at every sync until someone
+replays them, and the refusal is what the leader logs and what `relish batch
+status` prints under the node's name. It said `unknown execution outcome;
+acknowledged replay required`, which is what, not why. So the pool's
+counters now keep the first held attempt's reason beside the `unknown` flag,
+and the refusal carries it:
+
+```
+node-1: can't run it: unknown execution outcome (runc state unavailable: permission denied); acknowledged replay required
+```
+
+The flag stays an `AtomicBool`, because the executor's hot paths load it
+without waiting; the reason sits behind a `tokio::sync::Mutex<Option<String>>`
+that's touched only when an attempt is held and at each sync. The node
+repeats the refusal at every sync, so the reason is cut to 512 bytes, at a
+character boundary: slicing a `str` in the middle of a UTF-8 sequence
+panics in Rust, so the loop walks `end` back with `is_char_boundary` first. A
+new grant from the leader clears both.
+
 A million-task array whose image can't be pulled would write three million of
 those lines, so each array's pool logs at most twenty a minute and then
 counts. The next line it logs says how many it left out. The limiter's state

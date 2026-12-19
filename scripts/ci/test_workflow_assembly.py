@@ -183,6 +183,26 @@ class WorkflowAssembly(unittest.TestCase):
                 os.environ['CARGO_TARGET_DIR'] = saved
         self.assertEqual(environment['RELIABURGER_BUN_BINARY'], str(self.root.resolve() / 'target/debug/bun'))
 
+    def test_the_leftover_process_check_around_nextest_changes_no_selection(self):
+        # #3017: an owner runs nextest with a TMPDIR of its own and checks
+        # for processes the run left behind, as `make test` does.
+        self.root.joinpath('Makefile').write_text(
+            'test-cluster:\n\t$(RUN_STARTED)\n'
+            "\t$(RUN_TMPDIR) RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) --run-ignored=only "
+            "-E 'binary(cluster_gossip)' || { $(LEFTOVER_CHECK); exit 1; }\n"
+            '\t$(LEFTOVER_CHECK)\n')
+        selectors, environment = self.w.make_selection(self.root, 'test-cluster')
+        self.assertEqual(selectors, ['--profile', 'ci', '--run-ignored=only', '-E',
+                                     'binary(cluster_gossip)'])
+        self.assertEqual(environment, {'RELIABURGER_CLUSTER_TESTS': '1'})
+
+    def test_half_a_leftover_process_check_refuses(self):
+        for line in ("$(RUN_TMPDIR) $(NEXTEST) -E 'binary(a)'",
+                     "$(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }"):
+            self.root.joinpath('Makefile').write_text(f'test:\n\t{line}\n')
+            with self.assertRaises(c.Invalid):
+                self.w.make_selection(self.root, 'test')
+
     def test_portable_implicit_selection_not_broadened(self):
         selectors, environment = self.w.make_selection(self.root, 'test')
         self.assertEqual(selectors, ['--profile', 'ci'])
