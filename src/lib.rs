@@ -41,6 +41,7 @@ pub mod lettuce;
 mod macro_args;
 pub mod mayo;
 pub mod meat;
+pub mod moves;
 pub mod mustard;
 pub(crate) mod object_storage;
 #[cfg(test)]

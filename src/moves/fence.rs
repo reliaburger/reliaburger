@@ -1,0 +1,204 @@
+//! A node's move fence: for each replica the node gave up in a move, the
+//! highest ownership epoch it gave up (#657).
+//!
+//! The node writes the fence *before* it stops the replica, and stops the
+//! replica before it tells the leader. A replica runs on a node only when
+//! the council hands it an epoch above the node's fence for it, so neither a
+//! Bun restart nor an assignment that arrives late can start it again.
+//!
+//! It's a small JSON file, written whole through a synced temporary file and
+//! a rename, as `applied-placements.json` is. Moves are rare, so one write
+//! per move is cheap.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::types::Replica;
+
+/// The fence's file name in the node's state directory.
+pub const FILE_NAME: &str = "move-fence.json";
+
+const SCHEMA: u32 = 1;
+const MAX_FENCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The fence: each replica the node gave up, and the epoch it gave it up at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoveFence {
+    retired: BTreeMap<Replica, u64>,
+}
+
+impl MoveFence {
+    /// The epoch the node gave the replica up at, if it ever did.
+    pub fn retired_at(&self, replica: &Replica) -> Option<u64> {
+        self.retired.get(replica).copied()
+    }
+
+    /// Whether the node may run the replica at `epoch`: only above the
+    /// epoch it gave the replica up at.
+    pub fn allows(&self, replica: &Replica, epoch: u64) -> bool {
+        self.retired_at(replica)
+            .is_none_or(|retired| epoch > retired)
+    }
+
+    /// Fence the replica at `epoch`. Returns whether the fence changed: it
+    /// never moves down.
+    pub fn retire(&mut self, replica: &Replica, epoch: u64) -> bool {
+        match self.retired.get(replica) {
+            Some(current) if *current >= epoch => false,
+            _ => {
+                self.retired.insert(replica.clone(), epoch);
+                true
+            }
+        }
+    }
+
+    /// Whether the fence names nothing.
+    pub fn is_empty(&self) -> bool {
+        self.retired.is_empty()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceFile {
+    schema: u32,
+    retired: Vec<Entry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    replica: Replica,
+    epoch: u64,
+}
+
+/// The fence's path in a node's state directory.
+pub fn path(state_dir: &Path) -> PathBuf {
+    state_dir.join(FILE_NAME)
+}
+
+/// Read the fence. Only a missing file is an empty fence: a file that can't
+/// be read refuses, since treating it as empty could start a replica the
+/// node gave up. Blocking I/O.
+pub fn load(path: &Path) -> std::io::Result<MoveFence> {
+    let Some(file) = crate::durable::read_json_if_exists::<FenceFile>(
+        path,
+        MAX_FENCE_BYTES,
+        crate::durable::Access::Regular,
+    )?
+    else {
+        return Ok(MoveFence::default());
+    };
+    if file.schema != SCHEMA {
+        return Err(std::io::Error::other(format!(
+            "move fence {} has schema {}, not {SCHEMA}",
+            path.display(),
+            file.schema
+        )));
+    }
+    let mut fence = MoveFence::default();
+    for entry in file.retired {
+        if fence.retired.insert(entry.replica, entry.epoch).is_some() {
+            return Err(std::io::Error::other(format!(
+                "move fence {} names a replica twice",
+                path.display()
+            )));
+        }
+    }
+    Ok(fence)
+}
+
+/// Write the fence durably: the file and its directory are synced before
+/// this returns, so the node may act on it. Blocking I/O.
+pub fn save(path: &Path, fence: &MoveFence) -> std::io::Result<()> {
+    let file = FenceFile {
+        schema: SCHEMA,
+        retired: fence
+            .retired
+            .iter()
+            .map(|(replica, epoch)| Entry {
+                replica: replica.clone(),
+                epoch: *epoch,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&file)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meat::types::AppId;
+
+    fn web(ordinal: u32) -> Replica {
+        Replica {
+            app: AppId::new("web", "default"),
+            ordinal,
+        }
+    }
+
+    #[test]
+    fn a_node_with_no_fence_may_run_any_epoch() {
+        let fence = MoveFence::default();
+        assert!(fence.allows(&web(0), 0));
+    }
+
+    #[test]
+    fn a_fenced_replica_runs_only_above_its_fence() {
+        let mut fence = MoveFence::default();
+        assert!(fence.retire(&web(0), 3));
+        assert!(!fence.allows(&web(0), 2));
+        assert!(!fence.allows(&web(0), 3));
+        assert!(fence.allows(&web(0), 4));
+        assert!(fence.allows(&web(1), 0), "other ordinals are untouched");
+    }
+
+    #[test]
+    fn a_fence_never_moves_down() {
+        let mut fence = MoveFence::default();
+        assert!(fence.retire(&web(0), 5));
+        assert!(!fence.retire(&web(0), 2));
+        assert!(!fence.retire(&web(0), 5));
+        assert_eq!(fence.retired_at(&web(0)), Some(5));
+    }
+
+    #[test]
+    fn the_fence_survives_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = path(root.path());
+        let mut fence = MoveFence::default();
+        fence.retire(&web(0), 1);
+        fence.retire(&web(2), 7);
+        save(&path, &fence).unwrap();
+        assert_eq!(load(&path).unwrap(), fence);
+    }
+
+    #[test]
+    fn a_missing_fence_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(load(&path(root.path())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_fence_refuses_rather_than_reading_as_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let path = path(root.path());
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::write(&path, br#"{"schema":99,"retired":[]}"#).unwrap();
+        assert!(load(&path).is_err());
+    }
+}

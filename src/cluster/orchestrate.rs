@@ -1449,6 +1449,8 @@ pub fn plan_pass(
         // would restart them for nothing. A scale-down keeps the lowest
         // ordinals, so it retires the highest. A daemon set keeps its
         // copies on nodes it can't judge yet, and is re-placed on the rest.
+        // A replica a move holds stays where the move has it, whatever its
+        // node's state: only the move hands it on (#657).
         let previous = desired
             .scheduling
             .get(app_id)
@@ -1465,7 +1467,13 @@ pub fn plan_pass(
                 let mut holding: Vec<_> = previous
                     .iter()
                     .filter(|p| !collided.contains(&p.ordinal))
-                    .filter(|p| liveness.keeps(app_id, p, spec, cache))
+                    .filter(|p| {
+                        liveness.keeps(app_id, p, spec, cache)
+                            || desired.moves.holds(&crate::moves::Replica {
+                                app: app_id.clone(),
+                                ordinal: p.ordinal,
+                            })
+                    })
                     .cloned()
                     .collect();
                 holding.sort_by_key(|p| p.ordinal);

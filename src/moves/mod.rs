@@ -1,0 +1,51 @@
+//! Cold moves: move one replica of an app, and its volumes, to another node
+//! (#657).
+//!
+//! A move is a record in the council that walks through the research's
+//! phases (`docs/plans/2026-09-28-research-container-migration.md`, section
+//! 5.6), and an ownership epoch per replica that every node checks against
+//! a durable fence before it starts anything. Three fences keep two nodes
+//! from running one replica:
+//!
+//! 1. **The council's epoch.** Activation hands the target a new epoch in
+//!    the same entry that places the replica there. Every change names the
+//!    epoch it was decided at, so a late or duplicated one changes nothing.
+//! 2. **The source's fence.** The source writes the move's epoch to its
+//!    fence on disk before it stops the replica, and stops it before it
+//!    reports. The leader authorises activation only on that report. No
+//!    restart and no late assignment can start the replica again there.
+//! 3. **The one-way door.** Activation commits before the target can start
+//!    anything. After it, nothing puts the source back: a start that fails
+//!    is treated as possibly running, and a move that can't tell needs
+//!    recovery rather than a rollback.
+//!
+//! - [`types`]: the record, its phases and the changes that move it.
+//! - [`plan`]: the leader's pure decision of a move's next step.
+//! - [`node`]: the node's pure decision of what to do about its moves.
+//! - [`fence`]: the node's durable fence.
+
+pub mod fence;
+pub mod node;
+pub mod plan;
+pub mod types;
+
+#[cfg(test)]
+mod model_tests;
+
+pub use types::{
+    Admission, Applied, MoveChange, MoveId, MoveMode, MovePhase, MoveRecord, MoveRefusal, Moves,
+    Replica,
+};
+
+/// Whether the app has a rollout in flight, which a move must not race: the
+/// target would start a version the source never ran, and the move and the
+/// rollout would both spend the app's unavailable budget.
+// TODO(#1776): read `AppRollouts::active` once the cluster-wide rollout
+// budget merges into the train; until then the leader's plan cancels a move
+// whose app gets a new spec before activation, which covers the race.
+pub fn rollout_in_flight(
+    _state: &crate::council::types::DesiredState,
+    _app: &crate::meat::types::AppId,
+) -> bool {
+    false
+}

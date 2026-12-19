@@ -477,6 +477,10 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// Cold moves (#657): `DesiredState::moves` (every move record and each
+/// moved replica's ownership epoch) and the `RaftRequest::Move` entry that
+/// changes it. A node's `move-fence.json` is new durable node state at
+/// schema 1.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
