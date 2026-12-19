@@ -705,6 +705,7 @@ promises more, each with its issue.
   starts afresh ([upgrading from 0.3.6](releasing.md#upgrading-from-036)).
 - [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
+  [plan](plans/2026-12-06-plan-0.4.1.md),
   [review](plans/2026-11-19-review-0.4.x.md),
   [move plan](plans/2026-10-09-plan-container-migration.md)). Take a node down
   without taking its apps down: one cordon record ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), `relish cordon`,
@@ -722,7 +723,8 @@ promises more, each with its issue.
   never drop below their budget, and no instance dies without its stop hook.
   In progress, next after 0.4.0.
 - [ ] **0.4.2: "When a node dies"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22),
+  [plan](plans/2026-12-11-plan-0.4.2.md)). A volume app survives losing its node: a standby copy of the
   volume on a second node and failover with a stated data-loss window
   ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)), restore from the object store onto any node ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)),
   recovery rehearsals ([#632](https://github.com/reliaburger/reliaburger/issues/632)) and resilience intent ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
