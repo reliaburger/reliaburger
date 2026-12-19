@@ -374,8 +374,8 @@ pub(super) async fn move_report_handler(
 }
 
 /// What a target asks a source for, beyond the move.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub(super) struct ChunkQuery {
+#[derive(Debug, Clone)]
+struct ChunkQuery {
     /// The volume's mount path in the app's spec.
     volume: String,
     /// The file's path inside the volume.
@@ -386,22 +386,41 @@ pub(super) struct ChunkQuery {
     len: u64,
 }
 
+impl ChunkQuery {
+    /// Read the query string's fields, after the caller is authorised.
+    fn from_params(params: &std::collections::HashMap<String, String>) -> Result<Self, String> {
+        let field = |name: &str| {
+            params
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("missing `{name}`"))
+        };
+        let number = |name: &str| {
+            field(name)?
+                .parse::<u64>()
+                .map_err(|_| format!("`{name}` isn't a number"))
+        };
+        Ok(Self {
+            volume: field("volume")?,
+            path: field("path")?,
+            offset: number("offset")?,
+            len: number("len")?,
+        })
+    }
+}
+
 /// The move a source serves its frozen volumes for, after checking it may:
 /// the move carries volumes, this node is its source, the source has
 /// fenced and stopped the replica (the move is past `SourceFenced` and not
-/// yet activated), and over TLS the caller is the move's target.
+/// yet activated), and over TLS the caller is the move's target. The
+/// handler has already required the system principal.
 // `Response` is large but it IS the HTTP reply to send on failure.
 #[allow(clippy::result_large_err)]
 async fn served_move(
     state: &ApiState,
-    auth: Option<&crate::sesame::auth::AuthContext>,
     peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
     id: &str,
 ) -> Result<(MoveRecord, Vec<String>, std::path::PathBuf), Response> {
-    let credential_free = super::internal::credential_free_development_cluster(auth, state).await;
-    if !credential_free {
-        crate::sesame::auth::require_system(auth)?;
-    }
     let id: MoveId = id
         .parse()
         .map_err(|reason: String| refuse(StatusCode::BAD_REQUEST, reason))?;
@@ -461,11 +480,16 @@ pub(super) async fn move_volumes_handler(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Response {
-    let (record, volumes, volumes_dir) =
-        match served_move(&state, auth.as_deref(), peer.as_deref(), &id).await {
-            Ok(served) => served,
-            Err(response) => return response,
-        };
+    let credential_free =
+        super::internal::credential_free_development_cluster(auth.as_deref(), &state).await;
+    if !credential_free && let Err(response) = crate::sesame::auth::require_system(auth.as_deref())
+    {
+        return response;
+    }
+    let (record, volumes, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
+        Ok(served) => served,
+        Err(response) => return response,
+    };
     let built = tokio::task::spawn_blocking(move || {
         volumes
             .iter()
@@ -497,13 +521,22 @@ pub(super) async fn move_volume_chunk_handler(
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
     State(state): State<ApiState>,
     Path(id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<ChunkQuery>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let (record, volumes, volumes_dir) =
-        match served_move(&state, auth.as_deref(), peer.as_deref(), &id).await {
-            Ok(served) => served,
-            Err(response) => return response,
-        };
+    let credential_free =
+        super::internal::credential_free_development_cluster(auth.as_deref(), &state).await;
+    if !credential_free && let Err(response) = crate::sesame::auth::require_system(auth.as_deref())
+    {
+        return response;
+    }
+    let query = match ChunkQuery::from_params(&params) {
+        Ok(query) => query,
+        Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
+    };
+    let (record, volumes, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
+        Ok(served) => served,
+        Err(response) => return response,
+    };
     if !volumes.contains(&query.volume) {
         return refuse(
             StatusCode::BAD_REQUEST,
