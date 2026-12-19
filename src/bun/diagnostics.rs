@@ -522,6 +522,11 @@ pub struct DesiredAppEvidence {
     /// app then starts on an empty volume (#2121).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The nodes whose copy of the app's managed volumes a cold move holds
+    /// (#657): the source and the target of every move in flight, and of
+    /// one that needs recovery. Neither copy may be removed while it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_copies: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.

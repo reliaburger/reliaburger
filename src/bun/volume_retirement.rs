@@ -25,6 +25,9 @@ pub enum VolumeClaim {
     /// waiting for room, or for the scheduler), and starts there again on
     /// the volume once it's placed.
     KeptForRestart { node: String },
+    /// A cold move holds this copy (#657): it's the move's source, kept
+    /// until the move ends, or its target, being imported or about to start.
+    Moving { node: String },
     /// The app declares the volume, but the cluster records no node for it
     /// (a standalone node, a daemon set, or an app not placed yet), so this
     /// copy may be the one it uses.
@@ -69,10 +72,11 @@ pub enum VolumeOwnership {
 /// the drained node, so its copy is claimed, and one a forced drain stops
 /// reads as stopped, which only an explicit removal clears. Cordoning a node
 /// changes no placement, so it changes no answer here.
-// TODO(#657): a cold move must claim both of its copies here until it's
-// done with them: the source until the move commits and its retention
-// passes, the target until the app is placed there. The move's record in
-// the desired state is what says so.
+///
+/// A cold move (#657) claims both of its copies, the source's and the
+/// target's, for as long as it holds the replica: the source's until the
+/// move ends (it then becomes a labelled tombstone, cleared once its
+/// retention passes), the target's until the app runs there.
 pub fn volume_ownership(
     apps: &[DesiredAppEvidence],
     node: &str,
@@ -92,6 +96,11 @@ pub fn volume_ownership(
         .any(|declared| declared == path)
     {
         return VolumeOwnership::Unclaimed(Unclaimed::NotDeclared);
+    }
+    if desired.moving_copies.iter().any(|copy| copy == node) {
+        return VolumeOwnership::Claimed(VolumeClaim::Moving {
+            node: node.to_string(),
+        });
     }
     if !desired.volume_homes.is_empty() && !desired.volume_homes.iter().any(|home| home == node) {
         return VolumeOwnership::Unclaimed(Unclaimed::LeftBehind {
@@ -129,6 +138,10 @@ impl VolumeClaim {
                  volume there and starts on it once placed; stop the app \
                  (`relish stop {app} -n {namespace}`) or delete it first if you mean to remove \
                  its data"
+            ),
+            VolumeClaim::Moving { node } => format!(
+                "{what}: a move of {namespace}/{app} holds the copy on {node}; wait for it to \
+                 end (`relish move status`) or cancel it before it activates"
             ),
             VolumeClaim::Declared => format!(
                 "{what}: {namespace}/{app} declares it, and the cluster records no node for \

@@ -28,6 +28,7 @@ pub mod fence;
 pub mod node;
 pub mod plan;
 pub mod types;
+pub mod volume;
 
 #[cfg(test)]
 mod model_tests;
@@ -79,6 +80,20 @@ pub fn node_view(
         }
     }
     (grants, moves)
+}
+
+/// The nodes whose copy of `app`'s volumes a move holds: the source and
+/// target of each move of the app that holds its replica (in flight, or
+/// needing recovery). Sorted, without repeats.
+pub fn moving_copies(moves: &Moves, app: &crate::meat::types::AppId) -> Vec<String> {
+    let mut nodes: Vec<String> = moves
+        .held_of(app)
+        .filter_map(|replica| moves.latest_for(replica))
+        .flat_map(|record| [record.source.0.clone(), record.target.0.clone()])
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes
 }
 
 /// Whether the app has a rollout in flight (#1776), which a move must not
