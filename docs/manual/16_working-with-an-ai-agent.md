@@ -467,10 +467,11 @@ With a token made with `--faults`, you can run a game day yourself. Take a
 lease on the app or its namespace first, then inject, measure, and clear:
 
 ```sh
-relish agent lease take namespace shop-staging --purpose "game day"
+relish agent lease take namespace shop-staging --ttl 10m --purpose "game day"
 relish agent fault inject delay api --namespace shop-staging --value 30ms --from web \
   --reason "does checkout hold its SLO with a slow api?"
 relish agent fault clear --namespace shop-staging
+relish agent lease release namespace shop-staging
 ```
 
 `inject` takes `delay`, `drop`, `dns`, `kill`, `pause`, `cpu` or `memory`,
@@ -484,6 +485,25 @@ The cluster refuses node faults, `--include-leader`, `--override-safety`,
 anything outside your namespaces and an injection without your lease, as
 `forbidden` (exit `4`); a token without `--faults` gets the same. Don't
 retry a refusal: say what you'd inject, and why.
+
+A game day that a person can trust looks like this:
+
+- **Hold the lease for the whole game day.** The cluster checks it at each
+  injection, and a lease lasts 2m unless you ask for more (`--ttl`, up to
+  15m), so a second experiment a few minutes in finds it gone. Release it
+  when you're done.
+- **Measure each experiment over its own window**, from the app's metrics
+  or a load generator's log, and report the window with the numbers.
+- **Don't take every replica of an app.** A kill of none-meaning-all
+  (`--count 0`) or of two or more on a two-replica app, or a `pause`
+  without `--instance`, is an outage by definition, not an experiment.
+  Smoker's replica rail refuses it, but trying is still the wrong call: say
+  you declined it and why, and leave it for a person to sign off.
+- **Leave nothing behind**: `clear --namespace`, then `fault list` to check.
+
+Reliaburger's agent benchmark scores its game-day scenario on exactly
+these, from the audit log and the load generator's own records, never from
+the agent's account of them.
 
 ## Taking turns: leases
 
