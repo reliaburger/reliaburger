@@ -2565,7 +2565,15 @@ through
   own range, 30000–32767 by default.
 - A port a test's workload serves on is leased the same way.
   `tests/self_upgrade.rs` used fixed ports 46011–46071, inside Linux's
-  ephemeral range; `deploy_testapp` now leases one.
+  ephemeral range; `deploy_testapp` now leases one. In the in-process
+  cluster suites an app's `port` comes from `listening_port()` in
+  `tests/support/cluster.rs`, which leases a port, binds it and answers on
+  it for the rest of the test, so the app's implicit TCP check passes.
+  `assert_listening` fails a test whose app config names any other port.
+  Placement and failover tests used to share fixed ports, 8080 in most:
+  only the first test to bind one listened, and when its process ended
+  every other test's checks on that port failed together
+  ([#3078](https://github.com/reliaburger/reliaburger/issues/3078)).
 - Every test Bun gets `[network] port_range` 10000–14999
   (`TEST_WORKLOAD_PORTS`), so the host ports it hands workloads never come
   from the lease range. Bun's default, 10000–32767, covers all of it, and a
@@ -2576,7 +2584,13 @@ through
   and the suite's start-up tests do. The helper also replaces a range that
   overlaps the lease range, because a config that went through `NodeConfig`
   and back, like every one built from `relish init`'s output, writes Bun's
-  default out. The demos get the range through `DEMO_WORKLOAD_PORTS`.
+  default out. The demos get the range through `DEMO_WORKLOAD_PORTS`. The
+  in-process wired nodes' agents (`start_wired_node`) take theirs from it
+  too, a 300-port share each (`wired_node_port_allocator`). They used to
+  hand out their gossip port + 100 to + 400, inside the lease range, and
+  the allocator checks each candidate by binding it, so a placement test
+  could hold another test's leased port just as that test's node bound it
+  ([#3079](https://github.com/reliaburger/reliaburger/issues/3079)).
   `ebpf` starts no Bun process: its in-process agents take ports from fixed
   allocators at 41100 and up.
 
