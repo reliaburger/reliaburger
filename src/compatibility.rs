@@ -485,6 +485,10 @@ pub struct Compatibility {
 /// parsing the text. A list without `kind` doesn't decode, so a node from
 /// before can't hand the rail a list it would misread as "nothing out of
 /// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// Leader-coordinated rollouts (#1776): `AppRollouts::active`, `history`
+/// and `generation` in the council's rollout records, and the
+/// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
+/// can't read the entry; this bump already keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
