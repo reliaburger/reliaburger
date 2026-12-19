@@ -198,5 +198,62 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
 
+MAKEFILE = Path(__file__).resolve().parents[2] / "Makefile"
+# Targets that run nextest but start no Bun, owner or test app: lib tests,
+# fuzz bodies, a separate contract crate, and relish's own macOS selection.
+NO_PROCESSES = {
+    "test-apple", "test-gpu", "test-s3", "test-macos",
+    "fuzz-corpus-check", "fuzz-corpus-seed", "test-contract-boundaries",
+}
+
+
+def recipes(text):
+    """Each Makefile target's recipe lines, by target name."""
+    found, current = {}, None
+    for line in text.splitlines():
+        if line.startswith("\t"):
+            if current is not None:
+                found[current].append(line)
+            continue
+        head = line.split(":", 1)[0]
+        if ":" in line and head and " " not in head and "=" not in head and not line.startswith("#"):
+            current = head
+            found.setdefault(current, [])
+        elif line.strip() and not line.startswith("#"):
+            current = None
+    return found
+
+
+class MakefileTests(unittest.TestCase):
+    """The gated suites start Buns, owners and test apps too, and one killed
+    by a nextest timeout leaks just as in `make test` (#3017)."""
+
+    def test_every_suite_that_starts_processes_checks_for_leftovers(self):
+        targets = recipes(MAKEFILE.read_text())
+        checked = []
+        for target, lines in sorted(targets.items()):
+            recipe = "\n".join(lines)
+            if "$(NEXTEST)" not in recipe or target in NO_PROCESSES:
+                continue
+            checked.append(target)
+            with self.subTest(target=target):
+                self.assertIn("$(RUN_STARTED)", recipe)
+                self.assertIn("$(RUN_TMPDIR)", recipe)
+                self.assertIn("|| { $(LEFTOVER_CHECK); exit 1; }", recipe)
+                self.assertEqual(lines[-1].strip(), "$(LEFTOVER_CHECK)")
+        for gated in ("test", "test-slow", "test-linux", "test-cluster", "test-upgrade",
+                      "test-rootless-runc", "test-hollow"):
+            self.assertIn(gated, checked)
+
+    def test_each_target_keeps_its_own_run_files(self):
+        # `make test` and `make test-cluster` side by side in one checkout
+        # mustn't read each other's start time or temporary directory.
+        text = MAKEFILE.read_text()
+        for variable in ("RUN_STARTED", "LEFTOVER_CHECK"):
+            definition = next(line for line in text.splitlines()
+                              if line.startswith(f"{variable} ="))
+            self.assertIn("$@", definition)
+
+
 if __name__ == "__main__":
     unittest.main()
