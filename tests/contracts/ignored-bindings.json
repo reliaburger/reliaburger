@@ -1927,6 +1927,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+    "binary": "reliaburger::placement",
+    "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying",
     "binary": "reliaburger::placement",
     "test": "bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying"

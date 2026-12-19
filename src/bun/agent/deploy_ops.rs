@@ -677,8 +677,9 @@ impl DeployOps {
     }
 
     /// Whether every one of `existing` never became ready (#2951): none
-    /// has ever been `Running`, and none is serving now. `false` for an
-    /// empty list.
+    /// has ever been `Running`, none is on its first attempt and still
+    /// waiting for its first healthy probe, and none is stopping now.
+    /// `false` for an empty list.
     pub(super) async fn never_became_ready(&self, existing: &[InstanceId]) -> bool {
         self.call(
             |reply| DeployOp::NeverBecameReady {
@@ -1568,10 +1569,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let never = !existing.is_empty()
                     && existing.iter().all(|id| {
                         self.supervisor.get_instance(id).is_some_and(|instance| {
+                            // A first attempt in `HealthWait` is waiting for
+                            // its first healthy probe and may yet become
+                            // ready, so it's rolled over. One that has
+                            // restarted already failed to. An earlier state
+                            // here is a start that failed partway, or a
+                            // restart under way.
+                            let still_starting = instance.state == ContainerState::HealthWait
+                                && instance.restart_count == 0;
                             !instance.became_ready
+                                && !still_starting
                                 && !matches!(
                                     instance.state,
-                                    ContainerState::Running | ContainerState::Unhealthy
+                                    ContainerState::Running
+                                        | ContainerState::Unhealthy
+                                        | ContainerState::Stopping
                                 )
                         })
                     });

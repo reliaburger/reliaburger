@@ -1343,6 +1343,15 @@ crashes or fails its health check restarts on the old version, and the next
 deploy rolls it, even when the two versions differ only in their environment,
 resources or command.
 
+Replicas that never became healthy and aren't still waiting for their first
+check to pass (a first start that failed, or a version whose check never
+passed) have nothing to keep serving, so a deploy over them
+doesn't roll. Each node stops them first and starts the new ones in the room
+they leave, so it never needs room for both. If the new ones fail too, the
+deploy fails as a first deploy does: nothing is rolled back, and the app isn't
+marked `RolloutFailed`. A replica that was healthy once is rolled over as
+usual, even if it has failed since.
+
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
 nodes that already run it keep it, the rest stay on the previous version, and

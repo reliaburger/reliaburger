@@ -9506,6 +9506,34 @@
       ]
     },
     {
+      "id": "issue-2951-replace-never-healthy-in-place",
+      "issue": 2951,
+      "promise": "A deploy over replicas that never became healthy replaces them in place: each node stops them before it starts the new ones, so it never runs a new replica beside an old one, and nothing is rolled back or marked RolloutFailed.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-2951-a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "binary": "reliaburger::placement",
+          "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A replica that was ready once, even one that has failed since, is rolled over as before."
+      ],
+      "boundaries": [
+        "The room-for-one capacity case needs resource requests, which ProcessGrill refuses, so the agent unit tests cover it with a runc mock grill."
+      ]
+    },
+    {
       "id": "issue-700-one-bad-ingress-route",
       "issue": 700,
       "promise": "One app whose ingress route no node can install never stops the cluster catalogue: every node skips that route, logs it, and keeps publishing discovery and ingress for every other app.",

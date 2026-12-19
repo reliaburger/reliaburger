@@ -1241,6 +1241,51 @@ async fn a_failed_replacement_in_place_fails_like_a_first_deploy_not_a_rollout()
     assert!(reported_refusals(&mut agent).await.is_empty());
 }
 
+/// #2951: a replica on its first attempt, still waiting for its first
+/// healthy probe, may yet become ready, so a deploy rolls over it. Once it
+/// has restarted without ever becoming ready, the deploy replaces it in
+/// place, even mid-way through its next startup.
+#[tokio::test]
+async fn a_replica_still_on_its_first_startup_is_rolled_over_but_a_restarted_one_is_not() {
+    for (restarts, in_place) in [(0, false), (1, true)] {
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        let config = Config::parse(&listening(
+            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+        ))
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        agent.deploy(config, &tx).await;
+        drop(tx);
+        while rx.recv().await.is_some() {}
+        let (id, state) = agent
+            .supervisor
+            .list_instances()
+            .iter()
+            .find(|instance| instance.app_name == "web")
+            .map(|instance| (instance.id.clone(), instance.state))
+            .unwrap();
+        assert_eq!(state, ContainerState::HealthWait);
+        agent
+            .supervisor
+            .get_instance_mut(&id)
+            .unwrap()
+            .restart_count = restarts;
+
+        let events = drain_deploy(
+            &mut agent,
+            Config::parse(&listening(
+                "[app.web]\nimage = \"web:v2\"\nport = 8080\nreplicas = 1\n",
+            ))
+            .unwrap(),
+        )
+        .await;
+
+        expect_complete(&events);
+        assert_eq!(replaced_in_place(&events), in_place, "{events:?}");
+    }
+}
+
 /// #2951: a replica that was healthy once is rolled over as before, even
 /// when it has failed since: replacing in place is only for replicas that
 /// never had anything to keep serving.
