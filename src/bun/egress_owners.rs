@@ -201,6 +201,40 @@ impl EgressBinding {
     }
 }
 
+/// What a sidecar's launch gets from its instance's kernel policy (#1315).
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidecarBinding {
+    /// Bind its cgroup to this namespace identity, and to the owner's
+    /// allowlist if it has one.
+    Bind { source_namespace: u32 },
+    /// The kernel holds no policy for its instance: nothing to bind.
+    Nothing,
+    /// Its instance has an allowlist nothing can hold it to here.
+    Refuse,
+}
+
+/// What a sidecar's launch gets (#1315), from its instance's `owner`,
+/// whether its instance was launched with an allowlist (`launched_allowlist`,
+/// from the instance's own spec, never the app's current one), and whether
+/// the runtime starts the sidecar in the cgroup its spec names
+/// (`runs_in_cgroup`). An allowlist the kernel can't hold the sidecar to
+/// refuses the launch rather than run it unbound.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn sidecar_binding(
+    owner: Option<&EgressBinding>,
+    launched_allowlist: bool,
+    runs_in_cgroup: bool,
+) -> SidecarBinding {
+    let owner = owner.filter(|owner| owner.phase == PolicyPhase::Owned);
+    let allowlist = launched_allowlist || owner.is_some_and(|owner| !owner.allow.is_empty());
+    match owner.and_then(|owner| owner.source_namespace) {
+        Some(source_namespace) if runs_in_cgroup => SidecarBinding::Bind { source_namespace },
+        _ if allowlist => SidecarBinding::Refuse,
+        _ => SidecarBinding::Nothing,
+    }
+}
+
 /// Every cgroup the kernel must hold to an allowlist: each owned binding
 /// with one, its own cgroup and its sidecars' (#1315). A sidecar runs in a
 /// cgroup of its own, and an allowlist on the app's alone would let it
@@ -480,6 +514,51 @@ mod tests {
         );
         owners.values_mut().next().unwrap().phase = PolicyPhase::Retired;
         assert!(egress_cgroups(owners.values()).is_empty());
+    }
+
+    /// #1315 (review): a sidecar launch binds only where the runtime uses
+    /// the cgroup it names, and an allowlist from the instance's own launch
+    /// or its owner, never one it can't enforce, refuses it.
+    #[test]
+    fn a_sidecar_binds_only_where_its_instances_policy_can_hold_it() {
+        let namespace = crate::onion::vip::name_to_id("default");
+        let owners = kitchen_owner(&[]);
+        let owner = owners.values().next().unwrap();
+        assert_eq!(
+            sidecar_binding(Some(owner), false, true),
+            SidecarBinding::Bind {
+                source_namespace: namespace
+            }
+        );
+        // Rootless runc and the like start it elsewhere: binding the cgroup
+        // its spec names would bind nothing.
+        assert_eq!(
+            sidecar_binding(Some(owner), false, false),
+            SidecarBinding::Nothing
+        );
+        assert_eq!(
+            sidecar_binding(Some(owner), true, false),
+            SidecarBinding::Refuse
+        );
+        // An allowlist with no namespace identity to bind it under.
+        let mut sourceless = owner.clone();
+        sourceless.source_namespace = None;
+        sourceless.allow = vec!["203.0.113.1:443".into()];
+        assert_eq!(
+            sidecar_binding(Some(&sourceless), false, true),
+            SidecarBinding::Refuse
+        );
+        // No owner: the instance's own launch decides, not the app's spec.
+        assert_eq!(sidecar_binding(None, true, true), SidecarBinding::Refuse);
+        assert_eq!(sidecar_binding(None, false, true), SidecarBinding::Nothing);
+        let mut retired = owner.clone();
+        retired.phase = PolicyPhase::Retired;
+        retired.allow = vec!["203.0.113.1:443".into()];
+        // A retired owner binds nothing; the instance's launch still decides.
+        assert_eq!(
+            sidecar_binding(Some(&retired), true, true),
+            SidecarBinding::Refuse
+        );
     }
 
     #[test]

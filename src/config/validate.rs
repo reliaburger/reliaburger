@@ -4085,6 +4085,15 @@ exec = "/usr/bin/python3""#,
              image = \"proxy:v1\"\nargs = [\"[redacted]\"]\n",
         );
         assert!(sidecar.contains("sidecar proxy args word 0"), "{sidecar}");
+        // #1315: a round-tripped sidecar pre-stop command too.
+        let pre_stop = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.sidecar]]\nname = \"logs\"\n\
+             pre_stop = [\"/bin/ship\", \"[redacted]\"]\n",
+        );
+        assert!(
+            pre_stop.contains("sidecar logs pre_stop word 1"),
+            "{pre_stop}"
+        );
     }
 
     #[test]

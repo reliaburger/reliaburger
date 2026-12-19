@@ -274,6 +274,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     ) -> Result<(), BunError> {
         self.retire_initialisers(instance_id).await?;
         self.retire_sidecars(instance_id).await?;
+        self.require_network_released(instance_id).await?;
         if !self
             .poll_instance_withdrawal(instance_id, std::time::Duration::ZERO)
             .await?
@@ -287,6 +288,38 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.clear_egress(instance_id).await?;
         self.release_network_reference(instance_id, remote.as_ref())
             .await
+    }
+
+    /// Refuse to go on retiring `instance_id` while the runtime still holds
+    /// its network for a sidecar (#1315). Its sidecars have been killed by
+    /// now, so asking for the instance again normally releases it; if it's
+    /// still held, a sidecar the agent doesn't know runs in it, and the
+    /// retirement asks again on a later turn, until the runtime's own bound
+    /// lets the network go.
+    async fn require_network_released(&mut self, instance_id: &InstanceId) -> Result<(), BunError> {
+        let grill = self.supervisor.grill();
+        // LOOP-INLINE: in-memory lock, no I/O
+        if !grill.holds_network_for_sidecars(instance_id).await {
+            return Ok(());
+        }
+        let deadline = self.turn_deadline();
+        let confirmation = self.stop_confirmation_timeout;
+        tokio::time::timeout_at(
+            deadline,
+            sidecars::kill_unless_forgotten(grill, instance_id, confirmation),
+        )
+        .await
+        .map_err(|_| BunError::StopUnconfirmed {
+            instance_id: instance_id.clone(),
+            reason: "the instance's network release was not confirmed within the turn",
+        })??;
+        // LOOP-INLINE: in-memory lock, no I/O
+        if grill.holds_network_for_sidecars(instance_id).await {
+            return Err(BunError::StillRunning {
+                work: format!("releasing {instance_id}'s network, which a sidecar still holds"),
+            });
+        }
+        Ok(())
     }
 
     /// Retire an instance's artifacts outside the loop (startup adoption),
@@ -564,11 +597,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // With their sidecars stopped, their apps' networks go too (#1315).
         let grill = self.supervisor.grill();
         let confirmation = self.stop_confirmation_timeout;
-        // LOOP-INLINE: shutdown's last turn; each bounded by the confirmation timeout
-        futures_util::future::join_all(parents.iter().map(|id| async move {
-            super::sidecars::release_parent_network(grill, id, confirmation).await;
-        }))
+        // LOOP-INLINE: shutdown's last turn; bounded by the shutdown deadline
+        let released = tokio::time::timeout_at(
+            deadline,
+            futures_util::future::join_all(parents.iter().map(|id| async move {
+                super::sidecars::release_parent_network(grill, id, confirmation).await;
+            })),
+        )
         .await;
+        if released.is_err() {
+            crate::diag!("bun: shutdown budget spent; leaving apps' networks to the next Bun");
+        }
         // LOOP-INLINE: shutdown's last turn; bounded by the nft timeout
         self.remove_perimeter_if_nothing_runs(&app_stops, &sidecar_stops)
             .await;

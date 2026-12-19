@@ -859,6 +859,18 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+    "binary": "reliaburger::ebpf",
+    "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "egress_allowlist_still_resolves_dns",
     "binary": "reliaburger::ebpf",
     "test": "egress_allowlist_still_resolves_dns"

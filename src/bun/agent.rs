@@ -303,9 +303,16 @@ pub fn app_stop_allowance(
             std::time::Duration::ZERO,
             std::time::Duration::saturating_add,
         );
+    // Once they're gone, one more ask releases the app's network (#1315).
+    let release = if spec.sidecar.is_empty() {
+        std::time::Duration::ZERO
+    } else {
+        confirmation_timeout
+    };
     pre_stop
         .saturating_add(longer_grace)
         .saturating_add(sidecars)
+        .saturating_add(release)
 }
 
 /// The longest Bun's own shutdown spends stopping its instances: the

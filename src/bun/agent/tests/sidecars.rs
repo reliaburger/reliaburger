@@ -1524,3 +1524,70 @@ async fn an_adopted_sidecars_cgroup_is_read_once_after_a_bun_restart() {
     }
     assert_eq!(grill.workload_cgroup_reads(&proxy), 1);
 }
+
+/// #1315 (review): the firewall sync keeps binding an instance's sidecars
+/// while the instance stops and after it crashes, because they still run:
+/// they stop after it, and a crash restart kills them only at its Clear
+/// step. Only a sidecar known to have exited drops out.
+#[tokio::test]
+async fn a_stopping_or_failed_instances_sidecars_stay_bound() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy, logs) = (id(WEB), id(PROXY), id(LOGS));
+    let bound = |agent: &TestAgent| -> Vec<InstanceId> {
+        agent
+            .sidecars_to_bind()
+            .into_iter()
+            .map(|(_, _, sidecar)| sidecar)
+            .collect()
+    };
+    assert_eq!(bound(&agent), vec![proxy.clone(), logs.clone()]);
+
+    for state in [
+        ContainerState::Stopping,
+        ContainerState::Failed,
+        ContainerState::Stopped,
+    ] {
+        agent.supervisor.get_instance_mut(&web).unwrap().state = state;
+        // What a retirement or a crash does to them.
+        agent.sidecars.cancel_relaunches(&web);
+        assert_eq!(
+            bound(&agent),
+            vec![proxy.clone(), logs.clone()],
+            "{state:?}"
+        );
+    }
+    agent.sidecars.mark_exited(&logs, std::time::Instant::now());
+    assert_eq!(bound(&agent), vec![proxy]);
+}
+
+/// #1315 (review): the runtime says when it still holds an exited
+/// instance's network for a sidecar. Retirement asks for the instance
+/// again, and while the network stays held it doesn't forget the instance:
+/// it says it's still running and asks again later.
+#[tokio::test]
+async fn retirement_waits_while_the_runtime_holds_an_instances_network() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let web = id(WEB);
+    grill.set_network_held(&web, true);
+    let from = grill.calls().len();
+
+    let held = agent.retire_instance_artifacts_up_to_disk(&web).await;
+
+    assert!(
+        matches!(held, Err(BunError::StillRunning { .. })),
+        "{held:?}"
+    );
+    assert!(
+        operations(&grill.calls()[from..], &web).contains(&"kill".to_string()),
+        "it asks for the instance again"
+    );
+    grill.set_network_held(&web, false);
+    agent
+        .retire_instance_artifacts_up_to_disk(&web)
+        .await
+        .unwrap();
+}

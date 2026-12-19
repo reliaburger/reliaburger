@@ -4478,9 +4478,10 @@ mod tests {
              [[sidecar]]\nname = \"logs\"\ncommand = [\"/bin/ship\"]\n",
         );
         let one_sidecar = Duration::from_secs(10) + confirmation * 4;
+        // And one ask that releases the app's network after them (#1315).
         assert_eq!(
             retirement_deadline(base, Some(&state), confirmation),
-            base + one_sidecar * 2
+            base + one_sidecar * 2 + confirmation
         );
     }
 

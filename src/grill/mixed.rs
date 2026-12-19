@@ -748,6 +748,9 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
     fn shares_network_namespaces(&self) -> bool {
         self.container.shares_network_namespaces()
     }
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.container.holds_network_for_sidecars(instance).await
+    }
     fn honours_cgroup_path_for(&self, spec: &OciSpec) -> bool {
         if spec.host_process {
             self.host.places_host_processes()

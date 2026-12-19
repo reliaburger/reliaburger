@@ -291,19 +291,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // the `list_instances` borrow is released before the async workload-identity lookups.
         // A sidecar's cgroup is its own, beside its app's, so it is bound
         // under its app's identity: the same namespace and the same
-        // `allow_from` grants (#1426). Only sidecars that should be running
-        // beside a started instance are asked about.
+        // `allow_from` grants (#1426). Every sidecar not known to have
+        // exited is asked about, whatever its instance is doing (#1315).
         let mut pairs: Vec<((String, String), InstanceId, bool)> = Vec::new();
-        let mut sidecar_ids: Vec<((String, String), InstanceId, InstanceId)> = Vec::new();
         for instance in self.supervisor.list_instances() {
             let key = (instance.namespace.clone(), instance.app_name.clone());
-            if sidecars::runs_beside(instance.state) {
-                for sidecar in self.sidecars.running_beside(&instance.id) {
-                    sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
-                }
-            }
             pairs.push((key, instance.id.clone(), instance.is_being_created()));
         }
+        let sidecar_ids = self.sidecars_to_bind();
         let mut cgroup_ids: std::collections::HashMap<(String, String), Vec<u64>> =
             std::collections::HashMap::new();
         // Until a sync completes, the tick tries again (#351, stage 3).

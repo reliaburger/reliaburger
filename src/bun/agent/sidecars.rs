@@ -106,6 +106,18 @@ impl SidecarPhase {
     }
 }
 
+/// Whether the firewall sync binds the sidecars of an instance in `state`
+/// from what the runtime says (#1315): every state but those before its
+/// sidecars exist or while they're being started. A stopping, stopped or
+/// failed instance's sidecars may still run, and keep their kernel policy
+/// until each is known to have exited. While they start, the cgroups Bun
+/// made for them ([`Sidecars::prestarted`]) bind them, and asking the
+/// runtime could wait out an image pull.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn binds_sidecars(state: ContainerState) -> bool {
+    state != ContainerState::Pending && SidecarPhase::of(state) != SidecarPhase::Starting
+}
+
 /// Whether an instance in `state` has started and not begun to stop, so
 /// its sidecars should be running beside it. An unhealthy app keeps them:
 /// a sidecar that's down may be why it's unhealthy.
@@ -583,6 +595,12 @@ struct SidecarRun {
     restarted_at: Option<Instant>,
     /// Set while it's down: when it may be started again.
     due: Option<Instant>,
+    /// Whether its runtime is known to have exited (#1315): a sweep saw it
+    /// exit, its restart failed or was cancelled, or the node refused it.
+    /// Until then its cgroup stays bound to its app's namespace and
+    /// allowlist, whatever its instance is doing: a sidecar runs on while
+    /// its app stops or after its app crashes.
+    exited: bool,
     /// Set while a restart is in flight.
     relaunching: Option<CancellationToken>,
     /// Why the node gate refused its restart, once it did (#2335). It's
@@ -665,6 +683,7 @@ impl Sidecars {
                 Some(unix_ms) => {
                     let due = from_unix_ms(unix_ms, now, wall_now).unwrap_or(now);
                     run.due = Some(due.clamp(now, now + SIDECAR_MAX_BACKOFF));
+                    run.exited = true;
                 }
                 None => {
                     self.mark_exited(id, now);
@@ -704,6 +723,7 @@ impl Sidecars {
                     restarted_at: None,
                     relaunching: None,
                     refused: None,
+                    exited: false,
                     cgroup: None,
                     prestarted: None,
                 }
@@ -785,9 +805,10 @@ impl Sidecars {
             if let Some(token) = &run.relaunching {
                 token.cancel();
             }
+            // Not its cgroup: a sidecar runs on until its app has exited
+            // and its own stop is done, and keeps its kernel policy until
+            // then (#1315). Only proof its runtime changed forgets it.
             run.due = None;
-            run.cgroup = None;
-            run.prestarted = None;
         }
     }
 
@@ -797,6 +818,7 @@ impl Sidecars {
         for run in self.by_parent.get_mut(parent).into_iter().flatten() {
             run.due = None;
             run.refused = None;
+            run.exited = false;
             run.cgroup = None;
         }
     }
@@ -818,7 +840,10 @@ impl Sidecars {
             .map(|runs| {
                 runs.iter()
                     .filter(|run| {
-                        run.due.is_none() && run.relaunching.is_none() && run.refused.is_none()
+                        !run.exited
+                            && run.due.is_none()
+                            && run.relaunching.is_none()
+                            && run.refused.is_none()
                     })
                     .map(|run| run.id.clone())
                     .collect()
@@ -835,6 +860,7 @@ impl Sidecars {
         if run.due.is_some() || run.relaunching.is_some() {
             return false;
         }
+        run.exited = true;
         run.cgroup = None;
         run.prestarted = None;
         // Crashes far apart aren't a crash loop: the backoff starts over.
@@ -892,6 +918,11 @@ impl Sidecars {
             .take()
             .is_some_and(|token| token.is_cancelled());
         run.cgroup = None;
+        run.exited = !succeeded;
+        if !succeeded {
+            // Whatever it made for the launch has gone with it.
+            run.prestarted = None;
+        }
         run.restarts = run.restarts.saturating_add(1);
         run.restarted_at = succeeded.then_some(now);
         run.due = (!succeeded && !cancelled).then(|| now + sidecar_backoff(run.restarts));
@@ -905,6 +936,7 @@ impl Sidecars {
         if let Some(run) = self.run_mut(sidecar) {
             run.due = None;
             run.refused = Some(reason.to_string());
+            run.exited = true;
             run.cgroup = None;
             run.prestarted = None;
         }
@@ -1063,6 +1095,26 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             });
         }
         None
+    }
+
+    /// Each sidecar the firewall sync binds from the runtime's answer,
+    /// with its instance and the instance's `(namespace, app)`: every one
+    /// not known to have exited, beside an instance in a state that
+    /// [`binds_sidecars`] (#1315). Its app stopping or crashing doesn't
+    /// unbind it: it may run on through its own stop, with its network.
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn sidecars_to_bind(&self) -> Vec<((String, String), InstanceId, InstanceId)> {
+        let mut bound = Vec::new();
+        for instance in self.supervisor.list_instances() {
+            if !binds_sidecars(instance.state) {
+                continue;
+            }
+            let key = (instance.namespace.clone(), instance.app_name.clone());
+            for sidecar in self.sidecars.running_beside(&instance.id) {
+                bound.push((key.clone(), instance.id.clone(), sidecar));
+            }
+        }
+        bound
     }
 
     /// The cgroup `sidecar` runs in, for the firewall sync: the one
@@ -1883,7 +1935,13 @@ mod tests {
 
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.cancel_relaunches(&parent);
-        assert_eq!(sidecars.cgroup_of(&proxy), None, "its instance stopped");
+        // #1315: its instance stopping isn't a change of runtime: the
+        // sidecar runs on through its own stop, and keeps its policy.
+        assert_eq!(
+            sidecars.cgroup_of(&proxy),
+            Some(4101),
+            "its instance stopping keeps it"
+        );
 
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.started_with(&parent);
@@ -1932,10 +1990,53 @@ mod tests {
         assert!(sidecars.prestarted().is_empty(), "exited");
 
         sidecars.remember_prestarted(&proxy, 4303);
-        sidecars.cancel_relaunches(&parent);
-        assert!(sidecars.prestarted().is_empty(), "its instance stopped");
+        sidecars.begin_relaunch(&proxy, CancellationToken::new());
+        sidecars.remember_prestarted(&proxy, 4303);
+        sidecars.finish_relaunch(&proxy, false, now);
+        assert!(sidecars.prestarted().is_empty(), "its launch failed");
         sidecars.remember_prestarted(&proxy, 4404);
         sidecars.park(&proxy, "refused");
         assert!(sidecars.prestarted().is_empty(), "parked");
+    }
+
+    /// #1315 (review): a sidecar of an instance that's stopping, stopped or
+    /// failed may still run, so it stays bound, with the cgroup it was
+    /// remembered in, until it's known to have exited.
+    #[test]
+    fn a_sidecar_stays_bound_while_its_instance_stops_until_it_exits() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        sidecars.remember_cgroup(&proxy, 4101);
+
+        sidecars.cancel_relaunches(&parent);
+        assert_eq!(sidecars.running_beside(&parent), vec![proxy.clone()]);
+        assert_eq!(sidecars.cgroup_of(&proxy), Some(4101));
+        for state in [
+            ContainerState::Stopping,
+            ContainerState::Stopped,
+            ContainerState::Failed,
+            ContainerState::Running,
+            ContainerState::Unhealthy,
+        ] {
+            assert!(binds_sidecars(state), "{state:?}");
+        }
+        for state in [
+            ContainerState::Pending,
+            ContainerState::Preparing,
+            ContainerState::Initialising,
+            ContainerState::Starting,
+        ] {
+            assert!(!binds_sidecars(state), "{state:?}");
+        }
+
+        sidecars.mark_exited(&proxy, Instant::now());
+        sidecars.cancel_relaunches(&parent);
+        assert!(
+            sidecars.running_beside(&parent).is_empty(),
+            "known to have exited, even once its backoff is cancelled"
+        );
+        sidecars.started_with(&parent);
+        assert_eq!(sidecars.running_beside(&parent), vec![proxy]);
     }
 }

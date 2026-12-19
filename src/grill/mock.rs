@@ -8,7 +8,7 @@ pub type ImageErrorFactory = fn() -> super::image::ImageError;
 /// the sequence and arguments of operations. Supports configurable
 /// state and exit code responses for testing job completion and
 /// restart scenarios.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +43,8 @@ pub struct MockGrill {
     network_references:
         Arc<tokio::sync::Mutex<HashMap<InstanceId, super::runc_intent::NetworkReference>>>,
     honours_cgroup_path: Arc<Mutex<bool>>,
+    /// Instances whose network the mock says a sidecar still holds (#1315).
+    held_networks: Arc<Mutex<HashSet<InstanceId>>>,
     applies_runtime_knobs: Arc<Mutex<bool>>,
     /// What `shares_network_namespaces` answers: true unless a test models
     /// a runtime that can't run sidecars (#1120).
@@ -197,6 +199,7 @@ impl Default for MockGrill {
             kill_started: Arc::new(tokio::sync::Semaphore::new(0)),
             kill_release: Arc::new(tokio::sync::Semaphore::new(0)),
             ignore_stop: Arc::default(),
+            held_networks: Arc::default(),
             ignore_kill: Arc::default(),
             fail_kill: Arc::default(),
             fail_stop: Arc::default(),
@@ -511,6 +514,18 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_honours_cgroup_path(&self, value: bool) {
         *self.honours_cgroup_path.lock().unwrap() = value;
+    }
+
+    /// Make `holds_network_for_sidecars(instance)` answer `held`, as runc
+    /// does while a sidecar still runs in an exited instance's network
+    /// (#1315).
+    pub fn set_network_held(&self, instance: &InstanceId, held: bool) {
+        let mut networks = self.held_networks.lock().unwrap();
+        if held {
+            networks.insert(instance.clone());
+        } else {
+            networks.remove(instance);
+        }
     }
 
     /// Make `applies_runtime_knobs()` report `value`, simulating rootful
@@ -1147,6 +1162,10 @@ impl super::Grill for MockGrill {
 
     fn shares_network_namespaces(&self) -> bool {
         self.shares_network.load(Ordering::SeqCst)
+    }
+
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.held_networks.lock().unwrap().contains(instance)
     }
 
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {

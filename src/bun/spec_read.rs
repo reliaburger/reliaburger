@@ -819,7 +819,8 @@ mod tests {
              pre_stop = ['drain', '--api-key', 'k3y']\n\
              [[app.web.init]]\nimage = 'migrate:v1'\ncommand = ['migrate', '--secret', 's3cret']\n\
              [[app.web.sidecar]]\nname = 'proxy'\nimage = 'proxy:v1'\n\
-             command = ['proxy', '-token', 't0ken']\nargs = ['--access-key', 'AKIA']\n",
+             command = ['proxy', '-token', 't0ken']\nargs = ['--access-key', 'AKIA']\n\
+             pre_stop = ['ship', '--token', 'sh1p']\n",
         );
         let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
         assert_eq!(
@@ -834,9 +835,11 @@ mod tests {
         assert_eq!(view.spec.init[0].command, ["migrate", "--secret", REDACTED]);
         assert_eq!(view.spec.sidecar[0].command, ["proxy", "-token", REDACTED]);
         assert_eq!(view.spec.sidecar[0].args, ["--access-key", REDACTED]);
+        // #1315: a sidecar's own pre-stop command, as an app's.
+        assert_eq!(view.spec.sidecar[0].pre_stop, ["ship", "--token", REDACTED]);
         let json = serde_json::to_string(&view).unwrap();
         for secret in [
-            "hunter2", "hunter3", "abc123", "k3y", "s3cret", "t0ken", "AKIA",
+            "hunter2", "hunter3", "abc123", "k3y", "s3cret", "t0ken", "AKIA", "sh1p",
         ] {
             assert!(!json.contains(secret), "{secret} leaked: {json}");
         }

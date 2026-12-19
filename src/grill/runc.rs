@@ -92,6 +92,9 @@ pub struct RuncGrill {
     networks: Arc<Mutex<HashMap<InstanceId, ContainerNetwork>>>,
     /// Active host-port publications, torn down with the container.
     port_handles: Arc<Mutex<HashMap<InstanceId, PortMapHandle>>>,
+    /// Instances whose own exit is confirmed but whose network stays for a
+    /// sidecar still running in it, each since when (#1315).
+    held_networks: Arc<Mutex<HashMap<InstanceId, tokio::time::Instant>>>,
     /// Node index for IP address assignment (maps to a /23 subnet).
     node_index: u16,
     /// Durable reservations, including incomplete network setup.
@@ -174,6 +177,7 @@ impl RuncGrill {
             runc_program: PathBuf::from("runc"),
             networks: Arc::new(Mutex::new(HashMap::new())),
             port_handles: Arc::new(Mutex::new(HashMap::new())),
+            held_networks: Arc::new(Mutex::new(HashMap::new())),
             node_index,
             dns_nameserver: None,
             dns_sources: tokio::sync::watch::channel(
@@ -914,6 +918,10 @@ impl super::Grill for RuncGrill {
     /// owns no device cgroup and no capabilities beyond its own user's.
     fn applies_runtime_knobs(&self) -> bool {
         !self.rootless
+    }
+
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.held_networks.lock().await.contains_key(instance)
     }
 
     /// Rootful runc names every instance's network namespace, so a sidecar

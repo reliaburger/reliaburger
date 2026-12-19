@@ -658,8 +658,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// meanwhile accounts for every entry it finds.
     ///
     /// Nothing to do where the instance has no source owner and no
-    /// allowlist: its runtime doesn't start it in the cgroup its spec
-    /// names. An allowlist with no owner to hold it refuses the launch.
+    /// allowlist, or where its runtime doesn't start the sidecar in the
+    /// cgroup its spec names (rootless runc). An allowlist the kernel can't
+    /// hold the sidecar to refuses the launch
+    /// ([`crate::bun::egress_owners::sidecar_binding`]).
     /// `StillRunning` while the owner's checkpoint write is in flight.
     #[cfg(all(feature = "ebpf", target_os = "linux"))]
     pub(super) async fn prepare_sidecar_network(
@@ -672,13 +674,28 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 instance_id: sidecar.clone(),
             }
         })?;
-        let (namespace, app_name) = self
-            .supervisor
-            .get_instance(&parent)
-            .map(|instance| (instance.namespace.clone(), instance.app_name.clone()))
-            .ok_or_else(|| BunError::InstanceNotFound {
-                instance_id: parent.clone(),
-            })?;
+        use crate::bun::egress_owners::SidecarBinding;
+        let instance =
+            self.supervisor
+                .get_instance(&parent)
+                .ok_or_else(|| BunError::InstanceNotFound {
+                    instance_id: parent.clone(),
+                })?;
+        let (namespace, app_name) = (instance.namespace.clone(), instance.app_name.clone());
+        // The instance's own launch decides, not the app's current spec,
+        // which a rollout may have changed (#1315 review).
+        let launched_allowlist = match &instance.launch_spec {
+            Some(spec) => spec.egress.as_ref(),
+            None => self
+                .deployed_specs
+                .get(&(app_name.clone(), namespace.clone()))
+                .and_then(|spec| spec.egress.as_ref()),
+        }
+        .is_some_and(|egress| !egress.allow.is_empty());
+        let runs_in_cgroup = instance
+            .oci_spec
+            .as_ref()
+            .is_some_and(|spec| self.supervisor.grill().honours_cgroup_path_for(spec));
         if self.onion_ebpf.is_none() {
             return Ok(());
         }
@@ -686,38 +703,43 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         discovery_ownership::still_running_unless_landed(settled, || {
             format!("checkpointing {parent}'s egress owner")
         })?;
-        let owner = self
-            .egress_bindings
-            .get(&parent)
-            .filter(|owner| owner.phase == PolicyPhase::Owned)
-            .cloned();
-        let Some((mut owner, source_namespace)) = owner.and_then(|owner| {
-            let namespace = owner.source_namespace?;
-            Some((owner, namespace))
-        }) else {
-            let has_allowlist = self
-                .deployed_specs
-                .get(&(app_name.clone(), namespace.clone()))
-                .and_then(|spec| spec.egress.as_ref())
-                .is_some_and(|egress| !egress.allow.is_empty());
-            if has_allowlist {
+        let owner = self.egress_bindings.get(&parent).cloned();
+        let source_namespace = match crate::bun::egress_owners::sidecar_binding(
+            owner.as_ref(),
+            launched_allowlist,
+            runs_in_cgroup,
+        ) {
+            SidecarBinding::Bind { source_namespace } => source_namespace,
+            SidecarBinding::Nothing => return Ok(()),
+            SidecarBinding::Refuse => {
                 return Err(BunError::DeployFailed {
                     app_name,
                     reason: format!(
-                        "sidecar {sidecar}: {parent}'s egress allowlist has no kernel owner"
+                        "sidecar {sidecar}: {parent}'s egress allowlist can't be enforced on it here"
                     ),
                 });
             }
+        };
+        let Some(mut owner) = owner else {
             return Ok(());
         };
         // LOOP-INLINE: one cgroupfs mkdir, microseconds
-        let _ = tokio::fs::create_dir_all(cgroup_path).await;
+        let made = tokio::fs::create_dir_all(cgroup_path).await;
         // BLOCKING-OK: cgroupfs, an in-memory kernel interface: no disk behind it
         let cgroup = crate::sesame::egress::cgroup_id_of_path(cgroup_path)
             .filter(|cgroup| *cgroup != owner.cgroup_id)
             .ok_or_else(|| BunError::DeployFailed {
                 app_name: app_name.clone(),
-                reason: format!("sidecar {sidecar}'s cgroup could not be prepared"),
+                reason: match made {
+                    Err(error) => format!(
+                        "sidecar {sidecar}'s cgroup {} could not be made: {error}",
+                        cgroup_path.display()
+                    ),
+                    Ok(()) => format!(
+                        "sidecar {sidecar}'s cgroup {} has no usable id",
+                        cgroup_path.display()
+                    ),
+                },
             })?;
         // Bound from memory until the runtime names it, so the firewall
         // sync keeps it meanwhile.

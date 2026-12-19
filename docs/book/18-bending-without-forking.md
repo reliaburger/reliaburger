@@ -2670,6 +2670,37 @@ names it. Every change that clears the remembered `cgroup` clears this one
 too, except the end of a restart: that's exactly when the sync hasn't read
 the new cgroup yet.
 
+The review of this work found the hole that matters most, and it was in
+the window the next part opens up. The firewall sync asked about a
+sidecar only while its instance was `Running` or close to it, and a
+retirement's `cancel_relaunches` forgot the sidecar's cgroup. So the moment
+an app began to stop, or crashed, its sidecars dropped out of the live set:
+one sync deleted their namespace entries, the next dropped them from the
+record, and the departure code deleted their allowlists. The sidecars were
+still running, and with the network kept for them (next part) they could
+now reach anything for the rest of their stop. Binding by the parent's
+state was the mistake: a sidecar's policy has to follow the sidecar.
+
+Now `SidecarRun` carries `exited`, set only when there's evidence the
+runtime is gone: a sweep saw it exit, its restart failed or was cancelled,
+or the gate refused it. `cancel_relaunches` cancels restarts and leaves the
+remembered cgroup alone. `sidecars_to_bind` asks about every sidecar not
+known to have exited, beside an instance in any state but those before
+its sidecars exist (`binds_sidecars`), so a stopping, stopped or failed
+instance's sidecars keep their entries and allowlists until each one has
+exited or retirement forgets it after confirming its exit.
+`a_stopping_or_failed_instances_sidecars_stay_bound` drives that on the
+mock runtime, and the eBPF test now checks the allowlist while the app is
+stopping and its sidecar ignores its signal.
+
+Two smaller fixes came with it. `prepare_sidecar_network` binds nothing
+where the runtime doesn't start the sidecar in the cgroup its spec names,
+such as rootless runc, and refuses the launch if there's an allowlist it
+can't hold the sidecar to. And whether there is one is decided from the
+instance's own launch spec or its owner, not the app's current spec, which
+a rollout may already have changed. The decision is a pure function,
+`sidecar_binding`, with a table of cases in its test.
+
 When a cgroup does leave the record, `record_sidecar_sources` rewrites its
 allowlist from the owners that still answer for it, which is none, so it's
 deleted. A crash between the two leaves an allowlist nobody owns. That's
@@ -2740,8 +2771,12 @@ if !self.rootless && self.sidecars_still_running(id).await? {
 
 `sidecars_still_running` looks in runc's state directory for a container
 named after the instance's sidecars. `runc run`, which we run in the
-foreground, deletes a container's state when its process exits, so an entry
-there is a sidecar still running. Returning early leaves the instance's
+foreground, deletes a container's state when its process exits, but a
+launcher killed uncleanly can leave state behind, so an entry counts only if
+its `state.json` names a live process with the start time runc recorded.
+Even a live one holds the network for at most `SIDECAR_NETWORK_HOLD_LIMIT`,
+two hours and ten minutes, longer than any sidecar's pre-stop and grace: a
+sidecar that outlives that is an orphan nobody will stop. Returning early leaves the instance's
 intent sealed and retiring, the same state a network reference still held
 by discovery leaves it in, and the next state read, kill or release
 finishes the job.
@@ -2755,6 +2790,17 @@ a node shutdown, which stops apps and sidecars in two rounds, releases each
 app's network after the second. The kill is idempotent: on an instance
 whose retirement has finished it answers at once, and one the runtime has
 forgotten answers `NotFound`, which `kill_unless_forgotten` takes as done.
+
+Returning `Ok(())` from a deferred cleanup was too quiet, the review said:
+a new caller that stopped sidecars and didn't ask again would leak the
+network without a sign. So the deferral is now something the runtime
+reports. `Grill::holds_network_for_sidecars` answers whether an instance's
+network is still held, and retirement checks it before it forgets an
+instance: if it's held, it asks for the instance once more, and if that
+doesn't release it, the retirement answers `StillRunning` and tries again
+on a later turn. `retirement_waits_while_the_runtime_holds_an_instances_network`
+drives it with the mock runtime. The rootless runtime never defers: it has
+no named namespace to keep, and it can't run sidecars anyway.
 
 The ordering tests are in `src/bun/agent/tests/sidecars.rs`: a stop, a
 crash and restart, and a node shutdown each ask for the app again after the

@@ -480,9 +480,13 @@ The four fields mean what they mean on an app (see
 [Stopping gracefully](#stopping-gracefully)). Before 0.4.1 every sidecar got
 SIGTERM and its app's caller's grace. A proxy keeps answering until
 the app is gone, and a log shipper sees the app's last lines. The network
-stays too: on runc the namespace and its interface belong to the app's
-instance, and Bun keeps them, address and all, until every sidecar has
-exited, so a shipper's final flush to a remote store still goes out. Only
+stays too: on rootful runc the namespace and its interface belong to the
+app's instance, and Bun keeps them, address and all, until every sidecar has
+exited, so a shipper's final flush to a remote store still goes out. A
+sidecar stays held to its app's namespace rules and `egress` allowlist
+throughout, until it has exited. Bun holds the network for at most two hours
+and ten minutes after the app exits, longer than any sidecar's own stop can
+take. (Rootless runc can't run sidecars at all.) Only
 then are they torn down. Before 0.4.1 the interface went with the app, and
 a sidecar spent its grace with `localhost` alone.
 

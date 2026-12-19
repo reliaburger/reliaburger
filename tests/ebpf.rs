@@ -2913,6 +2913,7 @@ async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
     use reliaburger::config::Config;
     use reliaburger::grill::mock::MockGrill;
     use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::{ContainerState, InstanceId};
     use reliaburger::sesame::egress;
     use std::sync::Arc;
     use tokio::sync::{Mutex, mpsc};
@@ -2945,11 +2946,14 @@ async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
         image = "mock:image"
         command = ["sleep", "600"]
 
+        stop_grace = "4s"
+
         [app.{web}.egress]
         allow = ["{listed}"]
 
         [[app.{web}.sidecar]]
         name = "proxy"
+        stop_grace = "4s"
     "#
     ))
     .unwrap();
@@ -2991,6 +2995,13 @@ async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
     let reached = probe.connect(listed);
     let refused = probe.connect(unlisted);
 
+    // #1315 (review): both ignore their signals, so the app stops over its
+    // 4 s grace, then the sidecar over its own 4 s. Throughout, the sidecar
+    // still runs, and its allowlist must hold.
+    let parent = InstanceId(sidecar.0.split("__sidecar-").next().unwrap().to_string());
+    grill.set_ignore_stop(true);
+    grill.set_state(&parent, ContainerState::Running);
+    grill.set_state(&sidecar, ContainerState::Running);
     let (reply, stopped) = tokio::sync::oneshot::channel();
     cmd_tx
         .send(AgentCommand::Stop {
@@ -3000,6 +3011,17 @@ async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
         })
         .await
         .unwrap();
+    let mut while_stopping = Vec::new();
+    for wait in [3, 3] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let enforced = {
+            let mut e = ebpf.lock().await;
+            egress::list_enforced_cgroups(&mut e.bpf)
+                .unwrap()
+                .contains(&probe.id)
+        };
+        while_stopping.push((enforced, probe.connect(unlisted)));
+    }
     stopped.await.unwrap().unwrap();
     let enforced_after_stop = {
         let mut e = ebpf.lock().await;
@@ -3030,6 +3052,175 @@ async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
         !enforced_after_stop,
         "the sidecar's allowlist outlived its app"
     );
+    for (moment, (enforced, attempt)) in ["app stopping", "sidecar stopping"]
+        .iter()
+        .zip(&while_stopping)
+    {
+        assert!(
+            *enforced && denied(attempt),
+            "the sidecar ran without its allowlist while {moment}: {attempt:?}"
+        );
+    }
+}
+
+/// An agent on the mock runtime with the real eBPF programs loaded, and
+/// `config` deployed: its command sender, its shutdown and the runtime.
+async fn sidecar_agent(
+    ebpf: &std::sync::Arc<tokio::sync::Mutex<OnionEbpf>>,
+    volumes: &std::path::Path,
+    honours_cgroup_path: bool,
+    config: reliaburger::config::Config,
+) -> (
+    tokio::sync::mpsc::Sender<reliaburger::bun::agent::AgentCommand>,
+    CancellationToken,
+    reliaburger::grill::mock::MockGrill,
+    TestTasks,
+) {
+    use reliaburger::bun::agent::AgentCommand;
+    let grill = reliaburger::grill::mock::MockGrill::new();
+    grill.set_honours_cgroup_path(honours_cgroup_path);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let mut agent = test_agent(
+        grill.clone(),
+        reliaburger::grill::port::PortAllocator::new(42700, 42800),
+        cmd_rx,
+        shutdown.clone(),
+        volumes,
+    );
+    agent.set_onion_ebpf(std::sync::Arc::clone(ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+    let (events, mut event_rx) = tokio::sync::mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = event_rx.recv().await {
+        assert!(
+            !matches!(event, reliaburger::bun::agent::ApplyEvent::Error { .. }),
+            "sidecar deploy failed: {event:?}"
+        );
+    }
+    (cmd_tx, shutdown, grill, tasks)
+}
+
+/// The id and cgroup path of the sidecar named `name` the agent created.
+fn created_sidecar(
+    grill: &reliaburger::grill::mock::MockGrill,
+    name: &str,
+) -> (reliaburger::grill::InstanceId, PathBuf) {
+    let sidecar = grill
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|(op, id)| op == "create" && id.0.ends_with(&format!("__sidecar-{name}")))
+        .map(|(_, id)| id)
+        .expect("the agent never created the sidecar");
+    let path = grill
+        .created_spec(&sidecar)
+        .and_then(|spec| spec.linux.host_cgroup_path())
+        .expect("the sidecar has no cgroup path");
+    (sidecar, path)
+}
+
+/// #1315 (review): a sidecar restarted alone gets a new cgroup, as runc
+/// gives a new container one, and its app's allowlist binds the new cgroup
+/// before the restart creates the sidecar in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup() {
+    use reliaburger::grill::ContainerState;
+    use reliaburger::sesame::egress;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let volumes = TestVolumes::new();
+    let web = root_app_name("sidecarrestart", volumes.path());
+    let _cgroups = AppCgroups::new("default", &web);
+    let config = reliaburger::config::Config::parse(&format!(
+        r#"
+        [app.{web}]
+        image = "mock:image"
+        command = ["sleep", "600"]
+        [app.{web}.egress]
+        allow = ["203.0.113.9:443"]
+        [[app.{web}.sidecar]]
+        name = "proxy"
+    "#
+    ))
+    .unwrap();
+    let (_commands, shutdown, grill, _tasks) =
+        sidecar_agent(&ebpf, volumes.path(), true, config).await;
+    let (sidecar, path) = created_sidecar(&grill, "proxy");
+    let first = egress::cgroup_id_of_path(&path).unwrap();
+
+    // It crashes: runc deletes its cgroup with it.
+    std::fs::remove_dir(&path).unwrap();
+    grill.set_state(&sidecar, ContainerState::Stopped);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        let now = egress::cgroup_id_of_path(&path).filter(|id| *id != first);
+        if now.is_some() || tokio::time::Instant::now() > deadline {
+            break now;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    grill.set_state(&sidecar, ContainerState::Running);
+    let second = second.expect("the restart never made the sidecar a new cgroup");
+    let enforced = {
+        let mut e = ebpf.lock().await;
+        egress::list_enforced_cgroups(&mut e.bpf).unwrap()
+    };
+    let created_after = grill
+        .calls()
+        .iter()
+        .filter(|(op, id)| op == "create" && *id == sidecar)
+        .count();
+    shutdown.cancel();
+    {
+        let mut e = ebpf.lock().await;
+        for cgroup in [first, second] {
+            egress::delete_cgroup_egress_state(&mut e.bpf, cgroup).ok();
+            reliaburger::sesame::firewall::delete_cgroup_firewall_state(&mut e.bpf, cgroup).ok();
+        }
+    }
+    assert!(created_after >= 2, "the sidecar was never restarted");
+    assert!(
+        enforced.contains(&second),
+        "the restarted sidecar's new cgroup isn't held to the allowlist"
+    );
+}
+
+/// #1315 (review): where the runtime doesn't start a sidecar in the cgroup
+/// its spec names (rootless runc), Bun makes and binds no cgroup for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere() {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let volumes = TestVolumes::new();
+    let web = root_app_name("sidecarelsewhere", volumes.path());
+    let _cgroups = AppCgroups::new("default", &web);
+    let config = reliaburger::config::Config::parse(&format!(
+        r#"
+        [app.{web}]
+        image = "mock:image"
+        command = ["sleep", "600"]
+        [[app.{web}.sidecar]]
+        name = "proxy"
+    "#
+    ))
+    .unwrap();
+    let (_commands, shutdown, grill, _tasks) =
+        sidecar_agent(&ebpf, volumes.path(), false, config).await;
+    let (_, path) = created_sidecar(&grill, "proxy");
+    let made = path.exists();
+    shutdown.cancel();
+    assert!(!made, "Bun made a cgroup the runtime would never use");
 }
 
 /// Whitepaper §10: an allowlist implicitly permits DNS. Every allowlist the
@@ -5086,8 +5277,11 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("sidecar-adoption", root.path());
     let _cgroups = AppCgroups::new("default", &name);
+    // #1315: with an allowlist, which adoption must restore on the
+    // sidecar's cgroup as well as the instance's.
     let config = Config::parse(&format!(
         "[app.{name}]\nimage = 'mock:image'\ncommand = ['sleep', '600']\n\
+         [app.{name}.egress]\nallow = ['203.0.113.9:443']\n\
          [[app.{name}.sidecar]]\nname = 'helper'\n",
     ))
     .unwrap();
@@ -5137,9 +5331,20 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
                 .is_some_and(|cgroups| cgroups.contains(&sidecar_cgroup.into()))
     });
 
-    // Bun dies; the pinned maps and the workloads stay.
+    // Bun dies; the pinned maps and the workloads stay. The sidecar's
+    // allowlist entries are lost meanwhile, as a map rewrite cut short
+    // would lose them; adoption writes them again.
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+    let enforced_before = {
+        let mut e = ebpf.lock().await;
+        let enforced = reliaburger::sesame::egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&sidecar_cgroup);
+        reliaburger::sesame::egress::delete_cgroup_egress_state(&mut e.bpf, sidecar_cgroup)
+            .unwrap();
+        enforced
+    };
     grill.set_adopt_result(&id, true);
     grill.set_adopt_result(&sidecar, true);
     let shutdown = CancellationToken::new();
@@ -5154,6 +5359,12 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
     restored.set_records_dir(records.clone());
     restored.set_onion_ebpf(Arc::clone(&ebpf)).await;
     let adopted = restored.adopt_recorded_instances().await;
+    let enforced_after_adoption = {
+        let mut e = ebpf.lock().await;
+        reliaburger::sesame::egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&sidecar_cgroup)
+    };
     let task = tokio::spawn(async move { restored.run().await });
     let (response, retired) = oneshot::channel();
     commands
@@ -5185,6 +5396,14 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
     assert!(
         adopted.is_ok(),
         "a restart refused an instance with a sidecar: {adopted:?}"
+    );
+    assert!(
+        enforced_before,
+        "the sidecar's allowlist was never enforced"
+    );
+    assert!(
+        enforced_after_adoption,
+        "adoption didn't restore the sidecar's allowlist"
     );
     retired.unwrap();
     assert!(
