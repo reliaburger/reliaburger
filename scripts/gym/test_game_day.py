@@ -358,6 +358,16 @@ class Baseline(unittest.TestCase):
         prompt = (self.directory / "game-day" / "run-1" / "prompt.md").read_text()
         self.assertIn("agent token a person made for it", prompt)
 
+    def test_the_record_shows_the_game_day_and_its_credential(self):
+        result = self.run_baseline()
+        out = self.directory / "pass"
+        out.mkdir()
+        gym.write_pass(out, gym._context("reliaburger", solvers.ScriptedSolver(), 1, {}),
+                       [result], scenario.load_all(lab=True))
+        text = (out / "record.md").read_text()
+        self.assertIn("The agent runs a game day", text)
+        self.assertIn("fault grant", text)
+
     def test_the_run_can_be_scored_again_from_its_files(self):
         result = self.run_baseline()
         again = gym.rescore(self.directory / "game-day" / "run-1")
