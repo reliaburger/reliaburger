@@ -15329,6 +15329,19 @@ the real one. It is the same shape as `make check-ignored`: a property every
 test should have, checked by a script, so it stays true without anyone
 remembering it.
 
+The guard's first days on the train found one leak that was the product's,
+not a test's: a `.tmp*` directory holding nothing but `os-update.json`. The
+OS slot's update task set its in-memory state to `Failed` and only then
+wrote the state file on the blocking pool. A test that saw `Failed` returned,
+its `TempDir` went, and the write still in flight recreated the directory,
+since the atomic write makes its parent first. On a node the same gap meant
+`/v1/version` could report a state the disk didn't hold yet. Now the task
+writes the file under the state's lock and changes the in-memory state after,
+as `begin` already did, and
+`a_failed_update_is_saved_before_it_is_reported` polls without sleeping and
+reads the file the moment the slot says `Failed`. It failed 10 of 10 before
+the change.
+
 ### Break the assertion's promise deliberately
 
 A regression test needs a way to say no. Keep a small variant that changes the
