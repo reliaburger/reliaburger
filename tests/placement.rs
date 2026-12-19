@@ -5601,20 +5601,29 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     shutdown.cancel();
 }
 
-/// `web` as a host app with a port, so it runs one replica per node and
-/// rolls stop-first, at `version`, with three seconds of init so each
-/// node's step of a rollout lasts a while (#1776).
-fn slow_web(version: &str) -> String {
+/// `web` as a host app with `port`, so it runs one replica per node and
+/// rolls stop-first, at `version` (#1776). With `slow`, three seconds of
+/// init make each node's step of a rollout to it last a while; the other
+/// versions start at once, so the test fits its time limit on a busy host.
+///
+/// Each test gets a port of its own. Every test runs in its own process,
+/// and [`cluster_support::listen_on`] answers a port only while the process
+/// that bound it lives: two tests sharing 8080 lose their stand-in when the
+/// one that bound it ends, and every replica's check then fails.
+fn slow_web(version: &str, slow: bool, port: u16) -> String {
+    let init = if slow {
+        "[[app.web.init]]\n        command = [\"/bin/sleep\", \"3\"]\n"
+    } else {
+        ""
+    };
     format!(
         r#"
         [app.web]
         script = "while true; do echo {version} from $$; sleep 0.3; done"
-        port = 8080
+        port = {port}
         replicas = 3
 
-        [[app.web.init]]
-        command = ["/bin/sleep", "3"]
-
+        {init}
         [app.web.env]
         VERSION = "{version}"
 
@@ -5623,6 +5632,12 @@ fn slow_web(version: &str) -> String {
     "#
     )
 }
+
+/// The port [`a_rollout_finishes_once_through_a_leader_kill`]'s `web` uses.
+const LEADER_KILL_PORT: u16 = 18_095;
+/// The port [`a_superseding_deploy_mid_rollout_ends_at_the_newer_version`]'s
+/// `web` uses.
+const SUPERSEDING_PORT: u16 = 18_096;
 
 /// The rollout generations (`-g{n}-`) of `web` each node has run, added to
 /// `seen` from what each node runs now.
@@ -5654,7 +5669,9 @@ async fn wait_for_web_rollout_of(
     version: &str,
     seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 ) -> reliaburger::meat::deploy_types::AppRollouts {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    // Inside the placement suite's 180 s limit, so a stuck rollout says
+    // what it was waiting for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         note_web_generations(nodes, seen).await;
         for node in nodes {
@@ -5714,14 +5731,14 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
         })
         .await;
         assert!(settled, "the council never settled on three voters");
-        apply_web(live[0], &slow_web("v1")).await;
+        apply_web(live[0], &slow_web("v1", false, LEADER_KILL_PORT)).await;
         wait_for_released_web(live[0], 1).await;
     }
 
     let mut seen = std::collections::BTreeMap::new();
     {
         let live: Vec<&Node> = nodes.iter().flatten().collect();
-        apply_web(live[0], &slow_web("v2")).await;
+        apply_web(live[0], &slow_web("v2", true, LEADER_KILL_PORT)).await;
         // Mid-rollout: one step finished and the next in flight.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
@@ -5815,13 +5832,18 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
 async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster =
-        start_spread_cluster_running("sd", cluster_ports.base, &shutdown, &slow_web("v1")).await;
+    let cluster = start_spread_cluster_running(
+        "sd",
+        cluster_ports.base,
+        &shutdown,
+        &slow_web("v1", false, SUPERSEDING_PORT),
+    )
+    .await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
     let mut seen = std::collections::BTreeMap::new();
-    apply_web(nodes[0], &slow_web("v2")).await;
+    apply_web(nodes[0], &slow_web("v2", true, SUPERSEDING_PORT)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         note_web_generations(&nodes, &mut seen).await;
@@ -5835,7 +5857,7 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    apply_web(nodes[0], &slow_web("v3")).await;
+    apply_web(nodes[0], &slow_web("v3", false, SUPERSEDING_PORT)).await;
     let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
 
     use reliaburger::meat::deploy_types::RolloutOutcome;

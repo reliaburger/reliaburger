@@ -374,13 +374,39 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
 /// An app with a `port` and no `[health]` is routed only once that port
 /// accepts a connection (#634). The in-process cluster's nodes share one
 /// host, so every replica's check probes the same `127.0.0.1:port`, and one
-/// listener answers for all of them. Calling it again for the same port, or
-/// for a port something else already listens on, changes nothing.
+/// listener answers for all of them. Calling it again for the same port in
+/// this process changes nothing.
+///
+/// Every test runs in its own process, so two tests can ask for the same
+/// port at once, and only one binds it. The other keeps trying, every
+/// 100 ms, and takes the port over when the first process exits. Before, it
+/// gave up at once, and when the process holding the port ended, every
+/// check of the test still running failed for good (#1776's cluster tests
+/// rolled every node of an app together that way).
 pub fn listen_on(port: u16) {
-    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
-        return;
-    };
+    static ASKED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut asked = ASKED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if asked.contains(&port) {
+            return;
+        }
+        asked.push(port);
+    }
+    // The first try is on the caller's thread, so a free port answers
+    // before this returns, as it always did.
+    let first = std::net::TcpListener::bind(("127.0.0.1", port)).ok();
     std::thread::spawn(move || {
+        let listener = match first {
+            Some(listener) => listener,
+            None => loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                    break listener;
+                }
+            },
+        };
         for stream in listener.incoming() {
             drop(stream);
         }
