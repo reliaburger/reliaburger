@@ -135,6 +135,7 @@ pub struct CordonChange {
 /// The cluster's cordon record: for each cordoned node, every reason it's
 /// cordoned for. A node with no reason left isn't in it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Cordons {
     nodes: BTreeMap<String, BTreeMap<CordonReason, CordonMark>>,
 }
@@ -415,10 +416,10 @@ mod tests {
         let json = serde_json::to_value(&cordons).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"nodes": {"n1": {
+            serde_json::json!({"n1": {
                 "operator": {"set_by": "alice"},
                 "os_rollout": {"set_by": "OS rollout os-1"},
-            }}})
+            }})
         );
         let back: Cordons = serde_json::from_value(json).unwrap();
         assert_eq!(back, cordons);

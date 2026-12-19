@@ -3,8 +3,8 @@
 //!
 //! The task-array leader grants no new chunks to a node the scheduler
 //! would keep new app replicas off: one that isn't ready, one whose egress
-//! enforcement is degraded, one whose certificate was retired, and one a
-//! bun upgrade or OS rollout has cordoned. [`withheld_causes`] is that
+//! enforcement is degraded, one whose certificate was retired, and one the
+//! cordon record holds (#2106), for any reason. [`withheld_causes`] is that
 //! decision, with the cause of each; the leader's tick and the status
 //! reads both call it, so what `relish batch-status` says is what the
 //! leader did.
@@ -36,10 +36,14 @@ pub enum WithheldCause {
     EgressDegraded,
     /// Its certificate was retired (`relish nodes retire`).
     Retired,
+    /// An operator has cordoned it (#2106).
+    CordonedByOperator,
     /// A rolling bun upgrade has cordoned it.
     CordonedByUpgrade,
     /// An OS rollout has cordoned it.
     CordonedByOsRollout,
+    /// A node-drain fault has cordoned it (#2106).
+    CordonedByFault,
 }
 
 impl fmt::Display for WithheldCause {
@@ -48,8 +52,10 @@ impl fmt::Display for WithheldCause {
             Self::NotReady => "not ready",
             Self::EgressDegraded => "egress enforcement degraded",
             Self::Retired => "retired",
+            Self::CordonedByOperator => "cordoned by an operator",
             Self::CordonedByUpgrade => "cordoned by the bun upgrade",
             Self::CordonedByOsRollout => "cordoned by the OS rollout",
+            Self::CordonedByFault => "cordoned by a node-drain fault",
         })
     }
 }
@@ -112,22 +118,23 @@ pub fn withheld_causes(
 }
 
 /// Why the council's desired state keeps `node` from new work, if it does.
+/// A node cordoned for several reasons is named by the first, in
+/// [`CordonReason`](crate::cluster::cordon::CordonReason) order.
 fn council_cause(
     node: &str,
     desired: &crate::council::types::DesiredState,
 ) -> Option<WithheldCause> {
-    use super::summary::Cordon;
+    use crate::cluster::cordon::CordonReason;
     if desired.security_state.crl.retired_nodes.contains_key(node) {
         return Some(WithheldCause::Retired);
     }
-    match Cordon::of_node(
-        node,
-        desired.active_upgrade.as_ref(),
-        desired.os_rollout.as_ref(),
-    )? {
-        Cordon::Upgrade => Some(WithheldCause::CordonedByUpgrade),
-        Cordon::OsRollout => Some(WithheldCause::CordonedByOsRollout),
-    }
+    let mark = desired.cordons.of_node(node).into_iter().next()?;
+    Some(match mark.reason {
+        CordonReason::Operator => WithheldCause::CordonedByOperator,
+        CordonReason::Upgrade => WithheldCause::CordonedByUpgrade,
+        CordonReason::OsRollout => WithheldCause::CordonedByOsRollout,
+        CordonReason::Fault => WithheldCause::CordonedByFault,
+    })
 }
 
 /// One withheld node a waiting run could otherwise use.
@@ -351,6 +358,12 @@ mod tests {
             0,
         );
         rollout.nodes[0].phase = OsNodePhase::Draining;
+        // The council writes the rollout's marks in the entry that moves it.
+        desired.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::OsRollout,
+            &rollout.cordoned_nodes(),
+            "OS rollout os-1",
+        );
         desired.os_rollout = Some(rollout);
         desired
     }
@@ -424,6 +437,11 @@ mod tests {
                 record("next", NodeUpgradePhase::Pending),
             ],
         };
+        desired.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::Upgrade,
+            &upgrade.cordoned_nodes(),
+            "upgrade up-1",
+        );
         desired.active_upgrade = Some(upgrade);
         let withheld = withheld_causes(
             &[node("upgrading"), node("next")],
@@ -433,6 +451,35 @@ mod tests {
         assert_eq!(
             withheld,
             BTreeMap::from([(node("upgrading"), WithheldCause::CordonedByUpgrade)])
+        );
+    }
+
+    /// #2106: a node an operator or a node-drain fault cordoned gets no new
+    /// job work either, and the record, not the readiness, names why.
+    #[test]
+    fn an_operator_or_fault_cordon_withholds_the_node() {
+        use crate::cluster::cordon::CordonReason;
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.cordons.set("held", CordonReason::Operator, "alice");
+        desired
+            .cordons
+            .set("drained", CordonReason::Fault, "node-drain fault 2");
+        desired
+            .cordons
+            .set("both", CordonReason::Fault, "node-drain fault 2");
+        desired.cordons.set("both", CordonReason::Operator, "alice");
+        let unready = BTreeMap::from([(node("drained"), WithheldCause::NotReady)]);
+        let targets: Vec<NodeId> = ["held", "drained", "both", "free"]
+            .into_iter()
+            .map(node)
+            .collect();
+        assert_eq!(
+            withheld_causes(&targets, &unready, Some(&desired)),
+            BTreeMap::from([
+                (node("held"), WithheldCause::CordonedByOperator),
+                (node("drained"), WithheldCause::CordonedByFault),
+                (node("both"), WithheldCause::CordonedByOperator),
+            ])
         );
     }
 
@@ -494,8 +541,10 @@ mod tests {
             WithheldCause::NotReady,
             WithheldCause::EgressDegraded,
             WithheldCause::Retired,
+            WithheldCause::CordonedByOperator,
             WithheldCause::CordonedByUpgrade,
             WithheldCause::CordonedByOsRollout,
+            WithheldCause::CordonedByFault,
         ] {
             let wait = view(&[("node-1", cause)], &["node-1"])
                 .waiting(&queued_run(), &[])

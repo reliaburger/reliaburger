@@ -704,7 +704,7 @@ impl StateMachineInner {
         if !reason.set_directly() {
             let (owner, command) = reason.describe();
             return Some(format!(
-                "a {reason} cordon belongs to {owner}, which sets and clears it ({command})"
+                "the {reason} cordon belongs to {owner}, which sets and clears it ({command})"
             ));
         }
         None
@@ -2990,6 +2990,11 @@ impl StateMachineInner {
                     .take()
                     .map(|active| active.sequence);
                 self.sync_fault_cordons();
+                // A retired node takes no work at all, so an operator's
+                // cordon on it says nothing more; `Cordon` refuses a new one.
+                self.state
+                    .cordons
+                    .clear(node_id, crate::cluster::cordon::CordonReason::Operator);
                 let released_endpoint_consumer = self.state.endpoint_consumers.remove(node_id);
                 let retirement = NodeRetirement {
                     node_id: node_id.clone(),
@@ -10037,40 +10042,64 @@ mod tests {
     #[test]
     fn a_cordon_needs_a_node_and_a_setter_and_refuses_a_retired_node() {
         let mut inner = StateMachineInner::default();
-        assert!(is_refused(
-            inner.apply_request(&cordon("", CordonReason::Operator, "alice"))
-        ));
-        assert!(is_refused(
-            inner.apply_request(&cordon("n1", CordonReason::Operator, ""))
-        ));
+        assert!(is_refused(inner.apply_request(&cordon(
+            "",
+            CordonReason::Operator,
+            "alice"
+        ))));
+        assert!(is_refused(inner.apply_request(&cordon(
+            "n1",
+            CordonReason::Operator,
+            ""
+        ))));
         let long = "x".repeat(crate::cluster::cordon::MAX_SET_BY_BYTES + 1);
-        assert!(is_refused(
-            inner.apply_request(&cordon("n1", CordonReason::Operator, &long))
-        ));
-        std::sync::Arc::make_mut(&mut inner.state.security_state)
-            .crl
-            .retired_nodes
-            .insert(
-                "gone".into(),
-                crate::cluster::retirement::NodeRetirement {
-                    node_id: "gone".into(),
-                    retired_by: "operator".into(),
-                    reason: "powered off".into(),
-                    retired_at_unix_ms: 1,
-                    released_placements: Default::default(),
-                    released_registry_writers: Default::default(),
-                    released_node_fault: None,
-                    released_endpoint_consumer: false,
-                },
-            );
-        assert!(is_refused(
-            inner.apply_request(&cordon("gone", CordonReason::Operator, "alice"))
-        ));
+        assert!(is_refused(inner.apply_request(&cordon(
+            "n1",
+            CordonReason::Operator,
+            &long
+        ))));
+        inner.state.security_state.crl.retired_nodes.insert(
+            "gone".into(),
+            crate::cluster::retirement::NodeRetirement {
+                node_id: "gone".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 1,
+                released_placements: Default::default(),
+                released_registry_writers: Default::default(),
+                released_node_fault: None,
+                released_endpoint_consumer: false,
+            },
+        );
+        assert!(is_refused(inner.apply_request(&cordon(
+            "gone",
+            CordonReason::Operator,
+            "alice"
+        ))));
         assert!(inner.state.cordons.is_empty());
     }
 
-    fn upgrading(upgrade_id: &str, phases: &[(&str, crate::upgrade::types::NodeUpgradePhase)])
-        -> crate::upgrade::types::ClusterUpgradeState {
+    #[test]
+    fn decommissioning_a_node_clears_its_operator_cordon() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: "n1".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            }),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        assert!(!inner.state.cordons.is_cordoned("n1"));
+    }
+
+    fn upgrading(
+        upgrade_id: &str,
+        phases: &[(&str, crate::upgrade::types::NodeUpgradePhase)],
+    ) -> crate::upgrade::types::ClusterUpgradeState {
         let mut state = upgrade_state(upgrade_id);
         state.phase = crate::upgrade::types::ClusterUpgradePhase::UpgradingWorkers;
         state.nodes = phases
@@ -10259,6 +10288,7 @@ mod tests {
                 include_leader: true,
                 override_safety: true,
                 acknowledged: true,
+                author: None,
             },
         };
         let reserve = |reservation: NodeFaultReservation| RaftRequest::ReserveNodeFault {
@@ -11343,6 +11373,7 @@ mod tests {
             allocated: crate::meat::Resources::default(),
             labels: Default::default(),
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 0,

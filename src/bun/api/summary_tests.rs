@@ -376,11 +376,13 @@ async fn a_live_node_without_a_fresh_report_makes_capacity_partial() {
     shutdown.cancel();
 }
 
-/// #2119: the node an OS rollout is draining is cordoned in the capacity
-/// both `relish nodes` and `relish status` read, and named as the rollout's.
+/// #2119, #2106: the node an OS rollout is draining is cordoned in the
+/// capacity both `relish nodes` and `relish status` read, named as the
+/// rollout's; an operator's cordon is named as theirs, and `relish status`
+/// counts each.
 #[tokio::test]
 async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
-    use crate::bun::summary::Cordon;
+    use crate::cluster::cordon::{CordonReason, NodeCordon};
     use crate::council::types::RaftRequest;
 
     let shutdown = CancellationToken::new();
@@ -415,6 +417,14 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
         })
         .await
         .unwrap();
+    council
+        .write(RaftRequest::Cordon {
+            node_id: "node-1".into(),
+            reason: CordonReason::Operator,
+            set_by: "alice".into(),
+        })
+        .await
+        .unwrap();
     let (app, _dirs) = router(
         Fixture {
             council: Some(council),
@@ -431,21 +441,36 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
     let (status, body) = get(&app, "/v1/cluster/capacity", None).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let capacity: ClusterCapacity = serde_json::from_slice(&body).unwrap();
-    let cordons: Vec<(&str, bool, Option<Cordon>)> = capacity
+    let cordons: Vec<(&str, bool, Vec<NodeCordon>)> = capacity
         .nodes
         .iter()
-        .map(|node| (node.node.as_str(), node.cordoned, node.cordoned_by))
+        .map(|node| (node.node.as_str(), node.cordoned, node.cordoned_by.clone()))
         .collect();
+    let mark = |reason, set_by: &str| NodeCordon {
+        reason,
+        set_by: set_by.into(),
+    };
     assert_eq!(
         cordons,
         [
-            ("node-1", false, None),
-            ("node-2", true, Some(Cordon::OsRollout))
+            ("node-1", true, vec![mark(CordonReason::Operator, "alice")]),
+            (
+                "node-2",
+                true,
+                vec![mark(CordonReason::OsRollout, "OS rollout os-1")]
+            )
         ]
     );
 
     let nodes = summary(&app, None).await.nodes.value.unwrap();
-    assert_eq!((nodes.cordoned, nodes.cordoned_by_os_rollout), (1, 1));
+    assert_eq!(
+        (
+            nodes.cordoned,
+            nodes.cordoned_by_operator,
+            nodes.cordoned_by_os_rollout
+        ),
+        (2, 1, 1)
+    );
     shutdown.cancel();
 }
 

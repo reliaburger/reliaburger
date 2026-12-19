@@ -558,12 +558,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
     let apps = super::node_info::council_app_evidence(&desired, Some(&live_names));
     let capacity = state.aggregated_rx.as_ref().map(|reports| {
         let reports = reports.borrow();
-        capacity_from_reports(
-            &live_names,
-            &reports,
-            desired.active_upgrade.as_ref(),
-            desired.os_rollout.as_ref(),
-        )
+        capacity_from_reports(&live_names, &reports, &desired.cordons)
     });
     let gitops = GitOpsSection {
         configured: desired.gitops_config.is_some(),
@@ -601,13 +596,12 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
 }
 
 /// Each live node's committed resources from its fresh state report, and
-/// whether a bun upgrade or an OS rollout has cordoned it. Nodes with no
+/// every reason the cordon record holds it for (#2106). Nodes with no
 /// fresh report are named, never counted as zero.
 pub(super) fn capacity_from_reports(
     live: &HashSet<String>,
     reports: &crate::reporting::aggregator::AggregatedState,
-    upgrade: Option<&crate::upgrade::types::ClusterUpgradeState>,
-    os_rollout: Option<&crate::os::rollout::OsRollout>,
+    cordons: &crate::cluster::cordon::Cordons,
 ) -> ClusterCapacity {
     let mut capacity = ClusterCapacity::default();
     let mut names: Vec<&String> = live.iter().collect();
@@ -623,7 +617,7 @@ pub(super) fn capacity_from_reports(
             continue;
         };
         let usage = &report.resource_usage;
-        let cordoned_by = crate::bun::summary::Cordon::of_node(name, upgrade, os_rollout);
+        let cordoned_by = cordons.of_node(name);
         capacity.nodes.push(NodeCapacity {
             node: name.clone(),
             cpu_allocated_millicores: u64::from(usage.cpu_used_millicores)
@@ -634,7 +628,7 @@ pub(super) fn capacity_from_reports(
             memory_total_mb: u64::from(usage.memory_total_mb),
             gpu_allocated: usage.gpu_used,
             gpu_total: usage.gpu_total,
-            cordoned: cordoned_by.is_some(),
+            cordoned: !cordoned_by.is_empty(),
             cordoned_by,
         });
     }

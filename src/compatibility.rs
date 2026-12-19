@@ -477,6 +477,9 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// The cordon record (#2106): `DesiredState::cordons` (no serde default)
+/// and `RaftRequest::Cordon` and `Uncordon`. An older node can't read the
+/// entry or the snapshot; this bump already keeps it out.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
