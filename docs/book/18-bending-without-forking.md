@@ -3236,10 +3236,18 @@ up a node. The two new fields on `AppInstances` and `InstancesSection` are
 zero, not as an error.
 
 `relish status` prints them on its `instances` line, `12 of 12 running; 12
-sidecars running`, and a sidecar that's down turns the line into a note
-pointing at `relish apps --instances`, which lists each sidecar under its
-instance. A note, not a problem: the app still answers, and `wtf` decides
-whether it's worth more. `wtf`'s replica check already warned about a
+sidecars running`, and a sidecar that's down flags the line, pointing at
+`relish apps --instances`, which lists each sidecar under its instance. At
+first that was a note, not a problem, on the grounds that the app still
+answers. The maintainer overruled it once sidecars had health checks: a
+proxy that's down means the app's traffic fails, and a log shipper that's
+down means its logs are lost, so a cluster with one isn't `HEALTHY`. The
+line is now `Mark::Problem`, and the verdict `DEGRADED`. That made `wtf`
+owe an explanation for every sidecar the line counts, so a pure function,
+`sidecar_trouble`, sorts each one: a crash loop, merely down (`not-ready`,
+or restarting short of the threshold, the new `sidecar-down` warning), or
+fine. Its match names every `SidecarState`, so a state added later won't
+compile until someone decides whether `wtf` names it. `wtf`'s replica check already warned about a
 refused sidecar; it now also warns `sidecar-crash-loop` about one in backoff
 or restarting after `SIDECAR_CRASH_LOOP_RESTARTS` (three) restarts, naming
 it, its node and its count. The constant sits in `findings.rs` with the

@@ -588,10 +588,12 @@ again. `-o json` puts the same on each instance as `sidecars`, a list of
 `name`, `id`, `state`, `restart_count` and, for a refused one, `refused`.
 
 `relish status` counts them on its `instances` line, and a sidecar that's
-down beside its running instance makes that line a note. `relish wtf` warns
-about a sidecar the node refused to start again (`sidecar-refused`) and one
-that keeps crashing, in backoff or restarting after three or more restarts
-(`sidecar-crash-loop`), naming the sidecar and its node.
+down beside its running instance (`not-ready`, in backoff, restarting or
+refused) makes that line a warning and the cluster `DEGRADED`. `relish wtf`
+names each one: a sidecar the node refused to start again
+(`sidecar-refused`), one that keeps crashing, in backoff or restarting after
+three or more restarts (`sidecar-crash-loop`), and any other that's down
+(`sidecar-down`), with the sidecar and its node.
 
 ## Config files
 
