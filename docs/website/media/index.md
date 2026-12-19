@@ -116,7 +116,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      SREday Amsterdam · Miko Pawlikowski · 21 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/2026-11-02-sreday-amsterdam.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/2026-11-02-sreday-amsterdam.pdf) [VIDEO](https://youtu.be/VgMly97JUNg)
 
 18.  2 November 2026
 
