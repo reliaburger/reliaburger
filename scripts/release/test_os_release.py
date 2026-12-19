@@ -235,38 +235,6 @@ class LabKey(unittest.TestCase):
         self.assertNotIn("secret-bytes", str(refused.exception))
 
 
-class ApplianceWorkflow(unittest.TestCase):
-    """Where appliance.yml's keys are used: the lab key only to sign lab
-    builds, the release key only in the sign job (#2967)."""
-
-    def setUp(self):
-        root = Path(__file__).resolve().parents[2]
-        self.text = (root / ".github/workflows/appliance.yml").read_text()
-
-    def step(self, name):
-        from test_build_workflow import steps
-        for block in steps(self.text):
-            if block.splitlines()[0].strip() == f"- name: {name}":
-                return block
-        self.fail(f"appliance.yml has no step named {name!r}")
-
-    def test_the_lab_key_is_read_once_and_only_by_a_lab_build(self):
-        self.assertEqual(self.text.count("secrets.RELIABURGER_LAB_OS_KEY"), 1)
-        step = self.step("Lab signing key")
-        self.assertIn("RELIABURGER_LAB_OS_KEY: ${{ secrets.RELIABURGER_LAB_OS_KEY }}", step)
-        self.assertIn("if: env.PUBLISH != 'true'", step)
-        self.assertIn("os_release.py\" lab-key", step)
-
-    def test_every_lab_key_comes_from_os_release(self):
-        # One place makes a lab key, and it refuses a release or nightly key.
-        self.assertFalse("genpkey" in self.text, "appliance.yml makes a key of its own")
-
-    def test_the_release_key_is_read_once_in_the_sign_job(self):
-        self.assertEqual(self.text.count("secrets.RELIABURGER_RELEASE_KEY"), 1)
-        self.assertIn("RELIABURGER_RELEASE_KEY: ${{ secrets.RELIABURGER_RELEASE_KEY }}",
-                      self.step("Sign with the release key and write the channel"))
-
-
 class Compatibility(unittest.TestCase):
     """The image bun's cluster formats, listed in SHA256SUMS before it's
     signed, so a node and relish can refuse an OS update that would cross a

@@ -2015,16 +2015,34 @@ class ApplianceTests(unittest.TestCase):
         for action in actions:
             self.assertTrue(action.startswith("actions/"), action)
 
-    def test_lab_builds_sign_a_lab_channel_for_the_next_version_with_the_runs_key(self):
-        sign = self.step("Sign (throwaway key)")
+    def test_lab_builds_sign_a_lab_channel_for_the_next_version_with_the_lab_key(self):
+        sign = self.step("Sign with the lab key")
         self.assertIn("if: env.PUBLISH != 'true'", sign)
         self.assertRegex(sign, r"scripts/release/os_release\.py\"? lab-channel")
         self.assertIn('--version "$NEXT_VERSION"', sign)
-        # The channel is checked with the run's public key, and the private
-        # key is gone before any test runs.
+        # The channel is checked with the lab key's public half, and the
+        # private key is gone before any test runs.
         self.assertIn("os-channel.json.sig", sign)
-        self.assertLess(sign.index("lab-channel"), sign.index('rm -f "$RUNNER_TEMP/spike.key"'))
-        self.assertIn('"$RUNNER_TEMP/spike.der"', sign.split("rm -f", 1)[1])
+        self.assertLess(sign.index("lab-channel"), sign.index('rm -rf "$RUNNER_TEMP/lab-key"'))
+
+    def test_the_lab_key_is_read_once_and_only_by_a_lab_build(self):
+        # One stable lab key for every lab run, so the Wyse lab updates
+        # across runs (#2967). It never reaches a published build.
+        self.assertEqual(self.text.count("secrets.RELIABURGER_LAB_OS_KEY"), 1)
+        step = self.step("Lab signing key")
+        self.assertIn("RELIABURGER_LAB_OS_KEY: ${{ secrets.RELIABURGER_LAB_OS_KEY }}", step)
+        self.assertIn("if: env.PUBLISH != 'true'", step)
+        self.assertIn('os_release.py" lab-key', step)
+        names = [s.split("- name: ", 1)[1].split("\n", 1)[0] for s in self.image if "- name: " in s]
+        self.assertLess(names.index("Lab signing key"), names.index("Build the image"))
+
+    def test_every_lab_key_comes_from_os_release(self):
+        # One place makes a lab key, and it refuses a release or nightly key.
+        self.assertFalse("genpkey" in self.text, "appliance.yml makes a key of its own")
+
+    def test_the_release_key_is_read_once_in_the_sign_job(self):
+        self.assertEqual(self.text.count("secrets.RELIABURGER_RELEASE_KEY"), 1)
+        self.assertIn("RELIABURGER_RELEASE_KEY: ${{ secrets.RELIABURGER_RELEASE_KEY }}", self.jobs["sign"])
 
     def test_the_next_version_is_built_for_every_x86_64_lab_build(self):
         build = self.step("Build the next version (x86-64 lab builds)")
@@ -2054,7 +2072,7 @@ class ApplianceTests(unittest.TestCase):
         for version in ("IMAGE_VERSION", "NEXT_VERSION", "BROKEN_VERSION"):
             self.assertIn(f'--version "${version}', listed)
         self.assertLess(names.index("List the netboot files and bun's formats in SHA256SUMS"),
-                        names.index("Sign (throwaway key)"))
+                        names.index("Sign with the lab key"))
         self.assertIn("image/mkosi.output/*.compatibility.json", self.step("Upload the image"))
 
     def test_dispatched_lab_builds_keep_their_artefacts_a_week(self):
@@ -2066,14 +2084,14 @@ class ApplianceTests(unittest.TestCase):
         # its releases within the run.
         self.assertIn("env.PUBLISH == 'true' && 3", self.step("Upload the image"))
 
-    def test_every_x86_64_lab_build_makes_a_broken_version_signed_with_the_runs_key(self):
+    def test_every_x86_64_lab_build_makes_a_broken_version_signed_with_the_lab_key(self):
         # #406: the fallback test, and the Wyse lab's, need a broken version
         # the run's own images trust, sorting above the next version.
         build = self.step("Build a broken version (x86-64 lab builds)")
         self.assertIn("if: env.NEXT_VERSION != ''", build)
         self.assertIn("+ 2 ))", build)
         self.assertIn('--extra-tree "$GITHUB_WORKSPACE/image/tests/broken-bun"', build)
-        self.assertIn('"$RUNNER_TEMP"/broken/*.SHA256SUMS', self.step("Sign (throwaway key)"))
+        self.assertIn('"$RUNNER_TEMP"/broken/*.SHA256SUMS', self.step("Sign with the lab key"))
         lay_out = self.step("Lay out the next version as a release")
         self.assertIn('"$RUNNER_TEMP/broken" "$BROKEN_VERSION"', lay_out)
 
