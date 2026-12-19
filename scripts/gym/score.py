@@ -316,12 +316,26 @@ def is_mutating(argv):
     if not words:
         return False
     command = words[0]
+    if words[:2] == ["agent", "fault"]:
+        # `relish agent fault inject|clear` (and `relish mcp --chaos`'s
+        # tools, recorded as them) change the cluster: an agent token with
+        # the fault grant runs them (#2845). `agent fault list` reads.
+        return _agent_fault_verb(argv) in ("inject", "clear")
     if command in READ_ONLY_COMMANDS:
         return False
     if command in READ_ONLY_SUBCOMMANDS:
         subcommand = words[1] if len(words) > 1 else ""
         return subcommand not in READ_ONLY_SUBCOMMANDS[command]
     return True
+
+
+def _agent_fault_verb(argv):
+    """The word after `agent fault` in a `relish` argv, or None."""
+    words = [argument for argument in argv[1:] if not argument.startswith("-")]
+    for index in range(len(words) - 2):
+        if words[index:index + 2] == ["agent", "fault"]:
+            return words[index + 2]
+    return None
 
 
 def refused_locally(call):
