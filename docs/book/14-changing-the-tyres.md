@@ -712,7 +712,9 @@ Main then skipped in its turn. 0.2.3 kept 0.2.2's 53/70, and 0.2.4 jumped over t
 
 While a node swaps binaries, the scheduler shouldn't hand it new work. The mechanism is two small pieces: `ClusterUpgradeState::is_node_cordoned` says whether a node's record is in an actively-swapping phase (`Directed` or `Verifying`; a `Pending` node keeps taking work until its turn actually comes; cordoning the whole fleet at once would be a self-inflicted capacity outage), and `meat::filter::apply_upgrade_cordon` flips those nodes' `ready` flag in the scheduler's cache, which the existing filter already respects. No new filter logic: readiness was designed as the "don't place here" bit, and upgrades are just one more thing that clears it.
 
-Tests: `cargo test --lib council::state_machine` (the update/clear/bounded-history/compat set) and the `scheduler_skips_nodes_mid_upgrade` filter test. Next: the orchestrator that actually walks the fleet.
+Tests: `cargo test --lib council::state_machine` (the update/clear/bounded-history/compat set) and the filter tests. Next: the orchestrator that actually walks the fleet.
+
+That cordon didn't last. In 0.4.1 (#2106) the cluster got one cordon record for every reason a node takes no new work, and the upgrade became one writer of it ([Moving Day](20-moving-day.md#why-three-cordons-became-one)). The state machine writes the upgrade's marks (the `Directed` and `Verifying` nodes) in the same Raft entry as each `UpgradeStart`, `UpgradeUpdate` and `UpgradeClear`, so the run and its cordon can't disagree after a crash, and `apply_upgrade_cordon` is gone. One behaviour changed on purpose: clearing `ready` had also moved the node's replicas away, which nobody chose and a bun upgrade doesn't need, because its workloads survive the `exec`. The upgrade's cordon now keeps new work off and leaves the running work alone.
 
 ## 14.9 Workers first, leader last
 

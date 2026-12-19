@@ -571,24 +571,33 @@ const ATOMIC_WRITE_PREFIX: &str = ".reliaburger-";
 ///
 /// A writer killed between creating its temporary and renaming it leaves
 /// the temporary in place. Call this only once nothing can still be writing
-/// into `directory`.
+/// into `directory`. One temporary that can't be removed doesn't keep the
+/// others: each is tried, and the first error is returned (#3065).
 pub(crate) fn remove_abandoned_atomic_writes(directory: &Path) -> std::io::Result<()> {
+    let mut first_error = None;
     for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(ATOMIC_WRITE_PREFIX)
-            && entry.file_type()?.is_file()
-        {
-            match std::fs::remove_file(entry.path()) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+        if let Err(error) = remove_abandoned_atomic_write(entry) {
+            first_error.get_or_insert(error);
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Remove `entry` if it's an atomic write's temporary.
+fn remove_abandoned_atomic_write(entry: std::io::Result<std::fs::DirEntry>) -> std::io::Result<()> {
+    let entry = entry?;
+    if !entry
+        .file_name()
+        .to_string_lossy()
+        .starts_with(ATOMIC_WRITE_PREFIX)
+        || !entry.file_type()?.is_file()
+    {
+        return Ok(());
+    }
+    match std::fs::remove_file(entry.path()) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Write data to a temp file then atomically rename.

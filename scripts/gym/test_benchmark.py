@@ -28,6 +28,10 @@ import solvers
 from test_gym import FakeCluster, fake_relish
 from test_k8s import FakeK8sCluster, executable
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 GYM_DIR = Path(__file__).resolve().parent
 FIXTURES = GYM_DIR / "fixtures"
 AGENT = FIXTURES / "scripted_agent.py"

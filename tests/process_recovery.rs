@@ -2156,6 +2156,17 @@ fn owner_leftovers(owner: &Path) -> Vec<String> {
     names
 }
 
+/// Take `owner`'s owner lock, which its owner process holds until it
+/// exits, so this waits for that exit.
+fn owner_lock(owner: &Path) -> reliaburger::file_lock::FileLock {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(owner.join("owner.lock"))
+        .unwrap();
+    reliaburger::file_lock::FileLock::lock_within(lock, Duration::from_secs(10)).unwrap()
+}
+
 /// A live launch and its running exec keep every file; its retirement
 /// removes what an earlier crash left, and so does a later startup.
 #[tokio::test]
@@ -2205,6 +2216,11 @@ async fn retirement_and_startup_remove_what_a_crash_left_behind() {
 
     // A power cut after retirement: startup recovery tidies it, and an
     // unpublished preparation abandoned long ago, but keeps the record.
+    // Retired is published before the owner exits, and a startup that
+    // finds the owner lock still held leaves the launch to its owner, as
+    // it should: that owner has tidied already (#3065). So first wait for
+    // the owner to exit, then stand in for one that hasn't.
+    let exiting_owner = owner_lock(&owner);
     leave_crash_leftovers(&owner);
     let staging = owners.join(".preparing-crashed");
     {
@@ -2219,19 +2235,14 @@ async fn retirement_and_startup_remove_what_a_crash_left_behind() {
         .unwrap()
         .set_modified(long_ago)
         .unwrap();
-    // A sweep skips a launch whose owner lock is held, and the owner
-    // publishes Retired a moment before its process exits and lets the
-    // lock go. After a power cut no owner is left, so sweep again until
-    // this one has gone, as a later startup would.
     let recovered = runtime(directory.path());
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        recovered.remove_owner_leftovers().await.unwrap();
-        if owner_leftovers(&owner).is_empty() || std::time::Instant::now() > deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    recovered.remove_owner_leftovers().await.unwrap();
+    assert_eq!(
+        owner_leftovers(&owner),
+        [".reliaburger-crashed", "exec-crashed"]
+    );
+    drop(exiting_owner);
+    recovered.remove_owner_leftovers().await.unwrap();
     assert_eq!(owner_leftovers(&owner), Vec::<String>::new());
     assert!(!staging.exists());
     assert_eq!(recovered.state(&id).await.unwrap(), ContainerState::Stopped);

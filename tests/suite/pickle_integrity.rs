@@ -552,9 +552,12 @@ async fn a_peer_committed_manifest_is_visible_through_the_authoritative_catalogu
     // A single-node council standing in for the cluster's Raft.
     let raft_router = InMemoryRaftRouter::new();
     let network = InMemoryRaftNetworkFactory::new(1, raft_router.clone());
-    let raft_dir = tempfile::tempdir().unwrap();
+    // The Raft directory sits inside the temporary one: its recovery lock
+    // goes beside it, which would otherwise be loose in $TMPDIR (#3039).
+    let data = tempfile::tempdir().unwrap();
+    let raft_dir = data.path().join("raft");
     let (log_store, _fresh, state_machine) =
-        reliaburger::cluster::runtime::open_raft_storage(raft_dir.path(), None)
+        reliaburger::cluster::runtime::open_raft_storage(&raft_dir, None)
             .await
             .unwrap();
     let council = CouncilNode::new(

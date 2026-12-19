@@ -8,6 +8,10 @@ import unittest
 import compare
 import record
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 GYM_DIR = Path(__file__).resolve().parent
 REPOSITORY = GYM_DIR.parent.parent
 PAGE = REPOSITORY / "docs" / "website" / "compare" / "ai-agents.html"
