@@ -9587,6 +9587,35 @@
       ]
     },
     {
+      "id": "issue-2106-one-cordon-record",
+      "issue": 2106,
+      "promise": "An operator's cordon lives in the council's one cordon record, so it survives a leader change and neither leader places new work on the node; a node held for a second reason stays cordoned when the operator's is cleared, and takes work again only once the last reason goes.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with the cordon, the upgrade standing in for a second reason and the daemon sets written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-2106-an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/cordon.rs",
+            "src/meat/filter.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A direct cordon write can't set or clear the upgrade's, the OS rollout's or a fault's reason; each subsystem writes its own in the entry that moves its state."
+      ],
+      "boundaries": [
+        "No upgrade orchestrator runs in the in-process cluster, so the upgrade's mark comes from its UpgradeStart entry alone; the orchestrator's own steps write theirs the same way, through UpgradeUpdate, which the state machine tests pin."
+      ]
+    },
+    {
       "id": "issue-634-readiness-withdraws-without-a-restart",
       "issue": 634,
       "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic; a rolling replacement whose port opens 20 s late is neither killed nor routed to before it's ready, then takes the traffic with no rollback.",

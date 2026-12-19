@@ -187,6 +187,7 @@ impl Drop for RootCleanup {
             remove_leaked_cgroups(&suffix);
             remove_leaked_networks(&suffix);
         }
+        remove_perimeter_unless_a_bun_runs();
         // Last, once nothing runs from the root: a rootful Bun's identity
         // tmpfs stay mounted beneath it after the process dies, and while
         // they do the root can't be removed (#780).
@@ -366,6 +367,55 @@ fn remove_leaked_networks(suffix: &str) {
             .args(["netns", "del", &namespace])
             .output();
     }
+}
+
+/// Remove the perimeter's `reliaburger_fw` tables that the test's Bun
+/// loaded, unless some Bun still runs.
+///
+/// A Bun stopped for good removes them itself, once nothing runs (#2479).
+/// These tests SIGKILL it, and a killed Bun leaves them on purpose: they
+/// guard host ports of containers that outlive it, and the next Bun takes
+/// them over. No Bun comes after the test, so they'd stay in the host's
+/// namespace until a reboot. The tables have one host-wide name, so another
+/// Bun anywhere on the host may be using them; then they stay.
+fn remove_perimeter_unless_a_bun_runs() {
+    if bun_running() {
+        return;
+    }
+    let Ok(mut nft) = std::process::Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = nft.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(reliaburger::firewall::rules::removal_ruleset().as_bytes());
+    }
+    match nft.wait_with_output() {
+        Ok(output) if !output.status.success() => eprintln!(
+            "test cleanup: cannot remove the perimeter tables: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        _ => {}
+    }
+}
+
+/// Whether any process on the host runs a `bun` executable.
+fn bun_running() -> bool {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
+        .any(|exe| {
+            exe.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "bun" || name == "bun (deleted)")
+        })
 }
 
 /// The container addresses the host routes through a veth.

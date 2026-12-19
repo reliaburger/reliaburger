@@ -507,7 +507,8 @@ async fn served_leaf(root_pem: &str, https_port: u16) -> Result<Vec<u8>, String>
             ))
             .map_err(|error| error.to_string())?;
     }
-    let config = rustls::ClientConfig::builder()
+    let config = reliaburger::tls_provider::client_config_builder()
+        .map_err(|error| error.to_string())?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));

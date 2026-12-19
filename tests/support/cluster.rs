@@ -306,14 +306,12 @@ pub struct WiredNodeOptions {
     pub seeds: Vec<SocketAddr>,
     /// Cancelling this token stops the node.
     pub shutdown: CancellationToken,
-    /// Prefix of the node's temp data directory, unique per test binary.
-    /// Ignored when `data_root` is set.
-    pub data_dir_prefix: &'static str,
     /// A directory the test owns (a fresh temporary directory per test).
     /// The node keeps its data in `data_root/name`, so no other test or
-    /// earlier run shares it. `None` uses
-    /// `$TMPDIR/{data_dir_prefix}-{name}-{gossip_port}`.
-    pub data_root: Option<PathBuf>,
+    /// earlier run shares it, and it goes when the test removes the root.
+    /// Nodes once defaulted to `$TMPDIR/<prefix>-<name>-<port>`, which
+    /// nothing removed (#3039).
+    pub data_root: PathBuf,
     pub stale_report_timeout_secs: u64,
     /// How long the leader holds a stale-but-alive node's placements.
     /// `None` uses the node default.
@@ -464,7 +462,6 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         gossip_port,
         seeds,
         shutdown,
-        data_dir_prefix,
         data_root,
         stale_report_timeout_secs,
         stale_node_grace,
@@ -486,10 +483,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     let reporting_port = gossip_port + 2;
     let api_port = gossip_port + 3;
 
-    let data_dir = match &data_root {
-        Some(root) => root.join(&name),
-        None => std::env::temp_dir().join(format!("{data_dir_prefix}-{name}-{gossip_port}")),
-    };
+    let data_dir = data_root.join(&name);
     if !keep_data_dir && let Err(error) = clear_fixture_dir(&data_dir) {
         // Starting on whatever is left would hand this node an earlier
         // run's state, and the test would fail somewhere unrelated (#721).

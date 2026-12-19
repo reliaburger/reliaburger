@@ -92,6 +92,9 @@ pub struct SchedulerNodeState {
     pub labels: BTreeMap<String, String>,
     /// Whether the node is ready to accept new workloads.
     pub ready: bool,
+    /// Whether the cordon record holds the node (#2106): it takes no new
+    /// work, but keeps what it runs.
+    pub cordoned: bool,
     /// Live enforcement capabilities reported by the node.
     pub capabilities: NodeCapabilities,
     /// How many replicas of each app this node runs (for spread).
@@ -488,6 +491,7 @@ mod tests {
             allocated: Resources::default(),
             labels: BTreeMap::new(),
             ready: true,
+            cordoned: false,
             capabilities: NodeCapabilities::container_runtime(),
             app_replicas: HashMap::new(),
             uptime_secs: 3600,

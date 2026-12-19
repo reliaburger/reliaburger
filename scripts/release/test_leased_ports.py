@@ -23,6 +23,14 @@ class LeasedPorts(unittest.TestCase):
         patch = mock.patch.dict(os.environ, TMPDIR=self.directory.name)
         patch.start()
         self.addCleanup(patch.stop)
+        # Under make's leak guard the shared directory is set; these tests
+        # lease in their own.
+        os.environ.pop("RELIABURGER_SHARED_TMPDIR", None)
+
+    def test_the_shared_temporary_directory_wins_over_a_private_tmpdir(self):
+        os.environ["RELIABURGER_SHARED_TMPDIR"] = "/shared"
+        self.assertEqual(leased_ports.lease_directory(),
+                         f"/shared/reliaburger-test-ports-{os.geteuid()}")
 
     def test_a_leased_port_is_below_every_ephemeral_range(self):
         port = leased_ports.lease_port()

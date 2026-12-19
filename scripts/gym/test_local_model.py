@@ -27,6 +27,10 @@ import solvers
 from test_gym import FIXTURES, SCENARIOS, FakeCluster
 from test_k8s import K8S, FakeK8sCluster, executable
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 WRAPPER = Path(local_model.__file__).resolve()
 CRASH_ANSWER = {"app": "web", "namespace": "default", "node": "gym-1", "fault_kind": "crash_loop",
                 "location": None, "patch": None, "summary": "v2 exits five seconds after start"}

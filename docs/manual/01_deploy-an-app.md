@@ -677,7 +677,8 @@ them: no node is ready, no ready node has the app's `required` labels, none
 runs containers for an image app, none can enforce its egress or DNS needs or
 run its host binary, every one already has the port a host app listens on
 taken (`every node that could run it already has its port taken`), or none
-has room.
+has room. When no node can take new work because every one is cordoned, the
+reason says that instead (`every node is cordoned; relish nodes says why`).
 `relish wtf` raises an `unschedulable` warning with the same reason, and the
 leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the

@@ -1283,6 +1283,24 @@ The staged install's step is the same idea in five minutes: declare `staged-fron
 
 The stand-ins were too polite, though. In the 0.4.0 gate the step failed both staged installs before declaring anything: it had found a node address on one VM only. The step reads the nodes from the cluster's `state.json` in a `while read` loop and asks each guest for its interfaces with `limactl shell`, and `limactl shell` is ssh underneath, which forwards its stdin to the guest. Inside the loop its stdin was the rest of the node list, so the first guest swallowed the other two names and the loop ended after one VM. It's the oldest trap in shell scripting, and the fake `limactl` never read its stdin, so the tests couldn't fall into it. Now the guest call gets `< /dev/null`, and the fake drains its stdin as the real one does, so the tests fail the way the gate did if anyone takes the redirect out (#3022).
 
+### Servers on the Mac: GitOps, S3 and a controller
+
+0.4.1's gate took three more rows from the soak coverage plan: Sync from Git, Parquet export to object storage, and your own controllers. Each one needs something on the other end that the soak didn't have. A GitOps sync needs a repository to pull, an export needs a bucket, and a controller needs someone to tell it what to want. They follow the same layout as the others (`features/gitops.sh`, `features/s3.sh`, `features/controller.*`, and a module each in `soak_features/`), but two of them also run a server on the Mac, which no feature had done before.
+
+A server the harness starts with `&` has the same problem as the ingress probe: if the harness dies, the server doesn't, and the next run finds a Git daemon squatting on its port. So both run under `soak_host_service.py`, a small supervisor that starts the server in its own process group and watches three things: a SIGTERM from the feature's finish hook, the harness's PID, and a deadline (the run's length plus six hours). Whichever comes first, it sends SIGTERM to the whole group, then SIGKILL ten seconds later, so a server that ignores the first signal, or forked a child that does, still goes. The tests start a shell that traps TERM and sleeps, kill the "harness", and check that nothing in the group is left. The guests reach both servers through `host.lima.internal`, Lima's name for the Mac on its `user-v2` network, and both listen on loopback ports only, chosen once and kept in the metadata so a resumed run serves the same address.
+
+The GitOps lane runs `git daemon` with one bare repository, points the cluster at `git://host.lima.internal:PORT/soak.git` with `relish gitops set`, and commits from a clone in the evidence directory. Every cycle commits the next step, an env value on `soak-git-a`; every third deletes `soak-git-b` and the next puts it back; and cycles 1, 4 and 7 commit an app with a `script` and no signature. The cluster must refuse that one (a script needs a verified signature even when `require_signed_commits` is off) while it keeps running the commit before, and the harness then reverts it. "Running the commit" means more than `last_applied_commit`: the spec of `soak-git-a` carries the step, it has a ready instance, and a deleted app is gone from the desired apps and from every node, all within 120 seconds. A failed read of the desired apps isn't a deletion, so the helper wants an answer before it believes one.
+
+The S3 lane runs the same pinned SeaweedFS that `make test-s3` uses (`scripts/test-s3.sh --fetch-weed` now just fetches it) and points node 1's log export at `s3://soak-export/logs`. Bun reads the address and keys from the standard `AWS_*` variables, so a systemd drop-in gives them to node 1's Bun and nothing else. The core soak already checks that every Parquet file leaving a node's store reaches the export directory byte for byte. Rather than write that check twice, the lane drops a marker on node 1 that takes its logs out of the core's check, lists node 1's store and the bucket in the core's own line format, and hands the lines to the same `export_findings`. Each object is read back once and hashed; after that it's `verified`. The store is listed before the bucket, so a file pruned in between is already in the bucket when we look.
+
+Then each cycle runs `relish logs-search` over the bucket from the Mac, and that's where the lane found its first bug before it ever ran in a soak. Against 0.4.0's `relish` the search fails: DataFusion says "No suitable object store found for s3://…". `logs-search` builds a session and registers the listing table, but never registers an object store for `s3://` or `gs://` URLs, so it can only read a local directory. The feature row now says so, and the lane, on probation, records the failure every cycle until the fix lands.
+
+The controller lane is the manual's "Writing a controller" made real. `soak_controller.py` is about 300 lines of standard-library Python that run as a host `script` app (so each node's allowlist gains `/bin/sh`), with a deployer token scoped to `soak-ctl`. It follows `GET /v1/events?follow=true`, wakes on anything about its namespace, checks every five seconds anyway, as the manual tells you to, and applies `soak-owned` with `owner = "soak-controller"` whenever the cluster doesn't already want the count the harness wrote. The harness writes that count to every node, since the controller could be anywhere, and waits for the cluster to run it. On cycles 0, 3 and 6 it also applies `soak-owned` itself without the owner, the way an operator re-applying an old file would, and the cluster must skip it. The controller logs every stream it opens and loses, and an `alive` line a minute; each check pulls the new lines from every node by byte offset, and the checker wants the stream open again between 30 and 120 seconds after every leader kill the harness made. The node's API certificate names the node, not `127.0.0.1`, so the controller checks it against the node's name, which the harness writes beside the token.
+
+The same dry run found two more things. The first was in the checker. To kill Bun on the controller's node, the dry run used `systemctl kill`, which signals every process in the unit's cgroup, not just Bun, and that took out the small owner process Bun keeps beside each host workload. The controller itself lives in its own cgroup, so it survived, and the restarted Bun refused to start at all: "process owner died while its workload still runs", every two seconds, until we killed the controller by hand. In each second Bun was up, the controller's stream opened, so the first draft of the check, which wanted any sign of an open stream after the kill, called it resumed. Now it wants an `alive` line that finds the stream open, and no drop at all, between 30 and 120 seconds after the kill. The second is the crash loop itself, which is a product bug: one stray workload process shouldn't keep a whole node down. The soak's own kills send SIGKILL to Bun's main process only, which leaves the owner alone, so the lane doesn't trip on it.
+
+All three lanes ran into the admission budget from the next section before they ran at all. The soak's worst node had 14 MiB of admission room left, and the first draft's requests (4 MiB for each busybox app, 32 MiB for the controller, three replicas of `soak-owned`) asked for 48. So the busybox apps now request 2 MiB, `soak-owned` alternates between two replicas and one, and `test_soak_admission_budget.py` counts all of them. The controller asks for nothing at all, and not by choice: a dry run of the hooks against a real quickstart cluster found that Bun refuses a host app that declares memory or CPU, since a host process has no cgroup to enforce them in ("workload declares cpu/memory limits but this node runs the process runtime"), so its manifest has neither. The test also learnt that an app whose spec never changes never rolls, so the controller, `soak-owned` and `soak-git-b` add no surge. The sum is now 1,434 MiB of 1,438 under the test's deliberately gloomy placement, which is why the plan wants the first fast pass to measure each node's real low point before the final.
+
 ### The third fast pass: the budget nobody added up
 
 The features' third fast tier ran on 6 December 2026, and its first ten-minute cycle took
@@ -3170,6 +3188,16 @@ every target we ship, and it deserves its own decision. So `src/tls_provider.rs`
 the only caller in the crate, with `#[allow(deprecated)]` on that one function. An attribute in `#[...]`
 annotates the item that follows it; `allow` silences one named lint there and nowhere else.
 When we move to post-quantum key exchange, that's the one line to change.
+
+rustls 0.23.49 went one step further and deprecated `ServerConfig::builder()` and
+`ClientConfig::builder()`. Both read whichever provider the process installed first, so a
+config's cryptography depended on which code happened to run earlier. The replacement,
+`builder_with_provider`, takes the provider as an argument. `src/tls_provider.rs` now has
+`server_config_builder()` and `client_config_builder()`, which hand it `ring()` and pick
+rustls' safe default protocol versions, TLS 1.2 and 1.3. That last step returns a
+`Result`, because a custom provider might support neither version, so the callers that
+build a config map the error into their own `ConfigFailed` variant. Two unit tests check
+that both builders end up on ring's cipher suites.
 
 `static` with `LazyLock` is Rust's answer to "compute this once, the first time someone
 needs it". In C you'd reach for a global and `pthread_once`; in Python, a module-level
@@ -15225,6 +15253,81 @@ completion and the parent's later report/floor results belong to the record.
 The optimised cron owner imports the production parser into a small independent
 crate so numeric wraparound is exercised in an optimised build. Its two required
 boundary cases don't replace the full imported selection.
+
+### Leave the kitchen clean
+
+In December 2026 the Studio's temporary directory held about 275,000 entries,
+some 45 GB, and none of it was in use. A few weeks of `make ci`, the cluster
+suites and the script tests had each left a little behind, and macOS never
+empties `$TMPDIR` short of a reboot (#3039).
+
+Rust's [`tempfile::TempDir`](https://docs.rs/tempfile/latest/tempfile/struct.TempDir.html)
+deletes its directory in its `Drop` implementation, so a test that holds one
+cleans up even when an assertion panics: unwinding runs the destructors of
+everything on the stack. That's RAII again, and the leaks were all the ways
+around it. `TempDir::keep()` consumes the guard and hands back a bare
+`PathBuf`, which nothing deletes; production code does that on purpose, for
+a staged transaction, and a test had copied it. The placement tests built
+their nodes' data directories from `std::env::temp_dir()` and a port number,
+cleared them before a node started and never after it stopped. One test made
+its Raft directory *be* a `TempDir`, and the recovery lock that goes beside
+the Raft directory went beside the `TempDir`, loose in `$TMPDIR`. On the
+Python side, `tempfile.mkdtemp()` is the bare path too: the gym's tests
+called it about a hundred times.
+
+Two kinds of test needed more than a `TempDir`. A restart test stops a node
+and starts it again on the same directory, so the directory has to outlive
+the node, and the helpers that start nodes don't know when a test ends. And
+a fixture that starts a task-array leader loop can't stop it: the loop keeps
+writing after the test's body returns and its `TempDir` is gone, so the
+directory comes back. But nextest runs every test in its own process, so the
+end of the process is the end of the test. `tests/support/process_scratch.rs`
+keeps one root per process in a `static`:
+
+```rust
+static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+
+extern "C" fn remove_root() {
+    if let Some(root) = ROOT.get() {
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+}
+
+pub fn process_root() -> &'static Path {
+    ROOT.get_or_init(|| {
+        let registered = unsafe { libc::atexit(remove_root) };
+        assert_eq!(registered, 0, "cannot register the scratch root's removal");
+        tempfile::Builder::new().prefix("rb-scratch-").tempdir().unwrap()
+    })
+    .path()
+}
+```
+
+Rust never runs a `static`'s destructor: a `static` lives for the whole
+program, and there is no "after the program" for its `Drop` to run in. So
+the `TempDir` alone would leak. [`OnceLock`](https://doc.rust-lang.org/std/sync/struct.OnceLock.html)
+initialises the value on first use, from whichever thread gets there first,
+and the C library's [`atexit`](https://man7.org/linux/man-pages/man3/atexit.3.html)
+registers a function to run when the process calls `exit`, which the test
+harness does after the test, passed or failed, once the async runtime and
+its tasks are gone. `extern "C" fn` gives `remove_root` C's calling
+convention, so C can call it, and the call to `atexit` is `unsafe` because
+Rust can't check a foreign function's contract; the real code carries the
+`// SAFETY:` comment that says why it holds. Only a timeout's `SIGKILL`
+skips the removal. `process_scratch_dir()` hands out fresh directories
+under that root.
+
+Fixing the hundred-odd sites once wasn't enough: the next test would leak
+again, and nobody would notice for weeks. So `make test`, `make test-doc`
+and every script suite now run under `scripts/ci/tmp_leaks.py`, which gives
+the command a fresh, private `$TMPDIR` and fails the run if anything is
+left in it, listing what. A failed check still removes the directory, so a
+leak costs a red run and nothing else. The few things that must be shared
+between runs, such as the port leases that keep two agents' suites off each
+other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
+the real one. It is the same shape as `make check-ignored`: a property every
+test should have, checked by a script, so it stays true without anyone
+remembering it.
 
 ### Break the assertion's promise deliberately
 
