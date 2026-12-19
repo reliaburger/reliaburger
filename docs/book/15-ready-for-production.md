@@ -3171,6 +3171,16 @@ the only caller in the crate, with `#[allow(deprecated)]` on that one function. 
 annotates the item that follows it; `allow` silences one named lint there and nowhere else.
 When we move to post-quantum key exchange, that's the one line to change.
 
+rustls 0.23.49 went one step further and deprecated `ServerConfig::builder()` and
+`ClientConfig::builder()`. Both read whichever provider the process installed first, so a
+config's cryptography depended on which code happened to run earlier. The replacement,
+`builder_with_provider`, takes the provider as an argument. `src/tls_provider.rs` now has
+`server_config_builder()` and `client_config_builder()`, which hand it `ring()` and pick
+rustls' safe default protocol versions, TLS 1.2 and 1.3. That last step returns a
+`Result`, because a custom provider might support neither version, so the callers that
+build a config map the error into their own `ConfigFailed` variant. Two unit tests check
+that both builders end up on ring's cipher suites.
+
 `static` with `LazyLock` is Rust's answer to "compute this once, the first time someone
 needs it". In C you'd reach for a global and `pthread_once`; in Python, a module-level
 value. `LazyLock` runs the closure on first access, from whichever thread gets there
@@ -15225,6 +15235,81 @@ completion and the parent's later report/floor results belong to the record.
 The optimised cron owner imports the production parser into a small independent
 crate so numeric wraparound is exercised in an optimised build. Its two required
 boundary cases don't replace the full imported selection.
+
+### Leave the kitchen clean
+
+In December 2026 the Studio's temporary directory held about 275,000 entries,
+some 45 GB, and none of it was in use. A few weeks of `make ci`, the cluster
+suites and the script tests had each left a little behind, and macOS never
+empties `$TMPDIR` short of a reboot (#3039).
+
+Rust's [`tempfile::TempDir`](https://docs.rs/tempfile/latest/tempfile/struct.TempDir.html)
+deletes its directory in its `Drop` implementation, so a test that holds one
+cleans up even when an assertion panics: unwinding runs the destructors of
+everything on the stack. That's RAII again, and the leaks were all the ways
+around it. `TempDir::keep()` consumes the guard and hands back a bare
+`PathBuf`, which nothing deletes; production code does that on purpose, for
+a staged transaction, and a test had copied it. The placement tests built
+their nodes' data directories from `std::env::temp_dir()` and a port number,
+cleared them before a node started and never after it stopped. One test made
+its Raft directory *be* a `TempDir`, and the recovery lock that goes beside
+the Raft directory went beside the `TempDir`, loose in `$TMPDIR`. On the
+Python side, `tempfile.mkdtemp()` is the bare path too: the gym's tests
+called it about a hundred times.
+
+Two kinds of test needed more than a `TempDir`. A restart test stops a node
+and starts it again on the same directory, so the directory has to outlive
+the node, and the helpers that start nodes don't know when a test ends. And
+a fixture that starts a task-array leader loop can't stop it: the loop keeps
+writing after the test's body returns and its `TempDir` is gone, so the
+directory comes back. But nextest runs every test in its own process, so the
+end of the process is the end of the test. `tests/support/process_scratch.rs`
+keeps one root per process in a `static`:
+
+```rust
+static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+
+extern "C" fn remove_root() {
+    if let Some(root) = ROOT.get() {
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+}
+
+pub fn process_root() -> &'static Path {
+    ROOT.get_or_init(|| {
+        let registered = unsafe { libc::atexit(remove_root) };
+        assert_eq!(registered, 0, "cannot register the scratch root's removal");
+        tempfile::Builder::new().prefix("rb-scratch-").tempdir().unwrap()
+    })
+    .path()
+}
+```
+
+Rust never runs a `static`'s destructor: a `static` lives for the whole
+program, and there is no "after the program" for its `Drop` to run in. So
+the `TempDir` alone would leak. [`OnceLock`](https://doc.rust-lang.org/std/sync/struct.OnceLock.html)
+initialises the value on first use, from whichever thread gets there first,
+and the C library's [`atexit`](https://man7.org/linux/man-pages/man3/atexit.3.html)
+registers a function to run when the process calls `exit`, which the test
+harness does after the test, passed or failed, once the async runtime and
+its tasks are gone. `extern "C" fn` gives `remove_root` C's calling
+convention, so C can call it, and the call to `atexit` is `unsafe` because
+Rust can't check a foreign function's contract; the real code carries the
+`// SAFETY:` comment that says why it holds. Only a timeout's `SIGKILL`
+skips the removal. `process_scratch_dir()` hands out fresh directories
+under that root.
+
+Fixing the hundred-odd sites once wasn't enough: the next test would leak
+again, and nobody would notice for weeks. So `make test`, `make test-doc`
+and every script suite now run under `scripts/ci/tmp_leaks.py`, which gives
+the command a fresh, private `$TMPDIR` and fails the run if anything is
+left in it, listing what. A failed check still removes the directory, so a
+leak costs a red run and nothing else. The few things that must be shared
+between runs, such as the port leases that keep two agents' suites off each
+other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
+the real one. It is the same shape as `make check-ignored`: a property every
+test should have, checked by a script, so it stays true without anyone
+remembering it.
 
 ### Break the assertion's promise deliberately
 

@@ -21,6 +21,10 @@ import shim
 import solvers
 from test_gym import FIXTURES, SCENARIOS, FakeCluster, fake_relish
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 WRAPPER = Path(claude_code.__file__).resolve()
 CRASH_ANSWER = {"app": "web", "namespace": "default", "node": "gym-1", "fault_kind": "crash_loop",
                 "location": None, "patch": None, "summary": "v2 exits five seconds after start"}

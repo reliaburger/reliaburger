@@ -47,7 +47,9 @@ def fake_relish(directory: Path, knows_root_backup: bool) -> Path:
 
 class InitTests(unittest.TestCase):
     def setUp(self):
-        self.work = Path(tempfile.mkdtemp(prefix="relish-init-test-"))
+        work = tempfile.TemporaryDirectory(prefix="relish-init-test-")
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
 
     def calls(self):
         return (self.work / "calls").read_text().splitlines()
