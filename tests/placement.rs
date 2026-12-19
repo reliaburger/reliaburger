@@ -5551,7 +5551,14 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
 async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rs", cluster_ports.base, &shutdown).await;
+    // A port of its own, not 8080: see [`slow_web`].
+    let cluster = start_spread_cluster_running(
+        "rs",
+        cluster_ports.base,
+        &shutdown,
+        &SPREAD_WEB.replace("8080", "18097"),
+    )
+    .await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -5562,7 +5569,7 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
         r#"
         [app.web]
         script = "while true; do echo tock from $$; sleep 0.3; done"
-        port = 8080
+        port = 18097
         replicas = 3
 
         [[app.web.init]]
@@ -6053,7 +6060,14 @@ async fn a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_plac
 async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rf", cluster_ports.base, &shutdown).await;
+    // A port of its own, not 8080: see [`slow_web`].
+    let cluster = start_spread_cluster_running(
+        "rf",
+        cluster_ports.base,
+        &shutdown,
+        &SPREAD_WEB.replace("8080", "18098"),
+    )
+    .await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -6062,7 +6076,7 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
         r#"
         [app.web]
         script = "exec sleep 600"
-        port = 8080
+        port = 18098
         replicas = 3
 
         [app.web.health]
@@ -6128,7 +6142,7 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     // Re-applying the same spec, as a GitOps re-sync would, keeps the mark.
     let same = reliaburger::config::Config::parse(
         "[app.web]\nscript = \"exec sleep 600\"\n\
-         port = 8080\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
+         port = 18098\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
          [app.web.deploy]\nhealth_timeout = \"5s\"\n",
     )
     .unwrap();
@@ -6190,7 +6204,7 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
         r#"
         [app.web]
         script = "while true; do echo fixed from $$; sleep 0.3; done"
-        port = 8080
+        port = 18098
         replicas = 3
     "#,
     )
