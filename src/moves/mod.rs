@@ -105,7 +105,8 @@ pub fn council_generation(state: &crate::council::types::DesiredState) -> String
     let root = state
         .security_state
         .certificate_authorities
-        .first()
+        .iter()
+        .find(|ca| ca.role == crate::sesame::types::CaRole::Root)
         .map(|ca| hex::encode(&sha2::Sha256::digest(&ca.certificate_der)[..8]))
         .unwrap_or_else(|| "no-ca".to_string());
     format!("{root}:{}", state.recovery_epoch)

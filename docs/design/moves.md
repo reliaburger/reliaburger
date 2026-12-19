@@ -176,13 +176,30 @@ replica counts as running unless the runtime says it has stopped (a stopping
 instance counts, so does a failed one whose exit isn't confirmed, and so does
 one whose id names no ordinal).
 
+### What "at most one" assumes
+
+The leader treats a node as down only once gossip has called it Dead (or it
+has left) and that has held for `DOWN_AFTER` (30 s) in the leader's own view:
+a Suspect node is up, and a blip or a new leader's unsettled view doesn't
+cancel or release anything. After activation, a release puts the replica
+back to ordinary scheduling at the epoch it has, and the old target never
+gave it up, so no fence stops it. "At most one node runs the replica" is
+therefore proven under the same assumption ordinary failover makes: a node
+gossip declares dead isn't still running. For a volume app the question
+doesn't arise yet: the scheduler keeps it on the node that holds its data
+while that node is out of the cluster, released move or not
+(`a_volume_app_whose_move_was_released_still_waits_for_its_home`). A
+node-side lease ("stop what you run when you've lost the leader for longer
+than T") would close the gap; it's not built.
+
 ## The report endpoint
 
 `POST /v1/moves/report` takes a node's reports only about a move that holds a
 replica, and only from the node the report's kind belongs to: `Fenced` from
 the source, the rest from the target. Anything else is refused, not stored.
-The leader keeps at most `MAX_REPORTS` and drops those about moves that have
-ended, every round. Over TLS a report must name the node whose certificate
+A report that doesn't fit is dropped on its own; the batch's other reports
+count. The leader keeps at most `MAX_REPORTS` and drops those about moves
+that have ended, every round. Over TLS a report must name the node whose certificate
 sent it. A cluster with no credentials at all can't tell who sent a report,
 so it has no move safety against a hostile peer that can reach its API.
 

@@ -539,8 +539,10 @@ progress. After activation:
   `recovery-required`. The target keeps the replica and keeps trying it, and
   no other node gets it. `relish move resolve ID` (admin) ends the move and
   hands the replica back to ordinary scheduling;
-- if the target goes down or is retired, the leader resolves the move itself,
-  and the replica is re-placed as it would be without a move.
+- if the target is retired, or gossip has called it dead for thirty seconds,
+  the leader resolves the move itself, and the replica is re-placed as it
+  would be without a move (a volume app waits for the node that holds its
+  data, as it always does).
 
 The council refuses a move, and says why, for an app with a managed volume
 (carrying volumes comes in a later 0.4.1 step), one that reads a host path,

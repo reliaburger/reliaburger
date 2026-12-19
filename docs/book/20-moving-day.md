@@ -775,6 +775,18 @@ move holds. Its last check became a liveness check: once the faults stop, the
 replica must end up running on exactly one live node. With the release taken
 out, it fails ("placed on n0 (dead: true) but running on []").
 
+A second round of review asked what "at most one" now rests on, and the
+honest answer is the same thing ordinary failover rests on: gossip only
+calling a node dead when it is. A released replica goes back to the
+scheduler at the epoch it has, and the old target, which never gave it up,
+has no fence to stop it. So the leader is slow to believe in death: a Suspect
+node counts as up, and a Dead verdict has to hold for thirty seconds in the
+leader's own view before it cancels or releases anything, which rides out a
+blip and a new leader whose picture of the members hasn't settled. And a
+volume app never runs into the question: the scheduler keeps it on the node
+that holds its data while that node is away, released move or not, and a
+test pins that.
+
 Two smaller fixes are worth a sentence each. The deadlines used to compare
 the leader's clock with a timestamp another leader had written into the
 record, so a new leader whose clock ran ahead could cancel a healthy move the
