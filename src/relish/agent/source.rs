@@ -14,6 +14,7 @@
 mod extract;
 mod grep;
 mod nodes;
+mod production;
 mod show;
 mod tree;
 
@@ -30,6 +31,7 @@ pub(crate) use extract::extract;
 pub use extract::{ExtractData, GitRecord, STAMP_FILE};
 pub use grep::{GrepArgs, GrepData, GrepMatch};
 pub use nodes::{ClusterSource, NodeSource};
+pub use production::production_lines;
 pub use show::{EnclosingItem, ItemKind, MAX_SHOW_LINES, ShowData, ShownLine, enclosing_items};
 pub use tree::{EntryKind, TreeData, TreeEntry};
 

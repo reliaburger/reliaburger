@@ -18,7 +18,7 @@
 /// - **Root mode**: nftables DNAT rules (kernel-level, zero overhead).
 /// - **Rootless mode**: Rust TCP proxy via tokio (userspace forwarding).
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
@@ -242,8 +242,14 @@ pub async fn setup_container_network(
     container_index: u16,
     rootless: bool,
 ) -> Result<ContainerNetwork, NetnsError> {
+    let batch_directory =
+        private_temporary_directory().map_err(|error| NetnsError::SetupFailed {
+            instance: instance_id.0.clone(),
+            reason: format!("cannot make a directory for ip batch files: {error}"),
+        })?;
     setup_container_network_with_commands(
         &DirectCommandExecutor,
+        batch_directory.path(),
         instance_id,
         node_index,
         container_index,
@@ -255,6 +261,7 @@ pub async fn setup_container_network(
 /// Prepare networking through the caller's exclusively owned command executor.
 pub async fn setup_container_network_with_commands(
     executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
     instance_id: &InstanceId,
     node_index: u16,
     container_index: u16,
@@ -265,60 +272,74 @@ pub async fn setup_container_network_with_commands(
     let c_ip = container_ip(node_index, container_index);
     let gw_ip = gateway_ip(node_index);
     let h_veth = host_veth_name(instance_id);
-    // Use a unique container-side veth name. We use the last 13 chars
-    // of a hash to avoid truncation collisions with the host-side name.
-    let c_hash = {
-        let h: u32 = instance_id
-            .0
-            .bytes()
-            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-        format!("c-{h:08x}")
-    };
-    let c_veth_tmp = format!("vt{c_hash}");
-    // vt + c- + 8 hex = 12 chars, well under the 15-char limit
-    let ns_name = format!("rb-{}", instance_id.0);
-
-    // 1. Create the network namespace
-    run_cmd(
-        executor,
-        "ip",
-        &["netns", "add", &ns_name],
-        instance_id,
-        "create network namespace",
-    )
-    .await?;
-
-    // 2. Create the veth pair (using a temporary name for the container side)
-    run_cmd(
-        executor,
-        "ip",
-        &[
-            "link",
-            "add",
-            &h_veth,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            &c_veth_tmp,
-        ],
-        instance_id,
-        "create veth pair",
-    )
-    .await?;
-
-    // 3. Move the container-side veth into the namespace
-    run_cmd(
-        executor,
-        "ip",
-        &["link", "set", &c_veth_tmp, "netns", &ns_name],
-        instance_id,
-        "move veth to namespace",
-    )
-    .await?;
-
-    // 3b. Rename to eth0 inside the namespace
     let c_veth = "eth0".to_string();
+    let ns_name = format!("rb-{}", instance_id.0);
+    let failed = |reason: String| NetnsError::SetupFailed {
+        instance: instance_id.0.clone(),
+        reason,
+    };
+
+    // Each command here runs under its own durable owner, which costs a
+    // fresh exec and a dozen fsyncs, so the steps go in as few commands as
+    // keep them correct (#2621). `ip -batch` runs its lines in order and
+    // stops at the first that fails, so a batch cut short leaves a prefix
+    // of its lines applied: the same resources, by the same names, that a
+    // prefix of one command per line left. Teardown deletes the veth and
+    // the namespace by name whatever ran, and the rest goes with them.
+    //
+    // The host side: the namespace, the veth pair with its container end
+    // made inside the namespace as `eth0`, and the host end's address,
+    // link and route. Each veth owns one address. A shared /23 connected
+    // route would send traffic for every container through whichever veth
+    // the host picks first.
+    let gw_cidr = format!("{gw_ip}/32");
+    let c_cidr = format!("{c_ip}/32");
+    let gw_str = gw_ip.to_string();
+    run_ip_batch(
+        executor,
+        batch_directory,
+        &[],
+        &[
+            vec!["netns", "add", &ns_name],
+            vec![
+                "link", "add", &h_veth, "type", "veth", "peer", "name", &c_veth, "netns", &ns_name,
+            ],
+            vec!["address", "add", &gw_cidr, "dev", &h_veth],
+            vec!["link", "set", &h_veth, "up"],
+            vec!["route", "add", &c_cidr, "dev", &h_veth, "src", &gw_str],
+        ],
+        "create the network namespace and its veth pair",
+    )
+    .await
+    .map_err(failed)?;
+
+    // The container side, run inside the namespace: its address, its links
+    // and its routes. Peers are behind other veth pairs, not on this link,
+    // so the gateway is reached directly and every other destination goes
+    // through the host.
+    run_ip_batch(
+        executor,
+        batch_directory,
+        &["-n", &ns_name],
+        &[
+            vec!["address", "add", &c_cidr, "dev", &c_veth],
+            vec!["link", "set", &c_veth, "up"],
+            vec!["link", "set", "lo", "up"],
+            vec!["route", "add", &gw_cidr, "dev", &c_veth],
+            vec!["route", "add", "default", "via", &gw_str],
+        ],
+        "address and route the container's veth",
+    )
+    .await
+    .map_err(failed)?;
+
+    // The namespace belongs to the node's user namespace, not the
+    // container's, so container root has no CAP_NET_BIND_SERVICE here.
+    // Let any container user bind any port and open ICMP echo sockets, as
+    // Docker does: the namespace holds only this container, so there's no
+    // one to impersonate on port 80. Both values go in one `sysctl -w`:
+    // a failure fails the setup either way, and the values live and die
+    // with the namespace.
     run_cmd(
         executor,
         "ip",
@@ -326,137 +347,13 @@ pub async fn setup_container_network_with_commands(
             "netns",
             "exec",
             &ns_name,
-            "ip",
-            "link",
-            "set",
-            &c_veth_tmp,
-            "name",
-            &c_veth,
+            "sysctl",
+            "-w",
+            "net.ipv4.ip_unprivileged_port_start=0",
+            "net.ipv4.ping_group_range=0 2147483647",
         ],
         instance_id,
-        "rename veth to eth0 in namespace",
-    )
-    .await?;
-
-    // 4. Assign IP to host-side veth
-    let gw_cidr = format!("{gw_ip}/32");
-    run_cmd(
-        executor,
-        "ip",
-        &["addr", "add", &gw_cidr, "dev", &h_veth],
-        instance_id,
-        "assign IP to host veth",
-    )
-    .await?;
-
-    // 5. Bring up host-side veth
-    run_cmd(
-        executor,
-        "ip",
-        &["link", "set", &h_veth, "up"],
-        instance_id,
-        "bring up host veth",
-    )
-    .await?;
-
-    // Each veth owns one address. A shared /23 connected route would send
-    // traffic for every container through whichever veth the host picks first.
-    let container_route = format!("{c_ip}/32");
-    let gateway = gw_ip.to_string();
-    run_cmd(
-        executor,
-        "ip",
-        &[
-            "route",
-            "add",
-            &container_route,
-            "dev",
-            &h_veth,
-            "src",
-            &gateway,
-        ],
-        instance_id,
-        "route container address to its own veth",
-    )
-    .await?;
-
-    // 6. Assign IP to container-side veth (inside namespace)
-    let c_cidr = format!("{c_ip}/32");
-    run_cmd(
-        executor,
-        "ip",
-        &[
-            "netns", "exec", &ns_name, "ip", "addr", "add", &c_cidr, "dev", &c_veth,
-        ],
-        instance_id,
-        "assign IP to container veth",
-    )
-    .await?;
-
-    // 7. Bring up container-side veth
-    run_cmd(
-        executor,
-        "ip",
-        &[
-            "netns", "exec", &ns_name, "ip", "link", "set", &c_veth, "up",
-        ],
-        instance_id,
-        "bring up container veth",
-    )
-    .await?;
-
-    // 8. Bring up loopback inside namespace
-    run_cmd(
-        executor,
-        "ip",
-        &["netns", "exec", &ns_name, "ip", "link", "set", "lo", "up"],
-        instance_id,
-        "bring up loopback in namespace",
-    )
-    .await?;
-
-    // The namespace belongs to the node's user namespace, not the
-    // container's, so container root has no CAP_NET_BIND_SERVICE here.
-    // Let any container user bind any port and open ICMP echo sockets, as
-    // Docker does: the namespace holds only this container, so there's no
-    // one to impersonate on port 80.
-    for sysctl in [
-        "net.ipv4.ip_unprivileged_port_start=0",
-        "net.ipv4.ping_group_range=0 2147483647",
-    ] {
-        run_cmd(
-            executor,
-            "ip",
-            &["netns", "exec", &ns_name, "sysctl", "-w", sysctl],
-            instance_id,
-            "open low ports to the container user",
-        )
-        .await?;
-    }
-
-    // Peers are behind other veth pairs, not on this link. Reach the gateway
-    // directly and send every other destination through the host.
-    run_cmd(
-        executor,
-        "ip",
-        &[
-            "netns", "exec", &ns_name, "ip", "route", "add", &gw_cidr, "dev", &c_veth,
-        ],
-        instance_id,
-        "route gateway through container veth",
-    )
-    .await?;
-
-    // 9. Set default route inside namespace
-    let gw_str = gw_ip.to_string();
-    run_cmd(
-        executor,
-        "ip",
-        &[
-            "netns", "exec", &ns_name, "ip", "route", "add", "default", "via", &gw_str,
-        ],
-        instance_id,
-        "set default route in namespace",
+        "open low ports to the container user",
     )
     .await?;
 
@@ -654,18 +551,7 @@ pub async fn add_port_mapping_with_commands(
             container_port,
         })
     } else {
-        // Root: one element in the DNAT map, O(1) at any scale. Network setup
-        // already made the table; ensuring it again costs little and covers a
-        // host firewall reload that flushed the ruleset since.
-        ensure_nft_table(executor)
-            .await
-            .map_err(|e| NetnsError::PortMappingFailed {
-                instance: "nft-setup".to_string(),
-                host_port,
-                container_port,
-                reason: e,
-            })?;
-
+        // Root: one element in the DNAT map, O(1) at any scale.
         let entry = portmap::PortMapEntry {
             host_port,
             container_ip: network.container_ip,
@@ -684,7 +570,13 @@ pub async fn add_port_mapping_with_commands(
                 reason: format!("cannot confirm previous deletion retired: {error}"),
             }
         })?;
-        run_nft(executor, &portmap::element_add(&entry))
+        // Network setup already made the table; making it current again in
+        // the same transaction as the element costs no extra command and
+        // covers a host firewall reload that flushed the ruleset since.
+        let mut publication = nft_table_transaction();
+        publication.push(";".into());
+        publication.push(portmap::element_add(&entry).join(" "));
+        run_nft(executor, &publication)
             .await
             .map_err(|reason| NetnsError::PortMappingFailed {
                 instance: "nft-map".to_string(),
@@ -712,7 +604,7 @@ pub async fn retire_address_forwarding_with_commands(
         address: Ipv4Addr,
     ) -> Result<Vec<u16>, String> {
         let output = executor
-            .output("nft", &["-j", "list", "ruleset"])
+            .query("nft", &["-j", "list", "ruleset"])
             .await
             .map_err(|error| format!("cannot inspect address forwarding: {error}"))?;
         if output.exit_code != Some(0) {
@@ -734,12 +626,23 @@ pub async fn retire_address_forwarding_with_commands(
 
 /// Remove a network namespace, veth pair, and clean up.
 pub async fn teardown_container_network(network: &ContainerNetwork) -> Result<(), NetnsError> {
-    teardown_container_network_with_commands(&DirectCommandExecutor, network).await
+    let batch_directory =
+        private_temporary_directory().map_err(|error| NetnsError::TeardownFailed {
+            instance: network.host_veth.clone(),
+            reason: format!("cannot make a directory for ip batch files: {error}"),
+        })?;
+    teardown_container_network_with_commands(
+        &DirectCommandExecutor,
+        batch_directory.path(),
+        network,
+    )
+    .await
 }
 
 /// Remove networking through a sealed executor and verify kernel resource absence.
 pub async fn teardown_container_network_with_commands(
     executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
     network: &ContainerNetwork,
 ) -> Result<(), NetnsError> {
     let ns_name = network
@@ -748,38 +651,73 @@ pub async fn teardown_container_network_with_commands(
         .and_then(|n| n.to_str())
         .unwrap_or("unknown");
 
-    // A completed non-zero deletion can mean the resource was already absent.
-    // An execution error can still leave a delayed deletion able to hit reuse.
-    for arguments in [
-        vec!["link", "del", network.host_veth.as_str()],
-        vec!["netns", "del", ns_name],
-    ] {
-        executor
-            .output("ip", &arguments)
-            .await
-            .map_err(|error| NetnsError::TeardownFailed {
+    // Setup's mirror, in one command (#2621): the veth (its peer, address
+    // and routes go with it) and then the namespace (with everything in it).
+    // `-force` runs the second line when the first fails, and a completed
+    // non-zero deletion can mean the resource was already absent, so only
+    // the checks below decide. An execution error can still leave a delayed
+    // deletion able to hit reuse.
+    run_ip_batch_output(
+        executor,
+        batch_directory,
+        &["-force"],
+        &[
+            vec!["link", "del", network.host_veth.as_str()],
+            vec!["netns", "del", ns_name],
+        ],
+    )
+    .await
+    .map_err(|error| NetnsError::TeardownFailed {
+        instance: ns_name.into(),
+        reason: format!("cannot confirm deletion command retirement: {error}"),
+    })?;
+    let path = &network.namespace_path;
+    match tokio::fs::try_exists(path).await {
+        Ok(false) => {}
+        result => {
+            return Err(NetnsError::TeardownFailed {
                 instance: ns_name.into(),
-                reason: format!("cannot confirm deletion command retirement: {error}"),
-            })?;
-    }
-    for path in [
-        network.namespace_path.clone(),
-        PathBuf::from("/sys/class/net").join(&network.host_veth),
-    ] {
-        match tokio::fs::try_exists(&path).await {
-            Ok(false) => {}
-            result => {
-                return Err(NetnsError::TeardownFailed {
-                    instance: ns_name.into(),
-                    reason: format!(
-                        "cannot confirm resource removal at {}: {result:?}",
-                        path.display()
-                    ),
-                });
-            }
+                reason: format!(
+                    "cannot confirm resource removal at {}: {result:?}",
+                    path.display()
+                ),
+            });
         }
     }
-    Ok(())
+    confirm_link_absent(executor, &network.host_veth)
+        .await
+        .map_err(|reason| NetnsError::TeardownFailed {
+            instance: ns_name.into(),
+            reason,
+        })
+}
+
+/// Confirm that no link named `name` exists in the caller's network
+/// namespace, by asking `ip`.
+///
+/// Not `/sys/class/net`: sysfs lists the links of the namespace that
+/// mounted it, not the caller's, so under `unshare --net` (as the OCI
+/// interruption gate runs Bun) a link that survived looked gone. `ip link
+/// show` answers for the caller's namespace. Only its "does not exist"
+/// proves the link gone; a link it shows, or any other failure, is an error.
+async fn confirm_link_absent(
+    executor: &impl RuntimeCommandExecutor,
+    name: &str,
+) -> Result<(), String> {
+    let output = executor
+        .query("ip", &["link", "show", "dev", name])
+        .await
+        .map_err(|error| format!("cannot confirm that {name} is gone: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.exit_code {
+        Some(0) => Err(format!("{name} is still present after its deletion")),
+        Some(_) if stderr.contains("does not exist") => Ok(()),
+        _ => Err(format!(
+            "cannot confirm that {name} is gone: ip link show exited {:?}: {}",
+            output.exit_code,
+            stderr.trim()
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -851,92 +789,59 @@ async fn allow_container_forwarding() -> Result<(), String> {
 // nftables helpers
 // ---------------------------------------------------------------------------
 
-/// Ensure the reliaburger nftables table and prerouting chain exist.
-async fn ensure_nft_table(executor: &impl RuntimeCommandExecutor) -> Result<(), String> {
-    // Create table (idempotent — nft doesn't error if it exists)
-    run_cmd_raw_with(
-        executor,
-        "nft",
-        &["add", "table", "ip", "reliaburger"],
-        "create nft table",
-    )
-    .await?;
-
-    // Create prerouting chain
-    run_cmd_raw_with(
-        executor,
-        "nft",
-        &[
-            "add",
-            "chain",
-            "ip",
-            "reliaburger",
-            "prerouting",
-            "{ type nat hook prerouting priority -100 ; }",
-        ],
-        "create nft prerouting chain",
-    )
-    .await?;
-
-    // Create postrouting chain for masquerade
-    run_cmd_raw_with(
-        executor,
-        "nft",
-        &[
-            "add",
-            "chain",
-            "ip",
-            "reliaburger",
-            "postrouting",
-            "{ type nat hook postrouting priority 100 ; }",
-        ],
-        "create nft postrouting chain",
-    )
-    .await?;
-
-    // Masquerade outgoing traffic from container subnets. `add rule`
-    // is not idempotent (it appends duplicates), so probe first.
-    let postrouting = list_chain(executor, "postrouting").await?;
-    if !postrouting.contains("masquerade") {
-        run_cmd_raw_with(
-            executor,
-            "nft",
-            &[
-                "add",
-                "rule",
-                "ip",
-                "reliaburger",
-                "postrouting",
-                "ip",
-                "saddr",
-                "10.0.0.0/8",
-                "masquerade",
-            ],
-            "add masquerade rule",
-        )
-        .await?;
-    }
-
-    // The named port map (`add map` is idempotent, like table/chain).
-    run_nft(executor, &portmap::portmap_definition()).await?;
-
-    // The single lookup rule that consults the map. `add rule` appends, so
-    // probe first. A chain holding an older version of the rule (the kernel
-    // keeps it across a Bun upgrade) is emptied and rewritten, in one nft
-    // transaction.
-    let prerouting = list_chain(executor, "prerouting").await?;
-    if !portmap::prerouting_is_current(&prerouting) {
-        run_nft(executor, &portmap::replace_map_rule()).await?;
-    }
-
-    Ok(())
+/// The nft argv that makes the `reliaburger` table current: the table, its
+/// two NAT chains, the port map, the masquerade and the map rule, as one
+/// transaction.
+///
+/// Each chain is flushed and rewritten, so the transaction is idempotent
+/// without reading the chains first, and a chain holding an older version
+/// of a rule (the kernel keeps it across a Bun upgrade) or a duplicate
+/// ends with exactly one current rule. Both chains hold nothing else, and
+/// the published ports live in the map's elements, which a flush leaves
+/// alone. nft joins its argv with spaces and reads `;` as the end of a
+/// command, so each command can be one argv element.
+fn nft_table_transaction() -> Vec<String> {
+    let commands = [
+        "add table ip reliaburger".to_string(),
+        "add chain ip reliaburger prerouting { type nat hook prerouting priority -100 ; }".into(),
+        "add chain ip reliaburger postrouting { type nat hook postrouting priority 100 ; }".into(),
+        // Masquerade outgoing traffic from container subnets.
+        "flush chain ip reliaburger postrouting".into(),
+        "add rule ip reliaburger postrouting ip saddr 10.0.0.0/8 masquerade".into(),
+        portmap::portmap_definition().join(" "),
+        portmap::replace_map_rule().join(" "),
+    ];
+    one_transaction(commands)
 }
 
-/// List a chain with rule handles (`nft -a list chain`). Used to guard
-/// one-shot rules.
+/// Join nft commands into one argv, so nft applies them as one transaction.
+fn one_transaction(commands: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut argv = Vec::new();
+    for command in commands {
+        if !argv.is_empty() {
+            argv.push(";".to_string());
+        }
+        argv.push(command);
+    }
+    argv
+}
+
+/// Ensure the reliaburger nftables table, its chains, the port map and its
+/// two rules exist, in one nft transaction (#2621).
+///
+/// nft applies all the commands of one invocation or none of them, so a
+/// crash or a failure leaves the table as it was before, never half made.
+/// It changes no state any instance owns: the table is node-wide and never
+/// removed, so there's nothing for a teardown to undo.
+async fn ensure_nft_table(executor: &impl RuntimeCommandExecutor) -> Result<(), String> {
+    run_nft(executor, &nft_table_transaction()).await
+}
+
+/// List a chain with rule handles (`nft -a list chain`).
+#[cfg(test)]
 async fn list_chain(executor: &impl RuntimeCommandExecutor, chain: &str) -> Result<String, String> {
     let output = executor
-        .output("nft", &["-a", "list", "chain", "ip", "reliaburger", chain])
+        .query("nft", &["-a", "list", "chain", "ip", "reliaburger", chain])
         .await
         .map_err(|e| format!("failed to list chain {chain}: {e}"))?;
 
@@ -1048,6 +953,148 @@ async fn run_cmd_raw_with(
 async fn run_nft(executor: &impl RuntimeCommandExecutor, args: &[String]) -> Result<(), String> {
     let arguments: Vec<&str> = args.iter().map(String::as_str).collect();
     run_cmd_raw_with(executor, "nft", &arguments, "nft operation").await
+}
+
+/// Run `ip [options] -batch FILE` with `lines` as the file, through one
+/// command of `executor`, and fail unless every line succeeded.
+///
+/// A batch runs its lines in order and stops at the first that fails, so a
+/// failure or a crash leaves a prefix of the lines applied.
+async fn run_ip_batch(
+    executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
+    options: &[&str],
+    lines: &[Vec<&str>],
+    description: &str,
+) -> Result<(), String> {
+    let output = run_ip_batch_output(executor, batch_directory, options, lines)
+        .await
+        .map_err(|error| format!("{description}: failed to execute ip: {error}"))?;
+    if output.exit_code != Some(0) {
+        return Err(format!(
+            "{description}: ip failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Run `ip [options] -batch FILE` and return what it did, whatever its exit.
+///
+/// The file is private to this call: a fresh temporary file in
+/// `batch_directory`, made with `O_EXCL` and mode 0600, so no other user can
+/// swap what root runs. The directory is the node's own, made 0700 here
+/// when missing and refused when other users can open it. The file lives
+/// until the command has retired and is never fsynced, so it costs no
+/// durable write. A command never runs again after a crash (recovery
+/// retires or cancels it), so the file needn't outlive this call either.
+/// A killed Bun can't unlink it, so Bun clears the directory at startup
+/// ([`remove_ip_batch_leftovers`]).
+async fn run_ip_batch_output(
+    executor: &impl RuntimeCommandExecutor,
+    batch_directory: &Path,
+    options: &[&str],
+    lines: &[Vec<&str>],
+) -> std::io::Result<super::command::CommandOutput> {
+    let text = ip_batch_text(lines)?;
+    let directory = batch_directory.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::TempPath> {
+        use std::io::Write;
+        private_batch_directory(&directory)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("rb-ip-batch-")
+            .tempfile_in(&directory)?;
+        file.write_all(text.as_bytes())?;
+        Ok(file.into_temp_path())
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let path = file
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("the ip batch file's path is not UTF-8"))?
+        .to_string();
+    let mut arguments = options.to_vec();
+    arguments.extend(["-batch", path.as_str()]);
+    let output = executor.output("ip", &arguments).await;
+    // Unlinking is a blocking call; a cancelled caller drops the file instead.
+    tokio::task::spawn_blocking(move || file.close())
+        .await
+        .map_err(std::io::Error::other)??;
+    output
+}
+
+/// A fresh temporary directory only its owner can open, for callers
+/// without a node directory. `tempfile` makes one with the process's umask
+/// otherwise, often 0775.
+fn private_temporary_directory() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+/// Make `directory` if it's missing, readable by its owner only, and
+/// refuse one that isn't a directory this process's user owns alone.
+fn private_batch_directory(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(directory)?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err(std::io::Error::other(format!(
+            "{} is not private to this node's user; refusing to write an ip batch there",
+            directory.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Delete `directory`, the node's `ip -batch` files, with whatever a killed
+/// Bun left in it (#2621). A missing directory is fine.
+///
+/// Only for Bun's startup, before recovery and any network setup: a live
+/// command's file must outlive its command.
+pub fn remove_ip_batch_leftovers(directory: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The text of an `ip -batch` file, one command per line.
+///
+/// `ip` splits a line at whitespace, reads quotes and backslashes, and
+/// treats `#` as a comment, so a word holding any of them would change the
+/// command. Instance names and addresses never do; one that did is refused
+/// rather than run as something else.
+fn ip_batch_text(lines: &[Vec<&str>]) -> std::io::Result<String> {
+    let mut text = String::new();
+    for line in lines {
+        for (position, word) in line.iter().enumerate() {
+            if word.is_empty()
+                || word
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '#'))
+            {
+                return Err(std::io::Error::other(format!(
+                    "{word:?} can't be a word of an ip batch line"
+                )));
+            }
+            if position > 0 {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
+        text.push('\n');
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -1238,77 +1285,24 @@ mod tests {
         assert_ne!(host_veth_name(&first), host_veth_name(&second));
     }
 
-    /// Answers every command with success, listing `prerouting` as the given
-    /// text, and records the nft argv it saw.
-    struct ScriptedNft {
-        prerouting: &'static str,
-        calls: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl RuntimeCommandExecutor for ScriptedNft {
-        async fn output(
-            &self,
-            _program: &str,
-            arguments: &[&str],
-        ) -> std::io::Result<crate::grill::command::CommandOutput> {
-            // A short, non-async critical section: the lock is never held
-            // across an await.
-            self.calls.lock().unwrap().push(arguments.join(" "));
-            let stdout = if arguments.ends_with(&["prerouting"]) && arguments[0] == "-a" {
-                self.prerouting.as_bytes().to_vec()
-            } else {
-                b"masquerade".to_vec()
-            };
-            Ok(crate::grill::command::CommandOutput {
-                exit_code: Some(0),
-                stdout,
-                stderr: Vec::new(),
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn an_older_port_map_rule_is_replaced_and_a_current_one_kept() {
-        let older = ScriptedNft {
-            prerouting: "dnat ip addr . port to tcp dport map @portmap # handle 4",
-            calls: Default::default(),
-        };
-        ensure_nft_table(&older).await.unwrap();
-        let calls = older.calls.lock().unwrap().clone();
-        // One nft invocation is one transaction: the chain is never left
-        // empty between the flush and the new rule.
-        let replacements: Vec<_> = calls
-            .iter()
-            .filter(|call| call.contains("prerouting") && !call.starts_with("-a list"))
-            .filter(|call| !call.starts_with("add chain"))
-            .collect();
-        assert_eq!(
-            replacements,
-            vec![
-                "flush chain ip reliaburger prerouting ; add rule ip reliaburger prerouting fib daddr type local dnat ip addr . port to tcp dport map @portmap"
-            ],
-            "{calls:?}"
-        );
-
-        let current = ScriptedNft {
-            prerouting: "fib daddr type local dnat ip addr . port to tcp dport map @portmap # handle 5",
-            calls: Default::default(),
-        };
-        ensure_nft_table(&current).await.unwrap();
-        let calls = current.calls.lock().unwrap().clone();
-        assert!(
-            !calls.iter().any(|call| call.starts_with("flush")
-                || call.contains("add rule ip reliaburger prerouting")),
-            "{calls:?}"
-        );
-    }
-
-    /// Answers every command with success and empty output, except that it
-    /// refuses to enable IP forwarding, and records each one as
-    /// `program argv…`.
+    /// Answers every command with success, except that it refuses to enable
+    /// IP forwarding and answers `ip link show` with `link_show` (by default
+    /// "does not exist"). It records each durable command as `program argv…`
+    /// (an `ip -batch` file's lines after its argv, joined by ` | `), each
+    /// read apart, and each batch file's path with its mode and its
+    /// directory's mode while its command ran.
     #[derive(Default)]
     struct RecordingCommands {
         calls: std::sync::Mutex<Vec<String>>,
+        queries: std::sync::Mutex<Vec<String>>,
+        batch_files: std::sync::Mutex<Vec<(PathBuf, u32, u32)>>,
+        link_show: Option<(i32, &'static str)>,
+    }
+
+    impl RecordingCommands {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
     }
 
     impl RuntimeCommandExecutor for RecordingCommands {
@@ -1317,12 +1311,34 @@ mod tests {
             program: &str,
             arguments: &[&str],
         ) -> std::io::Result<crate::grill::command::CommandOutput> {
+            let call = match arguments.iter().position(|a| *a == "-batch") {
+                Some(position) => {
+                    // The file exists while its command runs, and goes after.
+                    let path = PathBuf::from(arguments[position + 1]);
+                    let lines = std::fs::read_to_string(&path).unwrap();
+                    let mode = |path: &std::path::Path| {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+                    };
+                    let modes = (mode(&path), mode(path.parent().unwrap()));
+                    self.batch_files
+                        .lock()
+                        .unwrap()
+                        .push((path, modes.0, modes.1));
+                    let argv: Vec<&str> = std::iter::once(program)
+                        .chain(arguments[..position].iter().copied())
+                        .collect();
+                    format!(
+                        "{} -batch FILE: {}",
+                        argv.join(" "),
+                        lines.lines().collect::<Vec<_>>().join(" | ")
+                    )
+                }
+                None => format!("{program} {}", arguments.join(" ")),
+            };
             // A short, non-async critical section: the lock is never held
             // across an await.
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("{program} {}", arguments.join(" ")));
+            self.calls.lock().unwrap().push(call);
             let refused = program == "sysctl" && arguments.contains(&"net.ipv4.ip_forward=1");
             Ok(crate::grill::command::CommandOutput {
                 exit_code: Some(if refused { 1 } else { 0 }),
@@ -1330,34 +1346,284 @@ mod tests {
                 stderr: Vec::new(),
             })
         }
+
+        async fn query(
+            &self,
+            program: &str,
+            arguments: &[&str],
+        ) -> std::io::Result<crate::grill::command::CommandOutput> {
+            self.queries
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", arguments.join(" ")));
+            if program == "ip" && arguments.starts_with(&["link", "show"]) {
+                let (code, stderr) = self
+                    .link_show
+                    .unwrap_or((1, "Device \"veth\" does not exist.\n"));
+                return Ok(crate::grill::command::CommandOutput {
+                    exit_code: Some(code),
+                    stdout: Vec::new(),
+                    stderr: stderr.as_bytes().to_vec(),
+                });
+            }
+            self.output(program, arguments).await
+        }
     }
 
-    /// #2219: a node whose containers publish no port still needs the
-    /// masquerade, or its containers' traffic leaves with a 10.x source
-    /// address that the target node drops and can't route back.
+    /// The nft transaction [`nft_table_transaction`] sends, as the
+    /// recording executor shows it.
+    fn table_transaction() -> String {
+        [
+            "nft add table ip reliaburger",
+            "add chain ip reliaburger prerouting { type nat hook prerouting priority -100 ; }",
+            "add chain ip reliaburger postrouting { type nat hook postrouting priority 100 ; }",
+            "flush chain ip reliaburger postrouting",
+            "add rule ip reliaburger postrouting ip saddr 10.0.0.0/8 masquerade",
+            "add map ip reliaburger portmap { type inet_service : ipv4_addr . inet_service ; }",
+            "flush chain ip reliaburger prerouting",
+            "add rule ip reliaburger prerouting fib daddr type local dnat ip addr . port to tcp dport map @portmap",
+        ]
+        .join(" ; ")
+    }
+
+    /// #2621: each durable command costs an owner's exec and a dozen
+    /// fsyncs. Setup used to run 19 of them (14 `ip`, 4 `nft`, one
+    /// `sysctl`) and two `nft list` reads; it now runs five and no read.
+    /// A portless container still gets the masquerade (#2219), or its
+    /// traffic leaves with a 10.x source that the target node drops.
     #[tokio::test]
-    async fn a_portless_rootful_container_gets_the_masquerade_rule() {
+    async fn network_setup_runs_five_durable_commands_and_no_reads() {
         let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
         let instance = InstanceId("default__worker-0".into());
         // Refusing IP forwarding stops setup before the iptables FORWARD
         // step, which runs outside the executor against the real host.
-        let error = setup_container_network_with_commands(&commands, &instance, 1, 0, false)
-            .await
-            .err()
-            .unwrap();
+        let error = setup_container_network_with_commands(
+            &commands,
+            &tmp.path().join(".ip-batch"),
+            &instance,
+            1,
+            0,
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(
             error.to_string().contains("enable IP forwarding"),
             "{error}"
         );
-        let calls = commands.calls.lock().unwrap().clone();
-        for expected in [
-            "nft add table ip reliaburger",
-            "nft add chain ip reliaburger postrouting { type nat hook postrouting priority 100 ; }",
-            "nft add rule ip reliaburger postrouting ip saddr 10.0.0.0/8 masquerade",
+        let veth = host_veth_name(&instance);
+        assert_eq!(
+            commands.calls(),
+            vec![
+                format!(
+                    "ip -batch FILE: netns add rb-default__worker-0 \
+                     | link add {veth} type veth peer name eth0 netns rb-default__worker-0 \
+                     | address add 10.0.2.1/32 dev {veth} | link set {veth} up \
+                     | route add 10.0.2.2/32 dev {veth} src 10.0.2.1"
+                ),
+                "ip -n rb-default__worker-0 -batch FILE: address add 10.0.2.2/32 dev eth0 \
+                 | link set eth0 up | link set lo up | route add 10.0.2.1/32 dev eth0 \
+                 | route add default via 10.0.2.1"
+                    .into(),
+                "ip netns exec rb-default__worker-0 sysctl -w \
+                 net.ipv4.ip_unprivileged_port_start=0 net.ipv4.ping_group_range=0 2147483647"
+                    .into(),
+                table_transaction(),
+                "sysctl -w net.ipv4.ip_forward=1".into(),
+            ]
+        );
+        assert!(commands.queries.lock().unwrap().is_empty());
+    }
+
+    /// A network that teardown can be asked to delete, with its namespace
+    /// file under `directory` and a veth name no real link has.
+    fn torn_down_network(directory: &std::path::Path) -> ContainerNetwork {
+        ContainerNetwork {
+            namespace_path: directory.join("rb-default__worker-0"),
+            container_ip: Ipv4Addr::new(10, 0, 2, 2),
+            gateway_ip: Ipv4Addr::new(10, 0, 2, 1),
+            host_veth: format!("rbtest{}", std::process::id()),
+            container_veth: "eth0".into(),
+            rootless: false,
+        }
+    }
+
+    /// Teardown mirrors setup: one `ip -force -batch` deletes the veth and
+    /// the namespace, and `-force` still deletes the namespace when the
+    /// veth was already gone. It then asks `ip`, which answers for the
+    /// caller's network namespace, whether the veth is gone: a read, so no
+    /// durable command.
+    #[tokio::test]
+    async fn network_teardown_runs_one_durable_command() {
+        let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let network = torn_down_network(tmp.path());
+        teardown_container_network_with_commands(
+            &commands,
+            &tmp.path().join(".ip-batch"),
+            &network,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            commands.calls(),
+            vec![format!(
+                "ip -force -batch FILE: link del {} | netns del rb-default__worker-0",
+                network.host_veth
+            )]
+        );
+        assert_eq!(
+            *commands.queries.lock().unwrap(),
+            vec![format!("ip link show dev {}", network.host_veth)]
+        );
+    }
+
+    /// `/sys/class/net` lists the links of the network namespace that
+    /// mounted sysfs. Under `unshare --net`, as the OCI interruption gate
+    /// runs Bun, that isn't the namespace `ip` deleted the veth from, so a
+    /// veth that survived looked gone. Only `ip` saying the device doesn't
+    /// exist proves it gone; a link it shows, or an answer it can't give,
+    /// fails the teardown.
+    #[tokio::test]
+    async fn teardown_fails_unless_ip_says_the_veth_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let network = torn_down_network(tmp.path());
+        for (answer, expected) in [
+            ((0, ""), "still present"),
+            (
+                (255, "Cannot open netlink socket: Permission denied\n"),
+                "cannot confirm",
+            ),
         ] {
+            let commands = RecordingCommands {
+                link_show: Some(answer),
+                ..Default::default()
+            };
+            let error = teardown_container_network_with_commands(
+                &commands,
+                &tmp.path().join(".ip-batch"),
+                &network,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&network.host_veth), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// An `ip -batch` file lives in the node's own directory, which only its
+    /// owner can open (#2621): Bun clears that directory at startup, so a
+    /// file whose writer was killed mid-command doesn't stay forever, as it
+    /// did in the shared temporary directory. The file itself is still made
+    /// with `O_EXCL` and mode 0600, and goes once its command has retired.
+    #[tokio::test]
+    async fn an_ip_batch_file_is_private_to_the_node_and_goes_after_its_command() {
+        let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join(".ip-batch");
+        teardown_container_network_with_commands(
+            &commands,
+            &directory,
+            &torn_down_network(tmp.path()),
+        )
+        .await
+        .unwrap();
+        let files = commands.batch_files.lock().unwrap().clone();
+        assert_eq!(files.len(), 1);
+        let (path, file_mode, directory_mode) = &files[0];
+        assert_eq!(path.parent(), Some(directory.as_path()));
+        assert_eq!((*file_mode, *directory_mode), (0o600, 0o700));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    /// A batch directory that other users can open isn't private, and a
+    /// batch file in it could be swapped before root runs it.
+    #[tokio::test]
+    async fn an_ip_batch_refuses_a_directory_other_users_can_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let commands = RecordingCommands::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join(".ip-batch");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = teardown_container_network_with_commands(
+            &commands,
+            &directory,
+            &torn_down_network(tmp.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("not private"), "{error}");
+        assert!(commands.calls().is_empty());
+    }
+
+    /// What Bun clears at startup: every batch file a killed Bun left, and
+    /// nothing at all when no directory was ever made.
+    #[test]
+    fn the_startup_sweep_removes_the_batch_files_a_crash_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join(".ip-batch");
+        remove_ip_batch_leftovers(&directory).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("rb-ip-batch-left"), "netns add rb-a\n").unwrap();
+        remove_ip_batch_leftovers(&directory).unwrap();
+        assert!(!directory.exists());
+    }
+
+    /// One nft invocation is one transaction: the chains are never seen
+    /// empty between a flush and its rule, a failure leaves them as they
+    /// were, and nothing has to read them first. Whatever a chain held,
+    /// an older map rule (#1890) or a duplicate masquerade, it ends with
+    /// exactly the current one.
+    #[tokio::test]
+    async fn the_nft_table_is_made_current_in_one_transaction_without_reads() {
+        let commands = RecordingCommands::default();
+        ensure_nft_table(&commands).await.unwrap();
+        assert_eq!(commands.calls(), vec![table_transaction()]);
+        assert!(commands.queries.lock().unwrap().is_empty());
+    }
+
+    /// Publishing a port is the earlier deletion, which must retire first,
+    /// and then the table and the element in one transaction.
+    #[tokio::test]
+    async fn a_port_publication_runs_two_durable_commands() {
+        let commands = RecordingCommands::default();
+        let network =
+            planned_container_network(&InstanceId("default__web-0".into()), 1, 0).unwrap();
+        add_port_mapping_with_commands(&commands, &network, 18080, 80)
+            .await
+            .unwrap();
+        assert_eq!(
+            commands.calls(),
+            vec![
+                "nft delete element ip reliaburger portmap { 18080 }".to_string(),
+                format!(
+                    "{} ; add element ip reliaburger portmap {{ 18080 : 10.0.2.2 . 80 }}",
+                    table_transaction()
+                ),
+            ]
+        );
+    }
+
+    /// `ip -batch` splits a line at whitespace and reads quotes, backslashes
+    /// and `#` itself, so a word holding one would run another command.
+    #[test]
+    fn an_ip_batch_refuses_a_word_it_would_split_or_quote() {
+        assert_eq!(
+            ip_batch_text(&[
+                vec!["link", "set", "lo", "up"],
+                vec!["netns", "add", "rb-a"]
+            ])
+            .unwrap(),
+            "link set lo up\nnetns add rb-a\n"
+        );
+        for word in ["", "a b", "a\nb", "a#b", "a\"b", "a'b", "a\\b"] {
             assert!(
-                calls.iter().any(|call| call == expected),
-                "missing {expected:?} in {calls:#?}"
+                ip_batch_text(&[vec!["netns", "add", word]]).is_err(),
+                "{word:?} was accepted"
             );
         }
     }

@@ -1385,19 +1385,6 @@ impl MayoStore {
         self.snapshot().await?.query_names_since(names, since).await
     }
 
-    /// See [`MetricsSnapshot::query_avg`].
-    pub async fn query_avg(
-        &self,
-        metric_name: &str,
-        app_label: &str,
-        window_secs: u64,
-    ) -> Result<Option<f64>, MayoError> {
-        self.snapshot()
-            .await?
-            .query_avg(metric_name, app_label, window_secs)
-            .await
-    }
-
     /// See [`MetricsSnapshot::metric_names`].
     pub async fn metric_names(&self) -> Result<Vec<String>, MayoError> {
         self.snapshot().await?.metric_names().await
@@ -1723,49 +1710,6 @@ impl MetricsSnapshot {
              AND timestamp >= {since} ORDER BY timestamp"
         );
         self.query_sql_since(&sql, since).await
-    }
-
-    /// Query the average value of a metric over a time window.
-    ///
-    /// Used by the autoscaler to compute average CPU/memory utilisation.
-    /// The `app_label` filters by the `app` label in the metrics labels JSON.
-    /// Returns `None` if no data points exist in the window.
-    pub async fn query_avg(
-        &self,
-        metric_name: &str,
-        app_label: &str,
-        window_secs: u64,
-    ) -> Result<Option<f64>, MayoError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let start = now.saturating_sub(window_secs);
-
-        let metric_name = escape_sql_literal(metric_name);
-        let app_label = escape_sql_literal(app_label);
-        let sql = format!(
-            "SELECT AVG(value) as avg_val FROM metrics \
-             WHERE metric_name = '{metric_name}' \
-             AND labels LIKE '%\"{app_label}\"%' \
-             AND timestamp >= {start} AND timestamp <= {now}"
-        );
-
-        let ctx = self.session(Some(start))?;
-        let batches = collect_sql(&ctx, &sql).await?;
-
-        for batch in &batches {
-            if batch.num_rows() == 0 || batch.num_columns() == 0 {
-                continue;
-            }
-            if let Some(col) = batch.column(0).as_any().downcast_ref::<Float64Array>()
-                && !col.is_null(0)
-            {
-                return Ok(Some(col.value(0)));
-            }
-        }
-
-        Ok(None)
     }
 
     /// Every distinct metric name in the store, whatever its age.
@@ -2871,35 +2815,6 @@ mod tests {
         let deleted = store.prune(0).await.unwrap();
         assert_eq!(deleted, 0);
         assert!(dir_has_parquet(dir.path()));
-    }
-
-    #[tokio::test]
-    async fn query_avg_filters_by_app_label_and_window() {
-        let (mut store, _dir) = test_store();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let mut web = std::collections::BTreeMap::new();
-        web.insert("app".to_string(), "web".to_string());
-        let web_key = MetricKey::with_labels("cpu", web);
-        store.insert(&web_key, Sample::at(now - 5, 10.0));
-        store.insert(&web_key, Sample::at(now - 4, 30.0));
-
-        let mut other = std::collections::BTreeMap::new();
-        other.insert("app".to_string(), "other".to_string());
-        let other_key = MetricKey::with_labels("cpu", other);
-        store.insert(&other_key, Sample::at(now - 5, 100.0));
-        store.flush().await.unwrap();
-
-        // Average across web's two samples only: (10 + 30) / 2 = 20.
-        let avg = store.query_avg("cpu", "web", 60).await.unwrap();
-        assert_eq!(avg, Some(20.0));
-
-        // No data for an unknown app in the window → None.
-        let none = store.query_avg("cpu", "ghost", 60).await.unwrap();
-        assert_eq!(none, None);
     }
 
     /// Rows in a canonical order, one per line, so a snapshot compares sets

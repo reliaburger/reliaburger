@@ -373,11 +373,8 @@ impl RuncGrill {
         .map_err(|error| failure(instance, error))
     }
 
-    async fn owned_runc_command(
-        &self,
-        context: &ClaimedCommandExecutor,
-        arguments: &[&str],
-    ) -> io::Result<CommandOutput> {
+    /// The runc program and its arguments, with this runtime's state root.
+    fn runc_invocation<'a>(&'a self, arguments: &[&'a str]) -> io::Result<(&'a str, Vec<&'a str>)> {
         let program = self
             .runc_program
             .to_str()
@@ -388,7 +385,27 @@ impl RuncGrill {
             .ok_or_else(|| io::Error::other("non-UTF-8 runc state directory"))?;
         let mut full = vec!["--root", state];
         full.extend_from_slice(arguments);
+        Ok((program, full))
+    }
+
+    async fn owned_runc_command(
+        &self,
+        context: &ClaimedCommandExecutor,
+        arguments: &[&str],
+    ) -> io::Result<CommandOutput> {
+        let (program, full) = self.runc_invocation(arguments)?;
         context.output(program, &full).await
+    }
+
+    /// A runc command that only reads, such as `runc state`: no durable
+    /// command record (#2628).
+    async fn owned_runc_query(
+        &self,
+        context: &ClaimedCommandExecutor,
+        arguments: &[&str],
+    ) -> io::Result<CommandOutput> {
+        let (program, full) = self.runc_invocation(arguments)?;
+        context.query(program, &full).await
     }
 
     async fn owned_running_pid(
@@ -396,7 +413,7 @@ impl RuncGrill {
         id: &InstanceId,
         context: &ClaimedCommandExecutor,
     ) -> io::Result<Option<u32>> {
-        let output = self.owned_runc_command(context, &["state", &id.0]).await?;
+        let output = self.owned_runc_query(context, &["state", &id.0]).await?;
         if output.exit_code != Some(0) {
             return Ok(None);
         }
@@ -694,9 +711,13 @@ impl RuncGrill {
             netns::retire_address_forwarding_with_commands(&cleanup, network.container_ip)
                 .await
                 .map_err(io::Error::other)?;
-            netns::teardown_container_network_with_commands(&cleanup, &network)
-                .await
-                .map_err(io::Error::other)?;
+            netns::teardown_container_network_with_commands(
+                &cleanup,
+                &self.ip_batch_directory(),
+                &network,
+            )
+            .await
+            .map_err(io::Error::other)?;
         } else if !self.rootless
             && (tokio::fs::try_exists(netns::namespace_path(id)).await?
                 || tokio::fs::try_exists(

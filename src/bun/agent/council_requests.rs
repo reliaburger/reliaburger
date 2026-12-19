@@ -370,17 +370,30 @@ mod tests {
         network.partition(1, 2).await;
         network.partition(1, 3).await;
 
-        let refused = tokio::time::timeout(Duration::from_secs(8), join(&nodes[0], &token)).await;
+        // A hang guard: the join fails once its leadership confirmation
+        // times out, however slowly a busy host gets there (#2955).
+        let refused = tokio::time::timeout(Duration::from_secs(30), join(&nodes[0], &token)).await;
         assert!(
             matches!(refused, Ok(Err(_))),
             "the join should fail once the leader can't confirm it leads"
         );
 
         network.heal().await;
-        let security = nodes[0]
-            .security_state_confirmed(crate::council::LEADER_CONFIRMATION)
-            .await
-            .unwrap();
+        // The healed followers' first heartbeat answers can miss one
+        // confirmation window on a busy host, so ask until one succeeds.
+        let security = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(security) = nodes[0]
+                    .security_state_confirmed(crate::council::LEADER_CONFIRMATION)
+                    .await
+                {
+                    return security;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the healed leader never confirmed it leads");
         crate::sesame::join::check_join_token(&token, "node-9", &security)
             .expect("the failed join spent the token");
 

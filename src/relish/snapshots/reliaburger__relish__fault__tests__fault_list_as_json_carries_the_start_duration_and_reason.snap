@@ -7,6 +7,12 @@ expression: "crate::relish::output::format_output(&FaultList(listing),\nOutputFo
     {
       "id": 2,
       "fault_type": "delay 200ms",
+      "kind": {
+        "type": "Delay",
+        "delay_ns": 200000000,
+        "jitter_ns": 0,
+        "source_app": null
+      },
       "target_service": "checkout",
       "namespace": "shop",
       "target_instance": null,

@@ -1543,13 +1543,14 @@ mod tests {
             .collect();
         // As slow as a client that sends nothing: one read timeout.
         let slow = Duration::from_millis(100);
-        let started = Instant::now();
         let served = serve_waiting_clients(&listener, |_| std::thread::sleep(slow)).unwrap();
-        let took = started.elapsed();
-        assert!(served < CLIENTS_PER_TURN, "served {served}");
-        // The budget, the client that started inside it, and slack for a
-        // loaded host: far short of 32 clients' 3.2 s.
-        assert!(took < TURN_BUDGET + slow * 3, "the turn took {took:?}");
+        // Count the clients, not the turn's wall time (#2955): each one
+        // starts at least 100 ms after the last, so only those starting at
+        // 0, 100 and 200 ms fit in the 250 ms budget. A loaded host's late
+        // wake-ups make that fewer, never more; a turn that ignored the
+        // budget serves all 32.
+        let fit = (TURN_BUDGET.as_millis() / slow.as_millis()) as usize + 1;
+        assert!(served <= fit, "served {served} of {CLIENTS_PER_TURN}");
         // The rest wait for the next turn rather than being dropped.
         let rest = serve_waiting_clients(&listener, |_| {}).unwrap();
         assert_eq!(served + rest, CLIENTS_PER_TURN);

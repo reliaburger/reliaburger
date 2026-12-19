@@ -78,11 +78,12 @@ Ensure the following ports are open:
 | `80`, `443` | TCP | Ingress HTTP/HTTPS proxy (Wrapper) | External |
 
 Bun manages its own nftables perimeter on top of that: once it's running, only
-cluster members can reach the container host ports, and only they and the
-`bootstrap_peers` you list in `node.toml` can reach the API and cluster ports.
-It closes the whole `10000`-`32767` range, not just the ports Bun hands out, so
-move `[network] port_range` if another service on the node listens inside it;
-Bun warns about each one it finds at start-up. A graceful stop that stops
+cluster members can reach the host ports it has published, and only they and
+the `bootstrap_peers` you list in `node.toml` can reach the API and cluster
+ports. It closes only the ports it hands out, not the whole `10000`-`32767`
+range, so another service listening inside the range keeps answering
+(`sudo nft list set ip reliaburger_fw published` lists the closed ones). A
+graceful stop that stops
 every workload removes the perimeter again; otherwise
 `sudo nft delete table ip reliaburger_fw` and
 `sudo nft delete table ip6 reliaburger_fw` remove it by hand. Your laptop gets in to the API port,
@@ -329,6 +330,15 @@ WantedBy=multi-user.target
 > exists, the API has no credentials to check, so Bun fails closed (`AUTH3`)
 > and refuses to bind anything but a loopback address such as `127.0.0.1:9117`.
 > You'll mint that token next, then open the listener in §3.5.
+>
+> **Don't run an app or a job until §3.5.** The cluster calls Node 1's API at
+> its advertise address, `192.168.0.101:9117`, and so does Node 1 itself when
+> it pulls an image (Pickle replication asks the leader, which is Node 1). A
+> loopback listener doesn't answer there, so until §3.5 every image pull fails
+> with `replication failed: error sending request for url
+> (https://192.168.0.101:9117/v1/registry/query)`. Bun says so when it starts:
+> its log warns that `127.0.0.1:9117` doesn't cover `192.168.0.101:9117`, and
+> `relish wtf` reports `api-listen-misses-advertise` until you fix it.
 
 `OOMScoreAdjust=-900` tells the kernel to kill workloads before Bun when the
 machine runs out of memory: a killed Bun stops updating the discovery maps for
@@ -384,7 +394,9 @@ relish status
 ### 3.5 Open the API listener to the other nodes
 
 This step isn't optional. Nodes 2 and 3 enrol through Node 1's API in §4, and
-once they're running the nodes keep calling each other's APIs. Bun's own
+once they're running the nodes keep calling each other's APIs. Node 1 calls
+its own API at its advertise address too, so it can't pull an image until
+this step is done. Bun's own
 perimeter firewall still limits port 9117 to cluster members and
 `bootstrap_peers`. Now that the token store is populated, Bun accepts a
 non-loopback listener:
