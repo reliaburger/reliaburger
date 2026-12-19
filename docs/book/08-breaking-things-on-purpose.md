@@ -2474,6 +2474,32 @@ the leftovers, shows that a startup sweep leaves them alone while the launch
 runs, kills the launch and watches retirement remove them, then adds them again
 and lets a fresh runtime's startup sweep finish the job.
 
+That test failed once in CI, with the crash's leftovers still in the
+directory after the second sweep
+([#3065](https://github.com/reliaburger/reliaburger/issues/3065)). We first
+blamed the retirement, and changed both sweeps, `remove_leftovers` and
+`remove_abandoned_atomic_writes`, to try every entry rather than stop at the
+first one that failed. They keep the first error in an `Option` with
+`get_or_insert`, which stores a value only when the `Option` is still `None`,
+and return it at the end, so the failure is still logged. That's right on its
+own, and a unit test makes one helper directory impossible to remove and checks
+that twenty others still go. But the test still failed, about once in two
+hundred runs on a loaded Mac.
+
+Tracing every tidy and every skip showed the real cause, and it wasn't in
+retirement at all. The owner tidied and published `Retired`, and the test,
+which waits for `Stopped`, moved straight on to the power cut: it put the
+leftovers back and ran a startup sweep. But the owner process was still
+exiting, and an owner holds its owner lock until it exits. The sweep found the
+lock busy and left the launch alone, as it's meant to: a busy lock means a
+live owner, which tidies on its own retirement. Here it already had. A real
+power cut doesn't have this gap, since it takes the owner with it. So the
+product was right and the test raced its own owner. Now the test takes the
+owner lock first, which waits for the owner to exit, and holds it through one
+sweep to show that a busy owner keeps its leftovers. It then lets go and checks
+that the next sweep removes them. The race the test hit by chance it now runs
+every time.
+
 Runc's intent records had the same temporaries, written by the same helper, so
 `IntentClaim::retire` now removes them from the record's directory too.
 

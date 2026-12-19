@@ -330,6 +330,12 @@
     "test": "runc_autoscaler_scales_up_on_real_memory_growth"
   },
   {
+    "source": "tests/runc_cron.rs",
+    "function": "runc_a_one_node_clusters_minute_cron_job_succeeds",
+    "binary": "reliaburger::runc_cron",
+    "test": "runc_a_one_node_clusters_minute_cron_job_succeeds"
+  },
+  {
     "source": "tests/build.rs",
     "function": "buildah_build_lands_in_the_catalog",
     "binary": "reliaburger::build",
@@ -412,6 +418,12 @@
     "function": "decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_change",
     "binary": "reliaburger::cluster_failover",
     "test": "decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_change"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons"
   },
   {
     "source": "tests/cluster_failover.rs",

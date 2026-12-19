@@ -3,6 +3,10 @@
 CARGO = cargo
 NEXTEST_PROFILE ?= default
 NEXTEST = $(CARGO) nextest run --profile $(NEXTEST_PROFILE) --no-tests=fail
+# The portable suites run with their own $TMPDIR, and fail when a test leaves
+# anything in it (#3039, docs/testing.md). macOS never cleans $TMPDIR, and
+# leaked test directories once reached 45 GB on the Studio.
+TMP_GUARD = python3 scripts/ci/tmp_leaks.py --
 COVERAGE_MIN_LINES ?= 87.60
 # Crash-recovery tests SIGKILL instrumented Bun, owner and workload processes
 # on purpose; one killed while it writes its profile at exit leaves a
@@ -66,13 +70,28 @@ release: ## Compile all crates (optimised release)
 # other process from this target directory (a hand-started
 # `target/debug/bun`, a `make test-cluster` beside the run) is only reported.
 # The directory's path goes through a file, since each recipe line runs in a
-# shell of its own; the tests remove their own temporary directories in it,
-# and the system's /tmp clean-up takes what's left.
-LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-tmpdir"
-test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that no test process outlived it
-	date +%s > "$(TARGET_DIR)/test-run-started"
-	mktemp -d /tmp/rbt.XXXXXX > "$(TARGET_DIR)/test-run-tmpdir"
-	TMPDIR="$$(cat "$(TARGET_DIR)/test-run-tmpdir")" $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
+# shell of its own. Each target has files of its own ($@): `make test` and
+# `make test-cluster` side by side in one checkout keep apart.
+# `make test` runs under the leak guard (TMP_GUARD_RUN, as TMP_GUARD above),
+# which makes the directory, writes its path to the file, removes the
+# directory by the time the check runs, and fails the run if a test left
+# anything in it (#3039). The gated suites start Buns, owners and test apps
+# too, so they run the same way, with RUN_STARTED and RUN_TMPDIR; their
+# directory is sticky and world-writable like /tmp itself, so a root-run
+# suite's containers, running as another user, reach what it holds as they
+# would under /tmp, and the tests remove their own temporary directories in
+# it, the system's /tmp clean-up taking what's left.
+# RUN_TMP_PARENT moves it: Ubuntu 26.04 mounts /tmp as tmpfs, where the
+# disk-io fault test finds no block device, so run `make test-linux
+# RUN_TMP_PARENT=/var/tmp` there. Keep it short on macOS, for the sockets.
+RUN_TMP_PARENT ?= /tmp
+RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && mktemp -d "$(RUN_TMP_PARENT)/rbt.XXXXXX" > "$(TARGET_DIR)/test-run-$@-tmpdir" && chmod 1777 "$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-$@-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-$@-tmpdir"
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py --parent "$(RUN_TMP_PARENT)" --root-file "$(TARGET_DIR)/test-run-$@-tmpdir" --
+test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that it left no temporary files and no test process outlived it
+	mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
+	$(TMP_GUARD_RUN) $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 # `cargo test --no-run` builds the binaries exactly as the suite does. A plain
@@ -98,16 +117,18 @@ test-macos: ## Run relish's tests and the macOS-only tests (the macOS CI job; `t
 	$(CARGO) test --no-run --lib
 	$(CARGO) test --no-run --lib --bin relish --test suite --test runtime_selection
 	python3 scripts/ci/warm_executables.py
-	$(NEXTEST) --lib --bin relish --test suite --test runtime_selection -E 'binary_id(reliaburger::bin/relish) | (binary_id(reliaburger) & (test(/^relish::/) | test(/^grill::apple::/) | test(/^grill::records::tests::absolute_start_time/))) | (binary_id(reliaburger::suite) & (test(/^relish_/) | test(/^user_directories::macos_/))) | binary_id(reliaburger::runtime_selection)'
+	$(TMP_GUARD) $(NEXTEST) --lib --bin relish --test suite --test runtime_selection -E 'binary_id(reliaburger::bin/relish) | (binary_id(reliaburger) & (test(/^relish::/) | test(/^grill::apple::/) | test(/^grill::records::tests::absolute_start_time/))) | (binary_id(reliaburger::suite) & (test(/^relish_/) | test(/^user_directories::macos_/))) | binary_id(reliaburger::runtime_selection)'
 
 test-cargo: ## Run the portable suite with Cargo's built-in runner
 	$(CARGO) test
 
 test-doc: ## Run doctests (nextest does not run them)
-	$(CARGO) test --doc
+	$(TMP_GUARD) $(CARGO) test --doc
 
 test-slow: ## Run required wall-clock acceptance tests
-	$(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) $(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-images: ## Fetch the pinned test images (with retries) into the local mirror cache
 	python3 scripts/test-images/mirror.py warm --cache "$(TEST_IMAGE_CACHE)"
@@ -128,7 +149,9 @@ LINUX_AS_USER ?=
 test-linux: linux-root ## Run provisioned Linux runtime, network, eBPF, Btrfs and Buildah tests
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 linux-root:
 	@if [ "$$(id -u)" != 0 ] && [ -z "$(LINUX_AS_USER)" ]; then \
@@ -144,35 +167,53 @@ linux-root:
 test-rootless-runc: ## Prove rootless runc networking and port adoption as a non-root user
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
-	RELIABURGER_ROOTLESS_RUNC_TESTS=1 $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless) | test(normal_rootless_bun)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_ROOTLESS_RUNC_TESTS=1 $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless) | test(normal_rootless_bun)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-cluster: ## Run all real multi-node cluster acceptance suites and the scripted feature demos
-	RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos))'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos))' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-failover-bridge: ## Run the failover address test on a real bridge (#2109): root, creates network namespaces and interfaces, so only in a throwaway VM
-	RELIABURGER_BRIDGE_TESTS=1 $(NEXTEST) --test failover_address --run-ignored=only
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_BRIDGE_TESTS=1 $(NEXTEST) --test failover_address --run-ignored=only || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-acme: ## Run the ACME certificate tests against Pebble, Let's Encrypt's test CA (#1667); fetches the pinned Pebble binaries first
-	RELIABURGER_PEBBLE_DIR="$$(scripts/pebble/fetch.sh)" $(NEXTEST) $(call only_test,acme_pebble) --run-ignored=only -E 'binary(acme_pebble)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_PEBBLE_DIR="$$(scripts/pebble/fetch.sh)" $(NEXTEST) $(call only_test,acme_pebble) --run-ignored=only -E 'binary(acme_pebble)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-hollow: ## Run the 20-node hollow-node harness check (#1401), the 100-node, 1,000-app summary budget and the 500-worker report storm (#1411); measured fleets run through scripts/release/qualify-hollow-nodes.sh
-	$(NEXTEST) $(call only_test,hollow_nodes) $(call only_test,reporting_tcp) --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) $(NEXTEST) $(call only_test,hollow_nodes) $(call only_test,reporting_tcp) --run-ignored=only -E '(binary(hollow_nodes) & (test(twenty_hollow_nodes) | test(a_hundred_hollow_nodes))) | (binary(reporting_tcp) & test(five_hundred_workers))' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-upgrade: ## Run all real-binary self-upgrade acceptance tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-upgrade-node: ## Run only the single-node self-upgrade tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) --run-ignored=only -E 'binary(self_upgrade)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) --run-ignored=only -E 'binary(self_upgrade)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-upgrade-cluster: ## Run only the cluster self-upgrade tests
-	RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade_cluster)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade_cluster)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 test-apple: ## Run deferred Apple adapter development tests on Apple silicon
 	RELIABURGER_APPLE_CONTAINER_TESTS=1 $(NEXTEST) --lib --run-ignored=only -E 'test(/^grill::apple::tests::/)'
 
 test-standard-clients: ## Push and pull through Pickle's TLS listener with docker, podman, skopeo and crane (Linux; prepare with scripts/standard-clients-host.sh)
 	scripts/standard-clients-host.sh
-	$(NEXTEST) $(call only_test,suite) --run-ignored=only -E 'binary(suite) & test(/^registry_standard_clients::/)'
+	$(RUN_STARTED)
+	$(RUN_TMPDIR) $(NEXTEST) $(call only_test,suite) --run-ignored=only -E 'binary(suite) & test(/^registry_standard_clients::/)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 
 # The agent gym (#1086): every scenario on fresh local clusters, scored against
 # ground truth. The default solver is the scripted baseline, which costs
@@ -301,12 +342,12 @@ toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 
 test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
 	python3 scripts/release/require_python.py
-	python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 	python3 scripts/ci/filter_names.py
-	python3 -m unittest discover -s scripts/release -p 'test_*.py'
-	python3 -m unittest discover -s scripts/gym -p 'test_*.py'
-	python3 -m unittest discover -s scripts/record -p 'test_*.py'
-	python3 -m unittest discover -s image/tests -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/release -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/gym -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/record -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s image/tests -p 'test_*.py'
 
 check-ignored: ## Fail when an #[ignore] reason names no gate, script, fixture parent or issue
 	python3 scripts/ci/ignored_owners.py reasons

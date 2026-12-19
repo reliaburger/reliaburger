@@ -120,6 +120,8 @@ pub enum EventKind {
     /// The autoscaler has had no metrics for an app for longer than its
     /// window, so it can't scale it, or has them again (#2882).
     Autoscale,
+    /// A node was cordoned for a reason, or a reason was cleared (#2106).
+    Cordon,
 }
 
 /// Importance of an event.
