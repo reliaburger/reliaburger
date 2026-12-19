@@ -201,7 +201,7 @@ if [ "$mode" = restage ]; then
     target=${target%.SHA256SUMS}
     keyfile=$(ls "$release"/*signing-key.pub.pem | head -n 1)
     port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    python3 -m http.server --bind 127.0.0.1 --directory "$release" "$port" >"$work/http.log" 2>&1 &
+    python3 "$here/../../scripts/release/no_lookup_http.py" --bind 127.0.0.1 --directory "$release" "$port" >"$work/http.log" 2>&1 &
     http=$!
     stage=/usr/lib/reliaburger/os-stage
     if [ -n "$from_checkout" ]; then

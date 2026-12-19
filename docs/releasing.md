@@ -1887,6 +1887,8 @@ regression they find goes into the next patch release.
 
 The qualification scripts and `make test-ci-scripts` need Python 3.11 or later for `tomllib`, and macOS's `/usr/bin/python3` is 3.9. Each checks first and says what to install; put a newer `python3` first on `PATH` ([`require_python.py`](../scripts/release/require_python.py)).
 
+The process-runtime lane also checks that its `python3` names 127.0.0.1 and ::1 within a second ([`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py)), and stops with the cause when it doesn't. After a macOS upgrade, Homebrew's Python 3.13 on the Studio took 35 seconds over each such lookup, and Python's `http.server` makes one before it listens (#3051). The repository's own servers no longer do ([testing.md](testing.md#python-http-servers)), but run the check yourself before a gate on a Mac that was just upgraded: `python3 scripts/release/require_fast_lookup.py`.
+
 Before promoting a release, publish the exact signed candidate to HTTPS and run
 the real `curl … | sh` install against it on every host we advertise.
 
@@ -2055,8 +2057,9 @@ the real `curl … | sh` install against it on every host we advertise.
    - makes a one-node cluster with `relish init`;
    - starts `bun --cluster --runtime process` with an `allowed_binaries`
      list;
-   - runs an `exec` app through a kill and restart and a roll to a new
-     command, and checks that an image app is refused (#914);
+   - runs an `exec` app (`no_lookup_http.py`, Python's HTTP server
+     without its reverse lookup, #3051) through a kill and restart and a
+     roll to a new command, and checks that an image app is refused (#914);
    - runs `relish test --profile process-grill --timeout 300s`.
 
    Each architecture runs it twice, with `--nodes 1` and `--nodes 3`. One

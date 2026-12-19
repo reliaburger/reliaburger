@@ -842,7 +842,8 @@ class HostForward(unittest.TestCase):
             def do_GET(self):
                 self.send_response(200); self.send_header("Content-Length","2"); self.end_headers(); self.wfile.write(b"ok")
             def log_message(self,*arguments): pass
-        server=http.server.HTTPServer(("127.0.0.1",0),handler or Answer)
+        import no_lookup_http  # binds without a reverse lookup (#3051)
+        server=no_lookup_http.HTTPServer(("127.0.0.1",0),handler or Answer)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
         return server.server_address[1]

@@ -2435,6 +2435,33 @@ the test suites beside a test run.
 helpers keep their leases and that test configs keep workloads out of the
 lease range.
 
+## Python HTTP servers
+
+The scripts, the image's tests and their unit tests start small HTTP servers
+in Python: the test-image mirror, the jobs soak's effect ledger, the alert
+receiver, the appliance lanes' file servers and many test fixtures. None of
+them uses the standard library's `HTTPServer` or `python3 -m http.server`
+directly. `HTTPServer.server_bind` asks `socket.getfqdn` for the name of the
+address it has bound, before it calls `listen`, and after a macOS upgrade
+Homebrew's Python 3.13 on the Studio took 35 seconds over every lookup of
+127.0.0.1, so every server listened 35 seconds late
+([#3051](https://github.com/reliaburger/reliaburger/issues/3051)).
+[`scripts/release/no_lookup_http.py`](../scripts/release/no_lookup_http.py)
+has `HTTPServer` and `ThreadingHTTPServer` subclasses that name the server
+after its address instead, and runs as a drop-in for `python3 -m http.server`
+with the same arguments. `job_soak.py` and `soak_alert_receiver.py` are
+copied alone into the soak's guests, so each overrides `server_bind` itself.
+
+[`test_no_lookup_http.py`](../scripts/release/test_no_lookup_http.py), in
+`make test-ci-scripts`, makes `socket.getfqdn` raise while each server binds
+and serves, and fails when anything under `scripts/`, `image/tests/`, the
+`Makefile` or the workflows starts a standard-library server.
+[`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py) fails
+in about a second when the `python3` running it takes longer than that to
+name 127.0.0.1 or ::1; the process-runtime lane runs it first
+([releasing.md](releasing.md#staging-a-candidate)), and you can run it on a
+host you suspect.
+
 ## When a test flakes
 
 CI runs with `retries = 0`. A test that passes on a re-run still failed once,
