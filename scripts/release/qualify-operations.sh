@@ -131,7 +131,7 @@ wait_council() {
         sleep 5
     done
 }
-problems() { tr '\n' ';' <"$work/council.problems" | sed 's/;$//'; cat "$work/council.err" 2>/dev/null | tr '\n' ' ' | tr '|' '/'; }
+problems() { tr '\n' ';' <"$work/council.problems" | sed 's/;$//'; tr '\n' ' ' <"$work/council.err" 2>/dev/null | tr '|' '/'; }
 stop_bun() { on "$1" 'sudo systemctl stop reliaburger.service'; }
 start_bun() { on "$1" 'sudo systemctl start reliaburger.service'; }
 wtf_clean() { bh_wtf_clean "relish wtf ($1)" 180 || true; }

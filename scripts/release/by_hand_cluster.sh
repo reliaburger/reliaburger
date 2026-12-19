@@ -98,7 +98,9 @@ bh_repair_logind() {
 bh_delete_vms() {
     local vm
     for vm in "${vms[@]}"; do
-        [[ $vm == "$vm_prefix"-* ]] && limactl delete --force "$vm" >/dev/null 2>&1 || true
+        if [[ $vm == "$vm_prefix"-* ]]; then
+            limactl delete --force "$vm" >/dev/null 2>&1 || true
+        fi
     done
 }
 
@@ -156,7 +158,7 @@ bh_pipe() {
 # first that fails. Each step's log goes to STEPS/NNN.log, and the record's
 # transcript to STEPS/transcript.md.
 bh_build() {
-    local steps=$1 id kind node section retry label file extra target started status log last=
+    local steps=$1 id kind node section retry label file extra target started status log last='' outcome
     : >"$steps/transcript.md"
     # The steps come in on descriptor 3: limactl shell reads standard input.
     while IFS=$'\t' read -r -u 3 id kind node section retry label file extra target; do
@@ -171,9 +173,11 @@ bh_build() {
             pipe) bh_pipe "$node" "$steps/$file" "$extra" "$steps/$target" "$log" || status=$? ;;
             *) echo "unknown step kind $kind" >"$log"; status=2 ;;
         esac
+        outcome=ok
+        [[ $status == 0 ]] || outcome="FAILED, exit $status"
         {
             printf '### %s. §%s %s (node %s%s): %s\n\n' "$id" "$section" "$label" "$node" \
-                "$([[ $kind == pipe ]] && echo " to node $extra")" "$([[ $status == 0 ]] && echo ok || echo "FAILED, exit $status")"
+                "$([[ $kind == pipe ]] && echo " to node $extra")" "$outcome"
             case $kind in
                 file | edit | userfile) printf 'Wrote `%s`:\n\n```\n' "$extra" ;;
                 *) printf '```sh\n' ;;
