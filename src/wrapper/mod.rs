@@ -15,4 +15,5 @@ pub mod rate_limit;
 pub mod routing;
 pub mod tls;
 pub mod types;
+pub mod upstream;
 pub mod websocket;

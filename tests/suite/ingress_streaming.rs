@@ -562,3 +562,88 @@ async fn a_client_that_hangs_up_mid_stream_closes_the_upstream_request() {
     );
     shutdown.cancel();
 }
+
+/// A raw backend that reads the request head and `read` bytes of body,
+/// answers 401 in full, and resets the connection with the rest of the
+/// body unread, the way a server that closes on an unread upload does.
+async fn early_answer_then_reset(read: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                request_head(&mut socket).await;
+                let mut buffer = vec![0u8; read];
+                let _ = socket.read_exact(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 11\r\n\r\nwho are you",
+                    )
+                    .await;
+                let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+                drop(socket);
+            });
+        }
+    });
+    port
+}
+
+/// A backend that answers early and resets the connection under the
+/// upload: the answer and the reset can reach the proxy between hyper's
+/// read and its next write, which used to fail the request with the answer
+/// unread, a 502 for a request the backend had answered (#2980). Forty runs
+/// lost about one in five before the fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backend_answer_followed_by_a_reset_reaches_a_client_still_writing() {
+    let port = early_answer_then_reset(256 * 1024).await;
+    let (url, shutdown) = proxy(port, ingress(None, Some("64Mi")), WrapperConfig::default()).await;
+    let address = url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut failures = 0;
+    let runs = 40;
+    for _ in 0..runs {
+        let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
+        socket
+            .write_all(b"POST / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut reader, mut writer) = socket.into_split();
+        let writing = tokio::spawn(async move {
+            let piece = vec![b'x'; 64 * 1024];
+            for _ in 0..64 {
+                if writer
+                    .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if writer.write_all(&piece).await.is_err() {
+                    return;
+                }
+                if writer.write_all(b"\r\n").await.is_err() {
+                    return;
+                }
+            }
+            let _ = writer.write_all(b"0\r\n\r\n").await;
+        });
+        let mut response = Vec::new();
+        let _ = reader.read_to_end(&mut response).await;
+        writing.abort();
+        let response = String::from_utf8_lossy(&response).into_owned();
+        if !response.starts_with("HTTP/1.1 401") {
+            failures += 1;
+            eprintln!("got: {}", response.lines().next().unwrap_or(""));
+        }
+    }
+    shutdown.cancel();
+    assert_eq!(
+        failures, 0,
+        "{failures} of {runs} lost the backend's answer"
+    );
+}
