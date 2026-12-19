@@ -462,7 +462,8 @@ fn server_config(
     let client_verifier = Arc::new(RevocationCheckingClientVerifier::new(trust, crl, mandatory));
 
     let (chain, key) = identity_chain_and_key(identity)?;
-    let mut config = ServerConfig::builder()
+    let mut config = crate::tls_provider::server_config_builder()
+        .map_err(|e| MtlsError::ConfigFailed(e.to_string()))?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(chain, key)
         .map_err(|e| MtlsError::ConfigFailed(e.to_string()))?;
@@ -525,7 +526,8 @@ pub fn build_ca_pinned_client(trust: TrustSet) -> Result<reqwest::Client, MtlsEr
         TrustSource::fixed(trust),
         CrlHandle::new(Crl::default()),
     ));
-    let tls = ClientConfig::builder()
+    let tls = crate::tls_provider::client_config_builder()
+        .map_err(|e| MtlsError::ConfigFailed(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -554,7 +556,8 @@ pub fn build_cluster_http_client_with_bearer(
         crl,
     ));
     let (chain, key) = identity_chain_and_key(identity)?;
-    let tls = ClientConfig::builder()
+    let tls = crate::tls_provider::client_config_builder()
+        .map_err(|e| MtlsError::ConfigFailed(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(chain, key)
@@ -631,7 +634,8 @@ fn client_config(
     let _ = crate::tls_provider::ring().install_default();
 
     let (chain, key) = identity_chain_and_key(identity)?;
-    let config = ClientConfig::builder()
+    let config = crate::tls_provider::client_config_builder()
+        .map_err(|e| MtlsError::ConfigFailed(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(chain, key)
@@ -735,7 +739,8 @@ pub fn build_server_auth_only_client_config(
         .add(CertificateDer::from(root_ca_der.to_vec()))
         .map_err(|e| MtlsError::InvalidCert(format!("root CA: {e}")))?;
 
-    let config = ClientConfig::builder()
+    let config = crate::tls_provider::client_config_builder()
+        .map_err(|e| MtlsError::ConfigFailed(e.to_string()))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
@@ -945,7 +950,8 @@ mod tests {
             CrlHandle::default(),
         ));
         let client = Arc::new(
-            ClientConfig::builder()
+            crate::tls_provider::client_config_builder()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth(),
@@ -972,7 +978,8 @@ mod tests {
             CrlHandle::default(),
         ));
         let client = Arc::new(
-            ClientConfig::builder()
+            crate::tls_provider::client_config_builder()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth(),

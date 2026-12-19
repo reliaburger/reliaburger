@@ -1431,6 +1431,16 @@ pub fn unpack_layers_with_owner(
                 continue;
             }
 
+            // tar 0.4.47 sets a directory's mtime by opening the directory
+            // read-only (through filetime), which fails for a rootless Bun
+            // when the layer gives it no read bit (`0311`). tar 0.4.46 never
+            // set it here, and in the usual order, a directory before its
+            // entries, writing those entries changes it anyway. Files keep
+            // theirs.
+            if entry_type.is_dir() {
+                entry.set_preserve_mtime(false);
+            }
+
             // Unpack the entry
             let unpacked = entry
                 .unpack_in(rootfs)
@@ -1847,8 +1857,10 @@ mod tests {
         // or a second pull of it would.
         let lock = store.generation_lock(&generation).await;
         let _busy = lock.lock().await;
+        // The lock is held for good, so an unpack that waited for it never
+        // returns: the bound only catches that hang (#2955).
         let again = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             store.unpack_to(vec![layer], tag_root),
         )
         .await;
@@ -2646,6 +2658,36 @@ mod tests {
         result.unwrap();
         assert!(!gone, "the whiteout was not applied");
         assert!(kept);
+    }
+
+    /// A file keeps the modification time its layer gives it: tools in the
+    /// image (Python's bytecode cache, `make`) compare them. Directories
+    /// are the exception, because writing their entries changes them anyway.
+    #[test]
+    fn unpacked_files_keep_their_layer_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer = tmp.path().join("layer.tar.gz");
+        // The test layers' headers carry mtime 0, which tar unpacks as 1
+        // so no file claims the epoch itself.
+        create_layer(
+            &layer,
+            &[
+                TestEntry::Directory("d/"),
+                TestEntry::File("d/file.txt", b"content"),
+            ],
+        );
+
+        let rootfs = tmp.path().join("rootfs");
+        unpack_layers(&[layer], &rootfs).unwrap();
+
+        let modified = std::fs::metadata(rootfs.join("d/file.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            modified,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)
+        );
     }
 
     /// An image can make a lower directory read-only (`0555`). Root removes
@@ -4259,8 +4301,11 @@ mod tests {
         .await;
         let tmp = tempfile::tempdir().unwrap();
         let store = ImageStore::new(tmp.path().to_path_buf());
+        // A hang guard over four attempts and their real 1 + 2 + 4 s
+        // backoff; the attempt count is the verdict. 15 s left a busy host
+        // under 2x of the backoff alone (#2955).
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(50),
             store.pull_and_unpack(&fixture.reference),
         )
         .await
@@ -4790,10 +4835,13 @@ mod tests {
                 tokio::spawn(async move { store.pull_and_unpack(&reference).await })
             })
             .collect();
+        // A hang guard: a pull that asked the registry fails on its 429s,
+        // and the request count below says so, whatever the host's load
+        // did to 32 local verifications (#2955).
         for pull in burst {
-            let pulled = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+            let pulled = tokio::time::timeout(std::time::Duration::from_secs(30), pull)
                 .await
-                .expect("a warm pull waited on the rate-limited registry")
+                .expect("a warm pull hung")
                 .unwrap()
                 .unwrap();
             assert!(pulled.rootfs.join("bin/sh").exists());

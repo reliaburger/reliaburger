@@ -48,10 +48,17 @@ impl ProcessControl {
                 // A delayed start either holds these locks first and refuses the
                 // terminal record, or reloads its now-absent original path later.
                 // Atomic removal prevents partial deletion in the active inventory.
+                //
+                // Not flushed, neither the inventory nor the garbage (#2628).
+                // A crash that undoes this rename brings back a finished
+                // command: exactly what the inventory held before this pass,
+                // which every caller already handles. It can't start again,
+                // since IDs are never reused and start wants Prepared, and the
+                // next pass prunes it again. The next command's publication
+                // flushes this same directory before anything runs, and the
+                // generation's forget removes whatever is left. On btrfs the
+                // garbage's flush was a full commit, about a dozen per cold run.
                 std::fs::rename(&directory, &destination)?;
-                sync_directory(&this.root)?;
-                sync_directory(&garbage)?;
-                // Not flushed: see `reap_garbage`.
                 std::fs::remove_dir_all(destination)?;
                 removed += 1;
             }
@@ -112,9 +119,15 @@ impl ProcessControl {
             // Atomic removal from the inventory first: an interrupted delete
             // leaves a private garbage directory, never a partial record.
             std::fs::rename(&directory, &destination)?;
+            // The inventory's flush stays. The caller durably deletes
+            // records of its own once this returns (the router's route, for
+            // one), and a crash that undid this rename after those would
+            // leave a launch with no route, a state no crash before the
+            // forget can produce.
             sync_directory(&this.root)?;
-            sync_directory(&garbage)?;
-            // Not flushed: see `reap_forgotten`.
+            // The garbage isn't flushed (#2628). Whatever lands there is
+            // deleted at once, so a crash that loses it, or brings it back,
+            // loses nothing: `reap_forgotten` deletes what comes back.
             remove_forgotten(&destination)
         })
         .await

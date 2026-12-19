@@ -5,7 +5,6 @@ use reliaburger::council::types::RaftRequest;
 use reliaburger::meat::types::{AppId, NodeId};
 use reliaburger::{bun, config, council, mustard};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 fn app_spec(cpu_request: u64, replicas: u32) -> AppSpec {
     let mut spec: AppSpec = toml::from_str(r#"image = "x:1""#).unwrap();
@@ -94,13 +93,7 @@ async fn initialized_leader(
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !leader.is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&leader).await;
     leader
         .write(RaftRequest::AppSpec {
             app_id: AppId::new("web", "default"),

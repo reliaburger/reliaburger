@@ -915,13 +915,22 @@ pub enum AnyGrill {
 
 impl AnyGrill {
     /// Remove what a crash or power loss left under the process runtime's
-    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes. A
-    /// runtime without process owners has nothing to tidy.
+    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes, and
+    /// the runc runtime's `ip -batch` files, as
+    /// [`runc::RuncGrill::remove_owner_leftovers`] does. Bun calls it once
+    /// at startup, before recovery.
     pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
         match self {
             Self::Process(runtime) => runtime.remove_owner_leftovers().await,
             #[cfg(target_os = "linux")]
-            Self::Mixed(runtime) => runtime.host().remove_owner_leftovers().await,
+            Self::Runc(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => {
+                // Each tidies its own directories, whatever the other found.
+                let container = runtime.container().remove_owner_leftovers().await;
+                let host = runtime.host().remove_owner_leftovers().await;
+                container.and(host)
+            }
             #[allow(unreachable_patterns)]
             _ => Ok(()),
         }

@@ -340,6 +340,45 @@ impl OwnedCommands {
     }
 }
 
+/// Run a command that only reads, such as `runc state` or `nft list`, as a
+/// plain child of Bun: no owner and no durable record (#2628).
+///
+/// It gets what an owned command gets otherwise: Bun's allowlisted
+/// environment and nothing else, `/` as its directory, no stdin and the
+/// same 1 MiB output bound. A timeout or a dropped caller kills it. Only
+/// for commands that change nothing: one that Bun's crash cuts short has
+/// nothing to retire, so it needs no record proving it ran.
+pub(crate) async fn run_query(
+    program: &Path,
+    arguments: &[String],
+    timeout: Duration,
+) -> Result<CommandOutput, CommandError> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(super::process::host_environment(&[]))
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("runtime query did not finish within {timeout:?}"),
+            )
+        })??;
+    if (output.stdout.len() + output.stderr.len()) as u64 > OUTPUT_LIMIT {
+        return Err(CommandError::OutputTooLarge);
+    }
+    Ok(CommandOutput {
+        exit_code: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
 fn transient_control_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),

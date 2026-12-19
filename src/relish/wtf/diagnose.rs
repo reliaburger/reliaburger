@@ -20,6 +20,7 @@ use super::findings::{
     RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
 };
 use crate::mayo::load::{self, LoadMinute};
+use crate::smoker::types::FaultType;
 
 /// Diagnose a cluster from an immutable evidence snapshot.
 ///
@@ -51,6 +52,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_image_collection(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
+        check_api_listen(inputs, &mut report);
         check_tokens(inputs, &mut report);
         check_isolation(inputs, &mut report);
         check_gitops(inputs, &mut report);
@@ -1675,33 +1677,45 @@ pub(super) fn fault_apps(fault: &FaultObservation) -> Vec<String> {
 pub(super) fn fault_effect(fault: &FaultObservation) -> String {
     let id = fault.id;
     let target = fault.target_app.as_deref().unwrap_or(&fault.target);
-    let mut words = fault.fault_type.split_whitespace();
-    let kind = words.next().unwrap_or_default();
-    let amount = words.next().unwrap_or_default();
     let calls = match &fault.source_app {
         Some(source) => format!("calls from {source} to {target}"),
         None => format!("calls to {target}"),
     };
-    match kind {
-        "delay" => format!(
-            "{calls} are delayed {} by fault {id}",
-            amount.replace("ms", " ms")
+    // Read from the fault's type as data, never from its display text,
+    // which is free to change (#2353).
+    match &fault.kind {
+        FaultType::Delay { delay_ns, .. } => format!(
+            "{calls} are delayed {} ms by fault {id}",
+            delay_ns / 1_000_000
         ),
-        "partition" => format!("{calls} are blocked by fault {id}"),
-        "drop" => format!("{amount} of connections to {target} are dropped by fault {id}"),
-        "dns" => format!("{target}'s name doesn't resolve (NXDOMAIN) because of fault {id}"),
-        "bandwidth" => format!("traffic to {target} is limited to {amount} by fault {id}"),
-        "kill" => format!("{target}'s instances were killed by fault {id}"),
-        "pause" => format!("{target} is paused by fault {id}"),
-        "cpu" => format!(
-            "{target}'s CPU is stressed ({}) by fault {id}",
-            fault.fault_type
+        FaultType::Partition { .. } => format!("{calls} are blocked by fault {id}"),
+        FaultType::Drop { probability } => {
+            format!("{probability}% of connections to {target} are dropped by fault {id}")
+        }
+        FaultType::DnsNxdomain => {
+            format!("{target}'s name doesn't resolve (NXDOMAIN) because of fault {id}")
+        }
+        FaultType::Bandwidth { bytes_per_sec } => format!(
+            "traffic to {target} is limited to {}mbps by fault {id}",
+            bytes_per_sec * 8 / 1_000_000
         ),
-        "memory" => format!(
+        FaultType::Kill { .. } => format!("{target}'s instances were killed by fault {id}"),
+        FaultType::Pause => format!("{target} is paused by fault {id}"),
+        FaultType::CpuStress { .. } => {
+            format!("{target}'s CPU is stressed ({}) by fault {id}", fault.kind)
+        }
+        FaultType::MemoryPressure { .. } => format!(
             "{target} is under memory pressure ({}) by fault {id}",
-            fault.fault_type
+            fault.kind
         ),
-        _ => format!("fault {id} ({}) acts on {target}", fault.fault_type),
+        FaultType::CouncilPartition { .. }
+        | FaultType::DiskIoThrottle { .. }
+        | FaultType::Resume
+        | FaultType::NodeDrain
+        | FaultType::NodeKill { .. }
+        | FaultType::NodePressure { .. } => {
+            format!("fault {id} ({}) acts on {target}", fault.kind)
+        }
     }
 }
 
@@ -2633,6 +2647,42 @@ fn check_registry(inputs: &WtfInputs, report: &mut WtfReport) {
     });
 }
 
+/// A node whose API listener doesn't cover its advertise address (#3032).
+/// Peers and the node's own image pulls call its API at the advertise
+/// address, so all of them fail until it listens there.
+fn check_api_listen(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(registries) = inputs.cluster.registry.value() else {
+        return;
+    };
+    for registry in registries {
+        let Some(mismatch) = registry.api_listen_mismatch else {
+            continue;
+        };
+        report.warnings.push(WtfFinding {
+            id: "api-listen-misses-advertise".to_string(),
+            title: format!(
+                "node {}'s API listens on {}, not at its advertise address {}",
+                registry.node_id, mismatch.listen, mismatch.advertised
+            ),
+            details: vec![
+                "other nodes, and this node's own image pulls, call the API at the \
+                 advertise address, so they fail"
+                    .to_string(),
+            ],
+            suggestion: format!(
+                "restart Bun with --listen {} (or --listen {}); a first node stays on \
+                 loopback only until its first API token exists",
+                mismatch.suggested_listen(),
+                mismatch.advertised
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", registry.node_id),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 /// With more than one namespace, every node must keep them apart. A node
 /// without the eBPF data path lets any namespace reach any other, and
 /// refuses `allow_from`, so the tenant boundary doesn't exist there.
@@ -3459,6 +3509,7 @@ pub(super) mod tests {
                     lost_images: Vec::new(),
                     lost_image_count: 0,
                     needs_mtls: false,
+                    api_listen_mismatch: None,
                 }]),
                 tokens: available(vec![
                     token("admin", "admin", NOW - 10 * DAY, None),
@@ -3571,10 +3622,11 @@ pub(super) mod tests {
 
     /// A fault Smoker reports on `target`, injected by dana 10 minutes ago
     /// for 30.
-    fn fault(id: u64, fault_type: &str, target: &str, source: Option<&str>) -> FaultObservation {
+    fn fault(id: u64, kind: FaultType, target: &str, source: Option<&str>) -> FaultObservation {
         FaultObservation {
             id,
-            fault_type: fault_type.to_string(),
+            fault_type: kind.to_string(),
+            kind,
             target: format!("{target} (reported by node-1)"),
             target_app: Some(target.to_string()),
             namespace: Some("default".to_string()),
@@ -3586,6 +3638,15 @@ pub(super) mod tests {
             reason: Some("game day".to_string()),
             node: None,
             nodes: Vec::new(),
+        }
+    }
+
+    /// A 300 ms delay, on every caller or on `source`'s calls.
+    fn delay_300ms(source: Option<&str>) -> FaultType {
+        FaultType::Delay {
+            delay_ns: 300_000_000,
+            jitter_ns: 0,
+            source_app: source.map(str::to_string),
         }
     }
 
@@ -3668,8 +3729,8 @@ pub(super) mod tests {
     fn a_scoped_diagnosis_keeps_the_faults_on_its_app_and_its_calls() {
         let mut inputs = healthy_inputs();
         inputs.cluster.faults = available(vec![
-            fault(4, "delay 300ms from web", "api", Some("web")),
-            fault(5, "kill", "billing", None),
+            fault(4, delay_300ms(Some("web")), "api", Some("web")),
+            fault(5, FaultType::Kill { count: 1 }, "billing", None),
         ]);
         inputs.app = Some("web".to_string());
 
@@ -3692,7 +3753,12 @@ pub(super) mod tests {
     #[test]
     fn a_scoped_diagnosis_with_no_fault_on_its_app_says_so() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(5, "kill", "billing", None)]);
+        inputs.cluster.faults = available(vec![fault(
+            5,
+            FaultType::Kill { count: 1 },
+            "billing",
+            None,
+        )]);
         inputs.app = Some("web".to_string());
 
         let report = diagnose(&inputs);
@@ -3733,7 +3799,7 @@ pub(super) mod tests {
     fn a_delay_from_web_to_api_is_on_both_apps_findings() {
         let mut inputs = healthy_inputs();
         inputs.cluster.faults =
-            available(vec![fault(4, "delay 300ms from web", "api", Some("web"))]);
+            available(vec![fault(4, delay_300ms(Some("web")), "api", Some("web"))]);
 
         let report = diagnose(&inputs);
 
@@ -3760,7 +3826,8 @@ pub(super) mod tests {
     #[test]
     fn a_kill_on_api_is_the_cause_of_its_crash_loop() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(6, "kill", "api", None)]);
+        inputs.cluster.faults =
+            available(vec![fault(6, FaultType::Kill { count: 1 }, "api", None)]);
         inputs.applications.restarts = available(vec![
             restart(NOW - 300),
             restart(NOW - 200),
@@ -3785,12 +3852,85 @@ pub(super) mod tests {
         );
     }
 
+    /// A fault as the cluster lists it, built from its rule so its type
+    /// travels as data, with display text a person might have reworded
+    /// (#2353).
+    fn reworded(id: u64, fault_type: FaultType, target: &str, text: &str) -> FaultObservation {
+        let mut rule = crate::smoker::types::FaultRule::new(
+            crate::smoker::types::FaultId(id),
+            fault_type,
+            target.to_string(),
+            std::time::Duration::from_secs(30 * 60),
+            "dana".to_string(),
+        );
+        rule.namespace = Some("default".to_string());
+        let mut summary = crate::smoker::types::FaultSummary::from(&rule);
+        summary.fault_type = text.to_string();
+        summary.nodes = vec!["node-1".to_string()];
+        super::super::collect::fault_observation(summary)
+    }
+
+    /// #2353: `wtf` reads what a fault does, and the caller it's limited
+    /// to, from the fault's type as data. Rewording the display text
+    /// changes neither the sentence nor the cause it names.
+    #[test]
+    fn rewording_a_faults_display_text_does_not_change_the_diagnosis() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![
+            reworded(
+                4,
+                FaultType::Delay {
+                    delay_ns: 300_000_000,
+                    jitter_ns: 0,
+                    source_app: Some("web".to_string()),
+                },
+                "api",
+                "slowdown of three tenths of a second",
+            ),
+            reworded(6, FaultType::Kill { count: 1 }, "billing", "terminated"),
+        ]);
+        let billing_restart = |timestamp| RestartObservation {
+            app: "billing".to_string(),
+            instance: Some("billing-0".to_string()),
+            ..restart(timestamp)
+        };
+        inputs.applications.restarts = available(vec![
+            billing_restart(NOW - 300),
+            billing_restart(NOW - 200),
+            billing_restart(NOW - 100),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        for app in ["app.web/default", "app.api/default"] {
+            let finding = finding_on(&report, "fault-on-app", app).expect(app);
+            assert!(
+                finding
+                    .title
+                    .starts_with("calls from web to api are delayed 300 ms by fault 4"),
+                "{}",
+                finding.title
+            );
+        }
+        let crashloop = finding_on(&report, "crashloop", "app.billing/default").expect("crashloop");
+        assert_eq!(
+            crashloop.cause.as_ref().expect("a cause").id,
+            "fault-on-app"
+        );
+        assert!(
+            crashloop.details.iter().any(|detail| detail
+                .starts_with("caused by a fault: billing's instances were killed by fault 6")),
+            "{:?}",
+            crashloop.details
+        );
+    }
+
     /// A delay doesn't make an app unschedulable: a finding the fault
     /// can't explain keeps no cause.
     #[test]
     fn a_fault_names_no_cause_it_cant_explain() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(4, "delay 300ms", "api", None)]);
+        inputs.cluster.faults = available(vec![fault(4, delay_300ms(None), "api", None)]);
         let mut report = diagnose(&inputs);
         report.warnings.push(WtfFinding {
             id: "unschedulable".to_string(),
@@ -4257,7 +4397,15 @@ pub(super) mod tests {
     #[test]
     fn a_cpu_stress_fault_is_the_cause_of_the_throttling() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(8, "cpu 90%", "api", None)]);
+        inputs.cluster.faults = available(vec![fault(
+            8,
+            FaultType::CpuStress {
+                percentage: 90,
+                cores: None,
+            },
+            "api",
+            None,
+        )]);
         inputs.applications.cpu_throttling =
             available(vec![throttling("api", "api-0", 1000, 700, 0..20)]);
 
@@ -5719,6 +5867,7 @@ pub(super) mod tests {
         inputs.cluster.faults = available(vec![FaultObservation {
             id: 3,
             fault_type: "drop 100%".to_string(),
+            kind: FaultType::Drop { probability: 100 },
             target: "api".to_string(),
             target_app: None,
             namespace: None,
@@ -5765,6 +5914,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5796,6 +5946,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: true,
+            api_listen_mismatch: None,
         };
         inputs.cluster.registry = available(vec![node("node-1"), node("node-2")]);
 
@@ -5870,6 +6021,7 @@ pub(super) mod tests {
             lost_images: vec!["web:v1".to_string(), "api:v2".to_string()],
             lost_image_count: 2,
             needs_mtls: false,
+            api_listen_mismatch: None,
         };
         inputs.cluster.registry = available(vec![lost("node-1"), lost("node-2")]);
 
@@ -5903,6 +6055,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5929,6 +6082,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }
     }
 
@@ -7475,6 +7629,57 @@ pub(super) mod tests {
             dead.suggestion.contains("relish decommission-node"),
             "{}",
             dead.suggestion
+        );
+    }
+
+    /// #3032: a node whose API listens on loopback while it advertises a
+    /// routable address fails every image pull; wtf names both addresses.
+    #[test]
+    fn an_api_listener_that_misses_the_advertise_address_is_a_warning_naming_both() {
+        let mut inputs = healthy_inputs();
+        let mismatch = crate::pickle::capability::ApiListenMismatch::check(
+            "127.0.0.1:9117".parse().unwrap(),
+            "192.168.5.15".parse().unwrap(),
+        );
+        inputs.cluster.registry = available(vec![RegistryObservation {
+            api_listen_mismatch: mismatch,
+            ..lone_registry("node-01")
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let findings: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|item| item.id == "api-listen-misses-advertise")
+            .collect();
+        assert_eq!(findings.len(), 1, "{:?}", report.warnings);
+        let finding = findings[0];
+        assert_eq!(finding.affected_resource, "node.node-01");
+        let text = format!(
+            "{} {:?} {}",
+            finding.title, finding.details, finding.suggestion
+        );
+        assert!(text.contains("127.0.0.1:9117"), "{text}");
+        assert!(text.contains("192.168.5.15:9117"), "{text}");
+        assert!(text.contains("image pulls"), "{text}");
+        assert!(
+            finding.suggestion.contains("--listen 0.0.0.0:9117"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    #[test]
+    fn a_covering_api_listener_raises_no_listen_finding() {
+        let report = diagnose(&healthy_inputs());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|item| item.id == "api-listen-misses-advertise"),
+            "{:?}",
+            report.warnings
         );
     }
 }

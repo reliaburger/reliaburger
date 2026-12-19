@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::bun::agent::SidecarState;
+use crate::bun::agent::sidecars::SIDECAR_MAX_BACKOFF;
 
 const WEB: &str = "default__web-0";
 const PROXY: &str = "default__web-0__sidecar-proxy";
@@ -635,7 +636,9 @@ async fn sidecar_records(
     count: usize,
 ) -> Vec<crate::grill::records::InstanceRecord> {
     let directory = crate::grill::records::sidecar_records_dir(records);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Records are written with an fsync from a task, which an instrumented
+    // build under load does slowly: a hang guard, not a verdict (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let mut found = crate::grill::records::load_records(&directory).unwrap();
             if found.len() >= count {
@@ -974,7 +977,9 @@ async fn a_restarted_sidecar_is_recorded_again_and_a_stop_removes_the_records() 
     sidecar_records(records.path(), 2).await;
 
     agent.stop_app("web", "default").await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Records are written with an fsync from a task, which an instrumented
+    // build under load does slowly: a hang guard, not a verdict (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !crate::grill::records::load_records(&directory)
             .unwrap()
             .is_empty()
@@ -1240,10 +1245,12 @@ async fn a_sidecar_in_backoff_at_a_bun_restart_keeps_its_backoff() {
             .is_some_and(|restarts| restarts.due_at_unix_ms.is_some())
     })
     .await;
-    // A one-second backoff is too short to assert on, so make it thirty.
+    // A one-second backoff is too short to assert on, so make it the
+    // longest a backoff can be. Every second the restart below takes comes
+    // off what's left, so the check leaves it half a minute (#2955).
     let restarts = record.sidecar_restarts.unwrap();
-    let thirty_seconds_on = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
-    let due_at_unix_ms = thirty_seconds_on
+    let longest_on = std::time::SystemTime::now() + SIDECAR_MAX_BACKOFF;
+    let due_at_unix_ms = longest_on
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
@@ -1278,11 +1285,13 @@ async fn a_sidecar_in_backoff_at_a_bun_restart_keeps_its_backoff() {
     assert!(
         agent
             .sidecars
-            .due(now + std::time::Duration::from_secs(25))
+            .due(now + std::time::Duration::from_secs(30))
             .is_empty()
     );
     assert_eq!(
-        agent.sidecars.due(now + std::time::Duration::from_secs(31)),
+        agent
+            .sidecars
+            .due(now + SIDECAR_MAX_BACKOFF + std::time::Duration::from_secs(1)),
         [(id(WEB), id(PROXY))]
     );
 }

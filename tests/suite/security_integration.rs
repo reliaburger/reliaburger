@@ -639,12 +639,7 @@ async fn single_node_leader() -> std::sync::Arc<reliaburger::council::node::Coun
     .await
     .unwrap();
     let node = std::sync::Arc::new(node);
-    for _ in 0..80 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 

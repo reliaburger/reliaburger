@@ -260,6 +260,24 @@ impl RuncGrill {
         self.bundle_base.join(".executors")
     }
 
+    /// The node's private directory for `ip -batch` files (#2621).
+    fn ip_batch_directory(&self) -> PathBuf {
+        self.bundle_base.join(".ip-batch")
+    }
+
+    /// Remove what a killed Bun left for this runtime: the `ip -batch`
+    /// files whose commands were running when it died (#2621). Bun calls it
+    /// once at startup, before recovery and before any network setup, while
+    /// it holds the node's data directory alone. A command never runs again
+    /// after a crash (recovery retires or cancels it), and an `ip` already
+    /// running has its file open, so nothing still needs one.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        let directory = self.ip_batch_directory();
+        tokio::task::spawn_blocking(move || netns::remove_ip_batch_leftovers(&directory))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
     pub fn image_store(&self) -> &ImageStore {
         &self.image_store
     }
@@ -347,6 +365,7 @@ impl RuncGrill {
 
             match netns::setup_container_network_with_commands(
                 commands,
+                &self.ip_batch_directory(),
                 instance,
                 self.node_index,
                 container_index,
@@ -1259,6 +1278,31 @@ mod tests {
                 .join("bundles/rootless-writable/rootfs-lower")
                 .exists()
         );
+    }
+
+    /// Bun's startup housekeeping clears the node's `ip -batch` directory
+    /// before any network setup (#2621). A Bun killed while `ip` ran left
+    /// its batch file there; no command ever reads it again.
+    #[tokio::test]
+    async fn startup_housekeeping_clears_the_ip_batch_files_a_crash_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_base = tmp.path().join("bundles");
+        let grill = RuncGrill::new(
+            bundle_base.clone(),
+            pinned_image_store(tmp.path()),
+            false,
+            tmp.path().join("state"),
+            test_owner(),
+        )
+        .unwrap();
+        let leftover = bundle_base.join(".ip-batch").join("rb-ip-batch-left");
+        std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+        std::fs::write(&leftover, "netns add rb-a\n").unwrap();
+        crate::grill::AnyGrill::Runc(grill)
+            .remove_owner_leftovers()
+            .await
+            .unwrap();
+        assert!(!leftover.exists());
     }
 
     #[tokio::test]
@@ -2609,6 +2653,21 @@ mod tests {
                 .find(|m| m.key.name.as_str() == "process_cpu_percent")
                 .map(|m| m.value)
         };
+        // The kernel's own count of the cgroup's CPU time, read around the
+        // collector's window: what the spinner really got. A spinning shell
+        // gets a core on a quiet host and only its share on a busy one, so
+        // a fixed "over 50%" failed there whatever the collector read
+        // (#2955). The reading has to match the kernel's instead.
+        let used = || -> (std::time::Instant, u64) {
+            let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap();
+            let usage = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("usage_usec "))
+                .and_then(|value| value.trim().parse().ok())
+                .expect("cpu.stat has usage_usec");
+            (std::time::Instant::now(), usage)
+        };
+        let first = used();
         collector.refresh();
         collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2616,13 +2675,24 @@ mod tests {
         let by_cgroup =
             cpu(&collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups));
         let by_pid = cpu(&collector.collect_process_metrics(pid, "default/spinner"));
+        let last = used();
 
         grill.kill(&id).await.unwrap();
         let _ = std::fs::remove_dir("/sys/fs/cgroup/reliaburger-test");
 
-        // One spinning shell is about one core, 100%; the launcher about 0.
+        let window = last.0.duration_since(first.0).as_micros() as f64;
+        let spun = (last.1 - first.1) as f64 / window * 100.0;
+        // Even a crowded host gives a spinner some of a core; this only
+        // makes sure there was a spin to see.
+        assert!(spun > 5.0, "the spinner got only {spun}% of a core");
+        // The kernel's window is a little wider than the collector's, so
+        // half of it is the floor. Reading the launcher, as #2722 did, saw
+        // about none of it.
         let by_cgroup = by_cgroup.expect("the cgroup gave a CPU reading");
-        assert!(by_cgroup > 50.0, "the container read as {by_cgroup}% busy");
+        assert!(
+            by_cgroup > spun / 2.0,
+            "the container read as {by_cgroup}% busy while it used {spun}% of a core"
+        );
         let by_pid = by_pid.expect("the launcher is a live process");
         assert!(by_pid < 20.0, "the launcher itself read as {by_pid}% busy");
     }

@@ -6,6 +6,8 @@ This is the lab for spike stages S2 to S4 (the plan and log are `docs/plans/arch
 - up to five aarch64 appliance nodes that install themselves over the network and form a cluster;
 - a virtual Wyse 3040.
 
+It also holds the release gate's hardware lane, `run-lab.sh`, which runs the same checks on real machines ([section 9](#9-the-hardware-lane)).
+
 Everything runs as your user. You don't need root, socket_vmnet or Lima.
 
 The scripts keep their state (VM disks, logs, keys, seeds, downloaded artefacts) in `work/`, which git ignores. Nothing here builds images. CI does that (`.github/workflows/appliance.yml`), and the lab stages what a CI run produced.
@@ -156,6 +158,8 @@ NOWAIT=1 ./os-update.sh 192.168.105.105 <broken-version>
 
 `stage-artefacts.sh --update` serves the broken run's own key beside it, which `os-update.sh` hands to `os-stage`. Each of the two tries has until 150 s after the kernel starts for bun to be healthy and the node to have an address, or the boot check reboots it. After the second, systemd-boot falls back to the previous UKI and slot. Watch it with `./show.sh rb5.serial.log`.
 
+Every lab run now signs with the same lab key ([#2967](https://github.com/reliaburger/reliaburger/issues/2967), [Lab OS signing key](../../docs/releasing.md#lab-os-signing-key)), so the served key is the same file from run to run, and a node installed from one run also takes a later run's update through bun with `relish os upgrade`. A run the lab key's secret didn't reach signs with a throwaway key, and its summary says so.
+
 On x86_64 there's no need for a second run: every lab build carries a broken version of its own in `appliance-x86_64-next`, signed with its key, and CI's "OS fallback" step rolls it out and times the fallback (`image/tests/os-update.sh --fallback`).
 
 `keeper.toml` is a small app with a managed volume that appends a line every time it starts. Deploy it before an update to check that volume data survives.
@@ -176,3 +180,74 @@ This is x86-64 under TCG with a Westmere CPU (no AVX, like the Wyse's Atom), 2 G
 ```
 
 This kills the nodes and Wyses, shuts the server down cleanly and closes any tunnels. The disks stay in `work/`, so `./server-up.sh` and `./rbnode.sh <n> run` pick up where you left off. To start from nothing, delete `work/` yourself.
+
+## 9. The hardware lane
+
+`run-lab.sh` is the release gate's hardware lane (#2656): it reinstalls the lab's real machines (three Dell Wyse 3040s so far) over netboot, claims them, runs every check the QEMU lab can't, and writes the qualification record. [`docs/releasing.md`](../../docs/releasing.md#the-hardware-lane) says when it runs. It started as the run sheet on the maintainer's laptop and moved here with its fixes from the first full runs.
+
+### The config
+
+Everything that names the lab lives in `lab.toml`, which git ignores: the machines (name, MAC, address), the router, and the plugs. Start from the example:
+
+```sh
+cp lab.example.toml lab.toml
+./run-lab.sh ~/wyse-lab/lab-v0.4.1 plan
+```
+
+`hardware/labconf.py` reads it and stops the run before anything touches a machine if it's missing, partial or wrong, listing every problem. The schema, all of it in `lab.example.toml` with comments:
+
+| Key | Says |
+|---|---|
+| `[lab] name` | The cluster's name; the install step's wipe confirmation must repeat it |
+| `[lab] network`, `interface` | The lab's subnet, and the Mac's adapter on its switch |
+| `[lab] ssh_key` | The public key the claim puts on the units |
+| `[lab] failover_address` | A free address for the #2109 failover check (optional) |
+| `[router] address` | The Mac that routes the lab ([`mac/README.md`](mac/README.md)): DHCP, NAT, operator and OS channel |
+| `[router] mac_pf` | `true` when that Mac can cut a unit off with `pfctl` |
+| `[router] channel_port` | The OS channel's port (8000) |
+| `[plugs] keys` | The Tuya keys file, `plugs.json` by default, relative to `lab.toml` |
+| `[[machine]]` | `name`, `mac`, `address`, and optionally `power_plug`, and `cable_plug` or the pair `cable_down`/`cable_up` |
+
+The first three machines have fixed roles. The first takes the ten reboots, the power pull, the network cut and out of tries. The second takes the cable pull, the network-first boot and the SIGKILL drill. The third takes the broken update.
+
+The plugs are Tuya smart plugs on the home network (EIGHTREE ET32 so far), switched locally by `hardware/power.py` with `tinytuya`. `python -m tinytuya wizard` reads each plug's local key from Tuya's cloud once; copy them into `plugs.json` in `power.py`'s format. The keys switch the plugs from anywhere on that network, so `plugs.json`, and the four files the wizard writes, are in `.gitignore`, and `image/tests/test_lab_ignore.py` fails if a rule goes.
+
+### A run
+
+```sh
+RUN=<appliance run id> ./run-lab.sh ~/wyse-lab/lab-v0.4.1 fetch
+LAB_CONFIRM_WIPE=wyse ./run-lab.sh ~/wyse-lab/lab-v0.4.1 all
+```
+
+The steps run in this order, whatever order you name them in, and each leaves `results/.done-<step>`, so `all` picks up where it stopped:
+
+| Step | Does | Who |
+|---|---|---|
+| `fetch` | Downloads the lab build's images and builds or downloads `relish` (only when named) | script |
+| `stopsoak` | Stops the last soak's sampler, boot-log listener and channel server | script |
+| `netboot` | Writes `start-netboot.sh` (never wipes) | you start it, with sudo |
+| `install` | Wipes and reinstalls every machine, confirmed by `relish machines` | you start the install netboot |
+| `claim` | `relish machines claim`, then checks every node is alive | script |
+| `console` | The dashboard on each monitor (#2150); optional | you |
+| `chaos` | The chaos suite after a cold boot (#2242, #286) | script |
+| `fallback` | A broken update falls back (#2143), twice (#2602), and out of tries stays up (#2581) | script |
+| `cable` | The next version with the cable out for both tries (#2245) | plug or router, else you |
+| `update` | A stalled download (#2418), then the rollout to the next version | script |
+| `bootorder` | Network-first with netboot serving (#2603) | script |
+| `netbootoff` | Stops netboot and starts the boot-log listener | you stop netboot |
+| `reboots` | Ten warm reboots | script |
+| `drills` | SIGKILL of Bun, then a reboot of the leader | script |
+| `power` | A power pull on a follower | plug, else you |
+| `pf` | A network cut and restore at the Mac | `pfctl`, else you |
+| `failover` | The #2109 address: a move, a crash of its holder, and staying put | script |
+| `soak` | The soak workload, and `hardware/sample.sh` sampling every node each minute | script |
+| `record` | Writes `docs/qualification/DATE-vX.Y.Z-hardware.md` (runs every time) | script |
+
+A step that couldn't run stops the lane and leaves no marker. A check that ran and failed is a `fail` line in `results/verdicts.tsv`, which the record turns into its table, and the lane carries on, so one bad check doesn't cost the afternoon. `LAB_UNATTENDED=1` turns every question into a failure instead of a wait, and records the console check as not checked. If the lane stops half way, through Ctrl-C or a failed command, it switches back on any plug it turned off and lifts a network cut before it exits.
+
+### What the lane never does
+
+- **Wipe without being told.** Only the `install` step writes the wiping netboot script, and only after `LAB_CONFIRM_WIPE=<lab name>` or the typed answer `wipe <lab name>`. Once the machines are installed, `.installed` exists, and the install step and the script both refuse. On 5 December 2026 a restarted wipe netboot wiped the council's leader, which is why `start-netboot.sh` can never wipe.
+- **Trust a pipe into `grep -q`.** Under `pipefail`, `grep -q` exits at its first match, the writer dies of SIGPIPE, and the pipeline fails on a match. Every check captures the output in a variable first.
+- **Match boot logs by time.** It takes a line mark in `results/01-netboot.log` before each action and reads only what came after.
+- **Ask SSH whether an install finished.** A fresh appliance keeps SSH off until it's claimed, so the install is confirmed by `relish machines` listing the unit's MAC.

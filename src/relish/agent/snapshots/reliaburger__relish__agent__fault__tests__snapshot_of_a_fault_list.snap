@@ -24,7 +24,7 @@ expression: json(&rendered)
         "duration_seconds": 900,
         "id": 3,
         "injected_by": "chaos-shop",
-        "kind": "dns-nxdomain",
+        "kind": "dns nxdomain",
         "namespace": "billing",
         "nodes": [
           "node-3"
@@ -37,7 +37,7 @@ expression: json(&rendered)
         "duration_seconds": 900,
         "id": 2,
         "injected_by": "chaos-shop",
-        "kind": "kill",
+        "kind": "kill 1",
         "namespace": "shop",
         "nodes": [
           "node-2"

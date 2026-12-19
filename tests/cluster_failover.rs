@@ -1218,8 +1218,10 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 320).await;
     let all: Vec<usize> = (0..3).collect();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let check_port = listener.local_addr().unwrap().port();
+    // Leased: the test drops and binds this port again, and a port from
+    // `bind(0)` can be another process's in between (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
 
     write_through_leader(
         &nodes,
@@ -1280,12 +1282,13 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 330).await;
     let all: Vec<usize> = (0..3).collect();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let check_port = listener.local_addr().unwrap().port();
-    // A port nothing listens on: green's check can never pass.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Leased, as every check port here, not from `bind(0)` (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    // A port nothing listens on, so green's check can never pass: port 1,
+    // below every ephemeral range, where a released `bind(0)` port could be
+    // handed to another process that answers (#1844, #3030).
+    let closed_port = 1;
     let app_id = AppId::new("ready", "default");
 
     write_through_leader(
@@ -1455,9 +1458,9 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
     let old_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let old_check = old_listener.local_addr().unwrap().port();
     // The new version's check port: free now, opened 20 s into the rollout.
-    let late = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let late_check = late.local_addr().unwrap().port();
-    drop(late);
+    // Leased, so nobody else can take it, or answer on it, in those 20 s
+    // (#3030).
+    let late_check = bun_process::reserve_port_block(1);
     let app_id = AppId::new("ready", "default");
 
     write_through_leader(
@@ -2791,11 +2794,11 @@ const STAND_IN_PORT: u16 = 6397;
 /// nothing, so the image can't run, and a host process can't enforce a
 /// memory limit, so the template's limit has to go too. The stand-in keeps
 /// the rest of the shape, one instance per member, a port, pinned to its
-/// rack, owned by the controller, and listens on its port with Python's
-/// HTTP server: the app has a `port` and no `[health]`, so it's ready only
-/// once that port accepts a connection (#634). Its image comes from a
-/// registry the platform policies trust, so the controller's writes pass
-/// them.
+/// rack, owned by the controller, and listens on its port with
+/// [`stand_in_command`]: the app has a `port` and no `[health]`, so it's
+/// ready only once that port accepts a connection (#634). Its image comes
+/// from a registry the platform policies trust, so the controller's writes
+/// pass them.
 fn stand_in_pair() -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
@@ -2813,9 +2816,73 @@ fn stand_in_pair() -> String {
             image,
             &format!(
                 "image = \"registry.example.com/postgres:${{version}}\"\n\
-                 command = [\"python3\", \"-m\", \"http.server\", \"{STAND_IN_PORT}\", \"--bind\", \"127.0.0.1\"]\n"
+                 command = {}\n",
+                toml::Value::from(stand_in_command(STAND_IN_PORT))
             ),
         )
+}
+
+/// The stand-in for Postgres: a Python HTTP server on `port`.
+///
+/// Not `python3 -m http.server`: its `HTTPServer` looks up the name of the
+/// address it bound (`socket.getfqdn`) before it listens. Where that reverse
+/// lookup is slow the port refuses connections for as long, and the app is
+/// never ready within the controller's threshold. On the Studio after its
+/// macOS upgrade, Homebrew's Python 3.13 took 35 seconds to look up
+/// `127.0.0.1`, so the controller failed a healthy `db-a` over every run
+/// (#3042). `socketserver.TCPServer` binds and listens without a lookup.
+fn stand_in_command(port: u16) -> Vec<String> {
+    let server = format!(
+        "import http.server as h, socketserver as s; \
+         s.TCPServer.allow_reuse_address = True; \
+         s.TCPServer(('127.0.0.1', {port}), h.SimpleHTTPRequestHandler).serve_forever()"
+    );
+    vec!["python3".to_string(), "-c".to_string(), server]
+}
+
+/// Check that the stand-in accepts connections within a few seconds of
+/// starting, well inside the controller's `CHECK_THRESHOLD` checks, whatever
+/// the host's reverse DNS does (#3042). Python's `http.server` module didn't
+/// on the Studio: it listened only after a 35-second lookup of `127.0.0.1`,
+/// and the failover test then failed at its steady checks, far from the
+/// cause. It runs on a port of its own, before the cluster starts.
+async fn assert_stand_in_listens_promptly() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let command = stand_in_command(port);
+    let mut child = tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let listening = loop {
+        let attempt = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(local(port)),
+        )
+        .await;
+        if matches!(attempt, Ok(Ok(_))) {
+            break true;
+        }
+        if tokio::time::Instant::now() > deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let _ = child.kill().await;
+    assert!(
+        listening,
+        "the stand-in didn't listen on {port} within {:?}; \
+         does the host's reverse DNS lookup of 127.0.0.1 hang?",
+        started.elapsed()
+    );
 }
 
 /// The node, by name, whose report lists `app` running, as the leader in
@@ -2830,6 +2897,12 @@ async fn running_on(nodes: &[WiredNode], among: &[usize], app: &str) -> Option<S
 /// new leader's learning period needs.
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const CHECK_THRESHOLD: u32 = 7;
+/// The threshold while the test waits for an app it has just written to
+/// start. Fifteen seconds is time, and a busy host can spend it all placing
+/// and starting a fresh app; the controller would then fail over from an app
+/// that was only slow (#2955). Misses count only while the app has no
+/// running instance, so this changes nothing once it runs.
+const PATIENT_THRESHOLD: u32 = 1_000;
 
 /// Wait one interval, then check once with the controller, logging what it
 /// decided.
@@ -2864,6 +2937,7 @@ async fn check_once(
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() {
     assert!(cluster_tests_enabled());
+    assert_stand_in_listens_promptly().await;
     let operator = admin_token("operator");
     let mut fixture = Fixture::new();
     let mut nodes = vec![
@@ -2900,8 +2974,11 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
     .await;
     assert_eq!(status, 200, "{body}");
 
-    // The controller talks to the node on rack b, which survives.
-    let api = controller::Api::new(controller::Settings {
+    // The controller talks to the node on rack b, which survives. One
+    // controller, so one count of misses, checks through either API: the
+    // patient one while an app it wrote starts, the real threshold while
+    // the test expects a failover or none.
+    let settings = controller::Settings {
         endpoint: format!("http://127.0.0.1:{}", nodes[1].api_port),
         token: scoped.plaintext.clone(),
         ca_cert: None,
@@ -2909,15 +2986,20 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         namespace: "pg".to_string(),
         manifest: stand_in_pair(),
         threshold: CHECK_THRESHOLD,
+    };
+    let api = controller::Api::new(settings.clone()).unwrap();
+    let patient = controller::Api::new(controller::Settings {
+        threshold: PATIENT_THRESHOLD,
+        ..settings
     })
     .unwrap();
     let mut db_failover = controller::Controller::default();
 
     wait_until(
         "the controller starts db-a, running on rack a",
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         async || {
-            let decision = check_once(&mut db_failover, &api).await;
+            let decision = check_once(&mut db_failover, &patient).await;
             matches!(decision, Some(controller::Decision::Wait { .. }))
                 && running_on(&nodes, &[0, 1, 2], "db-a").await.as_deref()
                     == Some(nodes[0].name.as_str())
@@ -2946,15 +3028,21 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
 
     kill(&nodes[0]).await;
     wait_until(
-        "the controller fails over to db-b, running on rack b",
+        "the controller fails over to db-b",
         Duration::from_secs(150),
         async || {
             check_once(&mut db_failover, &api).await;
             let state = nodes[1].council.desired_state().await;
-            !state.apps.contains_key(&db_a)
-                && state.apps.contains_key(&db_b)
-                && running_on(&nodes, &[1, 2], "db-b").await.as_deref()
-                    == Some(nodes[1].name.as_str())
+            !state.apps.contains_key(&db_a) && state.apps.contains_key(&db_b)
+        },
+    )
+    .await;
+    wait_until(
+        "db-b runs on rack b",
+        Duration::from_secs(120),
+        async || {
+            check_once(&mut db_failover, &patient).await;
+            running_on(&nodes, &[1, 2], "db-b").await.as_deref() == Some(nodes[1].name.as_str())
         },
     )
     .await;

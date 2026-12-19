@@ -1,0 +1,9 @@
+# Wyse soak: a BusyBox job every minute, so the cron path, Raft and job cleanup run all the time.
+[job.tick]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo tick at $(date -u +%H:%M)"]
+schedule = "* * * * *"
+cpu = "50m-100m"
+memory = "16Mi-32Mi"
+max_attempts = 2
+task_timeout_secs = 50

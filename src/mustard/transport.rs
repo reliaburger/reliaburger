@@ -488,7 +488,9 @@ mod tests {
         let dst = t2.local_addr().unwrap();
 
         t1.send(dst, &ping_msg("node-1")).await.unwrap();
-        let (_, msg) = tokio::time::timeout(std::time::Duration::from_millis(500), t2.recv())
+        // Hang guards here and below on a loopback UDP round trip, which takes
+        // microseconds; a busy host can stretch it (#2955).
+        let (_, msg) = tokio::time::timeout(std::time::Duration::from_secs(5), t2.recv())
             .await
             .unwrap()
             .unwrap();
@@ -532,7 +534,7 @@ mod tests {
 
         gate.restore();
         t1.send(dst, &ping_msg("node-1")).await.unwrap();
-        let (_, received) = tokio::time::timeout(std::time::Duration::from_millis(500), t2.recv())
+        let (_, received) = tokio::time::timeout(std::time::Duration::from_secs(5), t2.recv())
             .await
             .unwrap()
             .unwrap();
@@ -571,7 +573,7 @@ mod tests {
         msg.extension = Some(an_extension());
         t1.send(dst, &msg).await.unwrap();
 
-        let (_, received) = tokio::time::timeout(std::time::Duration::from_millis(500), t2.recv())
+        let (_, received) = tokio::time::timeout(std::time::Duration::from_secs(5), t2.recv())
             .await
             .unwrap()
             .unwrap();
@@ -590,7 +592,7 @@ mod tests {
         msg.extension = Some(an_extension());
         t1.send(dst, &msg).await.unwrap();
 
-        let (_, received) = tokio::time::timeout(std::time::Duration::from_millis(500), t2.recv())
+        let (_, received) = tokio::time::timeout(std::time::Duration::from_secs(5), t2.recv())
             .await
             .unwrap()
             .unwrap();
@@ -619,7 +621,7 @@ mod tests {
         let raw = tokio::net::UdpSocket::bind(addr(0)).await.unwrap();
         raw.send_to(&datagram, dst).await.unwrap();
 
-        let (_, received) = tokio::time::timeout(std::time::Duration::from_millis(500), t2.recv())
+        let (_, received) = tokio::time::timeout(std::time::Duration::from_secs(5), t2.recv())
             .await
             .unwrap()
             .unwrap();
@@ -637,7 +639,7 @@ mod tests {
         let dst = t2.local_addr().unwrap();
 
         t1.send(dst, &ping_msg("node-1")).await.unwrap();
-        let (_, msg) = tokio::time::timeout(std::time::Duration::from_millis(500), t2.recv())
+        let (_, msg) = tokio::time::timeout(std::time::Duration::from_secs(5), t2.recv())
             .await
             .unwrap()
             .unwrap();
