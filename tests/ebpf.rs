@@ -4739,6 +4739,92 @@ fn orphan_cleanup_keeps_a_live_or_stopped_owners_hooks() {
 /// Retiring a stopped owner, as `bun retire` does, unhooks it and removes
 /// its owner record, so deleting the data directory afterwards leaves
 /// nothing behind (#3033).
+/// A data directory bind-mounted from the same filesystem has its source's
+/// device, so once it's unmounted only the recorded mount ID shows that its
+/// pins may still have an owner (#3055). Real mounts, real `statx`; the
+/// classification needs no kernel pins, so private directories stand in
+/// for bpffs and /run.
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn an_unmounted_same_filesystem_bind_mount_keeps_its_pins() {
+    use nix::mount::{MsFlags, mount, umount};
+    use std::os::unix::fs::MetadataExt;
+    assert!(ebpf_tests_enabled());
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let source = root.join("source");
+    let data = root.join("data");
+    std::fs::create_dir_all(source.join("kernel-policy")).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    mount(
+        Some(&source),
+        &data,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    struct Unmount(PathBuf);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            let _ = umount(&self.0);
+        }
+    }
+    let mounted = Unmount(data.clone());
+    let pins = root.join("bpf/reliaburger-bind");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(pins.join("onion_connect_link"), "pin").unwrap();
+    let state = data.join("kernel-policy");
+    std::fs::write(
+        state.join("owner.json"),
+        serde_json::json!({ "pin_directory": pins }).to_string(),
+    )
+    .unwrap();
+    let records = root.join("records");
+    drop(kernel_owners::claim_record(&records, &pins, &state).unwrap());
+    assert_eq!(
+        std::fs::metadata(&data).unwrap().dev(),
+        std::fs::metadata(&root).unwrap().dev(),
+        "the bind mount shares its source's device"
+    );
+    assert_ne!(
+        kernel_owners::mount_id(&data),
+        kernel_owners::mount_id(&root)
+    );
+    assert!(matches!(
+        kernel_owners::classify(&records, &pins).unwrap(),
+        kernel_owners::PinOwner::Stopped { .. }
+    ));
+    drop(mounted);
+    // An empty mount point on the parent's own device is left.
+    assert!(data.is_dir() && !state.exists());
+    assert!(matches!(
+        kernel_owners::remove_orphan(&records, &pins).unwrap(),
+        kernel_owners::PinOwner::Unverifiable { .. }
+    ));
+    assert!(pins.join("onion_connect_link").exists());
+    // A plain deletion of an ordinary directory is still proven.
+    std::fs::remove_dir(&data).unwrap();
+    std::fs::create_dir_all(root.join("plain/kernel-policy")).unwrap();
+    let plain_pins = root.join("bpf/reliaburger-plain");
+    std::fs::create_dir(&plain_pins).unwrap();
+    std::fs::write(
+        root.join("plain/kernel-policy/owner.json"),
+        serde_json::json!({ "pin_directory": plain_pins }).to_string(),
+    )
+    .unwrap();
+    drop(
+        kernel_owners::claim_record(&records, &plain_pins, &root.join("plain/kernel-policy"))
+            .unwrap(),
+    );
+    std::fs::remove_dir_all(root.join("plain")).unwrap();
+    assert!(matches!(
+        kernel_owners::remove_orphan(&records, &plain_pins).unwrap(),
+        kernel_owners::PinOwner::Orphaned { .. }
+    ));
+    assert!(!plain_pins.exists());
+}
+
 #[test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 fn retiring_a_stopped_owner_removes_its_hooks_and_record() {

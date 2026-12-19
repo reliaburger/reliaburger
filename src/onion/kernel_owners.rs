@@ -47,7 +47,7 @@ pub const PIN_PREFIX: &str = "reliaburger-";
 
 /// The format of a record. Before 1.0 a change bumps this and nothing reads
 /// the old one: an unreadable record is reported, never acted on.
-const RECORD_VERSION: u32 = 2;
+const RECORD_VERSION: u32 = 3;
 
 /// Records and manifests are a few hundred bytes; refuse anything larger.
 const MAX_FILE_BYTES: u64 = 16384;
@@ -76,6 +76,11 @@ struct Record {
     /// directory counts as deleted only if what's left of the path is still
     /// on the device it was on, and nothing missing was a mount point.
     devices: [u64; 3],
+    /// The same three paths' mount IDs, where the kernel reports them
+    /// (`statx`, Linux 5.8+). A bind mount from the same filesystem has its
+    /// source's device but a mount of its own, so only this tells that it
+    /// was a mount point (#3055).
+    mounts: Option<[u64; 3]>,
 }
 
 /// A held owner record. Dropping it releases the lock and keeps the file,
@@ -128,16 +133,18 @@ fn check_records_directory(records: &Path) -> io::Result<()> {
 
 /// A record is a regular file only we own and can write, with one name: a
 /// hard link would let a claim truncate some other file.
-fn check_record_file(file: &File) -> io::Result<()> {
+fn check_record_file(file: &File, path: &Path) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != euid()
         || metadata.mode() & 0o777 != 0o600
         || metadata.nlink() != 1
     {
-        return Err(io::Error::other(
-            "kernel owner record must be a private regular file with one link",
-        ));
+        return Err(io::Error::other(format!(
+            "kernel owner record {} must be a private regular file with one link; \
+             remove it if no Bun is running",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -185,6 +192,19 @@ pub fn recorded_cgroup(state_directory: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("ownership manifest names no cgroup"))
 }
 
+/// Whether a state directory's manifest says retirement finished, so its
+/// pins are gone and its empty pin directory can go too.
+pub fn retirement_finished(state_directory: &Path) -> bool {
+    read_manifest(state_directory)
+        .ok()
+        .and_then(|manifest| {
+            manifest
+                .get("phase")
+                .and_then(|phase| phase.as_str().map(str::to_owned))
+        })
+        .is_some_and(|phase| phase == "Retired")
+}
+
 /// Whether a running Bun holds the state directory's ownership lock.
 pub fn owner_lock_held(state_directory: &Path) -> io::Result<bool> {
     let file = match OpenOptions::new()
@@ -203,19 +223,71 @@ pub fn owner_lock_held(state_directory: &Path) -> io::Result<bool> {
     }
 }
 
-/// The devices of a state directory's grandparent, parent and itself.
-fn devices_of(state_directory: &Path) -> io::Result<[u64; 3]> {
+/// A state directory's grandparent, parent and itself.
+fn lineage(state_directory: &Path) -> io::Result<[&Path; 3]> {
     let data = state_directory
         .parent()
         .ok_or_else(|| io::Error::other("state directory has no data directory"))?;
     let anchor = data
         .parent()
         .ok_or_else(|| io::Error::other("data directory has no parent"))?;
+    Ok([anchor, data, state_directory])
+}
+
+/// The devices of a state directory's grandparent, parent and itself.
+fn devices_of(state_directory: &Path) -> io::Result<[u64; 3]> {
+    let [anchor, data, state] = lineage(state_directory)?;
     Ok([
         std::fs::metadata(anchor)?.dev(),
         std::fs::metadata(data)?.dev(),
-        std::fs::metadata(state_directory)?.dev(),
+        std::fs::metadata(state)?.dev(),
     ])
+}
+
+/// Their mount IDs, if the kernel reports every one.
+fn mounts_of(state_directory: &Path) -> io::Result<Option<[u64; 3]>> {
+    let [anchor, data, state] = lineage(state_directory)?;
+    Ok(match (mount_id(anchor), mount_id(data), mount_id(state)) {
+        (Some(anchor), Some(data), Some(state)) => Some([anchor, data, state]),
+        _ => None,
+    })
+}
+
+/// The ID of the mount `path` is on, from `statx`. `None` where the kernel
+/// can't say (before Linux 5.8) or off Linux.
+#[cfg(target_os = "linux")]
+pub fn mount_id(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // Ask for the 64-bit unique ID (Linux 6.8+), which is never reused, and
+    // the older one; a kernel answers with one and says which.
+    let wanted = nix::libc::STATX_MNT_ID | nix::libc::STATX_MNT_ID_UNIQUE;
+    let mut answer = std::mem::MaybeUninit::<nix::libc::statx>::zeroed();
+    // SAFETY: `path` is a NUL-terminated C string that outlives the call, and
+    // `answer` points to writable memory the size of `struct statx`, which
+    // the kernel fills on success; we read it only after a zero return.
+    let result = unsafe {
+        nix::libc::statx(
+            nix::libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            wanted,
+            answer.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    // SAFETY: statx returned 0, so the kernel wrote the struct, and it was
+    // zero-initialised before that anyway.
+    let answer = unsafe { answer.assume_init() };
+    (answer.stx_mask & wanted != 0).then_some(answer.stx_mnt_id)
+}
+
+/// Off Linux there are no mount IDs to compare.
+#[cfg(not(target_os = "linux"))]
+pub fn mount_id(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// Take and write the record for `pin_directory`, owned by
@@ -255,6 +327,7 @@ fn claim_record_within(
         pin_directory: pin_directory.to_owned(),
         state_directory: state_directory.to_owned(),
         devices: devices_of(state_directory)?,
+        mounts: mounts_of(state_directory)?,
     })?;
     // A cleanup may delete the file between our open and our lock; then we
     // hold a lock nobody else can find, so open it again.
@@ -267,7 +340,7 @@ fn claim_record_within(
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(&path)?;
-        check_record_file(&file)?;
+        check_record_file(&file, &path)?;
         let lock = FileLock::lock_within(file, patience).map_err(|error| match error {
             FileLockError::Busy => io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -385,20 +458,34 @@ fn provably_deleted(recorded: [u64; 3], deepest: usize, device: u64) -> bool {
         && (deepest + 1..3).all(|index| recorded[index] == recorded[index - 1])
 }
 
+/// Whether a missing state directory was deleted, by devices and, where
+/// they were recorded, mount IDs. Recorded mount IDs that can't be read now
+/// prove nothing.
+fn deletion_proven(record: &Record, deepest: usize, device: u64, mount: Option<u64>) -> bool {
+    provably_deleted(record.devices, deepest, device)
+        && match (record.mounts, mount) {
+            (Some(recorded), Some(mount)) => provably_deleted(recorded, deepest, mount),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+}
+
 /// Classify a record whose state directory is missing.
 fn missing_state(record: &Record, data_directory: &Path) -> io::Result<PinOwner> {
     let anchor = data_directory.parent().unwrap_or(data_directory);
     let mut deepest = None;
     for (index, path) in [anchor, data_directory].into_iter().enumerate() {
         match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_dir() => deepest = Some((index, metadata.dev())),
+            Ok(metadata) if metadata.is_dir() => {
+                deepest = Some((index, metadata.dev(), mount_id(path)));
+            }
             Ok(_) => break,
             Err(error) if error.kind() == io::ErrorKind::NotFound => break,
             Err(error) => return Err(error),
         }
     }
     Ok(match deepest {
-        Some((index, device)) if provably_deleted(record.devices, index, device) => {
+        Some((index, device, mount)) if deletion_proven(record, index, device, mount) => {
             PinOwner::Orphaned {
                 data_directory: data_directory.to_owned(),
                 reason: OrphanReason::DataDirectoryGone,
@@ -425,7 +512,7 @@ fn inspect(
     let Ok(file) = open_regular(&path) else {
         return Ok((PinOwner::Unrecorded, None));
     };
-    if check_record_file(&file).is_err() {
+    if check_record_file(&file, &path).is_err() {
         return Ok((PinOwner::Unrecorded, None));
     }
     let lock = match FileLock::try_lock(file) {
@@ -557,13 +644,22 @@ pub fn remove_orphan(records: &Path, pin_directory: &Path) -> io::Result<PinOwne
 }
 
 /// Unpin every entry of a pin directory, then remove it. Pins are files on
-/// bpffs; a directory inside isn't ours, so it stops the removal.
+/// bpffs; a directory inside isn't ours, so it stops the removal, and so
+/// does a pin directory that is a symlink.
 pub fn remove_pins(pin_directory: &Path) -> io::Result<()> {
-    let entries = match std::fs::read_dir(pin_directory) {
-        Ok(entries) => entries,
+    // A symlink here would make `read_dir` unlink the files it points at.
+    match std::fs::symlink_metadata(pin_directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                pin_directory.display()
+            )));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
-    };
+    }
+    let entries = std::fs::read_dir(pin_directory)?;
     for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_dir() {

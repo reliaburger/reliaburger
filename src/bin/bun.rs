@@ -1188,21 +1188,36 @@ fn retire_pins(
     pins: &std::path::Path,
 ) -> anyhow::Result<()> {
     use reliaburger::onion::ebpf::loader::OnionEbpf;
-    let retired = OnionEbpf::retire_owned_state(cgroup, state, pins);
-    // Remove the pin directory even if only the owner record was left:
-    // it's empty once retirement has unpinned everything.
-    let removed = match std::fs::remove_dir(pins) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    };
-    retired.map_err(|error| {
+    let retired = OnionEbpf::retire_owned_state(cgroup, state, pins).map_err(|error| {
         anyhow::anyhow!(
             "cannot retire the kernel policy in {}: {error}",
             state.display()
         )
-    })?;
-    removed.with_context(|| format!("cannot remove {}", pins.display()))
+    });
+    finish_retirement(retired, state, pins)
+}
+
+/// Remove the empty pin directory once retirement has unpinned everything:
+/// when it succeeded, or when it failed only after the manifest said
+/// `Retired` (removing the owner record). Any other failure leaves it, so a
+/// Bun that started in between keeps the directory it's about to pin into
+/// (#3055).
+#[cfg_attr(not(all(feature = "ebpf", target_os = "linux")), allow(dead_code))]
+fn finish_retirement(
+    retired: anyhow::Result<()>,
+    state: &std::path::Path,
+    pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    if retired.is_ok() || reliaburger::onion::kernel_owners::retirement_finished(state) {
+        let removed = match std::fs::remove_dir(pins) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        retired?;
+        return removed.with_context(|| format!("cannot remove {}", pins.display()));
+    }
+    retired
 }
 
 #[cfg(not(all(feature = "ebpf", target_os = "linux")))]
@@ -1252,12 +1267,19 @@ fn cleanup_orphaned_pins(
     }
     for (directory, owner) in &found {
         writeln!(out, "{}  {owner}", directory.display())?;
-        if *owner == PinOwner::Unrecorded {
-            writeln!(
+        match owner {
+            PinOwner::Unrecorded => writeln!(
                 out,
                 "    if no Bun on this host made these, remove them with: sudo rm -r {}",
                 directory.display()
-            )?;
+            )?,
+            PinOwner::Unverifiable { data_directory } => writeln!(
+                out,
+                "    if {} is really gone, not just unmounted, remove these with: sudo rm -r {}",
+                data_directory.display(),
+                directory.display()
+            )?,
+            _ => {}
         }
     }
     let orphans: Vec<_> = found
@@ -5349,13 +5371,23 @@ mod tests {
             terminal: bool,
             answer: &str,
         ) -> (anyhow::Result<()>, String) {
+            self.run_only(None, confirmed, terminal, answer)
+        }
+
+        fn run_only(
+            &self,
+            only: Option<&std::path::Path>,
+            confirmed: bool,
+            terminal: bool,
+            answer: &str,
+        ) -> (anyhow::Result<()>, String) {
             let bpffs = self.root.path().join("bpf");
             let records = self.root.path().join("records");
             let host = CleanupHost {
                 bpffs: &bpffs,
                 prefix: "reliaburger-",
                 records: &records,
-                only: None,
+                only,
                 terminal,
             };
             let mut out = Vec::new();
@@ -5422,6 +5454,74 @@ mod tests {
                 .contains("1 orphaned pin directories could not be removed")
         );
         assert!(out.contains("cannot remove"), "{out}");
+    }
+
+    /// The hidden `--pin-directory` looks at that directory only.
+    #[test]
+    fn cleanup_of_one_pin_directory_leaves_the_others() {
+        let host = PinHost::new();
+        let (result, out) = host.run_only(Some(&host.pins("kept")), true, false, "");
+        result.unwrap();
+        assert!(!out.contains("reliaburger-gone"), "{out}");
+        assert!(out.contains("no orphaned pins"), "{out}");
+        assert!(host.pins("gone").exists());
+        let (result, out) = host.run_only(Some(&host.pins("gone")), true, false, "");
+        result.unwrap();
+        assert!(out.contains("removed"), "{out}");
+        assert!(!host.pins("gone").exists());
+    }
+
+    /// Pins whose data directory can't be seen are kept, with the way out
+    /// for when it really is gone (#3055).
+    #[test]
+    fn cleanup_says_how_to_remove_unverifiable_pins_by_hand() {
+        let host = PinHost::new();
+        let record = host.root.path().join("records/reliaburger-gone");
+        let mut written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        written["devices"] = serde_json::json!([1, 2, 2]);
+        std::fs::write(&record, serde_json::to_vec(&written).unwrap()).unwrap();
+        let (result, out) = host.run(true, false, "");
+        result.unwrap();
+        assert!(out.contains("unverifiable"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "is really gone, not just unmounted, remove these with: sudo rm -r {}",
+                host.pins("gone").display()
+            )),
+            "{out}"
+        );
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn a_finished_retirement_removes_the_empty_pin_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let pins = root.path().join("pins");
+        std::fs::create_dir(&pins).unwrap();
+        finish_retirement(Ok(()), &root.path().join("state"), &pins).unwrap();
+        assert!(!pins.exists());
+    }
+
+    /// A failure before the manifest says Retired leaves the pin directory:
+    /// a Bun starting in that moment is about to pin into it (#3055).
+    #[test]
+    fn a_failed_retirement_keeps_the_pin_directory_unless_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("kernel-policy");
+        std::fs::create_dir(&state).unwrap();
+        let pins = root.path().join("pins");
+        std::fs::create_dir(&pins).unwrap();
+        let failed = || Err(anyhow::anyhow!("claim refused"));
+        std::fs::write(state.join("owner.json"), r#"{"phase":"Preparing"}"#).unwrap();
+        assert!(finish_retirement(failed(), &state, &pins).is_err());
+        assert!(pins.exists());
+        // Only the owner record was left: the pins are gone, so is the
+        // directory, and the error still says what failed.
+        std::fs::write(state.join("owner.json"), r#"{"phase":"Retired"}"#).unwrap();
+        let error = finish_retirement(failed(), &state, &pins).unwrap_err();
+        assert!(error.to_string().contains("claim refused"));
+        assert!(!pins.exists());
     }
 
     #[test]

@@ -1015,8 +1015,10 @@ lists every Bun pin directory on the machine with who owns it, and removes
 the orphaned ones after asking (`--yes` to skip the question). It never
 touches a running Bun's pins or a stopped one's. A data directory it can't
 see isn't proof of deletion: if the directory's disk is unmounted, or was its
-own filesystem, the pins are reported as unverifiable and kept. Mount it
-again first; then `bun retire` (or the next Bun) takes it from there. It can't tell pins made
+own filesystem or a bind mount, the pins are reported as unverifiable and
+kept. Mount it again first; then `bun retire` (or the next Bun) takes it from
+there. If the volume is really gone, the listing prints the `sudo rm -r` that
+removes those pins by hand. It can't tell pins made
 before 0.4.1 from a running Bun's, so it only lists those, with the `rm`
 that removes them.
 
