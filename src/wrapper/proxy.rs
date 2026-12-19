@@ -1599,6 +1599,7 @@ async fn do_proxy(
         let Some(upstream_req) = upstream_req else {
             continue;
         };
+        let (upstream_req, mut exchange) = super::upstream::watch(upstream_req);
         let sent = tokio::select! {
             biased;
             _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1620,6 +1621,8 @@ async fn do_proxy(
             let Some(retry_req) = retry_req else {
                 break;
             };
+            let (retry_req, retry_exchange) = super::upstream::watch(retry_req);
+            exchange = retry_exchange;
             let retried = tokio::select! {
                 biased;
                 _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1632,6 +1635,7 @@ async fn do_proxy(
         }
         match sent {
             Ok(resp) => {
+                exchange.answered(&resp);
                 let mut response = Response::builder().status(resp.status());
 
                 // Copy end-to-end response headers only. Drop hop-by-hop headers
