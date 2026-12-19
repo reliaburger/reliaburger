@@ -1162,7 +1162,9 @@ refused and 5 for anything else, in every output format. `-o json` prints the ag
 envelope. The lists live in `relish apps` (one row per app, problems first;
 `relish apps NAME` or `--instances` for instances, and `relish apps NAME
 --spec` for an app's spec with its secrets left out) and `relish nodes`
-(version, usage and allocation per node); both filter with `--unhealthy`.
+(version, usage and allocation per node, and every reason a node is cordoned
+with who set it, from the council's one cordon record); both filter with
+`--unhealthy`.
 
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
@@ -2029,7 +2031,8 @@ Node-level faults have a separate privilege boundary. The caller must be an
 Admin, `[testing].allowed_operations` must contain `"alter_node_state"`, and
 the command must include `--acknowledge` and a non-zero duration. `node-drain`
 publishes not-ready evidence so the scheduler moves placements while cluster
-traffic stays live. `node-kill` closes gossip, Raft and reporting traffic;
+traffic stays live, and cordons the node in the council's cordon record until
+the fault is released. `node-kill` closes gossip, Raft and reporting traffic;
 `--containers` also kills local workloads. Both reverse on expiry. A manual
 clear needs the owning node because fault IDs are node-local:
 `relish fault clear <id> --node <node>`. Once peers have removed

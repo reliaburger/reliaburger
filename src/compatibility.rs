@@ -491,6 +491,10 @@ pub struct Compatibility {
 /// parsing the text. A list without `kind` doesn't decode, so a node from
 /// before can't hand the rail a list it would misread as "nothing out of
 /// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// The cordon record (#2106): `DesiredState::cordons` (no serde default),
+/// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
+/// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
+/// can't read the entry or the snapshot; this bump already keeps it out.
 /// A sidecar's own health check (#1315, #3089): `health` on `SidecarSpec`,
 /// in every applied config the council stores and every app spec nodes
 /// exchange, and `not_ready`, a new `SidecarState` in `/v1/status`

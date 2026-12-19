@@ -140,7 +140,7 @@ pub const RULES: &[DecisionRule] = &[
             (
                 "reason",
                 "no_ready_node, no_label_match, no_container_runtime, no_capable_node, \
-                 host_port_taken or no_room",
+                 host_port_taken, no_room or every_node_cordoned",
             ),
             ("placed", "replicas that have a node"),
             ("wanted", "replicas the app wants"),

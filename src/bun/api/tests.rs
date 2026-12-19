@@ -1495,10 +1495,12 @@ async fn setup_with_leases_council_and_arrays(
     let store = crate::sesame::auth::new_token_store();
     *store.write().await = tokens;
     // A fake executor that succeeds every task, so runs finish.
-    let directory = tempfile::tempdir().unwrap();
+    // Lasts until the process exits: the leader loop outlives the test's
+    // body, and would write the tasks again after a `TempDir` went (#3039).
+    let directory = crate::process_scratch::process_scratch_dir();
     let node = crate::bun::task_array_node::TaskArrayNode::new(
         crate::bun::task_array_node::TaskArrayNodeConfig {
-            root: directory.keep().join("tasks"),
+            root: directory.join("tasks"),
             policy: Default::default(),
             default_concurrency: 8,
             backoff: (std::time::Duration::ZERO, std::time::Duration::ZERO),
@@ -6316,10 +6318,12 @@ async fn workload_admission_fixture(
             }
         }
     });
-    let directory = Arc::new(tempfile::tempdir().unwrap());
+    // Lasts until the process exits: the leader loop outlives the test's
+    // body, and would write the tasks again after a `TempDir` went (#3039).
+    let directory = crate::process_scratch::process_scratch_dir();
     let node = crate::bun::task_array_node::TaskArrayNode::new(
         crate::bun::task_array_node::TaskArrayNodeConfig {
-            root: directory.path().join("tasks"),
+            root: directory.join("tasks"),
             policy: crate::config::process_workloads::ProcessWorkloadsConfig {
                 mount_isolation: false,
                 allowed_binaries: vec!["/bin/sh".into(), "/bin/true".into()],
@@ -6380,8 +6384,7 @@ async fn workload_admission_fixture(
         None,
         None,
         Some(service),
-    )
-    .layer(axum::Extension(directory));
+    );
     (app, council, rx)
 }
 
