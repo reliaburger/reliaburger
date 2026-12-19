@@ -171,6 +171,7 @@ fn make_request(
     targeting: &FaultTargeting,
 ) -> FaultRequest {
     FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type,
@@ -1002,6 +1003,7 @@ mod tests {
 
     fn summary(id: u64, node: &str, service: &str) -> FaultSummary {
         FaultSummary {
+            author: None,
             task_index: None,
             id,
             fault_type: "kill".to_string(),

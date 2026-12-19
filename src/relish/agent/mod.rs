@@ -107,7 +107,7 @@ pub enum AgentCommand {
     Explain(why::ExplainArgs),
     /// What changed in a window: events, audit and deploys, newest first
     Timeline(timeline::TimelineArgs),
-    /// Every active fault you may see, on every node, soonest to expire first.
+    /// Smoker faults: list them; inject and clear them with a --faults agent token.
     Fault(fault::FaultOptions),
     /// Whether the cluster can take the latest release: `ready`,
     /// `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`.
@@ -396,6 +396,8 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::Explain => Some(schema_of::<diagnose::ExplainData>()),
         CommandName::Timeline => Some(schema_of::<timeline::TimelineData>()),
         CommandName::FaultList => Some(schema_of::<fault::FaultListData>()),
+        CommandName::FaultInject => Some(schema_of::<fault::FaultInjectData>()),
+        CommandName::FaultClear => Some(schema_of::<fault::FaultClearData>()),
         CommandName::UpgradeCheck => Some(schema_of::<upgrade_check::UpgradeCheckData>()),
         CommandName::Verify => Some(schema_of::<verify::VerifyData>()),
         CommandName::Report => Some(schema_of::<report::ReportData>()),
@@ -774,6 +776,8 @@ mod tests {
                 "explain",
                 "timeline",
                 "fault list",
+                "fault inject",
+                "fault clear",
                 "upgrade-check",
                 "verify",
                 "report",

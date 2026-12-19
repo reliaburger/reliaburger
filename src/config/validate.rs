@@ -117,10 +117,17 @@ impl Config {
     /// full path, so the node or the scheduler refuses it unless that bare
     /// name is allowlisted word for word. That's possible, so this warns
     /// rather than refuses.
+    ///
+    /// It's also a health check that looks like a probe of a dependency
+    /// and still restarts the instance when it fails (#2971): see
+    /// [`super::health_lint`].
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for (name, app) in &self.app {
             let namespace = app.namespace.as_deref().unwrap_or("default");
+            warnings.extend(super::health_lint::dependency_check_warning(
+                namespace, name, app,
+            ));
             for binary in crate::meat::filter::host_init_binaries(app) {
                 let binary = binary.to_string_lossy();
                 if binary.contains('/') {
@@ -134,6 +141,23 @@ impl Config {
             }
         }
         warnings
+    }
+
+    /// Things in a valid config worth knowing that are probably meant, one
+    /// line each. Only `relish lint -o json` (or `-o yaml`) carries them:
+    /// printed, they'd be a line for nearly every app on every deploy.
+    ///
+    /// Today that's an app with a `port` and no `[health]`, which gets the
+    /// implicit TCP check: it decides traffic but never restarts a hung
+    /// instance (#2971).
+    pub fn advice(&self) -> Vec<String> {
+        self.app
+            .iter()
+            .filter_map(|(name, app)| {
+                let namespace = app.namespace.as_deref().unwrap_or("default");
+                super::health_lint::implicit_check_advice(namespace, name, app)
+            })
+            .collect()
     }
 
     /// Refuse an app whose env value, inline config file, or command,

@@ -3323,6 +3323,20 @@ async fn running_helper(runtime: &reliaburger::grill::ProcessGrill) -> nix::unis
     .expect("timed out waiting for the executor helper")
 }
 
+/// Asserts the captured output's last bytes are the executor's marker for
+/// output cut off after exit. They're the end of `tail`, or of `head` when
+/// the whole output fit there: `tail` only fills once `head` is full, and
+/// `head` and `tail` are contiguous while `tail` is shorter than the marker.
+fn assert_ends_with_truncation_marker(output: &reliaburger::bun::task_executor::CapturedOutput) {
+    let end = [output.head.as_slice(), output.tail.as_slice()].concat();
+    assert!(
+        end.ends_with(b"\n[reliaburger: output written after exit truncated]\n"),
+        "{} bytes, ending {:?}",
+        output.total_bytes,
+        String::from_utf8_lossy(&end[end.len().saturating_sub(80)..])
+    );
+}
+
 /// Output still buffered in an enlarged pipe at exit must all arrive; output
 /// that never stops after exit is cut off with a visible marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3375,13 +3389,19 @@ async fn cgroup_host_executor_drains_output_buffered_at_exit() {
         )
         .await;
     assert!(endless.outcome.succeeded(), "{endless:?}");
-    let tail = &endless.output.tail;
-    assert!(
-        tail.ends_with(b"\n[reliaburger: output written after exit truncated]\n"),
-        "{} bytes, tail {:?}",
-        endless.output.total_bytes,
-        String::from_utf8_lossy(&tail[tail.len().saturating_sub(80)..])
-    );
+    assert_ends_with_truncation_marker(&endless.output);
+    // A descendant that hasn't written by the time the command exits (on a
+    // loaded host, `yes` above may not have run yet) leaves the marker as the
+    // whole output. That fits in `head`, and `tail` stays empty (#3029).
+    let silent = runner
+        .run(
+            &shell_task(&template, 3, "(sleep 2; /usr/bin/yes) & exit 0"),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .await;
+    assert!(silent.outcome.succeeded(), "{silent:?}");
+    assert_ends_with_truncation_marker(&silent.output);
     wait_until("the executor retires", || {
         budget.available() == budget.capacity()
     })

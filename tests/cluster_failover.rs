@@ -3907,6 +3907,7 @@ async fn the_dashboard_clears_a_fault_another_node_holds() {
 
     // A fault on web that the follower holds.
     let request = reliaburger::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: reliaburger::smoker::types::FaultType::DnsNxdomain,
@@ -3997,6 +3998,177 @@ async fn the_dashboard_clears_a_fault_another_node_holds() {
             .contains(&fault),
         "the follower still holds fault {fault}"
     );
+    fixture.root.cancel();
+}
+
+/// #2845: an agent token with the fault grant injects a fault on a
+/// follower, which checks the agent rails, the lease included, against its
+/// own replica of the council's leases. Revoking the token on the leader
+/// then clears the fault on the follower, and leaves a person's fault
+/// alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn revoking_an_agents_chaos_token_clears_its_faults_on_every_node() {
+    assert!(cluster_tests_enabled());
+    let operator = admin_token("operator");
+    let mut fixture = Fixture::new();
+    let faults = || NodePlacement {
+        test_operations: true,
+        ..NodePlacement::default()
+    };
+    let mut nodes = vec![
+        fixture
+            .start_node_with(740, vec![], false, Some(operator.token.clone()), faults())
+            .await,
+    ];
+    for index in 741..743 {
+        let seed = fixture.gossip(740);
+        nodes.push(
+            fixture
+                .start_node_with(
+                    index,
+                    vec![seed],
+                    false,
+                    Some(operator.token.clone()),
+                    faults(),
+                )
+                .await,
+        );
+    }
+    let (leader, followers) = settled_roles(&nodes).await;
+    let holder = &nodes[followers[0]];
+    let mut chaos = reliaburger::sesame::token::create_token(
+        "holmes-chaos",
+        reliaburger::sesame::types::ApiRole::Deployer,
+        reliaburger::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["shop-staging".to_string()]),
+        },
+        Some(std::time::SystemTime::now() + Duration::from_secs(3600)),
+    )
+    .unwrap();
+    chaos.token.kind = reliaburger::sesame::types::TokenKind::Agent;
+    chaos.token.fault_grant = Some(reliaburger::sesame::types::FaultGrant {
+        sponsor: "operator".to_string(),
+        sponsor_principal: "token:operator".to_string(),
+    });
+    // In the council, where the revoke reads the grant, and in every node's
+    // store, where requests authenticate.
+    for token in [&operator.token, &chaos.token] {
+        nodes[leader]
+            .council
+            .write(RaftRequest::CreateApiToken(token.clone()))
+            .await
+            .unwrap();
+    }
+    grant(&nodes, &chaos.token).await;
+
+    for app in ["web", "api"] {
+        let spec: reliaburger::config::app::AppSpec = toml::from_str(&format!(
+            "image = \"{app}:v1\"\nreplicas = 1\nnamespace = \"shop-staging\""
+        ))
+        .unwrap();
+        nodes[leader]
+            .council
+            .write(RaftRequest::AppSpec {
+                app_id: AppId::new(app, "shop-staging"),
+                spec: Box::new(spec),
+            })
+            .await
+            .unwrap();
+    }
+    let dns = |app: &str| reliaburger::smoker::types::FaultRequest {
+        author: None,
+        workload: Default::default(),
+        task_index: None,
+        fault_type: reliaburger::smoker::types::FaultType::DnsNxdomain,
+        target_service: app.to_string(),
+        namespace: Some("shop-staging".to_string()),
+        target_instance: None,
+        target_node: Some(holder.name.clone()),
+        duration: Duration::from_secs(300),
+        injected_by: String::new(),
+        reason: Some("game day".to_string()),
+        include_leader: false,
+        override_safety: false,
+        acknowledged: true,
+    };
+
+    // No lease yet: the follower refuses it.
+    let (status, body) = post_json(
+        holder,
+        &chaos.plaintext,
+        "/v1/fault",
+        &serde_json::to_string(&dns("web")).unwrap(),
+    )
+    .await
+    .expect("the leader answers");
+    assert_eq!(status, 403, "{body}");
+
+    let (status, body) = post_json(
+        &nodes[leader],
+        &chaos.plaintext,
+        "/v1/leases",
+        &serde_json::json!({
+            "target": {"kind": "namespace", "namespace": "shop-staging"},
+            "purpose": "game day",
+            "ttl_seconds": 900,
+        })
+        .to_string(),
+    )
+    .await
+    .expect("the leader answers");
+    assert_eq!(status, 200, "{body}");
+    // The holder sees the lease once its replica has it.
+    let mut injected = (0, serde_json::Value::Null);
+    wait_until(
+        "the agent's fault lands on the follower",
+        Duration::from_secs(30),
+        async || {
+            injected = post_json(
+                holder,
+                &chaos.plaintext,
+                "/v1/fault",
+                &serde_json::to_string(&dns("web")).unwrap(),
+            )
+            .await
+            .unwrap_or((0, serde_json::Value::Null));
+            injected.0 == 200
+        },
+    )
+    .await;
+    let (status, body) = post_json(
+        holder,
+        &operator.plaintext,
+        "/v1/fault",
+        &serde_json::to_string(&dns("api")).unwrap(),
+    )
+    .await
+    .expect("the follower answers");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(local_fault_ids(holder, &operator.plaintext).await.len(), 2);
+
+    let (status, body) = post_json(
+        &nodes[leader],
+        &operator.plaintext,
+        "/v1/token/revoke",
+        &serde_json::json!({"name": "holmes-chaos"}).to_string(),
+    )
+    .await
+    .expect("the leader answers");
+    assert_eq!(status, 200, "{body}");
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/v1/fault", holder.api_port))
+        .bearer_auth(&operator.plaintext)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("the follower answers");
+    let left: Vec<reliaburger::smoker::types::FaultSummary> =
+        response.json().await.expect("a fault list");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].target_service, "api");
+    assert_eq!(left[0].injected_by, "operator");
     fixture.root.cancel();
 }
 
