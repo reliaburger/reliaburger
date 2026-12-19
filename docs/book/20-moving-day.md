@@ -691,6 +691,38 @@ drained under the rollout's own name, that `web` never has fewer than its two
 replicas, that no node is told to update while it still holds one, and that
 the nodes go one at a time with the leader last, uncordoned at the end.
 
+## A promise with a version number
+
+`relish test --profile full-runc` runs whatever the catalogue holds, and
+that's the right shape for acceptance: a new case just joins. A conformance
+claim needs the opposite shape. "This cluster moves workloads safely" means
+something only if two reports that both say it ran the same cases. So
+`--profile move` judges its run against a manifest, a list of required case
+names with a version, `move/1`, in `src/testkit/conformance.rs`:
+
+```rust
+pub const MOVE: Manifest = Manifest {
+    name: "move",
+    version: 1,
+    required: &[
+        "move_cold_volume_keeps_every_acknowledged_write",
+        "move_cold_runs_at_most_one_generation",
+        "move_cold_refuses_a_cordoned_target",
+        "move_cold_postgres_keeps_every_commit_across_a_to_b_to_a",
+    ],
+};
+```
+
+`&'static [&'static str]` reads as "a borrowed slice of borrowed strings,
+both living for the whole program": the list is baked into the binary, so a
+`const` can hold it without allocating. `judge` walks it and sorts each name
+into missing (no result), not passed (skipped, failed, unknown, or a pass
+with only inferred evidence) or fine, and a run narrowed with `--filter` is
+`Partial` whatever its cases did. The cases themselves come with cold moves
+(#657). Until then a move run names all four as missing, which is the honest
+answer, and a test pins that none of them exists yet so whoever adds the
+first one has to look at the manifest again.
+
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared

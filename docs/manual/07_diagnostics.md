@@ -683,6 +683,16 @@ timeouts and unconfirmed cleanup. The server must grant
 `provision_isolated_workloads`. Any failure exits non-zero. `--chaos` runs the
 destructive recovery catalogue instead; see `chaos`.
 
+`--profile move` is a conformance profile: it runs the `moves` cases and
+judges them against a versioned manifest (`move/1`) that names every case it
+requires. The report says `conformant` only when each required case ran and
+passed on observed evidence; a missing, skipped, failed or unknown case, or
+one that passed on inferred evidence alone, makes it `not conformant`, and a
+run narrowed with `--filter` is `partial`. Anything but `conformant` exits
+non-zero, and `-o json` carries the verdict in `conformance`. Until cold
+moves ship (#657) the catalogue has none of the manifest's cases, so every
+move run names them all as missing.
+
 From a laptop, `relish test` works against a `relish local` cluster with or
 without `--endpoint`. It reaches the other nodes through the node it's
 connected to when it can't reach them directly, and it uses the registry and

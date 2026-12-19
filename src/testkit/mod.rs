@@ -19,6 +19,7 @@ pub mod bench;
 pub mod bun_binary;
 pub mod cases;
 pub mod chaos;
+pub mod conformance;
 pub mod context;
 pub mod deadline;
 pub mod lease;

@@ -314,7 +314,7 @@ struct TestOptions {
     /// Confirm real fault injection without granting server authority.
     #[arg(long, requires = "chaos")]
     yes: bool,
-    /// Acceptance profile: development, full-runc, full-apple, process-grill.
+    /// Acceptance profile: development, full-runc, full-apple, process-grill, or move (conformance).
     #[arg(long, default_value = "development")]
     profile: String,
     /// Readable rbtest-* prefix; each case receives a unique suffix.
