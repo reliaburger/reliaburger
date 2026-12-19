@@ -1832,6 +1832,13 @@ mod tests {
         layer
     }
 
+    /// How long a test waits before calling a call hung. Not a speed
+    /// budget: a real unpack flushes the filesystem, which a loaded host can
+    /// stretch to seconds (#3046), so these tests prove their claims by
+    /// ordering or by request counts instead. Under nextest's 60 s kill, so
+    /// the test's own message is what's reported.
+    const HANG_GUARD: Duration = Duration::from_secs(45);
+
     #[tokio::test]
     async fn a_published_generation_is_returned_while_another_unpack_holds_the_lock() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1847,11 +1854,10 @@ mod tests {
         // or a second pull of it would.
         let lock = store.generation_lock(&generation).await;
         let _busy = lock.lock().await;
-        let again = tokio::time::timeout(
-            Duration::from_secs(1),
-            store.unpack_to(vec![layer], tag_root),
-        )
-        .await;
+        // The lock stays held until the end of the test, so a call that
+        // waited for it would never return: finishing at all proves it
+        // didn't wait. The timeout only turns that hang into a failure.
+        let again = tokio::time::timeout(HANG_GUARD, store.unpack_to(vec![layer], tag_root)).await;
 
         assert!(
             matches!(&again, Ok(Ok(path)) if *path == generation),
@@ -1869,15 +1875,22 @@ mod tests {
         // The slow image's unpack holds its generation's lock throughout.
         let slow_generation = store.rootfs_generation_path(&tag_root, &[slow]);
         let lock = store.generation_lock(&slow_generation).await;
-        let _unpacking = lock.lock().await;
+        let unpacking = lock.lock().await;
 
-        let unpacked = tokio::time::timeout(
-            Duration::from_secs(5),
-            store.unpack_to(vec![other], tag_root),
-        )
-        .await;
+        // The other image's unpack extracts, flushes and measures a real
+        // tree; on macOS the flush is a whole-system `sync()`, which on a
+        // busy host takes seconds (#3046). So the proof is ordering, not
+        // speed: it finishes while the slow lock is still held, which it
+        // couldn't if it waited for it. The timeout only catches a hang.
+        let unpacked =
+            tokio::time::timeout(HANG_GUARD, store.unpack_to(vec![other], tag_root)).await;
 
         assert!(matches!(unpacked, Ok(Ok(_))), "{unpacked:?}");
+        assert!(
+            lock.try_lock().is_err(),
+            "the slow unpack's lock was still held when the other finished"
+        );
+        drop(unpacking);
     }
 
     #[tokio::test]
@@ -4033,7 +4046,7 @@ mod tests {
     /// Let one stalled request hit its per-attempt ceiling in simulated time,
     /// then return to real time so the retry reaches the real HTTP fixture.
     async fn expire_stalled_attempt(received: &tokio::sync::Notify, ceiling: std::time::Duration) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
+        tokio::time::timeout(HANG_GUARD, received.notified())
             .await
             .unwrap();
         // Pause only after the real HTTP server receives the request, so
@@ -4791,7 +4804,9 @@ mod tests {
             })
             .collect();
         for pull in burst {
-            let pulled = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+            // The proof is the zero request count below; this only
+            // catches a pull stuck retrying the rate-limited registry.
+            let pulled = tokio::time::timeout(HANG_GUARD, pull)
                 .await
                 .expect("a warm pull waited on the rate-limited registry")
                 .unwrap()
