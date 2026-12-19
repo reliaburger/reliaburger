@@ -2422,10 +2422,13 @@ The usual causes, and their fixes:
   and await it before the directory goes, or, where the fixture can't, use
   `process_scratch_dir()` from
   [`tests/support/process_scratch.rs`](../tests/support/process_scratch.rs)
-  (`crate::process_scratch` in the library's tests): a directory under one
+  (`crate::process_scratch` in the library's tests; `ScratchDir` stands in
+  for a fixture's `TempDir` where callers only read `path()`): a directory under one
   root per test process, which `atexit` removes when the process exits.
   Nextest runs each test in its own process, so that is the test's end.
-  `tests/placement.rs` keeps its nodes there too, because its restart tests
+  The registry tests' `test_state` uses one: a test that drops a stalled
+  upload leaves Pickle's `initiate_upload` blocking task to create the
+  upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
   start a node again on the directory a stopped one left.
 - **Python's `tempfile.mkdtemp()` with no cleanup.** Use
   `tempfile.TemporaryDirectory()`, with `self.addCleanup(directory.cleanup)`

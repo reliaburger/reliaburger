@@ -47,6 +47,21 @@ def describe(leftovers):
     return "\n".join(f"  {count:>{width}}  {name}" for name, count in counts.most_common())
 
 
+def sample(root, leftovers, entries=10, paths=3):
+    """A few paths inside the first leftovers: what wrote them shows there."""
+    lines = []
+    for name in leftovers[:entries]:
+        found = []
+        for directory, subdirectories, files in os.walk(os.path.join(root, name)):
+            subdirectories.sort()
+            for file in sorted(files):
+                found.append(os.path.relpath(os.path.join(directory, file), root))
+            if len(found) >= paths:
+                break
+        lines.append(f"  {name}: {', '.join(found[:paths]) if found else '(no files)'}")
+    return "\n".join(lines)
+
+
 def remove(root):
     # A test may leave a directory read-only (a chmod 0500 fixture), and
     # rmtree can't delete inside it until it's writable again.
@@ -91,7 +106,8 @@ def main(argv):
     if leftovers:
         entries = "entry" if len(leftovers) == 1 else "entries"
         print(f"tmp_leaks: `{' '.join(command)}` left {len(leftovers)} {entries} in its "
-              f"temporary directory (#3039, docs/testing.md):\n{describe(leftovers)}",
+              f"temporary directory (#3039, docs/testing.md):\n{describe(leftovers)}\n"
+              f"Inside them:\n{sample(root, leftovers)}",
               file=sys.stderr)
     if keep:
         if leftovers:

@@ -65,6 +65,11 @@ class TmpLeaksTests(unittest.TestCase):
         self.assertIn("#3039", result.stderr)
         self.assertEqual(list(self.parent.iterdir()), [])
 
+    def test_a_leak_shows_what_is_inside_so_its_writer_can_be_found(self):
+        result = self.shell('mkdir -p "$TMPDIR/.tmpAbC123/uploads"; touch "$TMPDIR/.tmpAbC123/uploads/x"')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(".tmpAbC123: .tmpAbC123/uploads/x", result.stderr)
+
     def test_the_suites_own_failure_wins_over_a_leak(self):
         result = self.shell('mkdir "$TMPDIR/leak"; exit 7')
         self.assertEqual(result.returncode, 7)

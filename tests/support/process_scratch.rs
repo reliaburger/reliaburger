@@ -61,3 +61,27 @@ pub fn process_scratch_dir() -> PathBuf {
         // The root's removal at exit takes this with it.
         .keep()
 }
+
+/// A [`process_scratch_dir`] with `TempDir`'s `path()`, for a fixture that
+/// returned a `TempDir` and whose callers only read its path. Dropping it
+/// deletes nothing; the process's exit does.
+#[derive(Debug)]
+pub struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    /// A fresh, empty directory that lasts until the process exits.
+    pub fn new() -> Self {
+        Self(process_scratch_dir())
+    }
+
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Default for ScratchDir {
+    fn default() -> Self {
+        Self::new()
+    }
+}
