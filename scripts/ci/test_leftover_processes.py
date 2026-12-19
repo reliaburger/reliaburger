@@ -237,8 +237,14 @@ class MakefileTests(unittest.TestCase):
                 continue
             checked.append(target)
             with self.subTest(target=target):
-                self.assertIn("$(RUN_STARTED)", recipe)
-                self.assertIn("$(RUN_TMPDIR)", recipe)
+                if target == "test":
+                    # The portable suite's directory comes from the leak
+                    # guard (#3039), which writes it to the same file.
+                    self.assertIn('date +%s > "$(TARGET_DIR)/test-run-$@-started"', recipe)
+                    self.assertIn("$(TMP_GUARD_RUN) $(NEXTEST)", recipe)
+                else:
+                    self.assertIn("$(RUN_STARTED)", recipe)
+                    self.assertIn("$(RUN_TMPDIR)", recipe)
                 self.assertIn("|| { $(LEFTOVER_CHECK); exit 1; }", recipe)
                 self.assertEqual(lines[-1].strip(), "$(LEFTOVER_CHECK)")
         for gated in ("test", "test-slow", "test-linux", "test-cluster", "test-upgrade",
@@ -249,7 +255,7 @@ class MakefileTests(unittest.TestCase):
         # `make test` and `make test-cluster` side by side in one checkout
         # mustn't read each other's start time or temporary directory.
         text = MAKEFILE.read_text()
-        for variable in ("RUN_STARTED", "LEFTOVER_CHECK"):
+        for variable in ("RUN_STARTED", "LEFTOVER_CHECK", "TMP_GUARD_RUN"):
             definition = next(line for line in text.splitlines()
                               if line.startswith(f"{variable} ="))
             self.assertIn("$@", definition)
