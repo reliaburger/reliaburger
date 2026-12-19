@@ -2794,11 +2794,11 @@ const STAND_IN_PORT: u16 = 6397;
 /// nothing, so the image can't run, and a host process can't enforce a
 /// memory limit, so the template's limit has to go too. The stand-in keeps
 /// the rest of the shape, one instance per member, a port, pinned to its
-/// rack, owned by the controller, and listens on its port with Python's
-/// HTTP server: the app has a `port` and no `[health]`, so it's ready only
-/// once that port accepts a connection (#634). Its image comes from a
-/// registry the platform policies trust, so the controller's writes pass
-/// them.
+/// rack, owned by the controller, and listens on its port with
+/// [`stand_in_command`]: the app has a `port` and no `[health]`, so it's
+/// ready only once that port accepts a connection (#634). Its image comes
+/// from a registry the platform policies trust, so the controller's writes
+/// pass them.
 fn stand_in_pair() -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
@@ -2816,9 +2816,73 @@ fn stand_in_pair() -> String {
             image,
             &format!(
                 "image = \"registry.example.com/postgres:${{version}}\"\n\
-                 command = [\"python3\", \"-m\", \"http.server\", \"{STAND_IN_PORT}\", \"--bind\", \"127.0.0.1\"]\n"
+                 command = {}\n",
+                toml::Value::from(stand_in_command(STAND_IN_PORT))
             ),
         )
+}
+
+/// The stand-in for Postgres: a Python HTTP server on `port`.
+///
+/// Not `python3 -m http.server`: its `HTTPServer` looks up the name of the
+/// address it bound (`socket.getfqdn`) before it listens. Where that reverse
+/// lookup is slow the port refuses connections for as long, and the app is
+/// never ready within the controller's threshold. On the Studio after its
+/// macOS upgrade, Homebrew's Python 3.13 took 35 seconds to look up
+/// `127.0.0.1`, so the controller failed a healthy `db-a` over every run
+/// (#3042). `socketserver.TCPServer` binds and listens without a lookup.
+fn stand_in_command(port: u16) -> Vec<String> {
+    let server = format!(
+        "import http.server as h, socketserver as s; \
+         s.TCPServer.allow_reuse_address = True; \
+         s.TCPServer(('127.0.0.1', {port}), h.SimpleHTTPRequestHandler).serve_forever()"
+    );
+    vec!["python3".to_string(), "-c".to_string(), server]
+}
+
+/// Check that the stand-in accepts connections within a few seconds of
+/// starting, well inside the controller's `CHECK_THRESHOLD` checks, whatever
+/// the host's reverse DNS does (#3042). Python's `http.server` module didn't
+/// on the Studio: it listened only after a 35-second lookup of `127.0.0.1`,
+/// and the failover test then failed at its steady checks, far from the
+/// cause. It runs on a port of its own, before the cluster starts.
+async fn assert_stand_in_listens_promptly() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let command = stand_in_command(port);
+    let mut child = tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let listening = loop {
+        let attempt = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(local(port)),
+        )
+        .await;
+        if matches!(attempt, Ok(Ok(_))) {
+            break true;
+        }
+        if tokio::time::Instant::now() > deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let _ = child.kill().await;
+    assert!(
+        listening,
+        "the stand-in didn't listen on {port} within {:?}; \
+         does the host's reverse DNS lookup of 127.0.0.1 hang?",
+        started.elapsed()
+    );
 }
 
 /// The node, by name, whose report lists `app` running, as the leader in
@@ -2873,6 +2937,7 @@ async fn check_once(
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() {
     assert!(cluster_tests_enabled());
+    assert_stand_in_listens_promptly().await;
     let operator = admin_token("operator");
     let mut fixture = Fixture::new();
     let mut nodes = vec![
