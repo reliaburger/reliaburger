@@ -84,7 +84,7 @@ class Signing(unittest.TestCase):
 
 class LabChannel(unittest.TestCase):
     """A CI lab build's channel: the next version, signed with the run's
-    throwaway key instead of the release key."""
+    lab key instead of the release key."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

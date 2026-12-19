@@ -15,8 +15,9 @@ Subcommands, each run by .github/workflows/appliance.yml:
       the channel vouches for the whole release; bun and relish verify it
       (src/os/channel.rs).
   lab-channel --key KEY.der --version V --out DIR ARCH=SUMS...
-      The same channel for a CI lab build, signed with that run's throwaway
-      key (DER PKCS#8) instead of the release key, which it never reads. It
+      The same channel for a CI lab build, signed with the run's lab key
+      (DER PKCS#8, from lab-key) instead of the release key, which it never
+      reads. It
       names the run's next version, the one the lab updates to.
   lab-key --out DIR
       Write the key a lab build signs with: DIR/key.der (DER PKCS#8, owner
@@ -269,7 +270,7 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     c.add_argument("sums", nargs="+", help="ARCH=path/to/reliaburger-os_V.SHA256SUMS")
     lab = sub.add_parser("lab-channel")
-    lab.add_argument("--key", required=True, help="the run's throwaway Ed25519 key, DER PKCS#8")
+    lab.add_argument("--key", required=True, help="the run's lab Ed25519 key, DER PKCS#8 (lab-key writes it)")
     lab.add_argument("--version", required=True)
     lab.add_argument("--out", required=True)
     lab.add_argument("sums", nargs="+", help="ARCH=path/to/reliaburger-os_V.SHA256SUMS")
