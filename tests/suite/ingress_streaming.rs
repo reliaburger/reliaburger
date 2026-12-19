@@ -661,3 +661,196 @@ async fn a_backend_answer_followed_by_a_reset_reaches_a_client_still_writing() {
         "{failures} of {runs} lost the backend's answer"
     );
 }
+
+/// Read one request head off a raw socket, or `None` if the connection
+/// ends first.
+async fn next_request_head(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.ok()?);
+    }
+    String::from_utf8(head).ok()
+}
+
+/// A raw keep-alive backend that answers an upload early and then drops
+/// the connection under the next request.
+///
+/// A request with an `x-early` header is answered 401 at once, its body
+/// unread, and the answer keeps the connection alive: no `connection:
+/// close`. The backend then reads and drops what follows until the next
+/// request on that connection begins, and resets the connection under it,
+/// the way a server that gives up on an unread upload behaves. Any other
+/// request is read to the end of its `content-length` and answered 200.
+/// Returns the port and the number of connections accepted.
+async fn early_answer_keep_alive() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                while let Some(head) = next_request_head(&mut socket).await {
+                    let head = head.to_ascii_lowercase();
+                    if head.contains("x-early:") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 11\r\n\r\nwho are you")
+                            .await;
+                        reset_at_the_next_request(socket).await;
+                        return;
+                    }
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; length];
+                    if socket.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, accepted)
+}
+
+/// Read and drop bytes until another request starts on `socket`, then
+/// reset the connection.
+async fn reset_at_the_next_request(mut socket: tokio::net::TcpStream) {
+    let mut seen = Vec::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => seen.extend_from_slice(&buffer[..read]),
+        }
+        if seen.windows(6).any(|window| window == b"POST /") {
+            break;
+        }
+        // Keep only a tail long enough to hold a split "POST /".
+        let keep = seen.len().saturating_sub(5);
+        seen.drain(..keep);
+    }
+    let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+    drop(socket);
+}
+
+/// Send a raw request through the proxy and read the whole response.
+async fn raw_exchange(address: &str, request: &[u8]) -> String {
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    socket.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    let _ = socket.read_to_end(&mut response).await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// A streamed upload the backend answers before the proxy has sent all of
+/// it. The client reads the answer, then finishes its body.
+async fn upload_answered_early(address: &str) -> String {
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    socket
+        .write_all(b"POST / HTTP/1.1\r\nhost: web.test\r\nx-early: yes\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    // More than the proxy buffers, so the body streams to the backend.
+    let piece = vec![b'x'; 64 * 1024];
+    for _ in 0..(MIB / piece.len()) + 2 {
+        socket
+            .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+            .await
+            .unwrap();
+        socket.write_all(&piece).await.unwrap();
+        socket.write_all(b"\r\n").await.unwrap();
+    }
+    let mut answer = Vec::new();
+    let mut buffer = [0u8; 1024];
+    // The proxy streams the answer chunked, so look for its text.
+    while !answer.windows(11).any(|window| window == b"who are you") {
+        match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => answer.extend_from_slice(&buffer[..read]),
+        }
+    }
+    // The rest of the body, after the answer: the proxy's request to the
+    // backend ends only now.
+    socket
+        .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+        .await
+        .unwrap();
+    socket.write_all(&piece).await.unwrap();
+    socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    let _ = socket.read_to_end(&mut answer).await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// A backend that answers an upload early and keeps the connection alive
+/// may still drop it a moment later. The proxy must not reuse that
+/// connection: a POST sent down it is lost to the reset and can't be sent
+/// again, so its client got a 502 from a healthy backend (#3053).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_after_an_early_answer_does_not_reuse_that_connection() {
+    let (port, accepted) = early_answer_keep_alive().await;
+    let (url, shutdown) = proxy(port, ingress(None, Some("64Mi")), WrapperConfig::default()).await;
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let runs = 5;
+    for run in 0..runs {
+        let early = upload_answered_early(address).await;
+        assert!(early.starts_with("HTTP/1.1 401"), "run {run}: {early}");
+        // Long enough for the connection to go back to the pool.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next = raw_exchange(
+            address,
+            b"POST / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello",
+        )
+        .await;
+        assert!(next.starts_with("HTTP/1.1 200"), "run {run}: {next}");
+    }
+    // Each early answer cost its connection: the plain POSTs that followed
+    // went on new ones.
+    assert!(accepted.load(Ordering::SeqCst) >= runs + 1);
+    shutdown.cancel();
+}
+
+/// Ordinary requests, buffered and streamed, still share one kept-alive
+/// backend connection: only an early answer stops a connection's reuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_answered_after_their_body_reuse_one_backend_connection() {
+    let (port, accepted) = early_answer_keep_alive().await;
+    let (url, shutdown) = proxy(port, ingress(None, Some("64Mi")), WrapperConfig::default()).await;
+    let address = url.trim_start_matches("http://").trim_end_matches('/');
+    let big = 2 * MIB;
+    let mut streamed = format!(
+        "POST / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\ncontent-length: {big}\r\n\r\n"
+    )
+    .into_bytes();
+    streamed.extend(std::iter::repeat_n(b'x', big));
+    let requests: [&[u8]; 4] = [
+        b"POST / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello",
+        b"GET / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\n\r\n",
+        &streamed,
+        b"POST / HTTP/1.1\r\nhost: web.test\r\nconnection: close\r\ncontent-length: 5\r\n\r\nagain",
+    ];
+    for (index, request) in requests.iter().enumerate() {
+        let response = raw_exchange(address, request).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "request {index}: {response}"
+        );
+        // Long enough for the connection to go back to the pool.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    shutdown.cancel();
+}
