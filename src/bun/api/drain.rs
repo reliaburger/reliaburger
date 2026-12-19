@@ -3,8 +3,9 @@
 //!
 //! The three writes act on a node's ability to take work, so they need an
 //! unscoped `Admin` (`authorize_cluster_admin`), like decommissioning, and
-//! go to the leader, which writes them to the council. The status read is
-//! answered from this node's replica of the council's state.
+//! go to the leader, which writes them to the council. The status read goes
+//! to the leader too: a drain is done only once the drained node's own
+//! report shows what moved has stopped, and the leader holds the reports.
 
 use super::*;
 use crate::cluster::cordon::CordonReason;
@@ -55,6 +56,22 @@ async fn require_member(state: &ApiState, node: &str) -> Result<(), Response> {
         StatusCode::NOT_FOUND,
         format!("no live node named {node} (relish nodes lists them)"),
     ))
+}
+
+/// Who is setting a cordon or a drain, which the council records. A node
+/// whose API has no tokens yet lets every request through with no
+/// principal, and the council would refuse the empty name in words that
+/// read like the operator's mistake, so this says what's wrong instead.
+// `Response` is large, but it is the reply the handler sends as-is.
+#[allow(clippy::result_large_err)]
+fn setter(auth: Option<&crate::sesame::auth::AuthContext>) -> Result<String, Response> {
+    auth.map(|auth| auth.principal_id.clone()).ok_or_else(|| {
+        refuse(
+            StatusCode::UNAUTHORIZED,
+            "a cordon or drain records who set it, and this node's API has no API tokens yet, \
+             so there's no one to name: create the cluster's first token and use it",
+        )
+    })
 }
 
 /// Write one request to the council, mapping its answer to a response.
@@ -117,10 +134,10 @@ pub(super) async fn node_cordon_handler(
     if let Err(response) = require_member(&state, &node).await {
         return response;
     }
-    let set_by = auth
-        .as_deref()
-        .map(|auth| auth.principal_id.clone())
-        .unwrap_or_default();
+    let set_by = match setter(auth.as_deref()) {
+        Ok(set_by) => set_by,
+        Err(response) => return response,
+    };
     crate::bun::audit::annotate(crate::bun::audit::AuditNote {
         details: std::collections::BTreeMap::from([("target_node".to_string(), node.clone())]),
         ..crate::bun::audit::AuditNote::default()
@@ -230,10 +247,10 @@ pub(super) async fn node_drain_handler(
     if let Err(response) = require_member(&state, &node).await {
         return response;
     }
-    let set_by = auth
-        .as_deref()
-        .map(|auth| auth.principal_id.clone())
-        .unwrap_or_default();
+    let set_by = match setter(auth.as_deref()) {
+        Ok(set_by) => set_by,
+        Err(response) => return response,
+    };
     crate::bun::audit::annotate(crate::bun::audit::AuditNote {
         details: std::collections::BTreeMap::from([
             ("target_node".to_string(), node.clone()),
@@ -254,7 +271,7 @@ pub(super) async fn node_drain_handler(
     if let Err(response) = write(council, start).await {
         return response;
     }
-    drain_status_response(council, &node, now).await
+    drain_status_response(&state, council, &node, now).await
 }
 
 /// `GET /v1/nodes/{node}/drain`: where the node's drain stands. Any
@@ -263,6 +280,7 @@ pub(super) async fn node_drain_status_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     Path(node): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     if let Err(response) =
         crate::sesame::auth::authorize(auth.as_deref(), crate::sesame::types::ApiRole::ReadOnly)
@@ -276,16 +294,81 @@ pub(super) async fn node_drain_status_handler(
     let Some(council) = &state.council else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "drains need a council");
     };
-    drain_status_response(council, &node, unix_now_secs()).await
+    if let Some(leader) = crate::bun::leadership::council_to_forward_to(&state).await {
+        if headers.contains_key(super::upgrade::UPGRADE_FORWARDED_HEADER) {
+            return refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this node was named the leader but isn't; retry once the election settles",
+            );
+        }
+        return crate::bun::batch::forward_get_to_leader(
+            &state,
+            leader,
+            &format!("/v1/nodes/{node}/drain"),
+            &headers,
+        )
+        .await;
+    }
+    drain_status_response(&state, council, &node, unix_now_secs()).await
+}
+
+/// What `node` runs, by its fresh report in this node's (the leader's)
+/// aggregated reports. `None` when there's no fresh report from a node that
+/// is still a member; empty for one that has left, which runs nothing. A
+/// node with no reporting tree (a test's API) has no reports to wait for.
+async fn node_runs(
+    state: &ApiState,
+    node: &str,
+) -> Option<Vec<crate::cluster::drain::DrainWorkload>> {
+    let Some(aggregated) = &state.aggregated_rx else {
+        return Some(Vec::new());
+    };
+    let node_id = crate::meat::NodeId::new(node);
+    // Copied out in one statement: never hold a watch borrow across an await.
+    let reported = {
+        let reports = aggregated.borrow();
+        reports
+            .reports
+            .get(&node_id)
+            .filter(|_| reports.report_is_fresh(&node_id))
+            .map(|report| {
+                report
+                    .running_apps
+                    .iter()
+                    .map(|instance| crate::cluster::drain::DrainWorkload {
+                        app: crate::meat::types::AppId::new(
+                            &instance.app_name,
+                            &instance.namespace,
+                        ),
+                        ordinal: instance.instance_id,
+                    })
+                    .collect::<Vec<_>>()
+            })
+    };
+    if reported.is_some() {
+        return reported;
+    }
+    // The API's membership lists live members only.
+    let member = match &state.membership {
+        Some(membership) => membership
+            .read()
+            .await
+            .iter()
+            .any(|member| member.node_id == node_id),
+        None => true,
+    };
+    (!member).then(Vec::new)
 }
 
 async fn drain_status_response(
+    state: &ApiState,
     council: &crate::council::CouncilNode,
     node: &str,
     now: u64,
 ) -> Response {
     let desired = council.desired_state().await;
-    match crate::cluster::drain::status(&desired, node, now) {
+    let runs = node_runs(state, node).await;
+    match crate::cluster::drain::status(&desired, node, now, runs) {
         Some(status) => Json(status).into_response(),
         None => refuse(
             StatusCode::NOT_FOUND,

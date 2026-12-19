@@ -427,6 +427,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced"

@@ -520,8 +520,17 @@ it is. `relish nodes` names the cordon and who set it.
 it, the leader starts a replacement on another node first and stops the old
 one only when the app still has enough serving replicas without it: its
 replica count less its deploy's `max_unavailable` (0 unless you set it). A
-single-replica app is never down while it moves. If no other node has room,
-the replica stays and the drain waits.
+single-replica app is never down while it moves, and that holds for a host
+app with a port too, although its own rollouts go one below. A leader that
+hasn't heard from the node yet, just after an election, keeps the old
+replica until the replacement serves. If no other node has room, the replica
+stays and the drain waits.
+
+The drain doesn't yet share a budget with deploys (#1776). If you roll an app
+out while one of its replicas is moving off a drained node, each spends its
+own `max_unavailable`, so the app can briefly have up to twice that many
+replicas down. With the default of 0 nothing changes; if you set it, avoid
+deploying an app while it moves.
 
 Some work can't move, and the drain names it instead of breaking it:
 
@@ -532,8 +541,10 @@ Some work can't move, and the drain names it instead of breaking it:
   replays at least once (a task array, or a job with `replay_unknown`) go back
   to the queue; a single-attempt run's chunks are waited for until they finish.
 
-`relish drain` follows the drain and prints a line whenever it changes. It
-stops when the node is drained (exit 0), when the timeout passes, or when only
+`relish drain` follows the drain and prints a line whenever it changes. A
+node is drained only once its own report shows it has stopped what moved,
+after each replica's stop grace and `pre_stop` hook, so `stopping` lines can
+follow the last `moving` one. It stops when the node is drained (exit 0), when the timeout passes, or when only
 blocked work is left (both exit 1). Either way the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
 what's left. `--no-wait` starts the drain and returns.

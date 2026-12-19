@@ -389,6 +389,37 @@ replicas, even for a moment. "Serving" comes from the nodes' reports: a
 replica the agent reports `Running` is `Healthy`, and the leader's cache now
 remembers which `(node, app, ordinal)` triples are (`record_serving_instance`).
 
+Our first version read that the same way for every replica, and a review
+caught what it missed. The cache holds only nodes with a fresh report, so a
+leader elected a moment ago, or one whose report from the drained node had
+gone stale, saw the leaving replica as "not serving" and released it at once,
+while its replacement was still starting. A one-replica app went dark for
+exactly the moment the drain exists to avoid. Absence of evidence isn't
+evidence of absence, so `retained_leaving` now asks the question the other
+way round: a leaving replica serves *unless* its node's fresh report says it
+doesn't.
+
+```rust
+serving: cache.get_node(&p.node_id).is_none()
+    || cache.is_serving(&p.node_id, app_id, p.ordinal),
+```
+
+That alone would trap a replica on a drained node that dies: no report ever
+comes, so it would "serve" forever. So a node that has gone (gossip no longer
+lists it alive, or its reports lapsed past the grace; `Liveness::lost`)
+isn't drained at all as far as the pass is concerned. Its replicas take the
+dead-node path, which replaces them at once, because a dead node has already
+stopped them.
+
+The budget comes from the app's own `[deploy]` table, through
+`DeployConfig::from_spec`, not from `DeployConfig::for_app`, which the rest
+of the scheduler uses. `for_app` gives a host app with a port a
+`max_unavailable` of at least 1: its new instance can't bind the port beside
+the old one on the same node, so its rollout must stop first. A drain's
+replacement starts on another node, where the port is free, so that reason
+doesn't apply, and borrowing the floor would let a one-replica host app go
+dark during a drain.
+
 The rule itself is a small pure function, `drain::releasable`, which the
 scheduling pass calls through `retained_leaving`:
 
@@ -468,7 +499,8 @@ starting it elsewhere would start it on an empty disk. Moving a volume app
 cold is the next piece of this chapter's work (#657). Everything else
 **moves**. `Liveness::keeps`, which decides whether a committed placement
 stays where it is, gained one rule: a placement on a drained node stays if
-its app doesn't move.
+its app doesn't move, unless the node has gone, when it's lost like any
+other dead node's.
 
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
@@ -487,11 +519,25 @@ is exactly what its owner said not to do.
 
 ### Status, and the clock
 
-`drain::status` reads the drain from the council's desired state alone: which
+`drain::status` reads the drain from the council's desired state: which
 replicas are still placed on the node, sorted into moving, blocked and
-staying, what was forced, and which runs still hold chunks there. Because it
-needs no reports, any node can answer `relish drain status`, and every node
-answers the same.
+staying, what was forced, and which runs still hold chunks there. Our first
+version stopped there, so that any node could answer. But a placement leaving
+the desired state isn't the replica stopping: the node gives it its stop
+grace and runs its `pre_stop` hook first, and that can take a minute. So
+`relish drain` could print "drained" and exit 0 while the node was still
+stopping a replica, and an operator who pulled the power then would cut that
+hook short.
+
+So `status` takes a second input, what the drained node's own fresh report
+says it runs, as an `Option<Vec<DrainWorkload>>`. A replica the node runs that
+isn't committed there any more is `stopping`. `None` means there's no fresh
+report to judge by, and the status says it's `awaiting_report`. Either one
+keeps the drain from being `Drained`. The reports live on the leader, so the
+API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
+`relish batch-status` does, and the leader passes in the drained node's report
+from its aggregated state. A node that has left the cluster runs nothing, so
+it counts as an empty report rather than a missing one.
 
 The phase is worked out, not stored. A drain with nothing left is `Drained`.
 One past its deadline with work left is `TimedOut`, and that's all a timeout
@@ -504,6 +550,14 @@ is drained, when it times out, or when only blocked work is left, since
 blocked work won't finish on its own. Only a drained node exits 0, so a script
 can't mistake "stopped waiting" for "done".
 
+`relish uncordon` part-way through a surge leaves an app with one placement
+too many, and the pass trims it back like a scale-down. A scale-down keeps the
+lowest ordinals, but the replacement may have taken a free ordinal below the
+old replica's, and then trimming by ordinal would stop the old, serving
+replica and keep the one still starting. So when a pass has more placements
+to keep than it wants, it keeps the serving ones first, and only then the
+lowest ordinals.
+
 ### Who may drain
 
 The three routes, `POST /v1/nodes/{node}/cordon`, `/uncordon` and `/drain`,
@@ -514,7 +568,14 @@ administrative node-state grant". The grant with that name today,
 `alter_node_state`, belongs to Smoker's testing policy: a cluster has to allow
 it explicitly before anyone can inject a node fault. Draining for maintenance
 isn't a test, and tying it to a testing switch would turn it off on exactly
-the clusters that need it most. `GET /v1/nodes/{node}/drain` reads, but it
+the clusters that need it most.
+
+A cordon and a drain record who set them, and the state machine refuses an
+empty `set_by`. A node whose API has no tokens yet (before the cluster's
+first one is made) lets every request through with no principal at all, and
+the council's refusal, "a cordon names who set it", read like the operator's
+mistake. The routes now refuse such a request themselves, with a 401 that
+says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
 names every app on the node, so it refuses a scoped token.
 
 ## What we didn't do
@@ -549,10 +610,22 @@ doesn't put one back on its next step.
 **One budget for every rollout.** The plan has the drain spend the same
 cluster-wide surge and unavailable budget as deploys, so a drain and a deploy
 can't both take an app down at once (#1776). That budget isn't in yet, so the
-drain spends each app's own deploy budget. It also surges every leaving
+drain spends each app's own deploy budget. The cost is real: a rolling
+deploy of an app while one of its replicas moves off a drained node spends
+its `max_unavailable` too, so the app can have up to twice its budget down
+at once. With the default budget of 0 that's still nothing, and the manual
+says to avoid deploying an app while it moves. A `TODO(#1776)` at the drain's
+floor in `retained_leaving` marks where the shared budget goes. It also surges every leaving
 replica at once rather than `max_surge` at a time: a node rarely holds more
 than one or two of an app's replicas, and the spare room is checked by the
 scheduler like any placement.
+
+**Uncordon in one entry.** `relish uncordon` writes two Raft entries,
+`DrainEnd` and then `Uncordon`, and a crash between them leaves the drain
+ended and the operator's cordon still set, which a retry clears. Folding them
+into one would mean changing what `DrainEnd` means (it deliberately leaves the
+operator's own cordon) or adding a request, and the review that asked for it
+also confirmed the entries as they are, so they stay.
 
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's
@@ -604,8 +677,15 @@ app below its budget (or, if it was already below, never lower), and a
 replica serving nothing is never held back. The scheduling-pass tests in
 `src/cluster/orchestrate.rs` drive real passes: the replacement starts
 before the replica stops; the drain waits while another replica of the app
-is down; a replica with nowhere to go stays; and a volume app blocks, is
-stopped in place when forced, and goes home when the drain ends. The state
+is down; a replica with nowhere to go stays; a volume app blocks, is
+stopped in place when forced, and goes home when the drain ends; a leaving
+replica whose node hasn't reported to this leader is kept until its
+replacement serves; a drained node that dies loses its work like any dead
+node; a one-replica host app with a port keeps its replica until the
+replacement serves; and uncordoning mid-surge keeps the serving replicas.
+`drain.rs` also checks that a node isn't drained while its own report still
+lists a moved replica, or while there's no fresh report, and the CLI tests
+that `relish drain` keeps following then. The state
 machine's tests write `DrainStart` and `DrainEnd` and check the mark moves
 with them, the refusals, the forced stops and the snapshot. The API tests
 check an admin can cordon, drain and uncordon and a deployer can't; the
@@ -617,4 +697,17 @@ in `tests/cluster_failover.rs` does the whole thing on three real nodes: a
 three-replica app, one node drained, the committed placements sampled every
 200 ms and never fewer than three, a surge seen, the node drained and still
 cordoned (a new daemon set skips it), and then uncordoned (the daemon set
-reaches it).
+reaches it). It reads the status as the leader's API does, from the drained
+node's report too.
+
+`a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves`
+is the review's case on three real nodes. A two-replica app with no budget to
+spare has a `tcp` health check on a port the test opens, then closes: the
+running replicas have passed once and keep serving through a long run of
+failures, while a replacement never passes. The test drains a node, kills the
+leader, and watches for twenty seconds that the new leader never drops the
+drained replica. Then it opens the port again, and the drain finishes under
+the new leader. The bug it guards against was a race (the new leader had to
+plan before the drained node's first report reached it), so it can pass
+against the old code; the scheduling-pass test is the one that fails every
+time.

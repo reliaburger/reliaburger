@@ -9577,7 +9577,7 @@
     {
       "id": "issue-656-drain-one-node-of-three",
       "issue": 656,
-      "promise": "Draining a node moves each replica of an app that can restart elsewhere to another node, starting the replacement before it stops the old one, so the app's committed placements never fall below its replica count; the drain reports the node drained, the node stays cordoned until it is uncordoned, and then it takes new work again.",
+      "promise": "Draining a node moves each replica of an app that can restart elsewhere to another node, starting the replacement before it stops the old one, so the app's committed placements never fall below its replica count, and a leader that takes over mid-drain keeps the drained replica until a replacement serves; the drain reports the node drained only once the node's own report shows the moved replicas gone, the node stays cordoned until it is uncordoned, and then it takes new work again.",
       "supported_paths": [
         "In-process clusters on the real cluster runtime, with process apps, and the drain and its end written straight to the council as the API writes them"
       ],
@@ -9586,6 +9586,19 @@
           "id": "issue-656-draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
           "binary": "reliaburger::cluster_failover",
           "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        },
+        {
+          "id": "issue-656-a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
           "requires": [
             "cluster-tests"
           ],

@@ -24,10 +24,14 @@
 //!   them. Chunks of a single-attempt run are waited for, named, until they
 //!   finish.
 //!
-//! [`status`] reads all of it from the council's desired state alone, so
-//! any node answers `relish drain status`. A drain whose deadline passes
-//! with work left is timed out: the node stays cordoned and the status
-//! lists what's left. Nothing is torn down because a clock ran out.
+//! [`status`] reads all of it from the council's desired state, and checks
+//! it against what the drained node itself last reported running: a
+//! replica the drain moved off stops with its grace and its `pre_stop`
+//! hook, so the node isn't drained until its own fresh report shows it
+//! gone. The leader holds the reports, so the API answers a drain's status
+//! there. A drain whose deadline passes with work left is timed out: the
+//! node stays cordoned and the status lists what's left. Nothing is torn
+//! down because a clock ran out.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -263,21 +267,38 @@ pub struct DrainStatus {
     pub stays: Vec<DrainWorkload>,
     /// Job work still held on the node.
     pub jobs: Vec<HeldJobWork>,
+    /// Replicas the drain moved or stopped that the node still reports
+    /// running: their stop (the grace, a `pre_stop` hook) hasn't finished.
+    pub stopping: Vec<DrainWorkload>,
+    /// Whether the answer lacks a fresh report from the node, so it can't
+    /// say yet that the node stopped what the drain moved off it. A new
+    /// leader has none for a few seconds.
+    pub awaiting_report: bool,
 }
 
 impl DrainStatus {
     /// Whether anything is left that the drain waits for.
     pub fn has_work_left(&self) -> bool {
-        !self.moving.is_empty() || !self.blocked.is_empty() || !self.jobs.is_empty()
+        !self.moving.is_empty()
+            || !self.blocked.is_empty()
+            || !self.jobs.is_empty()
+            || !self.stopping.is_empty()
+            || self.awaiting_report
     }
 }
 
 /// The drain on `node` as the council's desired state has it at `now`, or
 /// `None` when the node isn't draining.
+///
+/// `node_runs` is what the node's fresh report says it runs, as app and
+/// ordinal (empty for a node that has left the cluster), or `None` with no
+/// fresh report. A replica it runs that isn't committed there any more is
+/// still stopping, and the drain isn't done until it has stopped.
 pub fn status(
     desired: &crate::council::types::DesiredState,
     node: &str,
     now_unix_secs: u64,
+    node_runs: Option<Vec<DrainWorkload>>,
 ) -> Option<DrainStatus> {
     let record = desired.drains.get(node)?;
     let mut moving = Vec::new();
@@ -326,6 +347,23 @@ pub fn status(
             })
         })
         .collect();
+    let awaiting_report = node_runs.is_none();
+    let mut stopping: Vec<DrainWorkload> = node_runs
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|running| {
+            !desired
+                .scheduling
+                .get(&running.app)
+                .is_some_and(|placements| {
+                    placements
+                        .iter()
+                        .any(|p| p.node_id.0 == node && p.ordinal == running.ordinal)
+                })
+        })
+        .collect();
+    stopping.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
+    stopping.dedup();
     let mut status = DrainStatus {
         node: node.to_string(),
         phase: DrainPhase::Draining,
@@ -338,6 +376,8 @@ pub fn status(
         stopped: record.forced_stops.clone(),
         stays,
         jobs,
+        stopping,
+        awaiting_report,
     };
     status.phase = if !status.has_work_left() {
         DrainPhase::Drained
@@ -527,10 +567,13 @@ mod tests {
             desired.apps.insert(app.clone(), app_spec);
             desired.scheduling.insert(app, placements);
         }
-        assert!(status(&desired, "n1", 0).is_none(), "not draining");
+        assert!(
+            status(&desired, "n1", 0, Some(Vec::new())).is_none(),
+            "not draining"
+        );
         draining(&mut desired, "n1", false);
 
-        let drain = status(&desired, "n1", 120).unwrap();
+        let drain = status(&desired, "n1", 120, Some(Vec::new())).unwrap();
         assert_eq!(drain.phase, DrainPhase::Draining);
         assert_eq!(drain.deadline_unix_secs, 160);
         assert_eq!(
@@ -552,7 +595,7 @@ mod tests {
         assert!(drain.jobs.is_empty());
 
         // Past the deadline with work left: timed out, nothing dropped.
-        let late = status(&desired, "n1", 160).unwrap();
+        let late = status(&desired, "n1", 160, Some(Vec::new())).unwrap();
         assert_eq!(late.phase, DrainPhase::TimedOut);
         assert_eq!(late.blocked.len(), 1);
 
@@ -574,7 +617,7 @@ mod tests {
         );
         desired.scheduling.insert(db.clone(), Vec::new());
         desired.drains.get_mut("n1").unwrap().forced_stops = stops;
-        let done = status(&desired, "n1", 500).unwrap();
+        let done = status(&desired, "n1", 500, Some(Vec::new())).unwrap();
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
         assert_eq!(done.stopped.len(), 1);
         assert_eq!(done.stays.len(), 1);
@@ -583,6 +626,56 @@ mod tests {
             forced_stop_count(&desired, &AppId::new("api", "default")),
             0
         );
+    }
+
+    /// The review of #3090 (M2): the node isn't drained while it still runs
+    /// a replica the drain moved off it, or while there's no fresh report
+    /// from it to say it doesn't.
+    #[test]
+    fn a_node_is_drained_only_once_its_own_report_shows_the_moved_replica_gone() {
+        let mut desired = crate::council::types::DesiredState::default();
+        let web = AppId::new("web", "default");
+        let ship = AppId::new("ship", "default");
+        desired.apps.insert(web.clone(), spec(r#"image = "web:1""#));
+        desired
+            .apps
+            .insert(ship.clone(), spec("image = \"ship:1\"\nreplicas = \"*\"\n"));
+        // The web replica has moved to n2; the daemon's copy stays on n1.
+        desired
+            .scheduling
+            .insert(web.clone(), vec![placed("n2", 1)]);
+        desired
+            .scheduling
+            .insert(ship.clone(), vec![placed("n1", 0)]);
+        draining(&mut desired, "n1", false);
+        let runs = |workloads: &[(&AppId, u32)]| {
+            Some(
+                workloads
+                    .iter()
+                    .map(|(app, ordinal)| DrainWorkload {
+                        app: (*app).clone(),
+                        ordinal: *ordinal,
+                    })
+                    .collect(),
+            )
+        };
+
+        let stopping = status(&desired, "n1", 120, runs(&[(&web, 0), (&ship, 0)])).unwrap();
+        assert_eq!(stopping.phase, DrainPhase::Draining);
+        assert_eq!(
+            stopping.stopping,
+            vec![DrainWorkload {
+                app: web.clone(),
+                ordinal: 0
+            }]
+        );
+        let unheard = status(&desired, "n1", 120, None).unwrap();
+        assert_eq!(unheard.phase, DrainPhase::Draining);
+        assert!(unheard.awaiting_report);
+
+        let done = status(&desired, "n1", 120, runs(&[(&ship, 0)])).unwrap();
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+        assert!(done.stopping.is_empty() && !done.awaiting_report);
     }
 
     #[test]

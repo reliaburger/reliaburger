@@ -14934,6 +14934,42 @@ async fn admin_cordons_drains_and_uncordons_a_node() {
     council.shutdown().await.unwrap();
 }
 
+/// The review of #3090: a cordon and a drain record who set them. A node
+/// whose API has no tokens yet lets every request through with no one to
+/// name, so it refuses both with a reason that says so, not the council's
+/// "a cordon names who set it", which reads like the operator's mistake.
+#[tokio::test]
+async fn a_cordon_or_drain_with_no_one_to_name_is_refused_clearly() {
+    let council = seeded_council("drain-api-anonymous").await;
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        Vec::new(),
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+    for verb in ["cordon", "drain"] {
+        let (status, body) = post_authenticated(
+            app.clone(),
+            &format!("/v1/nodes/node-2/{verb}"),
+            "anything",
+            "{}",
+            None,
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{verb}: {body}");
+        assert!(body.contains("no API tokens yet"), "{verb}: {body}");
+    }
+    let desired = council.desired_state().await;
+    assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 /// #656: cordon, drain and uncordon change where every tenant's work runs,
 /// so a Deployer is refused all three, and nothing reaches the council.
 #[tokio::test]

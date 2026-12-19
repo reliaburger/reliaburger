@@ -133,7 +133,11 @@ pub async fn drain(
 /// blocked workloads, which wait for `--force` or `uncordon`).
 fn waiting_is_over(status: &DrainStatus) -> bool {
     status.phase != DrainPhase::Draining
-        || (status.moving.is_empty() && status.jobs.is_empty() && !status.blocked.is_empty())
+        || (status.moving.is_empty()
+            && status.jobs.is_empty()
+            && status.stopping.is_empty()
+            && !status.awaiting_report
+            && !status.blocked.is_empty())
 }
 
 /// Why a drain that stopped being followed isn't done, in one line.
@@ -142,8 +146,14 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     if !status.moving.is_empty() {
         parts.push(count(status.moving.len(), "replica", "still moving"));
     }
+    if !status.stopping.is_empty() {
+        parts.push(count(status.stopping.len(), "replica", "still stopping"));
+    }
     if !status.jobs.is_empty() {
         parts.push(count(status.jobs.len(), "job run", "holding work there"));
+    }
+    if status.awaiting_report {
+        parts.push(format!("no fresh report from {} yet", status.node));
     }
     if !status.blocked.is_empty() {
         parts.push(count(status.blocked.len(), "workload", "that can't move"));
@@ -170,10 +180,11 @@ fn count(n: usize, noun: &str, rest: &str) -> String {
 /// One line of progress while `relish drain` waits.
 fn render_progress(status: &DrainStatus) -> String {
     format!(
-        "{}: {}, {} moving, {} blocked, {} job run{} holding work, {} stopped",
+        "{}: {}, {} moving, {} stopping, {} blocked, {} job run{} holding work, {} stopped",
         status.node,
         status.phase,
         status.moving.len(),
+        status.stopping.len(),
         status.blocked.len(),
         status.jobs.len(),
         if status.jobs.len() == 1 { "" } else { "s" },
@@ -247,6 +258,20 @@ pub fn render_status(status: &DrainStatus) -> String {
             text,
             "  moving   {}/{} replica {}: its replacement starts elsewhere first",
             workload.app.namespace, workload.app.name, workload.ordinal
+        );
+    }
+    for workload in &status.stopping {
+        let _ = writeln!(
+            text,
+            "  stopping {}/{} replica {}: moved off, and {} is still stopping it",
+            workload.app.namespace, workload.app.name, workload.ordinal, status.node
+        );
+    }
+    if status.awaiting_report {
+        let _ = writeln!(
+            text,
+            "  waiting  for a fresh report from {}, to see it stopped what moved",
+            status.node
         );
     }
     for workload in &status.blocked {
@@ -352,7 +377,33 @@ mod tests {
                     requeued: true,
                 },
             ],
+            stopping: Vec::new(),
+            awaiting_report: false,
         }
+    }
+
+    /// The review of #3090 (M2): `relish drain` doesn't stop following, or
+    /// call the node drained, while the node still stops what moved off it
+    /// or hasn't reported since.
+    #[test]
+    fn following_waits_for_the_node_to_stop_what_moved() {
+        let mut status = draining();
+        status.moving.clear();
+        status.jobs.clear();
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+        }];
+        assert!(!waiting_is_over(&status), "web is still stopping");
+        let text = render_status(&status);
+        assert!(text.contains("stopping default/web replica 1"), "{text}");
+        assert!(unfinished_reason(&status).contains("1 replica still stopping"));
+        status.stopping.clear();
+        status.awaiting_report = true;
+        assert!(!waiting_is_over(&status), "no report from the node yet");
+        assert!(render_status(&status).contains("a fresh report from node-2"));
+        status.awaiting_report = false;
+        assert!(waiting_is_over(&status), "only the volume app is left");
     }
 
     #[test]
@@ -451,7 +502,7 @@ mod tests {
     fn progress_is_one_line() {
         assert_eq!(
             render_progress(&draining()),
-            "node-2: draining, 1 moving, 1 blocked, 2 job runs holding work, 0 stopped"
+            "node-2: draining, 1 moving, 0 stopping, 1 blocked, 2 job runs holding work, 0 stopped"
         );
     }
 }
