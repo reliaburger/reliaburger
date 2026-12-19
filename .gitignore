@@ -41,3 +41,14 @@ examples/demo/burger/burger
 
 # MacBook specific files
 .DS_Store
+
+# The hardware lab's config and the smart plugs' Tuya local keys (#2656):
+# lab.toml names the lab's machines, plugs.json holds the keys, and
+# `python -m tinytuya wizard` writes the other four wherever it runs.
+# Never commit any of them; image/tests/test_lab_ignore.py checks this.
+lab.toml
+plugs.json
+devices.json
+tinytuya.json
+tuya-raw.json
+snapshot.json

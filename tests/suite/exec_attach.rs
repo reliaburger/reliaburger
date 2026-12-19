@@ -70,7 +70,7 @@ fn workload(script: &str) -> OciSpec {
 
 /// A running workload that sleeps, under an owner in a fresh directory.
 struct Workload {
-    _directory: tempfile::TempDir,
+    _directory: crate::root_processes::OwnedTempDir,
     scratch: std::path::PathBuf,
     grill: ProcessGrill,
     id: InstanceId,
@@ -79,7 +79,7 @@ struct Workload {
 impl Workload {
     async fn start(name: &str) -> Workload {
         // Short paths: the owner's socket path must fit in `sun_path`.
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = crate::root_processes::tempdir_in("/tmp");
         let scratch = directory.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         let grill = runtime(&directory.path().join("owners"));

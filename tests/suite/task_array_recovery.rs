@@ -316,7 +316,9 @@ async fn mixed_profiles_share_capacity_with_an_application() {
     small.resources = Resources::new(250, 32 << 20, 0);
     let mut req = request(vec![large, small]);
     node.sync(&req).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // A hang guard: fake tasks of 100 ms finish in about a second, and the
+    // failure is one that never does (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let progress = node.sync(&req).await.unwrap();
         let large = progress.arrays[0].counters.running;
@@ -393,7 +395,8 @@ async fn output_storage_failure_refuses_work_and_never_acknowledges_the_chunk() 
     let output = directory.path().join("1/output");
     std::fs::remove_dir(&output).unwrap();
     std::fs::write(&output, b"unavailable output directory").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // A hang guard: the refusal comes or it never does (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let response = failing.sync(&req).await.unwrap();
             let p = &response.arrays[0];

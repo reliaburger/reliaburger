@@ -186,10 +186,17 @@ async fn a_task_array_finishes_with_retries_and_a_lost_node() {
     assert!(lost, "the node loss never happened");
     assert!(refused >= 1, "the lost node's late reports must be refused");
 
-    // The control plane wrote at most one entry per tick, a few hundred
-    // for a million tasks, and holds a few kilobytes.
+    // The control plane wrote at most one entry per tick, and holds a few
+    // kilobytes. Entries are bounded by the work, not by how many ticks a
+    // slow host ran (#2955): each chunk is accepted once and granted at
+    // most twice (again only after the node loss), plus the loss itself.
+    // That's about a thousand chunks for a million tasks.
     assert!(entries <= ticks, "{entries} entries in {ticks} ticks");
-    assert!(entries < 2_000, "{entries} entries");
+    let chunks = u64::from(state.spec.chunk_count());
+    assert!(
+        entries <= 3 * chunks + 1,
+        "{entries} entries for {chunks} chunks"
+    );
     let bytes = serde_json::to_vec(&state).unwrap().len();
     assert!(bytes <= 256 * 1024, "state is {bytes} bytes");
 

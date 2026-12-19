@@ -1552,8 +1552,21 @@ mod tests {
             app_appears(&council, "first", Duration::from_secs(10)).await,
             "the initial sync never applied the repository"
         );
-        // Let the loop settle after recording its sync.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Let the loop settle after recording its sync: wait until its
+        // reads of the desired state stop for a whole second. A fixed
+        // 200 ms let a busy host's late post-sync read land after a test's
+        // baseline (#2955).
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let reads = council.full_desired_reads();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if council.full_desired_reads() == reads {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the loop kept reading the desired state after its sync");
         harness
     }
 
