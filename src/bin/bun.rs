@@ -159,6 +159,35 @@ enum Command {
         #[arg(long, default_value = "64")]
         alloc_mib: usize,
     },
+    /// Remove this node's pinned eBPF hooks and maps, as part of taking
+    /// Reliaburger off the machine.
+    ///
+    /// Run it as root after stopping Bun and its workloads, and before
+    /// deleting the data directory. A stop keeps the pins on purpose, so
+    /// surviving workloads stay isolated and the next Bun adopts them; this
+    /// is the step that ends that. It refuses while a Bun runs on the data
+    /// directory. Afterwards no Bun starts on that data directory again:
+    /// delete it.
+    Retire {
+        /// The data directory to retire, instead of `[storage] data` from
+        /// `--config`.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// Find leftover pinned eBPF hooks on this host and remove the orphaned ones.
+    ///
+    /// Lists every /sys/fs/bpf/reliaburger-* directory with who owns it:
+    /// live (a running Bun), stopped (kept for the next start), orphaned
+    /// (its data directory is gone) or unrecorded. Removes only the orphaned
+    /// ones, after asking. Run it as root.
+    Cleanup {
+        /// Remove orphaned pins. Required: it's the only cleanup there is.
+        #[arg(long, required = true)]
+        orphans: bool,
+        /// Remove them without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Internal node-pressure worker. Not part of Bun's public CLI.
     #[command(name = "__node-pressure-helper", hide = true)]
     NodePressureHelper {
@@ -879,6 +908,11 @@ fn main() -> anyhow::Result<()> {
             return reliaburger::grill::process_owner::run_owner_generation(directory, generation)
                 .map_err(Into::into);
         }
+        // Operator steps on a stopped node: no runtime, no agent.
+        Some(Command::Retire { data }) => {
+            return retire_kernel_policy(cli.config.as_deref(), data.as_deref());
+        }
+        Some(Command::Cleanup { orphans: _, yes }) => return cleanup_orphaned_pins(*yes),
         Some(Command::ProcessExecutionGate { directory }) => {
             return reliaburger::grill::process_owner::run_execution_gate(directory)
                 .map_err(Into::into);
@@ -1054,6 +1088,143 @@ async fn storage_directory(configured: &std::path::Path, label: &str) -> anyhow:
         .join("reliaburger")
         .join(label);
     prepare_storage_directory(configured, &fallback, label).await
+}
+
+/// `bun retire`: remove this node's pinned eBPF hooks and maps (#3033).
+///
+/// Claims `<data>/kernel-policy` (a running Bun holds it, so this refuses
+/// rather than pull hooks from under one), unpins every link and map through
+/// the same retirement the kernel tests cover, removes the owner record and
+/// the then-empty pin directory.
+fn retire_kernel_policy(
+    config: Option<&std::path::Path>,
+    data: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let config = match config {
+        Some(path) => NodeConfig::from_file(path)
+            .map_err(|e| anyhow::anyhow!("failed to load config: {e}"))?,
+        None => NodeConfig::default(),
+    };
+    let data = data.unwrap_or(&config.storage.data);
+    let state = data.join("kernel-policy");
+    if !state.try_exists()? {
+        println!(
+            "bun: {} holds no kernel policy; nothing to retire",
+            data.display()
+        );
+        return Ok(());
+    }
+    let data = std::fs::canonicalize(data)
+        .with_context(|| format!("cannot resolve {}", data.display()))?;
+    let pins = reliaburger::onion::kernel_owners::pin_directory_for(&data);
+    retire_pins(&config.ebpf.cgroup_path, &data.join("kernel-policy"), &pins)?;
+    println!(
+        "bun: retired the eBPF hooks and maps of {} ({}); delete the data directory next",
+        data.display(),
+        pins.display()
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+fn retire_pins(
+    cgroup: &std::path::Path,
+    state: &std::path::Path,
+    pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::ebpf::loader::OnionEbpf;
+    OnionEbpf::retire_owned_state(cgroup, state, pins).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot retire the kernel policy in {}: {error}; \
+             stop Bun first (a running Bun holds it) and run this as root",
+            state.display()
+        )
+    })?;
+    match std::fs::remove_dir(pins) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot remove {}", pins.display())),
+    }
+}
+
+#[cfg(not(all(feature = "ebpf", target_os = "linux")))]
+fn retire_pins(
+    _cgroup: &std::path::Path,
+    state: &std::path::Path,
+    _pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "{} holds kernel policy, and this bun has no Linux eBPF support to retire it",
+        state.display()
+    )
+}
+
+/// `bun cleanup --orphans`: list every Bun pin directory on this host with
+/// its owner, and remove the orphaned ones (#3033).
+fn cleanup_orphaned_pins(confirmed: bool) -> anyhow::Result<()> {
+    use reliaburger::onion::kernel_owners::{self, PinOwner};
+    use std::io::{BufRead, IsTerminal, Write};
+    let records = std::path::Path::new(kernel_owners::RECORD_DIRECTORY);
+    let found = kernel_owners::survey(
+        std::path::Path::new(kernel_owners::BPFFS_ROOT),
+        kernel_owners::PIN_PREFIX,
+        records,
+    )
+    .context("cannot list the eBPF pin directories")?;
+    if found.is_empty() {
+        println!("bun: no Reliaburger eBPF pins on this host");
+        return Ok(());
+    }
+    for (directory, owner) in &found {
+        println!("{}  {owner}", directory.display());
+        if *owner == PinOwner::Unrecorded {
+            println!(
+                "    if no Bun on this host made these, remove them with: sudo rm -r {}",
+                directory.display()
+            );
+        }
+    }
+    let orphans: Vec<_> = found
+        .iter()
+        .filter(|(_, owner)| matches!(owner, PinOwner::Orphaned { .. }))
+        .map(|(directory, _)| directory)
+        .collect();
+    if orphans.is_empty() {
+        println!("bun: no orphaned pins to remove");
+        return Ok(());
+    }
+    if !confirmed {
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!(
+                "{} orphaned pin directories; rerun with --yes to remove them",
+                orphans.len()
+            );
+        }
+        print!("Remove {} orphaned pin directories? [y/N] ", orphans.len());
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("bun: nothing removed");
+            return Ok(());
+        }
+    }
+    let mut failed = 0;
+    for directory in orphans {
+        // Checked again under the record's lock: a Bun may have started.
+        match kernel_owners::remove_orphan(records, directory) {
+            Ok(PinOwner::Orphaned { .. }) => println!("removed {}", directory.display()),
+            Ok(owner) => println!("kept {}  {owner}", directory.display()),
+            Err(error) => {
+                failed += 1;
+                eprintln!("bun: cannot remove {}: {error}", directory.display());
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} orphaned pin directories could not be removed");
+    }
+    Ok(())
 }
 
 /// Count this boot against an in-flight self-upgrade, and exec the previous
@@ -1862,12 +2033,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         {
             use reliaburger::onion::ebpf::loader::OnionEbpf;
             let loaded = if durable_kernel {
-                use sha2::{Digest, Sha256};
                 // BLOCKING-OK: startup, before the agent loop or any workload runs
                 let directory = std::fs::canonicalize(&data_base)?;
-                let identity = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-                let pins =
-                    PathBuf::from(format!("/sys/fs/bpf/reliaburger-{}", hex::encode(identity)));
+                let pins = reliaburger::onion::kernel_owners::pin_directory_for(&directory);
                 let cgroup = config.ebpf.cgroup_path.clone();
                 let program = config.ebpf.resolve_program_dir();
                 tokio::task::spawn_blocking(move || {

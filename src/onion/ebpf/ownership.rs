@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{OnionEbpf, REQUIRED_MAPS, REQUIRED_PROGRAMS, check_prerequisites};
 use crate::file_lock::FileLock;
+use crate::onion::kernel_owners::{self, OwnerRecord};
 
 #[path = "ownership/kernel.rs"]
 mod kernel;
@@ -48,6 +49,9 @@ struct OwnedLink {
 // Pins keep kernel enforcement alive after the claim is released.
 pub(super) struct Ownership {
     _lock: FileLock,
+    // Says who owns the pins while they outlive us (#3033); held while we
+    // run, kept on a stop, removed on retirement.
+    record: Option<OwnerRecord>,
     manifest: Manifest,
     links: Vec<OwnedLink>,
 }
@@ -230,8 +234,21 @@ fn claim(
             "active kernel ownership inventory is incomplete",
         ));
     }
+    // Before anything is pinned: pins nobody can attribute are what #3033
+    // was, so a record that can't be written fails the claim. A retired
+    // owner pins nothing again, so it needs none.
+    let record = if manifest.phase == Phase::Retired {
+        None
+    } else {
+        Some(kernel_owners::claim_record(
+            Path::new(kernel_owners::RECORD_DIRECTORY),
+            &manifest.pin_directory,
+            &manifest.state_directory,
+        )?)
+    };
     Ok(Ownership {
         _lock: lock,
+        record,
         manifest,
         links: Vec::new(),
     })
@@ -297,7 +314,11 @@ impl Ownership {
             }
         }
         self.manifest.phase = Phase::Retired;
-        self.save()
+        self.save()?;
+        if let Some(record) = self.record.take() {
+            record.remove()?;
+        }
+        Ok(())
     }
 }
 
