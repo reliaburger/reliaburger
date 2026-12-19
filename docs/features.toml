@@ -698,7 +698,7 @@ name = "Managed volumes"
 status = "ready"
 since = "0.1.0"
 summary = "A volume Bun creates and owns on the node, which survives restarts and redeploys, with an optional hard size limit."
-restrictions = "Node-local, not network storage: the app stays with its node. The size can't change once the volume exists, and rootless or macOS nodes refuse a sized volume."
+restrictions = "Node-local, not network storage: the app stays with its node. The size can't change once the volume exists, and rootless or macOS nodes refuse a sized volume. `relish stop` and `relish delete` keep the volume on purpose; `relish volumes delete`, which removes one by name, comes with 0.4.1."
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
 evidence = "Gate: the soak's writer and Redis keep data on managed volumes, and a lost write fails the release (0.2.7 V02 fast tier, Data); the storage power-cut lane runs 25 times."
@@ -731,7 +731,7 @@ summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.1: its move records and fencing are on the train, and the council refuses to move an app with a managed volume until the transfer lands; managed-volume retirement is #2121, also 0.4.1."
+evidence = "#657 in 0.4.1: its move records and fencing are on the train, and the council refuses to move an app with a managed volume until the transfer lands; the removal a move needs to clear its source copy, `relish volumes delete`, is built on the 0.4.1 train (#2121)."
 
 # --- Registry and images -----------------------------------------------------
 

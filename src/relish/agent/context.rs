@@ -1537,6 +1537,7 @@ mod tests {
                 },
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                orphan_volumes: available(Vec::new()),
                 certificates: available(Vec::new()),
                 registry: available(Vec::new()),
                 tokens: available(Vec::new()),
