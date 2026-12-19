@@ -3113,6 +3113,29 @@ without every `match` on it being updated. Its `Display` uses
 With `write_str` the state column came out one word wide and everything
 after it shifted left, which the snapshot test caught on its first run.
 
+`relish apps NAME` answers when you already know which app to look at.
+0.4.1 put sidecars where you look first (#1315). Each node's share of the
+cluster summary counts, per app, the sidecars beside its instances whose
+process is up: running, or down (in backoff, restarting, or refused). One
+beside an instance that's stopped follows its instance and isn't counted,
+and one still starting with its instance is neither. That counting moved
+out of the API handler into `count_app_instances`, a plain function over a
+`Vec<InstanceStatus>`, so a unit test can hand it statuses without standing
+up a node. The two new fields on `AppInstances` and `InstancesSection` are
+`#[serde(default)]`: a summary from a node that doesn't send them reads as
+zero, not as an error.
+
+`relish status` prints them on its `instances` line, `12 of 12 running; 12
+sidecars running`, and a sidecar that's down turns the line into a note
+pointing at `relish apps --instances`, which lists each sidecar under its
+instance. A note, not a problem: the app still answers, and `wtf` decides
+whether it's worth more. `wtf`'s replica check already warned about a
+refused sidecar; it now also warns `sidecar-crash-loop` about one in backoff
+or restarting after `SIDECAR_CRASH_LOOP_RESTARTS` (three) restarts, naming
+it, its node and its count. The constant sits in `findings.rs` with the
+other thresholds, so `relish agent explain sidecar-crash-loop` reports the
+number the check compares against.
+
 ### Runtime knobs
 
 ([#1122](https://github.com/reliaburger/reliaburger/issues/1122)) Runtime

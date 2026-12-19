@@ -543,6 +543,12 @@ sidecars start at 0, and a crash after ten quiet minutes counts as the first
 again. `-o json` puts the same on each instance as `sidecars`, a list of
 `name`, `id`, `state`, `restart_count` and, for a refused one, `refused`.
 
+`relish status` counts them on its `instances` line, and a sidecar that's
+down beside its running instance makes that line a note. `relish wtf` warns
+about a sidecar the node refused to start again (`sidecar-refused`) and one
+that keeps crashing, in backoff or restarting after three or more restarts
+(`sidecar-crash-loop`), naming the sidecar and its node.
+
 ## Config files
 
 ```toml

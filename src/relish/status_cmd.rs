@@ -418,6 +418,7 @@ mod tests {
                 running: 9,
                 desired: 9,
                 not_running: 0,
+                ..Default::default()
             }),
             jobs: Section::complete(JobsSection {
                 succeeded_last_hour: 12,
@@ -638,6 +639,35 @@ mod tests {
         assert_eq!(data.verdict, Verdict::Degraded);
         assert_eq!(data.problems, 5, "nodes, apps, jobs, alerts and wtf");
         insta::assert_snapshot!(render(&data, false));
+    }
+
+    /// #1315: sidecars show on the instances line, and one that's down
+    /// beside a running instance is a note naming where they're listed.
+    #[test]
+    fn a_sidecar_down_beside_its_instance_is_a_note_naming_the_instance_list() {
+        let mut summary = healthy();
+        let instances = summary.instances.value.as_mut().unwrap();
+        instances.sidecars_running = 8;
+        let line = |data: &StatusData| {
+            data.lines
+                .iter()
+                .find(|line| line.section == "instances")
+                .cloned()
+                .unwrap()
+        };
+        let quiet = line(&status_data(summary.clone(), checked(0, 0)));
+        assert_eq!(quiet.text, "9 of 9 running; 8 sidecars running");
+        assert_eq!(quiet.mark, Mark::Quiet);
+
+        let instances = summary.instances.value.as_mut().unwrap();
+        instances.sidecars_running = 7;
+        instances.sidecars_down = 1;
+        let data = status_data(summary, checked(0, 0));
+        let noted = line(&data);
+        assert_eq!(noted.text, "9 of 9 running; 7 sidecars running, 1 down");
+        assert_eq!(noted.mark, Mark::Note);
+        assert_eq!(noted.next.as_deref(), Some(verdict::INSTANCES_HINT));
+        assert_eq!(data.verdict, Verdict::Healthy, "a note isn't a problem");
     }
 
     #[test]

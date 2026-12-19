@@ -136,7 +136,11 @@ certificates and agents (leases held, proposals waiting for approval). It's the 
 needs attention ends in the command that shows the detail, such as
 `relish nodes --unhealthy` or `relish apps --unhealthy`. With
 `-n`/`--namespace` the `apps` line (and the instances behind it) counts only
-that namespace, as `relish apps -n` lists it.
+that namespace, as `relish apps -n` lists it. The `instances` line counts the
+[sidecars](01_deploy-an-app.md#sidecars) beside the instances that run too
+(`12 of 12 running; 12 sidecars running`), and a sidecar that's down beside
+its instance, in backoff, restarting or refused, makes it a note that points
+at `relish apps --instances`, which lists each sidecar under its instance.
 
 `relish nodes` shows every member's gossip state: `alive`, `suspect` (missed
 its probes, not yet declared dead), `dead`, or `left` (it shut down cleanly,
