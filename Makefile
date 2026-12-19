@@ -80,9 +80,20 @@ release: ## Compile all crates (optimised release)
 # The directory is sticky and world-writable like /tmp itself, so a root-run
 # suite's containers, running as another user, reach what it holds as they
 # would under /tmp.
-# RUN_TMP_PARENT moves it: Ubuntu 26.04 mounts /tmp as tmpfs, where the
-# disk-io fault test finds no block device, so run `make test-linux
-# RUN_TMP_PARENT=/var/tmp` there. Keep it short on macOS, for the sockets.
+# RUN_TMP_PARENT moves it. Ubuntu 26.04 mounts /tmp as tmpfs, where the
+# disk-io fault test finds no block device, so `make test-linux` puts it in
+# /var/tmp. Keep it short on macOS, for the sockets.
+#
+# `make test-linux` also builds its tests with no debug info
+# (CARGO_PROFILE_TEST_DEBUG=0): with it, the lib tests' rustc took about
+# 15.5 GiB and was OOM-killed in a 16 GiB VM. It's exported, so the --no-run
+# prebuild and nextest build the same thing and nothing compiles twice.
+# Either can be overridden from the command line or the environment.
+ifneq ($(filter test-linux,$(MAKECMDGOALS)),)
+RUN_TMP_PARENT ?= /var/tmp
+CARGO_PROFILE_TEST_DEBUG ?= 0
+export CARGO_PROFILE_TEST_DEBUG
+endif
 RUN_TMP_PARENT ?= /tmp
 RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
 LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-$@-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-$@-tmpdir"

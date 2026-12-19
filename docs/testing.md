@@ -91,9 +91,14 @@ files of its own in the target directory, so two of them side by side in one
 checkout don't mix up their runs.
 `scripts/ci/test_leftover_processes.py` fails when a new target runs nextest
 without the check and isn't on its short list of targets that start no
-process. The run's directory goes under `/tmp`; where `/tmp` is a
-tmpfs, as on Ubuntu 26.04, the disk-io fault test finds no block device to
-throttle, so run `make test-linux RUN_TMP_PARENT=/var/tmp` there.
+process. The run's directory goes under `/tmp`, except for `make
+test-linux`, which puts it under `/var/tmp`: where `/tmp` is a tmpfs, as on
+Ubuntu 26.04, the disk-io fault test finds no block device to throttle.
+`RUN_TMP_PARENT=DIR` moves it. `make test-linux` also builds its tests with
+no debug info (`CARGO_PROFILE_TEST_DEBUG=0`, exported to both the `--no-run`
+prebuild and nextest, so nothing compiles twice): with full debug info the
+lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. Set
+`CARGO_PROFILE_TEST_DEBUG=2` for a debugger.
 
 The same rule holds for every target that builds before its tests. `make
 test-linux` needs `debug/bun` with the `ebpf` feature

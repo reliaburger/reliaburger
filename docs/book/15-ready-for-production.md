@@ -15842,7 +15842,17 @@ Each target gets its own start time and its own `TMPDIR`, which the leak
 guard makes and names in the file, so a `make test` and a `make test-cluster`
 side by side in one checkout don't read each other's files. The environment
 assignment goes before the guard, not after: the guard runs the rest of the
-line as a command, and `RELIABURGER_CLUSTER_TESTS=1` isn't one. The guard's
+line as a command, and `RELIABURGER_CLUSTER_TESTS=1` isn't one.
+
+`make test-linux` changes two of these settings for itself, with a
+conditional on `MAKECMDGOALS`, the goals named on make's command line. Its
+directory goes under `/var/tmp`, because Ubuntu 26.04's `/tmp` is a tmpfs,
+with no block device for the disk-throttle test to throttle. And it exports
+`CARGO_PROFILE_TEST_DEBUG=0`: with full debug info the lib tests' rustc took
+about 15.5 GiB, more than a 16 GiB VM could give it. Passing that to nextest
+alone isn't enough, since the recipe's `cargo test --no-run` prebuild would
+still build with debug info, and nextest would then build everything again
+without it. An exported variable reaches both. The guard's
 `--sticky` makes the directory sticky and world-writable, as `/tmp`
 is, because `make test-linux` runs as root and its containers may run as
 another user that still needs to reach a volume under it. A rule nobody
