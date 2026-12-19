@@ -491,6 +491,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 perimeter: self.published_ports.clone(),
                 app_name: String::new(),
                 namespace: String::new(),
+                network: None,
             };
         }
         let launches = match (step, launch) {
