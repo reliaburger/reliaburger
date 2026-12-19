@@ -171,8 +171,8 @@ pub fn host_health_binary(spec: &AppSpec) -> Option<&Path> {
     health.command.as_ref()?.first().map(Path::new)
 }
 
-/// Whether `node` can run a workload with these requirements, room and
-/// labels aside: it's ready, runs containers when the workload is one, and
+/// Whether `node` can run a workload with these requirements, room,
+/// labels and cordon aside (a cordoned node keeps what it runs): it's ready, runs containers when the workload is one, and
 /// can enforce egress, resolve internal DNS, run the host binary, call the
 /// secret providers, share a network namespace and apply the runtime knobs
 /// when the workload needs
@@ -206,8 +206,8 @@ fn runs_its_kind(node: &SchedulerNodeState, requirements: &WorkloadRequirements)
 ///
 /// A node passes the filter if:
 /// 1. It is ready: it has a fresh readiness report, its egress enforcement
-///    isn't degraded, and it hasn't been retired. Drain and cordon don't
-///    exist yet (#656).
+///    isn't degraded, and it hasn't been retired. And it isn't cordoned,
+///    for any reason (#2106).
 /// 2. It matches all required placement labels.
 /// 3. It runs containers if the workload is one, can enforce any security
 ///    capability the workload requires, and runs its host binary if it has
@@ -245,7 +245,10 @@ pub fn passes_filter(
             .fits(&requirements.resources),
         None => node.can_fit(&requirements.resources),
     };
-    node_can_run(node, requirements) && node.matches_labels(&requirements.labels) && fits
+    !node.cordoned
+        && node_can_run(node, requirements)
+        && node.matches_labels(&requirements.labels)
+        && fits
 }
 
 /// Why [`filter_nodes`] found no node: the first constraint, in filter
@@ -254,8 +257,15 @@ pub fn unplaced_reason(
     requirements: &WorkloadRequirements,
     cluster: &ClusterStateCache,
 ) -> UnplacedReason {
-    let ready: Vec<&SchedulerNodeState> = cluster.nodes().filter(|node| node.ready).collect();
+    let ready: Vec<&SchedulerNodeState> = cluster
+        .nodes()
+        .filter(|node| node.ready && !node.cordoned)
+        .collect();
     if ready.is_empty() {
+        let mut nodes = cluster.nodes().peekable();
+        if nodes.peek().is_some() && nodes.all(|node| node.cordoned) {
+            return UnplacedReason::EveryNodeCordoned;
+        }
         return UnplacedReason::NoReadyNode;
     }
     let labelled: Vec<&SchedulerNodeState> = ready
@@ -287,43 +297,25 @@ pub fn unplaced_reason(
     UnplacedReason::NoRoom
 }
 
-/// Cordon nodes that are mid-binary-upgrade (Phase 14): mark them not
-/// ready so `filter_nodes` skips them. Call after populating the cache,
-/// with `active_upgrade` from the Raft `DesiredState`.
+/// Mark every node the cordon record holds as cordoned (#2106), so
+/// [`filter_nodes`] puts nothing new on it. Call after populating the cache,
+/// with `cordons` from the Raft `DesiredState`.
 ///
-/// The leader's orchestration pass applies this to its populated cache before
-/// scheduling, using the active upgrade from replicated desired state.
-pub fn apply_upgrade_cordon(
-    cluster: &mut ClusterStateCache,
-    upgrade: Option<&crate::upgrade::types::ClusterUpgradeState>,
-) {
-    let Some(upgrade) = upgrade else { return };
+/// A cordon keeps new work off a node; the work it already runs stays. A
+/// reason that also moves work (the OS rollout's, before a reboot, and the
+/// node-drain fault's) marks the node not ready as well, so the scheduler
+/// moves its replicas elsewhere.
+pub fn apply_cordons(cluster: &mut ClusterStateCache, cordons: &crate::cluster::cordon::Cordons) {
     let cordoned: Vec<_> = cluster
         .nodes()
-        .filter(|node| upgrade.is_node_cordoned(&node.node_id.0))
+        .filter(|node| cordons.is_cordoned(&node.node_id.0))
         .cloned()
         .collect();
     for mut node in cordoned {
-        node.ready = false;
-        cluster.set_node(node);
-    }
-}
-
-/// Cordon the node an OS rollout is draining or updating (W6), the same
-/// way: not ready, so the scheduler moves what it can elsewhere before the
-/// node reboots.
-pub fn apply_os_rollout_cordon(
-    cluster: &mut ClusterStateCache,
-    rollout: Option<&crate::os::rollout::OsRollout>,
-) {
-    let Some(rollout) = rollout else { return };
-    let cordoned: Vec<_> = cluster
-        .nodes()
-        .filter(|node| rollout.is_node_cordoned(&node.node_id.0))
-        .cloned()
-        .collect();
-    for mut node in cordoned {
-        node.ready = false;
+        node.cordoned = true;
+        if cordons.moves_work(&node.node_id.0) {
+            node.ready = false;
+        }
         cluster.set_node(node);
     }
 }
@@ -352,6 +344,7 @@ mod tests {
             allocated: Resources::default(),
             labels,
             ready,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -529,94 +522,112 @@ mod tests {
         assert_eq!(result, vec![NodeId::new("dns-ready")]);
     }
 
-    #[test]
-    fn scheduler_skips_nodes_mid_upgrade() {
-        use crate::upgrade::types::{
-            ClusterUpgradePhase, ClusterUpgradeState, NodeRole, NodeUpgradePhase,
-            NodeUpgradeRecord, UpgradeDirection,
-        };
-
+    fn two_ready_nodes() -> ClusterStateCache {
         let mut cluster = ClusterStateCache::new();
         cluster.set_node(node_state("n1", 2000, 4096, BTreeMap::new(), true));
         cluster.set_node(node_state("n2", 2000, 4096, BTreeMap::new(), true));
-
-        let record = |node: &str, phase: NodeUpgradePhase| NodeUpgradeRecord {
-            node_id: node.to_string(),
-            address: "127.0.0.1:9117".to_string(),
-            role: NodeRole::Worker,
-            platform: None,
-            from_version: None,
-            phase,
-            since: None,
-            directive_retry: None,
-        };
-        let upgrade = ClusterUpgradeState {
-            upgrade_id: "up-1".to_string(),
-            target_version: "v0.2.0".parse().unwrap(),
-            binaries: Vec::new(),
-            parallel: 1,
-            direction: UpgradeDirection::Upgrade,
-            phase: ClusterUpgradePhase::UpgradingWorkers,
-            registry_address: String::new(),
-            allow_downgrade: false,
-            nodes: vec![
-                record("n1", NodeUpgradePhase::Directed),
-                record("n2", NodeUpgradePhase::Pending),
-            ],
-        };
-
-        apply_upgrade_cordon(&mut cluster, Some(&upgrade));
-
-        let result = filter_nodes(
-            &WorkloadRequirements {
-                resources: Resources::new(100, 100, 0),
-                labels: BTreeMap::new(),
-                requires_egress: false,
-                requires_dns: false,
-                host_binaries: Vec::new(),
-                requires_containers: false,
-                secret_providers: Default::default(),
-                runtime_knobs: Default::default(),
-                requires_shared_network: false,
-                host_port: None,
-            },
-            &cluster,
-        );
-        // n1 is mid-upgrade (Directed) and cordoned; n2 is merely Pending
-        // and keeps taking work until its turn actually comes.
-        assert_eq!(result, vec![NodeId::new("n2")]);
+        cluster
     }
 
+    fn small_workload() -> WorkloadRequirements {
+        WorkloadRequirements {
+            resources: Resources::new(100, 100, 0),
+            ..Default::default()
+        }
+    }
+
+    /// #2106: whatever the reason, the scheduler puts nothing new on a
+    /// cordoned node, and when it's the only node, says every node is
+    /// cordoned.
     #[test]
-    fn scheduler_skips_the_node_an_os_rollout_is_draining() {
-        use crate::os::rollout::{OsNodePhase, plan};
+    fn scheduler_places_nothing_on_a_node_cordoned_for_any_reason() {
+        use crate::cluster::cordon::{CordonReason, Cordons};
 
-        let mut cluster = ClusterStateCache::new();
-        cluster.set_node(node_state("n1", 2000, 4096, BTreeMap::new(), true));
-        cluster.set_node(node_state("n2", 2000, 4096, BTreeMap::new(), true));
-        let mut rollout = plan(
-            "os-1",
-            "2026.42.0",
-            "https://example/os-channel.json",
-            "n2",
-            vec![
-                ("n1".into(), "a".into(), false, "2026.41.0".into()),
-                ("n2".into(), "b".into(), true, "2026.41.0".into()),
-            ],
-            0,
+        for reason in CordonReason::ALL {
+            let mut cluster = two_ready_nodes();
+            let mut cordons = Cordons::default();
+            cordons.set("n1", reason, "someone", 1);
+            apply_cordons(&mut cluster, &cordons);
+
+            assert_eq!(
+                filter_nodes(&small_workload(), &cluster),
+                vec![NodeId::new("n2")],
+                "{reason}"
+            );
+
+            let mut alone = ClusterStateCache::new();
+            alone.set_node(node_state("n1", 2000, 4096, BTreeMap::new(), true));
+            apply_cordons(&mut alone, &cordons);
+            assert!(filter_nodes(&small_workload(), &alone).is_empty());
+            assert_eq!(
+                unplaced_reason(&small_workload(), &alone),
+                UnplacedReason::EveryNodeCordoned,
+                "{reason}"
+            );
+        }
+    }
+
+    /// With every node cordoned, the reason says so rather than "no node is
+    /// ready"; with one uncordoned node that isn't ready, it's still "no
+    /// node is ready".
+    #[test]
+    fn the_unplaced_reason_says_when_every_node_is_cordoned() {
+        use crate::cluster::cordon::{CordonReason, Cordons};
+
+        let mut cluster = two_ready_nodes();
+        let mut cordons = Cordons::default();
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
+        cordons.set("n2", CordonReason::OsRollout, "OS rollout os-1", 1);
+        apply_cordons(&mut cluster, &cordons);
+        let reason = unplaced_reason(&small_workload(), &cluster);
+        assert_eq!(reason, UnplacedReason::EveryNodeCordoned);
+        assert_eq!(
+            reason.to_string(),
+            "every node is cordoned; relish nodes says why"
         );
-        rollout.nodes[0].phase = OsNodePhase::Draining;
 
-        apply_os_rollout_cordon(&mut cluster, Some(&rollout));
-
-        let result = filter_nodes(
-            &WorkloadRequirements {
-                resources: Resources::new(100, 100, 0),
-                ..Default::default()
-            },
-            &cluster,
+        cluster.set_node(node_state("n3", 2000, 4096, BTreeMap::new(), false));
+        assert_eq!(
+            unplaced_reason(&small_workload(), &cluster),
+            UnplacedReason::NoReadyNode
         );
-        assert_eq!(result, vec![NodeId::new("n2")]);
+    }
+
+    /// A cordon keeps new work off; only a reason that moves work (the OS
+    /// rollout's and the node-drain fault's) also marks the node not ready,
+    /// which moves what it runs.
+    #[test]
+    fn only_a_cordon_that_moves_work_marks_the_node_not_ready() {
+        use crate::cluster::cordon::{CordonReason, Cordons};
+
+        for reason in CordonReason::ALL {
+            let mut cluster = two_ready_nodes();
+            let mut cordons = Cordons::default();
+            cordons.set("n1", reason, "someone", 1);
+            apply_cordons(&mut cluster, &cordons);
+
+            let n1 = cluster.get_node(&NodeId::new("n1")).unwrap();
+            assert!(n1.cordoned, "{reason}");
+            assert_eq!(n1.ready, !reason.moves_work(), "{reason}");
+            let n2 = cluster.get_node(&NodeId::new("n2")).unwrap();
+            assert!(n2.ready && !n2.cordoned);
+        }
+    }
+
+    /// A cordoned node still runs what it can: `node_can_run`, which says
+    /// whether existing work stays, ignores the cordon.
+    #[test]
+    fn a_cordoned_node_can_still_run_what_it_holds() {
+        use crate::cluster::cordon::{CordonReason, Cordons};
+
+        let mut cluster = two_ready_nodes();
+        let mut cordons = Cordons::default();
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
+        apply_cordons(&mut cluster, &cordons);
+
+        let n1 = cluster.get_node(&NodeId::new("n1")).unwrap();
+        assert!(node_can_run(n1, &small_workload()));
+        assert!(!passes_filter(&small_workload(), n1, None));
     }
 
     fn running(name: &str, enabled: bool, allowed: &[&str]) -> SchedulerNodeState {

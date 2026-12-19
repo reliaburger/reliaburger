@@ -603,7 +603,9 @@ already on the target is skipped.
 **Each node.** The leader ticks every 5 seconds and makes at most one node
 transition per tick:
 
-1. **Pending → Draining.** The node is cordoned. A council member moves only
+1. **Pending → Draining.** The node is cordoned: the entry that moves it
+   writes the OS rollout's mark in the council's cordon record (#2106), and
+   that reason moves work, so the scheduler moves its replicas. A council member moves only
    when the council can lose it and keep a majority.
 2. **Draining → Updating.** Once its workloads have moved, or after 5
    minutes, the leader sends the stage directive. Apps with a managed volume
