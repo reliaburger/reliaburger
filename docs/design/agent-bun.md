@@ -197,6 +197,33 @@ maps it into the node range and prepares every read-write volume:
   detaches any staging point a crashed launch left, before removing it.
   Rootless Bun can't mount, so it only re-opens each path the same way just
   before `runc run`, and runc mounts it by name.
+- **Removing a managed volume** (#2121). Stop and delete keep volumes, so
+  `DELETE /v1/volumes/{namespace}/{app}?path=…&node=…` is the only way one
+  goes. The receiving node forwards it, with the caller's credential, to the
+  node named. That node refuses (409) while the desired state says an app
+  still claims its copy (`bun::volume_retirement::volume_ownership`: placed
+  there, waiting for room and returning there, or declared with no recorded
+  home). A stopped app's copy (`VolumeOwnership::Stopped`, from the
+  `stopped` flag in the desired-apps answer) may be removed, and the answer
+  says the app starts on an empty volume next time. Its agent refuses
+  while an instance of the app is on the node or another
+  operation holds the app's volumes; it reserves them with a `Remove`
+  `VolumeOperation`, which blocks starts like a restore. The removal itself
+  (`VolumeManager::retire_managed_volume`) takes the mount path exactly as
+  listed, walks to it with the provisioning walk in check mode, refuses
+  anything without a record, inside another volume, behind a symlink or with
+  a foreign mount inside it, sets `retiring` in the sidecar, deletes the
+  storage by backend, then the record and any empty parents. A sidecar with
+  `retiring` set is never provisioned over; running the removal again
+  finishes it. `GET /v1/volumes` lists a node's volumes (scope-filtered);
+  `relish volumes` and `relish wtf` (`volume-orphaned`) ask every node through
+  the relay and classify each copy with the same function. A scale-down
+  leaves the copies on the nodes it drops behind, and they're reported. A
+  cold move (#657) clears its source copy through the same removal once its
+  retention passes; until then, and while the target is filling, the move's
+  record has to make `volume_ownership` count both copies as claimed. A
+  drain (#656) changes no answer by itself: an app it waits for stays
+  placed, and one a forced drain stops reads as stopped.
 - **Runtime knobs** (#1122) are a second host-reaching field with the same
   double gate: `host-exec` at apply, and the node's `[runtime]` allowlist at
   admission (`WorkloadSupervisor::admit_runtime_knobs`, also run before each

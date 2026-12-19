@@ -1160,6 +1160,8 @@ mod tests {
             }),
             rollout_failed: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             cpu_autoscale: None,
         }
     }

@@ -79,9 +79,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .await;
             return;
         }
-        if let Some((namespace, app)) = self.restoring_target(&config) {
+        if let Some((namespace, app, operation)) = self.blocked_target(&config) {
             let message = format!(
-                "volumes of {namespace}/{app} are being restored from a snapshot; retry once the restore finishes"
+                "volumes of {namespace}/{app} are {}; retry once that finishes",
+                operation.describe()
             );
             // LOOP-INLINE: one of the first events on the caller's fresh channel; never waits
             let _ = events

@@ -50,6 +50,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
+        check_orphan_volumes(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
         check_api_listen(inputs, &mut report);
@@ -186,6 +187,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown(
         "image_collection",
         &evidence.image_collection,
+        "cluster",
+        report,
+    );
+    record_unknown(
+        "orphan_volumes",
+        &evidence.orphan_volumes,
         "cluster",
         report,
     );
@@ -1870,6 +1877,58 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// A managed volume no app claims holds disk on its node until someone
+/// removes it, and nothing else ever will (#2121). It may be data someone
+/// meant to keep, so it's a warning with the command, not a removal.
+fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(volumes) = inputs.cluster.orphan_volumes.value() else {
+        return;
+    };
+    for volume in volumes {
+        let size = crate::relish::volumes_cmd::format_bytes(volume.disk_bytes);
+        let remove = format!(
+            "relish volumes delete {} {} -n {} --node {}",
+            volume.app, volume.path, volume.namespace, volume.node_id
+        );
+        let (title, suggestion) = if volume.removing {
+            (
+                format!(
+                    "volume {} of {}/{} on node {} is part-way through removal ({size})",
+                    volume.path, volume.namespace, volume.app, volume.node_id
+                ),
+                format!("run `{remove}` again to finish removing it"),
+            )
+        } else {
+            (
+                format!(
+                    "volume {} of {}/{} on node {} belongs to no app ({size})",
+                    volume.path, volume.namespace, volume.app, volume.node_id
+                ),
+                format!(
+                    "if nothing needs its data, remove it with `{remove}`; that can't be \
+                     undone, so copy or snapshot anything you want first"
+                ),
+            )
+        };
+        report.warnings.push(WtfFinding {
+            id: "volume-orphaned".to_string(),
+            title,
+            details: vec![
+                volume.reason.clone(),
+                format!(
+                    "it holds {} bytes on {}, which nothing frees until it's removed",
+                    volume.disk_bytes, volume.node_id
+                ),
+            ],
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", volume.node_id),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 /// Periods, throttled periods and throttled seconds over the rate window
 /// that ends with the minute `end`, from `minutes` of one or more
 /// instances.
@@ -3410,8 +3469,9 @@ pub(super) mod tests {
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
         ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
         ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
-        NodeGitOpsDifference, NodeIsolation, NodeObservation, RegistryObservation,
-        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        NodeGitOpsDifference, NodeIsolation, NodeObservation, OrphanVolumeObservation,
+        RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+        TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -3454,6 +3514,7 @@ pub(super) mod tests {
                 }]),
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                orphan_volumes: available(Vec::new()),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -3556,6 +3617,7 @@ pub(super) mod tests {
                 disks: gone(),
                 export_holds: gone(),
                 image_collection: gone(),
+                orphan_volumes: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
@@ -4782,6 +4844,50 @@ pub(super) mod tests {
             finding.details[1].contains(&(3u64 << 30).to_string()),
             "{:?}",
             finding.details
+        );
+    }
+
+    /// #2121: a volume no app claims holds its disk until someone removes
+    /// it; wtf names it, its size and its node, and the exact command.
+    #[test]
+    fn a_volume_no_app_claims_is_a_warning_with_its_size_node_and_command() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.orphan_volumes = available(vec![OrphanVolumeObservation {
+            node_id: "node-2".to_string(),
+            namespace: "prod".to_string(),
+            app: "db".to_string(),
+            path: "/data".to_string(),
+            disk_bytes: 3 << 30,
+            reason: "prod/db was deleted".to_string(),
+            removing: false,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "volume-orphaned")
+            .expect("a volume-orphaned warning");
+        assert_eq!(finding.affected_resource, "node.node-2");
+        assert!(
+            finding.title.contains("/data of prod/db on node node-2")
+                && finding.title.contains("3.0 GiB"),
+            "{}",
+            finding.title
+        );
+        assert_eq!(finding.details[0], "prod/db was deleted");
+        assert!(
+            finding.details[1].contains(&(3u64 << 30).to_string()),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish volumes delete db /data -n prod --node node-2"),
+            "{}",
+            finding.suggestion
         );
     }
 
