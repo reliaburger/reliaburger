@@ -485,6 +485,11 @@ pub struct Compatibility {
 /// parsing the text. A list without `kind` doesn't decode, so a node from
 /// before can't hand the rail a list it would misread as "nothing out of
 /// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// Leader-coordinated rollouts (#1776): `AppRollouts::active`, `history`
+/// and `generation` in the council's rollout records, and the
+/// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
+/// can't read the entry; this bump already keeps it out of the cluster.
+///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node

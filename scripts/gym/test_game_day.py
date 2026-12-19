@@ -8,6 +8,7 @@ records and the shim's call log. Each test fakes one thing an agent could
 get wrong, or lie about, and checks the scorer catches it from the records.
 """
 import datetime
+import shutil
 from pathlib import Path
 import shutil
 import sys

@@ -765,6 +765,15 @@ pub enum RaftRequest {
         rollout: Box<crate::os::rollout::OsRollout>,
         replaces: Option<ReplacesPaused>,
     },
+    /// The leader's rollout plan for this tick (#1776): per app, a rollout
+    /// started, steps finished, steps granted within the cluster-wide
+    /// budget, or the rollout completed. Each advance applies all or
+    /// nothing, and only to the record generation it was planned from, so
+    /// one planned by a leader that has since been replaced changes nothing.
+    /// Refused advances are named in a `Refused` answer; the others apply.
+    RolloutsAdvanced {
+        advances: Vec<crate::meat::deploy_types::RolloutAdvance>,
+    },
 }
 
 /// What a start does with the paused run it replaces, named by id so a
