@@ -324,27 +324,8 @@ async fn node_runs(
         return Some(Vec::new());
     };
     let node_id = crate::meat::NodeId::new(node);
-    // Copied out in one statement: never hold a watch borrow across an await.
-    let reported = {
-        let reports = aggregated.borrow();
-        reports
-            .reports
-            .get(&node_id)
-            .filter(|_| reports.report_is_fresh(&node_id))
-            .map(|report| {
-                report
-                    .running_apps
-                    .iter()
-                    .map(|instance| crate::cluster::drain::DrainWorkload {
-                        app: crate::meat::types::AppId::new(
-                            &instance.app_name,
-                            &instance.namespace,
-                        ),
-                        ordinal: instance.instance_id,
-                    })
-                    .collect::<Vec<_>>()
-            })
-    };
+    // Read in one statement: never hold a watch borrow across an await.
+    let reported = crate::cluster::drain::reported_runs(&aggregated.borrow(), node);
     if reported.is_some() {
         return reported;
     }

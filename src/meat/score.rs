@@ -29,8 +29,9 @@ const WEIGHT_IMAGE: u32 = 15;
 const WEIGHT_STABILITY: u32 = 5;
 
 /// Score all candidate nodes and return them best first: fewest replicas of
-/// `app_id`, then highest score, then lowest `NodeId` for a deterministic
-/// tiebreak. Each comes with its 0-90 total; the order compares the score
+/// `app_id`, then a node an OS rollout has already updated
+/// ([`ClusterStateCache::set_preferred_targets`], #661), then highest score,
+/// then lowest `NodeId` for a deterministic tiebreak. Each comes with its 0-90 total; the order compares the score
 /// at full resolution ([`ScoreParts::rank`]), so a difference smaller than
 /// one whole point still counts.
 pub fn score_nodes(
@@ -60,6 +61,11 @@ pub fn score_nodes(
 
     scored.sort_by(|a, b| {
         a.1.cmp(&b.1)
+            .then(
+                cluster
+                    .is_preferred_target(&b.0)
+                    .cmp(&cluster.is_preferred_target(&a.0)),
+            )
             .then(b.2.rank().cmp(&a.2.rank()))
             .then(a.0.cmp(&b.0))
     });
@@ -271,6 +277,40 @@ mod tests {
     }
 
     /// With the pack opt-in, the fuller node wins.
+    /// #661: during an OS rollout the scheduler places on nodes already on
+    /// the new image first, so a drained node's workloads move once, old to
+    /// new. Spread still comes first: a preferred node that already runs
+    /// more of the app's replicas loses.
+    #[test]
+    fn nodes_already_updated_come_first_after_spread() {
+        let mut cluster = ClusterStateCache::new();
+        // "busy" is fuller, so it would lose on fit alone.
+        cluster.set_node(node_state("busy", 1000, 700, BTreeMap::new()));
+        cluster.set_node(node_state("idle", 1000, 0, BTreeMap::new()));
+        cluster.set_preferred_targets([NodeId::new("busy")].into_iter().collect());
+        let candidates = vec![NodeId::new("idle"), NodeId::new("busy")];
+        let app = AppId::new("web", "prod");
+        let res = Resources::new(100, 100, 0);
+        let order = |cluster: &ClusterStateCache| -> Vec<NodeId> {
+            score_nodes(
+                &candidates,
+                &app,
+                &res,
+                &BTreeMap::new(),
+                cluster,
+                None,
+                PlacementStrategy::Spread,
+            )
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect()
+        };
+        assert_eq!(order(&cluster), [NodeId::new("busy"), NodeId::new("idle")]);
+
+        cluster.set_preferred_targets(Default::default());
+        assert_eq!(order(&cluster), [NodeId::new("idle"), NodeId::new("busy")]);
+    }
+
     #[test]
     fn pack_prefers_fuller_nodes() {
         let mut cluster = ClusterStateCache::new();

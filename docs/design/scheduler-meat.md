@@ -1352,6 +1352,8 @@ configured was retired (§5.2).
 
 Job grants skip the node as for any cordon. The task-array leader requeues chunks the node holds for runs that replay at least once; single-attempt chunks finish where they are. `drain::status` reads all of it from desired state, so any node answers `relish drain status`; a drain past its deadline with work left is `timed_out` and stops nothing. `RaftRequest::DrainEnd` (`relish uncordon`) removes the record and the mark.
 
+An OS rollout drains through the same record (#661): the state machine writes one, set by `OS rollout <id>`, for each node the rollout holds, in the entry that moves the rollout, and removes it when the node is done. `DrainEnd` leaves a running rollout's record. While a rollout runs, `plan_pass` marks the nodes it has already updated as preferred targets (`ClusterStateCache::set_preferred_targets`), and `score_nodes` ranks them first after the replica count, so most workloads move once, from an old image to a new one.
+
 ## 8. Security Considerations
 
 ### 8.1 Scheduler Spoofing

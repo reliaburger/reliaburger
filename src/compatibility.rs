@@ -493,6 +493,9 @@ pub struct Compatibility {
 /// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// The OS rollout drains through drain records (#661): `OsNodePhase`
+/// gains `DrainStalled`, in `DesiredState::os_rollout` and `GET
+/// /v1/os/rollout`, which an older node can't read.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

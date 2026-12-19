@@ -923,8 +923,8 @@ name = "OS updates"
 status = "beta"
 since = "0.3.0"
 summary = "Signed A/B updates of the appliance OS, rolled across the cluster by `relish os`, workers first and the leader last."
-restrictions = "It updates the appliance OS, and the appliance is itself Alpha (see Bare metal in an hour). The rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots; draining every node before its reboot comes in 0.4.1 (#661, #656). A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625)."
-issues = [661, 656, 2625]
+restrictions = "It updates the appliance OS, and the appliance is itself Alpha (see Bare metal in an hour). Up to 0.4.0 the rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots. From 0.4.1 it drains each node through `relish drain`'s planner first, surge before stop, and pauses naming what's left if a drain takes over 30 minutes (#661, #656); that hasn't run on the hardware yet, and a volume app still waits on its node through the reboot until cold moves (#657). A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625)."
+issues = [661, 656, 657, 2625]
 docs = ["docs/manual/17_appliance.md#updating-the-os"]
 evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it. On three Wyse 3040s a cluster OS update finished on 0.3.2 (Phase 3) and on 0.3.5's wave 8a build (Phase 5: 2026.49.395 to .396 in about 10 minutes, quorum 3 of 3 throughout), after #2602 let a node be offered a version whose tries ran out (qualification/2026-11-20-wyse-3040.md). Since 0.3.5 `relish os upgrade` refuses an image with other cluster formats (#2566). Beta from the 0.3.5 review."
 

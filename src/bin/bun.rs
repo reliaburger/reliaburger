@@ -2213,9 +2213,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         }
         Err(error) => reliaburger::diag!("bun: OS updates disabled: {error}"),
     }
-    if let (Some(council), Some(membership_rx)) =
-        (api_council.clone(), upgrade_membership_rx.clone())
-    {
+    if let (Some(council), Some(membership_rx), Some(aggregated_rx)) = (
+        api_council.clone(),
+        upgrade_membership_rx.clone(),
+        api_aggregated_rx.clone(),
+    ) {
         let control = reliaburger::os::rollout::HttpOsControl::new(
             cluster_http.clone(),
             service_token.clone(),
@@ -2225,6 +2227,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             control,
             node_name.clone(),
             membership_rx,
+            aggregated_rx,
             shutdown.clone(),
         ));
     }

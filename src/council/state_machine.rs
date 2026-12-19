@@ -662,6 +662,47 @@ impl StateMachineInner {
         );
     }
 
+    /// Write the OS rollout's drains (#661): every node it holds is drained
+    /// through the same record `relish drain` writes, timed from when the
+    /// node entered its phase, so the drain planner moves its work. The
+    /// rollout's own records for nodes it no longer holds go. An operator's
+    /// drain on a node is theirs: the rollout leaves it alone, and it
+    /// outlives the rollout.
+    fn sync_os_rollout_drains(&mut self) {
+        use crate::cluster::cordon::is_os_rollout_setter;
+        let (holders, set_by) = match &self.state.os_rollout {
+            Some(rollout) => (
+                self.without_retired(rollout.cordoned_nodes()),
+                crate::cluster::cordon::os_rollout_setter(&rollout.rollout_id),
+            ),
+            None => Default::default(),
+        };
+        self.state.drains.retain(|node, record| {
+            !is_os_rollout_setter(&record.set_by) || holders.contains_key(node)
+        });
+        for (node, since_ms) in holders {
+            if self
+                .state
+                .drains
+                .get(&node)
+                .is_some_and(|record| !is_os_rollout_setter(&record.set_by))
+            {
+                continue;
+            }
+            self.state.drains.insert(
+                node,
+                crate::cluster::drain::DrainRecord {
+                    set_by: set_by.clone(),
+                    started_at_unix_secs: since_ms / 1000,
+                    timeout_secs: crate::os::rollout::DRAIN_TIMEOUT.as_secs(),
+                    force: false,
+                    forced_stops: Vec::new(),
+                },
+            );
+        }
+        self.sync_drain_cordons();
+    }
+
     /// Write the node-drain fault's mark: the target of the reserved
     /// node-drain fault, if one holds the cluster's node-chaos slot. The
     /// mark lasts until the leader releases the slot, after the node has
@@ -1006,7 +1047,18 @@ impl StateMachineInner {
                 self.sync_drain_cordons();
             }
             RaftRequest::DrainEnd { node_id } => {
-                self.state.drains.remove(node_id);
+                // A running OS rollout's drain is the rollout's to end: the
+                // node is about to reboot (#661). `relish os abort` ends it.
+                let rollouts = self.state.drains.get(node_id).is_some_and(|record| {
+                    crate::cluster::cordon::is_os_rollout_setter(&record.set_by)
+                }) && self
+                    .state
+                    .os_rollout
+                    .as_ref()
+                    .is_some_and(|rollout| rollout.is_node_cordoned(node_id));
+                if !rollouts {
+                    self.state.drains.remove(node_id);
+                }
                 self.sync_drain_cordons();
             }
             RaftRequest::AppSpec { app_id, spec } => {
@@ -1941,6 +1993,7 @@ impl StateMachineInner {
                 }
                 self.state.os_rollout = Some(*rollout.clone());
                 self.sync_os_rollout_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::OsRolloutUpdate { rollout } => {
                 // Progress only, as for a bun upgrade: the leader's loop
@@ -1957,6 +2010,7 @@ impl StateMachineInner {
                 }
                 self.state.os_rollout = Some(*rollout.clone());
                 self.sync_os_rollout_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::CouncilSize { voters } => {
                 self.state.council_size = Some(*voters);
@@ -1973,6 +2027,7 @@ impl StateMachineInner {
                     }
                 }
                 self.sync_os_rollout_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::TaskArray(write) => {
                 use crate::meat::task_array_store::TaskArrayWrite;
@@ -10322,7 +10377,8 @@ mod tests {
             rollout: Box::new(rollout.clone()),
             replaces: None,
         });
-        assert_eq!(inner.state.cordons.of_node("n1").len(), 2);
+        // The operator's, the rollout's and its drain's (#661).
+        assert_eq!(inner.state.cordons.of_node("n1").len(), 3);
         assert!(matches!(
             inner.apply_request(&RaftRequest::DecommissionNode {
                 node_id: "n1".into(),
@@ -10341,6 +10397,7 @@ mod tests {
             rollout: Box::new(rollout),
         });
         assert!(!inner.state.cordons.is_cordoned("n1"));
+        assert!(inner.state.drains.is_empty(), "nor a drain for it");
         inner.apply_request(&RaftRequest::OsRolloutClear {
             rollout_id: "os-1".into(),
         });
@@ -10502,8 +10559,11 @@ mod tests {
             rollout: Box::new(rollout.clone()),
         });
         let marks = inner.state.cordons.of_node("n1");
-        assert_eq!(marks[0].reason, CordonReason::OsRollout);
-        assert_eq!(marks[0].set_by, "OS rollout os-1");
+        let mark = marks
+            .iter()
+            .find(|mark| mark.reason == CordonReason::OsRollout)
+            .expect("the rollout's mark");
+        assert_eq!(mark.set_by, "OS rollout os-1");
 
         // A paused rollout cordons nothing.
         rollout.phase = OsRolloutPhase::Paused {
@@ -10526,6 +10586,156 @@ mod tests {
         assert!(inner.state.cordons.is_empty());
     }
 
+    /// #661: the OS rollout drains each node through the same drain
+    /// `relish drain` starts. The council writes the node's drain record in
+    /// the entry that moves the node to draining, timed from the node's
+    /// phase, and removes it in the entry that marks the node done.
+    #[test]
+    fn an_os_rollout_drains_each_node_it_holds_and_ends_the_drain_when_done() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        assert!(
+            inner.state.drains.is_empty(),
+            "a pending node isn't drained"
+        );
+
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 1_000;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        let record = inner.state.drains.get("n1").expect("n1 is drained");
+        assert_eq!(record.set_by, "OS rollout os-1");
+        assert_eq!(record.started_at_unix_secs, 1_000);
+        assert_eq!(
+            record.timeout_secs,
+            crate::os::rollout::DRAIN_TIMEOUT.as_secs()
+        );
+        assert!(!record.force, "a rollout never forces a drain");
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+
+        // Rebooting: still drained, so nothing moves back on.
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        assert!(inner.state.drains.contains_key("n1"));
+
+        rollout.nodes[0].phase = OsNodePhase::Done;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        assert!(inner.state.drains.is_empty());
+        assert!(
+            !inner.state.cordons.is_cordoned("n1"),
+            "uncordoned once done"
+        );
+    }
+
+    /// A stalled drain pauses the rollout and keeps the node drained and
+    /// cordoned; an abort releases it.
+    #[test]
+    fn a_rollout_paused_on_a_stalled_drain_keeps_the_node_drained_until_it_ends() {
+        use crate::os::rollout::{OsNodePhase, OsRolloutPhase};
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        rollout.nodes[0].phase = OsNodePhase::DrainStalled {
+            reason: "n1: its drain didn't finish".into(),
+        };
+        rollout.phase = OsRolloutPhase::Paused {
+            reason: "n1: its drain didn't finish".into(),
+        };
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        assert!(inner.state.drains.contains_key("n1"));
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert!(inner.state.cordons.holds("n1", CordonReason::OsRollout));
+
+        rollout.phase = OsRolloutPhase::Aborted {
+            reason: "operator".into(),
+        };
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert!(inner.state.drains.is_empty());
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    fn operator_drain(node: &str) -> RaftRequest {
+        RaftRequest::DrainStart {
+            node_id: node.into(),
+            set_by: "alice".into(),
+            started_at_unix_secs: 50,
+            timeout_secs: 600,
+            force: false,
+        }
+    }
+
+    /// An operator's own drain is theirs: the rollout waits on it but
+    /// never rewrites or ends it, so it outlives the rollout.
+    #[test]
+    fn an_operators_drain_outlives_the_os_rollout() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&operator_drain("n1"));
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        assert_eq!(inner.state.drains["n1"].set_by, "alice");
+        rollout.nodes[0].phase = OsNodePhase::Done;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert_eq!(inner.state.drains["n1"].set_by, "alice");
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+    }
+
+    /// `relish uncordon` ends a drain, but not the one a running rollout
+    /// holds: the node is about to reboot. `relish os abort` ends that.
+    #[test]
+    fn uncordon_leaves_the_drain_a_running_os_rollout_holds() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        inner.apply_request(&RaftRequest::DrainEnd {
+            node_id: "n1".into(),
+        });
+        assert_eq!(inner.state.drains["n1"].set_by, "OS rollout os-1");
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+
+        // An operator's drain on another node still ends.
+        inner.apply_request(&operator_drain("n2"));
+        inner.apply_request(&RaftRequest::DrainEnd {
+            node_id: "n2".into(),
+        });
+        assert!(!inner.state.drains.contains_key("n2"));
+    }
+
     #[test]
     fn two_reasons_with_one_cleared_leave_the_node_cordoned() {
         use crate::os::rollout::OsNodePhase;
@@ -10537,7 +10747,8 @@ mod tests {
             rollout: Box::new(rollout),
             replaces: None,
         });
-        assert_eq!(inner.state.cordons.of_node("n1").len(), 2);
+        // The operator's, the rollout's and its drain's (#661).
+        assert_eq!(inner.state.cordons.of_node("n1").len(), 3);
 
         // The rollout finishes: the operator's cordon still holds the node.
         inner.apply_request(&RaftRequest::OsRolloutClear {

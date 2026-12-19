@@ -161,7 +161,8 @@ pub fn render_rollout(rollout: &OsRollout) -> String {
     let phase = match &rollout.phase {
         OsRolloutPhase::Running => "running".to_string(),
         OsRolloutPhase::Paused { reason } => format!(
-            "paused: {reason}\n  `relish os resume` retries that node; `relish os abort` stops"
+            "paused: {reason}\n  `relish os resume` retries that node, or gives a stalled drain more \
+             time; `relish os abort` stops"
         ),
         OsRolloutPhase::Completed => "complete".to_string(),
         OsRolloutPhase::Aborted { reason } => format!("aborted: {reason}"),
@@ -173,7 +174,13 @@ pub fn render_rollout(rollout: &OsRollout) -> String {
     for node in &rollout.nodes {
         let phase = match &node.phase {
             OsNodePhase::Pending => "waiting".to_string(),
-            OsNodePhase::Draining => "moving workloads off".to_string(),
+            OsNodePhase::Draining => {
+                format!("draining (relish drain status {})", node.node_id)
+            }
+            OsNodePhase::DrainStalled { .. } => format!(
+                "drain stalled, still cordoned (relish drain status {})",
+                node.node_id
+            ),
             OsNodePhase::Updating => "updating".to_string(),
             OsNodePhase::Done => "done".to_string(),
             OsNodePhase::Skipped => "on the target already".to_string(),
@@ -1434,10 +1441,44 @@ mod tests {
         assert_eq!(
             render_rollout(&rollout),
             "OS rollout os-1 to 2026.42.0: paused: home-4: booted 2026.41.0 instead\n  \
-             `relish os resume` retries that node; `relish os abort` stops\n\n\
+             `relish os resume` retries that node, or gives a stalled drain more time; \
+             `relish os abort` stops\n\n\
              NODE                 ROLE     FROM         PHASE\n\
              home-4               worker   2026.41.0    failed: booted 2026.41.0 instead\n\
              home-1               council  2026.41.0    waiting\n"
+        );
+    }
+
+    /// #661: a node whose drain stalled says so, that it's still cordoned,
+    /// and where to see what's left.
+    #[test]
+    fn a_stalled_drain_names_the_node_and_its_drain_status() {
+        let mut rollout = crate::os::rollout::plan(
+            "os-1",
+            "2026.42.0",
+            "https://example/os-channel.json",
+            "home-1",
+            vec![
+                ("home-1".into(), "a".into(), true, "2026.41.0".into()),
+                ("home-4".into(), "b".into(), false, "2026.41.0".into()),
+            ],
+            0,
+        );
+        rollout.nodes[0].phase = OsNodePhase::DrainStalled {
+            reason: "home-4: its drain didn't finish".into(),
+        };
+        rollout.nodes[1].phase = OsNodePhase::Draining;
+        let rendered = render_rollout(&rollout);
+        assert!(
+            rendered.contains(
+                "home-4               worker   2026.41.0    drain stalled, still cordoned \
+                 (relish drain status home-4)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("draining (relish drain status home-1)"),
+            "{rendered}"
         );
     }
 }

@@ -433,6 +433,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced"

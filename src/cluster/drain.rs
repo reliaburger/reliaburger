@@ -389,6 +389,31 @@ pub fn status(
     Some(status)
 }
 
+/// What `node` runs by its fresh report in `aggregated` (the leader's
+/// reports), as app and ordinal; `None` with no fresh report. The caller
+/// decides what a missing report means: a node that has left the cluster
+/// runs nothing, a member's report just hasn't come yet.
+pub fn reported_runs(
+    aggregated: &crate::reporting::aggregator::AggregatedState,
+    node: &str,
+) -> Option<Vec<DrainWorkload>> {
+    let node_id = crate::meat::NodeId::new(node);
+    aggregated
+        .reports
+        .get(&node_id)
+        .filter(|_| aggregated.report_is_fresh(&node_id))
+        .map(|report| {
+            report
+                .running_apps
+                .iter()
+                .map(|instance| DrainWorkload {
+                    app: AppId::new(&instance.app_name, &instance.namespace),
+                    ordinal: instance.instance_id,
+                })
+                .collect()
+        })
+}
+
 /// The replicas a forced drain of `node` stops: every replica there whose
 /// app blocks a drain. Called by the state machine when it applies the
 /// drain, so every replica records the same list.

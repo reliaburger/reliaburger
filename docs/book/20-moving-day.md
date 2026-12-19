@@ -578,6 +578,119 @@ mistake. The routes now refuse such a request themselves, with a 401 that
 says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
 names every app on the node, so it refuses a scoped token.
 
+## The OS rollout waits on the drain
+
+The drain was built for a person typing `relish drain`, but its first
+customer is the OS rollout (#661). Until 0.4.1 the rollout's drain was the
+one the Wyse lab measured: clear the node's readiness, let the scheduler
+move replicas the way it moves a dead node's, and wait until nothing movable
+was placed there, or five minutes, then reboot whatever was left. Now the
+rollout drains each node through the record above, and waits for the drain.
+
+Who writes the record? The rollout's leader loop could send `DrainStart`
+itself, as `relish drain` does. But then the rollout's state and the drain's
+would be two Raft entries apart, and a leader that dies between them leaves
+a node draining with no rollout to end it, or a rollout waiting on a drain
+nobody started. The cordon mark already had this problem, and the answer was
+to write it in the same entry ([Writing the marks in the same
+entry](#writing-the-marks-in-the-same-entry)). So the drain follows the same
+rule. Every entry that changes the rollout (`OsRolloutStart`, `Update`,
+`Clear`) ends with `sync_os_rollout_drains`, which makes the drain records
+match the nodes the rollout holds:
+
+```rust
+self.state
+    .drains
+    .retain(|node, record| !is_os_rollout_setter(&record.set_by) || holders.contains_key(node));
+for (node, since_ms) in holders {
+    if self
+        .state
+        .drains
+        .get(&node)
+        .is_some_and(|record| !is_os_rollout_setter(&record.set_by))
+    {
+        continue;
+    }
+    self.state.drains.insert(node, DrainRecord {
+        set_by: set_by.clone(),
+        started_at_unix_secs: since_ms / 1000,
+        timeout_secs: DRAIN_TIMEOUT.as_secs(),
+        force: false,
+        forced_stops: Vec::new(),
+    });
+}
+```
+
+`retain` keeps the map entries its closure says yes to, Rust's in-place
+filter; Python would build a new dict. The record's start time is the node's
+`since`, which the leader wrote into the rollout, because the state machine
+mustn't read a clock: every replica applies the same entry, maybe minutes
+apart after a restart, and must end up with the same state. A drain an
+operator started on the node is theirs. The rollout waits on it but never
+rewrites it, and it outlives the rollout. The other way round, `relish
+uncordon` on a node the rollout is about to reboot leaves the rollout's drain
+alone; `relish os abort` is how you end that.
+
+The leader then reads each held node's drain with `drain::status`, the same
+function `relish drain status` calls, with the node's fresh report from the
+leader's aggregated state. `left_on` turns it into a list of what's left:
+replicas still moving, replicas the node still reports stopping, job chunks
+it holds, and a missing report. Empty means the node may reboot. Blocked work
+isn't on the list. A volume app keeps its data on the node, and it rides
+through the reboot as it did before drains existed; until cold moves (#657)
+land, that's every volume app.
+
+One cluster gets no list at all: a cluster of one node. Its drain can
+never finish, because there's nowhere to put a replacement, so waiting on it
+would only stall every weekly update for half an hour and then pause. A
+rollout whose plan holds a single node reboots it without waiting, as every
+rollout did before drains.
+
+What if the list never empties? Five minutes and reboot anyway was the old
+answer, and it's the one the plan's question 15 rejected: the rollout should
+stay bounded and the operator should see which app is slow. So after 30
+minutes the rollout pauses, and the node gets a new phase:
+
+```rust
+pub enum OsNodePhase {
+    Pending,
+    Draining,
+    DrainStalled { reason: String },
+    Updating,
+    Done,
+    Skipped,
+    Failed { reason: String },
+}
+```
+
+Why a new variant rather than `Failed`? Because the two pauses want
+opposite things for the node. A failed node is on the old version, healthy,
+and should take work again while the operator looks. A stalled one is due a
+reboot, and putting work back onto it would only mean moving it off again.
+So `is_node_cordoned` holds a `DrainStalled` node while the rollout is
+paused, and only that one, and `resume` gives its drain a fresh timeout
+instead of starting the node over. Every `match` on `OsNodePhase` had to
+learn the variant, and the compiler found each one: `relish os status`
+prints `drain stalled, still cordoned (relish drain status node-2)`.
+
+The last piece is where the moved replicas land. The move plan asked the
+rollout to prefer nodes already on the new image, so most workloads move
+once, old to new, and only the first node's move between two old ones.
+`plan_pass` gives the scheduler's cache the nodes a running rollout has
+finished (`set_preferred_targets`), and `score_nodes` sorts them first right
+after the replica count. Spread still wins: a replica never doubles up on an
+updated node while an old one has none of the app.
+
+The rollout's loop is generic now, `run_rollout<C: OsControl>`, where it
+used to take the HTTP implementation by name. A generic function in Rust is
+compiled once per type it's used with (monomorphisation), so production pays
+nothing for it, and the cluster test can pass a fake fleet whose nodes
+"stage" the moment they're told to and come back on the target at once. It
+runs the real leader loop on three real nodes and checks that every node is
+drained under the rollout's own name, that `web` never has fewer than its two
+replicas, that no node is told to update while it still holds one, and that
+the nodes go one at a time with the leader last, uncordoned at the end.
+
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared

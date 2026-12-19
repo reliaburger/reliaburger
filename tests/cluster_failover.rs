@@ -2733,6 +2733,223 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
 
 /// The drain on `node` as `leader` answers it: from its desired state and
 /// the drained node's fresh report, as the API's status route does.
+const OS_FROM: &str = "2026.41.0";
+const OS_TARGET: &str = "2026.42.0";
+
+/// A fake appliance fleet for the OS rollout (#661): a node stages the
+/// target when told to and reports it straight away, healthy and blessed,
+/// as if its reboot took no time. The slot, sysupdate and the reboot itself
+/// are QEMU's to test (`image/tests/os-update.sh`); this drives the leader's
+/// drain, order and uncordon on a real cluster. Each node that stages
+/// records where the cluster had `web` placed at that moment.
+#[derive(Clone)]
+struct FakeOsFleet {
+    council: Arc<reliaburger::council::CouncilNode>,
+    staged: Arc<std::sync::Mutex<Vec<Staged>>>,
+}
+
+/// A node told to stage, and the nodes `web` was placed on then.
+type Staged = (String, Vec<String>);
+
+impl reliaburger::os::rollout::OsControl for FakeOsFleet {
+    async fn probe(&self, address: &str) -> Option<reliaburger::os::rollout::OsProbe> {
+        let staged = self
+            .staged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(node, _)| node == address);
+        Some(reliaburger::os::rollout::OsProbe {
+            os_version: Some(if staged { OS_TARGET } else { OS_FROM }.to_string()),
+            healthy: true,
+            update: reliaburger::os::rollout::OsUpdateState::Idle,
+            trial: false,
+        })
+    }
+
+    async fn direct_stage(
+        &self,
+        address: &str,
+        _directive: &reliaburger::os::rollout::OsDirective,
+    ) -> Result<(), reliaburger::os::rollout::DirectiveError> {
+        let desired = self.council.desired_state().await;
+        let web: Vec<String> = desired
+            .scheduling
+            .get(&AppId::new("web", "default"))
+            .map(|placements| placements.iter().map(|p| p.node_id.0.clone()).collect())
+            .unwrap_or_default();
+        self.staged.lock().unwrap().push((address.to_string(), web));
+        Ok(())
+    }
+}
+
+/// #661: an OS rollout of three nodes drains each through the drain
+/// planner before it reboots it. Each node is drained under the rollout's
+/// own name, `web` never has fewer than its two committed replicas, no node
+/// is told to update while it still holds a `web` replica, and the nodes go
+/// one at a time, the leader last. Once each is back on the target, the
+/// rollout ends its drain and uncordons it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after() {
+    use reliaburger::os::rollout::{OsNodePhase, OsRolloutPhase};
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(360, vec![], true, None).await];
+    for index in 361..363 {
+        let seed = fixture.gossip(360);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2];
+    let (leader, _) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    let web: reliaburger::config::app::AppSpec = toml::from_str(
+        r#"
+        script = "exec sleep 600"
+        replicas = 2
+        "#,
+    )
+    .unwrap();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("web", "default"),
+            spec: Box::new(web),
+        },
+    )
+    .await;
+    wait_until(
+        "two web replicas running",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 2,
+    )
+    .await;
+
+    // Every node runs the leader's loop, as bun does; only the leader acts.
+    let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for node in &nodes {
+        tokio::spawn(reliaburger::os::rollout::run_rollout(
+            node.council.clone(),
+            FakeOsFleet {
+                council: node.council.clone(),
+                staged: staged.clone(),
+            },
+            node.name.clone(),
+            node.membership_rx.clone(),
+            node.aggregated_rx.clone(),
+            fixture.root.child_token(),
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rollout = reliaburger::os::rollout::plan(
+        "os-test",
+        OS_TARGET,
+        "https://example/os-channel.json",
+        &nodes[leader].name,
+        nodes
+            .iter()
+            .map(|node| (node.name.clone(), node.name.clone(), true, OS_FROM.into()))
+            .collect(),
+        now,
+    );
+    let order: Vec<String> = rollout.nodes.iter().map(|n| n.node_id.clone()).collect();
+    assert_eq!(order[2], nodes[leader].name, "the leader goes last");
+    let response = write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let mut drained_by_rollout = BTreeSet::new();
+    loop {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        let placements = desired
+            .scheduling
+            .get(&AppId::new("web", "default"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(placements.len() >= 2, "below the budget: {placements:?}");
+        let Some(rollout) = &desired.os_rollout else {
+            break;
+        };
+        assert_eq!(rollout.phase, OsRolloutPhase::Running, "{rollout:?}");
+        let held: Vec<&str> = rollout
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.phase, OsNodePhase::Draining | OsNodePhase::Updating))
+            .map(|n| n.node_id.as_str())
+            .collect();
+        assert!(held.len() <= 1, "one node at a time: {held:?}");
+        for node in held {
+            if let Some(record) = desired.drains.get(node) {
+                assert_eq!(record.set_by, "OS rollout os-test");
+                drained_by_rollout.insert(node.to_string());
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rollout didn't finish: {rollout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+    let desired = nodes[leader].council.desired_state().await;
+    let ended = desired
+        .os_rollout_history
+        .last()
+        .expect("the rollout ended");
+    assert_eq!(ended.phase, OsRolloutPhase::Completed, "{ended:?}");
+    assert_eq!(
+        drained_by_rollout.len(),
+        3,
+        "every node was drained: {drained_by_rollout:?}"
+    );
+    let staged = staged.lock().unwrap().clone();
+    let staged_order: Vec<&str> = staged.iter().map(|(node, _)| node.as_str()).collect();
+    assert_eq!(staged_order, order, "one at a time, in the planned order");
+    for (node, web) in &staged {
+        assert!(
+            !web.contains(node),
+            "{node} was told to update while it held a web replica: {web:?}"
+        );
+    }
+    assert!(desired.drains.is_empty(), "{:?}", desired.drains);
+    assert!(desired.cordons.is_empty(), "every node uncordoned");
+    wait_until(
+        "two web replicas running after the rollout",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 2,
+    )
+    .await;
+    fixture.root.cancel();
+}
+
 fn drain_status(
     leader: &WiredNode,
     desired: &reliaburger::council::types::DesiredState,

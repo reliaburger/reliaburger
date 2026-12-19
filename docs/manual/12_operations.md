@@ -567,6 +567,27 @@ OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
 `relish decommission-node`.
 
+### Rebooting nodes that aren't appliances
+
+An [appliance](17_appliance.md) cluster updates its own OS with
+`relish os upgrade`, which drains each node before its reboot. On a cluster
+of Ubuntu (or other) nodes you patch the OS yourself, and the same three
+commands do the drain. One node at a time:
+
+```bash
+relish drain node-2            # waits until the node is drained (exit 0)
+ssh node-2 'sudo apt-get update && sudo apt-get -y full-upgrade && sudo reboot'
+relish nodes                   # wait until node-2 is back and ready
+relish uncordon node-2
+```
+
+Then the next node. Wait for each node to be back and ready before you move
+on, and do the council's nodes one at a time, so the others keep a majority.
+`relish drain` exits 1 if only blocked work is left: an app with a managed
+volume or a host path waits on the node through its reboot, as it would
+through any reboot, and comes back with it. Reboot anyway if a minute or two
+of downtime for those apps is fine, or stop them first.
+
 `relish fault node-drain` is a different thing: a [Smoker fault](05_chaos.md)
 that makes the node look unready for a while, to see how the cluster copes.
 The leader treats it like a failing node and replaces its work there and
