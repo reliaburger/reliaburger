@@ -108,7 +108,11 @@ impl Harness {
         let deploy_history = agent.deploy_history_handle();
         let status_reader = agent.status_reader();
 
-        let job_data = tempfile::tempdir().unwrap();
+        // Not a `TempDir`: the leader loop outlives the agent by up to one
+        // tick, and its last write to `job-state/jobs.json` raced the
+        // directory's removal, which then gave up with the directory not
+        // empty (#3039). The process's exit removes this.
+        let job_data = crate::process_scratch::ScratchDir::new();
         let runner = agent.delegated_task_runner(job_data.path()).unwrap();
         let node = reliaburger::bun::task_array_node::TaskArrayNode::new(
             reliaburger::bun::task_array_node::TaskArrayNodeConfig {
@@ -258,7 +262,6 @@ impl Harness {
                 .with_graceful_shutdown(async move { server_shutdown.cancelled().await })
                 .await
                 .ok();
-            drop(job_data);
         });
 
         let base_url = format!("http://127.0.0.1:{port}");

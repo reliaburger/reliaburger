@@ -2493,6 +2493,12 @@ The usual causes, and their fixes:
   upload leaves Pickle's `initiate_upload` blocking task to create the
   upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
   start a node again on the directory a stopped one left.
+- **A detached helper that a child process leaves behind.** `git commit`
+  starts `git maintenance run --auto --detach`, which repacked a fresh
+  `relish agent patch init` workspace a second after `relish` exited and
+  left half of it behind. Turn the helper off where the product makes the
+  repository (`extract` sets `maintenance.auto false` and `gc.auto 0`),
+  since a user deleting the workspace loses the same race.
 - **Python's `tempfile.mkdtemp()` with no cleanup.** Use
   `tempfile.TemporaryDirectory()`, with `self.addCleanup(directory.cleanup)`
   in `setUp`. The gym's tests import `setUpModule` and `tearDownModule` from
