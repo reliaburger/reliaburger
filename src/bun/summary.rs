@@ -258,6 +258,8 @@ pub struct NodesSection {
     /// Of those, the ones an operator cordoned. A node cordoned for two
     /// reasons counts under both.
     pub cordoned_by_operator: u32,
+    /// Of those, the ones an operator is draining (#656).
+    pub cordoned_by_drain: u32,
     /// Of those, the ones a bun upgrade cordoned.
     pub cordoned_by_upgrade: u32,
     /// Of those, the ones an OS rollout cordoned (#2119).
@@ -1252,6 +1254,7 @@ fn nodes_section(
         left: state("left"),
         cordoned: cordoned(|node| node.cordoned),
         cordoned_by_operator: cordoned(|node| node.cordoned_for(CordonReason::Operator)),
+        cordoned_by_drain: cordoned(|node| node.cordoned_for(CordonReason::Drain)),
         cordoned_by_upgrade: cordoned(|node| node.cordoned_for(CordonReason::Upgrade)),
         cordoned_by_os_rollout: cordoned(|node| node.cordoned_for(CordonReason::OsRollout)),
         cordoned_by_fault: cordoned(|node| node.cordoned_for(CordonReason::Fault)),
@@ -2478,6 +2481,7 @@ mod tests {
                 left: 0,
                 cordoned: 1,
                 cordoned_by_operator: 0,
+                cordoned_by_drain: 0,
                 cordoned_by_upgrade: 1,
                 cordoned_by_os_rollout: 0,
                 cordoned_by_fault: 0,
@@ -2502,7 +2506,10 @@ mod tests {
         if let Ok(view) = &mut inputs.leader {
             let nodes = &mut view.capacity.as_mut().unwrap().nodes;
             nodes[2].cordoned = true;
-            nodes[2].cordoned_by = vec![mark(CordonReason::OsRollout, "OS rollout os-1")];
+            nodes[2].cordoned_by = vec![
+                mark(CordonReason::Drain, "bob"),
+                mark(CordonReason::OsRollout, "OS rollout os-1"),
+            ];
             nodes[1].cordoned = true;
             nodes[1].cordoned_by = vec![
                 mark(CordonReason::Operator, "alice"),
@@ -2514,11 +2521,12 @@ mod tests {
             (
                 nodes.cordoned,
                 nodes.cordoned_by_operator,
+                nodes.cordoned_by_drain,
                 nodes.cordoned_by_upgrade,
                 nodes.cordoned_by_os_rollout,
                 nodes.cordoned_by_fault,
             ),
-            (2, 1, 0, 1, 1)
+            (2, 1, 1, 0, 1, 1)
         );
     }
 

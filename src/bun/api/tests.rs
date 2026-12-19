@@ -14804,3 +14804,107 @@ async fn an_unreachable_leader_means_kill_mode_is_off() {
         council.shutdown().await.unwrap();
     }
 }
+
+/// #656: an Admin cordons a node, drains it and puts it back, and each
+/// step lands in the council's cordon record and drain records.
+#[tokio::test]
+async fn admin_cordons_drains_and_uncordons_a_node() {
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api").await;
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+
+    let (status, body) =
+        post_authenticated(app.clone(), "/v1/nodes/node-2/cordon", &plaintext, "", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let cordon: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cordon["cordoned"], true);
+    assert_eq!(cordon["cordoned_by"][0]["reason"], "operator");
+
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/node-2/drain",
+        &plaintext,
+        r#"{"timeout_secs": 60}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let drain: crate::cluster::drain::DrainStatus = serde_json::from_slice(&body).unwrap();
+    assert_eq!(drain.node, "node-2");
+    assert_eq!(drain.phase, crate::cluster::drain::DrainPhase::Drained);
+    assert_eq!(drain.deadline_unix_secs - drain.started_at_unix_secs, 60);
+    let desired = council.desired_state().await;
+    assert!(
+        desired
+            .cordons
+            .holds("node-2", crate::cluster::cordon::CordonReason::Drain)
+    );
+    assert!(
+        !desired.drains["node-2"].set_by.is_empty(),
+        "it names who drained"
+    );
+
+    let (status, _) = get_authenticated(app.clone(), "/v1/nodes/node-2/drain", &plaintext).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/node-2/uncordon",
+        &plaintext,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let cordon: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cordon["cordoned"], false);
+    let desired = council.desired_state().await;
+    assert!(desired.drains.is_empty());
+    assert!(desired.cordons.is_empty());
+
+    let (status, _) = get_authenticated(app, "/v1/nodes/node-2/drain", &plaintext).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// #656: cordon, drain and uncordon change where every tenant's work runs,
+/// so a Deployer is refused all three, and nothing reaches the council.
+#[tokio::test]
+async fn deployer_cannot_cordon_drain_or_uncordon() {
+    let (deployer, plaintext) = a_user_token(crate::sesame::types::ApiRole::Deployer);
+    let council = seeded_council("drain-api-deployer").await;
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![deployer],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+    for verb in ["cordon", "drain", "uncordon"] {
+        let status = post_status(
+            app.clone(),
+            &format!("/v1/nodes/node-2/{verb}"),
+            &plaintext,
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{verb}");
+    }
+    let desired = council.desired_state().await;
+    assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}

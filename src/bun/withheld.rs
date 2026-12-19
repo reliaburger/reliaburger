@@ -38,6 +38,8 @@ pub enum WithheldCause {
     Retired,
     /// An operator has cordoned it (#2106).
     CordonedByOperator,
+    /// An operator is draining it (#656).
+    CordonedByDrain,
     /// A rolling bun upgrade has cordoned it.
     CordonedByUpgrade,
     /// An OS rollout has cordoned it.
@@ -53,6 +55,7 @@ impl fmt::Display for WithheldCause {
             Self::EgressDegraded => "egress enforcement degraded",
             Self::Retired => "retired",
             Self::CordonedByOperator => "cordoned by an operator",
+            Self::CordonedByDrain => "cordoned by a drain",
             Self::CordonedByUpgrade => "cordoned by the bun upgrade",
             Self::CordonedByOsRollout => "cordoned by the OS rollout",
             Self::CordonedByFault => "cordoned by a node-drain fault",
@@ -131,6 +134,7 @@ fn council_cause(
     let mark = desired.cordons.of_node(node).into_iter().next()?;
     Some(match mark.reason {
         CordonReason::Operator => WithheldCause::CordonedByOperator,
+        CordonReason::Drain => WithheldCause::CordonedByDrain,
         CordonReason::Upgrade => WithheldCause::CordonedByUpgrade,
         CordonReason::OsRollout => WithheldCause::CordonedByOsRollout,
         CordonReason::Fault => WithheldCause::CordonedByFault,
@@ -542,6 +546,7 @@ mod tests {
             WithheldCause::EgressDegraded,
             WithheldCause::Retired,
             WithheldCause::CordonedByOperator,
+            WithheldCause::CordonedByDrain,
             WithheldCause::CordonedByUpgrade,
             WithheldCause::CordonedByOsRollout,
             WithheldCause::CordonedByFault,

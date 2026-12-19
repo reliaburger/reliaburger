@@ -426,6 +426,22 @@ pub enum RaftRequest {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
     },
+    /// Start draining a node, or change a drain already running (#656):
+    /// the council records the drain and, in the same entry, cordons the
+    /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
+    /// its work. With `force`, the replicas that can't move are recorded as
+    /// stopped, and stay stopped until the drain ends. Refused for a
+    /// retired node.
+    DrainStart {
+        node_id: String,
+        set_by: String,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+        force: bool,
+    },
+    /// End a node's drain (`relish uncordon`): forget the record and clear
+    /// its drain mark. Ending a drain the node doesn't have changes nothing.
+    DrainEnd { node_id: String },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
     /// security state, so every later leader's reconciler reads the same
@@ -1019,6 +1035,11 @@ pub struct DesiredState {
     /// operator's goes through [`RaftRequest::Cordon`]. No serde default: a
     /// snapshot that lost it would put work back on every cordoned node.
     pub cordons: crate::cluster::cordon::Cordons,
+    /// Every node being drained, with who started it, its timeout and
+    /// what a forced drain stopped (#656). The state machine keeps the
+    /// cordon record's drain marks equal to its keys. No serde default,
+    /// for the same reason as `cordons`.
+    pub drains: std::collections::BTreeMap<String, crate::cluster::drain::DrainRecord>,
     /// The id counter task arrays, job runs and manifests share, so a new
     /// leader never hands out an id twice.
     pub batch_ids: crate::meat::batch_ids::BatchIds,

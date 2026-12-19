@@ -13,8 +13,8 @@
 //! while any mark remains, so clearing one reason never uncordons a node
 //! another reason still holds. The bun upgrade, the OS rollout and the
 //! node-drain fault write their marks in the same Raft entry that moves
-//! their own state; an operator's mark (and, from #656, a drain's) is
-//! written directly with `RaftRequest::Cordon`. The scheduler, job grants,
+//! their own state, and so does a drain (#656, `RaftRequest::DrainStart`);
+//! an operator's mark is written directly with `RaftRequest::Cordon`. The scheduler, job grants,
 //! `relish status`, `relish nodes`, `wtf`, the dashboard and the timeline
 //! read only this record.
 
@@ -37,6 +37,9 @@ pub const MAX_SET_BY_BYTES: usize = 256;
 pub enum CordonReason {
     /// A person or an agent cordoned it (`relish cordon`, #656).
     Operator,
+    /// An operator is draining it (`relish drain`, #656): what it runs
+    /// moves elsewhere, or is named if it can't.
+    Drain,
     /// A rolling bun upgrade is swapping its binary (`relish upgrade`).
     Upgrade,
     /// An OS rollout is draining or updating it (`relish os upgrade`).
@@ -47,21 +50,22 @@ pub enum CordonReason {
 
 impl CordonReason {
     /// Every reason, in the order readers list them.
-    pub const ALL: [CordonReason; 4] = [
+    pub const ALL: [CordonReason; 5] = [
         CordonReason::Operator,
+        CordonReason::Drain,
         CordonReason::Upgrade,
         CordonReason::OsRollout,
         CordonReason::Fault,
     ];
 
     /// Whether this reason also moves the work the node already runs, not
-    /// just keeps new work off it. Only the OS rollout does: the node is
-    /// about to reboot, and the rollout waits for the scheduler to move what
-    /// it can. A bun upgrade keeps its workloads running across the `exec`
-    /// (chapter 14), so it doesn't. #656's drain reason will.
+    /// just keeps new work off it. A drain does, and so does the OS
+    /// rollout: the node is about to reboot, and the rollout waits for the
+    /// scheduler to move what it can. A bun upgrade keeps its workloads
+    /// running across the `exec` (chapter 14), so it doesn't.
     pub fn moves_work(self) -> bool {
         match self {
-            CordonReason::OsRollout => true,
+            CordonReason::Drain | CordonReason::OsRollout => true,
             CordonReason::Operator | CordonReason::Upgrade | CordonReason::Fault => false,
         }
     }
@@ -69,11 +73,16 @@ impl CordonReason {
     /// Whether `RaftRequest::Cordon` and `Uncordon` may set or clear this
     /// reason. The others follow their subsystem's own state, which writes
     /// them in the same entry: an operator clearing an upgrade's mark would
-    /// see it come back on the upgrade's next step.
+    /// see it come back on the upgrade's next step. A drain's mark follows
+    /// its drain record (`RaftRequest::DrainStart` and `DrainEnd`), which
+    /// carries its timeout and what it forced.
     pub fn set_directly(self) -> bool {
         match self {
             CordonReason::Operator => true,
-            CordonReason::Upgrade | CordonReason::OsRollout | CordonReason::Fault => false,
+            CordonReason::Drain
+            | CordonReason::Upgrade
+            | CordonReason::OsRollout
+            | CordonReason::Fault => false,
         }
     }
 
@@ -81,6 +90,7 @@ impl CordonReason {
     pub fn describe(self) -> (&'static str, &'static str) {
         match self {
             CordonReason::Operator => ("an operator", "relish nodes"),
+            CordonReason::Drain => ("a drain", "relish drain status"),
             CordonReason::Upgrade => ("the bun upgrade", "relish upgrade status"),
             CordonReason::OsRollout => ("the OS rollout", "relish os status"),
             CordonReason::Fault => ("a node-drain fault", "relish fault list"),
@@ -92,6 +102,7 @@ impl fmt::Display for CordonReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             CordonReason::Operator => "operator",
+            CordonReason::Drain => "drain",
             CordonReason::Upgrade => "upgrade",
             CordonReason::OsRollout => "os_rollout",
             CordonReason::Fault => "fault",
@@ -356,12 +367,12 @@ mod tests {
     }
 
     #[test]
-    fn only_the_os_rollout_moves_work_today() {
+    fn only_a_drain_and_the_os_rollout_move_work() {
         let moving: Vec<CordonReason> = CordonReason::ALL
             .into_iter()
             .filter(|reason| reason.moves_work())
             .collect();
-        assert_eq!(moving, vec![CordonReason::OsRollout]);
+        assert_eq!(moving, vec![CordonReason::Drain, CordonReason::OsRollout]);
         let mut cordons = Cordons::default();
         cordons.set("n1", CordonReason::Upgrade, "upgrade up-1");
         assert!(!cordons.moves_work("n1"), "a bun upgrade doesn't drain");
@@ -471,9 +482,9 @@ mod tests {
         /// cordoned while a reason remains, and only then is it free.
         #[test]
         fn a_node_stays_cordoned_while_any_reason_remains(
-            reasons in prop::collection::btree_set(reason(), 1..=4),
+            reasons in prop::collection::btree_set(reason(), 1..=5),
             pick in any::<prop::sample::Index>(),
-            others in prop::collection::btree_set(reason(), 0..=4),
+            others in prop::collection::btree_set(reason(), 0..=5),
         ) {
             let mut cordons = Cordons::default();
             for reason in &reasons {
