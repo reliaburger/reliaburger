@@ -111,13 +111,14 @@ pub enum OsNodePhase {
 
 impl OsRollout {
     /// The nodes a running rollout holds cordoned: those draining or
-    /// updating. The council writes them into the cordon record in the
-    /// entry that changes the rollout (#2106).
-    pub fn cordoned_nodes(&self) -> std::collections::BTreeSet<String> {
+    /// updating, each with when it entered its phase, in Unix milliseconds.
+    /// The council writes them into the cordon record in the entry that
+    /// changes the rollout (#2106).
+    pub fn cordoned_nodes(&self) -> std::collections::BTreeMap<String, u64> {
         self.nodes
             .iter()
             .filter(|node| self.is_node_cordoned(&node.node_id))
-            .map(|node| node.node_id.clone())
+            .map(|node| (node.node_id.clone(), node.since.saturating_mul(1000)))
             .collect()
     }
 

@@ -419,6 +419,7 @@ mod tests {
             cordoned_by: vec![NodeCordon {
                 reason: CordonReason::OsRollout,
                 set_by: "OS rollout os-1".into(),
+                set_at_unix_ms: 1,
             }],
         };
         assert_eq!(
@@ -436,6 +437,7 @@ mod tests {
             cordoned_by: vec![NodeCordon {
                 reason: CordonReason::Operator,
                 set_by: "alice".into(),
+                set_at_unix_ms: 1,
             }],
         };
         assert_eq!(

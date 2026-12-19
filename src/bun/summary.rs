@@ -2494,6 +2494,7 @@ mod tests {
         crate::cluster::cordon::NodeCordon {
             reason,
             set_by: set_by.into(),
+            set_at_unix_ms: 1,
         }
     }
 

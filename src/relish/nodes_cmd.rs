@@ -309,14 +309,16 @@ pub fn render_nodes(rows: &[NodeRow]) -> String {
     out
 }
 
-/// One line for a cordoned node: every reason, who set each, and the
-/// commands that say more.
+/// One line for a cordoned node: every reason, who set each and when, and
+/// the commands that say more.
 fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
     let reasons: Vec<String> = marks
         .iter()
         .map(|mark| {
             let (what, _) = mark.reason.describe();
-            format!("{what} (set by {})", mark.set_by)
+            let seconds = mark.set_at_unix_ms / 1000;
+            let when = super::commands::rfc3339(seconds).unwrap_or_else(|| seconds.to_string());
+            format!("{what} (set by {} at {when})", mark.set_by)
         })
         .collect();
     let mut commands: Vec<&str> = marks.iter().map(|mark| mark.reason.describe().1).collect();
@@ -375,6 +377,8 @@ mod tests {
         NodeCordon {
             reason,
             set_by: set_by.to_string(),
+            // 19 December 2026, 10:00 UTC.
+            set_at_unix_ms: 1_797_674_400_000,
         }
     }
 
@@ -391,8 +395,9 @@ mod tests {
         );
         assert_eq!(
             line,
-            "node-2 is cordoned by an operator (set by alice) and by a node-drain fault \
-             (set by node-drain fault 3): it takes no new work (relish nodes, relish fault list)"
+            "node-2 is cordoned by an operator (set by alice at 2026-12-19T10:00:00Z) and by \
+             a node-drain fault (set by node-drain fault 3 at 2026-12-19T10:00:00Z): it takes no \
+             new work (relish nodes, relish fault list)"
         );
     }
 
@@ -505,7 +510,11 @@ mod tests {
         let value = serde_json::to_value(&rows).unwrap();
         assert_eq!(value[0]["node_id"], "node-2");
         assert_eq!(value[0]["cordoned"], true);
-        let marks = serde_json::json!([{"reason": "os_rollout", "set_by": "OS rollout os-1"}]);
+        let marks = serde_json::json!([{
+            "reason": "os_rollout",
+            "set_by": "OS rollout os-1",
+            "set_at_unix_ms": 1_797_674_400_000_u64,
+        }]);
         assert_eq!(value[0]["cordoned_by"], marks);
         assert_eq!(value[0]["allocated"]["cordoned_by"], marks);
         assert_eq!(value[1]["cordoned_by"], serde_json::json!([]));

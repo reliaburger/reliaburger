@@ -125,10 +125,13 @@ pub(super) async fn node_cordon_handler(
         details: std::collections::BTreeMap::from([("target_node".to_string(), node.clone())]),
         ..crate::bun::audit::AuditNote::default()
     });
+    // The time comes from this node's clock: the forward above means this
+    // node leads, as `DecommissionNode`'s stamp does.
     let request = RaftRequest::Cordon {
         node_id: node.clone(),
         reason: CordonReason::Operator,
         set_by,
+        set_at_unix_ms: crate::testkit::lease::now_unix_millis(),
     };
     if let Err(response) = write(council, request).await {
         return response;

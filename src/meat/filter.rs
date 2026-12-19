@@ -262,6 +262,10 @@ pub fn unplaced_reason(
         .filter(|node| node.ready && !node.cordoned)
         .collect();
     if ready.is_empty() {
+        let mut nodes = cluster.nodes().peekable();
+        if nodes.peek().is_some() && nodes.all(|node| node.cordoned) {
+            return UnplacedReason::EveryNodeCordoned;
+        }
         return UnplacedReason::NoReadyNode;
     }
     let labelled: Vec<&SchedulerNodeState> = ready
@@ -298,8 +302,9 @@ pub fn unplaced_reason(
 /// with `cordons` from the Raft `DesiredState`.
 ///
 /// A cordon keeps new work off a node; the work it already runs stays. A
-/// reason that also moves work (the OS rollout's, before a reboot) marks the
-/// node not ready as well, so the scheduler moves its replicas elsewhere.
+/// reason that also moves work (the OS rollout's, before a reboot, and the
+/// node-drain fault's) marks the node not ready as well, so the scheduler
+/// moves its replicas elsewhere.
 pub fn apply_cordons(cluster: &mut ClusterStateCache, cordons: &crate::cluster::cordon::Cordons) {
     let cordoned: Vec<_> = cluster
         .nodes()
@@ -532,7 +537,8 @@ mod tests {
     }
 
     /// #2106: whatever the reason, the scheduler puts nothing new on a
-    /// cordoned node, and when it's the only node, says no node is ready.
+    /// cordoned node, and when it's the only node, says every node is
+    /// cordoned.
     #[test]
     fn scheduler_places_nothing_on_a_node_cordoned_for_any_reason() {
         use crate::cluster::cordon::{CordonReason, Cordons};
@@ -540,7 +546,7 @@ mod tests {
         for reason in CordonReason::ALL {
             let mut cluster = two_ready_nodes();
             let mut cordons = Cordons::default();
-            cordons.set("n1", reason, "someone");
+            cordons.set("n1", reason, "someone", 1);
             apply_cordons(&mut cluster, &cordons);
 
             assert_eq!(
@@ -555,14 +561,41 @@ mod tests {
             assert!(filter_nodes(&small_workload(), &alone).is_empty());
             assert_eq!(
                 unplaced_reason(&small_workload(), &alone),
-                UnplacedReason::NoReadyNode,
+                UnplacedReason::EveryNodeCordoned,
                 "{reason}"
             );
         }
     }
 
+    /// With every node cordoned, the reason says so rather than "no node is
+    /// ready"; with one uncordoned node that isn't ready, it's still "no
+    /// node is ready".
+    #[test]
+    fn the_unplaced_reason_says_when_every_node_is_cordoned() {
+        use crate::cluster::cordon::{CordonReason, Cordons};
+
+        let mut cluster = two_ready_nodes();
+        let mut cordons = Cordons::default();
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
+        cordons.set("n2", CordonReason::OsRollout, "OS rollout os-1", 1);
+        apply_cordons(&mut cluster, &cordons);
+        let reason = unplaced_reason(&small_workload(), &cluster);
+        assert_eq!(reason, UnplacedReason::EveryNodeCordoned);
+        assert_eq!(
+            reason.to_string(),
+            "every node is cordoned; relish nodes says why"
+        );
+
+        cluster.set_node(node_state("n3", 2000, 4096, BTreeMap::new(), false));
+        assert_eq!(
+            unplaced_reason(&small_workload(), &cluster),
+            UnplacedReason::NoReadyNode
+        );
+    }
+
     /// A cordon keeps new work off; only a reason that moves work (the OS
-    /// rollout's) also marks the node not ready, which moves what it runs.
+    /// rollout's and the node-drain fault's) also marks the node not ready,
+    /// which moves what it runs.
     #[test]
     fn only_a_cordon_that_moves_work_marks_the_node_not_ready() {
         use crate::cluster::cordon::{CordonReason, Cordons};
@@ -570,7 +603,7 @@ mod tests {
         for reason in CordonReason::ALL {
             let mut cluster = two_ready_nodes();
             let mut cordons = Cordons::default();
-            cordons.set("n1", reason, "someone");
+            cordons.set("n1", reason, "someone", 1);
             apply_cordons(&mut cluster, &cordons);
 
             let n1 = cluster.get_node(&NodeId::new("n1")).unwrap();
@@ -589,7 +622,7 @@ mod tests {
 
         let mut cluster = two_ready_nodes();
         let mut cordons = Cordons::default();
-        cordons.set("n1", CordonReason::Operator, "alice");
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
         apply_cordons(&mut cluster, &cordons);
 
         let n1 = cluster.get_node(&NodeId::new("n1")).unwrap();

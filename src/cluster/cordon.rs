@@ -9,7 +9,7 @@
 //! cordoned node as an ordinary one.
 //!
 //! Now the council holds one [`Cordons`] record. Each node in it carries
-//! one mark per [`CordonReason`], with who set it. The node is cordoned
+//! one mark per [`CordonReason`], with who set it and when. The node is cordoned
 //! while any mark remains, so clearing one reason never uncordons a node
 //! another reason still holds. The bun upgrade, the OS rollout and the
 //! node-drain fault write their marks in the same Raft entry that moves
@@ -28,6 +28,13 @@ use serde::{Deserialize, Serialize};
 /// a principal; anything longer is refused rather than stored in every
 /// replica's state.
 pub const MAX_SET_BY_BYTES: usize = 256;
+
+/// The most nodes a direct cordon write may hold in the record. The council
+/// can't see gossip membership when it applies an entry, so this bound, with
+/// the node-name check, is what stops the record growing for nodes that
+/// aren't there. Reaching it refuses a new node and never evicts one; the
+/// same bound as the endpoint consumers, one entry per node.
+pub const MAX_CORDONED_NODES: usize = crate::onion::catalog::MAX_ENDPOINT_CONSUMERS;
 
 /// Why a node is cordoned. A node can hold several at once.
 #[derive(
@@ -59,14 +66,17 @@ impl CordonReason {
     ];
 
     /// Whether this reason also moves the work the node already runs, not
-    /// just keeps new work off it. A drain does, and so does the OS
-    /// rollout: the node is about to reboot, and the rollout waits for the
-    /// scheduler to move what it can. A bun upgrade keeps its workloads
-    /// running across the `exec` (chapter 14), so it doesn't.
+    /// just keeps new work off it. A drain does: that's its point. The OS
+    /// rollout does too: the node is about to reboot, and the rollout waits
+    /// for the scheduler to move what it can. So does the node-drain fault,
+    /// which withdraws the node's readiness, and the leader moves the
+    /// replicas of a node that isn't ready; that's the experiment. An
+    /// operator's cordon and a bun upgrade's don't: a bun upgrade keeps its
+    /// workloads running across the `exec` (chapter 14).
     pub fn moves_work(self) -> bool {
         match self {
-            CordonReason::Drain | CordonReason::OsRollout => true,
-            CordonReason::Operator | CordonReason::Upgrade | CordonReason::Fault => false,
+            CordonReason::Drain | CordonReason::OsRollout | CordonReason::Fault => true,
+            CordonReason::Operator | CordonReason::Upgrade => false,
         }
     }
 
@@ -110,21 +120,36 @@ impl fmt::Display for CordonReason {
     }
 }
 
-/// One reason's mark on a node: who set it.
+/// One reason's mark on a node: who set it, and when.
+///
+/// A node holds at most one mark per reason, so it holds one operator mark
+/// however many operators cordon it. The last to cordon it replaces who set
+/// it and when, and any operator's uncordon clears it. #656's `relish
+/// cordon` and `uncordon` keep that model: a cordon says "this node takes no
+/// new work", not "until I say so".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CordonMark {
     /// Who set it: the operator's principal, or the run that holds the node
     /// (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`).
     pub set_by: String,
+    /// When, in Unix milliseconds. It comes from the Raft entry that set the
+    /// mark, never from the applying replica's clock, so every replica
+    /// stores the same value: the operator's write carries it, the upgrade
+    /// and the OS rollout use the time their run moved the node into the
+    /// phase that holds it, and the fault the time its grant started.
+    pub set_at_unix_ms: u64,
 }
 
-/// One reason a node is cordoned, with who set it: what readers show.
+/// One reason a node is cordoned, with who set it and when: what readers
+/// show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeCordon {
     /// Why.
     pub reason: CordonReason,
     /// Who set it.
     pub set_by: String,
+    /// When, in Unix milliseconds.
+    pub set_at_unix_ms: u64,
 }
 
 /// One change to the record, for the timeline: a reason set on a node or
@@ -152,12 +177,19 @@ pub struct Cordons {
 }
 
 impl Cordons {
-    /// Mark `node` cordoned for `reason`, by `set_by`. Setting a reason the
-    /// node already holds replaces who set it. Returns whether anything
-    /// changed.
-    pub fn set(&mut self, node: &str, reason: CordonReason, set_by: &str) -> bool {
+    /// Mark `node` cordoned for `reason`, by `set_by` at `set_at_unix_ms`.
+    /// Setting a reason the node already holds replaces who set it and when:
+    /// the last setter wins. Returns whether anything changed.
+    pub fn set(
+        &mut self,
+        node: &str,
+        reason: CordonReason,
+        set_by: &str,
+        set_at_unix_ms: u64,
+    ) -> bool {
         let mark = CordonMark {
             set_by: set_by.to_string(),
+            set_at_unix_ms,
         };
         let marks = self.nodes.entry(node.to_string()).or_default();
         marks.insert(reason, mark.clone()) != Some(mark)
@@ -176,22 +208,42 @@ impl Cordons {
         removed
     }
 
+    /// Clear every reason from `node`. Returns whether it was cordoned.
+    pub fn clear_node(&mut self, node: &str) -> bool {
+        self.nodes.remove(node).is_some()
+    }
+
     /// Make `holders` exactly the nodes cordoned for `reason`, each set by
-    /// `set_by`: set it on each holder and clear it from every other node.
-    /// This is how a subsystem whose state decides which nodes it holds
-    /// (the upgrade, the OS rollout, the fault) writes its marks.
-    pub fn sync_reason(&mut self, reason: CordonReason, holders: &BTreeSet<String>, set_by: &str) {
+    /// `set_by` at the time `holders` gives it: set it on each holder and
+    /// clear it from every other node. A holder that already carries the
+    /// mark from the same setter keeps it, time included, so the mark says
+    /// when the run first held the node, not when it last moved. This is how
+    /// a subsystem whose state decides which nodes it holds (the upgrade,
+    /// the OS rollout, the fault) writes its marks.
+    pub fn sync_reason(
+        &mut self,
+        reason: CordonReason,
+        holders: &BTreeMap<String, u64>,
+        set_by: &str,
+    ) {
         let released: Vec<String> = self
             .nodes
             .iter()
-            .filter(|(node, marks)| marks.contains_key(&reason) && !holders.contains(*node))
+            .filter(|(node, marks)| marks.contains_key(&reason) && !holders.contains_key(*node))
             .map(|(node, _)| node.clone())
             .collect();
         for node in released {
             self.clear(&node, reason);
         }
-        for node in holders {
-            self.set(node, reason, set_by);
+        for (node, set_at_unix_ms) in holders {
+            let held = self
+                .nodes
+                .get(node)
+                .and_then(|marks| marks.get(&reason))
+                .is_some_and(|mark| mark.set_by == set_by);
+            if !held {
+                self.set(node, reason, set_by, *set_at_unix_ms);
+            }
         }
     }
 
@@ -225,6 +277,7 @@ impl Cordons {
             .map(|(reason, mark)| NodeCordon {
                 reason: *reason,
                 set_by: mark.set_by.clone(),
+                set_at_unix_ms: mark.set_at_unix_ms,
             })
             .collect()
     }
@@ -252,8 +305,9 @@ impl Cordons {
         self.nodes.is_empty()
     }
 
-    /// What changed from `before` to `self`: each mark set (or whose setter
-    /// changed) and each mark cleared, by node and then reason.
+    /// What changed from `before` to `self`: each mark set (or set again,
+    /// by another setter or at another time) and each mark cleared, by node
+    /// and then reason.
     pub fn changes_since(&self, before: &Cordons) -> Vec<CordonChange> {
         let nodes: BTreeSet<&String> = self.nodes.keys().chain(before.nodes.keys()).collect();
         let empty = BTreeMap::new();
@@ -317,7 +371,7 @@ mod tests {
     #[test]
     fn a_mark_cordons_the_node_and_says_who_set_it() {
         let mut cordons = Cordons::default();
-        assert!(cordons.set("n1", CordonReason::Operator, "alice"));
+        assert!(cordons.set("n1", CordonReason::Operator, "alice", 1));
         assert!(cordons.is_cordoned("n1"));
         assert!(!cordons.is_cordoned("n2"));
         assert_eq!(
@@ -325,24 +379,49 @@ mod tests {
             vec![NodeCordon {
                 reason: CordonReason::Operator,
                 set_by: "alice".into(),
+                set_at_unix_ms: 1,
             }]
         );
     }
 
     #[test]
-    fn setting_the_same_mark_again_changes_nothing_and_a_new_setter_replaces_it() {
+    fn setting_the_same_mark_again_changes_nothing_and_the_last_setter_wins() {
         let mut cordons = Cordons::default();
-        cordons.set("n1", CordonReason::Operator, "alice");
-        assert!(!cordons.set("n1", CordonReason::Operator, "alice"));
-        assert!(cordons.set("n1", CordonReason::Operator, "bob"));
-        assert_eq!(cordons.of_node("n1")[0].set_by, "bob");
+        cordons.set("n1", CordonReason::Operator, "alice", 10);
+        assert!(!cordons.set("n1", CordonReason::Operator, "alice", 10));
+        // One operator mark per node: bob's cordon replaces alice's, who
+        // and when, rather than adding a second.
+        assert!(cordons.set("n1", CordonReason::Operator, "bob", 20));
+        assert_eq!(
+            cordons.of_node("n1"),
+            vec![NodeCordon {
+                reason: CordonReason::Operator,
+                set_by: "bob".into(),
+                set_at_unix_ms: 20,
+            }]
+        );
+        // And either operator's uncordon clears it.
+        assert!(cordons.clear("n1", CordonReason::Operator));
+        assert!(!cordons.is_cordoned("n1"));
+    }
+
+    #[test]
+    fn clearing_a_node_drops_every_reason_it_holds() {
+        let mut cordons = Cordons::default();
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
+        cordons.set("n1", CordonReason::Upgrade, "upgrade up-1", 2);
+        cordons.set("n2", CordonReason::Operator, "alice", 3);
+        assert!(cordons.clear_node("n1"));
+        assert!(!cordons.is_cordoned("n1"));
+        assert!(cordons.is_cordoned("n2"));
+        assert!(!cordons.clear_node("n1"));
     }
 
     #[test]
     fn two_reasons_with_one_cleared_leave_the_node_cordoned() {
         let mut cordons = Cordons::default();
-        cordons.set("n1", CordonReason::Operator, "alice");
-        cordons.set("n1", CordonReason::OsRollout, "OS rollout os-1");
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
+        cordons.set("n1", CordonReason::OsRollout, "OS rollout os-1", 1);
         assert!(cordons.clear("n1", CordonReason::Operator));
         assert!(cordons.is_cordoned("n1"), "the OS rollout still holds it");
         assert_eq!(
@@ -350,6 +429,7 @@ mod tests {
             vec![NodeCordon {
                 reason: CordonReason::OsRollout,
                 set_by: "OS rollout os-1".into(),
+                set_at_unix_ms: 1,
             }]
         );
         assert!(cordons.clear("n1", CordonReason::OsRollout));
@@ -361,22 +441,29 @@ mod tests {
     fn clearing_a_reason_the_node_does_not_hold_changes_nothing() {
         let mut cordons = Cordons::default();
         assert!(!cordons.clear("n1", CordonReason::Operator));
-        cordons.set("n1", CordonReason::Upgrade, "upgrade up-1");
+        cordons.set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
         assert!(!cordons.clear("n1", CordonReason::Operator));
         assert!(cordons.holds("n1", CordonReason::Upgrade));
     }
 
     #[test]
-    fn only_a_drain_and_the_os_rollout_move_work() {
+    fn a_drain_the_os_rollout_and_the_node_drain_fault_move_work() {
         let moving: Vec<CordonReason> = CordonReason::ALL
             .into_iter()
             .filter(|reason| reason.moves_work())
             .collect();
-        assert_eq!(moving, vec![CordonReason::Drain, CordonReason::OsRollout]);
+        assert_eq!(
+            moving,
+            vec![
+                CordonReason::Drain,
+                CordonReason::OsRollout,
+                CordonReason::Fault
+            ]
+        );
         let mut cordons = Cordons::default();
-        cordons.set("n1", CordonReason::Upgrade, "upgrade up-1");
+        cordons.set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
         assert!(!cordons.moves_work("n1"), "a bun upgrade doesn't drain");
-        cordons.set("n1", CordonReason::OsRollout, "OS rollout os-1");
+        cordons.set("n1", CordonReason::OsRollout, "OS rollout os-1", 1);
         assert!(cordons.moves_work("n1"));
     }
 
@@ -389,13 +476,20 @@ mod tests {
         assert_eq!(direct, vec![CordonReason::Operator]);
     }
 
+    fn holders(nodes: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        nodes
+            .iter()
+            .map(|(node, at)| ((*node).to_string(), *at))
+            .collect()
+    }
+
     #[test]
     fn syncing_a_reason_moves_it_to_exactly_its_holders_and_leaves_the_others() {
         let mut cordons = Cordons::default();
-        cordons.set("n1", CordonReason::Operator, "alice");
+        cordons.set("n1", CordonReason::Operator, "alice", 1);
         cordons.sync_reason(
             CordonReason::Upgrade,
-            &BTreeSet::from(["n1".to_string(), "n2".to_string()]),
+            &holders(&[("n1", 10), ("n2", 10)]),
             "upgrade up-1",
         );
         assert!(cordons.holds("n1", CordonReason::Upgrade));
@@ -405,7 +499,7 @@ mod tests {
         // mark.
         cordons.sync_reason(
             CordonReason::Upgrade,
-            &BTreeSet::from(["n3".to_string()]),
+            &holders(&[("n3", 30)]),
             "upgrade up-1",
         );
         assert_eq!(
@@ -415,21 +509,46 @@ mod tests {
         assert!(!cordons.is_cordoned("n2"));
         assert!(cordons.holds("n1", CordonReason::Operator));
 
-        cordons.sync_reason(CordonReason::Upgrade, &BTreeSet::new(), "upgrade up-1");
+        cordons.sync_reason(CordonReason::Upgrade, &BTreeMap::new(), "upgrade up-1");
         assert_eq!(cordons.nodes().collect::<Vec<_>>(), vec!["n1"]);
+    }
+
+    #[test]
+    fn a_synced_mark_keeps_when_its_run_first_held_the_node() {
+        let mut cordons = Cordons::default();
+        cordons.sync_reason(
+            CordonReason::Upgrade,
+            &holders(&[("n1", 10)]),
+            "upgrade up-1",
+        );
+        // The node moves from Directed to Verifying, a later phase time.
+        cordons.sync_reason(
+            CordonReason::Upgrade,
+            &holders(&[("n1", 40)]),
+            "upgrade up-1",
+        );
+        assert_eq!(cordons.of_node("n1")[0].set_at_unix_ms, 10);
+        // Another run takes the node over: its mark is new.
+        cordons.sync_reason(
+            CordonReason::Upgrade,
+            &holders(&[("n1", 50)]),
+            "upgrade up-2",
+        );
+        assert_eq!(cordons.of_node("n1")[0].set_by, "upgrade up-2");
+        assert_eq!(cordons.of_node("n1")[0].set_at_unix_ms, 50);
     }
 
     #[test]
     fn the_record_serialises_reasons_by_name() {
         let mut cordons = Cordons::default();
-        cordons.set("n1", CordonReason::OsRollout, "OS rollout os-1");
-        cordons.set("n1", CordonReason::Operator, "alice");
+        cordons.set("n1", CordonReason::OsRollout, "OS rollout os-1", 1);
+        cordons.set("n1", CordonReason::Operator, "alice", 2);
         let json = serde_json::to_value(&cordons).unwrap();
         assert_eq!(
             json,
             serde_json::json!({"n1": {
-                "operator": {"set_by": "alice"},
-                "os_rollout": {"set_by": "OS rollout os-1"},
+                "operator": {"set_by": "alice", "set_at_unix_ms": 2},
+                "os_rollout": {"set_by": "OS rollout os-1", "set_at_unix_ms": 1},
             }})
         );
         let back: Cordons = serde_json::from_value(json).unwrap();
@@ -439,11 +558,11 @@ mod tests {
     #[test]
     fn changes_name_each_mark_set_and_cleared() {
         let mut before = Cordons::default();
-        before.set("n1", CordonReason::Operator, "alice");
-        before.set("n1", CordonReason::Fault, "node-drain fault 1");
+        before.set("n1", CordonReason::Operator, "alice", 1);
+        before.set("n1", CordonReason::Fault, "node-drain fault 1", 1);
         let mut after = before.clone();
         after.clear("n1", CordonReason::Fault);
-        after.set("n2", CordonReason::Upgrade, "upgrade up-1");
+        after.set("n2", CordonReason::Upgrade, "upgrade up-1", 1);
         assert_eq!(
             after.changes_since(&before),
             vec![
@@ -488,11 +607,11 @@ mod tests {
         ) {
             let mut cordons = Cordons::default();
             for reason in &reasons {
-                cordons.set("n1", *reason, "someone");
+                cordons.set("n1", *reason, "someone", 1);
             }
             // Another node's marks never matter to n1.
             for reason in &others {
-                cordons.set("n2", *reason, "someone");
+                cordons.set("n2", *reason, "someone", 1);
             }
             let reasons: Vec<CordonReason> = reasons.into_iter().collect();
             let cleared = reasons[pick.index(reasons.len())];
@@ -515,7 +634,7 @@ mod tests {
         ) {
             let mut cordons = Cordons::default();
             for reason in &order {
-                cordons.set("n1", *reason, "someone");
+                cordons.set("n1", *reason, "someone", 1);
             }
             for (cleared, reason) in order.iter().enumerate() {
                 prop_assert!(cordons.is_cordoned("n1"));

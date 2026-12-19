@@ -2256,6 +2256,7 @@ async fn an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_rea
             node_id: held_name.clone(),
             reason: CordonReason::Operator,
             set_by: "alice".into(),
+            set_at_unix_ms: 1_797_674_400_000,
         },
     )
     .await;
@@ -2334,7 +2335,7 @@ async fn an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_rea
         !matches!(response, CouncilResponse::Refused { .. }),
         "{response:?}"
     );
-    write_through_leader(
+    let response = write_through_leader(
         &nodes,
         &survivors,
         RaftRequest::Uncordon {
@@ -2343,6 +2344,10 @@ async fn an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_rea
         },
     )
     .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
     let leader_now = wait_for_leader(&nodes, &survivors, Duration::from_secs(30)).await;
     let record = nodes[leader_now].council.desired_state().await.cordons;
     assert!(record.is_cordoned(&held_name), "the upgrade still holds it");

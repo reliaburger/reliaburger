@@ -465,6 +465,7 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
             node_id: "node-1".into(),
             reason: CordonReason::Operator,
             set_by: "alice".into(),
+            set_at_unix_ms: 7_000,
         })
         .await
         .unwrap();
@@ -489,18 +490,25 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
         .iter()
         .map(|node| (node.node.as_str(), node.cordoned, node.cordoned_by.clone()))
         .collect();
-    let mark = |reason, set_by: &str| NodeCordon {
+    let mark = |reason, set_by: &str, set_at_unix_ms| NodeCordon {
         reason,
         set_by: set_by.into(),
+        set_at_unix_ms,
     };
+    // The rollout's mark carries when its node started draining (the plan
+    // above stamped 0); the operator's, the time its write carried.
     assert_eq!(
         cordons,
         [
-            ("node-1", true, vec![mark(CordonReason::Operator, "alice")]),
+            (
+                "node-1",
+                true,
+                vec![mark(CordonReason::Operator, "alice", 7_000)]
+            ),
             (
                 "node-2",
                 true,
-                vec![mark(CordonReason::OsRollout, "OS rollout os-1")]
+                vec![mark(CordonReason::OsRollout, "OS rollout os-1", 0)]
             )
         ]
     );

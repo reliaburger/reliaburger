@@ -409,18 +409,35 @@ pub enum RaftRequest {
     },
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
-    /// Cordon a node for `reason`, set by `set_by` (#2106): it takes no new
-    /// work until every reason it holds is cleared. Only a reason
+    /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
+    /// (#2106): it takes no new work until every reason it holds is
+    /// cleared. Only a reason
     /// [`crate::cluster::cordon::CordonReason::set_directly`] allows is
     /// accepted; the bun upgrade, the OS rollout and the node-drain fault
-    /// write their own marks. Refused for a retired node.
+    /// write their own marks. A node holds one operator mark: a second
+    /// cordon replaces who set it and when.
+    ///
+    /// Refused for a node name that isn't one DNS label, a retired node, a
+    /// new node once the record holds
+    /// [`crate::cluster::cordon::MAX_CORDONED_NODES`], an empty or
+    /// over-long `set_by` or one with a control character, and a zero
+    /// time. The council can't see gossip membership when it applies an
+    /// entry, so whoever writes this checks the node is a member first.
+    ///
+    /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
+    /// that writer: it takes `set_by` from the request's authenticated
+    /// principal, never from the request body, stamps `set_at_unix_ms` from
+    /// the leader's clock as `DecommissionNode` does, and refuses a node
+    /// that isn't a gossip member.
     Cordon {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
         set_by: String,
+        set_at_unix_ms: u64,
     },
-    /// Clear one reason from a node's cordon. The node stays cordoned while
-    /// it holds any other. Clearing a reason it doesn't hold changes
+    /// Clear one reason from a node's cordon, whoever set it: any operator's
+    /// uncordon clears the operator mark. The node stays cordoned while it
+    /// holds any other reason. Clearing a reason it doesn't hold changes
     /// nothing.
     Uncordon {
         node_id: String,

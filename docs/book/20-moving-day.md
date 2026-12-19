@@ -102,17 +102,40 @@ can put an empty inner map in it. `clear` removes a node whose last mark goes,
 which is what keeps "the node is in the map" and "the node is cordoned" the
 same statement.
 
-Each mark carries one fact besides its reason: who set it.
+Each mark carries two facts besides its reason: who set it, and when.
 
 ```rust
 pub struct CordonMark {
     pub set_by: String,
+    pub set_at_unix_ms: u64,
 }
 ```
 
-For an operator that's their principal. For the subsystems it's the run that
-holds the node (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`), so
-`relish nodes` can say not just "the OS rollout" but which one.
+For an operator, `set_by` is their principal. For the subsystems it's the run
+that holds the node (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`),
+so `relish nodes` can say not just "the OS rollout" but which one.
+
+The time needs more care than it looks. The obvious code reads the clock when
+the state machine applies the entry. But every replica applies every entry,
+at a different moment, and a replica that restarts applies old entries again
+from its log. Each would store a different time, and their snapshots would
+stop agreeing. So the time travels inside the Raft entry, as
+`DecommissionNode`'s `retired_at_unix_ms` already does: the writer reads its
+clock once, and every replica stores that number. The subsystems already
+carry one. A bun upgrade stamps each node's record with when it entered its
+phase, an OS rollout does the same, and a fault grant carries when it ends,
+which less its duration is when it started. `sync_reason` keeps a mark whose
+setter hasn't changed, time included, so the mark says when the run first held
+the node, not when it last moved it.
+
+There's one mark per reason, so a node holds one operator mark however many
+operators cordon it. We could have kept a list, one entry per operator, and
+uncordoned the node only when every one of them had let go. That's a lock
+with several owners, and it needs an answer for an owner who leaves the
+company. We kept the simpler model, which the 0.4.1 plan asked for: the last
+operator to cordon a node replaces who set the mark and when, and any
+operator's uncordon clears it. A cordon says "this node takes no new work",
+not "until I say so". The other reasons still each hold the node on their own.
 
 ## Two questions every reason answers
 
@@ -122,8 +145,8 @@ differ:
 ```rust
 pub fn moves_work(self) -> bool {
     match self {
-        CordonReason::Drain | CordonReason::OsRollout => true,
-        CordonReason::Operator | CordonReason::Upgrade | CordonReason::Fault => false,
+        CordonReason::Drain | CordonReason::OsRollout | CordonReason::Fault => true,
+        CordonReason::Operator | CordonReason::Upgrade => false,
     }
 }
 
@@ -147,9 +170,16 @@ we left for it, and it cost nothing but spelling the variants out.
 
 `moves_work` is the difference between a cordon and a drain. A cordon keeps
 new work off a node; what it already runs stays. A drain also moves that work
-away. Two reasons move work: a drain, and the OS rollout, because it's about
-to reboot the node. The upgrade doesn't need to: a bun upgrade `exec`s the new
-binary and keeps its workloads running across the swap (Chapter 14).
+away. Three reasons move work. A drain does, since that's what it's for. The
+OS rollout does, because it's about to reboot the node. So does the node-drain
+fault, though not through the record: the fault withdraws the node's own
+readiness, and the leader moves the replicas of a node that isn't ready.
+That's what the fault is for. Our first version said the fault's reason didn't
+move work, and the review caught it: the record said one thing and the
+scheduler did another, and a test passed only because its node stayed ready,
+which the real fault never lets it do. Now `moves_work` says what happens.
+The upgrade doesn't need to drain: a bun upgrade `exec`s the new binary and
+keeps its workloads running across the swap (Chapter 14).
 
 `set_directly` says who may write the mark. The upgrade, the OS rollout and
 the fault each decide which nodes they hold from their own state. If an
@@ -188,11 +218,27 @@ so the operator's mark on node-3 survives every upgrade step.
 
 The operator's own writes go through two new Raft requests,
 `RaftRequest::Cordon { node_id, reason, set_by }` and `RaftRequest::Uncordon`.
-`Cordon` refuses an empty node, an empty setter, a setter longer than 256
-bytes and a retired node. `Uncordon` of a reason the node doesn't hold is a
-quiet success, so a retried command doesn't fail the second time.
-`relish cordon` and `relish uncordon`, which came with the drain, sit on top
-of these two requests.
+`Cordon` refuses a node name that isn't one DNS label (the same check
+`RegisterEndpointConsumer` makes), a retired node, an empty setter, a setter
+longer than 256 bytes or with a control character in it, and a time of zero.
+`Uncordon` of a reason the node doesn't hold is a quiet success, so a retried
+command doesn't fail the second time.
+
+Two of those refusals deserve a word. The setter is printed in `relish nodes`
+and the timeline, so an escape sequence in it would reach an operator's
+terminal; refusing it at the write means no reader has to remember to clean
+it. And what stops someone cordoning a node that doesn't exist? The council
+can't tell: membership lives in gossip, which the state machine can't consult
+while it applies an entry, since every replica must reach the same answer
+from the log alone. So the state machine does what it does for endpoint
+consumers. It checks the name's shape and refuses a new node once the record
+holds 65,536, never evicting one, so the record can't grow without bound. The
+membership check belongs to whoever writes the entry. `relish cordon` and
+`relish uncordon`, which came with the drain, sit on top of these two
+requests: the route checks the node is a gossip member, stamps the time from
+the leader's clock and takes `set_by` from the caller's authenticated
+principal, never from the request body. A drain's mark gets the same checks
+(`refuse_mark` in the state machine), with its start time as the mark's.
 
 ## The scheduler reads one bit
 
@@ -208,8 +254,10 @@ So `apply_cordons` sets `cordoned` on every node the record holds, and clears
 `ready` as well only when one of its reasons `moves_work`. `passes_filter`
 skips a cordoned node, so `filter_nodes` and `daemon_candidates` never pick it.
 `node_can_run`, which `placement_holds` uses, ignores the bit, so a replica
-already there stays. `unplaced_reason` counts a cordoned node as not ready, so
-an app with nowhere to go says "no ready node", which is true.
+already there stays. `unplaced_reason` counts a cordoned node as not ready,
+and when every node is cordoned it says so (`every node is cordoned; relish
+nodes says why`), because "no node is ready" would send you looking at
+healthy machines.
 
 Two cases needed thought.
 
@@ -227,7 +275,9 @@ waits, and says why: `HomeWait::Cordoned`, "it is cordoned".
 
 `a_cordon_keeps_what_the_node_runs_unless_its_reason_moves_work` in
 `src/cluster/orchestrate.rs` runs a pass for every reason: the replica stays
-for three of them and moves for the OS rollout's.
+for the operator's and the upgrade's, and moves for the OS rollout's and the
+fault's. `a_node_drain_fault_moves_what_its_unready_node_runs` runs the case as
+the fault really makes it, with the node reporting itself not ready.
 `scheduler_places_nothing_on_a_node_cordoned_for_any_reason` in
 `src/meat/filter.rs` checks the other half.
 
@@ -250,10 +300,10 @@ holds. The old "unattributed" count, which covered a leader that predated
 #2119, is gone: before 1.0 there are no mixed versions to cover.
 
 `relish nodes` prints one line under its table for each cordoned node, with
-every reason and who set it:
+every reason, who set it and when:
 
 ```text
-node-2 is cordoned by an operator (set by alice) and by a node-drain fault (set by node-drain fault 3): it takes no new work (relish nodes, relish fault list)
+node-2 is cordoned by an operator (set by alice at 2026-12-19T10:00:00Z) and by a node-drain fault (set by node-drain fault 3 at 2026-12-19T10:00:00Z): it takes no new work (relish nodes, relish fault list)
 ```
 
 The timeline gets a new event kind, `cordon`. The leader's scheduling loop
@@ -479,13 +529,22 @@ record and doesn't drain.
 **The node-drain fault keeps its node-local withdrawal.** The fault simulates
 a node going unready, and the leader seeing that is the point of the
 experiment. The record adds the visible reason and the scheduler and grant
-exclusion on top. The mark lasts until the leader's reaper releases the fault's
-slot, about a second after the fault ends.
+exclusion on top, and its reason moves work because the withdrawal does. The
+mark lasts until the leader's reaper releases the fault's slot, about a second
+after the fault ends.
+
+**A paused upgrade still holds its node.** A run paused on one node's failure
+may have directed another that is still swapping its binary, so that node
+stays cordoned while the run is paused. `relish upgrade abort` refuses while
+any node is still swapping, so an aborted run never holds one, and
+`UpgradeClear` drops the run's marks when the orchestrator archives it.
 
 **Retirement isn't a cordon.** A retired node is gone for good: its identity is
 in the certificate revocation list, and it will never take work again.
-Decommissioning a node clears its operator mark (it says nothing more), and
-`Cordon` refuses a retired node.
+Decommissioning a node clears every mark it holds, since none says anything
+more, and `Cordon` refuses a retired node. The upgrade and the OS rollout skip
+a retired node when they write their marks, so a run that still lists it
+doesn't put one back on its next step.
 
 **One budget for every rollout.** The plan has the drain spend the same
 cluster-wide surge and unavailable budget as deploys, so a drain and a deploy
@@ -507,7 +566,11 @@ for held chunks up to their own deadlines and names what it waited for.
 somehow lost the field would otherwise load as "nothing is cordoned" and put
 work straight back on every cordoned node. Failing to load is the safer
 outcome. An older node can't read the new entries or the snapshot, which is
-what 0.4.1's compatibility bump (`src/compatibility.rs`) already says. The same goes for `DesiredState::drains`, `DrainStart` and `DrainEnd`.
+what 0.4.1's compatibility bump (`src/compatibility.rs`) already says, and so for `DesiredState::drains`,
+`DrainStart` and `DrainEnd`. That
+includes a cluster staged from an earlier 0.4.1 train nightly, whose snapshot
+has no `cordons` field, or marks without a time: it won't load, and you start
+it fresh. Before 1.0 that's the policy, not an accident.
 
 ## Tests
 
@@ -519,10 +582,15 @@ with the last.
 
 The state machine's tests (`src/council/state_machine.rs`, the section "the
 cordon record (#2106)") drive the real Raft requests: an operator cordon
-records its setter; a direct write can't set or clear a subsystem's reason;
-the upgrade and the OS rollout write their marks per entry and hand them over
-when a run is superseded; a node-drain fault cordons its target until it's
-released and a kill doesn't; and the record survives a snapshot.
+records its setter and the entry's time; a second operator's cordon replaces
+the first and anyone's uncordon clears it; a bad node name, a setter with a
+control character and a zero time are refused, and a full record refuses a
+new node; a direct write can't set or clear a subsystem's reason; the upgrade
+and the OS rollout write their marks per entry and hand them over when a run
+is superseded; a paused upgrade holds its swapping node and an aborted one
+holds none; decommissioning clears every mark and no run puts one back; a
+node-drain fault cordons its target until it's released and a kill doesn't;
+and the record survives a snapshot.
 
 The cluster tests in `tests/cluster_failover.rs` run against three real
 nodes: an operator cordon written through the leader survives a leader change,
