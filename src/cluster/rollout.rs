@@ -132,11 +132,16 @@ pub fn rollout_gate<'a>(
     let previous = match previous {
         Some(previous) => previous,
         None if failed || in_flight => desired,
-        // TODO(#2951): an app that never released a version (its first never
-        // ran healthy everywhere) gets its next spec on every node at once,
-        // outside the budget. Replacing never-healthy replicas (#2951) and
-        // drains (#656) go through this path; gate it with `previous =
-        // desired` once they need it.
+        // An app that never released a version (its first never ran healthy
+        // everywhere) gets its next spec on every node at once, outside the
+        // budget (decided for #2951). A node whose replicas never became
+        // healthy replaces them in place, which takes nothing down that
+        // isn't down already, so the budget has nothing to bound there. A
+        // node whose replicas did become healthy rolls them with the app's
+        // own `[deploy]` table, so the app keeps serving on it, but the
+        // nodes roll together. Gating this path with `previous = desired`
+        // would make every first deploy a rollout of its own. Drains (#656)
+        // go through this path too.
         None => return None,
     };
     Some(RolloutGate {
