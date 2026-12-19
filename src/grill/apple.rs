@@ -949,9 +949,9 @@ mod tests {
         tokio::fs::write(directory.path().join("index.html"), "apple-settings-work")
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Leased: Apple Container binds it later, and a released `bind(0)`
+        // port can be another process's by then (#3030).
+        let port = crate::testkit::ports::reserve_port_block(1).unwrap();
         let id = InstanceId(format!("rb-apple-settings-{}", std::process::id()));
         let spec: OciSpec = serde_json::from_value(serde_json::json!({
             "root": {"path":crate::testkit::PINNED_TEST_WORKLOAD_IMAGE.replacen("docker.io/library/", "public.ecr.aws/docker/library/", 1), "readonly":true},
@@ -1322,9 +1322,16 @@ mod tests {
 
             let begun = std::time::Instant::now();
             grill.stop(&id).await.map_err(|e| e.to_string())?;
-            let signalled = begun.elapsed();
-            if signalled > std::time::Duration::from_secs(3) {
-                return Err(format!("stop waited {signalled:?}: it must only signal"));
+            // The trap takes 10 s to finish, and `container stop` would kill
+            // it at 5 s. So a stop that only signalled returns with the
+            // workload still running; one that waited returns with it gone,
+            // killed or finished. That's the check, not how long the stop
+            // took, which a busy host stretches (#2955).
+            if grill.state(&id).await.ok() == Some(ContainerState::Stopped) {
+                return Err(format!(
+                    "stop waited {:?}, until the workload had gone: it must only signal",
+                    begun.elapsed()
+                ));
             }
             // Bun's side of a 30 s grace: wait for the exit, then look.
             let deadline = begun + std::time::Duration::from_secs(30);

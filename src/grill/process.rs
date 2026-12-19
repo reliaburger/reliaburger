@@ -2203,7 +2203,9 @@ mod tests {
     async fn a_slow_log_open_does_not_hold_up_other_instances() {
         let dir = tempfile::tempdir().unwrap();
         let mut grill = ProcessGrill::with_log_dir(dir.path().to_path_buf());
-        let stall = std::time::Duration::from_millis(800);
+        // A long stall, so half of it is a wide margin for a state read on
+        // a busy host: 400 ms of an 800 ms stall wasn't (#2955).
+        let stall = std::time::Duration::from_secs(5);
         grill.log_open_stall = Some(stall);
         let slow = InstanceId("slow-0".to_string());
         let other = InstanceId("other-0".to_string());
@@ -2663,12 +2665,18 @@ mod tests {
             .collect()
     }
 
-    /// Every line `follow_logs` produces for `id` when it resumes at
-    /// `resume`, until the capture goes quiet: what a forwarder reads.
+    /// The lines `follow_logs` produces for `id` when it resumes at
+    /// `resume`: the first `expected` of them, then any more that follow
+    /// within a short quiet window. What a forwarder reads.
+    ///
+    /// The count, not a quiet spell, ends the read: an 800 ms quiet window
+    /// ended it before a busy host's first read landed (#2955). A forwarder
+    /// that re-read old lines still fails, as they come first.
     async fn lines_read_resuming(
         grill: &ProcessGrill,
         id: &InstanceId,
         resume: crate::ketchup::types::CaptureOffsets,
+        expected: usize,
     ) -> Vec<crate::ketchup::types::CapturedLine> {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let follower = grill.clone();
@@ -2676,8 +2684,15 @@ mod tests {
         let task =
             tokio::spawn(async move { follower.follow_logs(&follow_id, sender, &resume).await });
         let mut lines = Vec::new();
+        while lines.len() < expected {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+                .await
+                .expect("the follower never read the expected lines")
+                .expect("the follower ended while its instance ran");
+            lines.push(line);
+        }
         while let Ok(Some(line)) =
-            tokio::time::timeout(std::time::Duration::from_millis(800), receiver.recv()).await
+            tokio::time::timeout(std::time::Duration::from_millis(300), receiver.recv()).await
         {
             lines.push(line);
         }
@@ -2775,7 +2790,7 @@ mod tests {
             || crate::ketchup::log_store::LogStore::new(store_dir.path().to_path_buf());
 
         let mut store = open_store();
-        let first = lines_read_resuming(&grill, &id, store.capture_offsets()).await;
+        let first = lines_read_resuming(&grill, &id, store.capture_offsets(), 3).await;
         assert_eq!(first.len(), 3);
         for line in first {
             assert!(store.ingest(&client_record(&id, line)));
@@ -2790,7 +2805,7 @@ mod tests {
             .unwrap();
         std::io::Write::write_all(&mut capture_file, b"ACK 4\nACK 5\n").unwrap();
         let mut store = open_store();
-        let resumed = lines_read_resuming(&grill, &id, store.capture_offsets()).await;
+        let resumed = lines_read_resuming(&grill, &id, store.capture_offsets(), 2).await;
         let read: Vec<&str> = resumed.iter().map(|line| line.line.as_str()).collect();
         assert_eq!(read, ["ACK 4", "ACK 5"], "the forwarder re-read old lines");
         for line in resumed {
@@ -2806,7 +2821,7 @@ mod tests {
         // Truncated while Bun was down: everything in it is new.
         std::fs::write(&capture, "ACK 6\n").unwrap();
         let mut store = open_store();
-        let after_truncation = lines_read_resuming(&grill, &id, store.capture_offsets()).await;
+        let after_truncation = lines_read_resuming(&grill, &id, store.capture_offsets(), 1).await;
         let read: Vec<&str> = after_truncation
             .iter()
             .map(|line| line.line.as_str())

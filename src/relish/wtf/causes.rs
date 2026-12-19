@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::smoker::types::FaultType;
+
 use super::diagnose::{app_matches, app_resource, fault_apps, fault_effect, fault_provenance};
 use super::model::{
     CauseRelation, FaultObservation, ReplicaObservation, WtfCause, WtfInputs, WtfReport,
@@ -214,21 +216,30 @@ fn strand_word(relation: CauseRelation) -> &'static str {
     }
 }
 
-/// The app findings each kind of fault can explain, by the first word of
-/// its type as Smoker shows it (#2842). A fault doesn't explain an app
+/// The app findings each kind of fault can explain (#2842), read from the
+/// fault's type as data, not its display text (#2353). A fault doesn't explain an app
 /// that can't be placed or launched, so those never gain it as a cause.
-fn caused_by_a_fault(kind: &str) -> &'static [&'static str] {
+fn caused_by_a_fault(kind: &FaultType) -> &'static [&'static str] {
     match kind {
-        "kill" | "pause" => &[
+        FaultType::Kill { .. } | FaultType::Pause => &[
             "crashloop",
             "under-replicated",
             "no-backends",
             "alerts-firing",
         ],
-        "memory" => &["crashloop", "under-replicated", "alerts-firing"],
-        "cpu" => &["cpu-throttling", "alerts-firing"],
-        "delay" | "drop" | "partition" | "dns" | "bandwidth" => &["crashloop", "alerts-firing"],
-        _ => &["alerts-firing"],
+        FaultType::MemoryPressure { .. } => &["crashloop", "under-replicated", "alerts-firing"],
+        FaultType::CpuStress { .. } => &["cpu-throttling", "alerts-firing"],
+        FaultType::Delay { .. }
+        | FaultType::Drop { .. }
+        | FaultType::Partition { .. }
+        | FaultType::DnsNxdomain
+        | FaultType::Bandwidth { .. } => &["crashloop", "alerts-firing"],
+        FaultType::CouncilPartition { .. }
+        | FaultType::DiskIoThrottle { .. }
+        | FaultType::Resume
+        | FaultType::NodeDrain
+        | FaultType::NodeKill { .. }
+        | FaultType::NodePressure { .. } => &["alerts-firing"],
     }
 }
 
@@ -261,14 +272,9 @@ pub(super) fn relate_to_faults(inputs: &WtfInputs, report: &mut WtfReport) {
         let Some(faults) = on_app.get(&finding.affected_resource) else {
             continue;
         };
-        let explaining = faults.iter().find(|fault| {
-            let kind = fault
-                .fault_type
-                .split_whitespace()
-                .next()
-                .unwrap_or_default();
-            caused_by_a_fault(kind).contains(&finding.id.as_str())
-        });
+        let explaining = faults
+            .iter()
+            .find(|fault| caused_by_a_fault(&fault.kind).contains(&finding.id.as_str()));
         let Some(fault) = explaining else {
             continue;
         };

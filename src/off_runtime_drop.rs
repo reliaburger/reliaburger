@@ -236,26 +236,31 @@ mod tests {
         assert_ne!(thread, worker);
     }
 
-    /// The 0.3.4 slow turn in miniature: a close that waits 600 ms must not
-    /// hold the only runtime thread, so a 20 ms timer on it still fires on
-    /// time. Dropped in place, the timer fired after the whole close.
+    /// The 0.3.4 slow turn in miniature: a close that waits 5 s must not
+    /// hold the only runtime thread, so a 20 ms timer on it still fires
+    /// while the close is under way. Dropped in place, the timer fired
+    /// after the whole close.
+    ///
+    /// The test checks that order, not the timer's lateness: a 400 ms bound
+    /// against a 600 ms close left a busy host 200 ms (#2955).
     #[tokio::test]
     async fn a_slow_close_does_not_hold_the_runtime_thread() {
         let (sender, dropped_on) = std::sync::mpsc::channel();
         let timer = tokio::spawn(async {
-            let started = std::time::Instant::now();
             tokio::time::sleep(Duration::from_millis(20)).await;
-            started.elapsed()
         });
         tokio::task::yield_now().await;
         drop(DropOffRuntime::new(SlowClose {
-            stall: Duration::from_millis(600),
+            stall: Duration::from_secs(5),
             dropped_on: sender,
         }));
-        let fired_after = timer.await.unwrap();
+        timer.await.unwrap();
         assert!(
-            fired_after < Duration::from_millis(400),
-            "a 20 ms timer fired after {fired_after:?}"
+            matches!(
+                dropped_on.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the 20 ms timer fired only after the 5 s close had finished"
         );
         let thread = tokio::task::spawn_blocking(move || dropped_on.recv().unwrap())
             .await

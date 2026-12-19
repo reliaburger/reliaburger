@@ -19,9 +19,8 @@ mod isolated_relish;
 // `bun_process` includes `first_launch.rs` itself; one copy keeps one set of
 // launched paths.
 use bun_process::first_launch;
-#[cfg(target_os = "linux")]
-#[path = "../support/root_processes.rs"]
-mod root_processes;
+// Teardown of what a test started under its root (#800, #3017).
+use bun_process::root_processes;
 // `cluster.rs` already includes the task harness; loading the file a second
 // time would compile two distinct `TestTasks` types.
 use cluster_support::task_harness;
@@ -42,6 +41,7 @@ mod bare_metal;
 mod batch;
 mod bun_auth_startup;
 mod bun_startup_exit;
+mod bun_teardown;
 mod ca_trust_rotation;
 mod cloud_init;
 mod cluster_export;

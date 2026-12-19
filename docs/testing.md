@@ -66,6 +66,23 @@ disclaims responsibility (`posix_spawn` with
 `responsibility_spawnattrs_setdisclaim`); the measurements are in the book's
 [Chapter 14](book/14-changing-the-tyres.md#the-deadline-was-timing-macos-not-the-candidate).
 
+`make test` runs the suite with a `TMPDIR` of its own (`/tmp/rbt.XXXXXX`,
+short so an owner's socket path fits), and after it runs
+[`leftover_processes.py`](../scripts/ci/leftover_processes.py). Any process
+still running a binary from the run's target directory (`bun`, a process
+owner, `testapp`, `relish`) that started during the run gets ten seconds to
+exit. Then, if its command line names the run's `TMPDIR`, as a test Bun's
+config and its owners' directories do, the check names it, stops it and
+fails the target
+([#3017](https://github.com/reliaburger/reliaburger/issues/3017)). Any other
+one, such as a `target/debug/bun` you started by hand or a `make
+test-cluster` beside the run, is only reported and left running. Bun's
+process owners lead process groups of their own and write to their own files,
+so neither nextest's group kill on a timeout nor its leak check sees them. A
+fixture that starts Bun, or runs owners itself, stops what it started on
+`Drop`; the check catches what a killed test never got to stop
+([test harness](design/test-harness.md)).
+
 The same rule holds for every target that builds before its tests. `make
 test-linux` needs `debug/bun` with the `ebpf` feature
 (`RELIABURGER_BUN_BINARY` names it), so it first runs `cargo test --no-run
@@ -2380,7 +2397,12 @@ is later work.
 Several test processes share one host: two agents' `make test` and
 `make test-cluster`, or the V02 loop lanes beside them. They must never bind
 each other's ports, so every port a fixture picks comes from one place,
-[`tests/support/bun_process.rs`](../tests/support/bun_process.rs):
+[`src/testkit/ports.rs`](../src/testkit/ports.rs), which the lib's own unit
+tests reach as `crate::testkit::ports` and
+[`tests/support/bun_process.rs`](../tests/support/bun_process.rs) wraps for
+the integration suites. The scripts' Python tests take the same leases
+through
+[`scripts/release/leased_ports.py`](../scripts/release/leased_ports.py):
 
 - Fixture ports come from `TEST_PORTS`, 27000 to 29999. That's below every
   ephemeral range (Linux 32768–60999, macOS 49152–65535), so no `bind(0)` or
@@ -2408,6 +2430,19 @@ each other's ports, so every port a fixture picks comes from one place,
   start fails with `AddrInUse` and the test hasn't read that node's ports
   yet; `try_start_wired_node` and `is_port_taken` in
   `tests/support/cluster.rs` let another fixture do the same.
+- Never hand a released port to anything that binds it later: another
+  process, a server the test starts a moment afterwards, or the test's own
+  second bind. Lease it. A port from `bind(0)` is free only until the probe
+  closes, and on macOS a later `0.0.0.0:P` bind with `SO_REUSEADDR`
+  succeeds beside another process's `127.0.0.1:P` listener, which then
+  takes every loopback connection: the test talks to a stranger
+  ([#3030](https://github.com/reliaburger/reliaburger/issues/3030)). A child
+  that can bind port 0 itself and report the port, as `hung-check.sh`'s
+  release server does, needs no lease. A port that must refuse connections
+  is port 1 (`refused_address()`,
+  [#1844](https://github.com/reliaburger/reliaburger/issues/1844)), never a
+  dropped `bind(0)` port. Hollow fleets lease their blocks too, from their
+  own range, 30000–32767 by default.
 - A port a test's workload serves on is leased the same way.
   `tests/self_upgrade.rs` used fixed ports 46011–46071, inside Linux's
   ephemeral range; `deploy_testapp` now leases one.

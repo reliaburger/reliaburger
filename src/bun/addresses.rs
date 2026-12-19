@@ -1559,11 +1559,9 @@ mod tests {
             ingress_unreachable(local, port, Duration::from_secs(5)).await,
             None
         );
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Port 1 refuses at once: a port from `bind(0)`, once dropped, can be
+        // handed to another process that answers (#1844, #3030).
+        let closed = crate::refused_address::refused_address().port();
         assert!(
             ingress_unreachable(local, closed, Duration::from_secs(5))
                 .await

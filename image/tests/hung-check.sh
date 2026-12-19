@@ -200,9 +200,20 @@ if [ "$mode" = restage ]; then
     target=${sums#reliaburger-os_}
     target=${target%.SHA256SUMS}
     keyfile=$(ls "$release"/*signing-key.pub.pem | head -n 1)
-    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    python3 "$here/../../scripts/release/no_lookup_http.py" --bind 127.0.0.1 --directory "$release" "$port" >"$work/http.log" 2>&1 &
+    # The server binds port 0 itself and says which port it got: a port
+    # probed and released here could be another process's by the time the
+    # server bound it (#3030). no_lookup_http.py flushes that line itself,
+    # and binds without a reverse lookup of 127.0.0.1 (#3051).
+    python3 "$here/../../scripts/release/no_lookup_http.py" --bind 127.0.0.1 --directory "$release" 0 >"$work/http.log" 2>&1 &
     http=$!
+    port=
+    for _ in $(seq 1 100); do
+        port=$(sed -n 's/^Serving HTTP on .* port \([0-9][0-9]*\) .*/\1/p' "$work/http.log")
+        [ -n "$port" ] && break
+        kill -0 "$http" 2>/dev/null || break
+        sleep 0.1
+    done
+    [ -n "$port" ] || { echo "hung-check: the release server never started: $(cat "$work/http.log")" >&2; exit 1; }
     stage=/usr/lib/reliaburger/os-stage
     if [ -n "$from_checkout" ]; then
         stage='$CREDENTIALS_DIRECTORY/hung-check.os-stage'

@@ -52,6 +52,8 @@ const RETIREMENT_DEADLINE: Duration = Duration::from_secs(10);
 /// #759, and the command never reached that executor, so a second, fresh
 /// one runs it at most once. Both share the command's deadline.
 const STARTUP_ATTEMPTS: u32 = 2;
+/// How long a started helper has to connect back to its control socket.
+const HELPER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a running command's namespace enforcement is checked again.
 #[cfg(feature = "ebpf")]
 const POLICY_TICK: Duration = Duration::from_millis(100);
@@ -799,7 +801,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
         self.lifecycle.start(&context.id).await?;
         tokio::select! { biased;
             () = stop.cancelled() => Err(interrupted()),
-            accepted = tokio::time::timeout(Duration::from_secs(10), listener.accept()) => {
+            accepted = tokio::time::timeout(HELPER_ACCEPT_TIMEOUT, listener.accept()) => {
                 let (connection, _) = accepted
                     .map_err(|_| ExecutorError::Protocol("helper connection timed out".into()))??;
                 Ok(connection)
@@ -2951,8 +2953,8 @@ mod tests {
     }
 
     /// Run one host command through a pool whose helper never connects, and
-    /// check the interruption came well before the 10 s accept timeout and
-    /// left nothing held.
+    /// check the interruption came before the accept timeout and left
+    /// nothing held.
     async fn interrupt_cold_start(
         namespace: &str,
         timeout: Duration,
@@ -3012,9 +3014,13 @@ mod tests {
                 },
             )
             .await;
+        // A start that ignored the interruption waits out the accept timeout,
+        // and a tokio timer never fires early, so the timeout itself is the
+        // bound. A tighter one would only measure how busy the host is (#2955).
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cold start ran to its accept timeout: {attempt:?}"
+            elapsed < HELPER_ACCEPT_TIMEOUT,
+            "cold start ran to its accept timeout after {elapsed:?}: {attempt:?}"
         );
         assert!(!pool.slots.lock().await[0].busy, "the slot stayed busy");
         assert!(pool.slots.lock().await[0].context.is_none());

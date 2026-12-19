@@ -42,6 +42,9 @@ class Storage:
         self.faults = []
         self.blob_requests = []
         self.artifacts = None
+        # A stalled response stays silent until this is set: the client's
+        # stall detector, not a race against a fixed sleep, ends it (#2955).
+        self.released = threading.Event()
 
     def listing(self, base):
         if self.artifacts is not None:
@@ -102,7 +105,7 @@ def handler_for(storage):
                 self.wfile.write(body[:count])
                 self.wfile.flush()
                 if kind == "stall":
-                    time.sleep(1.5)
+                    storage.released.wait(timeout=60)
                 self.close_connection = True
                 return
             self.wfile.write(body)
@@ -126,11 +129,15 @@ class FetchTests(unittest.TestCase):
         self.output = io.StringIO()
 
     def tearDown(self):
+        self.storage.released.set()
         self.server.shutdown()
         self.server.server_close()
         self.directory.cleanup()
 
-    def fetch(self, deadline=30.0, stall=0.5):
+    # A 5 s stall detector: at 0.5 s, a loaded host's gap between chunks
+    # read as a stall and added a Range request the tests don't expect
+    # (#2955).
+    def fetch(self, deadline=30.0, stall=5.0):
         return fetch_artifact.fetch(self.api, REPOSITORY, RUN_ID, "nextest-archive", TOKEN,
                                     self.destination, deadline=deadline, stall=stall,
                                     pause=lambda attempt: 0.0, output=self.output)
@@ -156,11 +163,14 @@ class FetchTests(unittest.TestCase):
     def test_a_stalled_transfer_is_abandoned_and_resumed_rather_than_waited_out(self):
         self.storage.faults = [("stall", 50_000), ("stall", 120_000)]
         started = time.monotonic()
-        self.fetch(stall=0.3)
+        # The stalled responses never resume, so only the detector ends
+        # them; a second keeps the healthy third response clear of it.
+        self.fetch(stall=1.0)
         self.assert_extracted()
         self.assertEqual([request["range"] for request in self.storage.blob_requests],
                          [None, "bytes=50000-", "bytes=170000-"])
-        self.assertLess(time.monotonic() - started, 5)
+        # Far short of waiting a stall out (a minute each).
+        self.assertLess(time.monotonic() - started, 30)
         self.assertIn("stalled", self.output.getvalue())
 
     def test_the_token_never_reaches_the_storage_host(self):

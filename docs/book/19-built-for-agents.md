@@ -1375,10 +1375,32 @@ a table is stale the next time anyone edits `diagnose.rs`, so `explain`
 doesn't keep one. It reads `src/relish/wtf/diagnose.rs` out of the source
 bundle compiled into `relish` (the bundle `relish agent source` reads, which
 we'll get to shortly), searches it for the id as a string literal
-(`"crashloop"`, quotes included, so `"crashloops"` doesn't match), stops at
-the file's `#[cfg(test)]`, and names the function around the line with
+(`"crashloop"`, quotes included, so `"crashloops"` doesn't match), skips the
+file's `#[cfg(test)]` items, and names the function around the line with
 `enclosing_items`, the same scan `source show` uses. The answer is right for the binary that gave
 it, by construction.
+
+Skipping the test items took two tries. The first version simply stopped
+reading at the first line that said `#[cfg(test)]`, on the theory that a
+file's tests sit in one `mod tests` at the bottom. They don't always. A
+test-only counter or fault hook can sit between production items, and
+everything below it vanished from the search. That's how #3024 turned up: a
+test counter added above a threshold constant in `src/sesame/token.rs`, and
+the check that every threshold constant is defined once said the constant
+didn't exist. Now `source::production_lines` reads the file as Rust tokens
+and blanks only what each `#[cfg(test)]` applies to: a `mod tests { ... }`, a
+`fn`, a `use`, a `const`, a struct field or a statement. Each line keeps its
+place, so line numbers still match the file.
+
+It's a small tokeniser, not a parser. The parser most Rust tools use, `syn`,
+is already in our dev-dependencies, but in `relish` itself it would link a
+whole Rust parser into the binary for one search. Most of the tokeniser's work is staying out of the
+places a brace doesn't count: strings, raw strings like `r#"}"#`, char
+literals like `'{'`, nested `/* */` comments, and lifetimes. A lifetime
+starts with a quote too: `'a` is a lifetime and `'a'` is a char, and the
+only way to tell is whether another quote follows the letter. The same
+`production_lines` serves `relish agent why`'s rule search, which had its own
+copy that stopped at the first `#[cfg(test)]` followed by a `mod`.
 
 That only works if every id has exactly one home. A test over the real
 bundle checks it both ways. Every id in the catalogue must appear in
@@ -1447,6 +1469,20 @@ the node's name and the error in `reason`, never a silently smaller number. A
 scoped token gets the same treatment: it can see its own apps and jobs, but it
 can't vouch for the whole cluster's capacity, usage, logs or alerts, so those
 come back `missing` with "needs an unscoped token" rather than zeros.
+
+The faults section lists each fault's reason, so it shows a token exactly the
+faults `GET /v1/fault` lists for it (#3019). The first version filtered them
+by scope alone, and missed the `[permission]` block #2986 had just made the
+fault list honour: a token scoped to `shop` whose block granted `fault` on
+`web` saw `shop/api`'s fault and its reason in the summary, though `relish
+fault list` hid it. Now `scope_node_summary` runs every fault line through
+`faults::fault_target_visible_to`, the check the list makes, so the two can't
+drift apart again. It runs for an unscoped token too, since a block narrows
+one of those as well. The app rows are instance counts, and `GET /v1/status`
+shows a token those by its scope alone: a block says what a token may *do*
+(deploy, scale, read logs, inject faults), and no action in it covers
+listing an app. So the scope alone trims the app rows, as it does for
+`/v1/status`.
 
 ### Three reads, one assembly
 
@@ -11604,8 +11640,10 @@ a `relish agent` command, so it has no envelope, no budget and no tool.
 `relish agent fault list` is that command (#2846). It reads `GET
 /v1/fault?cluster=true`, the list `relish fault list` prints, so it needs
 nothing new from the nodes. The node that answers filters the list to the
-token's scope (#2844, chapter 8), so an agent with a read-only token scoped
-to `shop` sees `shop`'s faults and never a node fault. `--namespace` and
+token's scope and its `[permission]` block (#2844, #2986, chapter 8), so an
+agent with a read-only token scoped to `shop` sees `shop`'s faults and never
+a node fault, and one whose block grants `fault` on `web` alone sees `web`'s
+and not `api`'s. `--namespace` and
 `--node` narrow the answer further, after the cluster has filtered it.
 They're conveniences, not permissions, and the module's own comment says
 so, because the next person to read it will wonder.

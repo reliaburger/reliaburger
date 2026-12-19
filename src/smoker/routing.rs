@@ -265,7 +265,7 @@ pub fn replica_evidence(
         .filter(|fault| {
             fault.target_service == request.target_service && fault.namespace == request.namespace
         })
-        .map(|fault| listed_out_of_service(&fault.fault_type))
+        .map(|fault| crate::smoker::types::replicas_out_of_service(&fault.kind))
         .fold(0, u32::saturating_add);
     ReplicaEvidence {
         replicas,
@@ -285,14 +285,6 @@ pub fn settling_kills(request: &FaultRequest, faults: &[FaultSummary]) -> Vec<Se
         })
         .filter_map(SettlingKill::from_summary)
         .collect()
-}
-
-/// [`crate::smoker::types::replicas_out_of_service`] for a fault as a fault
-/// list shows it, by its displayed type: `pause`, `kill N` or `kill (all)`.
-fn listed_out_of_service(fault_type: &str) -> u32 {
-    crate::smoker::types::parse_listed_signal_fault(fault_type).map_or(0, |fault_type| {
-        crate::smoker::types::replicas_out_of_service(&fault_type)
-    })
 }
 
 #[cfg(test)]
@@ -486,11 +478,12 @@ mod tests {
 
     #[test]
     fn network_faults_do_not_count_as_unavailable_replicas() {
-        let fault = |kind: &str| FaultSummary {
+        let fault = |kind: FaultType| FaultSummary {
             author: None,
             task_index: None,
             id: 1,
             fault_type: kind.to_string(),
+            kind,
             target_service: "web".to_string(),
             namespace: Some("default".to_string()),
             target_instance: None,
@@ -508,7 +501,15 @@ mod tests {
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),
             &spread(),
-            &[fault("delay 300ms"), fault("dns nxdomain"), fault("pause")],
+            &[
+                fault(FaultType::Delay {
+                    delay_ns: 300_000_000,
+                    jitter_ns: 0,
+                    source_app: None,
+                }),
+                fault(FaultType::DnsNxdomain),
+                fault(FaultType::Pause),
+            ],
         );
         assert_eq!(evidence.faulted_replicas, 1);
     }
@@ -518,11 +519,12 @@ mod tests {
     /// second kill right after the first could take the last replica.
     #[test]
     fn a_recent_kill_counts_as_unavailable_replicas() {
-        let fault = |kind: &str| FaultSummary {
+        let fault = |kind: FaultType| FaultSummary {
             author: None,
             task_index: None,
             id: 1,
             fault_type: kind.to_string(),
+            kind,
             target_service: "web".to_string(),
             namespace: Some("default".to_string()),
             target_instance: None,
@@ -537,24 +539,24 @@ mod tests {
             injection: None,
             nodes: Vec::new(),
         };
-        let one = (FaultType::Kill { count: 1 }).to_string();
-        let two = (FaultType::Kill { count: 2 }).to_string();
-        let all = (FaultType::Kill { count: 0 }).to_string();
+        let one = FaultType::Kill { count: 1 };
+        let two = FaultType::Kill { count: 2 };
+        let all = FaultType::Kill { count: 0 };
         let counted = |faults: &[FaultSummary]| {
             replica_evidence(&request(FaultType::Kill { count: 1 }), &spread(), faults)
                 .faulted_replicas
         };
-        assert_eq!(counted(&[fault(&one)]), 1);
-        assert_eq!(counted(&[fault(&one), fault(&two)]), 3);
-        assert!(counted(&[fault(&all)]) > 1_000, "a kill of every replica");
-        assert_eq!(counted(&[fault("kill x")]), 0, "not a kill");
+        assert_eq!(counted(&[fault(one.clone())]), 1);
+        assert_eq!(counted(&[fault(one.clone()), fault(two)]), 3);
+        assert!(counted(&[fault(all)]) > 1_000, "a kill of every replica");
+        assert_eq!(counted(&[fault(FaultType::Resume)]), 0, "not a kill");
 
         // Two replicas, one just killed: a second kill would leave none.
         let two_replicas = &spread()[..2];
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),
             two_replicas,
-            &[fault(&one)],
+            &[fault(one.clone())],
         );
         let context = crate::smoker::types::SafetyContext {
             workload: crate::smoker::types::WorkloadKind::App,
@@ -565,7 +567,7 @@ mod tests {
             nodes_with_active_faults: 0,
             target_service_replicas: evidence.replicas,
             target_service_faulted_replicas: evidence.faulted_replicas,
-            settling_kills: settling_kills(&request(FaultType::Kill { count: 1 }), &[fault(&one)]),
+            settling_kills: settling_kills(&request(FaultType::Kill { count: 1 }), &[fault(one)]),
         };
         let check = crate::smoker::safety::evaluate_safety(
             &request(FaultType::Kill { count: 1 }),
@@ -580,11 +582,12 @@ mod tests {
 
     #[test]
     fn settling_kills_are_the_target_services_recent_kills() {
-        let fault = |id: u64, kind: &str, service: &str, namespace: &str| FaultSummary {
+        let fault = |id: u64, kind: FaultType, service: &str, namespace: &str| FaultSummary {
             author: None,
             task_index: None,
             id,
             fault_type: kind.to_string(),
+            kind,
             target_service: service.to_string(),
             namespace: Some(namespace.to_string()),
             target_instance: Some("default/web-0".to_string()),
@@ -600,11 +603,20 @@ mod tests {
             nodes: Vec::new(),
         };
         let faults = [
-            fault(1, "kill 1", "web", "default"),
-            fault(2, "pause", "web", "default"),
-            fault(3, "kill 1", "api", "default"),
-            fault(4, "kill 1", "web", "team-a"),
-            fault(5, "delay 200ms", "web", "default"),
+            fault(1, FaultType::Kill { count: 1 }, "web", "default"),
+            fault(2, FaultType::Pause, "web", "default"),
+            fault(3, FaultType::Kill { count: 1 }, "api", "default"),
+            fault(4, FaultType::Kill { count: 1 }, "web", "team-a"),
+            fault(
+                5,
+                FaultType::Delay {
+                    delay_ns: 200_000_000,
+                    jitter_ns: 0,
+                    source_app: None,
+                },
+                "web",
+                "default",
+            ),
         ];
         let kills = settling_kills(&request(FaultType::Kill { count: 1 }), &faults);
         assert_eq!(kills.len(), 1, "{kills:?}");
@@ -622,6 +634,7 @@ mod tests {
             task_index: None,
             id: 1,
             fault_type: "pause".to_string(),
+            kind: FaultType::Pause,
             target_service: service.to_string(),
             namespace: Some("default".to_string()),
             target_instance: None,
@@ -657,6 +670,7 @@ mod tests {
             task_index: None,
             id: 1,
             fault_type: "pause".to_string(),
+            kind: FaultType::Pause,
             target_service: "web".to_string(),
             namespace: Some(namespace.to_string()),
             target_instance: None,
@@ -739,5 +753,81 @@ mod tests {
             scope_workload_fault(&mut targeted, spread(), Vec::new()),
             Err(RoutingError::TaskIndexOnApp { .. })
         ));
+    }
+
+    /// A fault as another node's list carries it: built from its rule, so
+    /// its type travels as data, then given display text a person might
+    /// have reworded.
+    fn listed_as(fault_type: FaultType, text: &str) -> FaultSummary {
+        let mut rule = crate::smoker::types::FaultRule::new(
+            crate::smoker::types::FaultId(1),
+            fault_type,
+            "web".to_string(),
+            Duration::from_secs(10),
+            "ops".to_string(),
+        );
+        rule.namespace = Some("default".to_string());
+        let mut fault = FaultSummary::from(&rule);
+        fault.node = Some("node-2".to_string());
+        fault.fault_type = text.to_string();
+        fault
+    }
+
+    /// The rail reads the fault's type as data, not its words: rewording a
+    /// fault's display text neither hides a kill or a pause from it nor
+    /// makes it count a fault that leaves replicas serving (#2353).
+    #[test]
+    fn rewording_the_display_text_does_not_change_the_rail() {
+        let faults = [
+            listed_as(FaultType::Kill { count: 1 }, "SIGKILL x1 (settling)"),
+            listed_as(FaultType::Pause, "frozen"),
+            listed_as(FaultType::DnsNxdomain, "pause"),
+            listed_as(FaultType::Resume, "kill 5"),
+            listed_as(
+                FaultType::NodeKill {
+                    kill_containers: false,
+                },
+                "kill (all)",
+            ),
+        ];
+        let evidence = replica_evidence(&request(FaultType::Kill { count: 1 }), &spread(), &faults);
+        assert_eq!(evidence.faulted_replicas, 2, "{evidence:?}");
+
+        let kills = settling_kills(&request(FaultType::Kill { count: 1 }), &faults);
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert_eq!(kills[0].replicas, Some(1));
+    }
+
+    /// The console's double tap (#2151), with the first kill held on
+    /// another node and its display text reworded: a two-replica app, one
+    /// replica killed a moment ago on node-2, both still reading `running`.
+    /// The second kill is refused on node-2's listed evidence alone.
+    #[test]
+    fn the_rail_refuses_a_second_quick_kill_from_evidence_on_another_node() {
+        let two_replicas = vec![
+            instance("node-1", "default/web-0"),
+            instance("node-2", "default/web-1"),
+        ];
+        let kill = request(FaultType::Kill { count: 1 });
+        let allowed = |faults: &[FaultSummary]| {
+            let evidence = replica_evidence(&kill, &two_replicas, faults);
+            let context = crate::smoker::types::SafetyContext {
+                workload: WorkloadKind::App,
+                council_size: 0,
+                council_nodes_with_active_faults: 0,
+                leader_node_id: String::new(),
+                total_nodes: 0,
+                nodes_with_active_faults: 0,
+                target_service_replicas: evidence.replicas,
+                target_service_faulted_replicas: evidence.faulted_replicas,
+                settling_kills: settling_kills(&kill, faults),
+            };
+            crate::smoker::safety::evaluate_safety(&kill, &context).approved
+        };
+        assert!(allowed(&[]));
+
+        let mut first = listed_as(FaultType::Kill { count: 1 }, "terminated one replica");
+        first.target_instance = Some("default/web-1".to_string());
+        assert!(!allowed(&[first]));
     }
 }

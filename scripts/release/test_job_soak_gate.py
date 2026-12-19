@@ -849,19 +849,13 @@ class HostForward(unittest.TestCase):
         return server.server_address[1]
 
     def closed_port(self, count=1):
-        """The first of `count` consecutive ports nothing listens on."""
-        import socket
-        while True:
-            with socket.socket() as first:
-                first.bind(("127.0.0.1",0)); port=first.getsockname()[1]
-                try:
-                    others=[socket.socket() for _ in range(count-1)]
-                    for offset,other in enumerate(others,1): other.bind(("127.0.0.1",port+offset))
-                except OSError:
-                    continue
-                finally:
-                    for other in others: other.close()
-                return port
+        """The first of `count` consecutive ports nothing listens on: port 1
+        up, as the Rust tests' refused_address() (#1844). A port probed with
+        bind(0) and released can be another process's listener by the time
+        the checker connects (#3030); port 1 and 2 sit below every ephemeral
+        range and nothing on a test host serves tcpmux or compressnet."""
+        assert count <= 2, count
+        return 1
 
     def fake_limactl(self, code="200", exit_code=0):
         """`limactl shell VM sudo curl …` answering from inside the guest."""

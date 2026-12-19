@@ -76,6 +76,10 @@ struct CommittedPointer {
     state: std::sync::Mutex<CommittedState>,
     /// A delayed flush is already waiting.
     flush_scheduled: std::sync::atomic::AtomicBool,
+    /// Test hook: how long, in milliseconds, a pointer write of its own
+    /// takes before it commits, as on a slow eMMC (#3017).
+    #[cfg(test)]
+    write_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl CommittedPointer {
@@ -116,6 +120,11 @@ impl CommittedPointer {
             t.insert(COMMITTED_KEY, bytes.as_slice())
                 .map_err(write_err)?;
         }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.write_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ));
         wtx.commit().map_err(write_err)?;
         self.written(generation);
         Ok(true)
@@ -320,6 +329,8 @@ impl DurableLogStore {
                 db: Arc::clone(&db),
                 state: std::sync::Mutex::default(),
                 flush_scheduled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                write_delay_ms: std::sync::atomic::AtomicU64::new(0),
             }),
             closed: Arc::default(),
             db,
@@ -546,6 +557,16 @@ impl DurableLogStore {
             pointer: Arc::downgrade(&self.committed),
             closed: Arc::clone(&self.closed),
         }
+    }
+
+    /// Test hook: make every pointer write of its own (the delayed flush, a
+    /// clean stop's flush and the one in `Drop`) take `delay` (#3017).
+    #[cfg(test)]
+    pub(crate) fn slow_pointer_writes(&self, delay: std::time::Duration) {
+        self.committed.write_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// Test hook: count a durable commit.
