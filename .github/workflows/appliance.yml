@@ -567,6 +567,12 @@ jobs:
               sleep 5
             done
           fi
+          # Every boot says when its wired link came up (#2583), and a boot
+          # with no link says what the kernel sees of the NIC.
+          linked="reliaburger-link-check: link up on "
+          if [ "$result" = pass ] && ! grep -q "$linked" "$log" 2>/dev/null; then
+            result="pass, but no line from the link check"
+          fi
           kill "$qemu" 2>/dev/null || true
           echo "--- serial console ---"
           cat "$log" || true
@@ -577,7 +583,7 @@ jobs:
             result="$result, with ordering cycles"
           fi
           echo "### Boot test: $result after ${elapsed} s" >> "$GITHUB_STEP_SUMMARY"
-          grep "reliaburger:" "$log" >> "$GITHUB_STEP_SUMMARY" || true
+          grep -e "reliaburger:" -e "reliaburger-link-check:" "$log" >> "$GITHUB_STEP_SUMMARY" || true
           [ "$result" = pass ]
 
       - name: Netboot install test (x86-64, KVM)

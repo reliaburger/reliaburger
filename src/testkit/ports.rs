@@ -10,7 +10,8 @@
 //!
 //! Ports here come from [`TEST_PORTS`], below every ephemeral range, so the
 //! kernel never hands them to `bind(0)` or `connect()`. A file lease per port,
-//! `$TMPDIR/reliaburger-test-ports-$EUID/<port>`, keeps two tests (in any
+//! `$TMPDIR/reliaburger-test-ports-$EUID/<port>` (`$RELIABURGER_SHARED_TMPDIR`
+//! when a run's `$TMPDIR` is its own), keeps two tests (in any
 //! process, Rust or the Python scripts' helper) from taking the same one.
 //!
 //! The functions return errors instead of panicking because this module
@@ -139,7 +140,23 @@ impl PortBlockReservation {
 /// The lease files' directory, one per user so two users on a host can't
 /// lock each other out.
 fn lease_directory() -> PathBuf {
-    std::env::temp_dir().join(format!("reliaburger-test-ports-{}", nix::unistd::geteuid()))
+    lease_directory_in(
+        std::env::var_os("RELIABURGER_SHARED_TMPDIR"),
+        std::env::temp_dir(),
+    )
+}
+
+/// The lease directory under `shared`, the temporary directory every run
+/// shares, or `temp` without one. `make test` gives each run a private
+/// `$TMPDIR` (`scripts/ci/tmp_leaks.py`, #3039) and names the caller's in
+/// `RELIABURGER_SHARED_TMPDIR`: leases under the private one would let two
+/// runs take the same port.
+fn lease_directory_in(shared: Option<std::ffi::OsString>, temp: PathBuf) -> PathBuf {
+    shared
+        .filter(|directory| !directory.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(temp)
+        .join(format!("reliaburger-test-ports-{}", nix::unistd::geteuid()))
 }
 
 /// Lease a random free block of `count` ports from [`TEST_PORTS`] until the
@@ -180,6 +197,23 @@ pub fn reserve_port_block(count: u16) -> io::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leases_live_in_the_shared_temporary_directory_when_there_is_one() {
+        let user = format!("reliaburger-test-ports-{}", nix::unistd::geteuid());
+        assert_eq!(
+            lease_directory_in(Some("/shared".into()), "/private".into()),
+            PathBuf::from("/shared").join(&user)
+        );
+        assert_eq!(
+            lease_directory_in(None, "/private".into()),
+            PathBuf::from("/private").join(&user)
+        );
+        assert_eq!(
+            lease_directory_in(Some("".into()), "/private".into()),
+            PathBuf::from("/private").join(&user)
+        );
+    }
 
     #[test]
     fn a_leased_port_is_in_the_test_range() {

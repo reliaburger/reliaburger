@@ -24,6 +24,8 @@ mod cluster_support;
 use cluster_support::{MembershipSource, WiredNode, WiredNodeOptions, local, start_wired_node};
 #[path = "support/bun_process.rs"]
 mod bun_process;
+#[path = "support/process_scratch.rs"]
+mod process_scratch;
 use bun_process::{PortBlockReservation, reserve_port_block_lease};
 
 /// Ports per node: gossip, +1 Raft, +2 reporting, +3 API.
@@ -209,6 +211,17 @@ impl Default for NodeSetup {
     }
 }
 
+/// Where this test process keeps its wired nodes' data: one directory per
+/// node, named after it, removed when the process exits (#3039).
+///
+/// Nodes used to keep their data in `$TMPDIR/rb-placement-<name>-<port>`,
+/// which nothing removed. A restart test stops a node and starts it again
+/// on the same directory, so the directory has to outlive the node, and
+/// nextest's process per test makes the process's exit the test's end.
+fn data_root() -> &'static std::path::Path {
+    process_scratch::process_root()
+}
+
 async fn start_node_with(
     name: &str,
     gossip_port: u16,
@@ -229,8 +242,7 @@ async fn start_node_with(
         gossip_port,
         seeds,
         shutdown: shutdown.clone(),
-        data_dir_prefix: "rb-placement",
-        data_root: None,
+        data_root: data_root().to_path_buf(),
         stale_report_timeout_secs,
         stale_node_grace,
         metrics_rollup: Some(Duration::from_millis(500)),
@@ -1299,9 +1311,9 @@ async fn a_stopped_volume_app_starts_again_on_the_node_that_holds_its_volume() {
 }
 
 /// The managed-volume directory of `app` on the wired node `name`.
-fn volume_root(name: &str, gossip_port: u16, app: &str) -> std::path::PathBuf {
-    std::env::temp_dir()
-        .join(format!("rb-placement-{name}-{gossip_port}"))
+fn volume_root(name: &str, app: &str) -> std::path::PathBuf {
+    data_root()
+        .join(name)
         .join("volumes")
         .join("default")
         .join(app)
@@ -1362,7 +1374,7 @@ async fn restarting_bun_on_a_volume_apps_node_never_moves_the_app() {
     assert_eq!(home.len(), 1, "db runs once: {home:?}");
     let home_index = ports.iter().position(|(n, _)| *n == home[0]).unwrap();
     let (home_name, home_port) = ports[home_index];
-    let volume = volume_root(home_name, home_port, "db").join("data");
+    let volume = volume_root(home_name, "db").join("data");
     // `apply_until_live` counts a pending instance, which is listed before
     // the off-loop provisioning has created its volume; on a loaded host
     // that can take more than a turn (#2024).
@@ -1437,10 +1449,10 @@ async fn restarting_bun_on_a_volume_apps_node_never_moves_the_app() {
         b"written before the restart",
         "db's data is still in its volume"
     );
-    for (index, (name, port)) in ports.iter().enumerate() {
+    for (index, (name, _)) in ports.iter().enumerate() {
         if index != home_index {
             assert!(
-                !volume_root(name, *port, "db").exists(),
+                !volume_root(name, "db").exists(),
                 "{name} provisioned a second, empty volume for db"
             );
         }
@@ -5065,14 +5077,10 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
         .apply_with_lease(&config, &lease.lease_id)
         .await
         .unwrap();
-    let roots: Vec<_> = [
-        ("storage1", base),
-        ("storage2", base + 4),
-        ("storage3", base + 8),
-    ]
-    .into_iter()
-    .map(|(name, port)| std::env::temp_dir().join(format!("rb-placement-{name}-{port}/volumes")))
-    .collect();
+    let roots: Vec<_> = ["storage1", "storage2", "storage3"]
+        .into_iter()
+        .map(|name| data_root().join(name).join("volumes"))
+        .collect();
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let rows = leader.client.cluster_status().await.unwrap();

@@ -96,7 +96,8 @@ impl FakeCa {
             .subject_alt_names
             .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
         let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let config = crate::tls_provider::server_config_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.der().clone()],

@@ -151,6 +151,11 @@ def job_results(selection, needs):
                   f'selected owner job did not complete successfully: {name}')
 
 
+# The leftover-process wrapper around an owner's nextest line (#3017).
+RUN_TMPDIR = '$(RUN_TMPDIR) '
+LEFTOVER_ON_FAILURE = ' || { $(LEFTOVER_CHECK); exit 1; }'
+
+
 def recipe(text, target):
     """Read one literal existing Make recipe without evaluating shell or Make."""
     lines = text.splitlines()
@@ -179,6 +184,23 @@ def make_selection(root, target, *, archived=False, partition=None):
     c.require(len(nextest) == 1, 'owner must invoke NEXTEST exactly once')
     prefix, suffix = nextest[0].split('$(NEXTEST)', 1)
     c.require('$(NEXTEST)' not in suffix, 'multiple nextest invocations')
+    # The owner runs nextest with a TMPDIR of its own and, if it fails, checks
+    # for processes the run left behind before failing (#3017). Neither
+    # changes the selection; only the two together are the known shape.
+    wrapped = (prefix.startswith(RUN_TMPDIR), suffix.endswith(LEFTOVER_ON_FAILURE))
+    c.require(wrapped[0] == wrapped[1], 'partial leftover-process wrapper requires review')
+    if all(wrapped):
+        prefix = prefix.removeprefix(RUN_TMPDIR)
+        suffix = suffix.removesuffix(LEFTOVER_ON_FAILURE)
+
+    # `$(TMP_GUARD)` (scripts/ci/tmp_leaks.py) runs the whole command with a
+    # private $TMPDIR and fails on leftovers (#3039). It changes no test
+    # selection or environment the plan audits, so it's approved only as
+    # the line's first word, once, and dropped like the image mirror.
+    if '$(TMP_GUARD)' in prefix + suffix:
+        c.require(prefix.startswith('$(TMP_GUARD) ') and (prefix + suffix).count('$(TMP_GUARD)') == 1,
+                  'the temporary directory guard must wrap the whole command once')
+        prefix = prefix[len('$(TMP_GUARD) '):]
     mirror = '$(WITH_TEST_IMAGES)' in prefix
     c.require(prefix.count('$(WITH_TEST_IMAGES)') <= 1, 'duplicate image mirror')
     # The job extracts its archive with `--target-dir-remap target`, so in CI

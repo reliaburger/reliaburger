@@ -1,0 +1,19 @@
+# The controllers soak feature (the soak coverage plan's chunk O, #2646):
+# your own controller, as the manual's "Writing a controller" describes one.
+#
+# soak-controller is a host `script` app running scripts/release/
+# soak_controller.py, which sustained/features/controller.sh installs on
+# every node with what it needs (a deployer token scoped to soak-ctl and
+# named soak-controller, the cluster CA, the node's name). It keeps the app
+# soak-owned, which it applies with `owner = "soak-controller"`, at the
+# replica count the harness writes each cycle. soak_features/controller.py
+# checks that it does, within two minutes outside fault windows, and that
+# its event stream comes back after every leader kill.
+[namespace.soak-ctl]
+
+[app.soak-controller]
+namespace = "soak-ctl"
+script = "exec /usr/bin/python3 -u /var/lib/reliaburger/soak-controller/soak_controller.py"
+replicas = 1
+# No memory or CPU: a host process has no cgroup limits, and Bun refuses a
+# host app that declares them. The soak's memory-limit policy only warns.
