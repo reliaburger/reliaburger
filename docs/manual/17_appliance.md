@@ -1312,6 +1312,35 @@ next/lab-signing-key.pub.pem` works too, but the leader picks the node, and the 
 pauses once it falls back. Either way, it's a test: don't roll it
 across a cluster you care about.
 
+## When a node's network link doesn't come up
+
+Every boot writes down when its wired link came up, on the console and in
+the journal:
+
+```
+reliaburger-link-check: link up on enp1s0 (r8169), 34 s after the kernel started
+```
+
+If no wired port has a link a minute after the network service started, the
+node logs what the kernel sees of each port (its driver, carrier, speed,
+power state and the driver's kernel lines), then tries to bring one up: it
+takes each port down and up, then unbinds and binds its driver again, and
+says which of the two brought the link back, or that neither did. It's done
+in under two minutes, and it only acts when no wired port has a link, so a
+machine with a cable in one of two ports is left alone. If the link still
+doesn't come up, power the machine off and on again: on a Wyse 3040 that
+has fixed it, where replugging the cable didn't (#2245).
+
+To see what happened on the boot before, on a lab image over SSH:
+
+```sh
+journalctl -b -1 -u reliaburger-link-check
+```
+
+A node that showed `after binding its driver again` or `still no link` is
+worth an issue with that output: we haven't caught the Wyse failure that
+led to this since (#2583).
+
 ## What's missing
 
 - **A CI build can only update to its own next version.** Each run's images

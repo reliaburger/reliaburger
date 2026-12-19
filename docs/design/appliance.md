@@ -92,6 +92,29 @@ Bridges and WireGuard links aren't `Type=ether`, so no file matches them.
 `image/tests/test_networkd.py` holds every `.network` file in `image/` to
 this; on a booted node, `networkctl list` shows the veths `unmanaged`.
 
+`reliaburger-link-check` (#2583) logs, on every boot, when a wired NIC got
+its link: `reliaburger-link-check: link up on enp1s0 (r8169), 34 s after
+the kernel started`. A wired NIC is one with a device behind it, of type
+Ethernet and not wireless, so bridges, veths and Wi-Fi don't count. If none
+has a link 60 s after systemd-networkd started, it logs what the kernel
+sees of each (driver, PCI address, operstate, carrier, speed, PCI power
+state, PHY driver, `ip -d -s link`, the driver's and `AER:` kernel lines),
+then tries two things and says which one brought the link back: `ip link
+set down` and `up` on each (15 s), which restarts autonegotiation as a
+replug does, then an unbind and bind of each NIC's driver (30 s), which
+resets the chip and its PHY as a cold boot's probe does. If neither works it
+logs the state again and says a power cycle is the remedy. It runs only
+when no wired NIC has a link, so a machine with one cable in two ports is
+left alone, and a node it acts on is offline anyway. It's done under 110 s
+after networkd started, so on a node whose networkd starts in the first
+minute it ends inside the boot deadline's 180 s, and a counted boot whose
+link a rebind brought back can still pass its check. It's `Type=exec`, holds nothing up and never fails the boot. It
+exists because wyse-1 came back from a warm reboot on 23 November with no
+link (#2245): a replug didn't fix it, a power cycle did, and nothing
+recorded the NIC's state. In QEMU (an e1000e with its link set off through
+the monitor) the rebind works on the Ubuntu 26.04 kernel: the interface
+comes back under the same name and networkd configures it again.
+
 ## 2. `relish netboot`
 
 ### 2.1 What it serves
