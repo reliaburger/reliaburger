@@ -1238,6 +1238,7 @@ async fn leased_token_cleanup_survives_leader_failure_without_revoking_operator_
         .unwrap();
     let council = nodes[old_leader].0.council.as_ref().unwrap();
     let operator = ApiToken {
+        fault_grant: None,
         name: "operator".into(),
         token_hash: vec![1; 32],
         role: ApiRole::Admin,
@@ -1266,6 +1267,7 @@ async fn leased_token_cleanup_survives_leader_failure_without_revoking_operator_
         .await
         .unwrap();
     let token = ApiToken {
+        fault_grant: None,
         name: "rbtest-leader-scope".into(),
         token_hash: vec![3; 32],
         role: ApiRole::Deployer,

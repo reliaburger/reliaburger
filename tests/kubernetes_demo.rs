@@ -416,6 +416,7 @@ allowed_operations = ["inject_workload_faults"]
     .await;
     let client = demo.client();
     let fault = |fault_type| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type,

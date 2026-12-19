@@ -493,6 +493,7 @@ mod tests {
         let task_guard = guard.clone();
         let injection = tokio::spawn(async move {
             let request = FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: crate::smoker::types::FaultType::CouncilPartition {
@@ -571,6 +572,7 @@ mod tests {
             .complete_injection(
                 &operation,
                 &FaultSummary {
+                    author: None,
                     task_index: None,
                     id: 7,
                     fault_type: "node-kill".into(),
@@ -645,6 +647,7 @@ mod tests {
                 .complete_injection(
                     &operation,
                     &FaultSummary {
+                        author: None,
                         task_index: None,
                         id,
                         fault_type: "node-kill".to_string(),

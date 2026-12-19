@@ -1214,6 +1214,7 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
             replica_evidence: None,
             injection: None,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::Drop { probability: 100 },
@@ -1435,6 +1436,7 @@ async fn partition_answers_only_once_every_source_instance_is_covered() {
             replica_evidence: None,
             injection: None,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::Partition {
@@ -1576,6 +1578,7 @@ async fn partition_from_an_array_attempt_blocks_its_cgroup() {
             replica_evidence: None,
             injection: None,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::Partition {

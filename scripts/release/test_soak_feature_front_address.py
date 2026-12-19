@@ -523,8 +523,13 @@ class StagedStep(unittest.TestCase):
                                {"name": "rb-a-2", "address": "192.168.104.3"}]}))
             (home / "tools" / "lima" / "bin").mkdir(parents=True)
             limactl = home / "tools" / "lima" / "bin" / "limactl"
+            # Like the real one, `limactl shell` reads its stdin (ssh
+            # forwards it to the guest), so a caller in a `while read` loop
+            # loses the rest of the loop's input unless it gives the guest
+            # none (#3022).
             limactl.write_text(f"""#!/bin/sh
 echo "limactl $*" >> {root}/calls
+cat > /dev/null
 {'' if guests_answer else 'exit 255'}
 case "$*" in
     *"shell --workdir / rb-a-1 "*"ip -o -4 addr show"*) echo "2: lima0    inet 192.168.104.1/24 brd x" ;;
@@ -571,6 +576,14 @@ write_record
             toml_path = root / "front-address.toml"
             toml = toml_path.read_text() if toml_path.exists() else None
             return (root / "record.md").read_text(), calls, toml
+
+    def test_every_vm_is_asked_for_its_address_although_limactl_reads_stdin(self):
+        # In the 0.4.0 gate the first guest call swallowed the node list, so
+        # the step saw one VM and never declared an address (#3022).
+        _, calls, toml = self.run_step()
+        self.assertIsNotNone(toml)
+        asked = [line for line in calls.splitlines() if "ip -o -4 addr show" in line]
+        self.assertEqual(len(asked), 2, calls)
 
     def test_a_guest_that_hangs_is_cut_off(self):
         step = STAGED_STEP.read_text()
