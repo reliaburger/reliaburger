@@ -1639,3 +1639,33 @@ async fn a_cancelled_restart_whose_kill_fails_leaves_the_sidecar_bound() {
         "a sidecar whose kill wasn't confirmed was taken for exited"
     );
 }
+
+/// #3089: a cancelled restart's kill that the runtime answers `NotFound`
+/// found nothing to kill (nothing of the launch was left), so the sidecar
+/// is exited, not left bound as one that may still run.
+#[tokio::test]
+async fn a_cancelled_restart_whose_kill_finds_nothing_takes_the_sidecar_for_exited() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    grill.set_state(&proxy, ContainerState::Stopped);
+    agent.check_apps().await;
+    grill.set_call_delay(
+        crate::grill::mock::MockCall::Create,
+        Some(std::time::Duration::from_millis(500)),
+    );
+    agent.relaunch_due_sidecars();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(agent.sidecars.relaunching(&web));
+
+    // Its instance stops meanwhile, and the runtime knows nothing to kill.
+    agent.sidecars.cancel_relaunches(&web);
+    grill.set_kill_not_found(true);
+    agent.relaunch_due_sidecars_to_completion().await;
+
+    assert!(
+        !agent.sidecars.running_beside(&web).contains(&proxy),
+        "a sidecar the runtime doesn't know was kept as possibly running"
+    );
+}

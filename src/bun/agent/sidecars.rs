@@ -393,7 +393,8 @@ async fn relaunch<G: Grill>(
     if cancelled.is_cancelled() {
         // Whatever it started belongs to an instance that's going away.
         // Until its exit is confirmed it may run, and keeps its policy.
-        if let Err(error) = kill_runtime_instance(&grill, &launch.id, confirmation_timeout).await {
+        // `NotFound` is a launch that left nothing to kill (#3089).
+        if let Err(error) = kill_unless_forgotten(&grill, &launch.id, confirmation_timeout).await {
             return Err(RelaunchFailure::KillUnconfirmed(format!(
                 "its instance stopped first, and the kill of the restarted sidecar wasn't \
                  confirmed: {error}"

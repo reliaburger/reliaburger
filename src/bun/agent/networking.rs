@@ -683,7 +683,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 })?;
         let (namespace, app_name) = (instance.namespace.clone(), instance.app_name.clone());
         // The instance's own launch decides, not the app's current spec,
-        // which a rollout may have changed (#1315 review).
+        // which a rollout may have changed (#1315 review). Only an instance
+        // adopted from a record that names no spec has no launch spec, and
+        // then its owner's allowlist decides too (`sidecar_binding`); with
+        // no owner either, the kernel holds nothing for the app itself, and
+        // the sweep fences it by the current spec as it does here (#3089).
         let launched_allowlist = match &instance.launch_spec {
             Some(spec) => spec.egress.as_ref(),
             None => self
@@ -1486,26 +1490,29 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             expected.iter().copied().chain(delegated).collect();
         let plan = egress::plan_egress_sweep(&owned, &kernel_enforced, &kernel_entries);
         if !plan.stale.is_empty() {
-            let candidates = self.egress_cgroup_candidates();
+            // A cgroup of ours that still holds a process keeps its state:
+            // a bookkeeping slip denies more, not less (#1315). Looked at
+            // once each, before the eBPF lock is taken (#3089).
+            // BLOCKING-OK: cgroupfs stats and reads, an in-memory kernel interface
+            let directories = crate::bun::egress_owners::cgroup_directories(
+                self.egress_cgroup_candidates(),
+                egress::cgroup_id_of_path,
+            );
+            let (kept, departed): (Vec<u64>, Vec<u64>) =
+                plan.stale.iter().copied().partition(|cgroup_id| {
+                    crate::bun::egress_owners::populated_cgroup(*cgroup_id, &directories)
+                });
+            for cgroup_id in kept {
+                crate::diag!(
+                    "sesame: sweep keeps egress state for cgroup {cgroup_id}: it still holds a process"
+                );
+            }
             let mut ebpf = handle.lock().await;
-            for cgroup_id in &plan.stale {
-                // A cgroup of ours that still holds a process keeps its
-                // state: a bookkeeping slip denies more, not less (#1315).
-                // BLOCKING-OK: cgroupfs reads, in-memory kernel interface
-                if crate::bun::egress_owners::populated_cgroup(
-                    *cgroup_id,
-                    &candidates,
-                    egress::cgroup_id_of_path,
-                ) {
-                    crate::diag!(
-                        "sesame: sweep keeps egress state for cgroup {cgroup_id}: it still holds a process"
-                    );
-                    continue;
-                }
+            for cgroup_id in departed {
                 crate::diag!(
                     "sesame: sweep deleting kernel egress state for departed cgroup {cgroup_id}"
                 );
-                if let Err(e) = egress::delete_cgroup_egress_state(&mut ebpf.bpf, *cgroup_id) {
+                if let Err(e) = egress::delete_cgroup_egress_state(&mut ebpf.bpf, cgroup_id) {
                     crate::diag!("sesame: sweep scrub failed for cgroup {cgroup_id}: {e}");
                 }
             }

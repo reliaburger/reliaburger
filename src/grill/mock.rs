@@ -84,6 +84,7 @@ pub struct MockGrill {
     ignore_stop: Arc<Mutex<bool>>,
     ignore_kill: Arc<AtomicBool>,
     fail_kill: Arc<AtomicBool>,
+    kill_not_found: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
     inventory_delay: Arc<Mutex<Option<std::time::Duration>>>,
     /// One launch inventory answer read before a concurrent change.
@@ -204,6 +205,7 @@ impl Default for MockGrill {
             held_networks: Arc::default(),
             ignore_kill: Arc::default(),
             fail_kill: Arc::default(),
+            kill_not_found: Arc::default(),
             fail_stop: Arc::default(),
             inventory_delay: Arc::default(),
             stale_inventory: Arc::default(),
@@ -302,6 +304,12 @@ impl MockGrill {
     /// Make force-kill requests fail without changing runtime state.
     pub fn set_fail_kill(&self, value: bool) {
         self.fail_kill.store(value, Ordering::SeqCst);
+    }
+
+    /// Answer force-kill requests `NotFound`, as a runtime that never
+    /// created the instance does.
+    pub fn set_kill_not_found(&self, value: bool) {
+        self.kill_not_found.store(value, Ordering::SeqCst);
     }
 
     /// Make graceful stop requests fail without changing runtime state.
@@ -1051,6 +1059,11 @@ impl super::Grill for MockGrill {
         let delay = *self.kill_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
+        }
+        if self.kill_not_found.load(Ordering::SeqCst) {
+            return Err(GrillError::NotFound {
+                instance: instance.clone(),
+            });
         }
         if self.fail_kill.load(Ordering::SeqCst) {
             return Err(GrillError::StartFailed {

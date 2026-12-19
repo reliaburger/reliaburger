@@ -2709,6 +2709,45 @@ nor the sweep deletes a cgroup's egress state while `populated_cgroup` finds
 its directory still holding a process: a future slip in the bookkeeping
 then denies more, rather than letting a live sidecar go anywhere.
 
+The third review (#3089) tightened that backstop in four ways. It read
+`cgroup.procs`, which lists only the cgroup's own processes, so a process in
+a child cgroup didn't count; `cgroup.events` has a `populated` line that
+covers every cgroup below, for the same one read. It kept the allowlist but
+not the namespace identity: a dropped cgroup still holding a process lost
+its namespace entry, and the connect hook lets a source with no known
+namespace through. It rewrote the egress checkpoint on every sync while
+such a cgroup stayed populated, because the extended record always differed
+from the one it was computed from. And it stat'ed every candidate directory
+once per stale cgroup, inside the eBPF lock. The fix pulls the decision out
+into a pure function:
+
+```rust
+pub(super) fn plan_sidecar_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+    mut populated: impl FnMut(u64) -> bool,
+) -> SidecarRecordPlan {
+```
+
+It returns the new record, whether it `changed`, the `held` cgroups (recorded,
+not live by the bookkeeping, but still holding a process) and the `departed`
+ones. Held cgroups are bound under their app's namespace like live ones, so
+their entries stay published and the record stays as it was: no checkpoint.
+The `populated` argument is a closure, `FnMut` because it fills a cache: the
+sync builds the map from cgroup id to directory, `cgroup_directories`, the
+first time a leftover needs looking at and never again that sync. The sweep
+builds it once too, and decides what to keep before it takes the eBPF lock.
+In the tests the closure is a plain `|cgroup| cgroup == 7`, and one test
+passes a closure that panics, to prove live cgroups are never looked at.
+
+The same review caught the unconfirmed-kill fix overreaching. A cancelled
+restart whose launch failed before it created anything kills an identity the
+runtime has never heard of, and runc answers `NotFound`. That's not an
+unconfirmed kill, it's proof there's nothing to kill, so the cancel path now
+calls `kill_unless_forgotten`, which takes `NotFound` as done, and the
+sidecar counts as exited.
+
 Two smaller fixes came with it. `prepare_sidecar_network` binds nothing
 where the runtime doesn't start the sidecar in the cgroup its spec names,
 such as rootless runc, and refuses the launch if there's an allowlist it
@@ -2780,7 +2819,7 @@ unmounted, the decrypted spec goes. The network waits while a sidecar
 still runs in it:
 
 ```rust
-if !self.rootless && self.sidecars_still_running(id).await? {
+if !self.rootless && self.hold_network_for_sidecars(id).await? {
     return Ok(());
 }
 ```
@@ -2792,7 +2831,16 @@ launcher killed uncleanly can leave state behind, so an entry counts only if
 its `state.json` names a live process with the start time runc recorded.
 Even a live one holds the network for at most `SIDECAR_NETWORK_HOLD_LIMIT`,
 two hours and ten minutes, longer than any sidecar's pre-stop and grace: a
-sidecar that outlives that is an orphan nobody will stop. Returning early leaves the instance's
+sidecar that outlives that is an orphan nobody will stop. The first version
+started that clock once per instance, which the third review of the pull
+request caught: sidecars stop in turn, so two with an hour's pre-stop and an
+hour's grace each would have had the second lose its interface halfway
+through its stop. `network_hold` is a pure function of the last hold, how
+many sidecars run now and the time, and it starts the clock again whenever
+the count has dropped since the last look, so each sidecar gets the whole
+limit from when the one before it exited. The clocks live in memory, so a
+Bun restart starts them again; startup recovery then retires the sidecars
+anyway, so nothing waits on a clock that restarted. Returning early leaves the instance's
 intent sealed and retiring, the same state a network reference still held
 by discovery leaves it in, and the next state read, kill or release
 finishes the job.

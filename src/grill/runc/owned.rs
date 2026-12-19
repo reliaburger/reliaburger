@@ -759,42 +759,45 @@ impl RuncGrill {
     }
 
     /// Whether `id`'s network stays for a sidecar still running in it
-    /// (#1315), recording since when in `held_networks`. Held for at most
-    /// [`SIDECAR_NETWORK_HOLD_LIMIT`]: a sidecar that outlives every stop
-    /// it could have been given is an orphan nobody will stop, and its
-    /// app's address mustn't stay reserved for it for ever.
+    /// (#1315), keeping its clock in `held_networks` ([`network_hold`]).
+    /// A sidecar that outlives every stop it could have been given is an
+    /// orphan nobody will stop, and its app's address mustn't stay reserved
+    /// for it for ever.
     async fn hold_network_for_sidecars(&self, id: &InstanceId) -> io::Result<bool> {
-        if !self.sidecars_still_running(id).await? {
-            self.held_networks.lock().await.remove(id);
-            return Ok(false);
-        }
+        let running = self.sidecars_still_running(id).await?;
         let mut held = self.held_networks.lock().await;
-        let since = *held
-            .entry(id.clone())
-            .or_insert_with(tokio::time::Instant::now);
-        if since.elapsed() < SIDECAR_NETWORK_HOLD_LIMIT {
-            return Ok(true);
+        let previous = held.remove(id);
+        match network_hold(previous, running, tokio::time::Instant::now()) {
+            Some(hold) => {
+                held.insert(id.clone(), hold);
+                Ok(true)
+            }
+            None => {
+                if running > 0 {
+                    crate::diag!(
+                        "runc: {id}: a sidecar still runs after {} min of its stop; releasing \
+                         its network anyway",
+                        SIDECAR_NETWORK_HOLD_LIMIT.as_secs() / 60
+                    );
+                }
+                Ok(false)
+            }
         }
-        held.remove(id);
-        crate::diag!(
-            "runc: {id}: a sidecar still runs after {} min; releasing its network anyway",
-            SIDECAR_NETWORK_HOLD_LIMIT.as_secs() / 60
-        );
-        Ok(false)
     }
 
     /// Whether a sidecar of `id` still runs in its network namespace: runc
     /// holds state for one whose init process is alive (#1315). `runc run`
     /// deletes a container's state when its process exits; a launcher that
     /// died uncleanly can leave state naming a process that's gone, which
-    /// holds nothing.
-    async fn sidecars_still_running(&self, id: &InstanceId) -> io::Result<bool> {
+    /// holds nothing. Returns how many run.
+    async fn sidecars_still_running(&self, id: &InstanceId) -> io::Result<usize> {
         let prefix = crate::grill::oci::sidecar_instance_id(id, "").0;
         let mut entries = match tokio::fs::read_dir(&self.state_dir).await {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
+        let mut running = 0;
         while let Some(entry) = entries.next_entry().await? {
             if !entry
                 .file_name()
@@ -816,10 +819,10 @@ impl RuncGrill {
             .await
             .map_err(io::Error::other)?;
             if live {
-                return Ok(true);
+                running += 1;
             }
         }
-        Ok(false)
+        Ok(running)
     }
 
     /// Retire all admitted runtime work before releasing kernel resources.
@@ -1686,10 +1689,41 @@ fn container_processes(init: u32, launcher: u32) -> Vec<u32> {
     if own { members } else { vec![init] }
 }
 
-/// The longest a sidecar can hold its app's network after the app has
-/// exited (#1315): longer than any sidecar's own stop, a pre-stop command
-/// and a grace of at most an hour each, with time to spare.
+/// The longest one sidecar can hold its app's network (#1315): longer than
+/// any sidecar's own stop, a pre-stop command and a grace of at most an
+/// hour each, with time to spare. Sidecars stop in turn, so each gets this
+/// from when the one before it exited ([`network_hold`]).
 const SIDECAR_NETWORK_HOLD_LIMIT: Duration = Duration::from_secs(2 * 60 * 60 + 10 * 60);
+
+/// A network held for sidecars still running in it: since when the clock
+/// runs, and how many ran then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NetworkHold {
+    since: tokio::time::Instant,
+    running: usize,
+}
+
+/// The hold after a look at `now` found `running` sidecars, `None` to
+/// release the network: none runs, or the one stopping now has held it
+/// for [`SIDECAR_NETWORK_HOLD_LIMIT`]. Sidecars stop in turn, so the clock
+/// starts again whenever one has exited since the last look: a second
+/// sidecar with long stop hooks gets its own limit, not what the first
+/// left of it (#3089).
+fn network_hold(
+    previous: Option<NetworkHold>,
+    running: usize,
+    now: tokio::time::Instant,
+) -> Option<NetworkHold> {
+    if running == 0 {
+        return None;
+    }
+    let since = match previous {
+        Some(previous) if running >= previous.running => previous.since,
+        _ => now,
+    };
+    (now.saturating_duration_since(since) < SIDECAR_NETWORK_HOLD_LIMIT)
+        .then_some(NetworkHold { since, running })
+}
 
 /// Whether runc's `state.json` names a process that's still the one runc
 /// started: its `init_process_pid` is alive with the `init_process_start`
@@ -1711,6 +1745,23 @@ fn runc_state_names_a_live_process(json: &[u8], start_of: impl Fn(u32) -> Option
 
 #[cfg(test)]
 mod tests {
+    /// #3089: sidecars stop in turn, and each gets the whole limit from
+    /// when the one before it exited; one that never exits loses the
+    /// network once its own limit is up.
+    #[test]
+    fn each_sidecar_in_turn_gets_the_whole_network_hold() {
+        use super::{SIDECAR_NETWORK_HOLD_LIMIT as LIMIT, network_hold};
+        let start = tokio::time::Instant::now();
+        let first = network_hold(None, 2, start).expect("two run");
+        let almost = start + LIMIT - Duration::from_secs(1);
+        let still = network_hold(Some(first), 2, almost).expect("within the limit");
+        // The first has exited: the second's own stop begins.
+        let second = network_hold(Some(still), 1, almost).expect("one runs");
+        assert!(network_hold(Some(second), 1, almost + LIMIT / 2).is_some());
+        assert_eq!(network_hold(Some(second), 1, almost + LIMIT), None);
+        assert_eq!(network_hold(Some(second), 0, almost), None, "none runs");
+    }
+
     /// #1315 (review): stale runc state, whose process died or whose pid
     /// was reused, holds nothing; only the process runc started does.
     #[test]
