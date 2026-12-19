@@ -5921,6 +5921,128 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     shutdown.cancel();
 }
 
+/// `web` at `version`, three replicas with no port, whose exec health check
+/// exits with `check_exit` (#2951). `1` never passes, so the replicas are
+/// given up as never healthy once their three-second startup ends. The
+/// first probe waits `initial_delay` seconds, so a replacement spends a
+/// while starting.
+fn exec_checked_web(version: &str, check_exit: u8) -> String {
+    format!(
+        r#"
+        [app.web]
+        script = "while true; do echo {version} from $$; sleep 0.3; done"
+        replicas = 3
+
+        [app.web.env]
+        VERSION = "{version}"
+
+        [app.web.health]
+        protocol = "exec"
+        command = ["/bin/sh", "-c", "exit {check_exit}"]
+        interval = 1
+        initial_delay = 2
+        startup_timeout = 3
+
+        [app.web.deploy]
+        drain_timeout = "0s"
+    "#
+    )
+}
+
+/// Each `web` instance on `node`: its id and its state word.
+async fn web_states(node: &Node) -> Vec<(String, String)> {
+    node.client
+        .status()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|status| status.app_name == "web")
+        .map(|status| (status.id, status.state))
+        .collect()
+}
+
+/// #2951: a broken first version's replicas never become healthy. The
+/// version that fixes it replaces them in place on every node: each node
+/// stops its never-healthy replicas before it starts the new ones, so it
+/// never needs room for both, and nothing is rolled back or marked failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("ip1", base, vec![], &shutdown).await;
+    let n2 = start_node("ip2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("ip3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let elected = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(elected, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    apply_web(&n1, &exec_checked_web("v1", 1)).await;
+    // Every v1 replica started, and none ever became healthy.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let mut states = Vec::new();
+        for node in nodes {
+            states.extend(web_states(node).await);
+        }
+        if states.len() == 3 && states.iter().all(|(_, state)| state == "failed") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v1's replicas never all failed their startup: {states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    apply_web(&n1, &exec_checked_web("v2", 0)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut ready = 0;
+        for node in nodes {
+            let states = web_states(node).await;
+            // A replacement in place stops the old replica first: a node
+            // never runs a v2 replica beside a v1 one that isn't stopped.
+            let new = states.iter().any(|(id, _)| id.contains("-g"));
+            let old_left: Vec<_> = states
+                .iter()
+                .filter(|(id, state)| !id.contains("-g") && state != "stopped")
+                .collect();
+            assert!(
+                !new || old_left.is_empty(),
+                "{} rolled over its never-healthy replicas: {states:?}",
+                node.name
+            );
+            ready += states
+                .iter()
+                .filter(|(id, state)| id.contains("-g") && state == "ready")
+                .count();
+        }
+        if ready == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v2 never ran three ready replicas"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Nothing was rolled back, so no version is marked failed.
+    let rollouts = web_rollouts(&n1).await.unwrap_or_default();
+    assert!(rollouts.failed.is_none(), "{rollouts:#?}");
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// #692 (D11-B): a version that fails its health check on the first node
 /// is marked `RolloutFailed`. No other node ever gets it, nothing retries
 /// it, every replica keeps serving the old version, and a different spec

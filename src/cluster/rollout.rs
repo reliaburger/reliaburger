@@ -1230,6 +1230,33 @@ mod tests {
     }
 
     #[test]
+    fn a_step_over_a_share_that_is_all_down_spends_no_new_unavailability() {
+        // #2951: node-1's replica never became healthy, so its node will
+        // replace it in place, stop then start. The leader sees only that
+        // the replica is down, and counts it so: the step adds nothing to
+        // what's down, so it goes ahead even with no unavailable budget,
+        // but alone. Its surge is still the app's (the leader can't tell a
+        // replica that never became healthy from one that failed since),
+        // so the step holds back node-2 and node-3 though node-1 won't use it.
+        let v1 = budgeted("web:v1", 1, 0);
+        let v2 = budgeted("web:v2", 1, 0);
+        let mut rollouts = AppRollouts::default();
+        rollouts.release(&v1);
+        let nodes = progress(&[
+            ("node-1", NodeShare::Unsettled),
+            ("node-2", on_spec(&v1, true)),
+            ("node-3", on_spec(&v1, true)),
+        ]);
+        tick(&v2, &mut rollouts, &nodes, 1);
+        let active = rollouts.active.as_ref().unwrap();
+        let steps: Vec<(&str, u32, u32)> = active
+            .in_flight()
+            .map(|step| (step.node.as_str(), step.surge, step.unavailable))
+            .collect();
+        assert_eq!(steps, [("node-1", 1, 0)]);
+    }
+
+    #[test]
     fn steps_past_a_budget_failures_spent_go_one_at_a_time() {
         // Every node's health check fails at once (a loaded host, say):
         // failures alone have spent the budget. Each node's step adds
