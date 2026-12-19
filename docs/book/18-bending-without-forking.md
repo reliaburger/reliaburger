@@ -2693,6 +2693,22 @@ exited or retirement forgets it after confirming its exit.
 mock runtime, and the eBPF test now checks the allowlist while the app is
 stopping and its sidecar ignores its signal.
 
+The second review found two corners the first fix missed. An instance that
+restarts as a whole goes back to `Pending` while it waits its turn, and its
+old sidecars run until the restart's Clear step kills them, which can wait
+on other restarts or fail and retry. So `binds_sidecars` now excludes only
+the states in which sidecars are being started; a fresh `Pending` instance
+has none registered, and a dead one just answers `NotFound`. And a
+sidecar's restart that its instance cancelled after it had started the new
+process killed it again with `let _ =`, throwing the answer away, then
+marked the sidecar exited. Now an unconfirmed kill comes back as
+`RelaunchFailure::KillUnconfirmed`, and `finish_unconfirmed_relaunch` keeps
+the sidecar bound, with the cgroup Bun made for it, until retirement
+confirms its exit. Finally, as defence in depth, neither the departure code
+nor the sweep deletes a cgroup's egress state while `populated_cgroup` finds
+its directory still holding a process: a future slip in the bookkeeping
+then denies more, rather than letting a live sidecar go anywhere.
+
 Two smaller fixes came with it. `prepare_sidecar_network` binds nothing
 where the runtime doesn't start the sidecar in the cgroup its spec names,
 such as rootless runc, and refuses the launch if there's an allowlist it

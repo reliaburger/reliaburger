@@ -201,6 +201,26 @@ impl EgressBinding {
     }
 }
 
+/// Whether `cgroup` is one of `candidates` (by `id_of`, a directory's
+/// cgroup id) and still holds a process (#1315): its `cgroup.procs` lists
+/// one, or can't be read. Egress state is deleted only for a cgroup that's
+/// gone or empty, so a slip in the bookkeeping that forgets a live sidecar
+/// denies more instead of letting it go anywhere.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn populated_cgroup(
+    cgroup: u64,
+    candidates: &[std::path::PathBuf],
+    id_of: impl Fn(&Path) -> Option<u64>,
+) -> bool {
+    candidates
+        .iter()
+        .filter(|path| id_of(path) == Some(cgroup))
+        .any(|path| {
+            std::fs::read_to_string(path.join("cgroup.procs"))
+                .map_or(true, |procs| !procs.trim().is_empty())
+        })
+}
+
 /// What a sidecar's launch gets from its instance's kernel policy (#1315).
 #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +579,35 @@ mod tests {
             sidecar_binding(Some(&retired), true, true),
             SidecarBinding::Refuse
         );
+    }
+
+    /// #1315 (review, round 3): only a cgroup that's gone or empty may lose
+    /// its egress state.
+    #[test]
+    fn a_cgroup_with_a_process_in_it_counts_as_populated() {
+        let root = tempfile::tempdir().unwrap();
+        let (busy, empty, gone) = (
+            root.path().join("busy"),
+            root.path().join("empty"),
+            root.path().join("gone"),
+        );
+        std::fs::create_dir(&busy).unwrap();
+        std::fs::write(busy.join("cgroup.procs"), "4242\n").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(empty.join("cgroup.procs"), "").unwrap();
+        let candidates = vec![busy.clone(), empty.clone(), gone.clone()];
+        let id_of = |path: &Path| {
+            if path == busy {
+                Some(1)
+            } else if path == empty {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        assert!(populated_cgroup(1, &candidates, id_of));
+        assert!(!populated_cgroup(2, &candidates, id_of));
+        assert!(!populated_cgroup(3, &candidates, id_of), "gone");
     }
 
     #[test]

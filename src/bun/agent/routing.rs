@@ -541,8 +541,24 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             );
             pending |= !record.is_subset(&sidecars);
             if record != owner.sidecar_cgroups {
-                let departed: Vec<u64> =
-                    owner.sidecar_cgroups.difference(&record).copied().collect();
+                // One that still holds a process stays recorded, whatever
+                // the bookkeeping says: its allowlist goes only once it's
+                // gone or empty (#1315).
+                let candidates = self.egress_cgroup_candidates();
+                let (populated, departed): (Vec<u64>, Vec<u64>) = owner
+                    .sidecar_cgroups
+                    .difference(&record)
+                    .copied()
+                    .partition(|cgroup| {
+                        // BLOCKING-OK: cgroupfs reads, in-memory kernel interface
+                        crate::bun::egress_owners::populated_cgroup(
+                            *cgroup,
+                            &candidates,
+                            crate::sesame::egress::cgroup_id_of_path,
+                        )
+                    });
+                let mut record = record;
+                record.extend(populated);
                 owner.sidecar_cgroups = record;
                 let landing = self
                     .checkpoint_egress_owner(&parent, Some(owner), Some(deadline))

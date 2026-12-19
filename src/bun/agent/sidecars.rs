@@ -107,15 +107,17 @@ impl SidecarPhase {
 }
 
 /// Whether the firewall sync binds the sidecars of an instance in `state`
-/// from what the runtime says (#1315): every state but those before its
-/// sidecars exist or while they're being started. A stopping, stopped or
-/// failed instance's sidecars may still run, and keep their kernel policy
-/// until each is known to have exited. While they start, the cgroups Bun
-/// made for them ([`Sidecars::prestarted`]) bind them, and asking the
-/// runtime could wait out an image pull.
+/// from what the runtime says (#1315): every state but those while its
+/// sidecars are being started. A stopping, stopped or failed instance's
+/// sidecars may still run, and so may a restarting one's in `Pending`,
+/// until the restart's Clear step has killed them; each keeps its kernel
+/// policy until it's known to have exited. A fresh instance in `Pending`
+/// has none registered yet, and a dead one only answers `NotFound`. While
+/// they start, the cgroups Bun made for them ([`Sidecars::prestarted`])
+/// bind them, and asking the runtime could wait out an image pull.
 #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
 pub(super) fn binds_sidecars(state: ContainerState) -> bool {
-    state != ContainerState::Pending && SidecarPhase::of(state) != SidecarPhase::Starting
+    SidecarPhase::of(state) != SidecarPhase::Starting
 }
 
 /// Whether an instance in `state` has started and not begun to stop, so
@@ -303,14 +305,17 @@ pub(super) enum RelaunchFailure {
     Refused(String),
     /// Anything else, which a later attempt may get past.
     Failed(String),
+    /// Its instance cancelled it after it started the new process, and the
+    /// kill of that process wasn't confirmed (#1315): it may still run.
+    KillUnconfirmed(String),
 }
 
 impl std::fmt::Display for RelaunchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RelaunchFailure::Refused(reason) | RelaunchFailure::Failed(reason) => {
-                f.write_str(reason)
-            }
+            RelaunchFailure::Refused(reason)
+            | RelaunchFailure::Failed(reason)
+            | RelaunchFailure::KillUnconfirmed(reason) => f.write_str(reason),
         }
     }
 }
@@ -387,7 +392,13 @@ async fn relaunch<G: Grill>(
     .map_err(|failure| failed(failure.error.to_string()));
     if cancelled.is_cancelled() {
         // Whatever it started belongs to an instance that's going away.
-        let _ = kill_runtime_instance(&grill, &launch.id, confirmation_timeout).await;
+        // Until its exit is confirmed it may run, and keeps its policy.
+        if let Err(error) = kill_runtime_instance(&grill, &launch.id, confirmation_timeout).await {
+            return Err(RelaunchFailure::KillUnconfirmed(format!(
+                "its instance stopped first, and the kill of the restarted sidecar wasn't \
+                 confirmed: {error}"
+            )));
+        }
         return Err(failed("its instance stopped first".into()));
     }
     started
@@ -933,6 +944,32 @@ impl Sidecars {
         cancelled
     }
 
+    /// A cancelled restart of `sidecar` ended at `now`, and the kill of what
+    /// it started wasn't confirmed (#1315). It counts, and isn't due again
+    /// (its instance cancelled it), but it may still run: it's not marked
+    /// exited, and it keeps the cgroup Bun made for its launch, so it stays
+    /// bound until retirement confirms its exit. Returns whether it was
+    /// cancelled, as [`Self::finish_relaunch`] does.
+    pub(super) fn finish_unconfirmed_relaunch(
+        &mut self,
+        sidecar: &InstanceId,
+        now: Instant,
+    ) -> bool {
+        let Some(run) = self.run_mut(sidecar) else {
+            return false;
+        };
+        let cancelled = run
+            .relaunching
+            .take()
+            .is_some_and(|token| token.is_cancelled());
+        run.cgroup = None;
+        run.exited = false;
+        run.restarts = run.restarts.saturating_add(1);
+        run.restarted_at = Some(now);
+        run.due = None;
+        cancelled
+    }
+
     /// The node gate refused `sidecar`'s restart (#2335), for `reason`: it
     /// won't be started again until its instance restarts with it, and a
     /// sweep no longer reads it.
@@ -1328,15 +1365,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Record a sidecar's restart: the count, and an event either way.
+    /// One whose cancel-kill wasn't confirmed may still run, so it isn't
+    /// taken for exited and keeps the cgroup made for it (#1315).
     pub(super) async fn finish_sidecar_relaunch(&mut self, relaunched: Relaunched) {
         let Relaunched {
             parent,
             sidecar,
             result,
         } = relaunched;
-        let cancelled = self
-            .sidecars
-            .finish_relaunch(&sidecar, result.is_ok(), Instant::now());
+        let cancelled = if matches!(result, Err(RelaunchFailure::KillUnconfirmed(_))) {
+            self.sidecars
+                .finish_unconfirmed_relaunch(&sidecar, Instant::now())
+        } else {
+            self.sidecars
+                .finish_relaunch(&sidecar, result.is_ok(), Instant::now())
+        };
         // A refusal that comes back after the instance cancelled the
         // relaunch (it crashed, and restarts with its sidecars) belongs to
         // a launch that's gone: the instance's own restart asks the gate.
@@ -2017,7 +2060,10 @@ mod tests {
         sidecars.cancel_relaunches(&parent);
         assert_eq!(sidecars.running_beside(&parent), vec![proxy.clone()]);
         assert_eq!(sidecars.cgroup_of(&proxy), Some(4101));
+        // Pending too: a restarting instance waits there while its old
+        // sidecars still run, until the restart's Clear step kills them.
         for state in [
+            ContainerState::Pending,
             ContainerState::Stopping,
             ContainerState::Stopped,
             ContainerState::Failed,
@@ -2027,7 +2073,6 @@ mod tests {
             assert!(binds_sidecars(state), "{state:?}");
         }
         for state in [
-            ContainerState::Pending,
             ContainerState::Preparing,
             ContainerState::Initialising,
             ContainerState::Starting,
@@ -2043,5 +2088,27 @@ mod tests {
         );
         sidecars.started_with(&parent);
         assert_eq!(sidecars.running_beside(&parent), vec![proxy]);
+    }
+
+    /// #1315 (review, round 3): a cancelled restart whose kill of what it
+    /// started wasn't confirmed may have left the sidecar running, so it
+    /// isn't marked exited and keeps the cgroup Bun made for it.
+    #[test]
+    fn an_unconfirmed_kill_after_a_cancelled_restart_keeps_the_sidecar_bound() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        let now = Instant::now();
+        sidecars.mark_exited(&proxy, now);
+        let token = CancellationToken::new();
+        sidecars.begin_relaunch(&proxy, token.clone());
+        sidecars.remember_prestarted(&proxy, 4505);
+        token.cancel();
+
+        sidecars.finish_unconfirmed_relaunch(&proxy, now);
+
+        assert_eq!(sidecars.prestarted(), vec![(parent.clone(), 4505)]);
+        assert_eq!(sidecars.running_beside(&parent), vec![proxy]);
+        assert!(sidecars.due(now + SIDECAR_MAX_BACKOFF).is_empty());
     }
 }

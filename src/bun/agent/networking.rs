@@ -781,6 +781,29 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         Ok(())
     }
 
+    /// The cgroup directories whose egress state the sweep and departure
+    /// check before deleting it (#1315): each egress owner's own, and each
+    /// of its registered sidecars'.
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    pub(super) fn egress_cgroup_candidates(&self) -> Vec<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        for (id, owner) in &self.egress_bindings {
+            candidates.extend(owner.original_spec.linux.host_cgroup_path());
+            for sidecar in self.sidecars.specs_of(id) {
+                candidates.extend(
+                    crate::grill::oci::generate_sidecar_oci_spec(
+                        &sidecar,
+                        &owner.original_spec,
+                        id,
+                    )
+                    .linux
+                    .host_cgroup_path(),
+                );
+            }
+        }
+        candidates
+    }
+
     /// Lift egress enforcement for a stopped instance's cgroup (L16).
     ///
     /// Deletes the allow entries as well as the enable flag: cgroup ids are
@@ -1463,8 +1486,22 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             expected.iter().copied().chain(delegated).collect();
         let plan = egress::plan_egress_sweep(&owned, &kernel_enforced, &kernel_entries);
         if !plan.stale.is_empty() {
+            let candidates = self.egress_cgroup_candidates();
             let mut ebpf = handle.lock().await;
             for cgroup_id in &plan.stale {
+                // A cgroup of ours that still holds a process keeps its
+                // state: a bookkeeping slip denies more, not less (#1315).
+                // BLOCKING-OK: cgroupfs reads, in-memory kernel interface
+                if crate::bun::egress_owners::populated_cgroup(
+                    *cgroup_id,
+                    &candidates,
+                    egress::cgroup_id_of_path,
+                ) {
+                    crate::diag!(
+                        "sesame: sweep keeps egress state for cgroup {cgroup_id}: it still holds a process"
+                    );
+                    continue;
+                }
                 crate::diag!(
                     "sesame: sweep deleting kernel egress state for departed cgroup {cgroup_id}"
                 );

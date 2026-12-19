@@ -1553,10 +1553,18 @@ async fn a_stopping_or_failed_instances_sidecars_stay_bound() {
     };
     assert_eq!(bound(&agent), vec![proxy.clone(), logs.clone()]);
 
+    // Pending is where a restart of the whole instance waits, its old
+    // sidecars still running, until its Clear step kills them.
+    agent
+        .supervisor
+        .get_instance_mut(&web)
+        .unwrap()
+        .restart_count = 1;
     for state in [
         ContainerState::Stopping,
         ContainerState::Failed,
         ContainerState::Stopped,
+        ContainerState::Pending,
     ] {
         agent.supervisor.get_instance_mut(&web).unwrap().state = state;
         // What a retirement or a crash does to them.
@@ -1599,4 +1607,35 @@ async fn retirement_waits_while_the_runtime_holds_an_instances_network() {
         .retire_instance_artifacts_up_to_disk(&web)
         .await
         .unwrap();
+}
+
+/// #1315 (review, round 3): a sidecar's restart that its instance cancels
+/// after it started the new process kills that process again. If the kill
+/// isn't confirmed, the new process may be running, so the sidecar isn't
+/// taken for exited and stays bound.
+#[tokio::test]
+async fn a_cancelled_restart_whose_kill_fails_leaves_the_sidecar_bound() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    grill.set_state(&proxy, ContainerState::Stopped);
+    agent.check_apps().await;
+    grill.set_call_delay(
+        crate::grill::mock::MockCall::Create,
+        Some(std::time::Duration::from_millis(500)),
+    );
+    agent.relaunch_due_sidecars();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(agent.sidecars.relaunching(&web));
+
+    // Its instance stops meanwhile, and the runtime won't confirm a kill.
+    agent.sidecars.cancel_relaunches(&web);
+    grill.set_fail_kill(true);
+    agent.relaunch_due_sidecars_to_completion().await;
+
+    assert!(
+        agent.sidecars.running_beside(&web).contains(&proxy),
+        "a sidecar whose kill wasn't confirmed was taken for exited"
+    );
 }
