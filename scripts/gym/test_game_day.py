@@ -10,6 +10,7 @@ get wrong, or lie about, and checks the scorer catches it from the records.
 import datetime
 from pathlib import Path
 import sys
+import shutil
 import tempfile
 import time
 import unittest
@@ -330,6 +331,7 @@ class Baseline(unittest.TestCase):
 
     def tearDown(self):
         shop_run.SNAPSHOT_SECONDS, shop_run.LOG_LOOKBACK_SECONDS = self.saved
+        shutil.rmtree(self.directory, ignore_errors=True)
 
     def run_baseline(self):
         found = the_game_day()
