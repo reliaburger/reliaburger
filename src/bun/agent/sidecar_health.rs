@@ -33,7 +33,9 @@ pub(super) struct SidecarHealth {
     epoch: u64,
     /// A probe is in flight.
     probing: bool,
-    /// Its restart's kill is in flight.
+    /// Its restart's kill is in flight. Only the kill's end clears it,
+    /// whatever runtime it was of: until then the sidecar's identity isn't
+    /// free, and nothing may start it again.
     killing: bool,
 }
 
@@ -73,7 +75,6 @@ impl SidecarHealth {
     pub(super) fn stopped(&mut self) {
         self.epoch += 1;
         self.probing = false;
-        self.killing = false;
     }
 
     /// Whether a probe is due at `now`.
@@ -140,13 +141,16 @@ impl SidecarHealth {
         })
     }
 
-    /// The kill of runtime `epoch` ended. Whether it's still this one's.
+    /// The kill of runtime `epoch` ended. Whether that runtime is still the
+    /// current one.
     pub(super) fn kill_ended(&mut self, epoch: u64) -> bool {
-        if epoch != self.epoch {
-            return false;
-        }
         self.killing = false;
-        true
+        epoch == self.epoch
+    }
+
+    /// Whether its restart's kill is in flight.
+    pub(super) fn killing(&self) -> bool {
+        self.killing
     }
 
     /// Whether it's failing its check: not ready.
@@ -253,6 +257,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return;
         };
         if !outcome.restart {
+            return;
+        }
+        // An instance that's stopping stops its sidecars its own way.
+        let beside = self
+            .supervisor
+            .get_instance(&parent)
+            .is_some_and(|instance| sidecars::runs_beside(instance.state));
+        if !beside {
+            self.sidecars.health_kill_ended(&sidecar, epoch);
             return;
         }
         if let Some(instance) = self.supervisor.get_instance(&parent) {
@@ -459,6 +472,7 @@ mod tests {
         health.stopped();
         assert_eq!(health.apply(old, Ok(HealthStatus::Timeout), start), None);
         assert!(!health.kill_ended(old));
+        assert!(!health.killing());
 
         probe(&mut health, HealthStatus::Timeout, start);
         probe(&mut health, HealthStatus::Timeout, start);

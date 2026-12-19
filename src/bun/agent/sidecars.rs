@@ -766,6 +766,16 @@ struct SidecarRun {
     health: Option<super::sidecar_health::SidecarHealth>,
 }
 
+impl SidecarRun {
+    /// Whether the kill of a restart its health check asked for is in
+    /// flight (#1315).
+    fn health_killing(&self) -> bool {
+        self.health
+            .as_ref()
+            .is_some_and(super::sidecar_health::SidecarHealth::killing)
+    }
+}
+
 /// Every instance's sidecars on this node, and the restarts in flight.
 #[derive(Debug, Default)]
 pub(super) struct Sidecars {
@@ -936,10 +946,14 @@ impl Sidecars {
     }
 
     /// Whether a restart of one of `parent`'s sidecars is in flight.
+    /// A health check's kill counts as a restart in flight (#1315): until
+    /// it has ended, the kill could still reach whatever next runs under
+    /// the sidecar's identity.
     pub(super) fn relaunching(&self, parent: &InstanceId) -> bool {
-        self.by_parent
-            .get(parent)
-            .is_some_and(|runs| runs.iter().any(|run| run.relaunching.is_some()))
+        self.by_parent.get(parent).is_some_and(|runs| {
+            runs.iter()
+                .any(|run| run.relaunching.is_some() || run.health_killing())
+        })
     }
 
     /// Ask every restart of `parent`'s sidecars to give up: the instance is
@@ -1033,7 +1047,9 @@ impl Sidecars {
             .flat_map(|(parent, runs)| {
                 runs.iter()
                     .filter(move |run| {
-                        run.relaunching.is_none() && run.due.is_some_and(|due| due <= now)
+                        run.relaunching.is_none()
+                            && !run.health_killing()
+                            && run.due.is_some_and(|due| due <= now)
                     })
                     .map(move |run| (parent.clone(), run.id.clone()))
             })
