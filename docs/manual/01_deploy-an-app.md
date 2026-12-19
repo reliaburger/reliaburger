@@ -458,10 +458,12 @@ The order is fixed:
 A stop goes the other way. The app gets its `pre_stop`, signal and grace
 first. Only once it has exited does each sidecar get SIGTERM and the same
 grace, then SIGKILL if it's still running. A proxy keeps answering until
-the app is gone, and a log shipper sees the app's last lines. One catch: on
-runc the network interface belongs to the app's instance and goes when the
-app exits, so a sidecar spends its own grace with `localhost` but no route
-out. A shipper that must flush to a remote store should flush as it goes.
+the app is gone, and a log shipper sees the app's last lines. The network
+stays too: on runc the namespace and its interface belong to the app's
+instance, and Bun keeps them, address and all, until every sidecar has
+exited, so a shipper's final flush to a remote store still goes out. Only
+then are they torn down. Before 0.4.1 the interface went with the app, and
+a sidecar spent its grace with `localhost` alone.
 
 When a sidecar exits, Bun starts it again on its own, while the app keeps
 running and keeps its address. The first restart is immediate, then they

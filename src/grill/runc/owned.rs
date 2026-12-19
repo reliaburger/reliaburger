@@ -672,6 +672,14 @@ impl RuncGrill {
         tokio::task::spawn_blocking(move || super::super::bundle::remove_spec(&bundle))
             .await
             .map_err(io::Error::other)??;
+        // A sidecar still running in this instance's namespace keeps its
+        // network until it has exited (#1315), so a log shipper's last
+        // flush still goes out after its app. The intent stays sealed and
+        // retiring, and the next state, kill or release once the sidecars
+        // are gone finishes the cleanup.
+        if !self.rootless && self.sidecars_still_running(id).await? {
+            return Ok(());
+        }
         let index = if self.rootless {
             None
         } else {
@@ -727,6 +735,28 @@ impl RuncGrill {
         cleanup.finish(exit_code).await?;
         self.ownership()?.contexts.lock().await.remove(id);
         Ok(())
+    }
+
+    /// Whether a sidecar of `id` still runs in its network namespace: runc
+    /// still holds state for one (#1315). `runc run` deletes a container's
+    /// state when its process exits, so an exited sidecar holds nothing.
+    async fn sidecars_still_running(&self, id: &InstanceId) -> io::Result<bool> {
+        let prefix = crate::grill::oci::sidecar_instance_id(id, "").0;
+        let mut entries = match tokio::fs::read_dir(&self.state_dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Retire all admitted runtime work before releasing kernel resources.

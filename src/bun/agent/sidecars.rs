@@ -230,6 +230,21 @@ pub(super) async fn stop_sidecars<G: Grill>(
     }
 }
 
+/// Finish `parent`'s retirement once its sidecars have stopped (#1315). On
+/// runc an instance's network outlives its exit while a sidecar still runs
+/// in it, so a proxy or a log shipper keeps its route out for its own
+/// grace; asking for the instance again once they're gone tears it down.
+/// Best effort: retirement asks again ([`BunAgent::retire_sidecars`]).
+pub(super) async fn release_parent_network<G: Grill>(
+    grill: &G,
+    parent: &InstanceId,
+    confirmation_timeout: Duration,
+) {
+    if let Err(error) = kill_unless_forgotten(grill, parent, confirmation_timeout).await {
+        crate::diag!("bun: {parent}: network kept for its retirement to release: {error}");
+    }
+}
+
 /// Kill each sidecar and confirm its exit, after its instance's own. A
 /// restart's Clear and Cleanup steps use it, and so does retirement.
 pub(super) async fn kill_sidecars<G: Grill>(
@@ -1332,14 +1347,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(());
         }
         let deadline = self.turn_deadline();
-        tokio::time::timeout_at(
-            deadline,
-            kill_sidecars(
-                self.supervisor.grill(),
-                &sidecars,
-                self.stop_confirmation_timeout,
-            ),
-        )
+        // The instance's network outlived it for them (#1315): with them
+        // gone, asking for the instance again releases it.
+        let grill = self.supervisor.grill();
+        let confirmation = self.stop_confirmation_timeout;
+        tokio::time::timeout_at(deadline, async {
+            kill_sidecars(grill, &sidecars, confirmation).await?;
+            kill_unless_forgotten(grill, parent, confirmation).await
+        })
         .await
         .map_err(|_| BunError::StopUnconfirmed {
             instance_id: parent.clone(),

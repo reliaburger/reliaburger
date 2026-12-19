@@ -317,9 +317,20 @@ async fn run_step<G: Grill>(
     let done = match step {
         RestartStep::Cleanup | RestartStep::Clear => {
             match kill_runtime_instance(&grill, &id, confirmation_timeout).await {
+                Ok(()) if sidecars.ids.is_empty() => Ok(()),
+                // Its network outlived it for its sidecars (#1315); with
+                // them gone, asking for the instance again releases it.
                 Ok(()) => {
-                    super::sidecars::kill_sidecars(&grill, &sidecars.ids, confirmation_timeout)
-                        .await
+                    match super::sidecars::kill_sidecars(
+                        &grill,
+                        &sidecars.ids,
+                        confirmation_timeout,
+                    )
+                    .await
+                    {
+                        Ok(()) => kill_runtime_instance(&grill, &id, confirmation_timeout).await,
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error),
             }

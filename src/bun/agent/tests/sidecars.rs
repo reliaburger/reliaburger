@@ -123,6 +123,90 @@ async fn an_app_stop_stops_its_sidecars_after_the_app_has_exited() {
     assert!(agent.sidecars.of(&web).is_empty());
 }
 
+/// Whether `calls` asks for `instance` with `operation` after `after`.
+fn asked_after(
+    calls: &[(String, InstanceId)],
+    after: usize,
+    operation: &str,
+    instance: &InstanceId,
+) -> bool {
+    calls[after..]
+        .iter()
+        .any(|(op, id)| op == operation && id == instance)
+}
+
+/// #1315: on runc an app's network outlives its exit while a sidecar still
+/// runs in it, so a sidecar's grace isn't spent cut off. Once the stop has
+/// stopped the sidecars, it asks for the app again, which releases it.
+#[tokio::test]
+async fn an_app_stop_releases_the_apps_network_once_its_sidecars_have_stopped() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let from = grill.calls().len();
+
+    let (web, logs) = (id(WEB), id(LOGS));
+    let stop = agent.instance_stop(&web, std::time::Duration::from_secs(1));
+    crate::bun::agent::stop_runtime_instance(
+        agent.supervisor.grill(),
+        &web,
+        &stop,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+
+    let calls = grill.calls()[from..].to_vec();
+    let last_sidecar = position(&calls, "stop", &logs);
+    assert!(
+        asked_after(&calls, last_sidecar, "kill", &web),
+        "the app's network was never released after its sidecars: {calls:?}"
+    );
+}
+
+/// #1315: an app that crashes keeps its network for its sidecars until the
+/// restart has killed them, and only then is it released, before the app
+/// is created again.
+#[tokio::test]
+async fn a_crashed_apps_network_is_released_after_its_sidecars_and_before_its_restart() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, logs) = (id(WEB), id(LOGS));
+    let from = grill.calls().len();
+
+    grill.set_state(&web, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+
+    let calls = grill.calls()[from..].to_vec();
+    let last_sidecar = position(&calls, "kill", &logs);
+    let created = position(&calls, "create", &web);
+    assert!(
+        calls[last_sidecar..created]
+            .iter()
+            .any(|(op, id)| op == "kill" && id == &web),
+        "the app's network wasn't released between its sidecars and its restart: {calls:?}"
+    );
+}
+
+/// #1315: a node shutdown stops the apps, then their sidecars, then
+/// releases each app's network.
+#[tokio::test]
+async fn a_node_shutdown_releases_each_apps_network_after_its_sidecars() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, logs) = (id(WEB), id(LOGS));
+    let from = grill.calls().len();
+
+    agent.shutdown_all().await;
+
+    let calls = grill.calls()[from..].to_vec();
+    let last_sidecar = position(&calls, "stop", &logs);
+    assert!(asked_after(&calls, last_sidecar, "kill", &web), "{calls:?}");
+}
+
 #[tokio::test]
 async fn a_rolling_deploy_starts_new_sidecars_first_and_stops_old_ones_last() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();

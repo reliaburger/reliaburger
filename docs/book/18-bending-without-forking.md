@@ -2718,6 +2718,52 @@ retirement, which kills every registered sidecar and confirms its exit
 before it forgets an instance, as it does for init containers. Even a stop
 that failed half-way can't leave a sidecar behind.
 
+"Still up after the app" had a hole on runc until 0.4.1 (#1315). The
+network namespace, its veth pair and its address belong to the app's
+instance: the app's create makes them, and the sidecars join by path. The
+runtime tears them down when it completes the app's retirement, and on runc
+that happens the moment anything reads the app's state after its process
+has gone, which is exactly what `stop_instance_alone` does to confirm the
+exit. So by the time a sidecar got its signal, its `eth0` was gone, and a
+log shipper's last flush to a remote store had nowhere to go.
+
+The fix splits the runtime's cleanup in two. Everything about the dead
+process still happens at once: runc deletes the container, the rootfs is
+unmounted, the decrypted spec goes. The network waits while a sidecar
+still runs in it:
+
+```rust
+if !self.rootless && self.sidecars_still_running(id).await? {
+    return Ok(());
+}
+```
+
+`sidecars_still_running` looks in runc's state directory for a container
+named after the instance's sidecars. `runc run`, which we run in the
+foreground, deletes a container's state when its process exits, so an entry
+there is a sidecar still running. Returning early leaves the instance's
+intent sealed and retiring, the same state a network reference still held
+by discovery leaves it in, and the next state read, kill or release
+finishes the job.
+
+That puts a duty on the agent: once the sidecars are gone, ask for the app
+again. Four places stop sidecars, and each now does. `stop_runtime_instance`
+calls `release_parent_network` after `stop_sidecars`; a restart's Cleanup
+step kills the app again after `kill_sidecars`, before the Create step
+needs its identity; `retire_sidecars` does it inside the same deadline; and
+a node shutdown, which stops apps and sidecars in two rounds, releases each
+app's network after the second. The kill is idempotent: on an instance
+whose retirement has finished it answers at once, and one the runtime has
+forgotten answers `NotFound`, which `kill_unless_forgotten` takes as done.
+
+The ordering tests are in `src/bun/agent/tests/sidecars.rs`: a stop, a
+crash and restart, and a node shutdown each ask for the app again after the
+last sidecar, and the restart does it before it creates the app again.
+`runc_sidecar_keeps_its_apps_network_until_it_exits` in `src/grill/runc.rs`
+proves it on real runc under `make test-linux`: it kills the app, reads
+`/proc/net/dev` inside the sidecar and finds `eth0`, then kills the sidecar,
+asks for the app, and checks the namespace and the host's veth are gone.
+
 #### Two crash policies
 
 Kubernetes restarts a crashed sidecar alone, and so do we. The health tick's

@@ -425,6 +425,7 @@ pub async fn stop_runtime_instance<G: Grill>(
             confirmation_timeout,
         )
         .await;
+        sidecars::release_parent_network(grill, id, confirmation_timeout).await;
     }
     Ok(())
 }

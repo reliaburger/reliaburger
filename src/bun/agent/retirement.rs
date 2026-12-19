@@ -528,6 +528,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // round once every app has exited, with a share of the budget kept
         // back for it.
         let sidecars = self.sidecars.all();
+        // The apps whose network outlives them for their sidecars (#1315).
+        let parents: Vec<InstanceId> = ids
+            .iter()
+            .filter(|id| !self.sidecars.of(id).is_empty())
+            .cloned()
+            .collect();
         for id in &ids {
             self.sidecars.cancel_relaunches(id);
         }
@@ -557,6 +563,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .collect();
         // LOOP-INLINE: shutdown's last turn; nothing is queued behind it
         self.stop_round(&sidecar_stops, deadline).await;
+        // With their sidecars stopped, their apps' networks go too (#1315).
+        let grill = self.supervisor.grill();
+        let confirmation = self.stop_confirmation_timeout;
+        // LOOP-INLINE: shutdown's last turn; each bounded by the confirmation timeout
+        futures_util::future::join_all(parents.iter().map(|id| async move {
+            super::sidecars::release_parent_network(grill, id, confirmation).await;
+        }))
+        .await;
         // LOOP-INLINE: shutdown's last turn; bounded by the nft timeout
         self.remove_perimeter_if_nothing_runs(&app_stops, &sidecar_stops)
             .await;
