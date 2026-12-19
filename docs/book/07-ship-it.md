@@ -1990,6 +1990,38 @@ Versions are compared by `rollout_fingerprint`, a SHA-256 of the spec with `repl
 
 A held node keeps whatever it runs. It starts the held spec only for a first placement, and follows a scale change only of the version it already runs. That matters after a failover: a new leader whose reports haven't arrived yet sees every node as unsettled and may hold a node that already finished. Holding means "don't touch", so the worst a stale view costs is time.
 
+## One budget for the whole cluster
+
+One node at a time is safe and slow. A daemon app on forty nodes rolls forty times in a row, however much spare room the cluster has, and `max_surge = 5` makes no difference, because each node spends the table on its own share. Worse, the next release needs more than "one at a time". 0.4.1's drain takes a node's apps down so the node can reboot, and a drain and a deploy of the same app at the same moment must not add up to an outage. They need one budget to spend, and something that keeps the books. That's [#1776](https://github.com/reliaburger/reliaburger/issues/1776), and it's what D10 set aside as "a lot of machinery". It turned out to be less than feared, because the machinery from the last section stays: nodes still roll their own shares, and the leader still reads their progress from their reports. What moves into Raft is the ledger.
+
+`AppRollouts` grows an `active: Option<ClusterRollout>`: the version the rollout goes to, its budget, and its steps. A `NodeStep` says "this node may roll its share to this version, spending this much surge and this much unavailability". The budget is the app's `[deploy]` table read as one number for the whole cluster: with `max_surge = 1`, one extra instance across every node, not one per node. Each tick the leader asks a pure function what should change:
+
+```rust
+pub fn plan_advance(
+    app_id: &AppId,
+    desired: &AppSpec,
+    rollouts: Option<&AppRollouts>,
+    nodes: &BTreeMap<NodeId, NodeProgress>,
+    now_unix_ms: u64,
+) -> Option<RolloutAdvance>
+```
+
+The answer is a `RolloutAdvance`: maybe a new rollout, the nodes whose steps finished (their share reports healthy on the step's version), the new steps, and whether the whole thing is done. New steps go to nodes in node-id order while the budget lasts. The leader commits the advance in one `RolloutsAdvanced` Raft entry before any node is handed the spec, and `plan_release` now hands the new version only to a node that runs it already, runs nothing of the app yet, or holds a step. That ordering is the whole point. If the leader dies a millisecond after granting node 3 a step, the new leader reads that step from the council and counts it against the budget. Before, a new leader rebuilt everything from reports, which was enough for "one at a time" (the first unconverged node is the same node whoever asks), but not for a budget: a report sent before node 3 picked up its step shows node 3 idle, and a leader that believed it would spend the budget twice.
+
+The `Option` return is how "nothing to do" looks in Rust: steady state returns `None` and the leader writes nothing. The function never sees a clock or a socket; `now_unix_ms` comes in as an argument, so every rule is a unit test, and the Raft entry carries the same time to every replica. A state machine must be deterministic, and `SystemTime::now()` inside `apply` would give each replica a different answer (that bit us once already, with the CRL's `updated_at`).
+
+Unavailability is the subtle half. A node that has lost two replicas to a crash is already two below target, whatever the rollout does, so the planner counts, for each node, the larger of its step's `unavailable` and what's already down there, and refuses a step that would raise the total past `max_unavailable`. A step on a node that's already down by at least as much as the step spends costs nothing extra, so it may go ahead even when failures have spent the budget, but only alone. The first draft let every such step go at once. Then a cluster test on a loaded host rolled all three nodes of a one-replica-per-node app together, and every replica was down at the same moment. We didn't capture the reports from that run, but a health check failing on every node at once does exactly that: each node is already "down", so each step costs nothing, and the planner grants them all. Alone, a broken replica still doesn't wedge the rollout that fixes it, and a flapping check can't take the whole app with it. Surge is simpler: failures don't add to it. A blue-green node stands its whole share up at once, which can be more than the whole budget; such a step may run, but only alone.
+
+Two rules turn the ledger into a rollout you can reason about.
+
+**Superseding.** A newer spec of the same app ends the rollout in flight: it goes into `history` as `Superseded` (or `Failed`, if its version had been marked), and a new rollout starts for the new spec. A node's deploy can't be stopped halfway, so the steps still in flight move to the new rollout with their own version and keep spending its budget until their nodes finish them; then those nodes roll again, to the newest spec, in their turn. A step whose version is no longer the rollout's can end on any version (the node may finish or roll back), but only once it's 30 seconds old, so a report sent before the node picked up its step can't end it early.
+
+**Rollback is a rollout.** Applying the spec that last rolled out everywhere, while another is in flight, used to be ungated: it *was* the last released spec, so every node got it at once. Now a rollout in flight gates it like any other, its kind says `Rollback`, and it spends the same budget.
+
+The council guards its own invariants too. Each app's record has a `generation`, and an advance names the generation it was planned from, so one planned by a deposed leader (or planned twice) is refused, not applied on top. An advance whose steps would spend more surge than the budget is refused whole. And an advance for an app whose spec moved on is refused: the next tick plans a new rollout for the new spec.
+
+The proptest is the one #1776 asked for. It simulates up to nine nodes with random shares and a random budget through thirty rounds of random events (a node finishes, starts what it's handed, loses replicas, goes silent), runs the leader's tick and the council's apply each round, and checks after every commit that the surge never passes the budget (save one oversized step alone) and that unavailability never passes it beyond what failures alone reached. Then the failures stop, and the test checks that every node ends on the new version and the rollout closes. A planner that's safe because it never grants anything would pass the first half and fail the second.
+
 ## Stop retrying a bad version
 
 With `auto_rollback` on, a failed node rolled back locally, the reconciler saw a failed deploy, and retried the same spec with backoff, up to every five minutes, forever. Each retry made a new generation, a new failing container and a new history entry. Meanwhile the client had been told "deploy started".

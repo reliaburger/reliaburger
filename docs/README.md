@@ -402,9 +402,10 @@ and adoption records. If any step fails, Bun reports the error and keeps
 ownership, so the cleanup can be retried; it never reports Stopped for a
 workload it can't prove has stopped. Rolling and blue-green deployments keep
 both generations when the old one's exit is uncertain, and a rollout that fails
-never ends with fewer replicas than it started with. In a cluster a spec change
-reaches one node at a time, and a spec whose rollout fails is marked
-`RolloutFailed` instead of being retried. A failed final kernel
+never ends with fewer replicas than it started with. In a cluster the leader
+rolls a spec change out within one surge and unavailable budget for the whole
+app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
+instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
 
 Each runtime confirmation step (accepting a stop request, accepting a

@@ -9407,7 +9407,48 @@
         "Re-applying the identical failed spec keeps RolloutFailed; only a different spec clears it."
       ],
       "boundaries": [
-        "Rollout progress comes from node reports; full leader-coordinated rollouts with a cluster-wide budget are not claimed."
+        "Rollout progress comes from node reports; the cluster-wide budget held in Raft is issue-1776-leader-coordinated-rollouts."
+      ]
+    },
+    {
+      "id": "issue-1776-leader-coordinated-rollouts",
+      "issue": 1776,
+      "promise": "The leader runs each rollout within one cluster-wide surge and unavailable budget held in Raft: a leader killed mid-rollout is replaced by one that finishes the same rollout without rolling a node twice, and a newer spec applied mid-rollout supersedes it and ends at the newer version on every node.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-1776-a_rollout_finishes_once_through_a_leader_kill",
+          "binary": "reliaburger::placement",
+          "test": "a_rollout_finishes_once_through_a_leader_kill",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-1776-a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "binary": "reliaburger::placement",
+          "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The council refuses a rollout advance planned from an older record, one for a spec that is no longer current, and one whose steps spend more surge than the budget."
+      ],
+      "boundaries": [
+        "The budget-never-exceeded property is a unit proptest over the leader's planner and the council's apply; the cluster tests cover a leader kill and a superseding deploy, not every failure.",
+        "The node that was killed may take a second step after it restarts; every other node takes one."
       ]
     },
     {
