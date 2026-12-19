@@ -622,6 +622,44 @@ pub struct PoolCounters {
     pub start_lag_counts: [AtomicU64; 16],
     /// An ambiguous attempt is waiting for an operator decision.
     pub unknown: std::sync::atomic::AtomicBool,
+    /// Why the attempt behind [`Self::unknown`] has an unknown outcome, the
+    /// first one's reason, so the node's refusal can say it (#3025).
+    unknown_reason: tokio::sync::Mutex<Option<String>>,
+}
+
+/// Most bytes of an unknown outcome's reason a node repeats in every sync.
+const MAX_UNKNOWN_REASON_BYTES: usize = 512;
+
+impl PoolCounters {
+    /// Why the pool holds an unknown outcome, if it does: the first held
+    /// attempt's reason, cut to [`MAX_UNKNOWN_REASON_BYTES`].
+    pub async fn unknown_reason(&self) -> Option<String> {
+        self.unknown_reason.lock().await.clone()
+    }
+
+    /// Hold an attempt's unknown `outcome` for an operator, keeping the
+    /// first reason.
+    async fn hold_unknown(&self, outcome: &AttemptOutcome) {
+        let reason = match outcome {
+            AttemptOutcome::Unknown { reason } => reason.as_str(),
+            _ => "the attempt timed out",
+        };
+        let mut end = reason.len().min(MAX_UNKNOWN_REASON_BYTES);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.unknown_reason
+            .lock()
+            .await
+            .get_or_insert_with(|| reason[..end].to_string());
+        self.unknown.store(true, Ordering::Relaxed);
+    }
+
+    /// Forget a held unknown outcome: the leader granted the chunks again.
+    pub async fn clear_unknown(&self) {
+        self.unknown.store(false, Ordering::Relaxed);
+        *self.unknown_reason.lock().await = None;
+    }
 }
 
 /// Launch failures one pool logs per window before it only counts them.
@@ -1231,7 +1269,7 @@ impl<R: TaskRunner> TaskAttempts<R> {
                     AttemptOutcome::TimedOut | AttemptOutcome::Unknown { .. }
                 )
             {
-                self.counters.unknown.store(true, Ordering::Relaxed);
+                self.counters.hold_unknown(&result.outcome).await;
                 self.cancel.cancelled().await;
                 return TaskRecord {
                     attempts: attempt,
@@ -1402,6 +1440,45 @@ mod tests {
         assert!(!running.is_finished());
         cancel.cancel();
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_unknown_outcome_keeps_its_reason_for_the_node_to_report() {
+        // #3025: the run ended "unknown" and the node told the leader only
+        // that, so `relish batch status` had no reason to show.
+        for (outcome, expected) in [
+            (
+                AttemptOutcome::Unknown {
+                    reason: "runc state unavailable: permission denied".into(),
+                },
+                "runc state unavailable: permission denied",
+            ),
+            (AttemptOutcome::TimedOut, "the attempt timed out"),
+        ] {
+            let runner = FakeRunner::new(Duration::ZERO, move |_| outcome.clone());
+            let pool = Arc::new(TaskPool::new(Arc::new(runner), fast(1)));
+            let mut work = work(1, 1, 0);
+            work.replay_unknown = false;
+            let cancel = CancellationToken::new();
+            let running = {
+                let pool = pool.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move { pool.run_chunk(&work, &cancel).await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !pool.counters().unknown.load(Ordering::Relaxed) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                pool.counters().unknown_reason().await.as_deref(),
+                Some(expected)
+            );
+            cancel.cancel();
+            running.await.unwrap();
+        }
     }
 
     #[tokio::test]
