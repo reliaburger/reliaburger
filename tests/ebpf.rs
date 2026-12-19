@@ -4377,6 +4377,12 @@ impl Drop for OwnedPolicyFixture {
             eprintln!("test kernel ownership cleanup failed: {error}");
         }
         let _ = std::fs::remove_dir(&self.pin);
+        // A test that left its owner record behind (a refused load, a deleted
+        // ownership directory) mustn't leave it in the shared host's /run.
+        let _ = std::fs::remove_file(
+            std::path::Path::new(kernel_owners::RECORD_DIRECTORY)
+                .join(self.pin.file_name().unwrap()),
+        );
         let _ = std::fs::remove_dir(self.cgroup.join("probe"));
         let _ = std::fs::remove_dir(&self.cgroup);
     }
@@ -4602,8 +4608,9 @@ fn persistent_policy_refuses_conflicting_owners_and_retired_state() {
     assert_eq!(std::fs::read_dir(&owned.pin).unwrap().count(), 0);
 }
 
-/// Unpins whatever a test leaves in a pin directory. Removing a link's last
-/// pin detaches it, which is the `sudo rm -r` an operator runs by hand today.
+/// Unpins whatever a test leaves in a pin directory, and removes the
+/// directory and its owner record, so the shared host's /run stays clean.
+/// Removing a link's last pin detaches it.
 struct RemovePins(PathBuf);
 
 impl Drop for RemovePins {
@@ -4612,6 +4619,12 @@ impl Drop for RemovePins {
             for entry in entries.flatten() {
                 let _ = std::fs::remove_file(entry.path());
             }
+        }
+        let _ = std::fs::remove_dir(&self.0);
+        if let Some(name) = self.0.file_name() {
+            let _ = std::fs::remove_file(
+                std::path::Path::new(kernel_owners::RECORD_DIRECTORY).join(name),
+            );
         }
     }
 }
@@ -4785,14 +4798,17 @@ fn bun_retire_and_cleanup_remove_a_stopped_nodes_hooks() {
         .output()
         .unwrap();
     assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("a running Bun holds"), "{stderr}");
     assert_eq!(link_pins(&pin).len(), 4);
     drop(loader);
 
-    // Stopped: retire removes everything.
+    // Stopped: retire removes everything. With `--data` and no config, the
+    // test's private cgroup comes from the manifest.
     let retired = std::process::Command::new(&bun)
-        .arg("--config")
-        .arg(&config)
         .arg("retire")
+        .arg("--data")
+        .arg(&data_path)
         .output()
         .unwrap();
     assert!(
@@ -4807,7 +4823,8 @@ fn bun_retire_and_cleanup_remove_a_stopped_nodes_hooks() {
     drop(load().unwrap());
     std::fs::remove_dir_all(data_path.join("kernel-policy")).unwrap();
     let cleaned = std::process::Command::new(&bun)
-        .args(["cleanup", "--orphans", "--yes"])
+        .args(["cleanup", "--orphans", "--yes", "--pin-directory"])
+        .arg(&pin)
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();

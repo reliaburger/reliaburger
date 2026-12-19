@@ -218,8 +218,8 @@ has the whole removal):
 
 | Command | What |
 |---------|------|
-| `bun retire` | remove this node's pinned eBPF hooks and maps, before deleting its data directory. Takes `--config`, or `--data DIR` for the data directory. Refuses while Bun runs on it; afterwards Bun won't start on that data directory again. `relish setup --ssh --remove` runs it |
-| `bun cleanup --orphans` | list every Bun pin directory on the host as live, stopped, orphaned (its data directory is gone) or unrecorded, and remove only the orphaned ones, after asking; `--yes` doesn't ask. Each owner's record is in `/run/reliaburger/kernel-owners` |
+| `bun retire` | remove this node's pinned eBPF hooks and maps, before deleting its data directory. Takes `--config`, or `--data DIR` for the data directory (then the cgroup comes from the data directory's own ownership record). Refuses while Bun runs on it; afterwards Bun won't start on that data directory again. `relish setup --ssh --remove` runs it |
+| `bun cleanup --orphans` | list every Bun pin directory on the host as live, stopped, orphaned (its data directory is provably gone), unverifiable (it can't be seen, for example because its disk is unmounted) or unrecorded, and remove only the orphaned ones, after asking; `--yes` doesn't ask. Each owner's record is in `/run/reliaburger/kernel-owners` |
 
 Host workloads require an explicit allowlist and `mount_isolation = false`;
 CPU/memory limits and container egress enforcement remain unavailable to them.

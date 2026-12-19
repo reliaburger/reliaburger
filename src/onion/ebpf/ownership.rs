@@ -236,19 +236,16 @@ fn claim(
     }
     // Before anything is pinned: pins nobody can attribute are what #3033
     // was, so a record that can't be written fails the claim. A retired
-    // owner pins nothing again, so it needs none.
-    let record = if manifest.phase == Phase::Retired {
-        None
-    } else {
-        Some(kernel_owners::claim_record(
-            Path::new(kernel_owners::RECORD_DIRECTORY),
-            &manifest.pin_directory,
-            &manifest.state_directory,
-        )?)
-    };
+    // owner takes it too, so retiring again removes a record an earlier
+    // retirement couldn't.
+    let record = kernel_owners::claim_record(
+        Path::new(kernel_owners::RECORD_DIRECTORY),
+        &manifest.pin_directory,
+        &manifest.state_directory,
+    )?;
     Ok(Ownership {
         _lock: lock,
-        record,
+        record: Some(record),
         manifest,
         links: Vec::new(),
     })
@@ -315,8 +312,17 @@ impl Ownership {
         }
         self.manifest.phase = Phase::Retired;
         self.save()?;
+        // The pins are gone; only the record is left. Retiring again
+        // claims and removes it.
         if let Some(record) = self.record.take() {
-            record.remove()?;
+            let path = record.path().to_owned();
+            record.remove().map_err(|error| {
+                io::Error::other(format!(
+                    "kernel pins retired, but the owner record {} could not be removed: {error}; \
+                     retire again to remove it",
+                    path.display()
+                ))
+            })?;
         }
         Ok(())
     }
@@ -340,6 +346,13 @@ pub(super) fn load(
     check_prerequisites().map_err(io::Error::other)?;
     let mut ownership = claim(cgroup_path, state_directory, pin_directory)?;
     if matches!(ownership.manifest.phase, Phase::Retiring | Phase::Retired) {
+        // A retired owner has no pins left to record; a retiring one keeps
+        // its record until retirement finishes.
+        if ownership.manifest.phase == Phase::Retired
+            && let Some(record) = ownership.record.take()
+        {
+            record.remove()?;
+        }
         return Err(io::Error::other("kernel ownership is retiring or retired"));
     }
     let mut loader = aya::EbpfLoader::new();
