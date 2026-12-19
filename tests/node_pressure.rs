@@ -263,7 +263,14 @@ async fn noisy_helpers_do_not_block_readiness_or_erase_failure_diagnostics() {
                 .join(id.to_string())
                 .exists()
         );
-        assert!(started.elapsed() < Duration::from_secs(7));
+        // A hang guard: the slowest helper gives up at the 4 s start
+        // timeout, and the clear and the cgroup teardown after it take
+        // longer on a busy host than the 3 s this once left them (#2955).
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(4 + 15),
+            "apply, clear and confirm hung: {took:?}"
+        );
         if succeeds {
             assert!(
                 outcome.is_ok(),

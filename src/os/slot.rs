@@ -1576,9 +1576,11 @@ mod tests {
         }
     }
 
-    /// Wait up to five seconds for staging to end, in a reboot or a failure.
+    /// The slot's state once staging has failed or asked for its reboot.
+    /// Up to 60 s: a hang guard, since a busy host can take more than the
+    /// 5 s this once allowed to download, verify and stage (#2955).
     async fn settled(slot: &OsSlot, log: &Path) -> OsUpdateState {
-        for _ in 0..100 {
+        for _ in 0..1200 {
             match slot.state().await {
                 OsUpdateState::Failed { .. } => break,
                 OsUpdateState::Rebooting { .. }
@@ -2047,7 +2049,8 @@ mod tests {
             channel_url: format!("http://{address}/d/os-channel/os-channel.json"),
         };
         slot.begin(&directive).await.unwrap();
-        for _ in 0..100 {
+        // Up to 60 s, as in `settled` (#2955).
+        for _ in 0..3000 {
             if matches!(slot.state().await, OsUpdateState::Failed { .. }) {
                 break;
             }

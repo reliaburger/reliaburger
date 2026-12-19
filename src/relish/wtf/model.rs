@@ -290,8 +290,11 @@ pub struct LaunchFailureObservation {
 pub struct FaultObservation {
     /// Fault identifier.
     pub id: u64,
-    /// Fault type as reported by Smoker.
+    /// Fault type as reported by Smoker, for people.
     pub fault_type: String,
+    /// The fault's type as data, which `wtf` reads what the fault does
+    /// from (#2353).
+    pub kind: crate::smoker::types::FaultType,
     /// Target resource.
     pub target: String,
     /// The app the fault acts on; `None` for a node fault (#2842).
@@ -497,6 +500,11 @@ pub struct RegistryObservation {
     /// cluster runs plaintext transports (#792).
     #[serde(default)]
     pub needs_mtls: bool,
+    /// The node's API listener when it doesn't cover the address the
+    /// cluster calls it at, so peers and the node's own image pulls fail
+    /// (#3032).
+    #[serde(default)]
+    pub api_listen_mismatch: Option<crate::pickle::capability::ApiListenMismatch>,
 }
 
 /// A recent application log line used only for correlation.

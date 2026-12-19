@@ -1,0 +1,30 @@
+#!/bin/bash
+# Put a firmware boot entry for a disk's systemd-boot first in BootOrder.
+#
+#   boot-entry <disk>
+#
+# Replaces any earlier Reliaburger OS entry, adds one for <disk>'s first
+# partition (the ESP), moves it to the front of BootOrder and prints its
+# number, such as 0007. The removable-media path (\EFI\BOOT\BOOT*.EFI) stays
+# as the fallback for firmware that drops entries the OS created.
+#
+# The installer runs this after writing a disk and before booting one it
+# finds installed; leave-disk runs it to boot a disk it was told to leave.
+#
+# Exit 1: efibootmgr couldn't create the entry.
+set -uo pipefail
+
+disk=${1:?usage: boot-entry <disk>}
+case $(uname -m) in
+    x86_64) loader='\EFI\systemd\systemd-bootx64.efi' ;;
+    aarch64) loader='\EFI\systemd\systemd-bootaa64.efi' ;;
+esac
+for old in $(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} Reliaburger OS.*/\1/p'); do
+    efibootmgr -q -b "$old" -B || true
+done
+efibootmgr -q -c -d "$disk" -p 1 -L "Reliaburger OS" -l "$loader" || exit 1
+new=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} Reliaburger OS.*/\1/p' | head -n 1)
+[ -n "$new" ] || exit 1
+order=$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -vx "$new" | paste -sd, -)
+efibootmgr -q -o "$new${order:+,$order}"
+echo "$new"

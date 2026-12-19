@@ -188,13 +188,16 @@ pub const CHECKS: &[CheckKind] = &[
             "registry-lost-images",
             "registry-needs-mtls",
             "registry-redundancy",
+            "api-listen-misses-advertise",
         ],
         sources: &["registry"],
         tests: "Asks every node's Pickle registry whether it's listening, reaches its peers \
                 and holds enough copies of each layer. An image with a layer no live node \
                 holds is critical; a plaintext cluster, a registry that's down or \
                 unreachable, or layers below `[images] redundancy` is a warning. On a \
-                one-node cluster one copy is all there can be, so that row stays OK.",
+                one-node cluster one copy is all there can be, so that row stays OK. A \
+                node whose API listener misses its advertise address is a warning too: \
+                the registry's own replication calls the API there.",
         docs: "11_images-and-volumes.md#image-durability-and-cleanup",
         manual: "images-and-volumes",
     },

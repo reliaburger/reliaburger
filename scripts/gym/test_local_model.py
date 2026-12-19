@@ -297,6 +297,14 @@ class ProposingServer(unittest.TestCase):
         self.assertEqual(local_model.mcp_argv({"GYM_LOCAL_NAMESPACE": "shop"}), ["mcp"])
         self.assertEqual(local_model.mcp_argv({"GYM_SOLVER_TOKEN": "read-only"}), ["mcp"])
 
+    def test_a_game_days_chaos_token_gets_the_fault_tools_in_its_namespace(self):
+        # #2845: `relish mcp --chaos` offers fault_inject and fault_clear,
+        # pinned to the game day's namespace.
+        self.assertEqual(
+            local_model.mcp_argv({"GYM_SOLVER_TOKEN": "chaos", "GYM_GAME_DAY_NAMESPACE": "shop"}),
+            ["mcp", "--chaos", "--namespace", "shop"],
+        )
+
 
 class RelishCommand(unittest.TestCase):
     def test_the_mcp_server_and_patch_builds_are_refused(self):

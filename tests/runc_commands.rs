@@ -466,3 +466,114 @@ async fn repeated_runtime_queries_keep_only_the_latest_terminal_mutation() {
         .await
         .unwrap();
 }
+
+/// The generation's mutation collection, at the path its claim supervises.
+fn mutations(root: &Path, generation: &impl serde::Serialize) -> OwnedCommands {
+    let generation: String =
+        serde_json::from_value(serde_json::to_value(generation).unwrap()).unwrap();
+    OwnedCommands::new(
+        root.join("intents/records")
+            .join(instance().0)
+            .join("generations")
+            .join(generation)
+            .join("mutations"),
+        bun(),
+    )
+}
+
+/// #2628: a read such as `runc state` or `nft list` changes nothing a crash
+/// could leave half done, so it runs without a durable command record and
+/// its 13 flushes. It still answers through the claim, after every earlier
+/// mutation, and an ordinary mutation still leaves its record.
+#[tokio::test]
+async fn a_query_runs_without_a_command_record() {
+    use reliaburger::grill::command::{ClaimedCommandExecutor, RuntimeCommandExecutor};
+    let root = tempfile::tempdir().unwrap();
+    let journal = journal(root.path());
+    let id = instance();
+    let claim = journal
+        .claim(&id, None)
+        .await
+        .unwrap()
+        .publish(&spec())
+        .await
+        .unwrap();
+    let generation = claim.record().unwrap().generation.clone();
+    let executor = ClaimedCommandExecutor::new(claim.supervise_commands(bun()).unwrap());
+    let collection = mutations(root.path(), &generation);
+
+    let output = executor
+        .query("/bin/sh", &["-c", "printf read; exit 3"])
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, b"read");
+    assert_eq!(output.exit_code, Some(3));
+    assert!(collection.inventory().await.unwrap().is_empty());
+
+    let output = executor.output("/bin/sh", &["-c", "exit 0"]).await.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert_eq!(collection.inventory().await.unwrap().len(), 1);
+    let output = executor.query("/bin/sh", &["-c", "exit 0"]).await.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert_eq!(collection.inventory().await.unwrap().len(), 1);
+
+    // A sealed generation answers no ordinary query, as it admits no
+    // ordinary mutation.
+    let cleanup = executor.seal(Duration::from_secs(15)).await.unwrap();
+    assert!(executor.query("/bin/sh", &["-c", "exit 0"]).await.is_err());
+    let output = cleanup.query("/bin/sh", &["-c", "exit 0"]).await.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    cleanup.finish(None).await.unwrap();
+}
+
+/// A query reads what earlier mutations did, so like a mutation it waits
+/// for one a predecessor Bun left running (#734) instead of overtaking it.
+#[tokio::test]
+async fn a_query_waits_for_a_mutation_its_predecessor_left_running() {
+    use reliaburger::grill::command::{ClaimedCommandExecutor, RuntimeCommandExecutor};
+    let root = tempfile::tempdir().unwrap();
+    // The fixture child starts `bun` as its owner inside the wait below, so
+    // pay that first launch here (#1149).
+    let _ = bun();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "runtime_command_fixture", "--nocapture"])
+        .env("RELIABURGER_COMMAND_FIXTURE", root.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for(&root.path().join("ready")).await;
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    let journal = journal(root.path());
+    let id = instance();
+    let generation = journal.observe(&id).await.unwrap();
+    let executor = ClaimedCommandExecutor::new(
+        journal
+            .claim(&id, generation)
+            .await
+            .unwrap()
+            .supervise_commands(bun())
+            .unwrap(),
+    );
+    let release = root.path().join("release");
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(release, "continue").unwrap();
+    });
+    let late = root.path().join("late-mutation").display().to_string();
+    let output = executor
+        .query("/bin/sh", &["-c", &format!("test -f '{late}'")])
+        .await
+        .expect("the predecessor's finishing mutation refused the query");
+    assert_eq!(output.exit_code, Some(0), "the query overtook a mutation");
+    releaser.await.unwrap();
+    executor
+        .seal(Duration::from_secs(15))
+        .await
+        .unwrap()
+        .finish(None)
+        .await
+        .unwrap();
+}

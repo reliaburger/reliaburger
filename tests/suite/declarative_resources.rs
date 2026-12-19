@@ -79,12 +79,7 @@ async fn single_node_leader(id: u64) -> Arc<CouncilNode> {
     );
     node.initialize(members).await.unwrap();
     let node = Arc::new(node);
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 

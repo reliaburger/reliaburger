@@ -3014,9 +3014,10 @@ mod tests {
                 share(name, &apps)
             })
             .collect();
-        let started = std::time::Instant::now();
+        // No wall-clock bound: a CPU budget here only measures how busy the
+        // host is and how slow the build (#2955). `make test-hollow` times
+        // a real 100-node summary against its 1 s budget.
         let summary = assemble(&inputs);
-        assert!(started.elapsed() < std::time::Duration::from_millis(250));
         let apps = summary.apps.value.as_ref().unwrap();
         assert_eq!((apps.total, apps.running), (1000, 1000));
         let json = serde_json::to_string(&summary).unwrap();

@@ -1931,15 +1931,18 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Hang guards: the 30 ms upstream timeout is what's under test, and
+        // its connection is already in the listener's backlog. 300 ms and
+        // 30 ms failed a busy host (#2955).
         let response = tokio::time::timeout(
-            Duration::from_millis(300),
+            Duration::from_secs(5),
             tcp_lookup(address, &build_dns_query("example.com")),
         )
         .await
         .unwrap();
         assert_eq!(response[3] & 15, RCODE_SERVFAIL);
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), upstream.accept())
+            tokio::time::timeout(Duration::from_secs(2), upstream.accept())
                 .await
                 .is_ok(),
             "external name never reached upstream"

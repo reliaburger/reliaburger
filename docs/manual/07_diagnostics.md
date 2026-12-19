@@ -428,6 +428,7 @@ means, the numbers that decide it and the line of code that does (see
 | `registry-lost-images` | critical | No live node holds every layer of an image |
 | `registry-needs-mtls` | warning | A plaintext cluster's registry can't replicate |
 | `registry-redundancy` | warning | A node's registry is down, unreachable or under-replicated |
+| `api-listen-misses-advertise` | warning | A node's API listens on an address (loopback, say) that doesn't cover its advertise address, so peers and its own image pulls can't reach it |
 | `token-expired` | warning | An API token has expired (not one `relish mcp` made) |
 | `token-expiring` | warning | An API token expires within 14 days (not one `relish mcp` made) |
 | `admin-token-old` | warning | An admin token's secret is over 90 days old |

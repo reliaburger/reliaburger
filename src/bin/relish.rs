@@ -1351,8 +1351,9 @@ enum Command {
         #[arg(long, requires = "reinstall")]
         reinstall_again: bool,
         /// Wipe this machine's disk without asking if it isn't blank
-        /// (repeat for more). Other used disks are wiped only after a yes
-        /// at this terminal; with no terminal, they're left alone.
+        /// (repeat for more), unless it holds a node's data. Other used
+        /// disks, and a node's, are wiped only after a yes at this
+        /// terminal; with no terminal, they're left alone.
         #[arg(long = "wipe", value_name = "MAC", value_parser = parse_mac)]
         wipe: Vec<reliaburger::relish::netboot::MacAddress>,
         /// Which iPXE build PXE firmware gets: snp drives the network card
@@ -7015,10 +7016,10 @@ mod tests {
         );
     }
 
-    /// Every `relish ...` command quoted in backticks in `source`'s
-    /// non-test half, cut before its first argument placeholder or flag.
+    /// Every `relish ...` command quoted in backticks in `source`, outside
+    /// its `#[cfg(test)]` items, cut before its first argument placeholder or flag.
     fn quoted_relish_commands(source: &str) -> Vec<Vec<String>> {
-        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let code = reliaburger::relish::agent::source::production_lines(source).join("\n");
         code.match_indices("`relish ")
             .map(|(start, opening)| {
                 let rest = &code[start + opening.len()..];

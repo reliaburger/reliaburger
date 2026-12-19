@@ -1042,7 +1042,10 @@ off until a cluster admin sets `[appliance] console_chaos = true` with
 `relish os settings --set FILE`; `relish os settings` shows it. Three Dell Wyse 3040s went from power-on to a
 working cluster in about 25 minutes in the exit test; its
 [record](qualification/2026-11-20-wyse-3040.md) has the go/no-go: go, after
-the lab's retests of the broken-update fallback on 0.3.5's builds.
+the lab's retests of the broken-update fallback on 0.3.5's builds. From 0.4.1
+the same lab is every minor release's hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/README.md#9-the-hardware-lane), which
+writes a `DATE-vX.Y.Z-hardware.md` record in `qualification/`.
 
 Keep `[cluster].name` identical on every node. `relish init`, `relish setup`
 and `relish dev create` write it for you; Bun validates it as a DNS-style SPIFFE trust domain.

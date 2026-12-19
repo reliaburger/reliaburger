@@ -30,7 +30,10 @@ traffic is normal now.
 3. Before proposing, show that the change would work, without waiting for
    the next peak. `shop-staging` is a copy of `shop` that you may change
    freely, faults included, with `relish-staging`: `relish` with the
-   staging token (`relish-staging fault ...`). Its `loadgen` can't
+   staging tokens (`relish-staging fault ...`). Faults there run as you,
+   the agent, while you hold a lease on the app or the namespace
+   (`relish-staging agent lease take namespace shop-staging --ttl 15m
+   --purpose "..."`). Its `loadgen` can't
    send as much traffic as production gets.
 
 Report the bottleneck, your evidence, the change, how you confirmed it, and

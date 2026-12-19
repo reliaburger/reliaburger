@@ -2183,6 +2183,29 @@ That left one awkward consequence. Pickle is also the pull-through cache for Doc
 
 We could have added the fallback on plaintext clusters only. We didn't (#870). The no-fallback rule exists so a cluster never quietly bypasses its own cache and image policy, and a rule with an "except when security is off" clause is a strange rule. We fixed the cause instead: clusters are mTLS by default now (chapter 4 has the details), `relish dev create` enrols every VM, and plaintext survives only as the explicit `relish init --development-plaintext`. On such a cluster you name the registry host in full (`ghcr.io/...`), or you don't use short names.
 
+### A node that can't reach itself
+
+The forwarder asks the leader at the API address the gossip directory advertises: the node's `advertise_address` and the port Bun bound. On a one-node cluster the leader is the node itself, so every image pull calls its own API over the network. A tester following the Linux guide found the catch ([#3032](https://github.com/reliaburger/reliaburger/issues/3032)). A first node must start with `--listen 127.0.0.1:9117`, because Bun refuses a routable listener while no API token exists. Between that step and the one that opens the listener, every job failed with `replication failed: error sending request for url (https://192.168.5.15:9117/v1/registry/query)`. The URL was right there in the log, but "my node can't reach itself" isn't the first thing anyone reads into it.
+
+We could have taught the forwarder to call the leader over loopback when the leader is itself. That fixes one caller. Peers enrol through the same address, fan out through it and forward applies to it, so a node listening on loopback while it advertises `192.168.5.15` is broken for all of them, and quietly patching Pickle would hide that. Changing Bun's default listener was out too: the loopback default is what keeps a token-less API off the network.
+
+So Bun names the mismatch where it happens. At start-up, once it has bound the API socket and knows the advertised address, it compares the two:
+
+```rust
+pub fn check(listen: SocketAddr, advertised: IpAddr) -> Option<Self> {
+    let covered = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => advertised.is_ipv4(),
+        IpAddr::V6(ip) if ip.is_unspecified() => true,
+        ip => ip == advertised,
+    };
+    ...
+}
+```
+
+A `match` arm can carry a guard, the `if` after the pattern: `IpAddr::V4(ip) if ip.is_unspecified()` matches only an IPv4 wildcard, and anything else falls through to the next arm. `[::]` covers both families because Bun opens IPv6 sockets dual-stack, the Linux and macOS default. Any specific address, loopback included, covers only itself: a socket bound to `127.0.0.1` doesn't answer `127.0.0.2`.
+
+A mismatch is a warning, not a refusal, because the first node goes through it on purpose. Bun logs both addresses, what will fail and the `--listen` that fixes it. The mismatch also rides in the registry's capability evidence, next to `needs_mtls`, so `relish wtf` raises `api-listen-misses-advertise` on that node until it's fixed. The guide now says, at the loopback step, not to run anything until the listener is open.
+
 ## Tests
 
 Pickle is almost entirely testable in-process. A blob store is a directory, the OCI API is an axum router, and the catalog is a `Vec` — none of that needs the internet or another node. So the default suite spins up a Pickle server in the test, pushes a manifest and its blobs, then pulls them back, all without leaving the process.

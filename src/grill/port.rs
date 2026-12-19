@@ -236,6 +236,19 @@ impl PortAllocator {
         allocated.contains(port)
     }
 
+    /// Every port currently allocated, reserved or shared, in order. The
+    /// perimeter firewall closes those inside the range to non-members
+    /// (#2537).
+    pub async fn ports(&self) -> std::collections::BTreeSet<u16> {
+        let allocated = self.allocated.lock().await;
+        allocated
+            .exclusive
+            .iter()
+            .chain(allocated.shared.keys())
+            .copied()
+            .collect()
+    }
+
     /// Number of ports currently held, a shared one counted once.
     pub async fn allocated_count(&self) -> usize {
         let allocated = self.allocated.lock().await;
@@ -276,8 +289,9 @@ mod tests {
         assert!(end <= 32768, "default range reaches {end}");
     }
 
-    /// The only test that probes the host. It holds the port it probes, so
-    /// it depends on no fixed port number. Every other test here checks
+    /// The only test that probes the host. It leases the port it probes, so
+    /// it depends on no fixed port number, and nobody can take the port
+    /// between the drop and the allocation (#3030). Every other test here checks
     /// bookkeeping only and builds its allocator `without_host_probe()`:
     /// another listener on the runner, even a sibling test in the same
     /// nextest run, would otherwise make the allocator skip a port (#1711).
@@ -285,8 +299,8 @@ mod tests {
     async fn allocator_skips_a_port_bound_on_the_host() {
         // A host daemon listening on a port must never be shadowed by a
         // DNAT'd published port (#700).
-        let host = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let taken = host.local_addr().unwrap().port();
+        let taken = crate::testkit::ports::reserve_port_block(1).unwrap();
+        let host = std::net::TcpListener::bind(("0.0.0.0", taken)).unwrap();
         let allocator = PortAllocator::new(taken, taken + 1);
         assert!(matches!(
             allocator.allocate().await,
@@ -378,6 +392,16 @@ mod tests {
 
         alloc.release(port).await.unwrap();
         assert!(!alloc.is_allocated(port).await);
+    }
+
+    #[tokio::test]
+    async fn ports_lists_allocations_and_reservations_until_released() {
+        let alloc = PortAllocator::new(10000, 10010).without_host_probe();
+        let allocated = alloc.allocate().await.unwrap();
+        alloc.reserve(40000).await.unwrap();
+        assert_eq!(alloc.ports().await, [allocated, 40000].into());
+        alloc.release(allocated).await.unwrap();
+        assert_eq!(alloc.ports().await, [40000].into());
     }
 
     #[tokio::test]

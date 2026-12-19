@@ -68,12 +68,7 @@ impl TestCluster {
         )]);
         node.initialize(members).await.unwrap();
         let council = Arc::new(node);
-        for _ in 0..80 {
-            if council.is_leader().await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        crate::cluster_support::wait_until_leading(&council).await;
         let (cluster_key, _) =
             secret::generate_age_keypair(AgeKeyScope::ClusterWide, &ikm, 0).unwrap();
         council

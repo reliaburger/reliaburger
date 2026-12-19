@@ -1515,6 +1515,11 @@ mod tests {
                 faults: available(vec![FaultObservation {
                     id: 7,
                     fault_type: "delay".to_string(),
+                    kind: crate::smoker::types::FaultType::Delay {
+                        delay_ns: 300_000_000,
+                        jitter_ns: 0,
+                        source_app: None,
+                    },
                     target: "api".to_string(),
                     target_app: None,
                     namespace: None,
@@ -2559,6 +2564,11 @@ mod tests {
         FaultObservation {
             id,
             fault_type: "delay".to_string(),
+            kind: crate::smoker::types::FaultType::Delay {
+                delay_ns: 300_000_000,
+                jitter_ns: 0,
+                source_app: None,
+            },
             target: format!("svc-{id}"),
             target_app: None,
             namespace: None,

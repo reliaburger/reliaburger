@@ -7,6 +7,8 @@ use std::time::Duration;
 use reliaburger::grill::runc::RuncGrill;
 use reliaburger::grill::{ContainerState, Grill, ImageStore, InstanceId, OciSpec};
 
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 #[path = "support/runc_residue.rs"]
 mod runc_residue;
 
@@ -664,7 +666,7 @@ async fn runc_owned_cancelled_preparation_keeps_its_worker_until_queued_cleanup(
     let ready = root.path().join("prepare-ready");
     let release = root.path().join("release-preparation");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = netns ] && [ \"$2\" = add ]; then\n  touch {}\n  i=0\n  while [ ! -f {} ]; do i=$((i+1)); if [ \"$i\" -gt 1000 ]; then exit 90; fi; sleep 0.02; done\nfi\nexec {} \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = -batch ]; then\n  touch {}\n  i=0\n  while [ ! -f {} ]; do i=$((i+1)); if [ \"$i\" -gt 1000 ]; then exit 90; fi; sleep 0.02; done\nfi\nexec {} \"$@\"\n",
         quote(&ready),
         quote(&release),
         quote(&real_ip)
@@ -825,6 +827,7 @@ async fn following_a_large_capture_after_a_restart_does_not_hold_the_runtime() {
         }
         last
     });
+    let host = host_lateness::HostLateness::start();
     let mut longest_stall = Duration::ZERO;
     let started = std::time::Instant::now();
     while !consumer.is_finished() && started.elapsed() < Duration::from_secs(120) {
@@ -832,6 +835,8 @@ async fn following_a_large_capture_after_a_restart_does_not_hold_the_runtime() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         longest_stall = longest_stall.max(tick.elapsed());
     }
+    let lateness = host.worst();
+    drop(host);
     let last = consumer.await.unwrap();
     stream.abort();
     restarted.kill(&id).await.unwrap();
@@ -843,9 +848,13 @@ async fn following_a_large_capture_after_a_restart_does_not_hold_the_runtime() {
         last.position.unwrap().end_offset,
         LINES * (LINE.len() as u64 + 1)
     );
+    // The bug held the runtime for minutes. A host too busy to run a thread
+    // on time stalls the 1 ms timer too, whatever the replay does, so the
+    // probe's worst stall is added to the second (#2955).
     assert!(
-        longest_stall < Duration::from_secs(1),
-        "replaying the capture held the runtime for {longest_stall:?}"
+        longest_stall < Duration::from_secs(1) + lateness,
+        "replaying the capture held the runtime for {longest_stall:?}, \
+         with the host up to {lateness:?} late"
     );
 }
 
