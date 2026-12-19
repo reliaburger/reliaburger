@@ -307,6 +307,9 @@ pub fn spawn_leader_scheduler(
     tokio::spawn(async move {
         let mut reconstruction = ReconstructionController::new(reconstruction_config);
         let mut was_leader = false;
+        // The cordon record as this leader last saw it, for the timeline
+        // (#2106). `None` until it first reads one as leader.
+        let mut seen_cordons: Option<crate::cluster::cordon::Cordons> = None;
         let mut backlog_warning: Option<String> = None;
         if let Some(readiness) = &readiness {
             readiness
@@ -336,6 +339,7 @@ pub fn spawn_leader_scheduler(
             }
             was_leader = is_leader;
             if !is_leader {
+                seen_cordons = None;
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
                 if backlog_warning.take().is_some()
@@ -347,6 +351,8 @@ pub fn spawn_leader_scheduler(
             }
 
             let desired = council.desired_state().await;
+            let cordon_changes = cordon_changes_since(&mut seen_cordons, &desired.cordons);
+            record_cordon_events(&cordon_changes, events.as_ref()).await;
             let mut members = membership_rx.borrow().clone();
             members.retain(|member| {
                 !desired
@@ -495,7 +501,7 @@ pub fn spawn_leader_scheduler(
             let mut plans = 0;
             let (quota_blocked, unschedulable) = loop {
                 plans += 1;
-                // Build the cache ONCE per pass, cordon mid-upgrade nodes, and
+                // Build the cache ONCE per pass, mark the cordoned nodes, and
                 // plan every app against a single mutable reservation view so
                 // apps planned in the same pass reserve against each other. The
                 // old code rebuilt a fresh cache per app, so two apps that
@@ -508,14 +514,7 @@ pub fn spawn_leader_scheduler(
                     // unknown capacity would place blindly.
                     continue 'tick;
                 }
-                crate::meat::filter::apply_upgrade_cordon(
-                    &mut cache,
-                    desired.active_upgrade.as_ref(),
-                );
-                crate::meat::filter::apply_os_rollout_cordon(
-                    &mut cache,
-                    desired.os_rollout.as_ref(),
-                );
+                crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
 
                 let pass_members = PassMembers {
                     unheard: unheard_nodes(&alive, &reports, stale_node_grace),
@@ -1182,6 +1181,93 @@ async fn record_placement_events(
     }
 }
 
+/// What changed in the cordon record since this leader last looked, and
+/// remember what it holds now (#2106). The first look after gaining
+/// leadership only seeds `seen`: the previous leader already recorded how
+/// the record got there. A mark set and cleared between two ticks leaves
+/// no change behind.
+fn cordon_changes_since(
+    seen: &mut Option<crate::cluster::cordon::Cordons>,
+    now: &crate::cluster::cordon::Cordons,
+) -> Vec<crate::cluster::cordon::CordonChange> {
+    let changes = match seen.as_ref() {
+        Some(before) if before != now => now.changes_since(before),
+        _ => Vec::new(),
+    };
+    if seen.as_ref() != Some(now) {
+        *seen = Some(now.clone());
+    }
+    changes
+}
+
+/// The timeline's words for one change to the cordon record, and its
+/// machine-readable facts.
+fn cordon_event(
+    change: &crate::cluster::cordon::CordonChange,
+) -> (String, BTreeMap<String, String>) {
+    let (what, _) = change.reason.describe();
+    let message = if change.set {
+        format!(
+            "{} cordoned by {what} (set by {}): it takes no new work",
+            change.node, change.set_by
+        )
+    } else if change.still_cordoned {
+        format!(
+            "{}: {what}'s cordon cleared (set by {}); still cordoned for another reason",
+            change.node, change.set_by
+        )
+    } else {
+        format!(
+            "{} uncordoned: {what}'s cordon cleared (set by {}), the last it held",
+            change.node, change.set_by
+        )
+    };
+    let details = BTreeMap::from([
+        ("reason".to_string(), change.reason.to_string()),
+        ("set_by".to_string(), change.set_by.clone()),
+        (
+            "change".to_string(),
+            if change.set { "set" } else { "cleared" }.to_string(),
+        ),
+        (
+            "still_cordoned".to_string(),
+            change.still_cordoned.to_string(),
+        ),
+    ]);
+    (message, details)
+}
+
+/// Record one `cordon` event per change on this node, for `relish timeline`.
+async fn record_cordon_events(
+    changes: &[crate::cluster::cordon::CordonChange],
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    if changes.is_empty() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut store = events.write().await;
+    for change in changes {
+        let (message, details) = cordon_event(change);
+        store.record_with_details(
+            now,
+            crate::bun::events::EventKind::Cordon,
+            crate::bun::events::EventSeverity::Info,
+            None,
+            None,
+            Some(change.node.clone()),
+            message,
+            details,
+        );
+    }
+}
+
 /// Alive members whose reports went stale more than `grace` ago (D28).
 ///
 /// A node can stay alive in gossip while its report worker is wedged. Its
@@ -1265,15 +1351,9 @@ pub fn plan_pass(
         .map(NodeId::new)
         .collect();
     let os_rollout_cordoned: HashSet<NodeId> = desired
-        .os_rollout
-        .iter()
-        .flat_map(|rollout| {
-            rollout
-                .nodes
-                .iter()
-                .filter(|node| rollout.is_node_cordoned(&node.node_id))
-                .map(|node| NodeId::new(node.node_id.as_str()))
-        })
+        .cordons
+        .holding(crate::cluster::cordon::CordonReason::OsRollout)
+        .map(NodeId::new)
         .collect();
     let liveness = Liveness {
         alive,
@@ -1888,9 +1968,12 @@ enum HomeWait {
     /// The node is alive but this leader has no fresh report from it: a new
     /// leader, or a report worker that stalled long enough to go stale.
     Unreported,
-    /// The node reported it isn't ready, is cordoned for an upgrade, or
-    /// lacks a capability the app needs.
+    /// The node reported it isn't ready, or lacks a capability the app
+    /// needs.
     NotReady,
+    /// The cordon record holds the node (#2106): it takes no new work, and
+    /// starting the app again there is new work.
+    Cordoned,
     /// The node is ready but short of room.
     NoRoom,
 }
@@ -1901,6 +1984,7 @@ impl std::fmt::Display for HomeWait {
             HomeWait::Away => "it is out of the cluster; decommission it to move the app",
             HomeWait::Unreported => "it hasn't reported fresh state",
             HomeWait::NotReady => "it isn't ready",
+            HomeWait::Cordoned => "it is cordoned",
             HomeWait::NoRoom => "it has no room yet",
         })
     }
@@ -1926,7 +2010,7 @@ impl VolumeHome<'_> {
     /// the node no longer matches. Anything else makes the app wait, because
     /// its data is still there: the node being out of the cluster (a bun
     /// restart announces Left, a reboot goes Suspect then Dead, #423), a
-    /// stale or missing report, not ready, cordoned for an upgrade, or full.
+    /// stale or missing report, not ready, cordoned, or full.
     fn reserve(
         self,
         app_id: &crate::meat::types::AppId,
@@ -1971,6 +2055,9 @@ impl VolumeHome<'_> {
             }
             if !node_can_run(node, spec, self.dns_required) {
                 return wait(HomeWait::NotReady);
+            }
+            if node.cordoned {
+                return wait(HomeWait::Cordoned);
             }
             let asked = demand.entry(node_id).or_default();
             *asked = asked.saturating_add(&resources);
@@ -3082,6 +3169,8 @@ fn build_cluster_cache(
                 .get(&member.node_id)
                 .is_some_and(|report| report.evidence.ready)
                 && capability_report.is_none_or(|capability| !capability.egress_degraded),
+            // The cordon record sets it: `meat::filter::apply_cordons`.
+            cordoned: false,
             capabilities: capability_report
                 .map(|capability| capability.capabilities.clone())
                 .unwrap_or_default(),
@@ -8775,6 +8864,7 @@ image = "web:v1"
             allocated: Resources::default(),
             labels,
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -10158,7 +10248,12 @@ image = "web:v1"
         let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
 
         desired.os_rollout = Some(os_rollout_on("home", OsNodePhase::Draining));
-        crate::meat::filter::apply_os_rollout_cordon(&mut cache, desired.os_rollout.as_ref());
+        desired.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::OsRollout,
+            &desired.os_rollout.as_ref().unwrap().cordoned_nodes(),
+            "OS rollout r1",
+        );
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
         let decisions =
             plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
         assert!(decisions.is_empty(), "draining: {decisions:?}");
@@ -10764,7 +10859,6 @@ image = "web:v1"
         assert_eq!(nodes_of(&decisions[0]), ["n1", "n2"]);
     }
 
-    /// A cordoned (upgrade) node receives nothing.
     #[test]
     fn decommissioned_node_is_not_scheduled_from_stale_reports() {
         let mut cache = ClusterStateCache::new();
@@ -10802,13 +10896,18 @@ image = "web:v1"
     #[test]
     fn cordoned_node_receives_no_placement() {
         let mut cache = ClusterStateCache::new();
-        let mut cordoned = sched_node("up", 4000, BTreeMap::new());
-        cordoned.ready = false; // apply_upgrade_cordon would set this
-        cache.set_node(cordoned);
+        cache.set_node(sched_node("up", 4000, BTreeMap::new()));
 
         let mut desired = DesiredState::default();
         let a = AppId::new("a", "prod");
         desired.apps.insert(a.clone(), app_spec(100, 1));
+        desired.cordons.set(
+            "up",
+            crate::cluster::cordon::CordonReason::Upgrade,
+            "upgrade up-1",
+            1,
+        );
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
 
         let alive = HashSet::from([NodeId::new("up")]);
         let mut quotas = QuotaLedger::default();
@@ -10817,6 +10916,219 @@ image = "web:v1"
             decisions.is_empty(),
             "a cordoned node must not receive placements: {decisions:?}"
         );
+    }
+
+    /// A pass planned from the cordon record, as the leader's loop plans it.
+    fn plan_with_cordons(
+        cache: &mut ClusterStateCache,
+        desired: &DesiredState,
+        alive: &[&str],
+    ) -> Vec<crate::meat::types::SchedulingDecision> {
+        crate::meat::filter::apply_cordons(cache, &desired.cordons);
+        let alive: HashSet<NodeId> = alive.iter().map(|name| NodeId::new(*name)).collect();
+        plan_scheduling_pass(cache, desired, &alive, &mut QuotaLedger::default())
+    }
+
+    /// #2106: a cordon keeps new work off a node, not the work it runs. A
+    /// replica already there stays, for every reason that doesn't move
+    /// work; the OS rollout's moves it, as its reboot needs, and so does the
+    /// node-drain fault's.
+    #[test]
+    fn a_cordon_keeps_what_the_node_runs_unless_its_reason_moves_work() {
+        use crate::cluster::cordon::CordonReason;
+
+        for reason in CordonReason::ALL {
+            let mut cache = ClusterStateCache::new();
+            cache.set_node(sched_node("n1", 4000, BTreeMap::new()));
+            cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+            let mut desired = DesiredState::default();
+            let app = AppId::new("web", "default");
+            desired.apps.insert(app.clone(), app_spec(100, 1));
+            desired.scheduling.insert(app, placed_on(&["n1"]));
+            desired.cordons.set("n1", reason, "someone", 1);
+
+            let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
+
+            if reason.moves_work() {
+                assert_eq!(decisions.len(), 1, "{reason}: {decisions:?}");
+                assert_eq!(nodes_of(&decisions[0]), ["n2"], "{reason}");
+            } else {
+                assert!(decisions.is_empty(), "{reason} moved work: {decisions:?}");
+            }
+        }
+    }
+
+    /// #2106: a node-drain fault withdraws its node's readiness on the node
+    /// itself, so the node reports not ready while the fault's mark holds
+    /// it. Its replicas move at once, as the fault means them to, and the
+    /// cordon says so too (`moves_work`), so the record and what happens
+    /// agree.
+    #[test]
+    fn a_node_drain_fault_moves_what_its_unready_node_runs() {
+        use crate::cluster::cordon::CordonReason;
+
+        assert!(CordonReason::Fault.moves_work());
+        let mut cache = ClusterStateCache::new();
+        let mut faulted = sched_node("n1", 4000, BTreeMap::new());
+        faulted.ready = false; // the node's own `node:chaos-drain` check
+        cache.set_node(faulted);
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        let mut desired = DesiredState::default();
+        let app = AppId::new("web", "default");
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app, placed_on(&["n1"]));
+        desired
+            .cordons
+            .set("n1", CordonReason::Fault, "node-drain fault 1", 1);
+
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
+
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["n2"]);
+    }
+
+    /// A scale-up keeps the replica on the cordoned node and puts the new
+    /// one elsewhere.
+    #[test]
+    fn a_scale_up_places_nothing_new_on_a_cordoned_node() {
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(sched_node("n1", 4000, BTreeMap::new()));
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        let mut desired = DesiredState::default();
+        let app = AppId::new("web", "default");
+        desired.apps.insert(app.clone(), app_spec(100, 3));
+        desired.scheduling.insert(app, placed_on(&["n1"]));
+        desired.cordons.set(
+            "n1",
+            crate::cluster::cordon::CordonReason::Operator,
+            "alice",
+            1,
+        );
+
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
+
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["n1", "n2", "n2"]);
+    }
+
+    /// A daemon set's copy on a cordoned node stays; a cordoned node that
+    /// has none gets none.
+    #[test]
+    fn a_daemon_stays_on_a_cordoned_node_and_none_is_added_to_one() {
+        let mut desired = DesiredState::default();
+        let app = AppId::new("mon", "system");
+        let mut spec = app_spec(100, 1);
+        spec.replicas = Replicas::DaemonSet;
+        desired.apps.insert(app.clone(), spec);
+        desired.scheduling.insert(app, placed_on(&["n1"]));
+        desired.cordons.set(
+            "n1",
+            crate::cluster::cordon::CordonReason::Operator,
+            "alice",
+            1,
+        );
+        desired.cordons.set(
+            "n2",
+            crate::cluster::cordon::CordonReason::Fault,
+            "node-drain fault 1",
+            1,
+        );
+
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(sched_node("n1", 4000, BTreeMap::new()));
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(sched_node("n1", 4000, BTreeMap::new()));
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        cache.set_node(sched_node("n3", 4000, BTreeMap::new()));
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        let mut nodes = nodes_of(&decisions[0]);
+        nodes.sort();
+        assert_eq!(nodes, ["n1", "n3"]);
+    }
+
+    /// A volume app started again waits for its home while an operator
+    /// holds it cordoned: starting it there is new work, and starting it
+    /// anywhere else would start it on an empty volume.
+    #[test]
+    fn a_volume_app_waits_while_its_home_is_cordoned() {
+        let (mut desired, mut cache) = stopped_and_applied_again(app_with_volume(100));
+        desired.cordons.set(
+            "home",
+            crate::cluster::cordon::CordonReason::Operator,
+            "alice",
+            1,
+        );
+
+        let decisions = plan_with_cordons(&mut cache, &desired, &["busy", "home"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        desired
+            .cordons
+            .clear("home", crate::cluster::cordon::CordonReason::Operator);
+        let (_, mut cache) = stopped_and_applied_again(app_with_volume(100));
+        let decisions = plan_with_cordons(&mut cache, &desired, &["busy", "home"]);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["home"]);
+    }
+
+    /// #2106: a new leader seeds what it has seen without an event, then
+    /// records one event per mark set or cleared.
+    #[tokio::test]
+    async fn the_leader_records_a_timeline_event_per_cordon_change() {
+        use crate::bun::events::{EventKind, EventStore};
+        use crate::cluster::cordon::{CordonReason, Cordons};
+
+        let mut seen = None;
+        let mut record = Cordons::default();
+        record.set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
+        assert!(
+            cordon_changes_since(&mut seen, &record).is_empty(),
+            "seeding"
+        );
+
+        record.set("n1", CordonReason::Operator, "alice", 1);
+        let changes = cordon_changes_since(&mut seen, &record);
+        assert_eq!(changes.len(), 1);
+        assert!(
+            cordon_changes_since(&mut seen, &record).is_empty(),
+            "no change"
+        );
+
+        record.clear("n1", CordonReason::Upgrade);
+        let mut changes = changes;
+        changes.extend(cordon_changes_since(&mut seen, &record));
+        record.clear("n1", CordonReason::Operator);
+        changes.extend(cordon_changes_since(&mut seen, &record));
+        assert_eq!(changes.len(), 3);
+
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        record_cordon_events(&changes, Some(&events)).await;
+        let store = events.read().await;
+        let recorded = store.recent(10, None, None);
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded.iter().all(|event| event.kind == EventKind::Cordon
+            && event.node.as_deref() == Some("n1")));
+        let messages: Vec<&str> = recorded
+            .iter()
+            .map(|event| event.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "n1 cordoned by an operator (set by alice): it takes no new work",
+                "n1: the bun upgrade's cordon cleared (set by upgrade up-1); \
+                 still cordoned for another reason",
+                "n1 uncordoned: an operator's cordon cleared (set by alice), the last it held",
+            ]
+        );
+        assert_eq!(recorded[0].details["reason"], "operator");
+        assert_eq!(recorded[0].details["change"], "set");
+        assert_eq!(recorded[2].details["still_cordoned"], "false");
     }
 
     /// Daemon convergence: a daemon app fans out to every eligible node, so
@@ -11977,6 +12289,7 @@ mod audit_pending_reservations {
             allocated: Resources::default(),
             labels,
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -12038,6 +12351,7 @@ mod audit_daemon_self_reservation {
             allocated: Resources::default(),
             labels,
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -12115,6 +12429,7 @@ mod reconstructed_daemon_reservations {
             allocated: Resources::default(),
             labels: BTreeMap::new(),
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -12200,6 +12515,7 @@ mod audit_placement_revalidation {
             allocated: Resources::default(),
             labels,
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -12335,6 +12651,7 @@ mod revalidation_in_place {
             allocated: Resources::default(),
             labels: BTreeMap::from([("zone".to_string(), zone.to_string())]),
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -12708,6 +13025,7 @@ mod scheduler_policy {
             allocated: Resources::default(),
             labels: BTreeMap::new(),
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,

@@ -2172,6 +2172,214 @@ async fn decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_c
     fixture.root.cancel();
 }
 
+/// The nodes the council has placed `app` on, by name.
+async fn placed_nodes(nodes: &[WiredNode], among: &[usize], app: &str) -> BTreeSet<String> {
+    let Some(leader) = leader_of(nodes, among).await else {
+        return BTreeSet::new();
+    };
+    nodes[leader]
+        .council
+        .desired_state()
+        .await
+        .scheduling
+        .get(&AppId::new(app, "default"))
+        .into_iter()
+        .flatten()
+        .map(|placement| placement.node_id.0.clone())
+        .collect()
+}
+
+/// A bun upgrade swapping `node`'s binary, with no orchestrator driving it:
+/// the cordon record's second reason for the test below.
+fn upgrade_holding(node: &str) -> reliaburger::upgrade::types::ClusterUpgradeState {
+    use reliaburger::upgrade::types::{
+        ClusterUpgradePhase, ClusterUpgradeState, NodeRole, NodeUpgradePhase, NodeUpgradeRecord,
+        UpgradeDirection,
+    };
+    ClusterUpgradeState {
+        upgrade_id: "up-cordon".into(),
+        target_version: "0.4.1".parse().unwrap(),
+        binaries: Vec::new(),
+        parallel: 1,
+        direction: UpgradeDirection::Upgrade,
+        phase: ClusterUpgradePhase::UpgradingWorkers,
+        registry_address: String::new(),
+        allow_downgrade: false,
+        nodes: vec![NodeUpgradeRecord {
+            node_id: node.into(),
+            address: String::new(),
+            role: NodeRole::Worker,
+            platform: None,
+            from_version: None,
+            phase: NodeUpgradePhase::Directed,
+            since: None,
+            directive_retry: None,
+        }],
+    }
+}
+
+/// #2106: an operator's cordon lives in the council, so it survives a
+/// leader change, and neither leader places new work on the node. With a
+/// second reason on it, clearing the operator's leaves the node cordoned;
+/// clearing the last lets work back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons() {
+    use reliaburger::cluster::cordon::CordonReason;
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(330, vec![], true, None).await];
+    for index in 331..333 {
+        let seed = fixture.gossip(330);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2];
+    let (leader, [held, other]) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+    let held_name = nodes[held].name.clone();
+
+    let response = write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::Cordon {
+            node_id: held_name.clone(),
+            reason: CordonReason::Operator,
+            set_by: "alice".into(),
+            set_at_unix_ms: 1_797_674_400_000,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+
+    // A daemon set goes on every node but the cordoned one.
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("before-failover", "default"),
+            spec: Box::new(daemonset_spec(600)),
+        },
+    )
+    .await;
+    wait_until("the daemon placed", Duration::from_secs(60), async || {
+        placed_nodes(&nodes, &all, "before-failover").await.len() == 2
+    })
+    .await;
+    assert!(
+        !placed_nodes(&nodes, &all, "before-failover")
+            .await
+            .contains(&held_name)
+    );
+
+    // The leader dies; the new one reads the same record.
+    kill(&nodes[leader]).await;
+    let survivors = [held, other];
+    let successor = wait_for_leader(&nodes, &survivors, Duration::from_secs(90)).await;
+    assert!(
+        nodes[successor]
+            .council
+            .desired_state()
+            .await
+            .cordons
+            .holds(&held_name, CordonReason::Operator)
+    );
+    write_through_leader(
+        &nodes,
+        &survivors,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("after-failover", "default"),
+            spec: Box::new(daemonset_spec(600)),
+        },
+    )
+    .await;
+    wait_until(
+        "the second daemon placed",
+        Duration::from_secs(90),
+        async || {
+            !placed_nodes(&nodes, &survivors, "after-failover")
+                .await
+                .is_empty()
+        },
+    )
+    .await;
+    // A few passes later, still nothing on the cordoned node.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let placed = placed_nodes(&nodes, &survivors, "after-failover").await;
+    assert_eq!(placed, BTreeSet::from([nodes[other].name.clone()]));
+
+    // A second reason: a bun upgrade reaches the node.
+    let response = write_through_leader(
+        &nodes,
+        &survivors,
+        RaftRequest::UpgradeStart {
+            state: Box::new(upgrade_holding(&held_name)),
+            replaces: None,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+    let response = write_through_leader(
+        &nodes,
+        &survivors,
+        RaftRequest::Uncordon {
+            node_id: held_name.clone(),
+            reason: CordonReason::Operator,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+    let leader_now = wait_for_leader(&nodes, &survivors, Duration::from_secs(30)).await;
+    let record = nodes[leader_now].council.desired_state().await.cordons;
+    assert!(record.is_cordoned(&held_name), "the upgrade still holds it");
+    assert!(!record.holds(&held_name, CordonReason::Operator));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !placed_nodes(&nodes, &survivors, "after-failover")
+            .await
+            .contains(&held_name)
+    );
+
+    // The last reason goes, and the daemon set reaches the node.
+    write_through_leader(
+        &nodes,
+        &survivors,
+        RaftRequest::UpgradeClear {
+            upgrade_id: "up-cordon".into(),
+        },
+    )
+    .await;
+    wait_until(
+        "the daemon placed on the uncordoned node",
+        Duration::from_secs(60),
+        async || {
+            placed_nodes(&nodes, &survivors, "after-failover")
+                .await
+                .contains(&held_name)
+        },
+    )
+    .await;
+    fixture.root.cancel();
+}
+
 /// POST `manifest` to `node`'s apply route as `bearer`, answering the
 /// status and body, or `None` when the node is gone.
 async fn post_apply(node: &WiredNode, bearer: &str, manifest: &str) -> Option<(u16, String)> {
