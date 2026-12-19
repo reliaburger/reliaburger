@@ -10734,9 +10734,19 @@ on what.
 
 The watchdog's integration test does on purpose what we suspect Bun does
 by accident. It builds a two-worker runtime whose threads are named
-`stall-worker`, begins a turn and then calls `std::thread::sleep` for
-1.5 s on the worker. The test checks for exactly one snapshot, with the
-`stall-worker` thread marked as the loop's, in `S`, in `nanosleep`. Earlier
+`stall-worker`, begins a turn and then blocks the worker in
+`std::sync::mpsc::Receiver::recv_timeout`, a plain blocking wait on a
+channel that only the watchdog's sink sends on, once the snapshot is taken.
+The test checks for exactly one snapshot, with the `stall-worker` thread
+marked as the loop's, in `S`, in `futex`. It first slept a fixed 1.5 s,
+which a starved watchdog could miss (#2955), and then slept in 50 ms steps
+until the snapshot came. That one failed in a CI coverage run on a runner
+short of memory (#3087): the snapshot found the worker in `R` with no
+syscall. Nothing was wrong with the watchdog. A thread that wakes from a
+sleep is runnable until a CPU picks it up, and on a busy machine that wait
+can be long; wake twenty times a second and sooner or later the snapshot
+lands in one. The watchdog reported exactly what the thread was doing. A
+single wait that nothing but the snapshot ends leaves no such window. Earlier
 we said blocking a test runtime on purpose proves only that tokio behaves
 like tokio. That's still true, and it's what we need here: a worker that
 really is stuck, for the watchdog to see.
