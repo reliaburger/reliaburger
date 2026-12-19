@@ -9,8 +9,8 @@
 #                  benchmarks changed, the script that gates on them, or
 #                  criterion's version
 #   macos        - run the portable suite on macOS (one job)
-#   s3           - log export, council backups or the S3 client changed, or
-#                  the script that gives `make test-s3` its server
+#   s3           - log export or search, council backups or the S3 client
+#                  changed, or the script that gives `make test-s3` its server
 #   portable     - run portable Linux: with `code`, or alone to save a train's
 #                  dependency cache (below)
 #   tested_by    - the merge-queue run that already tested a train push's
@@ -211,8 +211,8 @@ while IFS= read -r file; do
     esac
     # What `make test-s3` sends to an S3 server (#1534).
     case "$file" in
-        src/ketchup/export.rs | src/council/backup.rs | src/object_storage.rs | \
-            scripts/test-s3.sh) s3=true ;;
+        src/ketchup/export.rs | src/ketchup/remote_query.rs | src/council/backup.rs | \
+            src/object_storage.rs | scripts/test-s3.sh) s3=true ;;
     esac
 done <<<"$changed"
 
