@@ -30,6 +30,9 @@ from test_k8s import K8S, FakeK8sCluster, executable
 # Its servers bind without a reverse lookup of their address (#3051).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import no_lookup_http  # noqa: E402
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
 
 WRAPPER = Path(local_model.__file__).resolve()
 CRASH_ANSWER = {"app": "web", "namespace": "default", "node": "gym-1", "fault_kind": "crash_loop",
@@ -300,6 +303,14 @@ class ProposingServer(unittest.TestCase):
         # Only an agent token gets the proposing tools, whatever else is set.
         self.assertEqual(local_model.mcp_argv({"GYM_LOCAL_NAMESPACE": "shop"}), ["mcp"])
         self.assertEqual(local_model.mcp_argv({"GYM_SOLVER_TOKEN": "read-only"}), ["mcp"])
+
+    def test_a_game_days_chaos_token_gets_the_fault_tools_in_its_namespace(self):
+        # #2845: `relish mcp --chaos` offers fault_inject and fault_clear,
+        # pinned to the game day's namespace.
+        self.assertEqual(
+            local_model.mcp_argv({"GYM_SOLVER_TOKEN": "chaos", "GYM_GAME_DAY_NAMESPACE": "shop"}),
+            ["mcp", "--chaos", "--namespace", "shop"],
+        )
 
 
 class RelishCommand(unittest.TestCase):

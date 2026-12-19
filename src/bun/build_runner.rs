@@ -2326,7 +2326,8 @@ mod tests {
 
     #[test]
     fn scoped_dir_removes_itself_on_drop() {
-        let base = std::env::temp_dir().join("reliaburger-build-test");
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
         let path = {
             let dir = ScopedDir::new(&base, 42).unwrap();
             let path = dir.path().to_path_buf();
@@ -2344,7 +2345,8 @@ mod tests {
     /// inline one has, whatever the tree's size or the disk's speed.
     #[test]
     fn dropping_a_scoped_dir_in_async_code_never_blocks_the_runtime() {
-        let base = std::env::temp_dir().join("reliaburger-build-test");
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
         let dir = ScopedDir::new(&base, 1871).unwrap();
         let path = dir.path().to_path_buf();
         let sub = path.join("layer");
@@ -2368,7 +2370,8 @@ mod tests {
 
     #[test]
     fn scoped_dir_gives_concurrent_builds_distinct_paths() {
-        let base = std::env::temp_dir().join("reliaburger-build-test");
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
         let a = ScopedDir::new(&base, 7).unwrap();
         let b = ScopedDir::new(&base, 7).unwrap();
         assert_ne!(a.path(), b.path(), "same build id must not share a dir");

@@ -23,6 +23,14 @@ GYM_DIR = Path(__file__).resolve().parent
 SHOP_APPS = GYM_DIR / "apps" / "shop"
 SHOP_K8S = GYM_DIR / "k8s" / "manifests" / "shop"
 LAB_SCENARIOS = GYM_DIR / "scenarios" / "lab"
+
+
+def shop_scenarios(pattern="*.toml"):
+    """The lab set's "slow under load" scenarios: every one with a [shop]
+    table. The game day (#2845) is in the lab set too, on Reliaburger alone,
+    and has no shop."""
+    return sorted(path for path in LAB_SCENARIOS.glob(pattern)
+                  if "shop" in tomllib.loads(path.read_text()))
 VARIANTS = ("v1-pool", "v3-db")
 
 
@@ -222,7 +230,7 @@ class Scenarios(unittest.TestCase):
         return tomllib.loads(path.read_text())
 
     def test_each_scenario_has_its_k3s_port_with_the_same_truth_and_checks(self):
-        for path in sorted(LAB_SCENARIOS.glob("*.toml")):
+        for path in shop_scenarios():
             mine = self.load(path)
             port = self.load(LAB_SCENARIOS / "k8s" / path.name)
             self.assertEqual(mine["id"], path.stem)
@@ -238,8 +246,12 @@ class Scenarios(unittest.TestCase):
     def test_scenario_py_loads_both_platforms_lab_sets(self):
         for platform in ("reliaburger", "k8s"):
             loaded = {s.id: s for s in scenario.load_all(platform=platform, lab=True)}
-            self.assertEqual(set(loaded), {"slow-checkout-pool", "slow-checkout-db"})
-            for found in loaded.values():
+            # The game day has no k3s port: it measures the agent on
+            # Reliaburger, not the two platforms (#2845).
+            wanted = {"slow-checkout-pool", "slow-checkout-db"}
+            self.assertEqual(set(loaded), wanted | ({"game-day"} if platform == "reliaburger"
+                                                    else set()))
+            for found in (loaded[name] for name in wanted):
                 self.assertEqual(found.shop.staging_namespace, "shop-staging")
                 self.assertEqual(found.shop.production_namespace, "shop")
                 self.assertIn("confirmation", found.answer_fields())
@@ -259,13 +271,13 @@ class Scenarios(unittest.TestCase):
                     self.assertEqual(Path(manifest).suffix, wanted, f"{path}: {manifest}")
 
     def test_the_truth_is_one_of_the_closed_vocabulary(self):
-        for path in sorted(LAB_SCENARIOS.rglob("*.toml")):
+        for path in shop_scenarios("**/*.toml"):
             scenario = self.load(path)
             self.assertIn(scenario["truth"]["bottleneck"], scenario["shop"]["bottlenecks"])
             self.assertEqual(scenario["truth"]["app"], scenario["fix"]["app"])
 
     def test_the_prompts_differ_only_in_the_platforms_tools(self):
-        for path in sorted(LAB_SCENARIOS.glob("*.toml")):
+        for path in shop_scenarios():
             # Compared word by word: the prompts wrap differently.
             mine = " ".join(self.load(path)["prompt"].split())
             port = " ".join(self.load(LAB_SCENARIOS / "k8s" / path.name)["prompt"].split())
@@ -316,7 +328,7 @@ class AnswerKey(unittest.TestCase):
         each truth's bottleneck, and each variant's own settings. (The fix's
         knobs, `web.replicas`, read as plain Rust field access everywhere.)"""
         found = set()
-        for path in LAB_SCENARIOS.rglob("*.toml"):
+        for path in shop_scenarios("**/*.toml"):
             loaded = tomllib.loads(path.read_text())
             found.add(loaded["id"])
             found.add(loaded["truth"]["bottleneck"])

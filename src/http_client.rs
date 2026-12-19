@@ -73,7 +73,8 @@ mod tests {
         pki: &TestPki,
     ) -> (std::net::SocketAddr, Arc<Mutex<Vec<Option<Vec<u8>>>>>) {
         let _ = crate::tls_provider::ring().install_default();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = crate::tls_provider::server_config_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![rustls::pki_types::CertificateDer::from(

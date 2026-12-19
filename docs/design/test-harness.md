@@ -72,6 +72,7 @@ be visible until we remove its race.
 | `make test-s3` | Log export and a council backup round trip through S3: a throwaway local SeaweedFS, or a real bucket with `RELIABURGER_TEST_S3_URL` | Linux, a pinned SeaweedFS binary that `scripts/test-s3.sh` downloads and starts; `main`, nightly, and PRs touching the S3 client, log export or council backups |
 | `make test-ci-scripts`, `make check-ignored` | The CI scripts' fixtures; every `#[ignore]` names its owner | Every pull request ("CI policy") and `make ci` |
 | `make ci` | `fmt-check`, `lint`, `test`, `test-doc`, `test-ci-scripts`, `check-ignored` | Local; CI runs the same pieces as separate jobs |
+| `scripts/ci/tmp_leaks.py` | A run leaves nothing in `$TMPDIR` (#3039): wraps `make test`, `test-macos`, `test-doc` and each `test-ci-scripts` suite, failing on leftovers ([docs/testing.md](../testing.md#temporary-files)) | Wherever those targets run; CI's portable Linux run goes through `make coverage`, which doesn't use it |
 | `make ci-bench` | `make ci`, then `make bench` | Local |
 | `make bench` | Criterion transport and 5–250-node gossip measurements, the 1k and 10k node scheduling pass, and policy evaluation | `main`, nightly, and PRs touching gossip, the scheduler, the policy engine or their benches |
 | `make bench-large` | Criterion 500- and 1,000-node measurements | `main`, nightly, and PRs touching gossip |

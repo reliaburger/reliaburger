@@ -18,16 +18,19 @@ max_replicas = 5
 
 # What the agent may do here (design section 2, "Namespaces and
 # credentials"): deploy, scale, inject faults, read logs and metrics, in
-# shop-staging and nowhere else. It narrows a human-kind Deployer token
-# named gym-staging, scoped to this namespace; an agent-kind token can't
-# write anywhere today (#2845). In shop the agent keeps its agent-kind
-# token, which reads and proposes. Faults also need the node's [testing]
-# policy to allow inject_workload_faults, which the lab's node config sets.
-# TODO(#1679): the runner creates the token (`relish token create --name
-# gym-staging --role deployer --namespaces shop-staging`) and hands it to
-# the solver beside its agent token.
+# shop-staging and nowhere else, with two tokens the runner makes. Faults go
+# with its own agent token, made with the fault grant (#2845: `relish token
+# create --name gym-staging-chaos --agent --role deployer --namespaces
+# shop-staging --faults`), so the audit names the agent for each one; it
+# injects only while it holds a lease there. Deploys and scaling go with a
+# human-kind Deployer token named gym-staging, scoped to this namespace and
+# narrowed by the block below, because an agent token never changes desired
+# state. In shop the agent keeps its agent-kind token, which reads and
+# proposes. Faults also need the node's [testing] policy to allow
+# inject_workload_faults and inject_agent_workload_faults, which the lab's
+# node config sets.
 [permission.gym-staging]
-actions = ["deploy", "scale", "fault", "logs", "metrics"]
+actions = ["deploy", "scale", "logs", "metrics"]
 apps = ["*"]
 namespaces = ["shop-staging"]
 

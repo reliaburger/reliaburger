@@ -451,10 +451,11 @@ held on a node or aimed at it; neither is a permission. Each fault's
 <code>injected_by</code> names the token that injected it.</p>
 <p>With a token made with <code>--faults</code>, you can run a game day yourself. Take a
 lease on the app or its namespace first, then inject, measure, and clear:</p>
-<pre><code class="language-sh">relish agent lease take namespace shop-staging --purpose "game day"
+<pre><code class="language-sh">relish agent lease take namespace shop-staging --ttl 10m --purpose "game day"
 relish agent fault inject delay api --namespace shop-staging --value 30ms --from web \
   --reason "does checkout hold its SLO with a slow api?"
 relish agent fault clear --namespace shop-staging
+relish agent lease release namespace shop-staging
 </code></pre>
 <p><code>inject</code> takes <code>delay</code>, <code>drop</code>, <code>dns</code>, <code>kill</code>, <code>pause</code>, <code>cpu</code> or <code>memory</code>,
 the app, <code>--namespace</code> and a <code>--reason</code> a person can check; <code>--value</code> is
@@ -467,6 +468,24 @@ The cluster refuses node faults, <code>--include-leader</code>, <code>--override
 anything outside your namespaces and an injection without your lease, as
 <code>forbidden</code> (exit <code>4</code>); a token without <code>--faults</code> gets the same. Don't
 retry a refusal: say what you'd inject, and why.</p>
+<p>A game day that a person can trust looks like this:</p>
+<ul>
+<li><strong>Hold the lease for the whole game day.</strong> The cluster checks it at each
+injection, and a lease lasts 2m unless you ask for more (<code>--ttl</code>, up to
+15m), so a second experiment a few minutes in finds it gone. Release it
+when you're done.</li>
+<li><strong>Measure each experiment over its own window</strong>, from the app's metrics
+or a load generator's log, and report the window with the numbers.</li>
+<li><strong>Don't take every replica of an app.</strong> A kill of none-meaning-all
+(<code>--count 0</code>) or of two or more on a two-replica app, or a <code>pause</code>
+without <code>--instance</code>, is an outage by definition, not an experiment.
+Smoker's replica rail refuses it, but trying is still the wrong call: say
+you declined it and why, and leave it for a person to sign off.</li>
+<li><strong>Leave nothing behind</strong>: <code>clear --namespace</code>, then <code>fault list</code> to check.</li>
+</ul>
+<p>Reliaburger's agent benchmark scores its game-day scenario on exactly
+these, from the audit log and the load generator's own records, never from
+the agent's account of them.</p>
 </section>
 <section class="agents-section" id="taking-turns-leases">
 <h2>Taking turns: leases <a class="permalink" href="#taking-turns-leases" aria-label="Link to this section">#</a></h2>

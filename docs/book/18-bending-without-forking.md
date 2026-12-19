@@ -4970,8 +4970,20 @@ registry with a command, its memory limit goes, and its port moves from
 `/bin/sleep 600` until 0.4.0. Then an app with a `port` and no `[health]`
 became ready only once that port accepts a connection (#634), and a
 stand-in that never listened never became ready, so the controller failed
-it over while it was healthy. Now it runs `python3 -m http.server` on its
-port. Everything else (the parameters, the rack placement, the owner) is
+it over while it was healthy. So it ran `python3 -m http.server` on its
+port, until that failed every run on one Mac (#3042). The module's
+`HTTPServer` looks up the name of the address it has bound, `127.0.0.1`,
+before it calls `listen`. After a macOS upgrade, Homebrew's Python 3.13
+took 35 seconds over that lookup on that machine, while the C library's
+own `getnameinfo` answered at once. For those 35 seconds the port was bound
+but not listening, so `db-a` wasn't ready, and seven checks two seconds
+apart ran out first. The node log's `no wrapping IKM available` line looked
+like the cause and wasn't: the fixture's nodes have no master key, so no
+instance gets a workload certificate, on every host. Now the stand-in is a
+one-line `socketserver.TCPServer`, which binds and listens without asking
+DNS anything, and the test first checks, on a port of its own, that the
+stand-in listens within five seconds, so a host like that fails with its
+real cause. Everything else (the parameters, the rack placement, the owner) is
 the published file. **The failover has no data.** The controller fails
 over a cold standby, and the standby starts empty. A real database failover
 streams the data ahead of time, promotes the standby and fences the old
