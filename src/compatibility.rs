@@ -485,9 +485,10 @@ pub struct Compatibility {
 /// parsing the text. A list without `kind` doesn't decode, so a node from
 /// before can't hand the rail a list it would misread as "nothing out of
 /// service"; the 0.4.1 bump already keeps that node out of the cluster.
-/// The cordon record (#2106): `DesiredState::cordons` (no serde default)
-/// and `RaftRequest::Cordon` and `Uncordon`. An older node can't read the
-/// entry or the snapshot; this bump already keeps it out.
+/// The cordon record (#2106): `DesiredState::cordons` (no serde default),
+/// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
+/// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
+/// can't read the entry or the snapshot; this bump already keeps it out.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
