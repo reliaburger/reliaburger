@@ -819,7 +819,7 @@ async fn a_request_after_an_early_answer_does_not_reuse_that_connection() {
     }
     // Each early answer cost its connection: the plain POSTs that followed
     // went on new ones.
-    assert!(accepted.load(Ordering::SeqCst) >= runs + 1);
+    assert!(accepted.load(Ordering::SeqCst) > runs);
     shutdown.cancel();
 }
 
