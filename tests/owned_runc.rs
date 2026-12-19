@@ -113,11 +113,9 @@ fn assert_absent(root: &Path, id: &InstanceId) {
         );
     }
     assert!(!reliaburger::grill::netns::namespace_path(id).exists());
-    assert!(
-        !Path::new("/sys/class/net")
-            .join(reliaburger::grill::netns::host_veth_name(id))
-            .exists()
-    );
+    assert!(!runc_residue::link_exists(
+        &reliaburger::grill::netns::host_veth_name(id)
+    ));
 }
 
 #[tokio::test]
@@ -1479,11 +1477,9 @@ async fn actual_host_reboot_preserves_holds_and_retires_original_execution() {
             let reference: reliaburger::grill::runc_intent::NetworkReference =
                 serde_json::from_value(evidence["reference"].clone()).unwrap();
             assert!(!reliaburger::grill::netns::namespace_path(&id).exists());
-            assert!(
-                !Path::new("/sys/class/net")
-                    .join(reliaburger::grill::netns::host_veth_name(&id))
-                    .exists()
-            );
+            assert!(!runc_residue::link_exists(
+                &reliaburger::grill::netns::host_veth_name(&id)
+            ));
             assert!(!Path::new("/sys/fs/cgroup").join(&id.0).exists());
             assert!(
                 root.join("state").join(&id.0).exists(),
@@ -1778,11 +1774,9 @@ async fn runc_a_panicking_test_leaves_no_container_or_network_behind() {
     wait_gone(init).await;
     assert!(!root.exists(), "{} survived the panic", root.display());
     assert!(!reliaburger::grill::netns::namespace_path(&id).exists());
-    assert!(
-        !Path::new("/sys/class/net")
-            .join(reliaburger::grill::netns::host_veth_name(&id))
-            .exists()
-    );
+    assert!(!runc_residue::link_exists(
+        &reliaburger::grill::netns::host_veth_name(&id)
+    ));
     assert!(!routed(address), "{address} is still routed");
 }
 
@@ -2379,13 +2373,9 @@ mod capacity_contract {
                     assert!(
                         !reliaburger::grill::netns::namespace_path(&entry.instance_id).exists()
                     );
-                    assert!(
-                        !Path::new("/sys/class/net")
-                            .join(reliaburger::grill::netns::host_veth_name(
-                                &entry.instance_id
-                            ))
-                            .exists()
-                    );
+                    assert!(!crate::runc_residue::link_exists(
+                        &reliaburger::grill::netns::host_veth_name(&entry.instance_id)
+                    ));
                 }
             })
             .await

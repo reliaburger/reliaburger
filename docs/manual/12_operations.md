@@ -534,7 +534,7 @@ the target's now, and nothing else starts it until someone looks.
 The council refuses a move, and says why, for an app with a managed volume
 (carrying volumes comes in a later 0.4.1 step), one that reads a host path,
 a daemon set, an app whose rollout is in flight, a replica already moving,
-and a target that's retired. An app may have as many replicas moving at once
+and a target that's retired or cordoned. An app may have as many replicas moving at once
 as its `[deploy] max_unavailable` allows, and at least one.
 
 ## Sizing a node's disk

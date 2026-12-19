@@ -127,7 +127,7 @@ was deleted, or that waited longer than `PREPARE_DEADLINE_MS`; the source keeps
 Admission runs in the state machine, against desired state, so every node
 decides the same way. A move is refused, by name, when the app doesn't exist;
 the ordinal isn't placed on the named source; source and target are one node;
-the target is retired; the app is a daemon set; it reads a host path (its data
+the target is retired or cordoned (for any reason, #2106); the app is a daemon set; it reads a host path (its data
 stays on its node, as for a drain); it has a managed volume (until step 2); it
 has a rollout in flight; the replica is moving already or its last move needs
 recovery; the app already has `max(1, max_unavailable)` replicas moving; or
@@ -159,5 +159,3 @@ and every move must end: completed, cancelled or recovery-required.
   (`AppRollouts::active`), and the leader cancels a move whose app gets a
   new spec before activation. A move doesn't yet hold a step of its own in
   the rollout's per-app budget; a drain (#656) that moves replicas will.
-- **The cordon record** ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)):
-  a cordoned target will be refused once the record merges.

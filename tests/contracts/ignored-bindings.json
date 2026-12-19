@@ -415,6 +415,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced"

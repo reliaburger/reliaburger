@@ -332,6 +332,8 @@ pub struct Admission {
     pub daemon_set: bool,
     /// Whether the target node is retired.
     pub target_retired: bool,
+    /// Whether the target node is cordoned, for any reason (#2106).
+    pub target_cordoned: bool,
     /// Whether the app has a rollout in flight (#1776).
     pub rollout_in_flight: bool,
     /// How many of the app's replicas may be down at once: its `[deploy]`
@@ -411,6 +413,9 @@ pub enum MoveRefusal {
     /// The app has managed volumes, which this build can't carry yet.
     #[error("app {0} has a managed volume, and moving volumes isn't supported yet")]
     ManagedVolumes(String),
+    /// The target is cordoned: it takes no new work.
+    #[error("node {0} is cordoned, so it takes no new work; uncordon it or move elsewhere")]
+    TargetCordoned(String),
     /// A daemon set runs one copy on every node it fits; there's nowhere to
     /// move one to.
     #[error("app {0} runs one copy per node, so its replicas don't move")]
@@ -613,6 +618,9 @@ impl Moves {
         if admission.target_retired {
             return Err(MoveRefusal::TargetRetired(target.to_string()));
         }
+        if admission.target_cordoned {
+            return Err(MoveRefusal::TargetCordoned(target.to_string()));
+        }
         if admission.daemon_set {
             return Err(MoveRefusal::DaemonSet(app));
         }
@@ -809,6 +817,7 @@ mod tests {
             host_paths: false,
             daemon_set: false,
             target_retired: false,
+            target_cordoned: false,
             rollout_in_flight: false,
             max_unavailable: 1,
         }
@@ -894,6 +903,14 @@ mod tests {
                 },
                 "b",
                 MoveRefusal::TargetRetired("b".into()),
+            ),
+            (
+                Admission {
+                    target_cordoned: true,
+                    ..admission()
+                },
+                "b",
+                MoveRefusal::TargetCordoned("b".into()),
             ),
             (
                 Admission {

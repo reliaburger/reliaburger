@@ -820,10 +820,10 @@ name = "Parquet export and SQL search"
 status = "beta"
 since = "0.1.0"
 summary = "Logs and metrics export as Parquet to disk or object storage, and `relish logs-search` queries them with SQL."
-restrictions = "The gate exports to a local directory only; object storage is tested in CI against a local S3 server."
+restrictions = "From 0.4.1 the gate exports node 1's logs to a local S3 server (SeaweedFS) on the soak host, on probation. `relish logs-search` can't read an `s3://` or `gs://` archive in 0.4.0: copy it locally first."
 issues = []
 docs = ["docs/manual/04_observability.md#remote-metrics-archives", "docs/manual/04_observability.md#logs"]
-evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534)."
+evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534). From 0.4.1 the soak's s3 feature (scripts/release/soak_features/s3.py, on probation) checks every Parquet file leaving node 1's store is in the bucket byte for byte, and runs `relish logs-search` over the bucket each cycle; against 0.4.0's relish that search fails with DataFusion's 'No suitable object store found for s3://' (found 19 December 2026 with a local SeaweedFS)."
 
 [[group.feature]]
 name = "Alerts and webhooks"
@@ -877,10 +877,10 @@ name = "Sync from a Git repository"
 status = "beta"
 since = "0.1.0"
 summary = "The leader keeps the cluster in step with a repository, deletions included, and can verify commit signatures."
-restrictions = "Not exercised by the release gate. Policy writes that come through GitOps aren't audited yet."
+restrictions = "The release gate exercises it from 0.4.1, on probation, over `git://` with no credentials and no signed commits. Policy writes that come through GitOps aren't audited yet."
 issues = [1312]
 docs = ["docs/manual/12_operations.md#gitops", "docs/design/gitops-lettuce.md"]
-evidence = "GitOps config in Raft and per-resource apply since 0.2.1 (#693); `relish gitops` since then. scripts/demo/gitops.sh demonstrates it; no soak uses it. #1312 in Later."
+evidence = "GitOps config in Raft and per-resource apply since 0.2.1 (#693); `relish gitops` since then. scripts/demo/gitops.sh demonstrates it. From 0.4.1 the soak runs a Git server on the host (scripts/release/sustained/features/gitops.sh, soak_features/gitops.py, on probation): a commit every cycle, a deletion every third and an unsigned script commit the cluster must refuse, each within 120 s outside fault windows; no gate has run it yet. #1312 in Later."
 
 # --- Upgrades ----------------------------------------------------------------
 
@@ -1200,7 +1200,7 @@ summary = "A controller is an ordinary app with a namespace-scoped token that re
 restrictions = "Before 1.0, any release may change the JSON shapes it reads and writes."
 issues = []
 docs = ["docs/manual/15_writing-a-controller.md", "docs/manual/15_writing-a-controller.md#how-stable-is-this"]
-evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster (#1322)."
+evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster (#1322). From 0.4.1 the soak runs a host `script` controller with a scoped token (scripts/release/soak_controller.py, soak_features/controller.py, on probation): soak-owned must follow its count within 120 s, an apply without the owner must be skipped, and its event stream must be open again within 120 s of every leader kill; no gate has run it yet."
 
 [[group.feature]]
 name = "Wasm extension modules"

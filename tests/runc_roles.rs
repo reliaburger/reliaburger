@@ -984,6 +984,10 @@ async fn a_seal_whose_owner_dies_before_the_drain_refuses_at_once() {
             .contains("recover")
     );
     drop(workloads);
+    // The helper's owner records its workload's exit as it goes. Waiting
+    // for it keeps that write out of a root already deleted, which it
+    // would make again in $TMPDIR (#3039).
+    wait_for_no_owners(root.path()).await;
 }
 
 /// A stop reads the launcher's state before it seals, and that read is one

@@ -2684,6 +2684,59 @@ the real `curl … | sh` install against it on every host we advertise.
    `rotate-workload`, `finalise-workload`, `retire-jwt`); a fast tier the
    first four.
 
+   0.4.1's gate adds three features (soak coverage plan chunks M, N and O),
+   all on probation in their first gate (question 11 of the
+   [0.4.1 plan](plans/2026-12-06-plan-0.4.1.md)). Two of them run a server
+   on the Mac that the guests reach as `host.lima.internal`, Lima's name for
+   the host. Each runs under
+   [`soak_host_service.py`](../scripts/release/soak_host_service.py), which
+   stops it (SIGTERM to its process group, SIGKILL after 10 s) when the
+   feature's finish hook asks, when the harness's PID goes, or after the
+   run's length plus six hours, so a killed harness can't leave one behind.
+   Both listen on loopback ports only, chosen once and kept in the metadata
+   so a resumed run serves the same address.
+
+   The `gitops` feature (chunk M) runs `git daemon` with one repository in
+   `gitops/` in the evidence, and points the cluster at
+   `git://host.lima.internal:PORT/soak.git` with `relish gitops set`,
+   polling every 15 s. The repository declares the namespace `soak-gitops`
+   and two busybox apps. Each cycle slot commits the next step (a changed
+   env on `soak-git-a`), cycles 2, 5 … delete `soak-git-b` and the next
+   puts it back, and cycles 1, 4, 7 commit an app with a `script` and no
+   signature, which the cluster must refuse while it keeps running the
+   commit before, then revert it. Every commit must be running (applied,
+   the spec at its step, ready instances, the deleted app gone from every
+   node) within 120 s of the push. A final owes 4 commits, 2 deletions and
+   2 refusals (inventory items `feature:gitops:commit`, `delete`,
+   `unsigned`); a fast tier one of each.
+
+   The `s3` feature (chunk N) runs SeaweedFS (`weed mini`, the pinned build
+   `make test-s3` uses; `scripts/test-s3.sh --fetch-weed` fetches it) with
+   one bucket, `soak-export`, and keys made for the run. Node 1 exports its
+   logs to `s3://soak-export/logs` instead of the soak's directory, its Bun
+   given the server's address and keys by a systemd drop-in, and a marker
+   (`/var/lib/reliaburger/soak-export/logs.elsewhere`) takes node 1's logs
+   out of the core's export check, which this feature then makes against
+   the bucket: every Parquet file that leaves node 1's store must be in the
+   bucket, byte for byte, read back and hashed. Each cycle slot runs
+   `relish logs-search` over the bucket from the Mac (`feature:s3:search`,
+   4 in a final, 1 in a fast tier). The server's data stays in `s3/data`
+   in the evidence until the finish removes it.
+
+   The `controller` feature (chunk O) runs
+   `soak-controller`, a host `script` app
+   ([`soak_controller.py`](../scripts/release/soak_controller.py), so each
+   node's allowlist gains `/bin/sh`) with a deployer token scoped to
+   `soak-ctl`. It follows the event stream and keeps `soak-owned`, which it
+   applies with `owner = "soak-controller"`, at the count the harness
+   writes to every node each cycle (2, 1, 2 …); the cluster must run that
+   count, owned by the controller, within 120 s. Cycles 0, 3 and 6 apply
+   `soak-owned` without its owner, which the cluster must skip, and the
+   controller's event stream must be open again within 120 s of every
+   leader kill (read from its own log, pulled from every node at each
+   check). A final owes 4 counts and 2 skipped applies
+   (`feature:controller:scale`, `owner`).
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any

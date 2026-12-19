@@ -2211,6 +2211,12 @@ ready" through its `Display`. A node withheld for two reasons gets the more
 lasting one: a node an OS rollout is restarting is also unready, but "cordoned
 by the OS rollout" tells you when it ends.
 
+In 0.4.1 the cordoned causes stopped asking the upgrade and the rollout
+separately. `council_cause` reads the council's one cordon record (#2106),
+and the enum grew `CordonedByOperator` and `CordonedByFault`: a node a
+`relish fault node-drain` holds now says so, rather than just "not ready"
+([Moving Day](20-moving-day.md#job-grants-status-nodes-and-the-timeline)).
+
 When does a run count as waiting on withheld nodes? `WithheldView::waiting`
 answers:
 

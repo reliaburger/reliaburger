@@ -291,6 +291,9 @@ pub enum UnplacedReason {
     HostPortTaken,
     /// Every node that could run it is short of CPU, memory or GPUs.
     NoRoom,
+    /// Every node is cordoned (#2106): the cordon record keeps new work off
+    /// them all. Appended last, after the variants older entries name.
+    EveryNodeCordoned,
 }
 
 impl fmt::Display for UnplacedReason {
@@ -309,6 +312,7 @@ impl fmt::Display for UnplacedReason {
                 "every node that could run it already has its port taken"
             }
             UnplacedReason::NoRoom => "no node that can run it has room",
+            UnplacedReason::EveryNodeCordoned => "every node is cordoned; relish nodes says why",
         })
     }
 }

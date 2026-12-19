@@ -176,6 +176,7 @@ impl Simulation {
             host_paths: false,
             daemon_set: false,
             target_retired: false,
+            target_cordoned: false,
             rollout_in_flight: false,
             max_unavailable: 1,
         }
