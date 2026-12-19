@@ -317,6 +317,41 @@ mod tests {
         );
     }
 
+    /// #657 with #2121: a cold move claims both of its copies while it holds
+    /// the replica, so neither the source's nor the target's is removable,
+    /// though one of them is no longer where the app is placed.
+    #[test]
+    fn a_move_claims_both_of_its_copies() {
+        let mut moving = desired("prod", "db", &["/data"], &["node-2"], &["node-2"]);
+        moving.moving_copies = vec!["node-1".into(), "node-2".into()];
+        let apps = [moving];
+        for node in ["node-1", "node-2"] {
+            let ownership = volume_ownership(&apps, node, "prod", "db", "/data");
+            assert_eq!(
+                ownership,
+                VolumeOwnership::Claimed(VolumeClaim::Moving { node: node.into() }),
+                "{node}"
+            );
+        }
+        let VolumeOwnership::Claimed(claim) =
+            volume_ownership(&apps, "node-1", "prod", "db", "/data")
+        else {
+            unreachable!()
+        };
+        assert!(
+            claim
+                .refusal("prod", "db", "/data")
+                .contains("a move of prod/db")
+        );
+        // The move ends: node-1's copy is left behind, as before.
+        let mut ended = apps[0].clone();
+        ended.moving_copies.clear();
+        assert!(matches!(
+            volume_ownership(&[ended], "node-1", "prod", "db", "/data"),
+            VolumeOwnership::Unclaimed(Unclaimed::LeftBehind { .. })
+        ));
+    }
+
     fn stopped(mut app: DesiredAppEvidence) -> DesiredAppEvidence {
         app.stopped = true;
         app

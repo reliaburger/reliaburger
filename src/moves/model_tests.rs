@@ -211,6 +211,7 @@ impl Simulation {
             placed_on: Some(node_id(self.council.placed_on)),
             spec_fingerprint: Some(self.council.spec.to_string()),
             managed_volumes: false,
+            volume_sharers: false,
             host_paths: false,
             daemon_set: false,
             target_retired: self.nodes[target].dead,

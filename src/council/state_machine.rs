@@ -557,7 +557,20 @@ impl StateMachineInner {
             }
         };
         let spec = self.state.apps.get(&replica.app);
+        let source = self.placed_on(&replica);
+        let volume_sharers = self
+            .state
+            .scheduling
+            .get(&replica.app)
+            .is_some_and(|placements| {
+                placements.iter().any(|placement| {
+                    placement.ordinal != replica.ordinal
+                        && (Some(&placement.node_id) == source.as_ref()
+                            || Some(&placement.node_id) == target.as_ref())
+                })
+            });
         crate::moves::Admission {
+            volume_sharers,
             placed_on: self.placed_on(&replica),
             spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
             managed_volumes: spec
@@ -15535,12 +15548,22 @@ mod tests {
 
         let mut volumes = StateMachineInner::default();
         let spec: Box<AppSpec> = Box::new(
-            toml::from_str("image = \"db:v1\"\nreplicas = 1\n[[volumes]]\npath = \"/data\"\n")
+            toml::from_str("image = \"db:v1\"\nreplicas = 2\n[[volumes]]\npath = \"/data\"\n")
                 .unwrap(),
         );
-        let db = placed_web(&mut volumes, spec, &["a"]);
+        // A volume is per app per node: ordinal 0 can't take its copy to b,
+        // where ordinal 1 already uses the app's volume.
+        let db = placed_web(&mut volumes, spec, &["a", "b"]);
         let reason = refusal(volumes.apply_request(&move_request(&db, 0, "a", "b")));
         assert!(reason.contains("managed volume"), "{reason}");
+        // To a node with no replica of the app, it may, and carries it.
+        assert!(
+            volumes
+                .apply_request(&move_request(&db, 0, "a", "c"))
+                .is_none()
+        );
+        let record = volumes.state.moves.records.values().next().unwrap();
+        assert!(record.carries_volumes);
     }
 
     #[test]

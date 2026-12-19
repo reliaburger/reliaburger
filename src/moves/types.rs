@@ -228,6 +228,10 @@ pub struct MoveRecord {
     pub spec_fingerprint: String,
     /// Where it stands.
     pub phase: MovePhase,
+    /// Whether the replica's managed volumes travel with it: the target must
+    /// hold their copy before activation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carries_volumes: bool,
     /// Who asked for it: a person's or token's name, or `drain`.
     pub requested_by: String,
     /// When it was requested, in milliseconds since the Unix epoch.
@@ -351,6 +355,10 @@ pub struct Admission {
     pub spec_fingerprint: Option<String>,
     /// Whether the app has a managed volume (a volume with no `source`).
     pub managed_volumes: bool,
+    /// Whether another replica of the app is placed on the source or the
+    /// target. A managed volume is per app per node, so moving one replica's
+    /// volume would split or overwrite another's.
+    pub volume_sharers: bool,
     /// Whether the app's spec reads a host path.
     pub host_paths: bool,
     /// Whether the app runs one copy per node rather than a replica count.
@@ -435,9 +443,13 @@ pub enum MoveRefusal {
     /// A rollout of the app is in flight.
     #[error("app {0} is rolling out a new version; move it when the rollout ends")]
     RolloutInFlight(String),
-    /// The app has managed volumes, which this build can't carry yet.
-    #[error("app {0} has a managed volume, and moving volumes isn't supported yet")]
-    ManagedVolumes(String),
+    /// The app has a managed volume, and another of its replicas shares
+    /// that volume on the source or the target.
+    #[error(
+        "app {0} has a managed volume and another replica on the source or the target node; \
+         a volume belongs to its app on each node, so this replica can't move its copy alone"
+    )]
+    SharedVolume(String),
     /// The target is cordoned: it takes no new work.
     #[error("node {0} is cordoned, so it takes no new work; uncordon it or move elsewhere")]
     TargetCordoned(String),
@@ -574,6 +586,7 @@ impl Moves {
                         epoch: self.epoch(replica),
                         spec_fingerprint: fingerprint,
                         phase: MovePhase::Requested,
+                        carries_volumes: admission.managed_volumes,
                         requested_by: requested_by.clone(),
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
@@ -683,8 +696,8 @@ impl Moves {
         if admission.host_paths {
             return Err(MoveRefusal::HostPath(app));
         }
-        if admission.managed_volumes {
-            return Err(MoveRefusal::ManagedVolumes(app));
+        if admission.managed_volumes && admission.volume_sharers {
+            return Err(MoveRefusal::SharedVolume(app));
         }
         if admission.rollout_in_flight {
             return Err(MoveRefusal::RolloutInFlight(app));
@@ -875,6 +888,7 @@ mod tests {
             placed_on: Some(node("a")),
             spec_fingerprint: Some("v1".into()),
             managed_volumes: false,
+            volume_sharers: false,
             host_paths: false,
             daemon_set: false,
             target_retired: false,
@@ -984,10 +998,11 @@ mod tests {
             (
                 Admission {
                     managed_volumes: true,
+                    volume_sharers: true,
                     ..admission()
                 },
                 "b",
-                MoveRefusal::ManagedVolumes("default/web".into()),
+                MoveRefusal::SharedVolume("default/web".into()),
             ),
             (
                 Admission {

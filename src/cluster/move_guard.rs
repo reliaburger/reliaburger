@@ -21,6 +21,9 @@ use crate::moves::types::Replica;
 /// The node's fence, and where it lives.
 #[derive(Debug, Default)]
 pub struct MoveGuard {
+    /// Moves whose managed volumes this node, as their target, holds a
+    /// durable, verified copy of.
+    imported: std::collections::BTreeSet<crate::moves::MoveId>,
     /// `None` for an ephemeral test node with no state directory: its fence
     /// lives in memory only.
     path: Option<PathBuf>,
@@ -37,7 +40,11 @@ impl MoveGuard {
             Some(path) => fence::load(path)?,
             None => MoveFence::default(),
         };
-        Ok(Self { path, fence })
+        Ok(Self {
+            imported: Default::default(),
+            path,
+            fence,
+        })
     }
 
     /// The fence as it stands.
@@ -132,6 +139,7 @@ impl MoveGuard {
             // The target pulls the image when it starts the replica.
             // TODO(#657): pull it while the move is prepared, step 2.
             |_| true,
+            |id| self.imported.contains(&id),
         )
     }
 }

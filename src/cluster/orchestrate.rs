@@ -10013,6 +10013,7 @@ image = "web:v1"
                 epoch: 0,
                 spec_fingerprint: String::new(),
                 phase: crate::moves::MovePhase::Released,
+                carries_volumes: false,
                 requested_by: "alice".into(),
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,

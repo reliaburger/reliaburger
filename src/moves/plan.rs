@@ -193,8 +193,15 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             node: record.source.clone(),
         })
         .then(|| advance(MovePhase::SourceFenced)),
-        // A replica with no managed volume has no state to carry.
-        MovePhase::SourceFenced => Some(advance(MovePhase::StateReady)),
+        // A replica with no managed volume has no state to carry; one with
+        // volumes waits for the target's durable, verified copy.
+        MovePhase::SourceFenced => (!record.carries_volumes
+            || seen(MoveReport::Imported {
+                id: record.id,
+                epoch: record.epoch,
+                node: record.target.clone(),
+            }))
+        .then(|| advance(MovePhase::StateReady)),
         MovePhase::StateReady => Some(advance(MovePhase::ActivationAuthorised)),
         MovePhase::ActivationAuthorised => {
             if seen(MoveReport::Started {
@@ -261,6 +268,7 @@ mod tests {
             epoch: 4,
             spec_fingerprint: "v1".into(),
             phase,
+            carries_volumes: false,
             requested_by: "alice".into(),
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,
@@ -558,5 +566,28 @@ mod tests {
             ..context(&none, 10 * PREPARE_DEADLINE_MS)
         };
         assert_eq!(to(next(&old, fresh)), None);
+    }
+
+    #[test]
+    fn a_move_carrying_volumes_activates_only_once_the_target_has_its_copy() {
+        let mut moving = record(MovePhase::SourceFenced);
+        moving.carries_volumes = true;
+        let none = BTreeSet::new();
+        assert_eq!(to(next(&moving, context(&none, 2_000))), None);
+        let wrong_epoch = BTreeSet::from([MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 3,
+            node: NodeId("b".into()),
+        }]);
+        assert_eq!(to(next(&moving, context(&wrong_epoch, 2_000))), None);
+        let imported = BTreeSet::from([MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 4,
+            node: NodeId("b".into()),
+        }]);
+        assert_eq!(
+            to(next(&moving, context(&imported, 2_000))),
+            Some(MovePhase::StateReady)
+        );
     }
 }

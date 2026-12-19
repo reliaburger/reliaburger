@@ -161,6 +161,7 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
         MoveReport::Fenced { node, .. } => *node == record.source,
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
+        | MoveReport::Imported { node, .. }
         | MoveReport::Healthy { node, .. } => *node == record.target,
     }
 }
@@ -320,6 +321,7 @@ mod tests {
             epoch: 0,
             spec_fingerprint: "v1".into(),
             phase: MovePhase::Prepared,
+            carries_volumes: false,
             requested_by: "alice".into(),
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
