@@ -5559,7 +5559,14 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
 async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rs", cluster_ports.base, &shutdown).await;
+    // A port of its own, not 8080: see [`slow_web`].
+    let cluster = start_spread_cluster_running(
+        "rs",
+        cluster_ports.base,
+        &shutdown,
+        &SPREAD_WEB.replace("8080", "18097"),
+    )
+    .await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -5570,7 +5577,7 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
         r#"
         [app.web]
         script = "while true; do echo tock from $$; sleep 0.3; done"
-        port = 8080
+        port = 18097
         replicas = 3
 
         [[app.web.init]]
@@ -5614,6 +5621,329 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     shutdown.cancel();
 }
 
+/// `web` as a host app with `port`, so it runs one replica per node and
+/// rolls stop-first, at `version` (#1776). With `slow`, three seconds of
+/// init make each node's step of a rollout to it last a while; the other
+/// versions start at once, so the test fits its time limit on a busy host.
+///
+/// Each test gets a port of its own. Every test runs in its own process,
+/// and [`cluster_support::listen_on`] answers a port only while the process
+/// that bound it lives: two tests sharing 8080 lose their stand-in when the
+/// one that bound it ends, and every replica's check then fails.
+fn slow_web(version: &str, slow: bool, port: u16) -> String {
+    let init = if slow {
+        "[[app.web.init]]\n        command = [\"/bin/sleep\", \"3\"]\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        [app.web]
+        script = "while true; do echo {version} from $$; sleep 0.3; done"
+        port = {port}
+        replicas = 3
+
+        {init}
+        [app.web.env]
+        VERSION = "{version}"
+
+        [app.web.deploy]
+        drain_timeout = "0s"
+    "#
+    )
+}
+
+/// The port [`a_rollout_finishes_once_through_a_leader_kill`]'s `web` uses.
+const LEADER_KILL_PORT: u16 = 18_095;
+/// The port [`a_superseding_deploy_mid_rollout_ends_at_the_newer_version`]'s
+/// `web` uses.
+const SUPERSEDING_PORT: u16 = 18_096;
+
+/// The rollout generations (`-g{n}-`) of `web` each node has run, added to
+/// `seen` from what each node runs now.
+async fn note_web_generations(
+    nodes: &[&Node],
+    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    let (_, generated) = web_rollout_view(nodes).await;
+    for id in generated {
+        let Some((node, instance)) = id.split_once('/') else {
+            continue;
+        };
+        let Some(generation) = instance
+            .split('-')
+            .find(|part| part.starts_with('g') && part[1..].parse::<u64>().is_ok())
+        else {
+            continue;
+        };
+        seen.entry(node.to_string())
+            .or_default()
+            .insert(generation.to_string());
+    }
+}
+
+/// Wait until `web`'s rollout of `version` has completed and been
+/// released, noting every node's generations meanwhile.
+async fn wait_for_web_rollout_of(
+    nodes: &[&Node],
+    version: &str,
+    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> reliaburger::meat::deploy_types::AppRollouts {
+    // Inside the placement suite's 180 s limit, so a stuck rollout says
+    // what it was waiting for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        note_web_generations(nodes, seen).await;
+        for node in nodes {
+            let Some(rollouts) = web_rollouts(node).await else {
+                continue;
+            };
+            // `web` rolls stop-first with one unavailable: never two steps
+            // at once, a superseded rollout's carried step included.
+            if let Some(active) = &rollouts.active {
+                assert!(
+                    active.in_flight().count() <= 1,
+                    "two nodes rolled web at once: {active:#?}"
+                );
+            }
+            let released = rollouts.last_released().and_then(web_version) == Some(version);
+            let completed = rollouts.history.last().is_some_and(|ended| {
+                ended.outcome == Some(reliaburger::meat::deploy_types::RolloutOutcome::Completed)
+            });
+            if released && completed && rollouts.active.is_none() {
+                return rollouts;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "web's rollout of {version} never completed: {:?}",
+            web_rollouts(nodes[0]).await
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// #1776: kill the leader in the middle of a rollout. The rollout's steps
+/// are in Raft, so the new leader carries on with the same rollout: it
+/// finishes, no surviving node rolls twice (one new generation each), and
+/// no node is granted a second step it didn't need.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_rollout_finishes_once_through_a_leader_kill() {
+    let root = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let ports = [("lk1", base), ("lk2", base + 4), ("lk3", base + 8)];
+    let tokens: Vec<CancellationToken> = (0..3).map(|_| root.child_token()).collect();
+    let mut nodes: Vec<Option<Node>> = Vec::new();
+    for (index, (name, port)) in ports.iter().enumerate() {
+        let seeds = if index == 0 {
+            vec![]
+        } else {
+            vec![local(ports[0].1)]
+        };
+        nodes.push(Some(
+            start_labelled_node(name, *port, seeds, &tokens[index], &[]).await,
+        ));
+    }
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let ready = wait_until(Duration::from_secs(30), || {
+            live.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(ready, "no leader elected");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let settled = wait_until(Duration::from_secs(60), || {
+            council_membership_settled(&live, 3)
+        })
+        .await;
+        assert!(settled, "the council never settled on three voters");
+        apply_web(live[0], &slow_web("v1", false, LEADER_KILL_PORT)).await;
+        wait_for_released_web(live[0], 1).await;
+    }
+
+    let mut seen = std::collections::BTreeMap::new();
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        apply_web(live[0], &slow_web("v2", true, LEADER_KILL_PORT)).await;
+        // Mid-rollout: one step finished and the next in flight.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            note_web_generations(&live, &mut seen).await;
+            let active = web_rollouts(live[0]).await.and_then(|r| r.active);
+            let midway = active.as_ref().is_some_and(|active| {
+                active.steps.iter().any(|step| !step.in_flight())
+                    && active.in_flight().next().is_some()
+            });
+            if midway {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the v2 rollout never reached its second step: {active:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let leader_index = nodes
+        .iter()
+        .flatten()
+        .position(|n| *n.thinks_leader.borrow())
+        .expect("a leader");
+    let (leader_name, leader_port) = ports[leader_index];
+    let stopped = nodes[leader_index].take().unwrap();
+    tokens[leader_index].cancel();
+    if let Some(council) = &stopped.handle.council {
+        council.shutdown().await.ok();
+    }
+    drop(stopped);
+    {
+        let others: Vec<&Node> = nodes.iter().flatten().collect();
+        let elected = wait_until(Duration::from_secs(30), || {
+            others.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(elected, "no new leader after {leader_name} stopped");
+    }
+    let seeds = if leader_index == 0 {
+        vec![]
+    } else {
+        vec![local(ports[0].1)]
+    };
+    nodes[leader_index] = Some(
+        restart_labelled_node(leader_name, leader_port, seeds, &root.child_token(), &[]).await,
+    );
+
+    let live: Vec<&Node> = nodes.iter().flatten().collect();
+    let rollouts = wait_for_web_rollout_of(&live, "v2", &mut seen).await;
+    // One rollout, never restarted: v1 was the app's first placement, so v2
+    // is rollout 1, and it is the only one that ended.
+    let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
+    assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
+    let record = &rollouts.history[0];
+    for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
+        let steps = record
+            .steps
+            .iter()
+            .filter(|step| step.node == *name)
+            .count();
+        assert_eq!(steps, 1, "{name} took {steps} steps: {record:#?}");
+        let generations = seen.get(*name).map_or(0, |set| set.len());
+        assert_eq!(
+            generations, 1,
+            "{name} rolled web {generations} times: {seen:?}"
+        );
+    }
+    // The killed node's replica died with it; coming back, it may start
+    // its old version first and then take its step. Never more than that.
+    let steps = record
+        .steps
+        .iter()
+        .filter(|step| step.node == leader_name)
+        .count();
+    assert!(steps <= 2, "{leader_name} took {steps} steps: {record:#?}");
+
+    root.cancel();
+    for node in nodes.iter().flatten() {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
+/// #1776: a newer spec applied mid-rollout supersedes it. The old rollout
+/// ends `Superseded`, the node mid-step finishes its step, and the app
+/// ends at the newer version on every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let cluster = start_spread_cluster_running(
+        "sd",
+        cluster_ports.base,
+        &shutdown,
+        &slow_web("v1", false, SUPERSEDING_PORT),
+    )
+    .await;
+    let nodes: Vec<&Node> = cluster.iter().collect();
+    wait_for_released_web(nodes[0], 1).await;
+
+    let mut seen = std::collections::BTreeMap::new();
+    apply_web(nodes[0], &slow_web("v2", true, SUPERSEDING_PORT)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        note_web_generations(&nodes, &mut seen).await;
+        let active = web_rollouts(nodes[0]).await.and_then(|r| r.active);
+        if active.is_some_and(|active| active.in_flight().next().is_some()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the v2 rollout never granted a step"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    apply_web(nodes[0], &slow_web("v3", false, SUPERSEDING_PORT)).await;
+    let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
+
+    use reliaburger::meat::deploy_types::RolloutOutcome;
+    let outcomes: Vec<(u64, Option<RolloutOutcome>)> = rollouts
+        .history
+        .iter()
+        .map(|ended| (ended.id, ended.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (1, Some(RolloutOutcome::Superseded)),
+            (2, Some(RolloutOutcome::Completed))
+        ],
+        "{:#?}",
+        rollouts.history
+    );
+    let v3 = rollouts.last_released().cloned().expect("v3 released");
+    assert_eq!(web_version(&v3), Some("v3"));
+    // The v3 rollout took every node to v3.
+    let fingerprint = reliaburger::meat::deploy_types::rollout_fingerprint(&v3);
+    assert_eq!(rollouts.history[1].fingerprint, fingerprint);
+    for node in &nodes {
+        let to_v3 = rollouts.history[1]
+            .steps
+            .iter()
+            .any(|step| step.node == node.name && step.fingerprint == fingerprint);
+        assert!(
+            to_v3,
+            "{} never stepped to v3: {:#?}",
+            node.name, rollouts.history
+        );
+    }
+    // `relish history` and `relish events` read the same rollouts: the
+    // history from the council through any node, the events from every
+    // node's ring, where the leader recorded them.
+    let view = nodes[1]
+        .client
+        .deploy_history("web", "default")
+        .await
+        .expect("history answers");
+    let ids: Vec<u64> = view.rollouts.iter().map(|rollout| rollout.id).collect();
+    assert_eq!(ids, [1, 2], "{:#?}", view.rollouts);
+    let events = nodes[1].client.events(1000).await.expect("events answer");
+    let said = |text: &str| {
+        events
+            .events
+            .iter()
+            .any(|event| event.message.contains(text))
+    };
+    assert!(
+        said("it supersedes rollout 1") && said("rollout 2 of default/web completed"),
+        "the rollout events are missing: {:#?}",
+        events.events
+    );
+    shutdown.cancel();
+}
+
 /// #692 (D11-B): a version that fails its health check on the first node
 /// is marked `RolloutFailed`. No other node ever gets it, nothing retries
 /// it, every replica keeps serving the old version, and a different spec
@@ -5624,7 +5954,14 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
 async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rf", cluster_ports.base, &shutdown).await;
+    // A port of its own, not 8080: see [`slow_web`].
+    let cluster = start_spread_cluster_running(
+        "rf",
+        cluster_ports.base,
+        &shutdown,
+        &SPREAD_WEB.replace("8080", "18098"),
+    )
+    .await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -5633,7 +5970,7 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
         r#"
         [app.web]
         script = "exec sleep 600"
-        port = 8080
+        port = 18098
         replicas = 3
 
         [app.web.health]
@@ -5699,7 +6036,7 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     // Re-applying the same spec, as a GitOps re-sync would, keeps the mark.
     let same = reliaburger::config::Config::parse(
         "[app.web]\nscript = \"exec sleep 600\"\n\
-         port = 8080\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
+         port = 18098\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
          [app.web.deploy]\nhealth_timeout = \"5s\"\n",
     )
     .unwrap();
@@ -5761,7 +6098,7 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
         r#"
         [app.web]
         script = "while true; do echo fixed from $$; sleep 0.3; done"
-        port = 8080
+        port = 18098
         replicas = 3
     "#,
     )

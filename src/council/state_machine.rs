@@ -1757,6 +1757,37 @@ impl StateMachineInner {
                 }
                 rollouts.release(spec);
             }
+            RaftRequest::RolloutsAdvanced { advances } => {
+                let mut refused = Vec::new();
+                for advance in advances {
+                    let current = self
+                        .state
+                        .apps
+                        .get(&advance.app_id)
+                        .map(crate::meat::deploy_types::rollout_fingerprint);
+                    let Some(current) = current else {
+                        refused.push(format!("{}: no such app", advance.app_id));
+                        continue;
+                    };
+                    let mut rollouts = self
+                        .state
+                        .rollouts
+                        .get(&advance.app_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    match rollouts.advance(advance, &current) {
+                        Ok(()) => {
+                            self.state.rollouts.insert(advance.app_id.clone(), rollouts);
+                        }
+                        Err(error) => refused.push(format!("{}: {error}", advance.app_id)),
+                    }
+                }
+                if !refused.is_empty() {
+                    return Some(CouncilResponse::Refused {
+                        reason: format!("rollout advances refused: {}", refused.join("; ")),
+                    });
+                }
+            }
             RaftRequest::QuotaBlocked { blocked } => {
                 // Only apps still in desired state: a delete committed after
                 // the leader planned must not leave a ghost reason behind.
@@ -4923,6 +4954,100 @@ mod tests {
             app_id: app_id.clone(),
         });
         assert!(!inner.state.rollouts.contains_key(&app_id));
+    }
+
+    /// #1776: the leader's rollout advances apply all or nothing, only to
+    /// the record they were planned from and only for the current spec;
+    /// a refusal for one app leaves another's advance applied.
+    #[test]
+    fn rollout_advances_apply_only_to_the_record_they_were_planned_from() {
+        use crate::meat::deploy_types::{
+            ClusterRollout, NodeStep, RolloutAdvance, RolloutBudget, RolloutKind,
+            rollout_fingerprint,
+        };
+        let mut inner = StateMachineInner::default();
+        let web = AppId::new("web", "default");
+        let api = AppId::new("api", "default");
+        for app_id in [&web, &api] {
+            inner.apply_request(&RaftRequest::AppSpec {
+                app_id: app_id.clone(),
+                spec: web_spec("web:v2"),
+            });
+        }
+        let fingerprint = rollout_fingerprint(&web_spec("web:v2"));
+        let step = |node: &str| NodeStep {
+            node: node.into(),
+            fingerprint: fingerprint.clone(),
+            surge: 1,
+            unavailable: 0,
+            granted_at_unix_ms: 10,
+            finished_at_unix_ms: None,
+        };
+        let start = |app_id: &AppId, steps: Vec<NodeStep>| RolloutAdvance {
+            app_id: app_id.clone(),
+            generation: 0,
+            at_unix_ms: 10,
+            start: Some(ClusterRollout {
+                id: 1,
+                fingerprint: fingerprint.clone(),
+                image: Some("web:v2".into()),
+                kind: RolloutKind::Deploy,
+                budget: RolloutBudget {
+                    max_surge: 1,
+                    max_unavailable: 0,
+                },
+                started_at_unix_ms: 10,
+                steps: Vec::new(),
+                steps_dropped: 0,
+                outcome: None,
+                finished_at_unix_ms: None,
+            }),
+            finish: Vec::new(),
+            grant: steps,
+            complete: false,
+        };
+        // web's advance is within budget; api's grants two steps of one
+        // surge each against a budget of one, and is refused whole.
+        let response = inner.apply_request(&RaftRequest::RolloutsAdvanced {
+            advances: vec![
+                start(&web, vec![step("node-1")]),
+                start(&api, vec![step("node-1"), step("node-2")]),
+            ],
+        });
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        let active = inner.state.rollouts[&web].active.clone().unwrap();
+        assert_eq!(active.in_flight().count(), 1);
+        assert_eq!(inner.state.rollouts[&web].generation, 1);
+        assert!(!inner.state.rollouts.contains_key(&api));
+        // The same advance again, planned from generation 0, is stale.
+        let response = inner.apply_request(&RaftRequest::RolloutsAdvanced {
+            advances: vec![start(&web, vec![step("node-2")])],
+        });
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        assert_eq!(inner.state.rollouts[&web].generation, 1);
+        // A newer spec makes the record's rollout stale too: an advance
+        // that doesn't start one for the new spec is refused.
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: web_spec("web:v3"),
+        });
+        let response = inner.apply_request(&RaftRequest::RolloutsAdvanced {
+            advances: vec![RolloutAdvance {
+                app_id: web.clone(),
+                generation: 1,
+                at_unix_ms: 20,
+                start: None,
+                finish: vec!["node-1".into()],
+                grant: Vec::new(),
+                complete: false,
+            }],
+        });
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        // A deleted app takes its rollout record with it.
+        inner.apply_request(&RaftRequest::AppDelete {
+            app_id: web.clone(),
+        });
+        assert!(!inner.state.rollouts.contains_key(&web));
     }
 
     fn log_id(term: u64, index: u64) -> LogId<u64> {
