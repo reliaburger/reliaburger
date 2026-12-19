@@ -493,6 +493,10 @@ pub struct Compatibility {
 /// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, required in
+/// every node's answer to the leader's task sync, so a leader can't take an
+/// answer without it for "runs nothing"; and
+/// `DrainStatus::job_chunks_running`, relayed like the two above.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

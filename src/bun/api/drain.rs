@@ -312,16 +312,19 @@ pub(super) async fn node_drain_status_handler(
     drain_status_response(&state, council, &node, unix_now_secs()).await
 }
 
-/// What `node` runs, by its fresh report in this node's (the leader's)
-/// aggregated reports. `None` when there's no fresh report from a node that
-/// is still a member; empty for one that has left, which runs nothing. A
-/// node with no reporting tree (a test's API) has no reports to wait for.
-async fn node_runs(
+/// What `node` says it runs: its replicas by its fresh report in this
+/// node's (the leader's) aggregated reports, and its job chunks by its
+/// answer to the leader's last task sync (#3098). `None` when either is
+/// missing for a node that is still a member; nothing for one that has
+/// left, which runs nothing. A node with no reporting tree (a test's API)
+/// has no reports to wait for.
+async fn node_activity(
     state: &ApiState,
     node: &str,
-) -> Option<Vec<crate::cluster::drain::DrainWorkload>> {
+) -> Option<crate::cluster::drain::NodeActivity> {
+    use crate::cluster::drain::NodeActivity;
     let Some(aggregated) = &state.aggregated_rx else {
-        return Some(Vec::new());
+        return Some(NodeActivity::default());
     };
     let node_id = crate::meat::NodeId::new(node);
     // Copied out in one statement: never hold a watch borrow across an await.
@@ -345,8 +348,12 @@ async fn node_runs(
                     .collect::<Vec<_>>()
             })
     };
-    if reported.is_some() {
-        return reported;
+    let job_chunks = state.task_arrays.live_chunks_on(&node_id).await;
+    if let (Some(replicas), Some(job_chunks)) = (reported, job_chunks) {
+        return Some(NodeActivity {
+            replicas,
+            job_chunks,
+        });
     }
     // The API's membership lists live members only.
     let member = match &state.membership {
@@ -357,7 +364,7 @@ async fn node_runs(
             .any(|member| member.node_id == node_id),
         None => true,
     };
-    (!member).then(Vec::new)
+    (!member).then(NodeActivity::default)
 }
 
 async fn drain_status_response(
@@ -367,8 +374,8 @@ async fn drain_status_response(
     now: u64,
 ) -> Response {
     let desired = council.desired_state().await;
-    let runs = node_runs(state, node).await;
-    match crate::cluster::drain::status(&desired, node, now, runs) {
+    let activity = node_activity(state, node).await;
+    match crate::cluster::drain::status(&desired, node, now, activity) {
         Some(status) => Json(status).into_response(),
         None => refuse(
             StatusCode::NOT_FOUND,

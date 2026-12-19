@@ -529,15 +529,87 @@ grace and runs its `pre_stop` hook first, and that can take a minute. So
 stopping a replica, and an operator who pulled the power then would cut that
 hook short.
 
-So `status` takes a second input, what the drained node's own fresh report
-says it runs, as an `Option<Vec<DrainWorkload>>`. A replica the node runs that
-isn't committed there any more is `stopping`. `None` means there's no fresh
-report to judge by, and the status says it's `awaiting_report`. Either one
-keeps the drain from being `Drained`. The reports live on the leader, so the
-API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
+So `status` takes a second input, what the drained node itself last said it
+runs, as an `Option<NodeActivity>`. A replica in the node's fresh report that
+isn't committed there any more is `stopping`. `None` means the leader has
+nothing fresh to judge by, and the status says it's `awaiting_report`. Either
+one keeps the drain from being `Drained`. The reports live on the leader, so
+the API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
 `relish batch-status` does, and the leader passes in the drained node's report
 from its aggregated state. A node that has left the cluster runs nothing, so
 it counts as an empty report rather than a missing one.
+
+### The chunk that was still running
+
+The review of that fix asked the same question about job work, and it had two
+halves. A requeued chunk leaves the node in the council's state the moment
+`Requeue` commits. Is the node still running it? And would the status notice?
+
+We guessed the node's report might list task executors under some non-app
+name, which would have made them `stopping` by accident. It doesn't. A node
+reports its supervisor's instances, and tasks never go near the supervisor:
+they run through the task runtime and are listed in `LiveAttempts`
+(chapter 8). A test in `src/bun/agent/tests/job_faults.rs` registers an
+attempt, takes a lease from the execution budget and asks the agent for its
+report: no instances, 500 millicores of job reservations. So the answer to
+the second half was no. The status said `Drained` while the node still ran a
+chunk the queue had already handed to someone else.
+
+The first half had a better answer. The node already stops a chunk that was
+taken back: `TaskArrayNode::reconcile` cancels every chunk the leader's sync
+call no longer lists, and the call comes about once a second. What was missing
+was a way for the leader to know when the stopping was done. The reservations
+in the report can't say, because an idle reusable executor holds one too. So
+the node counts:
+
+```rust
+struct LiveChunk(Arc<std::sync::atomic::AtomicU64>);
+
+impl LiveChunk {
+    fn count(live: &Arc<std::sync::atomic::AtomicU64>) -> Self {
+        live.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for LiveChunk {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+```
+
+This is a *guard*, and it's the Rust idiom for "undo this however we leave".
+`Drop` is Rust's destructor: `drop` runs when the value goes out of scope.
+`run_chunk` owns one `LiveChunk` for as long as it runs, and it has three ways
+out (two early returns and the end). In Go you'd write `defer
+live.Add(-1)`; in C you'd need a `goto cleanup` on each path, and you'd
+forget one. Here the compiler puts the decrement on all three, and on a panic
+too. The counter is chapter 2's `AtomicU64` again, with the same `Relaxed`
+ordering: it's only a count.
+
+There's one place where we drop the guard by hand, with `drop(live)`, just
+before the chunk's result is published. The leader stops calling a node once
+no run is active, so the last answer it keeps mustn't count a chunk whose
+result it has just read. Dropping first makes "finished" imply "not live".
+The results sit behind a mutex, and that's what makes `Relaxed` enough: a
+sync that reads the result took the lock after `run_chunk` released it, so it
+sees everything `run_chunk` did before, the lowered count included.
+
+The count rides in every sync answer, as `NodeSyncResponse::live_chunks`, and
+covers every run, listed in the call or not: a cancelled run's chunks count
+until they've stopped too. The leader keeps the latest in `LiveChunkCounts`,
+with one rule that took a second look to get right. A count stands only while
+it answers the *last* call sent to that node. A call may tell a node about
+chunks it hasn't started yet, so an older answer can be too low, and from the
+moment a call goes out the node's count is unknown until it answers. Unknown
+is `awaiting_report`, never zero. A leader with nothing to tell a node used
+to skip its call; now it keeps calling until the node says zero, or a chunk
+killed just as its run ended would hold a drain open for ever.
+
+`NodeActivity` carries both inputs, and `DrainStatus::job_chunks_running`
+shows the count. The CLI gives it a line only when no run holds work on the
+node any more, which is when it can only mean chunks still stopping.
 
 The phase is worked out, not stored. A drain with nothing left is `Drained`.
 One past its deadline with work left is `TimedOut`, and that's all a timeout
@@ -633,7 +705,11 @@ volumes alone, and a `TODO(#659)` marks the spot.
 
 **Stopping a job chunk.** `--force` doesn't kill a single-attempt run's chunk.
 The plan dropped moving a running job task on 19 November, and a drain waits
-for held chunks up to their own deadlines and names what it waited for.
+for held chunks up to their own deadlines and names what it waited for. A
+requeued chunk is the opposite case: its run said it may run again, so the
+node stops it and another node starts it from the top. We don't wait for it
+to finish where it is. That would be kinder to a long task, but a drain of a
+node running a million-task array would then wait on every chunk it held.
 
 **Format.** `DesiredState::cordons` has no `#[serde(default)]`. A snapshot that
 somehow lost the field would otherwise load as "nothing is cordoned" and put
@@ -684,8 +760,13 @@ replacement serves; a drained node that dies loses its work like any dead
 node; a one-replica host app with a port keeps its replica until the
 replacement serves; and uncordoning mid-surge keeps the serving replicas.
 `drain.rs` also checks that a node isn't drained while its own report still
-lists a moved replica, or while there's no fresh report, and the CLI tests
-that `relish drain` keeps following then. The state
+lists a moved replica, while it still counts a live chunk, or while there's
+no fresh report, and the CLI tests that `relish drain` keeps following then.
+The node's tests in `src/bun/task_array_node.rs` hold tasks at a gate so only
+a cancel ends them: a chunk taken back is stopped and counted until it has, so
+is a chunk of a run the leader no longer lists, and a finished chunk waiting
+to be retired isn't. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
+pins the leader's rule. The state
 machine's tests write `DrainStart` and `DrainEnd` and check the mark moves
 with them, the refusals, the forced stops and the snapshot. The API tests
 check an admin can cordon, drain and uncordon and a deployer can't; the

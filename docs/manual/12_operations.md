@@ -539,12 +539,26 @@ Some work can't move, and the drain names it instead of breaking it:
 - A daemon set's copy **stays**: it runs on every node by design.
 - Job work isn't moved. The node takes no new grants. Chunks of a run that
   replays at least once (a task array, or a job with `replay_unknown`) go back
-  to the queue; a single-attempt run's chunks are waited for until they finish.
+  to the queue, and another node runs them from the start. The drained node
+  hears at the leader's next task sync, about a second later, and stops their
+  tasks. Whatever those chunks had done there is done again elsewhere, so a
+  drain costs a bulk run the unfinished chunks the node held. A
+  single-attempt run's chunks are waited for until they finish.
 
 `relish drain` follows the drain and prints a line whenever it changes. A
-node is drained only once its own report shows it has stopped what moved,
-after each replica's stop grace and `pre_stop` hook, so `stopping` lines can
-follow the last `moving` one. It stops when the node is drained (exit 0), when the timeout passes, or when only
+node is drained only once it says itself that it has stopped what moved. For
+a replica that's its own report, after the replica's stop grace and
+`pre_stop` hook, so `stopping` lines can follow the last `moving` one. For a
+requeued chunk it's the node's count of the job chunks it still runs
+(`job_chunks_running`), which it sends the leader about once a second: the
+queue has the chunk back at once, but the node isn't drained until that
+count is zero, and until then the status says so:
+
+```text
+  stopping 2 job chunks: back in the queue for another node, and node-2 is still stopping their tasks
+```
+
+`relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
 blocked work is left (both exit 1). Either way the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
 what's left. `--no-wait` starts the drain and returns.

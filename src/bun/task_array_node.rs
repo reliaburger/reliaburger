@@ -335,6 +335,12 @@ pub struct ArrayProgress {
 pub struct NodeSyncResponse {
     /// One entry per assignment in the request, in the same order.
     pub arrays: Vec<ArrayProgress>,
+    /// Chunks this node is still running, of every run, whether this call
+    /// lists them or not. A chunk the leader took back, or one of a run it
+    /// no longer lists, counts until its tasks have stopped, so a drain
+    /// knows when the node has let go of job work (#3098). A chunk that
+    /// finished and waits to be retired doesn't count.
+    pub live_chunks: u64,
 }
 
 /// One task's durable outcome, as `relish batch results` shows it.
@@ -660,6 +666,8 @@ pub struct TaskArrayNode {
     /// Fires when Bun starts stopping: no array starts another attempt
     /// (#1965).
     draining: CancellationToken,
+    /// Chunks still running, for [`NodeSyncResponse::live_chunks`].
+    live_chunks: Arc<std::sync::atomic::AtomicU64>,
     /// Runs at the start of the control-fence check, so a test can make
     /// the disk hang there.
     #[cfg(test)]
@@ -717,6 +725,7 @@ impl TaskArrayNode {
             sync_gate: Arc::new(Semaphore::new(1)),
             definitions: Mutex::new(HashMap::new()),
             draining: CancellationToken::new(),
+            live_chunks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             runner: Arc::new(runner),
             arrays: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -995,6 +1004,7 @@ impl TaskArrayNode {
                     .iter()
                     .map(|a| refused(a.batch_id, reason.into()))
                     .collect(),
+                live_chunks: self.live_chunks.load(Ordering::Relaxed),
             });
         }
         let running: Vec<u64> = request.arrays.iter().map(|a| a.batch_id).collect();
@@ -1078,6 +1088,8 @@ impl TaskArrayNode {
             }
             response.arrays.push(progress);
         }
+        // Read last, so a chunk this call started is counted.
+        response.live_chunks = self.live_chunks.load(Ordering::Relaxed);
         Ok(response)
     }
 
@@ -1448,7 +1460,9 @@ impl TaskArrayNode {
             // Taken here, in grant and then chunk order, so the earliest
             // held chunk takes slots first and finishes first (#1030).
             let turn = run.pool.take_turn();
+            let live = LiveChunk::count(&self.live_chunks);
             tokio::spawn(run_chunk(
+                live,
                 Arc::clone(&run.pool),
                 run.ledger.clone(),
                 Arc::clone(&run.finished),
@@ -1896,10 +1910,28 @@ struct OutputSink {
     syncs: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// One running chunk in the node's count of live chunks. Dropping it takes
+/// the chunk out of the count, however the chunk's task ends.
+struct LiveChunk(Arc<std::sync::atomic::AtomicU64>);
+
+impl LiveChunk {
+    fn count(live: &Arc<std::sync::atomic::AtomicU64>) -> Self {
+        live.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for LiveChunk {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Run one chunk, make its records durable, keep failed tasks' output,
 /// then publish the result for the next sync.
 #[allow(clippy::too_many_arguments)]
 async fn run_chunk(
+    live: LiveChunk,
     pool: Arc<TaskPool<NodeRunner>>,
     ledger: LedgerHandle,
     finished: Arc<Mutex<HashMap<(u32, u64), ChunkResult>>>,
@@ -1995,6 +2027,12 @@ async fn run_chunk(
     // Only a reported chunk counts its durations. The restart's result
     // counts the drained chunk's finished tasks again, from the ledger.
     telemetry.record_durations(&labels, &outcome.result.duration_counts);
+    // Before the result is published: the leader stops calling a node once
+    // nothing is running, and a chunk whose result it has already read
+    // mustn't still count as live in the last answer it keeps. The lock on
+    // `finished` orders the two: a sync that reads this result took the
+    // lock after it was put there, so it sees the count already lowered.
+    drop(live);
     // Keyed by attempt too: a taken-back run finishing late mustn't
     // overwrite the result of the chunk's newer grant on this node.
     finished
@@ -3102,6 +3140,88 @@ mod tests {
                 .finished
                 .is_empty()
         );
+    }
+
+    /// Sync until the node says no chunk is live, or fail.
+    async fn sync_until_nothing_is_live(
+        node: &TaskArrayNode,
+        request: &NodeSyncRequest,
+    ) -> NodeSyncResponse {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let response = node.sync(request).await.unwrap();
+            if response.live_chunks == 0 {
+                return response;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "chunks still live: {response:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A node whose attempts never finish by themselves: only a cancel
+    /// ends them.
+    fn node_with_stuck_tasks(root: &Path) -> TaskArrayNode {
+        let gate = Arc::new(Semaphore::new(0));
+        fake_node(root, FakeRunner::always_succeeds().with_gate(gate))
+    }
+
+    /// #3098: a drain takes a bulk run's chunks back from the drained node
+    /// while they still run. The node stops them at the next sync, and its
+    /// answers count them as live until they have stopped, so the drain can
+    /// wait for that.
+    #[tokio::test]
+    async fn a_chunk_the_leader_took_back_is_stopped_and_counted_live_until_it_has() {
+        let root = tempfile::tempdir().unwrap();
+        let node = node_with_stuck_tasks(root.path());
+        let held = request(vec![assignment(1, 20, &[(0, 1), (1, 1)])]);
+        assert_eq!(node.sync(&held).await.unwrap().live_chunks, 2);
+        // Still running a while later: nothing ends them.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(node.sync(&held).await.unwrap().live_chunks, 2);
+
+        let taken_back = request(vec![assignment(1, 20, &[])]);
+        let response = sync_until_nothing_is_live(&node, &taken_back).await;
+        let progress = &response.arrays[0];
+        assert!(progress.finished.is_empty(), "{progress:?}");
+        assert_eq!(progress.counters.running, 0, "{progress:?}");
+        assert_eq!(progress.counters.succeeded, 0, "{progress:?}");
+    }
+
+    /// A run the leader stops listing is cancelled whole, and its chunks
+    /// count as live until they have stopped, though no array in the
+    /// answer speaks for them any more.
+    #[tokio::test]
+    async fn chunks_of_a_run_the_leader_no_longer_lists_count_live_until_they_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let node = node_with_stuck_tasks(root.path());
+        let held = request(vec![assignment(1, 20, &[(0, 1)])]);
+        assert_eq!(node.sync(&held).await.unwrap().live_chunks, 1);
+        let response = sync_until_nothing_is_live(&node, &request(Vec::new())).await;
+        assert!(response.arrays.is_empty());
+    }
+
+    /// A finished chunk waits for the leader to retire it, but nothing of
+    /// it runs any more, so it isn't live. Otherwise the last answer before
+    /// a run ends would say the node still runs it.
+    #[tokio::test]
+    async fn a_finished_chunk_waiting_to_be_retired_is_not_live() {
+        let root = tempfile::tempdir().unwrap();
+        let node = fake_node(root.path(), FakeRunner::always_succeeds());
+        let sync = request(vec![assignment(1, 20, &[(0, 1)])]);
+        // Every answer that reports the chunk finished already counts it out.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let response = node.sync(&sync).await.unwrap();
+            if !response.arrays[0].finished.is_empty() {
+                assert_eq!(response.live_chunks, 0, "{response:?}");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{response:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]

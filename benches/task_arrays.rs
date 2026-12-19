@@ -186,6 +186,7 @@ fn answers(arrays: &TaskArrays, nodes: usize) -> Vec<(NodeId, NodeSyncResponse)>
         .map(|i| {
             let node = NodeId::new(format!("n{i:02}"));
             let response = NodeSyncResponse {
+                live_chunks: 0,
                 arrays: arrays
                     .active()
                     .map(|(batch_id, record)| ArrayProgress {

@@ -1350,7 +1350,9 @@ configured was retired (§5.2).
 - **Blocked** (a managed volume or a host path): it stays (`Liveness::keeps`). A forced drain records it in `forced_stops`; the pass drops it and lowers the app's target by one per forced stop until the drain ends, so it isn't restarted on another node's empty volume.
 - **Stays** (a daemon set's copy): it stays.
 
-Job grants skip the node as for any cordon. The task-array leader requeues chunks the node holds for runs that replay at least once; single-attempt chunks finish where they are. `drain::status` reads all of it from desired state, so any node answers `relish drain status`; a drain past its deadline with work left is `timed_out` and stops nothing. `RaftRequest::DrainEnd` (`relish uncordon`) removes the record and the mark.
+Job grants skip the node as for any cordon. The task-array leader requeues chunks the node holds for runs that replay at least once; single-attempt chunks finish where they are. The node learns a chunk was taken back from the next sync call, which no longer lists it, and stops the chunk's tasks (`TaskArrayNode::reconcile`).
+
+`drain::status` reads the drain from desired state and checks it against what the node itself says it runs (`drain::NodeActivity`): the replicas in its fresh state report, and `NodeSyncResponse::live_chunks`, its count of the chunks it still runs, of every run, listed in the call or not (#3098). Job tasks run outside the supervisor, so they're never in a state report; the count is the only way the leader knows a requeued chunk has stopped. A replica the node still runs after its placement left, or a count above zero, keeps the phase from `drained`, and so does a missing report or sync answer (`awaiting_report`). The leader holds both (`LiveChunkCounts` for the counts, valid only while it answers the last call sent to the node), so `GET /v1/nodes/{node}/drain` forwards to the leader. A leader with no run to tell a node about keeps calling it until its count is zero. A drain past its deadline with work left is `timed_out` and stops nothing. `RaftRequest::DrainEnd` (`relish uncordon`) removes the record and the mark.
 
 ## 8. Security Considerations
 
