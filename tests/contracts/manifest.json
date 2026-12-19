@@ -5138,6 +5138,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-egress_allowlist_still_resolves_dns",
           "binary": "reliaburger::ebpf",
           "test": "egress_allowlist_still_resolves_dns",

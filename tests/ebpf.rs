@@ -2902,6 +2902,136 @@ async fn a_sidecar_is_held_to_its_apps_namespace() {
     );
 }
 
+/// #1315: a sidecar runs in a cgroup of its own, so its app's egress
+/// allowlist must bind that cgroup too. The agent makes the sidecar's
+/// cgroup and programs the allowlist on it before the sidecar is created,
+/// and lifts it when the app stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
+    use reliaburger::bun::agent::AgentCommand;
+    use reliaburger::config::Config;
+    use reliaburger::grill::mock::MockGrill;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::sesame::egress;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let volumes = TestVolumes::new();
+    let web = root_app_name("sidecaregress", volumes.path());
+    let _web_cgroups = AppCgroups::new("default", &web);
+    let (_listed, listed) = private_listener(82);
+    let (_unlisted, unlisted) = private_listener(83);
+
+    let grill = MockGrill::new();
+    grill.set_honours_cgroup_path(true);
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let mut agent = test_agent(
+        grill.clone(),
+        PortAllocator::new(42700, 42800),
+        cmd_rx,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+
+    let config = Config::parse(&format!(
+        r#"
+        [app.{web}]
+        image = "mock:image"
+        command = ["sleep", "600"]
+
+        [app.{web}.egress]
+        allow = ["{listed}"]
+
+        [[app.{web}.sidecar]]
+        name = "proxy"
+    "#
+    ))
+    .unwrap();
+    let (events, mut event_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = event_rx.recv().await {
+        assert!(
+            !matches!(event, reliaburger::bun::agent::ApplyEvent::Error { .. }),
+            "sidecar deploy failed: {event:?}"
+        );
+    }
+
+    // The mock runtime runs nothing, but the agent made the sidecar's
+    // cgroup itself, where runc would start it; a probe connects from it.
+    let sidecar = grill
+        .calls()
+        .into_iter()
+        .find(|(op, id)| op == "create" && id.0.ends_with("__sidecar-proxy"))
+        .map(|(_, id)| id)
+        .expect("the agent never created the sidecar");
+    let path = grill
+        .created_spec(&sidecar)
+        .and_then(|spec| spec.linux.host_cgroup_path())
+        .expect("the sidecar has no cgroup path");
+    assert!(
+        path.exists(),
+        "the agent didn't make the sidecar's cgroup before creating it"
+    );
+    let probe = ProbeCgroup::at(path);
+    let enforced_at_start = {
+        let mut e = ebpf.lock().await;
+        egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&probe.id)
+    };
+    let reached = probe.connect(listed);
+    let refused = probe.connect(unlisted);
+
+    let (reply, stopped) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(AgentCommand::Stop {
+            app_name: web.clone(),
+            namespace: "default".into(),
+            response: reply,
+        })
+        .await
+        .unwrap();
+    stopped.await.unwrap().unwrap();
+    let enforced_after_stop = {
+        let mut e = ebpf.lock().await;
+        egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&probe.id)
+    };
+    shutdown.cancel();
+    {
+        let mut e = ebpf.lock().await;
+        egress::delete_cgroup_egress_state(&mut e.bpf, probe.id).ok();
+        reliaburger::sesame::firewall::delete_cgroup_firewall_state(&mut e.bpf, probe.id).ok();
+    }
+
+    assert!(
+        enforced_at_start,
+        "the sidecar's cgroup wasn't held to the allowlist when it was created"
+    );
+    assert!(
+        reached.is_ok(),
+        "a sidecar couldn't reach what its app's allowlist lists: {reached:?}"
+    );
+    assert!(
+        denied(&refused),
+        "a sidecar reached what its app's allowlist doesn't list: {refused:?}"
+    );
+    assert!(
+        !enforced_after_stop,
+        "the sidecar's allowlist outlived its app"
+    );
+}
+
 /// Whitepaper §10: an allowlist implicitly permits DNS. Every allowlist the
 /// agent programs carries the node's resolver on port 53, and the kernel
 /// then lets UDP and TCP through to it, and nothing else unlisted.

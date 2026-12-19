@@ -2266,9 +2266,10 @@ is just one more slot.
 
 Validation refuses what can't work: a name that isn't a DNS label or appears
 twice, a sidecar on an `exec` or `script` app (whose network is the node's,
-so there's nothing to share), an encrypted value in a sidecar's own `env`,
-and an app that has both sidecars and an `egress` allowlist. That last one
-is a security call, and we come back to it under cgroups below.
+so there's nothing to share) and an encrypted value in a sidecar's own
+`env`. Until 0.4.1 it also refused an app that had both sidecars and an
+`egress` allowlist. That one was a security call, and we come back to it
+under cgroups below.
 
 #### Joining a namespace, without a new field
 
@@ -2344,8 +2345,10 @@ with its own `cpu` and `memory` limits.
 That has a consequence. Egress allowlists are keyed by cgroup in the eBPF
 programs, so a sidecar in its own cgroup isn't held to its app's allowlist.
 A proxy could reach what the app can't. Programming the sidecar's cgroup
-too means another set of egress bindings to own and retire, so for now
-validation refuses the combination with a reason that says why.
+too means another set of egress bindings to own and retire, so at first
+validation refused the combination with a reason that said why. 0.4.1
+lifted it (#1315), once the ownership below existed to build on; "Held to
+the app's allowlist" further down tells how.
 
 Namespace isolation has the same shape, and the first version got it wrong.
 The connect hook looks up the caller's cgroup in `cgroup_namespace_map`,
@@ -2581,6 +2584,108 @@ argument is the receiver, so `u64::saturating_add(a, b)` is `a.saturating_add(b)
 and the name can be passed wherever a two-argument function fits. Three
 places used to compute the request inline from the app alone; they all call
 this now.
+
+#### Held to the app's allowlist
+
+The refusal from the start of this section waited on the ownership #2693
+built. Once an instance's egress owner records its sidecars' cgroups, an
+allowlist on those cgroups is just more of what the owner already answers
+for (#1315).
+
+The hard requirement is the one the app's own allowlist meets: no moment in
+which the sidecar runs unbound. The connect hook lets a cgroup without an
+`egress_enforced` flag go anywhere, so an allowlist written a tick after
+the sidecar starts is a tick in which a compromised proxy can reach
+anything. The app avoids that by making its cgroup directory itself before
+runc creates the container. A directory's inode number is the id
+`bpf_get_current_cgroup_id()` reports, and runc joins a `cgroupsPath` that
+already exists without replacing it, so the maps are programmed for the id
+before any process has it.
+
+A sidecar gets the same treatment, one step later. `launch_sidecars`, the
+one function the deploy, an app restart and a sidecar's own restart all
+use, now asks the loop to prepare each sidecar before it creates it:
+
+```rust
+if let Some(ops) = network
+    && let Some(cgroup_path) = launch.spec.linux.host_cgroup_path()
+{
+    super::deploy_ops::retry_while_still_running(|| {
+        ops.prepare_sidecar_network(&launch.id, &cgroup_path)
+    })
+    .await
+    .map_err(|error| SidecarLaunchFailure { /* ... */ })?;
+}
+```
+
+`if let ... && let ...` chains two patterns in one condition, a Rust 2024
+feature: the body runs only if both match. `network` is an
+`Option<&DeployOps>`, the handle a deploy worker already uses to send the
+loop a request and wait for the reply. The worker passes its own; a restart
+task gets one built from the loop's sender. It's `None` wherever the kernel
+holds no policy, which also means a unit test that drives the agent without
+running its loop never waits on a reply that can't come.
+
+On the loop, `prepare_sidecar_network` makes the directory, reads its id,
+adds it to the owner's `sidecar_cgroups` and checkpoints the owner, then
+writes the namespace entry and grants and programs the allowlist. It's the
+same order the app's start uses, so a Bun that dies at any point leaves no
+kernel entry the checkpoint doesn't name. A checkpoint write still in
+flight answers `StillRunning`, and `retry_while_still_running` asks again,
+exactly as an app's start does (#1263). Two small idioms do the checking:
+
+```rust
+let cgroup = crate::sesame::egress::cgroup_id_of_path(cgroup_path)
+    .filter(|cgroup| *cgroup != owner.cgroup_id)
+    .ok_or_else(|| BunError::DeployFailed { /* ... */ })?;
+// ...
+if owner.sidecar_cgroups.insert(cgroup) {
+    // checkpoint the owner
+}
+```
+
+`Option::filter` keeps a `Some` only if the closure agrees, so a sidecar
+directory that somehow resolved to the app's own cgroup counts as a
+failure. `BTreeSet::insert` returns whether the value was new, so a retry
+after `StillRunning` finds it recorded and doesn't write again.
+
+The rest was making every place that handles an owner's cgroup see the
+sidecars'. `EgressBinding` grew one method, `answers_for(cgroup)`, for
+"this cgroup is mine or one of my sidecars'", and `egress_cgroups` lists
+every cgroup an owned allowlist binds. `reprogram_cgroup_egress` rebuilds a
+cgroup's maps from every owner that answers for it; `clear_egress`
+retires the sidecars' allowlists with the app's; the one-second live check,
+the periodic sweep and adoption expect them, repair them, and fence the app
+if one goes missing; and a re-resolved DNS name rewrites them all.
+
+One gap needed new state. The firewall sync reads a sidecar's cgroup from
+the runtime only while it should be running beside a started instance, and
+`sidecar_cgroups_to_record` drops a recorded cgroup that is neither live
+nor published. A sidecar restarting alone, or starting beside an instance
+that hasn't started yet, is neither of those to the sync, so the next sync
+would have deleted the entries just written for it and dropped it from the
+record. `SidecarRun` gained `prestarted: Option<u64>`, the cgroup Bun made
+for the latest launch, and the sync binds it from there until the runtime
+names it. Every change that clears the remembered `cgroup` clears this one
+too, except the end of a restart: that's exactly when the sync hasn't read
+the new cgroup yet.
+
+When a cgroup does leave the record, `record_sidecar_sources` rewrites its
+allowlist from the owners that still answer for it, which is none, so it's
+deleted. A crash between the two leaves an allowlist nobody owns. That's
+the safe direction: it denies more, not less, and the sweep scrubs egress
+state no owner expects.
+
+Tests: `an_allowlist_binds_the_sidecars_cgroups_as_well_as_the_instances` in
+`src/bun/egress_owners.rs` checks the set the live check and the sweep
+expect; `a_prestarted_cgroup_is_bound_until_the_runtime_names_it` walks a
+sidecar's lifecycle; and `sidecars_and_an_egress_allowlist_validate_together`
+replaced the test of the refusal. Under `make test-linux`,
+`a_sidecar_is_held_to_its_apps_egress_allowlist` in `tests/ebpf.rs` deploys
+an app with an allowlist and a sidecar on the mock runtime with the real
+eBPF programs loaded. The agent has made the sidecar's cgroup and enforced
+it by the time the deploy ends; a process in it reaches the listed address
+and is refused the other; and the stop lifts the allowlist.
 
 #### Up first, down last
 

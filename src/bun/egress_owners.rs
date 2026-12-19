@@ -38,11 +38,12 @@ pub(super) struct EgressBinding {
     /// Original namespace identity, including workloads without an egress policy.
     pub source_namespace: Option<u32>,
     /// The cgroups of the instance's sidecars that its namespace identity
-    /// (and its `allow_from` grants) may be written for (#2693). Each runs
-    /// in a cgroup of its own beside the instance's, so the kernel holds a
-    /// source entry for each, and the owner answers for it. A cgroup is
-    /// recorded before its first entry is written and dropped only once
-    /// its entries are gone.
+    /// (and its `allow_from` grants) may be written for (#2693), and its
+    /// egress allowlist too (#1315). Each runs in a cgroup of its own
+    /// beside the instance's, so the kernel holds a source entry, and any
+    /// allowlist, for each, and the owner answers for it. A cgroup is
+    /// recorded before its first entry is written, which is before its
+    /// sidecar starts, and dropped only once its entries are gone.
     pub sidecar_cgroups: BTreeSet<u64>,
     /// Original allowlist, re-resolved periodically while the instance is live.
     pub allow: Vec<String>,
@@ -192,6 +193,27 @@ impl EgressBinding {
     pub(super) fn source_cgroups(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.cgroup_id).chain(self.sidecar_cgroups.iter().copied())
     }
+
+    /// Whether `cgroup` is the instance's own or one of its sidecars', so
+    /// this owner's allowlist binds it (#1315).
+    pub(super) fn answers_for(&self, cgroup: u64) -> bool {
+        self.cgroup_id == cgroup || self.sidecar_cgroups.contains(&cgroup)
+    }
+}
+
+/// Every cgroup the kernel must hold to an allowlist: each owned binding
+/// with one, its own cgroup and its sidecars' (#1315). A sidecar runs in a
+/// cgroup of its own, and an allowlist on the app's alone would let it
+/// reach what the app can't.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn egress_cgroups<'a>(
+    owners: impl IntoIterator<Item = &'a EgressBinding>,
+) -> std::collections::HashSet<u64> {
+    owners
+        .into_iter()
+        .filter(|owner| owner.phase == PolicyPhase::Owned && !owner.allow.is_empty())
+        .flat_map(EgressBinding::source_cgroups)
+        .collect()
 }
 
 /// The kernel source cgroups this boot's owners answer for: each owned
@@ -440,6 +462,24 @@ mod tests {
             sidecar_cgroups_to_record(&live, &BTreeSet::new(), &std::collections::HashSet::new())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn an_allowlist_binds_the_sidecars_cgroups_as_well_as_the_instances() {
+        let mut owners = kitchen_owner(&[10726, 10727]);
+        let owner = owners.values_mut().next().unwrap();
+        assert!(owner.answers_for(10625) && owner.answers_for(10726));
+        assert!(!owner.answers_for(7266));
+        // No allowlist, nothing to enforce: the source entries are enough.
+        assert!(egress_cgroups(owners.values()).is_empty());
+        let owner = owners.values_mut().next().unwrap();
+        owner.allow = vec!["203.0.113.1:443".into()];
+        assert_eq!(
+            egress_cgroups(owners.values()),
+            std::collections::HashSet::from([10625, 10726, 10727])
+        );
+        owners.values_mut().next().unwrap().phase = PolicyPhase::Retired;
+        assert!(egress_cgroups(owners.values()).is_empty());
     }
 
     #[test]

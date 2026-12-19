@@ -764,6 +764,16 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         Ok(Some(failure))
     }
 
+    /// The loop, for a sidecar launch to bind its cgroup through before it
+    /// starts (#1315). Only a build with the eBPF data path has anything to
+    /// bind; the loop answers at once where no kernel policy is loaded.
+    fn sidecar_network(&self) -> Option<&DeployOps> {
+        #[cfg(all(feature = "ebpf", target_os = "linux"))]
+        return Some(&self.ops);
+        #[cfg(not(all(feature = "ebpf", target_os = "linux")))]
+        None
+    }
+
     /// Start `spec`'s sidecars beside `instance_id` (#1120), after its init
     /// containers and before the instance itself, from `app_oci`, the spec
     /// the instance was created from with its secret references unresolved.
@@ -792,6 +802,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             app_name,
             namespace,
             &launches,
+            self.sidecar_network(),
         )
         .await
         else {

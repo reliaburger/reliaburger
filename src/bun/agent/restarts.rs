@@ -296,6 +296,8 @@ struct RestartSidecars {
     secrets: crate::sesame::secret_provider::SecretProviders,
     app_name: String,
     namespace: String,
+    /// The loop, to bind each sidecar's cgroup before it starts (#1315).
+    network: Option<super::deploy_ops::DeployOps>,
 }
 
 /// Run one step against the runtime, unless the restart was cancelled.
@@ -329,6 +331,7 @@ async fn run_step<G: Grill>(
                 &sidecars.app_name,
                 &sidecars.namespace,
                 &sidecars.launches,
+                sidecars.network.as_ref(),
             )
             .await
             {
@@ -476,6 +479,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             secrets: self.secret_providers.clone(),
             app_name: launch.map(|l| l.app_name.clone()).unwrap_or_default(),
             namespace: launch.map(|l| l.namespace.clone()).unwrap_or_default(),
+            network: self.sidecar_network(),
         }
     }
 

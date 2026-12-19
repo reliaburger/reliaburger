@@ -147,6 +147,12 @@ pub(super) struct SidecarLaunchFailure {
 /// Create and start each sidecar in turn, resolving its secrets first, as
 /// any launch does (#1123). Stops at the first that fails.
 ///
+/// With `network`, the loop first makes each sidecar's cgroup and binds it
+/// to its instance's namespace and egress allowlist (#1315), so the
+/// sidecar never runs a moment outside them. That's only where the kernel
+/// holds that policy: an eBPF node, whose runtime starts a container in
+/// the cgroup its spec names.
+///
 /// Runs on a deploy worker or a restart step, never on the agent loop: a
 /// create can pull an image.
 pub(super) async fn launch_sidecars<G: Grill>(
@@ -155,8 +161,24 @@ pub(super) async fn launch_sidecars<G: Grill>(
     app_name: &str,
     namespace: &str,
     launches: &[SidecarLaunch],
+    network: Option<&super::deploy_ops::DeployOps>,
 ) -> Result<(), SidecarLaunchFailure> {
     for launch in launches {
+        if let Some(ops) = network
+            && let Some(cgroup_path) = launch.spec.linux.host_cgroup_path()
+        {
+            super::deploy_ops::retry_while_still_running(|| {
+                ops.prepare_sidecar_network(&launch.id, &cgroup_path)
+            })
+            .await
+            .map_err(|error| SidecarLaunchFailure {
+                sidecar: launch.id.clone(),
+                error: Box::new(crate::grill::GrillError::StartFailed {
+                    instance: launch.id.clone(),
+                    reason: error.to_string(),
+                }),
+            })?;
+        }
         let target = super::launch::LaunchTarget {
             instance_id: &launch.id,
             app_name,
@@ -267,6 +289,8 @@ struct RelaunchContext {
     host_paths: crate::bun::host_paths::HostPathPolicy,
     cancelled: CancellationToken,
     confirmation_timeout: Duration,
+    /// The loop, to bind the new launch's cgroup before it starts (#1315).
+    network: Option<super::deploy_ops::DeployOps>,
 }
 
 /// Start a crashed sidecar again, alone: ask the node gate about the host
@@ -286,6 +310,7 @@ async fn relaunch<G: Grill>(
         host_paths,
         cancelled,
         confirmation_timeout,
+        network,
     } = context;
     // The sidecar's spec carries its app's mounts as the deploy approved
     // them, and `node.toml` may have dropped one since (#2335). The check
@@ -317,6 +342,7 @@ async fn relaunch<G: Grill>(
         &app_name,
         &namespace,
         std::slice::from_ref(&launch),
+        network.as_ref(),
     )
     .await
     .map_err(|failure| failed(failure.error.to_string()));
@@ -550,6 +576,16 @@ struct SidecarRun {
         allow(dead_code)
     )]
     cgroup: Option<u64>,
+    /// The cgroup Bun made for its latest launch and bound to its app's
+    /// namespace and allowlist before that launch started (#1315), until
+    /// the firewall sync reads it from the runtime. Until then the sync
+    /// binds it from here, so a sidecar still starting, or one whose
+    /// instance is still starting, keeps its kernel policy.
+    #[cfg_attr(
+        not(any(test, all(feature = "ebpf", target_os = "linux"))),
+        allow(dead_code)
+    )]
+    prestarted: Option<u64>,
 }
 
 /// Every instance's sidecars on this node, and the restarts in flight.
@@ -646,6 +682,7 @@ impl Sidecars {
                     relaunching: None,
                     refused: None,
                     cgroup: None,
+                    prestarted: None,
                 }
             })
             .collect();
@@ -695,6 +732,7 @@ impl Sidecars {
             }
             run.due = None;
             run.cgroup = None;
+            run.prestarted = None;
         }
     }
 
@@ -743,6 +781,7 @@ impl Sidecars {
             return false;
         }
         run.cgroup = None;
+        run.prestarted = None;
         // Crashes far apart aren't a crash loop: the backoff starts over.
         if run
             .restarted_at
@@ -776,6 +815,7 @@ impl Sidecars {
         if let Some(run) = self.run_mut(sidecar) {
             run.relaunching = Some(token);
             run.cgroup = None;
+            run.prestarted = None;
         }
     }
 
@@ -811,6 +851,7 @@ impl Sidecars {
             run.due = None;
             run.refused = Some(reason.to_string());
             run.cgroup = None;
+            run.prestarted = None;
         }
     }
 
@@ -836,7 +877,30 @@ impl Sidecars {
             && run.refused.is_none()
         {
             run.cgroup = Some(cgroup);
+            run.prestarted = None;
         }
+    }
+
+    /// Bun made `cgroup` for `sidecar`'s next launch and bound it before
+    /// the launch (#1315).
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn remember_prestarted(&mut self, sidecar: &InstanceId, cgroup: u64) {
+        if let Some(run) = self.run_mut(sidecar) {
+            run.prestarted = Some(cgroup);
+        }
+    }
+
+    /// Each cgroup made and bound for a sidecar launch the runtime hasn't
+    /// named yet, with the instance it runs beside (#1315).
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn prestarted(&self) -> Vec<(InstanceId, u64)> {
+        self.by_parent
+            .iter()
+            .flat_map(|(parent, runs)| {
+                runs.iter()
+                    .filter_map(move |run| Some((parent.clone(), run.prestarted?)))
+            })
+            .collect()
     }
 
     /// How many times `sidecar` has been restarted alone.
@@ -931,6 +995,21 @@ impl Sidecars {
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
+    /// The loop's door for a sidecar launch to bind its cgroup through
+    /// before it starts (#1315): only on a node whose kernel holds that
+    /// policy. Elsewhere there's nothing to bind, and a launch run where
+    /// no loop answers (a test driving the agent by hand) never waits on
+    /// one.
+    pub(super) fn sidecar_network(&self) -> Option<super::deploy_ops::DeployOps> {
+        #[cfg(all(feature = "ebpf", target_os = "linux"))]
+        if self.onion_ebpf.is_some() {
+            return Some(super::deploy_ops::DeployOps {
+                tx: self.deploy_ops_tx.clone(),
+            });
+        }
+        None
+    }
+
     /// The cgroup `sidecar` runs in, for the firewall sync: the one
     /// remembered since its runtime started, or else the runtime's answer,
     /// remembered from now on (#2727). An instance's own cgroup comes from
@@ -1123,6 +1202,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 host_paths: self.supervisor.host_path_policy(),
                 cancelled: token,
                 confirmation_timeout: self.stop_confirmation_timeout,
+                network: self.sidecar_network(),
             };
             self.follow_ups.spawn(async move {
                 let result = relaunch(grill, launch, context).await;
@@ -1767,5 +1847,40 @@ mod tests {
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.register(&parent, &proxy_spec()).unwrap();
         assert_eq!(sidecars.cgroup_of(&proxy), None, "registered again");
+    }
+
+    /// #1315: the cgroup Bun makes and binds before a launch is bound from
+    /// memory until the runtime names it, through a restart alone, which
+    /// the sync doesn't read, and beside an instance still starting. Once
+    /// the runtime is gone, so is the cgroup.
+    #[test]
+    fn a_prestarted_cgroup_is_bound_until_the_runtime_names_it() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        sidecars.remember_prestarted(&proxy, 4101);
+        assert_eq!(sidecars.prestarted(), vec![(parent.clone(), 4101)]);
+        sidecars.remember_cgroup(&proxy, 4101);
+        assert!(sidecars.prestarted().is_empty(), "the runtime named it");
+
+        let now = Instant::now();
+        sidecars.mark_exited(&proxy, now);
+        sidecars.begin_relaunch(&proxy, CancellationToken::new());
+        sidecars.remember_prestarted(&proxy, 4202);
+        sidecars.finish_relaunch(&proxy, true, now);
+        assert_eq!(
+            sidecars.prestarted(),
+            vec![(parent.clone(), 4202)],
+            "kept past its restart until the sync reads it"
+        );
+        sidecars.mark_exited(&proxy, now);
+        assert!(sidecars.prestarted().is_empty(), "exited");
+
+        sidecars.remember_prestarted(&proxy, 4303);
+        sidecars.cancel_relaunches(&parent);
+        assert!(sidecars.prestarted().is_empty(), "its instance stopped");
+        sidecars.remember_prestarted(&proxy, 4404);
+        sidecars.park(&proxy, "refused");
+        assert!(sidecars.prestarted().is_empty(), "parked");
     }
 }

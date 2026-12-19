@@ -239,11 +239,11 @@ evidence = "Gate from 0.3.6: scripts/release/soak_features/kitchen.py gives an a
 name = "Sidecars"
 status = "beta"
 since = "0.2.4"
-summary = "Extra containers that share an app's network, start before it and stop after it; from 0.3.3 `relish apps NAME` lists each instance's sidecars with their state and restarts, and a Bun restart adopts them instead of restarting them."
-restrictions = "Follow-ups are open: egress allowlists, network during stop and stop settings. Kubernetes sidecars are dropped on import."
+summary = "Extra containers that share an app's network, start before it and stop after it; from 0.3.3 `relish apps NAME` lists each instance's sidecars with their state and restarts, and a Bun restart adopts them instead of restarting them; from 0.4.1 an app's egress allowlist holds its sidecars too."
+restrictions = "Follow-ups are open: network during stop and stop settings. Kubernetes sidecars are dropped on import."
 issues = [1315]
 docs = ["docs/manual/01_deploy-an-app.md#sidecars"]
-evidence = "Shipped in 0.2.4 (roadmap); adoption and visibility in 0.3.3 (#2336). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a helper beside every instance across Bun restarts, and it passed in every 0.3.6 soak (in the 8-hour final, 401 reads across 13 Bun restarts, 0 restarts, 0 missing; qualification/2026-12-11-v0.3.6-jobs-final.md). It stays Beta from the 0.3.6 review: the rest of #1315 leaves a sidecar outside its app's egress allowlist and network rules during stop."
+evidence = "Shipped in 0.2.4 (roadmap); adoption and visibility in 0.3.3 (#2336). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a helper beside every instance across Bun restarts, and it passed in every 0.3.6 soak (in the 8-hour final, 401 reads across 13 Bun restarts, 0 restarts, 0 missing; qualification/2026-12-11-v0.3.6-jobs-final.md). It stays Beta from the 0.3.6 review: the rest of #1315 leaves a sidecar outside its app's egress allowlist and network rules during stop. 0.4.1 holds sidecars to the allowlist (tests/ebpf.rs a_sidecar_is_held_to_its_apps_egress_allowlist)."
 
 [[group.feature]]
 name = "Stop signals, grace and pre-stop commands"

@@ -481,13 +481,15 @@ rootful runc. The scheduler only places an app with sidecars on such nodes.
 A node on Apple Container (each container is its own VM), rootless runc or
 `--runtime process` refuses one at apply, saying why. `relish lint` and
 `apply` also refuse sidecars on an `exec` or `script` app, which runs in the
-node's own network, and on an app with an `egress` allowlist: the allowlist
-binds the app's cgroup, not its sidecars', so a sidecar could reach what the
-app can't.
+node's own network.
 
-Namespace isolation does cover sidecars: a sidecar belongs to its app's
-namespace, and its app's `allow_from` grants are its grants too. A sidecar
-reaches what its app may reach in other namespaces, and nothing else.
+Namespace isolation and egress allowlists cover sidecars. A sidecar belongs
+to its app's namespace, and its app's `allow_from` grants are its grants
+too: it reaches what its app may reach in other namespaces, and nothing
+else. An app's `egress` allowlist binds each of its sidecars as well, from
+before the sidecar starts, so a proxy or a log shipper reaches only what
+the app may (see [Who may connect](03_networking.md#who-may-connect)). Before 0.4.1 `apply`
+refused sidecars on an app with an allowlist.
 
 A Bun restart or self-upgrade adopts running sidecars along with their
 app: each sidecar has an adoption record of its own, and the new Bun checks

@@ -380,6 +380,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
             }
         }
+        // A launch whose cgroup Bun made and bound before it started is
+        // bound from memory until the runtime names it (#1315): a sidecar
+        // restarting alone, or one beside an instance still starting, isn't
+        // asked about above, and its entries and allowlist must stay.
+        for (parent, cgroup) in self.sidecars.prestarted() {
+            let Some(instance) = self.supervisor.get_instance(&parent) else {
+                continue;
+            };
+            let key = (instance.namespace.clone(), instance.app_name.clone());
+            live_sidecars
+                .entry(parent)
+                .or_insert_with(|| (key, std::collections::BTreeSet::new()))
+                .1
+                .insert(cgroup);
+        }
         match self
             .record_sidecar_sources(live_sidecars, &mut cgroup_ids, deadline)
             .await
@@ -531,11 +546,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             );
             pending |= !record.is_subset(&sidecars);
             if record != owner.sidecar_cgroups {
+                let departed: Vec<u64> =
+                    owner.sidecar_cgroups.difference(&record).copied().collect();
                 owner.sidecar_cgroups = record;
                 let landing = self
                     .checkpoint_egress_owner(&parent, Some(owner), Some(deadline))
                     .await?;
                 pending |= landing == Landing::InFlight;
+                // A departed sidecar's allowlist goes once no owner answers
+                // for its cgroup (#1315). One left behind by a crash
+                // denies more, not less, and the sweep scrubs it.
+                for cgroup in departed {
+                    if let Err(error) = self.reprogram_cgroup_egress(cgroup, None).await {
+                        crate::diag!(
+                            "sesame: egress state of departed sidecar cgroup {cgroup} kept: {error}"
+                        );
+                    }
+                }
             }
             let recorded = self
                 .egress_bindings

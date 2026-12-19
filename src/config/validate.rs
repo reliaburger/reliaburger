@@ -796,9 +796,9 @@ fn validate_app_inits(name: &str, app: &super::app::AppSpec) -> Result<(), Confi
 
 /// Refuse sidecars that can't run as declared (#1120): a name that isn't a
 /// DNS label or appears twice, a host app (whose network is the node's, so
-/// there's no namespace to share), an encrypted value in a
-/// sidecar's own `env`, and an app with an egress allowlist, which would
-/// hold the app to it but not its sidecars.
+/// there's no namespace to share) and an encrypted value in a
+/// sidecar's own `env`. An egress allowlist binds every sidecar's cgroup
+/// as well as the app's (#1315).
 fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
     if app.sidecar.is_empty() {
         return Ok(());
@@ -813,17 +813,6 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
         return Err(refuse(
             "a sidecar joins a container's network namespace, and an exec or script app \
              runs in the node's own"
-                .to_string(),
-        ));
-    }
-    if app
-        .egress
-        .as_ref()
-        .is_some_and(|egress| !egress.allow.is_empty())
-    {
-        return Err(refuse(
-            "an egress allowlist binds the app's own cgroup, not its sidecars', so a sidecar \
-             could reach what the app can't; the two can't be combined yet"
                 .to_string(),
         ));
     }
@@ -2372,14 +2361,17 @@ mod tests {
         );
     }
 
+    /// #1315: each sidecar's cgroup is held to its app's allowlist, so the
+    /// two combine.
     #[test]
-    fn sidecars_and_an_egress_allowlist_are_refused_together() {
-        let (_, reason) = sidecar_refusal(
-            "image = \"web:v1\"\n[egress]\nallow = [\"api.example.com:443\"]\n\
-             [[sidecar]]\nname = \"p\"\n",
-        )
-        .unwrap();
-        assert!(reason.contains("egress"), "{reason}");
+    fn sidecars_and_an_egress_allowlist_validate_together() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\n[egress]\nallow = [\"api.example.com:443\"]\n\
+                 [[sidecar]]\nname = \"p\"\n",
+            ),
+            None
+        );
     }
 
     #[test]
