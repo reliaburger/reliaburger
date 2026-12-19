@@ -399,6 +399,25 @@ advertise = "192.168.1.51"
         node.validate().unwrap();
     }
 
+    /// The claim's `--external-signing-key` reaches node.toml, so the node
+    /// takes a cluster bun upgrade countersigned with it (#3101); without
+    /// one the node trusts no operator key.
+    #[test]
+    fn a_seed_s_external_signing_key_becomes_the_node_s_upgrade_key() {
+        let (_, public) = crate::upgrade::signing::generate_keypair().unwrap();
+        let key = crate::upgrade::signing::encode_public_key(&public);
+        let with_key = format!("{JOIN_TOML}\n[upgrades]\nexternal_signing_key = \"{key}\"\n");
+        for (text, expected) in [(with_key.as_str(), Some(key.as_str())), (JOIN_TOML, None)] {
+            let seed = Seed::from_tar_gz(&tarball(&[("seed.toml", text.as_bytes())])).unwrap();
+            let Seed::V1 { config, .. } = seed else {
+                panic!("not a v1 seed")
+            };
+            let node = config.node_config("192.168.1.52".parse().unwrap());
+            assert_eq!(node.upgrades.external_signing_key.as_deref(), expected);
+            node.validate().unwrap();
+        }
+    }
+
     #[test]
     fn a_create_seed_needs_its_bootstrap_files() {
         let missing = Seed::from_tar_gz(&tarball(&[("seed.toml", CREATE_TOML.as_bytes())]));
