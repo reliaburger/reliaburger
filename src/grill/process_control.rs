@@ -49,6 +49,12 @@ const PREPARE_ATTEMPTS: usize = 3;
 /// milliseconds; init has to reap it first.
 const ORPHAN_KILL_WAIT: Duration = Duration::from_secs(2);
 
+/// The most a dead owner's workload gets to act on its stop signal before
+/// it's killed (#3086). Its app's own grace, when shorter, wins. Capped
+/// because a status read waits for it while holding the owner lock, and
+/// startup adoption gives each instance 10 s.
+const ORPHAN_STOP_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessControl {
     root: PathBuf,
@@ -61,8 +67,9 @@ pub(crate) struct ProcessControl {
     /// flush the publication again (#2628). A `std` mutex: it is only taken
     /// on the blocking pool, briefly, and never across an `.await`.
     published: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// A directory standing in for the cgroup v2 mount, for tests. `None`,
-    /// as in Bun, finds workload cgroups where the owner's gate put them.
+    /// A directory standing in for the cgroup v2 mount, with `proc/` in it
+    /// standing in for procfs, for tests. `None`, as in Bun, finds workload
+    /// cgroups where the owner's gate put them, and reads `/proc`.
     cgroup_mount: Option<PathBuf>,
 }
 
@@ -96,84 +103,151 @@ impl ProcessControl {
     }
 
     /// Look for workload cgroups under `mount` rather than the host's
-    /// cgroup v2 mount.
+    /// cgroup v2 mount, and for `/proc/<pid>/cgroup` under `mount/proc`.
     #[cfg(test)]
     fn with_cgroup_mount(mut self, mount: PathBuf) -> Self {
         self.cgroup_mount = Some(mount);
         self
     }
 
-    /// The cgroup `spec`'s workload runs in, which only that instance owns.
-    /// `None` where the gate puts workloads in no cgroup: macOS, rootless
-    /// and cgroup v1 nodes.
-    fn workload_cgroup(&self, spec: &OciSpec) -> Option<PathBuf> {
+    /// The cgroup v2 mount, and procfs.
+    fn mounts(&self) -> (PathBuf, PathBuf) {
         match &self.cgroup_mount {
-            Some(mount) => spec
-                .linux
-                .cgroup_path_under(mount)
-                .filter(|path| path.starts_with(mount.join("reliaburger"))),
-            None => process_owner::workload_cgroup(spec),
+            Some(mount) => (mount.clone(), mount.join("proc")),
+            None => (PathBuf::from("/sys/fs/cgroup"), PathBuf::from("/proc")),
         }
     }
 
-    /// Kill the workload of a launch whose owner died, through the
+    /// The cgroup `id`'s workload runs in, which only that instance owns.
+    /// `None` where the gate puts workloads in no cgroup (macOS, rootless
+    /// and cgroup v1 nodes), and for a recorded path that isn't the leaf Bun
+    /// gives this instance (#3086): `cgroup.kill` on the hierarchy's root or
+    /// a namespace's directory would stop every workload under it.
+    fn workload_cgroup(&self, id: &InstanceId, spec: &OciSpec) -> Option<PathBuf> {
+        let (mount, _) = self.mounts();
+        let path = match &self.cgroup_mount {
+            Some(mount) => spec.linux.cgroup_path_under(mount)?,
+            None => process_owner::workload_cgroup(spec)?,
+        };
+        instance_owns_cgroup(id, path.strip_prefix(&mount).ok()?).then_some(path)
+    }
+
+    /// Stop the workload of a launch whose owner died, through the
     /// workload's cgroup, and wait until its process group is gone (#3070).
     ///
     /// Nothing else can stop it: Bun never signals a recorded PID, and the
     /// only process that could, the owner, is dead. The cgroup can be
     /// trusted where a PID can't. The gate moved the workload into it
-    /// before any user code ran, every descendant inherits it, and its leaf
-    /// is named after this exact instance (an init container shares its
-    /// app's, and runs before the app starts). So what's in it is this
-    /// launch's, and a kill there can't reach a stranger that inherited a
-    /// recycled PID. Retirement still needs the old proof as well, an empty
-    /// process group, so the kill adds no new way to declare a workload
-    /// gone. The caller holds the owner lock.
+    /// before any user code ran, every descendant inherits it, and
+    /// [`instance_owns_cgroup`] checks it's this instance's own leaf. So
+    /// what's in it is this launch's, and a signal there can't reach a
+    /// stranger that inherited a recycled PID. An init container shares its
+    /// app's leaf, but it holds nothing else meanwhile: the app's launch
+    /// can't be prepared until every init has retired, and an init can't
+    /// start while the app's launch is still unretired.
+    ///
+    /// A `graceful` stop sends the workload its stop signal first and waits
+    /// for it, capped at [`ORPHAN_STOP_GRACE`]; then, or at once when not
+    /// graceful, everything left is killed (#3086). Retirement still needs
+    /// the old proof as well, an empty process group, unless the group's
+    /// leader is now a stranger outside the cgroup. The caller holds the
+    /// owner lock.
     fn kill_orphaned_workload(
         &self,
         id: &InstanceId,
         record: &OwnerRecord,
         leader: u32,
+        graceful: bool,
     ) -> io::Result<()> {
         let refused = |detail: &str| {
             io::Error::other(format!(
                 "process owner died while its workload still runs (process group {leader}): {detail}"
             ))
         };
-        let Some(cgroup) = self.workload_cgroup(&record.launch.spec) else {
+        let Some(cgroup) = self.workload_cgroup(id, &record.launch.spec) else {
             return Err(refused(
-                "it has no workload cgroup to stop it by; stop that group and ask again",
+                "it has no workload cgroup of its own to stop it by; stop that group and ask again",
             ));
         };
         crate::diag!(
-            "bun: {id}: process owner died while its workload still runs; killing the workload through {}",
+            "bun: {id}: process owner died while its workload still runs; stopping the workload through {}",
             cgroup.display()
         );
+        let spec = &record.launch.spec;
+        if graceful {
+            let grace = spec
+                .stop
+                .as_ref()
+                .and_then(|stop| stop.grace)
+                .map_or(ORPHAN_STOP_GRACE, |grace| grace.min(ORPHAN_STOP_GRACE));
+            stop_cgroup(&cgroup, leader, spec.stop_signal().to_nix(), grace);
+        }
+        let stopped = self.empty_orphan_cgroup(&cgroup, leader);
+        // A cgroup left frozen would keep its members from even the
+        // operator's own `kill -TERM`, and a frozen leaf would freeze the
+        // instance's next launch (#3086).
+        thaw(&cgroup);
+        if stopped.is_ok() {
+            // Empty now, and nothing can use it until this launch retires:
+            // remove it, as the owner does on its own retirement.
+            let _ = std::fs::remove_dir(&cgroup);
+        }
+        stopped.map_err(|detail| refused(&detail))
+    }
+
+    /// Kill what's left in `cgroup` until it's empty and `leader`'s group is
+    /// gone, or the deadline passes. The error says why it didn't empty.
+    fn empty_orphan_cgroup(&self, cgroup: &Path, leader: u32) -> Result<(), String> {
         let deadline = Instant::now() + ORPHAN_KILL_WAIT;
         loop {
-            let emptied = kill_cgroup(&cgroup);
-            if emptied.is_ok() && process_owner::process_group_absent(leader)? {
-                // Empty now, and nothing can use it until this launch
-                // retires: remove it, as the owner does on its own
-                // retirement. One that stays must not stay frozen, or the
-                // instance's next launch would join a frozen cgroup.
-                if std::fs::remove_dir(&cgroup).is_err() {
-                    let _ = std::fs::write(cgroup.join("cgroup.freeze"), "0");
+            let emptied = kill_cgroup(cgroup);
+            if emptied.is_ok() {
+                match process_owner::process_group_absent(leader) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) if self.leader_is_a_stranger(cgroup, leader) => {
+                        crate::diag!(
+                            "bun: process group {leader} now leads outside {}: a recycled ID, not the workload",
+                            cgroup.display()
+                        );
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        return Err(format!("cannot look for the process group: {error}"));
+                    }
                 }
-                return Ok(());
             }
             if Instant::now() >= deadline {
-                let detail = match emptied {
+                return Err(match emptied {
                     Err(error) => format!("killing {} failed: {error}", cgroup.display()),
                     Ok(()) => format!(
                         "{} is empty but the process group remains",
                         cgroup.display()
                     ),
-                };
-                return Err(refused(&detail));
+                });
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Whether `leader`, whose process group outlived the empty `cgroup`, is
+    /// a live process in a cgroup outside it: the kernel gave the dead
+    /// workload's PID to someone else, who leads a group of their own (#3086).
+    /// A leader that's gone, or still in the cgroup, proves nothing.
+    fn leader_is_a_stranger(&self, cgroup: &Path, leader: u32) -> bool {
+        let (mount, proc) = self.mounts();
+        let Ok(ours) = cgroup.strip_prefix(&mount) else {
+            return false;
+        };
+        let ours = Path::new("/").join(ours);
+        let Ok(membership) = std::fs::read_to_string(proc.join(leader.to_string()).join("cgroup"))
+        else {
+            return false;
+        };
+        membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .is_some_and(|theirs| !Path::new(theirs.trim()).starts_with(&ours))
     }
 
     /// Remember that this generation's publication is durable.
@@ -575,14 +649,14 @@ impl ProcessControl {
     fn inspect_status(&self, id: &InstanceId) -> io::Result<OwnerRecord> {
         let mut attempt = 1;
         loop {
-            let record = self.finish_retirement(id)?;
+            let record = self.finish_retirement(id, true)?;
             if !matches!(record.phase, OwnerPhase::Running { .. }) {
                 return Ok(record);
             }
             let result = request(&record, "status");
             // The owner may commit completion and remove its socket between
             // reading the record and connecting. Re-read that positive proof.
-            let current = self.finish_retirement(id)?;
+            let current = self.finish_retirement(id, true)?;
             if current.nonce != record.nonce {
                 return Err(io::Error::other(
                     "process generation changed during inspection",
@@ -628,7 +702,7 @@ impl ProcessControl {
                     "process generation changed before signalling",
                 ));
             }
-            let mut record = this.finish_retirement(&id)?;
+            let mut record = this.finish_retirement(&id, !force)?;
             if matches!(record.phase, OwnerPhase::Prepared)
                 && let Ok(_owner) = process_owner::lock_owner(&directory)
             {
@@ -651,7 +725,7 @@ impl ProcessControl {
             let mut attempt = 1;
             loop {
                 let result = request(&record, if force { "kill" } else { "terminate" });
-                let current = this.finish_retirement(&id)?;
+                let current = this.finish_retirement(&id, !force)?;
                 if current.nonce != record.nonce {
                     return Err(io::Error::other(
                         "process generation changed during signalling",
@@ -724,7 +798,7 @@ impl ProcessControl {
         Ok(true)
     }
 
-    fn finish_retirement(&self, id: &InstanceId) -> io::Result<OwnerRecord> {
+    fn finish_retirement(&self, id: &InstanceId, graceful: bool) -> io::Result<OwnerRecord> {
         let directory = self.directory(id)?;
         let mut record = self.load(id)?;
         if process_owner::from_previous_boot(&record)? {
@@ -760,7 +834,7 @@ impl ProcessControl {
             record = self.load(id)?;
             if let OwnerPhase::Running { pid } = record.phase {
                 if !process_owner::process_group_absent(pid)? {
-                    self.kill_orphaned_workload(id, &record, pid)?;
+                    self.kill_orphaned_workload(id, &record, pid, graceful)?;
                 }
                 // Nobody observed the exit, so its code stays unknown.
                 record.phase = OwnerPhase::Retiring { exit_code: None };
@@ -959,42 +1033,105 @@ fn log_missed_exit(id: &InstanceId, answer: &serde_json::Value) -> bool {
     missed
 }
 
+/// Write `value` to an interface file of `cgroup` that must already exist.
+/// cgroupfs refuses to create files, so this opens without O_CREAT: a
+/// missing file then reads as missing, not as a permission error.
+fn write_interface(cgroup: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    OpenOptions::new()
+        .write(true)
+        .open(cgroup.join(name))?
+        .write_all(value)
+}
+
+/// Let `cgroup`'s members run again. Best effort: a cgroup that's gone, or
+/// a kernel without a freezer, has nothing frozen.
+fn thaw(cgroup: &Path) {
+    let _ = write_interface(cgroup, "cgroup.freeze", b"0");
+}
+
+/// Every process in `cgroup` and the cgroups below it. Read while the
+/// cgroup is frozen, so none of them can exit and give its PID away.
+fn cgroup_members(cgroup: &Path) -> io::Result<Vec<i32>> {
+    let mut members = Vec::new();
+    let mut pending = vec![cgroup.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let procs = std::fs::read_to_string(directory.join("cgroup.procs"))?;
+        members.extend(
+            procs
+                .lines()
+                .filter_map(|line| line.trim().parse::<i32>().ok()),
+        );
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(members)
+}
+
+/// Send `signal`, then SIGCONT, to every member of the frozen `cgroup`.
+fn signal_members(cgroup: &Path, signal: nix::sys::signal::Signal) -> io::Result<usize> {
+    let members = cgroup_members(cgroup)?;
+    for pid in &members {
+        let pid = nix::unistd::Pid::from_raw(*pid);
+        for signal in [signal, nix::sys::signal::Signal::SIGCONT] {
+            match nix::sys::signal::kill(pid, signal) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(members.len())
+}
+
+/// Give `cgroup`'s members their stop `signal`, then wait up to `grace` for
+/// `leader`'s process group to go (#3086). Best effort: anything that
+/// fails here leaves the kill that follows to finish the job.
+///
+/// The freezer holds the members still while they're listed and
+/// signalled, so no PID read here can be handed on before its signal
+/// lands. A frozen process can't act on a signal, so the cgroup is thawed
+/// again before the wait. SIGCONT follows, as on an ordinary stop, for a
+/// workload Smoker paused.
+fn stop_cgroup(cgroup: &Path, leader: u32, signal: nix::sys::signal::Signal, grace: Duration) {
+    if write_interface(cgroup, "cgroup.freeze", b"1").is_err() {
+        return;
+    }
+    let signalled = signal_members(cgroup, signal);
+    thaw(cgroup);
+    if !matches!(signalled, Ok(members) if members > 0) {
+        return;
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if process_owner::process_group_absent(leader).unwrap_or(false) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Kill every member of `cgroup` and report whether it's empty.
 ///
-/// `cgroup.kill` (Linux 5.14) kills the whole group at once. An older kernel
-/// has no such file, so the group is frozen, which stops its members
-/// forking, and each member in `cgroup.procs` gets SIGKILL. A cgroup that's
-/// already gone is empty. `Ok(())` once nothing is left; an error while
-/// members remain, so the caller asks again.
+/// `cgroup.kill` (Linux 5.14) kills the whole subtree at once. An older
+/// kernel has no such file, so the cgroup is frozen, which stops its
+/// members forking, and each member of it and the cgroups below it gets
+/// SIGKILL. The caller thaws it. A cgroup that's already gone is empty.
+/// `Ok(())` once nothing is left; an error while members remain, so the
+/// caller asks again.
 fn kill_cgroup(cgroup: &Path) -> io::Result<()> {
-    // cgroupfs refuses to create files, so open without O_CREAT: a missing
-    // interface file then reads as missing, not as a permission error.
-    let write = |name: &str| -> io::Result<()> {
-        use std::io::Write;
-        OpenOptions::new()
-            .write(true)
-            .open(cgroup.join(name))?
-            .write_all(b"1")
-    };
     match std::fs::symlink_metadata(cgroup) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    match write("cgroup.kill") {
+    match write_interface(cgroup, "cgroup.kill", b"1") {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write("cgroup.freeze")?;
-            let members = std::fs::read_to_string(cgroup.join("cgroup.procs"))?;
-            for pid in members.lines().filter_map(|line| line.trim().parse().ok()) {
-                // A member of this instance's own cgroup, read while frozen.
-                match nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                ) {
-                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            write_interface(cgroup, "cgroup.freeze", b"1")?;
+            signal_members(cgroup, nix::sys::signal::Signal::SIGKILL)?;
         }
         Err(error) => return Err(error),
     }
@@ -1003,6 +1140,47 @@ fn kill_cgroup(cgroup: &Path) -> io::Result<()> {
         return Err(io::Error::other("cgroup still populated"));
     }
     Ok(())
+}
+
+/// Whether `relative`, a cgroup path below the cgroup v2 mount, is the
+/// leaf Bun gives instance `id` (#3086): `reliaburger/<ns>/<app>/<leaf>`
+/// exactly as [`crate::grill::cgroup::instance_cgroup_path`] builds it.
+/// An init container (`X__init-N`) runs in its app instance `X`'s leaf; a
+/// sidecar (`X__sidecar-NAME`) in `X`'s leaf with `-sidecar-NAME` on the
+/// end; a reusable executor's helper in its instance's leaf's `helper`.
+fn instance_owns_cgroup(id: &InstanceId, relative: &Path) -> bool {
+    let Some(parts) = relative
+        .iter()
+        .map(|part| part.to_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let (namespace, app, leaf) = match parts.as_slice() {
+        ["reliaburger", namespace, app, leaf] => (*namespace, *app, *leaf),
+        ["reliaburger", namespace, app, leaf, "helper"] => (*namespace, *app, *leaf),
+        _ => return false,
+    };
+    let (owner, suffix) = match crate::grill::oci::sidecar_parent(id) {
+        Some((parent, name)) => (parent, format!("-sidecar-{name}")),
+        None => {
+            let parent =
+                id.0.rsplit_once("__init-")
+                    .filter(|(parent, index)| !parent.is_empty() && index.parse::<u32>().is_ok())
+                    .map_or_else(|| id.clone(), |(parent, _)| InstanceId(parent.to_string()));
+            (parent, String::new())
+        }
+    };
+    if parts.len() == 5 && (owner != *id) {
+        return false;
+    }
+    crate::grill::cgroup::instance_cgroup_path(namespace, app, &owner)
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| format!("{}{suffix}", name.to_string_lossy()))
+        })
+        .is_some_and(|expected| expected == leaf)
 }
 
 /// Wait for `work`, running `report` once if it hasn't finished after
@@ -1640,12 +1818,22 @@ mod tests {
         id: &InstanceId,
         cgroups_path: Option<&str>,
     ) -> std::process::Child {
+        orphaned_launch_of(control, id, cgroups_path, &["sleep", "60"]).await
+    }
+
+    /// [`orphaned_launch`] with `command` as the workload.
+    async fn orphaned_launch_of(
+        control: &ProcessControl,
+        id: &InstanceId,
+        cgroups_path: Option<&str>,
+        command: &[&str],
+    ) -> std::process::Child {
         use std::os::unix::process::CommandExt;
         let mut spec = spec();
         spec.linux.cgroups_path = cgroups_path.map(str::to_owned);
         control.prepare(id, &spec).await.unwrap();
-        let workload = std::process::Command::new("sleep")
-            .arg("60")
+        let workload = std::process::Command::new(command[0])
+            .args(&command[1..])
             .process_group(0)
             .spawn()
             .unwrap();
@@ -1657,12 +1845,42 @@ mod tests {
         workload
     }
 
+    /// Stand in for `/proc/<pid>/cgroup` under `mount`, naming `cgroup` as
+    /// the cgroup v2 path `pid` is in.
+    fn stand_in_proc(mount: &Path, pid: u32, cgroup: &str) {
+        let directory = mount.join("proc").join(pid.to_string());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+    }
+
+    /// Whether `child`, which no one else reaps, still runs a moment after
+    /// whatever might have signalled it. Its process group can't say: an
+    /// unreaped zombie still holds it.
+    fn still_running(child: &mut std::process::Child) -> bool {
+        std::thread::sleep(Duration::from_millis(50));
+        child.try_wait().unwrap().is_none()
+    }
+
+    /// Kill `pid`'s process group, so a test that fails leaves nothing.
+    fn kill_group(pid: u32) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+
     /// Reap `workload` on a thread of its own, as init reaps a real orphan,
     /// so a killed workload's process group goes rather than staying a
-    /// zombie. Returns its exit signal once it ends.
-    fn reap(mut workload: std::process::Child) -> std::thread::JoinHandle<Option<i32>> {
+    /// zombie. Returns how it ended.
+    fn reap(
+        mut workload: std::process::Child,
+    ) -> std::thread::JoinHandle<std::process::ExitStatus> {
+        std::thread::spawn(move || workload.wait().unwrap())
+    }
+
+    fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
         use std::os::unix::process::ExitStatusExt;
-        std::thread::spawn(move || workload.wait().unwrap().signal())
+        status.signal()
     }
 
     /// #3070: an owner killed with its Bun, or by the OOM killer, leaves its
@@ -1685,11 +1903,8 @@ mod tests {
 
         let status = control.status(&id).await;
         // Never leave the workload behind, whatever the answer.
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        let signal = reaper.join().unwrap();
+        kill_group(pid);
+        let ended = reaper.join().unwrap();
 
         let status = status.unwrap();
         assert!(
@@ -1697,14 +1912,16 @@ mod tests {
             "{:?}",
             status.phase
         );
-        assert_eq!(signal, Some(nix::libc::SIGKILL));
+        // Its stop signal came first, and `sleep` dies of it (#3086).
+        assert_eq!(signal_of(ended), Some(nix::libc::SIGTERM));
         assert!(process_owner::process_group_absent(pid).unwrap());
     }
 
     /// Stopping and killing go through the same look, so a stop of an
-    /// orphaned launch finds it retired rather than failing (#3070).
+    /// orphaned launch finds it retired rather than failing (#3070), and its
+    /// workload gets its stop signal before any kill (#3086).
     #[tokio::test]
-    async fn a_stop_of_an_orphaned_workload_kills_it_through_its_cgroup() {
+    async fn a_stop_of_an_orphaned_workload_stops_it_through_its_cgroup() {
         let root = tempfile::tempdir().unwrap();
         let mount = tempfile::tempdir().unwrap();
         let control = ProcessControl::new(root.path().join("owners"), "/unused".into())
@@ -1716,14 +1933,11 @@ mod tests {
         let reaper = reap(workload);
 
         let stopped = control.signal(&id, false).await;
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        let signal = reaper.join().unwrap();
+        kill_group(pid);
+        let ended = reaper.join().unwrap();
 
         stopped.unwrap();
-        assert_eq!(signal, Some(nix::libc::SIGKILL));
+        assert_eq!(signal_of(ended), Some(nix::libc::SIGTERM));
         assert!(matches!(
             control.load(&id).unwrap().phase,
             OwnerPhase::Retired { exit_code: None }
@@ -1752,6 +1966,223 @@ mod tests {
         let error = status.unwrap_err().to_string();
         assert!(error.contains("owner died"), "{error}");
         assert!(alive, "the workload was killed without a cgroup");
+    }
+
+    /// The leaf Bun gives each kind of instance is the only cgroup its
+    /// launch may be stopped through; anything shallower, deeper or
+    /// another instance's is refused (#3086).
+    #[test]
+    fn only_an_instances_own_leaf_is_its_cgroup() {
+        let owns =
+            |id: &str, path: &str| instance_owns_cgroup(&InstanceId(id.into()), Path::new(path));
+        assert!(owns("default__web-0", "reliaburger/default/web/0"));
+        assert!(owns("default__web-g3-1", "reliaburger/default/web/g3-1"));
+        assert!(owns("default__web-0__init-2", "reliaburger/default/web/0"));
+        assert!(owns(
+            "default__web-0__sidecar-log",
+            "reliaburger/default/web/0-sidecar-log"
+        ));
+        assert!(owns(
+            "team__executor-ab12-3",
+            "reliaburger/team/executor-ab12/3/helper"
+        ));
+        for (id, path) in [
+            ("default__web-0", "reliaburger"),
+            ("default__web-0", "reliaburger/default"),
+            ("default__web-0", "reliaburger/default/web"),
+            ("default__web-0", "reliaburger/default/web/1"),
+            ("default__web-0", "reliaburger/default/api/0"),
+            ("default__web-0", "reliaburger/other/web/0"),
+            ("default__web-0", "elsewhere/default/web/0"),
+            ("default__web-0", "reliaburger/default/web/0/task"),
+            ("default__web-0", "reliaburger/default/web/0/helper/deeper"),
+            ("default__web-0__init-2", "reliaburger/default/web/0/helper"),
+            ("default__web-0__sidecar-log", "reliaburger/default/web/0"),
+            ("default__web-0__init-x", "reliaburger/default/web/0"),
+        ] {
+            assert!(!owns(id, path), "{id} owned {path}");
+        }
+    }
+
+    /// A control over a stand-in cgroup mount, and the mount.
+    fn stand_in_control() -> (ProcessControl, tempfile::TempDir, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let mount = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), "/unused".into())
+            .with_cgroup_mount(mount.path().to_path_buf());
+        (control, root, mount)
+    }
+
+    /// A workload that exits 7 on SIGTERM, so a test can tell a graceful
+    /// stop from a kill.
+    const GRACEFUL: &[&str] = &[
+        "sh",
+        "-c",
+        "trap 'exit 7' TERM; while :; do sleep 0.01; done",
+    ];
+
+    /// A graceful look gives an orphan its stop signal and time to use it,
+    /// as an ordinary stop would; a database run as a host app shuts down
+    /// cleanly rather than crashing (#3086).
+    #[tokio::test]
+    async fn an_orphan_gets_its_stop_signal_and_exits_cleanly() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__graceful-0".into());
+        let workload = orphaned_launch_of(
+            &control,
+            &id,
+            Some("/reliaburger/default/graceful/0"),
+            GRACEFUL,
+        )
+        .await;
+        let pid = workload.id();
+        stand_in_cgroup(mount.path(), "reliaburger/default/graceful/0", pid);
+        let reaper = reap(workload);
+
+        let stopped = control.signal(&id, false).await;
+        kill_group(pid);
+        let ended = reaper.join().unwrap();
+
+        stopped.unwrap();
+        assert_eq!(ended.code(), Some(7), "{ended:?}");
+    }
+
+    /// A forced kill of an orphan doesn't wait for a grace (#3086).
+    #[tokio::test]
+    async fn a_forced_kill_of_an_orphan_skips_its_stop_signal() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__forced-0".into());
+        let workload = orphaned_launch_of(
+            &control,
+            &id,
+            Some("/reliaburger/default/forced/0"),
+            GRACEFUL,
+        )
+        .await;
+        let pid = workload.id();
+        stand_in_cgroup(mount.path(), "reliaburger/default/forced/0", pid);
+        let reaper = reap(workload);
+
+        let killed = control.signal(&id, true).await;
+        kill_group(pid);
+        let ended = reaper.join().unwrap();
+
+        killed.unwrap();
+        assert_eq!(signal_of(ended), Some(nix::libc::SIGKILL));
+    }
+
+    /// A cgroup that never empties (a member that escaped the kill) refuses
+    /// after the deadline, and leaves the cgroup thawed, so the operator's
+    /// own `kill -TERM -PGID` can still work (#3086).
+    #[tokio::test]
+    async fn an_orphan_cgroup_that_never_empties_refuses_and_is_left_thawed() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__stuck-0".into());
+        let workload = orphaned_launch(&control, &id, Some("/reliaburger/default/stuck/0")).await;
+        let pid = workload.id();
+        let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/stuck/0", pid);
+        std::fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let reaper = reap(workload);
+
+        let killed = control.signal(&id, true).await;
+        kill_group(pid);
+        reaper.join().unwrap();
+
+        let error = killed.unwrap_err().to_string();
+        assert!(error.contains("owner died"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(cgroup.join("cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert!(matches!(
+            control.load(&id).unwrap().phase,
+            OwnerPhase::Running { .. }
+        ));
+    }
+
+    /// Only the instance's own leaf is ever killed. A record naming the
+    /// hierarchy's root, a namespace, another instance's leaf or a cgroup
+    /// outside Reliaburger's would make `cgroup.kill` stop far more than one
+    /// workload, so such a launch refuses and nothing is signalled (#3086).
+    #[tokio::test]
+    async fn a_cgroup_that_is_not_the_instances_own_leaf_is_never_killed() {
+        let (control, _root, mount) = stand_in_control();
+        for (n, path) in [
+            "/reliaburger",
+            "/reliaburger/default",
+            "/reliaburger/default/wide",
+            "/reliaburger/default/other/0",
+            "/reliaburger/other/wide/0",
+            "/elsewhere/default/wide/0",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = InstanceId(format!("default__wide-{n}"));
+            let mut workload = orphaned_launch(&control, &id, Some(path)).await;
+            let pid = workload.id();
+            stand_in_cgroup(mount.path(), path.trim_start_matches('/'), pid);
+
+            let killed = control.signal(&id, true).await;
+            let alive = still_running(&mut workload);
+            let _ = workload.kill();
+            let _ = workload.wait();
+
+            assert!(killed.is_err(), "{path}: the launch retired");
+            assert!(alive, "{path}: the workload was killed");
+        }
+    }
+
+    /// The workload exited unobserved and the kernel gave its PID to a
+    /// stranger that leads a group of its own, in another cgroup. The
+    /// instance's cgroup is empty, so the launch retires, and the stranger
+    /// is left alone (#3086). It used to read as the workload, and Bun
+    /// refused to start again.
+    #[tokio::test]
+    async fn an_empty_cgroup_whose_leader_pid_is_a_strangers_retires() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__recycled-0".into());
+        let mut stranger =
+            orphaned_launch(&control, &id, Some("/reliaburger/default/recycled/0")).await;
+        let pid = stranger.id();
+        let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/recycled/0", pid);
+        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        stand_in_proc(mount.path(), pid, "/user.slice/stranger");
+
+        let status = control.status(&id).await;
+        let alive = still_running(&mut stranger);
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+
+        assert!(matches!(
+            status.unwrap().phase,
+            OwnerPhase::Retired { exit_code: None }
+        ));
+        assert!(alive, "the stranger was signalled");
+    }
+
+    /// An empty cgroup whose group leader still says it's in that cgroup
+    /// proves nothing: the launch still refuses (#3086).
+    #[tokio::test]
+    async fn an_empty_cgroup_whose_leader_is_still_in_it_refuses() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__inside-0".into());
+        let mut workload =
+            orphaned_launch(&control, &id, Some("/reliaburger/default/inside/0")).await;
+        let pid = workload.id();
+        let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/inside/0", pid);
+        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        stand_in_proc(mount.path(), pid, "/reliaburger/default/inside/0");
+
+        let killed = control.signal(&id, true).await;
+        let alive = still_running(&mut workload);
+        let _ = workload.kill();
+        let _ = workload.wait();
+
+        assert!(killed.is_err(), "the launch retired");
+        assert!(alive);
     }
 
     /// A live owner that hangs up on its first clients without answering, the

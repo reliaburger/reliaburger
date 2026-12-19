@@ -1703,13 +1703,13 @@ retires. Everything in it belongs to this launch. A cgroup can't be recycled
 behind our back the way a PID can, so killing what's in it can't hit a
 stranger. `cgroup.kill` (Linux 5.14) kills the lot in one write; an older
 kernel gets the freezer, which stops the members forking, and a SIGKILL for
-each one in `cgroup.procs`. So the owner-is-dead branch of
+each member. So the owner-is-dead branch of
 `finish_retirement` now reads:
 
 ```rust
 if let OwnerPhase::Running { pid } = record.phase {
     if !process_owner::process_group_absent(pid)? {
-        self.kill_orphaned_workload(id, &record, pid)?;
+        self.kill_orphaned_workload(id, &record, pid, graceful)?;
     }
     // Nobody observed the exit, so its code stays unknown.
     record.phase = OwnerPhase::Retiring { exit_code: None };
@@ -1726,7 +1726,7 @@ a host job all recover the same way. At startup the instance isn't adopted, so
 it starts again through the normal path, and the journal says why:
 
 ```text
-bun: default__web-0: process owner died while its workload still runs; killing the workload through /sys/fs/cgroup/reliaburger/default/web/0
+bun: default__web-0: process owner died while its workload still runs; stopping the workload through /sys/fs/cgroup/reliaburger/default/web/0
 ```
 
 We considered adopting the workload instead. It runs, after all, so why kill
@@ -1735,18 +1735,85 @@ see it exit, and a new owner can't take it on, because it isn't that owner's
 child. Adopting it would publish an instance Bun can't manage. A restart costs
 one instance a few seconds.
 
-One case is left. Where there's no workload cgroup (macOS, a rootless node,
-cgroup v1), nothing but the dead owner could tell the workload's processes
-from strangers, so the launch still refuses and Bun still won't start, with an
-error that names the process group to stop by hand. Production nodes run Bun
-as root on cgroup v2, where this can't happen. The unit tests stand a
-directory in for the cgroup mount (`ProcessControl::with_cgroup_mount`), with
-a real `sleep` as the orphan, and check that a status and a stop both kill it
-and retire the launch, and that without a cgroup the orphan is left alone.
+Where there's no workload cgroup (macOS, a rootless node, cgroup v1), nothing
+but the dead owner could tell the workload's processes from strangers, so the
+launch still refuses and Bun still won't start, with an error that names the
+process group to stop by hand. Production nodes run Bun as root on cgroup v2,
+where this can't happen. The unit tests stand a directory in for the cgroup
+mount (`ProcessControl::with_cgroup_mount`), with a real `sleep` as the orphan,
+and check that a status and a stop both stop it and retire the launch, and that
+without a cgroup the orphan is left alone.
 `cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts`, under
 `make test-linux`, does the real thing as root: it deploys a script app, kills
 Bun's agent and the owner together, and checks that the next startup adopts
 nothing, the `sleep` and its cgroup are gone and the journal is forgotten.
+
+The review of that change asked four more questions
+([#3086](https://github.com/reliaburger/reliaburger/issues/3086)), and each
+answer tightened it.
+
+*Which cgroup, exactly?* The first version took the record's path on trust,
+once it sat under `/sys/fs/cgroup/reliaburger`. Bun writes those records
+itself, and only root can touch them, but a path of just `reliaburger`, or
+`reliaburger/default`, would have passed, and `cgroup.kill` there stops every
+workload on the node, or in the namespace. The damage would be the whole node,
+so the check costs almost nothing by comparison. Now `instance_owns_cgroup`
+accepts only the leaf Bun builds for this instance with `instance_cgroup_path`:
+`reliaburger/<ns>/<app>/<leaf>`, where an init container (`X__init-N`) gets
+its app instance `X`'s leaf, a sidecar `X__sidecar-NAME` gets `X`'s leaf with
+`-sidecar-NAME` on the end, and a reusable executor's helper gets its
+instance's `helper` below. Anything else, deeper, shallower or another
+instance's, refuses as if there were no cgroup at all. The match is the
+interesting bit of Rust:
+
+```rust
+let (namespace, app, leaf) = match parts.as_slice() {
+    ["reliaburger", namespace, app, leaf] => (*namespace, *app, *leaf),
+    ["reliaburger", namespace, app, leaf, "helper"] => (*namespace, *app, *leaf),
+    _ => return false,
+};
+```
+
+`parts` is a `Vec<&str>` of the path's components, and `as_slice` borrows it
+as a slice, which `match` can take apart by shape: a slice pattern with five
+elements matches only a five-element slice, a string literal in it must equal
+that element, and a name binds whatever is there. Go would need a length check
+and five indexings; here the shape *is* the check.
+
+*Why kill at once?* A dead owner's workload got SIGKILL, even when the caller
+had asked for a graceful stop. A database run as a host app would crash where
+a clean shutdown was possible. Now a stop, a status read and startup all send
+the app's stop signal first (SIGTERM unless the app names another) and wait up
+to the app's grace, capped at five seconds, before the kill. The cap is there
+because the wait happens with the owner lock held, and startup gives each
+instance ten seconds. Only a forced kill skips it. Pre-stop hooks don't run:
+they'd run through the owner, which is gone. Listing the members and
+signalling them happen with the cgroup frozen, so none can exit and hand its
+PID to someone else between the list and the signal, and the cgroup is thawed
+before the wait, because a frozen process can't act on anything.
+
+*What if the cgroup is empty but the group isn't?* The workload may have died
+unobserved, and the kernel handed its PID to a stranger who leads a group of
+their own. The null signal then finds a group, and Bun refused, which put the
+crash loop back in a rarer form. Now, once the cgroup is empty, Bun reads
+`/proc/<leader>/cgroup`. A leader that's alive and in another cgroup is taken
+for a stranger, and the launch retires. That has one blind spot, and we'd
+rather name it: a workload that runs as root can move its own group leader out
+of its cgroup, and it would then read as a stranger too. The kill missed it, so
+it runs on while its instance starts again. A leader that's gone, or still in
+the cgroup, proves nothing, and the launch still refuses.
+
+*What if the kill fails?* On a kernel without `cgroup.kill` the cgroup was
+frozen and then left frozen on every error, so even the operator's own `kill
+-TERM` couldn't land. Now it's thawed on every way out, and the fallback walks
+the cgroups below the leaf too, which `cgroup.procs` alone doesn't list.
+
+Some cases still refuse, and still stop Bun's start: workload processes that
+left their cgroup while their leader didn't; durable runtime commands, which
+run in no workload cgroup (`grill/command.rs`); and a host executor's helper
+whose task processes sit in the sibling `task` cgroup and share its process
+group, so they outlive a kill of the helper's leaf. Each is rare, and each
+error names the process group to stop by hand.
 
 A reboot is the cleanest owner death of all. Each record stores the boot that
 admitted it (`/proc/sys/kernel/random/boot_id` on Linux, the

@@ -1857,11 +1857,14 @@ async fn cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts() {
     );
     let owner_marker = directory.path().join("owner-pid");
     let (sender, _shutdown, task) = running_agent(directory.path(), &[]);
-    // The gate execs the script's shell, so `$PPID` is the owner.
+    // The gate execs the script's shell, so `$PPID` is the owner. The
+    // workload ignores its stop signal (an ignored signal stays ignored
+    // across `exec`), so startup's graceful stop runs out its grace and
+    // `cgroup.kill` finishes the job (#3086).
     deploy(
         &sender,
         &format!(
-            "[app.{app}]\nscript = 'echo $PPID > {}; exec sleep 600'\n",
+            "[app.{app}]\nscript = \"trap '' TERM; echo $PPID > {}; exec sleep 600\"\n",
             owner_marker.display()
         ),
     )

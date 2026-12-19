@@ -55,13 +55,17 @@ service pointed at a port from that range, where nothing listened (#2601).
 A host app runs under a small owner process that outlives Bun, so restarting
 Bun leaves the app running. If the owner dies too (an OOM kill, or `systemctl
 kill -s KILL reliaburger`, which signals every process in Bun's unit), nothing
-is left to stop the app, so the next Bun kills it through its cgroup, logs
-`process owner died while its workload still runs; killing the workload
-through ...`, and starts that instance again. That needs the app's own cgroup,
-which a node running as root on cgroup v2 gives it. Elsewhere (macOS, a
-rootless node) Bun can't tell the app's processes from others that reused their
-IDs, so it doesn't start, and its error names the process group to stop by hand
-(`kill -TERM -PGID`).
+is left to stop the app, so the next Bun stops it through its cgroup, logs
+`process owner died while its workload still runs; stopping the workload
+through ...`, and starts that instance again. The app gets its stop signal
+first and up to its `stop_grace`, at most 5 s, before the kill; its
+`pre_stop` command doesn't run, since the owner that would run it is gone.
+That needs the app's own cgroup, which a node running as root on cgroup v2
+gives it. Elsewhere (macOS, a rootless node) Bun can't tell the app's
+processes from others that reused their IDs, so it doesn't start, and its
+error names the process group to stop by hand (`kill -TERM -PGID`). The same
+happens on a cgroup v2 node in rare cases: the app moved processes out of its
+cgroup, or the dead owner ran a runtime command rather than an app.
 
 Try it from a source checkout, with Bun started from the repository root:
 
