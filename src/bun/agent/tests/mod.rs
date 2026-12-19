@@ -1386,6 +1386,42 @@ async fn an_adopted_replica_earns_ready_again_with_a_probe() {
     assert!(restarted.supervisor.get_instance(&id).unwrap().became_ready);
 }
 
+/// #2951 review: right after a Bun restart, an adopted replica is
+/// `Running` but hasn't passed a probe yet, so it hasn't earned
+/// `became_ready`. A deploy over it still rolls over it: a running replica
+/// is never replaced in place, whatever the flag says.
+#[tokio::test]
+async fn a_deploy_over_an_adopted_replica_not_yet_probed_rolls_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let web = |image: &str| {
+        Config::parse(&listening(&format!(
+            "[app.web]\nimage = \"{image}\"\nport = 8080\nreplicas = 1\n"
+        )))
+        .unwrap()
+    };
+    expect_complete(&drain_deploy(&mut agent, web("web:v1")).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    grill.set_adopt_result(&id, true);
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 1);
+    let adopted = restarted.supervisor.get_instance(&id).unwrap();
+    assert!(!adopted.became_ready);
+    assert_eq!(adopted.state, ContainerState::Running);
+
+    let events = drain_deploy(&mut restarted, web("web:v2")).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
 /// #2951: a replica on its first attempt, still waiting for its first
 /// healthy probe, may yet become ready, so a deploy rolls over it. Once it
 /// has restarted without ever becoming ready, the deploy replaces it in

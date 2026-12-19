@@ -134,9 +134,8 @@ pub fn rollout_gate<'a, 's>(
                 .last()
                 .is_some_and(|ended| ended.fingerprint != fingerprint)
     });
-    let previous = rollouts
-        .and_then(AppRollouts::last_released)
-        .filter(|previous| rollout_fingerprint(previous) != fingerprint);
+    let last_released = rollouts.and_then(AppRollouts::last_released);
+    let previous = last_released.filter(|previous| rollout_fingerprint(previous) != fingerprint);
     let previous = match previous {
         Some(previous) => previous,
         None if failed || in_flight => desired,
@@ -144,7 +143,9 @@ pub fn rollout_gate<'a, 's>(
         // app with one replica per node would otherwise stop them all at
         // once. Its held nodes hold on `desired`, so they keep what they run
         // until the leader grants them a step.
-        None if serves_another_version(&fingerprint, shares) => desired,
+        // Only for an app that never released one: a released app in
+        // steady state stays ungated whatever a drifted node runs.
+        None if last_released.is_none() && serves_another_version(&fingerprint, shares) => desired,
         // Nothing serves that the next spec would replace: a first deploy,
         // or a fix over replicas that never became healthy, which each node
         // replaces in place (#2951). Gating it would make every first
@@ -1376,6 +1377,56 @@ mod tests {
         let active = rollouts.active.as_ref().expect("a rollout started");
         let in_flight: Vec<&str> = active.in_flight().map(|s| s.node.as_str()).collect();
         assert_eq!(in_flight, ["node-1"]);
+    }
+
+    #[test]
+    fn a_released_app_with_a_drifted_healthy_node_stays_ungated() {
+        // #2951 review: the gate for a version serving elsewhere is only for
+        // apps that never released one. A released app in steady state isn't
+        // gated by a node that runs another version healthy, so the planner
+        // agrees with `may_gate`, which reads no reports for it.
+        let rollouts = released(&["web:v1"]);
+        let v1 = spec("web:v1");
+        let entries = [
+            ("node-1", on("web:v1", true)),
+            ("node-2", on("web:v2", true)),
+        ];
+        assert!(!may_gate(&v1, Some(&rollouts)));
+        assert!(rollout_gate(&v1, Some(&rollouts), shares(&entries).values()).is_none());
+        let plan = plan_release(&v1, Some(&rollouts), &shares(&entries));
+        assert_eq!(desired_nodes(&plan), ["node-1", "node-2"]);
+        assert_eq!(
+            plan_advance(&app(), &v1, Some(&rollouts), &progress(&entries), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn a_never_released_app_rolls_its_serving_node_then_the_never_ready_one() {
+        // #2951 review: v1 serves on node-1 and never became healthy on
+        // node-2. v2 is gated: node-1 rolls first, within the budget, while
+        // node-2 holds; then node-2 gets its step and the rollout ends.
+        let v1 = budgeted("web:v1", 1, 0);
+        let v2 = budgeted("web:v2", 1, 0);
+        let mut rollouts = AppRollouts::default();
+        let start = [
+            ("node-1", on_spec(&v1, true)),
+            ("node-2", on_spec(&v1, false)),
+        ];
+        let granted = release_after_tick(&v2, &mut rollouts, &start, 1);
+        assert_eq!(granted, ["node-1"]);
+        let node_one_done = [
+            ("node-1", on_spec(&v2, true)),
+            ("node-2", on_spec(&v1, false)),
+        ];
+        let granted = release_after_tick(&v2, &mut rollouts, &node_one_done, 2);
+        assert_eq!(granted, ["node-1", "node-2"]);
+        let both_done = [
+            ("node-1", on_spec(&v2, true)),
+            ("node-2", on_spec(&v2, true)),
+        ];
+        tick(&v2, &mut rollouts, &progress(&both_done), 3);
+        assert!(rollouts.active.is_none(), "{rollouts:?}");
     }
 
     #[test]
