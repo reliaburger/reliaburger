@@ -797,6 +797,8 @@ fn import_sidecars(
             stop_grace: None,
             pre_stop,
             pre_stop_timeout: None,
+            // Its probes are reported as dropped (`pod_template_rules`).
+            health: None,
             env,
             memory: resources.and_then(|resources| {
                 resource_range_from(

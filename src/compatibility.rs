@@ -491,6 +491,12 @@ pub struct Compatibility {
 /// parsing the text. A list without `kind` doesn't decode, so a node from
 /// before can't hand the rail a list it would misread as "nothing out of
 /// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// A sidecar's own health check (#1315, #3089): `health` on `SidecarSpec`,
+/// in every applied config the council stores and every app spec nodes
+/// exchange, and `not_ready`, a new `SidecarState` in `/v1/status`
+/// instance rows. An older node refuses a spec with the field, and an older
+/// `relish` a status row with the state; the 0.4.1 bump already keeps that
+/// node out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

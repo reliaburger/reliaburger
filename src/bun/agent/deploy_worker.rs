@@ -812,6 +812,11 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             namespace,
             &launches,
             self.sidecar_network(),
+            &|| {
+                self.operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.cancellation_requested())
+            },
         )
         .await
         else {

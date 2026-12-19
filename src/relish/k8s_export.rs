@@ -889,6 +889,12 @@ fn sidecar_container(
             String::from(timeout)
         ));
     }
+    if sidecar.health.is_some() {
+        report.dropped.push(format!(
+            "[{path}] health — has a K8s equivalent (startupProbe/livenessProbe) but is not \
+             exported yet"
+        ));
+    }
     Container {
         name: sidecar.name.clone(),
         image: sidecar.image.clone().or_else(|| app.image.clone()),
@@ -1354,6 +1360,25 @@ mod tests {
             result.yaml.contains("500m"),
             "cpu limit missing:\n{}",
             result.yaml
+        );
+    }
+
+    /// #1315: a sidecar's health check isn't exported yet, and says so.
+    #[test]
+    fn a_sidecars_health_check_is_reported_as_dropped() {
+        let config = parse_config(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.sidecar]]\nname = \"proxy\"\n\
+             [app.web.sidecar.health]\nprotocol = \"tcp\"\nport = 9901\n",
+        );
+        let result = export_kubernetes(&config).unwrap();
+        assert!(
+            result
+                .report
+                .dropped
+                .iter()
+                .any(|d| d.contains("sidecar.proxy") && d.contains("health")),
+            "a sidecar's dropped health check went unreported: {:?}",
+            result.report.dropped
         );
     }
 

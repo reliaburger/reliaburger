@@ -500,6 +500,41 @@ instance keeps its old sidecars. When the app exits, its sidecars
 restart with it: they stop after it and start again before it, because on
 runc the network namespace goes with the app's instance.
 
+A sidecar can have a health check of its own, written as an app's
+`[health]` is (see [Health checks](#health-checks)):
+
+```toml
+[[app.api.sidecar]]
+name = "proxy"
+image = "envoyproxy/envoy:v1.31.0"
+
+[app.api.sidecar.health]
+path = "/ready"
+port = 9901                             # required for http, https and tcp
+threshold_healthy = 2
+restart_after = 30
+```
+
+A sidecar has no port of its own, so an `http`, `https` or `tcp` check
+names the `port` it probes. The probe goes to the instance's address, which
+the sidecar shares. An `exec` check runs its command inside the sidecar.
+
+A checked sidecar holds its app's start. After each checked sidecar starts,
+the next one, and in the end the app, waits until it has passed
+`threshold_healthy` probes in a row. A sidecar that doesn't pass within its
+`startup_timeout` (300 s unless you set it) is killed, and fails its
+instance's launch just as one that can't start does: the app never starts
+behind a proxy that isn't answering yet. The deploy's own health wait, its
+`health_timeout`, starts only once the app has started.
+
+Once its app runs, the check keeps probing at its `interval`. After
+`threshold_unhealthy` failures in a row the sidecar is `not ready`. If it
+stays that way for `restart_after` seconds, Bun kills it and restarts it on
+its own, as if it had crashed: the app keeps running and keeps its address,
+and the restart counts towards the sidecar's backoff. `restart = false`
+only reports it. A sidecar's check decides nothing about the app's traffic:
+the app's own check does that.
+
 The scheduler adds each sidecar's `cpu` and `memory` requests to the app's
 when it places a replica, and a namespace quota counts them too. Above, one
 replica of `api` requests 300m of CPU and 320 MiB of memory.
@@ -540,7 +575,8 @@ node-1                   default__api-0       api             default      ready
 ```
 
 A sidecar is `starting` while its app is still being prepared or started
-(sidecars start first), then `running`, in `backoff` after it exited,
+(sidecars start first), then `running`, `not-ready` while its health check
+fails, in `backoff` after it exited,
 `restarting`, or `stopped` while its app isn't running. One the node refused
 to start again is listed as `refused`, with the reason, whatever its app is
 doing (see [Runtime knobs](10_security.md#runtime-knobs)). A new instance's

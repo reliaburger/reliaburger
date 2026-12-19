@@ -3246,6 +3246,108 @@ it, its node and its count. The constant sits in `findings.rs` with the
 other thresholds, so `relish agent explain sidecar-crash-loop` reports the
 number the check compares against.
 
+#### A health check of their own
+
+The last part of #1315 was a sidecar's own health check. A proxy that's
+running but not answering is worse than one that's down: the app starts
+behind it, takes traffic, and fails every request it forwards. Kubernetes
+gives a native sidecar a startup probe that holds the next container back,
+and a liveness probe that restarts it alone. We wanted the same two
+behaviours, with nothing new to learn: a sidecar's `health` is an app's
+`[health]` table, the same `HealthSpec` type, parsed and validated by the
+same code.
+
+```toml
+[[app.api.sidecar]]
+name = "proxy"
+image = "envoyproxy/envoy:v1.31.0"
+
+[app.api.sidecar.health]
+path = "/ready"
+port = 9901
+restart_after = 30
+```
+
+One rule differs. An app's check falls back on the app's `port`; a sidecar
+has no port of its own, and falling back on the app's would probe the app
+and pass whenever the app is up. So `validate_sidecar_health` refuses an
+`http`, `https` or `tcp` check with no `port`, then hands the rest to
+`validate_health`, the app's function. That function takes a `refuse`
+closure that builds the error, so the sidecar's version only has to
+prefix every field with `sidecar.NAME.`. Resolving it into a
+`HealthCheckConfig` reuses the app's private `resolve`, with the check's own
+port instead of the app's:
+
+```rust
+pub fn for_sidecar(health: &HealthSpec) -> Option<Self> {
+    Self::resolve(health, health.port)
+}
+```
+
+**Holding the app's start.** Sidecars start in `launch_sidecars`, one after
+another, before the app. Each `SidecarLaunch` now carries its resolved check,
+and after starting a checked sidecar the loop calls `wait_sidecar_ready`
+before it moves on. It's the deploy gate's loop (`wait_instance_healthy`)
+in miniature: wait out `initial_delay`, probe, count passes in a row until
+`threshold_healthy`, sleep at most half a second between network probes,
+and give up at `startup_timeout`. The probe goes to the instance's address,
+because the sidecar is in the instance's network namespace; an exec probe
+runs in the sidecar's own container, since `ProbeTarget.instance` is the
+sidecar's identity.
+
+The wait can last minutes, and `launch_sidecars` has three callers that
+each know about cancellation in their own way: the deploy worker has an
+operation that may be cancelled, a restart step has its `RestartGate`, and
+a sidecar restarting alone has a `CancellationToken`. Rather than make them
+agree on a type, the function takes the question itself:
+
+```rust
+is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+```
+
+`dyn Fn() -> bool` is a *trait object*: any closure that takes nothing and
+returns a `bool`, behind a reference, called through a vtable the way a C
+function pointer with a context argument would be. Each caller writes its
+own one-liner, such as `&|| gate.is_cancelled()`. The `Send + Sync` bounds
+are there because the future that holds this reference runs on tokio's
+worker threads: a reference to something `Sync` can be sent between
+threads, and the compiler checks that each closure's captures are.
+
+A sidecar that never passes fails the launch exactly as one that can't
+start does, and that path already kills the sidecars it started. One path
+didn't: a sidecar restarting alone whose launch failed was marked exited,
+which was harmless when "failed" meant the runtime never ran it. A sidecar
+that failed its check is certainly running, so `relaunch` now kills what
+the launch started before it reports the failure, and an unconfirmed kill
+comes back as `KillUnconfirmed`, which keeps the sidecar bound to its app's
+policies.
+
+**Restarting it alone.** Once the app runs, the agent probes each checked
+sidecar at its interval. The state is a small struct beside the sidecar's
+registry entry, `SidecarHealth`, with the app's `HealthCounters` inside and
+a `ContainerState` that's only ever `Running` or `Unhealthy`. That lets it
+call the app's `evaluate_result` and `restart_due` unchanged: the rules for
+`threshold_unhealthy`, `threshold_healthy` and `restart_after` exist once.
+What a sidecar doesn't have is traffic, so "not ready" only shows, as
+`not-ready` in its status, and counts as down on `relish status`'s line.
+
+A restart is the crash path's. Once the sidecar has been not ready for
+`restart_after`, the loop records a `restart.sidecar_unhealthy` decision
+and kills it in a follow-up task, confirming its exit. When the kill comes
+back confirmed, `mark_exited` makes it due after its backoff, exactly as if
+a sweep had seen it crash, and the restart alone, its backoff and its count
+all follow. Reusing that path is also why the kill must be confirmed first:
+`mark_exited` takes the sidecar out of the firewall sync's live set, and a
+sidecar still running outside its app's allowlist is the hole the reviews
+of this work kept finding.
+
+Probes and kills run off the loop and report back as `FollowUp`s, so a
+result can arrive after the sidecar it's about has exited and come back.
+`SidecarHealth` carries an `epoch`, moved on by every start and every exit,
+and each probe and kill carries the epoch it began in; a result from an
+earlier runtime changes nothing. It's the same trick as an instance's
+`created_at` check in `complete_probe`, made explicit.
+
 ### Runtime knobs
 
 ([#1122](https://github.com/reliaburger/reliaburger/issues/1122)) Runtime

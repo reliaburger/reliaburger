@@ -160,6 +160,9 @@ pub enum SidecarState {
     Starting,
     /// Running beside its instance.
     Running,
+    /// Running, but failing its health check (#1315): restarted on its own
+    /// if it stays that way for its `restart_after`.
+    NotReady,
     /// It exited and is waiting out its backoff before it starts again.
     Backoff,
     /// It's being started again.
@@ -175,6 +178,7 @@ impl std::fmt::Display for SidecarState {
         f.pad(match self {
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::NotReady => "not-ready",
             Self::Backoff => "backoff",
             Self::Restarting => "restarting",
             Self::Stopped => "stopped",
