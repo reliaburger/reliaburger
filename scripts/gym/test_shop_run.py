@@ -87,6 +87,11 @@ class Baselines(unittest.TestCase):
                  .read_text())
         self.assertNotIn("staging-token", calls)
         self.assertIn("$RELIABURGER_STAGING_TOKEN", calls)
+        # The faults ran as the agent, with its own fault-grant token
+        # (#2845); the scaling as the person whose token it is.
+        self.assertNotIn("chaos-token", calls)
+        self.assertIn("$RELIABURGER_STAGING_CHAOS_TOKEN", calls)
+        self.assertEqual(scored["reported"]["fault_authors"], {"agent": 2})
 
     def test_v1_on_k3s_is_confirmed(self):
         result, _ = self.run_baseline("k8s", "slow-checkout-pool")
