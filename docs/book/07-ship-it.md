@@ -2022,6 +2022,8 @@ The council guards its own invariants too. Each app's record has a `generation`,
 
 The proptest is the one #1776 asked for. It simulates up to nine nodes with random shares and a random budget through thirty rounds of random events (a node finishes, starts what it's handed, loses replicas, goes silent), runs the leader's tick and the council's apply each round, and checks after every commit that the surge never passes the budget (save one oversized step alone) and that unavailability never passes it beyond what failures alone reached. Then the failures stop, and the test checks that every node ends on the new version and the rollout closes. A planner that's safe because it never grants anything would pass the first half and fail the second.
 
+The record is also the history #1776 asked for. `relish history` prints the council's rollouts under the per-node table (the last ten that ended, then the one in flight) with every step: which node, to which version, what it spent, and when it was granted and finished. And each committed advance turns into `deploy` events on the leader through `rollout_events`, another pure function, so `relish events` shows a rollout step by step as it happens. The leader records them only for the advances the council applied: it compares each app's `generation` after the write with the one the advance was planned from, so a refused advance never shows up as something that happened.
+
 ## Stop retrying a bad version
 
 With `auto_rollback` on, a failed node rolled back locally, the reconciler saw a failed deploy, and retried the same spec with backoff, up to every five minutes, forever. Each retry made a new generation, a new failing container and a new history entry. Meanwhile the client had been told "deploy started".

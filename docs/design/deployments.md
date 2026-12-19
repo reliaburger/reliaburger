@@ -757,15 +757,22 @@ Result: web-1' (v1, Node A), web-2' (v1, Node B), web-3 (v1, Node C)
 
 ### 5.3 Deploy History Tracking
 
-There are three shipped histories. Bun's `DeployOperation` store describes the
+There are four shipped histories. Bun's `DeployOperation` store describes the
 worker which really ran: it stays visible after the SSE consumer disconnects
 and records `unknown` if that worker disappears without a terminal event. The
 per-app `DeployHistoryEntry` list on each node describes deploys, retries and
 aborts with their specs, capped at fifty per app and lost on restart. The
 council's `AppRollouts::released` list holds the last ten distinct specs that
 rolled out healthy on every node; cluster rollback reads it, so `relish
-rollback` survives every node restarting. None of them should be confused with
-the Raft-backed design below, which remains the target architecture.
+rollback` survives every node restarting. And from 0.4.1 (#1776) the council
+keeps each app's cluster-wide rollouts, `AppRollouts::history` (the last ten
+that ended) and `active`, each with its kind, version, budget, outcome and
+every node's step: when it was granted, what it spent and when it finished.
+`relish history` prints them under the per-node table (`rollouts` in `-o
+json`), and the leader records each rollout's start, steps and end as
+`deploy` events, which `relish events` and the timeline show. None of them
+should be confused with the Raft-backed design below, which remains the
+target architecture.
 
 Every deploy is recorded in the per-app deploy history stored in Raft. The history includes:
 

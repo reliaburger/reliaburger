@@ -507,13 +507,24 @@ pub fn spawn_leader_scheduler(
                 for advance in &advances {
                     crate::diag!("scheduler: {}", super::rollout::describe_advance(advance));
                 }
-                let request = RaftRequest::RolloutsAdvanced { advances };
-                match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                let request = RaftRequest::RolloutsAdvanced {
+                    advances: advances.clone(),
+                };
+                let committed = match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                    // Some apps' advances may still have applied.
                     Ok(CouncilResponse::Refused { reason }) => {
                         crate::diag!("scheduler: {reason}");
+                        true
                     }
-                    Ok(_) => {}
-                    Err(e) => crate::diag!("scheduler: failed to advance rollouts: {e}"),
+                    Ok(_) => true,
+                    Err(e) => {
+                        crate::diag!("scheduler: failed to advance rollouts: {e}");
+                        false
+                    }
+                };
+                if committed {
+                    let after = council.desired_state().await;
+                    record_rollout_events(&advances, &desired, &after, events.as_ref()).await;
                 }
             }
 
@@ -1188,6 +1199,48 @@ fn provenance_events(
             }
         })
         .collect()
+}
+
+/// Record, on this node, the events of every advance in `advances` the
+/// council applied (#1776): those whose app's rollout record moved from
+/// the generation the advance was planned from (in `before`) to the next
+/// (in `after`).
+async fn record_rollout_events(
+    advances: &[crate::meat::deploy_types::RolloutAdvance],
+    before: &crate::council::types::DesiredState,
+    after: &crate::council::types::DesiredState,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut store = events.write().await;
+    for advance in advances {
+        let applied = after
+            .rollouts
+            .get(&advance.app_id)
+            .is_some_and(|rollouts| rollouts.generation == advance.generation + 1);
+        if !applied {
+            continue;
+        }
+        let planned_from = before.rollouts.get(&advance.app_id);
+        for event in super::rollout::rollout_events(advance, planned_from) {
+            store.record_with_details(
+                now,
+                crate::bun::events::EventKind::Deploy,
+                crate::bun::events::EventSeverity::Info,
+                Some(advance.app_id.name.clone()),
+                Some(advance.app_id.namespace.clone()),
+                event.node,
+                event.message,
+                event.details,
+            );
+        }
+    }
 }
 
 /// Record `placement` events on this node.

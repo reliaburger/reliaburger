@@ -423,6 +423,94 @@ pub fn plan_advance(
     (!advance.is_empty()).then_some(advance)
 }
 
+/// One event the leader records for a rollout advance it committed
+/// (#1776), for `relish events` and the timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutEvent {
+    /// The node a step event is about; `None` for the rollout as a whole.
+    pub node: Option<String>,
+    /// What happened, in a sentence.
+    pub message: String,
+    /// The rollout and step, machine-readable.
+    pub details: BTreeMap<String, String>,
+}
+
+/// The events `advance` makes once committed: the rollout it started (and
+/// the one it superseded, from `before`, the record it was planned from),
+/// each step it granted or finished, and its completion.
+pub fn rollout_events(advance: &RolloutAdvance, before: Option<&AppRollouts>) -> Vec<RolloutEvent> {
+    let previous = before.and_then(|before| before.active.as_ref());
+    let Some(rollout) = advance.start.as_ref().or(previous) else {
+        return Vec::new();
+    };
+    let app = &advance.app_id;
+    let id = rollout.id;
+    let base = |kind: &str| {
+        BTreeMap::from([
+            ("rollout".to_string(), id.to_string()),
+            ("event".to_string(), kind.to_string()),
+            ("fingerprint".to_string(), rollout.fingerprint.clone()),
+        ])
+    };
+    let mut events = Vec::new();
+    if let Some(start) = &advance.start {
+        let version = start
+            .image
+            .clone()
+            .unwrap_or_else(|| start.fingerprint.chars().take(12).collect());
+        let kind = match start.kind {
+            RolloutKind::Deploy => "deploy",
+            RolloutKind::Rollback => "rollback",
+        };
+        let mut message = format!(
+            "rollout {id} of {app} started: {kind} to {version}, max_surge {}, max_unavailable {}",
+            start.budget.max_surge, start.budget.max_unavailable
+        );
+        let mut details = base("started");
+        details.insert("kind".into(), kind.into());
+        if let Some(superseded) = previous {
+            message.push_str(&format!("; it supersedes rollout {}", superseded.id));
+            details.insert("supersedes".into(), superseded.id.to_string());
+        }
+        events.push(RolloutEvent {
+            node: None,
+            message,
+            details,
+        });
+    }
+    for node in &advance.finish {
+        let mut details = base("step-finished");
+        details.insert("node".into(), node.clone());
+        events.push(RolloutEvent {
+            node: Some(node.clone()),
+            message: format!("rollout {id} of {app}: {node} finished its step"),
+            details,
+        });
+    }
+    for step in &advance.grant {
+        let mut details = base("step-granted");
+        details.insert("node".into(), step.node.clone());
+        details.insert("surge".into(), step.surge.to_string());
+        details.insert("unavailable".into(), step.unavailable.to_string());
+        events.push(RolloutEvent {
+            node: Some(step.node.clone()),
+            message: format!(
+                "rollout {id} of {app}: {} may roll its share (surge {}, unavailable {})",
+                step.node, step.surge, step.unavailable
+            ),
+            details,
+        });
+    }
+    if advance.complete {
+        events.push(RolloutEvent {
+            node: None,
+            message: format!("rollout {id} of {app} completed on every node"),
+            details: base("completed"),
+        });
+    }
+    events
+}
+
 /// One line saying what `advance` changes, for the leader's log.
 pub fn describe_advance(advance: &RolloutAdvance) -> String {
     let mut parts = Vec::new();
@@ -1192,6 +1280,76 @@ mod tests {
         let steps: Vec<_> = active.in_flight().collect();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].surge, 3);
+    }
+
+    #[test]
+    fn each_committed_advance_names_its_rollout_and_steps_as_events() {
+        let mut rollouts = released(&["web:v1"]);
+        let v2 = spec("web:v2");
+        let v3 = spec("web:v3");
+        let all_v1 = [
+            ("node-1", on("web:v1", true)),
+            ("node-2", on("web:v1", true)),
+        ];
+        let before = rollouts.clone();
+        let advance = tick(&v2, &mut rollouts, &progress(&all_v1), 1).unwrap();
+        let events = rollout_events(&advance, Some(&before));
+        let messages: Vec<&str> = events.iter().map(|event| event.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "rollout 1 of default/web started: deploy to web:v2, max_surge 1, max_unavailable 0",
+                "rollout 1 of default/web: node-1 may roll its share (surge 1, unavailable 0)",
+            ]
+        );
+        assert_eq!(events[0].node, None);
+        assert_eq!(events[1].node.as_deref(), Some("node-1"));
+        assert_eq!(events[1].details["event"], "step-granted");
+        assert_eq!(events[1].details["rollout"], "1");
+        // A superseding rollout says which one it replaced; a finished
+        // step and a completed rollout are events too.
+        let before = rollouts.clone();
+        let midway = [
+            ("node-1", NodeShare::Unsettled),
+            ("node-2", on("web:v1", true)),
+        ];
+        let advance = tick(&v3, &mut rollouts, &progress(&midway), 2).unwrap();
+        let events = rollout_events(&advance, Some(&before));
+        assert!(
+            events[0].message.ends_with("it supersedes rollout 1"),
+            "{events:?}"
+        );
+        assert_eq!(events[0].details["supersedes"], "1");
+        // node-1 finishes its v2 step and rolls to v3, then node-2 does.
+        for (now, shares) in (3..).zip([
+            [
+                ("node-1", on("web:v2", true)),
+                ("node-2", on("web:v1", true)),
+            ],
+            [
+                ("node-1", on("web:v3", true)),
+                ("node-2", on("web:v1", true)),
+            ],
+        ]) {
+            tick(&v3, &mut rollouts, &progress(&shares), now);
+        }
+        let before = rollouts.clone();
+        let done = [
+            ("node-1", on("web:v3", true)),
+            ("node-2", on("web:v3", true)),
+        ];
+        let advance = tick(&v3, &mut rollouts, &progress(&done), 5).unwrap();
+        let messages: Vec<String> = rollout_events(&advance, Some(&before))
+            .into_iter()
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "rollout 2 of default/web: node-2 finished its step",
+                "rollout 2 of default/web completed on every node",
+            ]
+        );
     }
 
     #[test]

@@ -1294,6 +1294,15 @@ relish cancel-deploy <OPERATION_ID>
 get one row per node per deploy, with a NODE column. A node that doesn't answer
 prints `warning: history incomplete: …` on stderr.
 
+In a cluster it then lists the app's rollouts from the council: the last ten
+that ended and the one in flight, each with its kind (`deploy` or
+`rollback`), version, outcome (`completed`, `superseded`, `failed` or `in
+flight`) and budget, and under each its steps: the node, the version it rolled
+to, what it spent of the budget, and when the leader granted it and saw it
+finish. `-o json` prints both, as `history` and `rollouts`. The leader also
+records every rollout's start, each step and the end as `deploy` events, so
+`relish events --app web` shows a rollout as it happens.
+
 Each node keeps its last 50 deploys per app.
 
 In a cluster, `relish rollback` takes its target from the council, which keeps

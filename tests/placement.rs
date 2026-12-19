@@ -5891,6 +5891,28 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
             node.name, rollouts.history
         );
     }
+    // `relish history` and `relish events` read the same rollouts: the
+    // history from the council through any node, the events from every
+    // node's ring, where the leader recorded them.
+    let view = nodes[1]
+        .client
+        .deploy_history("web", "default")
+        .await
+        .expect("history answers");
+    let ids: Vec<u64> = view.rollouts.iter().map(|rollout| rollout.id).collect();
+    assert_eq!(ids, [1, 2], "{:#?}", view.rollouts);
+    let events = nodes[1].client.events(1000).await.expect("events answer");
+    let said = |text: &str| {
+        events
+            .events
+            .iter()
+            .any(|event| event.message.contains(text))
+    };
+    assert!(
+        said("it supersedes rollout 1") && said("rollout 2 of default/web completed"),
+        "the rollout events are missing: {:#?}",
+        events.events
+    );
     shutdown.cancel();
 }
 
