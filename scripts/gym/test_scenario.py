@@ -8,6 +8,10 @@ import plant
 import scenario
 import solvers
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 VALID = """
 id = "{id}"
 title = "A test scenario"

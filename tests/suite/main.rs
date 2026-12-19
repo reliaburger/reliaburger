@@ -16,6 +16,8 @@ mod cluster_support;
 // Keeps a spawned `relish` away from the developer's cluster (#2290).
 #[path = "../support/isolated_relish.rs"]
 mod isolated_relish;
+#[path = "../support/process_scratch.rs"]
+mod process_scratch;
 // `bun_process` includes `first_launch.rs` itself; one copy keeps one set of
 // launched paths.
 use bun_process::first_launch;

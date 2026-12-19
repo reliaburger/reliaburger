@@ -1,0 +1,22 @@
+# Logs when the wired network link came up on this boot, and if none has a
+# minute after systemd-networkd started, what the kernel sees of each wired
+# NIC, then tries a down and up and a driver rebind and says which brought
+# the link back (#2583). /usr/lib/reliaburger/link-check says why.
+#
+# Type=exec, not oneshot: multi-user.target would otherwise wait for it,
+# up to two minutes on a boot with no link. Nothing is ordered after it,
+# and it never fails the boot.
+#
+# Enabled from /usr (multi-user.target.wants/ next to this file), not through
+# a preset: preset symlinks live in /etc, which an OS update doesn't change,
+# so a node installed from an older image would never enable it.
+[Unit]
+Description=Check the wired network link came up
+After=systemd-networkd.service
+
+[Service]
+Type=exec
+StandardOutput=journal+console
+# The script's test overrides (image/tests/test_link_check.py).
+UnsetEnvironment=LINK_CHECK_SYSFS LINK_CHECK_UPTIME
+ExecStart=-/usr/lib/reliaburger/link-check

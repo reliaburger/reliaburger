@@ -188,12 +188,14 @@ fn published_runs(data: &Path) -> Vec<u64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_publication_after_the_caller_times_out_keeps_one_durable_run_identity() {
-    let data = tempfile::tempdir().unwrap();
+    // Not a `TempDir`: the nodes' leader loops outlive this body and would
+    // write their files again after it deleted them (#3039).
+    let data = crate::process_scratch::process_scratch_dir();
     let executed = Arc::new(AtomicU64::new(0));
     // No schedule, so the leader loop has no cron write of its own (#2587):
     // the only publication the node with the short deadline can time out
     // on is the held one.
-    let first = StandaloneNode::start(data.path(), Arc::clone(&executed), CALLER_DEADLINE).await;
+    let first = StandaloneNode::start(&data, Arc::clone(&executed), CALLER_DEADLINE).await;
     let writer = Arc::new(std::sync::Barrier::new(2));
     first.service.pause_next_publication(Arc::clone(&writer));
 
@@ -204,10 +206,7 @@ async fn a_late_publication_after_the_caller_times_out_keeps_one_durable_run_ide
         answer.to_string().contains("fenced"),
         "the caller must learn admission and dispatch are fenced: {answer}"
     );
-    assert!(
-        published_runs(data.path()).is_empty(),
-        "nothing published yet"
-    );
+    assert!(published_runs(&data).is_empty(), "nothing published yet");
 
     // Uncertain publication refuses admission, for a retry and new work alike.
     for key in ["late-request", "other-request"] {
@@ -224,14 +223,14 @@ async fn a_late_publication_after_the_caller_times_out_keeps_one_durable_run_ide
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while published_runs(data.path()).is_empty() {
+    while published_runs(&data).is_empty() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the held write never published"
         );
         tokio::time::sleep(SYNC_INTERVAL).await;
     }
-    let published = published_runs(data.path());
+    let published = published_runs(&data);
     assert_eq!(published.len(), 1, "one run identity: {published:?}");
     let run = published[0];
 
@@ -254,11 +253,11 @@ async fn a_late_publication_after_the_caller_times_out_keeps_one_durable_run_ide
 
     // Restart and reconcile: the retry finds the late write's run.
     let reopened =
-        StandaloneNode::start(data.path(), Arc::clone(&executed), RESTARTED_WRITE_TIMEOUT).await;
+        StandaloneNode::start(&data, Arc::clone(&executed), RESTARTED_WRITE_TIMEOUT).await;
     let (status, answer) = reopened.submit("late-request").await;
     assert_eq!(status, 202, "{answer}");
     assert_eq!(answer["batch_id"], run, "the retry created a second run");
-    assert_eq!(published_runs(data.path()), vec![run]);
+    assert_eq!(published_runs(&data), vec![run]);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let summary = loop {

@@ -16,7 +16,8 @@ use crate::grill::capture::{
     CaptureReader, FOLLOW_POLL, SourceWatch, UNKNOWN_SOURCE_LIMIT, follow_capture,
 };
 use crate::grill::command::{
-    ClaimedCommandExecutor, CommandOutput, CommandState, RuntimeCommandExecutor,
+    ClaimedCommandExecutor, CommandOutput, CommandState, DirectCommandExecutor,
+    RuntimeCommandExecutor,
 };
 use crate::grill::runc_intent::{
     IntentConfiguration, IntentGeneration, IntentJournal, IntentPhase, RuntimeRole,
@@ -314,19 +315,17 @@ impl RuncGrill {
             }
             let claim = runtime.intent_journal()?.claim(&id, expected).await?;
             let mut paths = vec![runtime.state_dir.join(&id.0)];
+            let veth = (!runtime.rootless).then(|| netns::host_veth_name(&id));
             if !runtime.rootless {
-                paths.extend([
-                    netns::namespace_path(&id),
-                    PathBuf::from("/sys/class/net").join(netns::host_veth_name(&id)),
-                ]);
+                paths.push(netns::namespace_path(&id));
             }
-            for path in paths {
-                if tokio::fs::try_exists(path).await? {
-                    return Err(io::Error::other(
-                        "unretired OCI or network resources already exist",
-                    ));
-                }
-            }
+            refuse_existing_resources(
+                &DirectCommandExecutor,
+                &paths,
+                veth.as_deref(),
+                "unretired OCI or network resources already exist",
+            )
+            .await?;
             let claim = claim.publish(&spec).await?;
             let context = ClaimedCommandExecutor::new(
                 claim.supervise_commands(ownership.executable.clone())?,
@@ -591,17 +590,14 @@ impl RuncGrill {
                 .linux
                 .host_cgroup_path()
                 .unwrap_or_else(|| Path::new("/sys/fs/cgroup").join(&id.0));
-            for path in [
-                cgroup,
-                netns::namespace_path(id),
-                Path::new("/sys/class/net").join(netns::host_veth_name(id)),
-            ] {
-                if tokio::fs::try_exists(path).await? {
-                    return Err(io::Error::other(
-                        "prior-boot runtime has conflicting current kernel resources",
-                    ));
-                }
-            }
+            let veth = (!self.rootless).then(|| netns::host_veth_name(id));
+            refuse_existing_resources(
+                &DirectCommandExecutor,
+                &[cgroup, netns::namespace_path(id)],
+                veth.as_deref(),
+                "prior-boot runtime has conflicting current kernel resources",
+            )
+            .await?;
         }
         let launcher = match launcher {
             Some(state) => state,
@@ -718,16 +714,14 @@ impl RuncGrill {
             )
             .await
             .map_err(io::Error::other)?;
-        } else if !self.rootless
-            && (tokio::fs::try_exists(netns::namespace_path(id)).await?
-                || tokio::fs::try_exists(
-                    Path::new("/sys/class/net").join(netns::host_veth_name(id)),
-                )
-                .await?)
-        {
-            return Err(io::Error::other(
+        } else if !self.rootless {
+            refuse_existing_resources(
+                &DirectCommandExecutor,
+                &[netns::namespace_path(id)],
+                Some(&netns::host_veth_name(id)),
                 "network resources have no owned address reservation",
-            ));
+            )
+            .await?;
         }
         self.port_handles.lock().await.remove(id);
         {
@@ -1614,10 +1608,149 @@ fn container_processes(init: u32, launcher: u32) -> Vec<u32> {
     if own { members } else { vec![init] }
 }
 
+/// Refuse with `conflict` when any of `paths` exists or `ip` shows link
+/// `veth` in this process's network namespace, and refuse too when `ip`
+/// can't say: an unconfirmed veth is never taken as absent.
+///
+/// The veth isn't looked for under `/sys/class/net`, which lists the links
+/// of the namespace that mounted sysfs: under `unshare --net`, as the OCI
+/// interruption gate runs Bun, a veth Bun's namespace still holds is
+/// missing there ([`netns::link_presence`]).
+async fn refuse_existing_resources(
+    executor: &impl RuntimeCommandExecutor,
+    paths: &[PathBuf],
+    veth: Option<&str>,
+    conflict: &str,
+) -> io::Result<()> {
+    for path in paths {
+        if tokio::fs::try_exists(path).await? {
+            return Err(io::Error::other(conflict.to_owned()));
+        }
+    }
+    let Some(veth) = veth else {
+        return Ok(());
+    };
+    match netns::link_presence(executor, veth).await {
+        netns::LinkPresence::Absent => Ok(()),
+        netns::LinkPresence::Present => Err(io::Error::other(conflict.to_owned())),
+        netns::LinkPresence::Unknown(reason) => Err(io::Error::other(format!(
+            "cannot confirm that {veth} is absent: {reason}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{container_processes, launcher_read_patience};
+    use super::{container_processes, launcher_read_patience, refuse_existing_resources};
+    use crate::grill::command::{CommandOutput, RuntimeCommandExecutor};
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::time::Duration;
+
+    /// Answers every command with one fixed result, and records it.
+    struct LinkShow {
+        answer: Result<(i32, &'static str), io::ErrorKind>,
+        queries: Mutex<Vec<String>>,
+    }
+
+    impl LinkShow {
+        fn answering(answer: Result<(i32, &'static str), io::ErrorKind>) -> Self {
+            Self {
+                answer,
+                queries: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RuntimeCommandExecutor for LinkShow {
+        async fn output(&self, program: &str, arguments: &[&str]) -> io::Result<CommandOutput> {
+            // A short, non-async critical section: never held across an await.
+            self.queries
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", arguments.join(" ")));
+            let (code, stderr) = self.answer.map_err(io::Error::from)?;
+            Ok(CommandOutput {
+                exit_code: Some(code),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    const GONE: Result<(i32, &str), io::ErrorKind> = Ok((1, "Device \"veth-x\" does not exist.\n"));
+
+    /// Under `unshare --net`, `/sys/class/net` lists another namespace's
+    /// links, so a veth Bun's namespace still held looked absent there.
+    /// `ip` answers for Bun's own namespace, and a veth it shows is a
+    /// conflict.
+    #[tokio::test]
+    async fn a_veth_ip_shows_is_an_existing_resource() {
+        let commands = LinkShow::answering(Ok((0, "")));
+        let error = refuse_existing_resources(&commands, &[], Some("veth-x"), "conflict")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "conflict");
+        assert_eq!(
+            *commands.queries.lock().unwrap(),
+            vec!["ip link show dev veth-x".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_veth_ip_says_does_not_exist_is_no_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = LinkShow::answering(GONE);
+        refuse_existing_resources(
+            &commands,
+            &[tmp.path().join("absent")],
+            Some("veth-x"),
+            "conflict",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Any other answer from `ip` proves nothing, so the caller refuses
+    /// rather than create over, or clean up past, a veth it can't see.
+    #[tokio::test]
+    async fn a_veth_ip_cannot_answer_for_refuses() {
+        for answer in [
+            Ok((255, "Cannot open netlink socket: Permission denied\n")),
+            Err(io::ErrorKind::NotFound),
+        ] {
+            let commands = LinkShow::answering(answer);
+            let error = refuse_existing_resources(&commands, &[], Some("veth-x"), "conflict")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("cannot confirm"), "{error}");
+            assert!(error.contains("veth-x"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_existing_path_is_a_conflict_without_asking_ip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = LinkShow::answering(GONE);
+        let paths: Vec<PathBuf> = vec![tmp.path().join("absent"), tmp.path().to_path_buf()];
+        let error = refuse_existing_resources(&commands, &paths, Some("veth-x"), "conflict")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "conflict");
+        assert!(commands.queries.lock().unwrap().is_empty());
+    }
+
+    /// A rootless runtime makes no host veth, so nothing asks `ip`.
+    #[tokio::test]
+    async fn no_veth_asks_nothing() {
+        let commands = LinkShow::answering(Ok((0, "")));
+        refuse_existing_resources(&commands, &[], None, "conflict")
+            .await
+            .unwrap();
+        assert!(commands.queries.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn the_default_stop_confirmation_leaves_no_room_to_ask_again() {

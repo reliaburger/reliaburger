@@ -188,11 +188,26 @@ fn shared_script(body: &str) -> PathBuf {
     path
 }
 
-/// A directory only this user can write, in the system temporary directory
+/// The temporary directory every test process on this machine shares.
+///
+/// `make test` gives each run a private `$TMPDIR` and fails on anything left
+/// in it (`scripts/ci/tmp_leaks.py`, #3039). The few things that must outlive
+/// a run, or be seen by other runs at the same time, go here instead: the
+/// guard names the caller's own temporary directory in
+/// `RELIABURGER_SHARED_TMPDIR`. Outside the guard it is `$TMPDIR` itself.
+pub fn shared_temp_dir() -> PathBuf {
+    std::env::var_os("RELIABURGER_SHARED_TMPDIR")
+        .filter(|directory| !directory.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// A directory only this user can write, in the shared temporary directory
 /// (so on the same filesystem as `tempfile`'s directories, for hard links).
+/// One copy per user serves every run, so it stays between runs.
 fn shared_directory() -> PathBuf {
     let uid = nix::unistd::getuid().as_raw();
-    let directory = std::env::temp_dir().join(format!("reliaburger-fixture-scripts-{uid}"));
+    let directory = shared_temp_dir().join(format!("reliaburger-fixture-scripts-{uid}"));
     match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

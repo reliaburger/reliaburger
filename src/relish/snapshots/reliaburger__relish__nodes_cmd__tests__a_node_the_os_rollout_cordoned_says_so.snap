@@ -6,4 +6,4 @@ NODE                 ADDRESS                STATE            COUNCIL  LEADER  VE
 node-2               10.0.0.2:7946          alive,cordoned   yes      -       0.2.8        12%   25%   20%  cpu 75% mem 25%
 node-1               10.0.0.1:7946          alive            yes      yes     0.2.8        34%   25%   40%  cpu 75% mem 25%
 
-node-2 is cordoned by the OS rollout: it takes no new work (relish os status)
+node-2 is cordoned by the OS rollout (set by OS rollout os-1 at 2026-12-19T10:00:00Z): it takes no new work (relish os status)
