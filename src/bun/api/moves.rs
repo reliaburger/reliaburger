@@ -348,25 +348,27 @@ pub(super) async fn move_report_handler(
                 .collect()
         })
         .await;
-    let mut useful = Vec::new();
-    for report in posted.reports {
-        let fits = records.iter().any(|record| {
-            record.id == report.id() && crate::bun::moves::report_fits(&report, record)
-        });
-        if !fits {
-            return refuse(
-                StatusCode::CONFLICT,
-                format!(
-                    "{} has no move in flight that {} takes that part in",
-                    report.id(),
-                    posted.node
-                ),
-            );
-        }
-        useful.push(report);
-    }
+    // A report about a move that has just ended, or from a node that isn't
+    // the move's source (`Fenced`) or target (the rest), is dropped on its
+    // own; the rest of the batch still counts.
+    let total = posted.reports.len();
+    let useful: Vec<_> = posted
+        .reports
+        .into_iter()
+        .filter(|report| {
+            records.iter().any(|record| {
+                record.id == report.id() && crate::bun::moves::report_fits(report, record)
+            })
+        })
+        .collect();
+    let kept = useful.len();
     let mut reports = council.move_reports().lock().await;
     reports.extend(useful);
     crate::bun::moves::prune_reports(&mut reports, &records);
-    Json(serde_json::json!({ "status": "accepted" })).into_response()
+    Json(serde_json::json!({
+        "status": "accepted",
+        "kept": kept,
+        "dropped": total - kept,
+    }))
+    .into_response()
 }

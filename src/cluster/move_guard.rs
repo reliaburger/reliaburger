@@ -96,6 +96,25 @@ impl MoveGuard {
             return Vec::new();
         }
         let observed = observed(statuses, &assignments.moves);
+        // Say why a source holds back `Fenced` when its replica's instance
+        // failed and the runtime can't confirm it exited: otherwise the move
+        // just times out.
+        for status in statuses {
+            if status.state == "failed"
+                && status.exit_code.is_none()
+                && assignments
+                    .moves
+                    .outgoing
+                    .iter()
+                    .any(|order| order.replica.app.name == status.app_name)
+            {
+                crate::diag!(
+                    "moves: {} failed and its exit isn't confirmed, so it may still run; this \
+                     node won't report it stopped until the runtime does",
+                    status.id
+                );
+            }
+        }
         let placed = |replica: &Replica| {
             assignments.apps.iter().any(|app| {
                 app.name == replica.app.name

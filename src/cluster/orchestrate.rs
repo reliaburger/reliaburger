@@ -9898,6 +9898,61 @@ image = "web:v1"
         assert!(decisions.is_empty(), "{decisions:?}");
     }
 
+    /// #657 review, R2-1: a move released because its target went down
+    /// stops holding the replica, but a volume app still waits for the node
+    /// that holds its data: a release never lets it start elsewhere on an
+    /// empty volume while that node might be alive.
+    #[test]
+    fn a_volume_app_whose_move_was_released_still_waits_for_its_home() {
+        let (mut desired, mut cache) = stopped_and_applied_again(app_with_volume(100));
+        let app = AppId::new("db", "default");
+        desired.scheduling.insert(
+            app.clone(),
+            vec![crate::meat::types::Placement {
+                node_id: NodeId::new("home"),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        );
+        let replica = crate::moves::Replica {
+            app: app.clone(),
+            ordinal: 0,
+        };
+        desired.moves.records.insert(
+            crate::moves::MoveId(1),
+            crate::moves::MoveRecord {
+                id: crate::moves::MoveId(1),
+                replica: replica.clone(),
+                source: NodeId::new("busy"),
+                target: NodeId::new("home"),
+                mode: crate::moves::MoveMode::Cold,
+                epoch: 0,
+                spec_fingerprint: String::new(),
+                phase: crate::moves::MovePhase::Released,
+                requested_by: "alice".into(),
+                requested_at_unix_ms: 1,
+                changed_at_unix_ms: 2,
+                reason: Some("target home is down".into()),
+                stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
+            },
+        );
+        desired.moves.epochs.insert(replica.clone(), 1);
+        assert!(!desired.moves.holds(&replica));
+        // `home` is out of the cluster; only `busy` is alive.
+        let alive = HashSet::from([NodeId::new("busy")]);
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        assert!(
+            decisions.iter().all(|decision| decision
+                .placements
+                .iter()
+                .all(|placement| placement.node_id == NodeId::new("home"))),
+            "{decisions:?}"
+        );
+    }
+
     /// Decommissioning the home node is the operator saying its data is
     /// gone: that, and only that, lets the app start somewhere else.
     #[test]

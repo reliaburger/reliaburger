@@ -32,6 +32,16 @@
 //! 3. Activation commits only once the source has its fence on disk at the
 //!    move's epoch and no longer runs the replica.
 //!
+//! One assumption the model makes and doesn't test: a node gossip declares
+//! dead isn't still running. A dead node here dies with its containers, and
+//! a node merely cut off stays up in the leader's view. Ordinary failover,
+//! with or without moves, rests on the same assumption: a released replica
+//! is re-placed at the epoch it has, and a node that never gave it up has no
+//! fence to stop it. So "at most one node runs it" holds as long as gossip
+//! only declares dead a node that is (#657 review, R2-1). A volume app
+//! doesn't fail over at all while its home node is merely out of the cluster:
+//! it waits for that node.
+//!
 //! Then the faults stop, and every move must end, and the replica must end
 //! running on exactly one live node, the one the council places it on: a
 //! move never leaves it pinned to a node that can't run it.

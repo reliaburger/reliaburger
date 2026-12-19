@@ -32,6 +32,16 @@ use crate::mustard::state::NodeState;
 /// How often the leader looks at its moves.
 pub const ROUND_EVERY: Duration = Duration::from_secs(1);
 
+/// How long gossip must have called a node dead (or gone) before the
+/// leader treats it as down. SWIM marks a node Suspect after a missed probe
+/// and Dead only after its suspicion timeout, so a node that's merely Suspect
+/// is never down here; on top of that, a Dead verdict must hold for this
+/// long in this leader's own view. That rides out a gossip blip, and a new
+/// leader whose view of the members hasn't settled yet, without cancelling
+/// or releasing every move at once. Thirty seconds is a few suspicion
+/// timeouts: long next to a blip, short next to the ten-minute deadlines.
+pub const DOWN_AFTER: Duration = Duration::from_secs(30);
+
 /// The most reports the leader keeps. Every report names a move that holds
 /// a replica and a node it involves, so a cluster needs a handful per move.
 pub const MAX_REPORTS: usize = 4096;
@@ -47,13 +57,43 @@ fn now_unix_ms() -> u64 {
 /// and where its replica is placed.
 type Planned = (MoveRecord, Option<String>, Option<NodeId>);
 
-/// When this leader first saw each move in its current phase.
-#[derive(Debug, Default)]
+/// When this leader first saw each move in its current phase, and each node
+/// down.
+#[derive(Debug)]
 pub struct Watch {
     since: HashMap<(MoveId, MovePhase), Instant>,
+    down_since: HashMap<NodeId, Instant>,
+    down_after: Duration,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self::with_down_after(DOWN_AFTER)
+    }
 }
 
 impl Watch {
+    /// A watch that treats a node as down once gossip has called it dead
+    /// for `down_after` (tests pass zero).
+    pub fn with_down_after(down_after: Duration) -> Self {
+        Self {
+            since: HashMap::new(),
+            down_since: HashMap::new(),
+            down_after,
+        }
+    }
+
+    /// Whether `node` has been dead or gone (not in `not_dead`) for at
+    /// least [`DOWN_AFTER`] in this leader's view.
+    fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
+        if not_dead.contains(node) {
+            self.down_since.remove(node);
+            return false;
+        }
+        let since = *self.down_since.entry(node.clone()).or_insert(now);
+        now.saturating_duration_since(since) >= self.down_after
+    }
+
     /// How long this leader has watched `record` in its phase, starting the
     /// clock now if it hasn't before.
     pub fn waited(&mut self, record: &MoveRecord, now: Instant) -> Duration {
@@ -64,6 +104,7 @@ impl Watch {
     /// Forget every clock: this node stopped leading.
     pub fn clear(&mut self) {
         self.since.clear();
+        self.down_since.clear();
     }
 
     fn retain(&mut self, live: &[Planned]) {
@@ -88,14 +129,15 @@ pub async fn run_move_leader(
             _ = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
-        // Copy what's needed out of the borrow in one statement.
-        let alive: Vec<NodeId> = membership_rx
+        // Copy what's needed out of the borrow in one statement. Suspect
+        // isn't dead: only Dead and Left (or gone from the table) count.
+        let not_dead: Vec<NodeId> = membership_rx
             .borrow()
             .iter()
-            .filter(|member| member.state == NodeState::Alive)
+            .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
             .map(|member| member.node_id.clone())
             .collect();
-        leader_round(&council, &alive, &mut clocks).await;
+        leader_round(&council, &not_dead, &mut clocks).await;
     }
 }
 
@@ -123,8 +165,9 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
     }
 }
 
-/// One pass of the leader's loop. `alive` are the nodes gossip sees alive.
-pub async fn leader_round(council: &CouncilNode, alive: &[NodeId], clocks: &mut Watch) {
+/// One pass of the leader's loop. `not_dead` are the nodes gossip doesn't
+/// call dead or gone (alive or merely suspect).
+pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &mut Watch) {
     // A background loop: a round followers answer late only skips a tick
     // (#1393).
     if !council.is_leader().await {
@@ -180,18 +223,26 @@ pub async fn leader_round(council: &CouncilNode, alive: &[NodeId], clocks: &mut 
         .await;
     let records: Vec<MoveRecord> = live.iter().map(|(record, _, _)| record.clone()).collect();
     clocks.retain(&live);
-    let health = |node: &NodeId| {
-        if retired.contains(&node.0) {
-            NodeHealth::Retired
-        } else if !alive.contains(node) {
-            NodeHealth::Down
-        } else if cordoned.contains(&node.0) {
-            NodeHealth::Cordoned
-        } else {
-            NodeHealth::Up
-        }
-    };
     let now = Instant::now();
+    let mut health_of = std::collections::BTreeMap::new();
+    for (record, _, _) in &live {
+        for node in [&record.source, &record.target] {
+            if health_of.contains_key(node) {
+                continue;
+            }
+            let health = if retired.contains(&node.0) {
+                NodeHealth::Retired
+            } else if clocks.down(node, not_dead, now) {
+                NodeHealth::Down
+            } else if cordoned.contains(&node.0) {
+                NodeHealth::Cordoned
+            } else {
+                NodeHealth::Up
+            };
+            health_of.insert(node.clone(), health);
+        }
+    }
+    let health = |node: &NodeId| health_of.get(node).copied().unwrap_or(NodeHealth::Up);
     let changes: Vec<_> = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
@@ -323,5 +374,22 @@ mod tests {
             clocks.waited(&moving, later + Duration::from_secs(5)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn a_node_is_down_only_once_gossip_has_called_it_dead_for_a_while() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        assert!(
+            !clocks.down(&b, std::slice::from_ref(&b), start),
+            "alive or suspect"
+        );
+        assert!(!clocks.down(&b, &[], start), "dead, but only just");
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER / 2));
+        assert!(clocks.down(&b, &[], start + DOWN_AFTER));
+        // Back again: the clock starts over.
+        assert!(!clocks.down(&b, std::slice::from_ref(&b), start + DOWN_AFTER));
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2 - Duration::from_secs(1)));
     }
 }

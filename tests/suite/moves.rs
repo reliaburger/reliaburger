@@ -204,7 +204,12 @@ fn alive() -> Vec<NodeId> {
 
 /// One round of the leader's loop.
 async fn round(council: &CouncilNode) {
-    leader_round(council, &alive(), &mut Watch::default()).await;
+    leader_round(
+        council,
+        &alive(),
+        &mut Watch::with_down_after(std::time::Duration::ZERO),
+    )
+    .await;
 }
 
 /// Run the leader's loop until the move reaches `phase`, or fail.
@@ -354,15 +359,15 @@ async fn a_node_reports_its_moves_to_the_leader() {
     let forged = r#"{"node":"node-b","reports":[{"report":"prepared","id":1,"node":"node-c"}]}"#;
     let (status, body) = post(&router, "/v1/moves/report", forged).await;
     assert_eq!(status, 403, "{body}");
-    // ...come from the node its kind belongs to (only the source fences)...
-    let wrong_role =
-        r#"{"node":"node-b","reports":[{"report":"fenced","id":1,"epoch":0,"node":"node-b"}]}"#;
-    let (status, body) = post(&router, "/v1/moves/report", wrong_role).await;
-    assert_eq!(status, 409, "{body}");
-    // ...and be about a move that exists.
-    let unknown = r#"{"node":"node-b","reports":[{"report":"prepared","id":9,"node":"node-b"}]}"#;
-    let (status, body) = post(&router, "/v1/moves/report", unknown).await;
-    assert_eq!(status, 409, "{body}");
+    // A report that doesn't fit (from the wrong role, or about a move that
+    // doesn't exist) is dropped on its own; the batch's other reports count.
+    let mixed = r#"{"node":"node-b","reports":[
+        {"report":"fenced","id":1,"epoch":0,"node":"node-b"},
+        {"report":"prepared","id":9,"node":"node-b"},
+        {"report":"prepared","id":1,"node":"node-b"}]}"#;
+    let (status, body) = post(&router, "/v1/moves/report", mixed).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"dropped\":2"), "{body}");
     assert_eq!(council.move_reports().lock().await.len(), 1);
 }
 
@@ -420,8 +425,19 @@ async fn a_target_lost_after_activation_releases_the_replica() {
     let router = api_router(&council);
     web_on_node_a(&council, &router).await;
     activated_move(&council, &router).await;
-    // Gossip now sees only node-a.
+    // Gossip now calls node-b dead. Just called so is a blip: nothing yet.
     leader_round(&council, &[NodeId::new("node-a")], &mut Watch::default()).await;
+    assert_eq!(
+        the_move(&council).await.phase,
+        MovePhase::ActivationAuthorised
+    );
+    // Dead for long enough.
+    leader_round(
+        &council,
+        &[NodeId::new("node-a")],
+        &mut Watch::with_down_after(std::time::Duration::ZERO),
+    )
+    .await;
     assert_eq!(the_move(&council).await.phase, MovePhase::Released);
 }
 

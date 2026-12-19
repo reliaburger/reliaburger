@@ -142,9 +142,17 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             )));
         }
         if waited > PREPARE_DEADLINE_MS {
+            let why = match record.phase {
+                MovePhase::Requested => format!("target {} never said it was ready", record.target),
+                MovePhase::Prepared => format!(
+                    "source {} never confirmed {} stopped (its runtime still lists an instance: \
+                     stopping, or failed with no confirmed exit)",
+                    record.source, record.replica
+                ),
+                phase => format!("it stayed {phase}"),
+            };
             return Some(cancel(format!(
-                "{} had not finished after {} minutes",
-                record.phase,
+                "{why} within {} minutes",
                 PREPARE_DEADLINE_MS / 60_000
             )));
         }
