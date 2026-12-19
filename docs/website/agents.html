@@ -472,7 +472,9 @@ retry a refusal: say what you'd inject, and why.</p>
 <ul>
 <li><strong>Hold the lease for the whole game day.</strong> The cluster checks it at each
 injection, and a lease lasts 2m unless you ask for more (<code>--ttl</code>, up to
-15m), so a second experiment a few minutes in finds it gone. Release it
+15m), so a second experiment a few minutes in finds it gone. If it has
+lapsed, the refusal says so: take it again with <code>--ttl</code>, then renew it
+(<code>relish agent lease renew ... --ttl 15m</code>) before it lapses. Release it
 when you're done.</li>
 <li><strong>Measure each experiment over its own window</strong>, from the app's metrics
 or a load generator's log, and report the window with the numbers.</li>

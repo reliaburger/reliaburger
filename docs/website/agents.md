@@ -484,7 +484,9 @@ A game day that a person can trust looks like this:
 
 - **Hold the lease for the whole game day.** The cluster checks it at each
   injection, and a lease lasts 2m unless you ask for more (`--ttl`, up to
-  15m), so a second experiment a few minutes in finds it gone. Release it
+  15m), so a second experiment a few minutes in finds it gone. If it has
+  lapsed, the refusal says so: take it again with `--ttl`, then renew it
+  (`relish agent lease renew ... --ttl 15m`) before it lapses. Release it
   when you're done.
 - **Measure each experiment over its own window**, from the app's metrics
   or a load generator's log, and report the window with the numbers.
