@@ -3052,6 +3052,21 @@ listen. The lane can't simply retry the mint, since a mint that did reach
 Bun would leave a second admin token behind, so it waits for the API to
 answer first and lists the wait among its deviations.
 
+That deviation didn't last. A person on a slow terminal, or one pasting the
+whole block at once, hits the same gap, so the gap belonged in the guide,
+not in the lane. §3.4 now waits for `/v1/health` itself, up to two minutes,
+before `relish token create`. The lane's own wait and its deviation line
+went, and `by_hand.py` refuses a guide whose §3.4 mints before it waits:
+the lane keeps the guide honest about the fix it once papered over.
+
+The three lanes then joined the nightly on the train's tip, on probation,
+the same safety valve 0.3.6's gate gave a new check: each runs against the
+night's staged build after the fast soaks, its record lands beside theirs,
+and its row in the night's README says `(probation)`. A failure there is
+triaged like any other, but it neither turns the night red nor skips the
+job final. Proving a fix stays out: its full Rust build would compete with
+the soaks for the quiet host.
+
 The operations lane's first full run found two problems in the lane, not in
 Reliaburger. Right after the council came back, `relish wtf` called the
 hello service critical, with no healthy backends, while all three replicas
