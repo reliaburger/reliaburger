@@ -50,10 +50,14 @@ const PREPARE_ATTEMPTS: usize = 3;
 const ORPHAN_KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// The most a dead owner's workload gets to act on its stop signal before
-/// it's killed (#3086). Its app's own grace, when shorter, wins. Capped
-/// because a status read waits for it while holding the owner lock, and
-/// startup adoption gives each instance 10 s.
-const ORPHAN_STOP_GRACE: Duration = Duration::from_secs(5);
+/// it's killed (#3086). Its app's own grace, when shorter, wins.
+///
+/// Capped because a status read waits for it while holding the owner lock,
+/// and startup adoption (`bun::agent::records::ADOPTION_TIMEOUT`) gives
+/// each instance 10 s. With [`ORPHAN_KILL_WAIT`] on top, one orphan takes
+/// at most 5 s, leaving half the budget for a loaded node's slow blocking
+/// pool and file I/O.
+const ORPHAN_STOP_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessControl {
@@ -1087,17 +1091,47 @@ fn signal_members(cgroup: &Path, signal: nix::sys::signal::Signal) -> io::Result
     Ok(members.len())
 }
 
+/// How long Bun waits for `cgroup.events` to say `frozen 1` after it asks
+/// the freezer (#3094's review). Freezing completes asynchronously, once
+/// every member has stopped, which takes microseconds on an idle node.
+const FREEZE_WAIT: Duration = Duration::from_millis(100);
+
+/// Freeze `cgroup` and wait until the kernel says every member has stopped.
+/// Only then can a member list be trusted: until `frozen 1`, a member can
+/// still exit and its PID go to someone else before a signal lands. A
+/// cgroup that doesn't report it within [`FREEZE_WAIT`] is thawed again and
+/// the answer is `false`.
+fn freeze(cgroup: &Path) -> bool {
+    if write_interface(cgroup, "cgroup.freeze", b"1").is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + FREEZE_WAIT;
+    loop {
+        let frozen = std::fs::read_to_string(cgroup.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "frozen 1"));
+        if frozen {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            thaw(cgroup);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Give `cgroup`'s members their stop `signal`, then wait up to `grace` for
 /// `leader`'s process group to go (#3086). Best effort: anything that
-/// fails here leaves the kill that follows to finish the job.
+/// fails here, a cgroup that won't freeze included, leaves the kill that
+/// follows to finish the job.
 ///
-/// The freezer holds the members still while they're listed and
-/// signalled, so no PID read here can be handed on before its signal
+/// The members are listed and signalled only once the freezer reports them
+/// all stopped, so none can exit and hand its PID on before its signal
 /// lands. A frozen process can't act on a signal, so the cgroup is thawed
 /// again before the wait. SIGCONT follows, as on an ordinary stop, for a
 /// workload Smoker paused.
 fn stop_cgroup(cgroup: &Path, leader: u32, signal: nix::sys::signal::Signal, grace: Duration) {
-    if write_interface(cgroup, "cgroup.freeze", b"1").is_err() {
+    if !freeze(cgroup) {
         return;
     }
     let signalled = signal_members(cgroup, signal);
@@ -1118,8 +1152,8 @@ fn stop_cgroup(cgroup: &Path, leader: u32, signal: nix::sys::signal::Signal, gra
 ///
 /// `cgroup.kill` (Linux 5.14) kills the whole subtree at once. An older
 /// kernel has no such file, so the cgroup is frozen, which stops its
-/// members forking, and each member of it and the cgroups below it gets
-/// SIGKILL. The caller thaws it. A cgroup that's already gone is empty.
+/// members forking, and once the kernel says it's frozen each member of it
+/// and the cgroups below it gets SIGKILL. The caller thaws it. A cgroup that's already gone is empty.
 /// `Ok(())` once nothing is left; an error while members remain, so the
 /// caller asks again.
 fn kill_cgroup(cgroup: &Path) -> io::Result<()> {
@@ -1130,7 +1164,9 @@ fn kill_cgroup(cgroup: &Path) -> io::Result<()> {
     match write_interface(cgroup, "cgroup.kill", b"1") {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_interface(cgroup, "cgroup.freeze", b"1")?;
+            if !freeze(cgroup) {
+                return Err(io::Error::other("cgroup did not freeze"));
+            }
             signal_members(cgroup, nix::sys::signal::Signal::SIGKILL)?;
         }
         Err(error) => return Err(error),
@@ -1800,13 +1836,13 @@ mod tests {
 
     /// A stand-in for a workload's cgroup v2 directory under `mount`, holding
     /// `pid`: the freezer and `cgroup.procs` the kill uses, and an events
-    /// file that says it's empty, so the process group decides.
+    /// file that says it's frozen and empty, so the process group decides.
     fn stand_in_cgroup(mount: &Path, relative: &str, pid: u32) -> PathBuf {
         let cgroup = mount.join(relative);
         std::fs::create_dir_all(&cgroup).unwrap();
         std::fs::write(cgroup.join("cgroup.freeze"), "0\n").unwrap();
         std::fs::write(cgroup.join("cgroup.procs"), format!("{pid}\n")).unwrap();
-        std::fs::write(cgroup.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        std::fs::write(cgroup.join("cgroup.events"), "populated 0\nfrozen 1\n").unwrap();
         cgroup
     }
 
@@ -2081,7 +2117,7 @@ mod tests {
         let workload = orphaned_launch(&control, &id, Some("/reliaburger/default/stuck/0")).await;
         let pid = workload.id();
         let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/stuck/0", pid);
-        std::fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
         let reaper = reap(workload);
 
         let killed = control.signal(&id, true).await;
@@ -2100,6 +2136,35 @@ mod tests {
             control.load(&id).unwrap().phase,
             OwnerPhase::Running { .. }
         ));
+    }
+
+    /// The freezer works asynchronously: until `cgroup.events` says
+    /// `frozen 1`, a member can still exit and its PID go to someone else
+    /// between the listing and the signal. A cgroup that never says so gets
+    /// no signal from a PID list at all, graceful or fallback (#3094's
+    /// review, R2-1); only `cgroup.kill`, which needs no list, may stop it.
+    #[tokio::test]
+    async fn a_cgroup_that_never_reports_frozen_gets_no_member_signal() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__thawed-0".into());
+        let mut workload = orphaned_launch_of(
+            &control,
+            &id,
+            Some("/reliaburger/default/thawed/0"),
+            GRACEFUL,
+        )
+        .await;
+        let pid = workload.id();
+        let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/thawed/0", pid);
+        std::fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+
+        let stopped = control.signal(&id, false).await;
+        let alive = still_running(&mut workload);
+        let _ = workload.kill();
+        let _ = workload.wait();
+
+        assert!(stopped.is_err(), "the launch retired");
+        assert!(alive, "a member was signalled from an unfrozen listing");
     }
 
     /// Only the instance's own leaf is ever killed. A record naming the

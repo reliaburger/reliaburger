@@ -1784,13 +1784,21 @@ and five indexings; here the shape *is* the check.
 had asked for a graceful stop. A database run as a host app would crash where
 a clean shutdown was possible. Now a stop, a status read and startup all send
 the app's stop signal first (SIGTERM unless the app names another) and wait up
-to the app's grace, capped at five seconds, before the kill. The cap is there
+to the app's grace, capped at three seconds, before the kill. The cap is there
 because the wait happens with the owner lock held, and startup gives each
-instance ten seconds. Only a forced kill skips it. Pre-stop hooks don't run:
-they'd run through the owner, which is gone. Listing the members and
-signalling them happen with the cgroup frozen, so none can exit and hand its
-PID to someone else between the list and the signal, and the cgroup is thawed
-before the wait, because a frozen process can't act on anything.
+instance ten seconds: three for the grace and two for the kill leave half of it
+for a loaded node. Only a forced kill skips it. Pre-stop hooks don't run:
+they'd run through the owner, which is gone.
+
+Listing the members and signalling them happen with the cgroup frozen, so none
+can exit and hand its PID to someone else between the list and the signal. Our
+first version wrote `cgroup.freeze` and read the members straight away, and the
+second review caught it: the freezer works asynchronously, and the cgroup is
+frozen only once `cgroup.events` says `frozen 1`. Until then a member can still
+exit. So Bun now waits up to 100 ms for that line, and a cgroup that doesn't
+report it gets no signal from a member list at all; `cgroup.kill`, which needs
+no list, does the job. The cgroup is thawed before the grace, because a frozen
+process can't act on anything.
 
 *What if the cgroup is empty but the group isn't?* The workload may have died
 unobserved, and the kernel handed its PID to a stranger who leads a group of

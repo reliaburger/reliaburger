@@ -58,8 +58,10 @@ kill -s KILL reliaburger`, which signals every process in Bun's unit), nothing
 is left to stop the app, so the next Bun stops it through its cgroup, logs
 `process owner died while its workload still runs; stopping the workload
 through ...`, and starts that instance again. The app gets its stop signal
-first and up to its `stop_grace`, at most 5 s, before the kill; its
+first and up to its `stop_grace`, at most 3 s, before the kill; its
 `pre_stop` command doesn't run, since the owner that would run it is gone.
+Startup adopts instances one at a time, so each such instance can add up to
+about 5 s to Bun's start.
 That needs the app's own cgroup, which a node running as root on cgroup v2
 gives it. Elsewhere (macOS, a rootless node) Bun can't tell the app's
 processes from others that reused their IDs, so it doesn't start, and its
