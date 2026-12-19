@@ -820,10 +820,10 @@ name = "Parquet export and SQL search"
 status = "beta"
 since = "0.1.0"
 summary = "Logs and metrics export as Parquet to disk or object storage, and `relish logs-search` queries them with SQL."
-restrictions = "The gate exports to a local directory only; object storage is tested in CI against a local S3 server."
+restrictions = "The gate exports to a local directory only; object storage is tested in CI against a local S3 server. Before 0.4.1, `relish logs-search` couldn't read an `s3://` or `gs://` archive, only a local copy."
 issues = []
 docs = ["docs/manual/04_observability.md#remote-metrics-archives", "docs/manual/04_observability.md#logs"]
-evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534)."
+evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534) exports to S3, and since 0.4.1 also searches an archive there with `relish logs-search`."
 
 [[group.feature]]
 name = "Alerts and webhooks"

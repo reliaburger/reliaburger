@@ -184,6 +184,20 @@ the output says which node shipped what to where. For an archive that keeps up
 by itself, and that lets a node prune under disk pressure, set
 `[logs] export_path` instead.
 
+`relish logs-search` reads an object-store archive in place, every node's
+subdirectory under the URL (or one node's, if you name it):
+
+```sh
+relish logs-search s3://my-bucket/logs "SELECT app, count(*) AS n FROM logs GROUP BY app"
+relish logs-search gs://my-bucket/logs/node-1 "SELECT line FROM logs WHERE app = 'web'"
+```
+
+The search runs on your machine, with your credentials, not the node's: it
+reads the standard `AWS_*` variables for `s3://` (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, and `AWS_ENDPOINT` for an S3-compatible
+server other than AWS) and `GOOGLE_*` or `SERVICE_ACCOUNT` for `gs://`. Any
+other URL scheme is refused.
+
 To export a local store directly, including a custom store while its agent is
 stopped, run `relish logs-export --source /path/to/parquet --dest ./archive` on
 the node. This one uses the store's checkpoint and never contacts an agent. If

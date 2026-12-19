@@ -559,13 +559,60 @@ ctx.register_table("logs", Arc::new(table))?;
 
 `ListingTable` tells DataFusion "there's a directory of Parquet files, treat them all as one table." DataFusion handles the rest: listing files, reading row groups, applying predicate pushdown, columnar filtering. You get the full SQL engine over your log archives for free.
 
-The `ListingTableUrl` abstraction is what makes this work with both local paths and remote URLs. With the `fs` feature of `object_store`, local paths work out of the box. Adding `aws` or `gcp` features would enable `s3://` and `gs://` URLs with no code changes.
+The `ListingTableUrl` abstraction is what lets one code path take both a local path and a URL. We wrote here, for a long time, that turning on the `object_store` crate's `aws` and `gcp` features would make `s3://` and `gs://` URLs work "with no code changes". It didn't. The features were on, the export side used them every hour, and `relish logs-search s3://soak-export/logs` failed every time:
+
+```text
+error: API error (status 0): search failed: io error: query execution failed: Internal error: No suitable object store found for s3://soak-export/logs/rb-ff2a335793f9-1. See `RuntimeEnv::register_object_store`.
+```
+
+The 0.4.1 release gate's dry run found it, searching node 1's real export: 1,691 objects in the bucket, and not one search answered (#3069). The same files copied to a local directory answered at once.
+
+A DataFusion session doesn't go and build a store for whatever scheme a URL names. It keeps a registry, keyed by `scheme://bucket`, and out of the box that registry holds the local filesystem and nothing else. Compiling the S3 client into the binary makes an S3 store *possible*; somebody still has to build one, with credentials, a region and an endpoint, and hand it to the session. The listing table only asks the registry at execution time, which is why the error came from the query rather than from parsing the URL.
+
+We already had the somebody. `crate::object_storage::open` is how export, council backups and snapshot uploads open a bucket, configured from the backend's standard variables (`AWS_*` for S3, `GOOGLE_*` for GCS). The search now goes through it too:
+
+```rust
+fn register_source_store<I>(
+    ctx: &SessionContext,
+    table_url: &ListingTableUrl,
+    env: I,
+) -> Result<(), KetchupError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    match table_url.scheme() {
+        "file" => return Ok(()),
+        "s3" | "gs" => {}
+        other => {
+            return Err(KetchupError::QueryRejected {
+                reason: format!(
+                    "can't search a {other}:// archive: give a local directory, an s3:// URL or a gs:// URL"
+                ),
+            });
+        }
+    }
+    // `object_store()` is the URL with its path dropped: `s3://bucket/`.
+    let bucket_url = table_url.object_store();
+    let (store, _) =
+        crate::object_storage::open_with_env(bucket_url.as_ref(), env).map_err(/* ... */)?;
+    ctx.register_object_store(bucket_url.as_ref(), Arc::from(store));
+    Ok(())
+}
+```
+
+Two bits of Rust are worth a look. The environment comes in as a generic `I: IntoIterator<Item = (String, String)>` rather than being read inside, so production passes `std::env::vars()` and a test passes a `Vec` of made-up credentials. Setting a real environment variable from a test is `unsafe` in Rust 2024, because another thread may be reading the environment at that moment. And `open_with_env` hands back a `Box<dyn ObjectStore>` (one owner), while the session wants an `Arc<dyn ObjectStore>` (shared, reference-counted, since every file the query reads borrows the store). `Arc::from(store)` moves the boxed value into a reference-counted allocation. In Go you'd just pass the interface value around and let the garbage collector sort out who holds it; Rust makes you say that it's now shared.
+
+The store is registered for the bucket, not the prefix. DataFusion looks a URL's store up by `scheme://bucket` and puts the path inside the bucket in each request, so one registration covers `s3://soak-export/logs/node-1` and every other prefix in that bucket. A scheme we don't support (`ftp://`, say) is refused before the query is planned, with a message that says what would work, instead of the "this is probably a bug in DataFusion" text the registry's miss produces.
+
+The tests come in two halves. Three portable unit tests build a session, register a store from a fake environment and ask the session's runtime for it: an `s3://` URL gets a store for its bucket (and only that bucket), carrying the region from the environment; a `gs://` URL gets one too; a local path adds nothing. A fourth checks that `ftp://` is refused as `QueryRejected`. Then `logs_search_reads_an_s3_archive` runs under `make test-s3`, against the throwaway SeaweedFS server that `scripts/test-s3.sh` starts. It uploads the checked-in Parquet fixture into a node's subdirectory of a bucket, runs `SELECT count(*) AS n FROM logs` over the `s3://` URL, and checks the answer matches the same file searched locally. Before the fix it failed with exactly the dry run's "No suitable object store found".
+
+The lesson is about our own sentence, not DataFusion's. "Works with no code changes" was a prediction nobody had run, and it sat in the book and the code's doc comment for months because every test searched a temporary directory. A path that only ever gets tested with `file://` is a `file://` feature.
 
 ### Two CLI commands
 
 `relish logs-export --dest /tmp/backup/` copies a node's Parquet files to a directory on your machine, over the API, into `/tmp/backup/<node>/`. It skips what you already have and tells you what it copied and where. Give it an `s3://` or `gs://` URL and the node ships them itself. Chapter 6 tells the story of how `--dest` came to mean "here".
 
-`relish logs-search /tmp/backup/ "SELECT app, COUNT(*) FROM logs GROUP BY app"` runs SQL directly against the exported files, every node's under that directory (or point it at `/tmp/backup/node-1/` for one node). No running agent needed. DataFusion reads Parquet, executes the query, and prints JSON results. Aggregations, joins, window functions, LIKE patterns -- the full SQL dialect.
+`relish logs-search /tmp/backup/ "SELECT app, COUNT(*) FROM logs GROUP BY app"` runs SQL directly against the exported files, every node's under that directory (or point it at `/tmp/backup/node-1/` for one node). Give it the `s3://` or `gs://` URL a node exports to instead, and it reads the bucket with the credentials in your environment. No running agent needed. DataFusion reads Parquet, executes the query, and prints JSON results. Aggregations, joins, window functions, LIKE patterns -- the full SQL dialect.
 
 ## Disk pressure: export before you delete
 
