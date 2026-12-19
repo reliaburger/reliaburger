@@ -324,6 +324,10 @@ pub fn spawn_leader_scheduler(
                 .await;
             readiness.ready(WITHDRAWAL_BACKLOG_SUBSYSTEM).await;
         }
+        // Which reports each node with a carried rollout step has sent
+        // since this leader first saw the step (#3081). Leader-local: a new
+        // leader starts it empty.
+        let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -346,6 +350,7 @@ pub fn spawn_leader_scheduler(
             }
             was_leader = is_leader;
             if !is_leader {
+                carried_reports = super::rollout::CarriedReports::default();
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
                 if backlog_warning.take().is_some()
@@ -501,6 +506,7 @@ pub fn spawn_leader_scheduler(
                 &reports,
                 tokio::time::Instant::now(),
                 unix_now_ms(),
+                &mut carried_reports,
             );
             if !advances.is_empty() {
                 wrote = true;
@@ -13027,6 +13033,7 @@ mod scheduler_policy {
                         share,
                         healthy: u32::from(reported),
                         reported,
+                        heard_since_carried: true,
                     },
                 );
             }

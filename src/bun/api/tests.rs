@@ -63,6 +63,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         volume_home_away: None,
         unschedulable: None,
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         volume_homes: Vec::new(),
         cpu_autoscale: None,
     };
@@ -9866,6 +9867,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
             reason: crate::meat::types::UnplacedReason::NoLabelMatch,
         }),
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         volume_homes: Vec::new(),
         cpu_autoscale: None,
     };
@@ -9911,6 +9913,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
             cpu_autoscale: None,
         },
@@ -9926,6 +9929,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
             cpu_autoscale: None,
         },

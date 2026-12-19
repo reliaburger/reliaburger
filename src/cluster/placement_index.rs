@@ -22,7 +22,7 @@
 //! old per-poll computation gave; a property test holds the two side by
 //! side.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -94,8 +94,18 @@ struct Holds {
 
 /// One rolling app's held nodes and the spec they hold on.
 struct HeldApp {
-    spec: AppSpec,
-    nodes: HashSet<NodeId>,
+    /// The spec nodes held on the previous version get, when any is.
+    spec: Option<AppSpec>,
+    /// The held nodes, and whether each is held on the previous version or
+    /// on the current one as a first placement only (#3081).
+    nodes: HashMap<NodeId, HeldOn>,
+}
+
+/// What a held node is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldOn {
+    Previous,
+    FirstPlacement,
 }
 
 impl PlacementIndex {
@@ -135,9 +145,10 @@ impl PlacementIndex {
                     .holds
                     .as_ref()
                     .and_then(|holds| holds.held.get(app_id))
-                    .filter(|held| held.nodes.contains(node));
+                    .and_then(|held| Some((held, *held.nodes.get(node)?)));
                 let (spec, held) = match held {
-                    Some(held) => (held.spec.clone(), true),
+                    Some((held, HeldOn::Previous)) => (held.spec.clone()?, true),
+                    Some((_, HeldOn::FirstPlacement)) => (spec.clone(), true),
                     None => (spec.clone(), false),
                 };
                 Some(NodeAssignment {
@@ -261,17 +272,21 @@ impl Holds {
             .filter_map(|((app_id, spec, _), shares)| {
                 let plan = rollout::plan_release(spec, inputs.rollouts.get(*app_id), shares);
                 let mut previous = None;
-                let nodes: HashSet<NodeId> = plan
+                let nodes: HashMap<NodeId, HeldOn> = plan
                     .into_iter()
                     .filter_map(|(node, release)| match release {
                         Release::Hold(spec) => {
                             previous = Some(spec);
-                            Some(node)
+                            Some((node, HeldOn::Previous))
                         }
+                        Release::FirstPlacement => Some((node, HeldOn::FirstPlacement)),
                         Release::Desired => None,
                     })
                     .collect();
-                let spec = previous?.clone();
+                if nodes.is_empty() {
+                    return None;
+                }
+                let spec = previous.cloned();
                 Some(((*app_id).clone(), HeldApp { spec, nodes }))
             })
             .collect();
@@ -327,6 +342,7 @@ mod tests {
             });
             let (spec, held) = match release {
                 Some(crate::cluster::rollout::Release::Hold(previous)) => (previous.clone(), true),
+                Some(crate::cluster::rollout::Release::FirstPlacement) => (spec.clone(), true),
                 _ => (spec.clone(), false),
             };
             apps.push(NodeAssignment {
