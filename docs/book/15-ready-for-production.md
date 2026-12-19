@@ -3171,6 +3171,16 @@ the only caller in the crate, with `#[allow(deprecated)]` on that one function. 
 annotates the item that follows it; `allow` silences one named lint there and nowhere else.
 When we move to post-quantum key exchange, that's the one line to change.
 
+rustls 0.23.49 went one step further and deprecated `ServerConfig::builder()` and
+`ClientConfig::builder()`. Both read whichever provider the process installed first, so a
+config's cryptography depended on which code happened to run earlier. The replacement,
+`builder_with_provider`, takes the provider as an argument. `src/tls_provider.rs` now has
+`server_config_builder()` and `client_config_builder()`, which hand it `ring()` and pick
+rustls' safe default protocol versions, TLS 1.2 and 1.3. That last step returns a
+`Result`, because a custom provider might support neither version, so the callers that
+build a config map the error into their own `ConfigFailed` variant. Two unit tests check
+that both builders end up on ring's cipher suites.
+
 `static` with `LazyLock` is Rust's answer to "compute this once, the first time someone
 needs it". In C you'd reach for a global and `pthread_once`; in Python, a module-level
 value. `LazyLock` runs the closure on first access, from whichever thread gets there
