@@ -9506,6 +9506,35 @@
       ]
     },
     {
+      "id": "issue-657-cold-moves",
+      "issue": 657,
+      "promise": "A cold move carries one replica with no volume from its node to another: the council's move record walks its phases, the source fences and stops the replica before the target starts it, the replica never runs on two nodes at once, it keeps its ordinal, and the move ends completed.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-657-a_cold_move_carries_a_replica_to_another_node",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_carries_a_replica_to_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The council refuses a move of an app with a managed volume (step 2), a host path, a daemon set, a rollout in flight, a replica already moving or needing recovery, a retired target, and a cancel after activation."
+      ],
+      "boundaries": [
+        "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
+        "Volumes don't move yet: that is step 2 of #657."
+      ]
+    },
+    {
       "id": "issue-700-one-bad-ingress-route",
       "issue": 700,
       "promise": "One app whose ingress route no node can install never stops the cluster catalogue: every node skips that route, logs it, and keeps publishing discovery and ingress for every other app.",

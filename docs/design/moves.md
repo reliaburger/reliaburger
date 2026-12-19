@@ -24,12 +24,16 @@ and starts it fresh on the target, carrying its managed volumes (from step 2).
 Checkpoint and live moves are Later ([#658](https://github.com/reliaburger/reliaburger/issues/658)).
 
 ```sh
-relish move <namespace>/<app> --to <node> --mode cold
+relish move <namespace>/<app> --to <node> [--replica N]
 relish move status [<move-id>]
 relish move cancel <move-id>
 ```
 
-(The commands arrive with the orchestration, later in step 1.)
+The issue sketched `--mode cold`; while cold is the only mode the CLI has no
+`--mode` flag (the record and the API carry the mode). `POST /v1/moves`
+(admin), `GET /v1/moves` and `POST /v1/moves/{id}/cancel`
+(admin) serve them. The API resolves which replica is meant (the app's only
+one, or `--replica N`) and leaves admission to the council.
 
 ## The record
 
@@ -85,6 +89,27 @@ carry out in order (fence, stop, adopt, start, report), stopping at the first
 that fails. A replica still running at an older epoch than the one granted
 (a cancel that came before the fence) is the same execution, and takes the new
 epoch rather than restarting.
+
+## On a running node
+
+The leader serves two more fields at `/v1/placements/{node}`: `epochs` (each
+replica placed on the node that a move has touched, at its epoch) and `moves`
+(the moves the node is source or target of). The placement reconciler passes
+every poll through `MoveGuard::admit` (`src/cluster/move_guard.rs`) before it
+acts: it writes and syncs the fences the moves ask for, then strips each
+replica the fence doesn't allow at its granted epoch. A stripped ordinal is
+scaled in; an app with none left on the node is retired. A fence that can't
+be written skips the poll. After the pass, the guard reads the runtime's
+inventory and posts `moves::node::reports` to the leader's `POST
+/v1/moves/report` (system principal; every report must name the node whose
+certificate sent it). The leader keeps reports in memory; nodes resend them
+every pass, so a new leader learns them within one. `bun::moves::run_move_leader`
+runs on every node and, on the leader, applies `plan::next` to each move in
+flight once a second.
+
+The target reports `Prepared` as soon as it sees the move; it pulls the image
+when it starts the replica. Pulling ahead, while the move is prepared, comes
+with the volume transfer in step 2.
 
 ## Activation is a one-way door
 

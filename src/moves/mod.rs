@@ -33,9 +33,53 @@ pub mod types;
 mod model_tests;
 
 pub use types::{
-    Admission, Applied, MoveChange, MoveId, MoveMode, MovePhase, MoveRecord, MoveRefusal, Moves,
-    Replica,
+    Admission, Applied, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode, MovePhase,
+    MoveRecord, MoveRefusal, Moves, Replica,
 };
+
+/// What the council tells `node` about moves with its placements: the
+/// ownership epoch of each replica placed there that a move has touched,
+/// and the moves in flight it takes part in.
+pub fn node_view(
+    state: &crate::council::types::DesiredState,
+    node: &crate::meat::NodeId,
+) -> (Vec<node::ReplicaGrant>, node::NodeMoves) {
+    let grants = state
+        .moves
+        .epochs
+        .iter()
+        .filter(|(replica, _)| {
+            state
+                .scheduling
+                .get(&replica.app)
+                .is_some_and(|placements| {
+                    placements.iter().any(|placement| {
+                        placement.ordinal == replica.ordinal && &placement.node_id == node
+                    })
+                })
+        })
+        .map(|(replica, epoch)| node::ReplicaGrant {
+            replica: replica.clone(),
+            epoch: *epoch,
+        })
+        .collect();
+    let mut moves = node::NodeMoves::default();
+    for record in state.moves.live() {
+        let order = || node::MoveOrder {
+            id: record.id,
+            replica: record.replica.clone(),
+            epoch: record.epoch,
+            phase: record.phase,
+        };
+        if &record.source == node {
+            moves.outgoing.push(order());
+        }
+        if &record.target == node {
+            moves.incoming.push(order());
+        }
+    }
+    (grants, moves)
+}
 
 /// Whether the app has a rollout in flight (#1776), which a move must not
 /// race: the target would start a version the source never ran, and the

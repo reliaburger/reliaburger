@@ -298,6 +298,7 @@ impl Simulation {
             .map(|(_, r)| r.clone())
             .unwrap_or_default();
         let spec = self.council.spec.to_string();
+        let placed = node_id(self.council.placed_on);
         let changes: Vec<MoveChange> = self
             .council
             .moves
@@ -308,6 +309,7 @@ impl Simulation {
                     plan::Context {
                         reports: &reports,
                         spec_fingerprint: Some(&spec),
+                        placed_on: Some(&placed),
                         now_unix_ms: self.now_unix_ms,
                     },
                 )

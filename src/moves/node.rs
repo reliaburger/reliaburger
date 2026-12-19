@@ -99,6 +99,37 @@ pub enum MoveReport {
     },
 }
 
+/// What a node posts to the leader's `POST /v1/moves/report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeReports {
+    /// The node reporting. Every report must name it.
+    pub node: String,
+    /// What it reports.
+    pub reports: Vec<MoveReport>,
+}
+
+impl MoveReport {
+    /// The move it's about.
+    pub fn id(&self) -> MoveId {
+        match self {
+            MoveReport::Prepared { id, .. }
+            | MoveReport::Fenced { id, .. }
+            | MoveReport::Started { id, .. }
+            | MoveReport::Healthy { id, .. } => *id,
+        }
+    }
+
+    /// The node that sent it.
+    pub fn node(&self) -> &NodeId {
+        match self {
+            MoveReport::Prepared { node, .. }
+            | MoveReport::Fenced { node, .. }
+            | MoveReport::Started { node, .. }
+            | MoveReport::Healthy { node, .. } => node,
+        }
+    }
+}
+
 /// One thing a node does. A node carries them out in order and stops at the
 /// first that fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +163,8 @@ pub enum NodeAction {
 }
 
 /// What a node runs: each replica, the epoch it was started at, and
-/// whether it's healthy.
+/// whether it's healthy. Only the model knows the epoch; a real node
+/// doesn't need it (see [`decide`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Running {
     /// The replica.
@@ -143,7 +175,110 @@ pub struct Running {
     pub healthy: bool,
 }
 
-/// Decide what `node` does next about moves.
+/// A replica the node has an instance of, as its runtime reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    /// The replica.
+    pub replica: Replica,
+    /// Whether it passes its health checks.
+    pub healthy: bool,
+}
+
+/// The fences the node must write before anything else: each replica a
+/// move tells it to give up, at the move's epoch, where its fence is lower.
+pub fn fences_due(moves: &NodeMoves, fence: &MoveFence) -> Vec<(Replica, u64)> {
+    let mut fence = fence.clone();
+    moves
+        .outgoing
+        .iter()
+        .filter(|order| order.phase.source_told_to_stop() && !order.phase.is_finished())
+        .filter(|order| fence.retire(&order.replica, order.epoch))
+        .map(|order| (order.replica.clone(), order.epoch))
+        .collect()
+}
+
+/// The epoch the council grants `replica` here at: from `grants`, or 0
+/// for a replica no move has touched.
+pub fn granted_epoch(grants: &[ReplicaGrant], replica: &Replica) -> u64 {
+    grants
+        .iter()
+        .find(|grant| &grant.replica == replica)
+        .map_or(0, |grant| grant.epoch)
+}
+
+/// Whether the node may run `replica`, placed here at its granted epoch.
+/// A replica it isn't allowed stops, and its ordinal is left out of what
+/// the node deploys.
+pub fn may_run(grants: &[ReplicaGrant], fence: &MoveFence, replica: &Replica) -> bool {
+    fence.allows(replica, granted_epoch(grants, replica))
+}
+
+/// What the node tells the leader, given what it runs once it has acted.
+/// `placed` says whether the council places the replica on this node.
+pub fn reports(
+    node: &NodeId,
+    grants: &[ReplicaGrant],
+    moves: &NodeMoves,
+    fence: &MoveFence,
+    observed: &[Observed],
+    placed: impl Fn(&Replica) -> bool,
+    ready_for: impl Fn(&Replica) -> bool,
+) -> Vec<MoveReport> {
+    let mut reports = Vec::new();
+    let seen = |replica: &Replica| observed.iter().find(|run| &run.replica == replica);
+    for order in &moves.outgoing {
+        if order.phase.source_told_to_stop()
+            && !order.phase.is_finished()
+            && fence.retired_at(&order.replica) >= Some(order.epoch)
+            && seen(&order.replica).is_none()
+        {
+            reports.push(MoveReport::Fenced {
+                id: order.id,
+                epoch: order.epoch,
+                node: node.clone(),
+            });
+        }
+    }
+    for order in &moves.incoming {
+        let target_epoch = order.epoch + 1;
+        // The node runs the replica at the move's own epoch: activation
+        // placed it here at that epoch, and the fence lets it run.
+        let runs_it = || {
+            placed(&order.replica)
+                && granted_epoch(grants, &order.replica) >= target_epoch
+                && may_run(grants, fence, &order.replica)
+                && seen(&order.replica).is_some()
+        };
+        let report = match order.phase {
+            MovePhase::Requested if ready_for(&order.replica) => MoveReport::Prepared {
+                id: order.id,
+                node: node.clone(),
+            },
+            MovePhase::ActivationAuthorised | MovePhase::Active if runs_it() => {
+                MoveReport::Started {
+                    id: order.id,
+                    epoch: target_epoch,
+                    node: node.clone(),
+                }
+            }
+            MovePhase::SourceIndependent
+                if runs_it() && seen(&order.replica).is_some_and(|run| run.healthy) =>
+            {
+                MoveReport::Healthy {
+                    id: order.id,
+                    node: node.clone(),
+                }
+            }
+            _ => continue,
+        };
+        reports.push(report);
+    }
+    reports
+}
+
+/// Decide what `node` does next about moves: the composition a real node
+/// carries out across its reconciler, as one list of actions, which the
+/// model in `model_tests` runs.
 ///
 /// `grants` are the replicas the council places on the node, `moves` the
 /// moves it takes part in, `fence` its fence and `running` what it runs.
@@ -159,101 +294,60 @@ pub fn decide(
 ) -> Vec<NodeAction> {
     let mut actions = Vec::new();
     let mut fence = fence.clone();
-    let is_running = |replica: &Replica| running.iter().any(|run| &run.replica == replica);
 
-    // A source told to stop: fence, stop, then report.
-    for order in &moves.outgoing {
-        if !order.phase.source_told_to_stop() || order.phase.is_finished() {
-            continue;
-        }
-        if fence.retire(&order.replica, order.epoch) {
-            actions.push(NodeAction::Fence {
-                replica: order.replica.clone(),
-                epoch: order.epoch,
-            });
-        }
+    // 1. Fence what the node gives up, durably, before anything else.
+    for (replica, epoch) in fences_due(moves, &fence) {
+        fence.retire(&replica, epoch);
+        actions.push(NodeAction::Fence { replica, epoch });
     }
 
-    // Nothing runs at an epoch its fence covers, whoever placed it. A
-    // replica that runs at an older epoch than the one granted here is the
-    // same execution, still this node's: it takes the new epoch.
+    // 2. Stop what the node may no longer run. A replica runs here only
+    //    if the council places it here at an epoch the fence allows; one
+    //    the node gave up and that isn't placed here stops too.
+    let placed = |replica: &Replica| grants.iter().any(|grant| &grant.replica == replica);
+    let mut after: Vec<Observed> = Vec::new();
     for run in running {
-        if !fence.allows(&run.replica, run.epoch) {
+        let allowed = if placed(&run.replica) {
+            may_run(grants, &fence, &run.replica)
+        } else {
+            fence.retired_at(&run.replica).is_none()
+        };
+        if !allowed {
             actions.push(NodeAction::Stop(run.replica.clone()));
             continue;
         }
-        let granted = grants.iter().find(|grant| grant.replica == run.replica);
-        if let Some(grant) = granted
-            .filter(|grant| grant.epoch > run.epoch && fence.allows(&grant.replica, grant.epoch))
-        {
+        // The same execution, still this node's, now at the epoch granted.
+        let epoch = granted_epoch(grants, &run.replica);
+        if placed(&run.replica) && epoch > run.epoch {
             actions.push(NodeAction::Adopt {
-                replica: grant.replica.clone(),
-                epoch: grant.epoch,
+                replica: run.replica.clone(),
+                epoch,
             });
         }
+        after.push(Observed {
+            replica: run.replica.clone(),
+            healthy: run.healthy,
+        });
     }
 
-    for order in &moves.outgoing {
-        if order.phase.source_told_to_stop()
-            && !order.phase.is_finished()
-            && fence.retired_at(&order.replica) >= Some(order.epoch)
-        {
-            actions.push(NodeAction::Report(MoveReport::Fenced {
-                id: order.id,
-                epoch: order.epoch,
-                node: node.clone(),
-            }));
-        }
-    }
-
-    // Start what the council grants here at an epoch the fence allows.
+    // 3. Start what the council places here at an epoch the fence allows.
     for grant in grants {
-        if fence.allows(&grant.replica, grant.epoch) && !is_running(&grant.replica) {
+        let runs = running.iter().any(|run| run.replica == grant.replica);
+        if !runs && fence.allows(&grant.replica, grant.epoch) {
             actions.push(NodeAction::Start {
                 replica: grant.replica.clone(),
                 epoch: grant.epoch,
             });
+            // Tried, so possibly running, whatever the start answers.
+            after.push(Observed {
+                replica: grant.replica.clone(),
+                healthy: false,
+            });
         }
     }
 
-    for order in &moves.incoming {
-        let report = match order.phase {
-            MovePhase::Requested if ready_for(&order.replica) => MoveReport::Prepared {
-                id: order.id,
-                node: node.clone(),
-            },
-            MovePhase::ActivationAuthorised | MovePhase::Active => {
-                let target_epoch = order.epoch + 1;
-                let started = running
-                    .iter()
-                    .any(|run| run.replica == order.replica && run.epoch >= target_epoch)
-                    || actions.iter().any(|action| {
-                        matches!(action, NodeAction::Start { replica, epoch }
-                            if *replica == order.replica && *epoch >= target_epoch)
-                    });
-                if !started {
-                    continue;
-                }
-                MoveReport::Started {
-                    id: order.id,
-                    epoch: target_epoch,
-                    node: node.clone(),
-                }
-            }
-            MovePhase::SourceIndependent => {
-                let healthy = running.iter().any(|run| {
-                    run.replica == order.replica && run.epoch > order.epoch && run.healthy
-                });
-                if !healthy {
-                    continue;
-                }
-                MoveReport::Healthy {
-                    id: order.id,
-                    node: node.clone(),
-                }
-            }
-            _ => continue,
-        };
+    // 4. Report.
+    for report in reports(node, grants, moves, &fence, &after, placed, ready_for) {
         actions.push(NodeAction::Report(report));
     }
     actions
@@ -451,5 +545,147 @@ mod tests {
             |_| true,
         );
         assert_eq!(actions, vec![NodeAction::Stop(web())]);
+    }
+
+    #[test]
+    fn only_moves_that_told_the_source_to_stop_are_fenced_once() {
+        let mut moves = NodeMoves {
+            outgoing: vec![order(MovePhase::Requested)],
+            incoming: vec![],
+        };
+        assert!(fences_due(&moves, &MoveFence::default()).is_empty());
+        moves.outgoing[0].phase = MovePhase::Prepared;
+        assert_eq!(fences_due(&moves, &MoveFence::default()), vec![(web(), 0)]);
+        let mut fence = MoveFence::default();
+        fence.retire(&web(), 0);
+        assert!(fences_due(&moves, &fence).is_empty(), "already on disk");
+        moves.outgoing[0].phase = MovePhase::Cancelled;
+        assert!(fences_due(&moves, &MoveFence::default()).is_empty());
+    }
+
+    #[test]
+    fn a_source_reports_fenced_only_once_nothing_of_the_replica_runs() {
+        let moves = NodeMoves {
+            outgoing: vec![order(MovePhase::Prepared)],
+            incoming: vec![],
+        };
+        let mut fence = MoveFence::default();
+        fence.retire(&web(), 0);
+        let still_running = [Observed {
+            replica: web(),
+            healthy: true,
+        }];
+        let reported = reports(
+            &node("a"),
+            &[],
+            &moves,
+            &fence,
+            &still_running,
+            |_| false,
+            |_| true,
+        );
+        assert!(reported.is_empty(), "{reported:?}");
+        let reported = reports(&node("a"), &[], &moves, &fence, &[], |_| false, |_| true);
+        assert_eq!(
+            reported,
+            vec![MoveReport::Fenced {
+                id: MoveId(1),
+                epoch: 0,
+                node: node("a")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_target_reports_started_only_at_the_moves_own_epoch() {
+        let moves = NodeMoves {
+            outgoing: vec![],
+            incoming: vec![order(MovePhase::ActivationAuthorised)],
+        };
+        let runs = [Observed {
+            replica: web(),
+            healthy: false,
+        }];
+        // Placed here, but at the old epoch: an assignment from before
+        // activation. Not the move's start.
+        let stale = reports(
+            &node("b"),
+            &[],
+            &moves,
+            &MoveFence::default(),
+            &runs,
+            |_| true,
+            |_| true,
+        );
+        assert!(stale.is_empty(), "{stale:?}");
+        let started = reports(
+            &node("b"),
+            &[grant(1)],
+            &moves,
+            &MoveFence::default(),
+            &runs,
+            |_| true,
+            |_| true,
+        );
+        assert_eq!(
+            started,
+            vec![MoveReport::Started {
+                id: MoveId(1),
+                epoch: 1,
+                node: node("b")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_target_reports_healthy_once_the_replica_passes_its_checks() {
+        let moves = NodeMoves {
+            outgoing: vec![],
+            incoming: vec![order(MovePhase::SourceIndependent)],
+        };
+        let unhealthy = [Observed {
+            replica: web(),
+            healthy: false,
+        }];
+        assert!(
+            reports(
+                &node("b"),
+                &[grant(1)],
+                &moves,
+                &MoveFence::default(),
+                &unhealthy,
+                |_| true,
+                |_| true
+            )
+            .is_empty()
+        );
+        let healthy = [Observed {
+            replica: web(),
+            healthy: true,
+        }];
+        assert_eq!(
+            reports(
+                &node("b"),
+                &[grant(1)],
+                &moves,
+                &MoveFence::default(),
+                &healthy,
+                |_| true,
+                |_| true
+            ),
+            vec![MoveReport::Healthy {
+                id: MoveId(1),
+                node: node("b")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_replica_moved_back_runs_again_only_above_its_old_fence() {
+        // a -> b at epoch 0 (a fenced 0), then b -> a: a holds epoch 2.
+        let mut fence = MoveFence::default();
+        fence.retire(&web(), 0);
+        assert!(!may_run(&[], &fence, &web()), "never moved back: epoch 0");
+        assert!(may_run(&[grant(2)], &fence, &web()));
     }
 }

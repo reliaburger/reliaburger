@@ -2173,6 +2173,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     reliaburger::meat::NodeId(node_name.clone()),
                     shutdown.clone(),
                 ));
+                // Cold moves (#657): every node runs the leader's loop.
+                tokio::spawn(reliaburger::bun::moves::run_move_leader(
+                    Arc::clone(council),
+                    shutdown.clone(),
+                ));
             }
             address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
                 cluster_http.clone().with_bearer(service_token.clone()),

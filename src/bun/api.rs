@@ -63,6 +63,7 @@ mod join;
 pub(crate) mod leases;
 mod logs;
 mod metrics;
+mod moves;
 mod node_info;
 mod nodes;
 mod os;
@@ -140,6 +141,7 @@ use metrics::{
     metrics_query_handler, metrics_rollup_handler, metrics_rollup_reporters_handler,
     metrics_summary_handler,
 };
+use moves::{move_cancel_handler, move_report_handler, move_request_handler, moves_handler};
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
     desired_apps_handler, diagnostics_handler, gather_desired_apps, health_handler, path_handler,
@@ -985,6 +987,9 @@ pub fn router_with_upgrade(
         .route("/v1/addresses/release", post(address_release_handler))
         .route("/v1/addresses/move", post(address_move_handler))
         .route("/v1/addresses/{name}/delete", post(address_delete_handler))
+        .route("/v1/moves", get(moves_handler).post(move_request_handler))
+        .route("/v1/moves/report", post(move_report_handler))
+        .route("/v1/moves/{id}/cancel", post(move_cancel_handler))
         .route("/v1/acme", get(acme_status_handler))
         .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))

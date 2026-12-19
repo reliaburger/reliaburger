@@ -267,6 +267,67 @@ for the allocation; in Python you'd write a generator and trust nobody
 mutates the list underneath it. Here the borrow checker enforces that
 nobody does.
 
+## Wiring it into a running node
+
+The pure functions are the easy half. A real Bun doesn't run `decide`; it
+runs a placement reconciler (chapter 2) that polls the leader for its
+assignment and deploys whatever it's handed. So the move had to fit into
+that loop rather than beside it.
+
+Two fields joined the assignment the leader serves at
+`/v1/placements/{node}`: `epochs`, the ownership epoch of each replica placed
+on the node that a move has touched, and `moves`, the moves the node takes
+part in, as source or target. Every poll then passes through one small type
+before the reconciler touches it, `MoveGuard` in
+`src/cluster/move_guard.rs`:
+
+```rust
+pub async fn admit(&mut self, assignments: &mut NodeAssignments) -> std::io::Result<()>
+```
+
+It writes the fences the moves ask for, and syncs them, and only then strips
+from the assignment every replica the fence no longer allows. After that the
+reconciler does what it always did. A replica missing from its app's ordinal
+list is scaled in, and an app left with no ordinals on the node drops out of
+the assignment and is retired, with the confirmed stop that path already had.
+If the fence can't be written, `admit` returns the error and the reconciler
+skips the whole poll: a node that couldn't fence must not act on a move.
+
+Notice the `&mut NodeAssignments`. In Go you'd pass a pointer and hope nobody
+else holds one; in Rust a `&mut` borrow is *exclusive*, so while `admit`
+runs, the compiler guarantees nothing else can read the assignment half
+edited. The `async` and the `.await` inside it are there because the fence
+write is blocking file I/O, which runs on `tokio::task::spawn_blocking` so
+the reconciler's runtime thread isn't stalled by a slow disk.
+
+At the end of each pass the guard asks the runtime what it runs
+(`AgentCommand::Status`) and turns that into reports with
+`moves::node::reports`, the same function the model's `decide` calls. They
+go to the leader's `POST /v1/moves/report`, which checks that every report
+names the node whose certificate sent it, and keeps them in memory. The
+leader's loop, `bun::moves::run_move_leader`, runs on every node and acts
+only on the leader, once a second: for each move in flight it calls
+`plan::next` and writes the change it returns.
+
+One thing we changed in `decide` on the way. The first version stopped a
+replica when the fence covered the *epoch it was started at*. A real node
+doesn't know that epoch: the runtime knows an instance is running, not which
+council decision started it. So the rule became the one the reconciler can
+actually apply: a replica runs only if the council places it here at an
+epoch the fence allows. The model checks that rule now, and its assignments
+carry a revision so a node never steps back to an older one, which is what
+the real poll's request-then-response order gives us almost always. The
+exception is a deposed leader's late answer, which could make a node stop a
+replica it rightly owns and start it again on the next poll: a hiccup, not a
+second copy, since the other node's fence still holds. We re-ran the
+property test against the new rule before wiring anything.
+
+The operator's side is three commands, `relish move NAMESPACE/APP --to NODE`,
+`relish move status [ID]` and `relish move cancel ID`, over `POST
+/v1/moves`, `GET /v1/moves` and `POST /v1/moves/{id}/cancel`. The API's only
+job is to work out which replica the operator means (the app's only one, or
+the one `--replica` names); admission stays in the council.
+
 ## What the council refuses
 
 A move is admitted in the state machine, against desired state, so every

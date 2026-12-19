@@ -309,6 +309,13 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
     route(Post, "/v1/addresses/renew", System),
     route(Post, "/v1/addresses/release", System),
+    // Cold moves (#657): anyone may see them; asking for or cancelling one
+    // moves a workload between nodes, an operator's call. Reports are a
+    // node's own, under its service identity.
+    route(Get, "/v1/moves", AnyToken),
+    gated(Post, "/v1/moves", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
+    route(Post, "/v1/moves/report", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -848,6 +855,7 @@ mod tests {
         include_str!("api/faults.rs"),
         include_str!("api/acme.rs"),
         include_str!("api/addresses.rs"),
+        include_str!("api/moves.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
         include_str!("api/internal.rs"),

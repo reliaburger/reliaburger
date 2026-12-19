@@ -1259,6 +1259,23 @@ enum Command {
         #[command(subcommand)]
         action: PolicyAction,
     },
+    /// Move one replica of an app, and its volumes, to another node (admin
+    /// only): it stops on its node and starts fresh on the target, keeping
+    /// its name, service and DNS. `move status` follows moves, `move cancel`
+    /// stops one before it activates.
+    #[command(args_conflicts_with_subcommands = true)]
+    Move {
+        #[command(subcommand)]
+        action: Option<MoveAction>,
+        /// The app, as NAMESPACE/APP (or APP in `default`).
+        target: Option<String>,
+        /// The node to move the replica to.
+        #[arg(long)]
+        to: Option<String>,
+        /// Which replica, by ordinal; may be left out when the app has one.
+        #[arg(long)]
+        replica: Option<u32>,
+    },
     /// The cluster's failover addresses: who holds each, and moving or
     /// removing one.
     Addresses {
@@ -2192,6 +2209,23 @@ enum GitopsAction {
     /// Turn GitOps off for the whole cluster (admin only; audited). What
     /// GitOps wrote stays in place.
     Disable,
+}
+
+#[derive(Subcommand)]
+enum MoveAction {
+    /// One move, or every move the cluster keeps, newest first. Leads with
+    /// the outcome: source, target, phase and what's unresolved.
+    Status {
+        /// The move's id, such as m3.
+        id: Option<String>,
+    },
+    /// Cancel a move before it activates (admin only): the replica stays
+    /// on its source. After activation the target's copy is the current
+    /// one, and the council refuses.
+    Cancel {
+        /// The move's id, such as m3.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3746,6 +3780,35 @@ async fn main() -> ExitCode {
                 LeaseAction::Break { target } => lease_cmd::lease_break(target, cli.output).await,
             }
         }
+        Command::Move {
+            action,
+            target,
+            to,
+            replica,
+        } => match (&action, target.as_deref(), to.as_deref()) {
+            (Some(MoveAction::Status { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_status(id.as_deref(), cli.output).await
+            }
+            (Some(MoveAction::Cancel { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_cancel(id, cli.output).await
+            }
+            // Only cold moves exist, so there's no --mode to pick one.
+            (None, Some(target), Some(to)) => {
+                reliaburger::relish::move_cmd::move_request(
+                    target,
+                    to,
+                    replica,
+                    reliaburger::moves::MoveMode::Cold,
+                    cli.output,
+                )
+                .await
+            }
+            (None, _, _) => Err(reliaburger::relish::RelishError::InvalidArgument {
+                argument: "TARGET".into(),
+                reason: "name the app and where it goes: relish move NAMESPACE/APP --to NODE"
+                    .into(),
+            }),
+        },
         Command::Addresses { action } => match &action {
             None => reliaburger::relish::addresses_cmd::addresses_list(cli.output).await,
             Some(AddressesAction::Move { name, to }) => {
@@ -4722,6 +4785,7 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::Acme { .. }
         | Command::Policy { .. }
         | Command::Addresses { .. }
+        | Command::Move { .. }
         | Command::Lease { .. }
         | Command::Proposal { .. }
         | Command::Undo { .. }
@@ -4911,6 +4975,7 @@ mod tests {
     /// Every top-level command that changes the cluster or local files.
     const MUTATING: &[&str] = &[
         "apply",
+        "move",
         "proposal",
         "undo",
         "exec",

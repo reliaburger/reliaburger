@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use super::node::MoveReport;
 use super::types::{MoveChange, MovePhase, MoveRecord};
+use crate::meat::NodeId;
 
 /// How long a move may wait for its source and target before activation,
 /// in milliseconds. After it, the leader cancels the move; the source keeps
@@ -27,6 +28,9 @@ pub struct Context<'a> {
     pub reports: &'a BTreeSet<MoveReport>,
     /// The app's current spec fingerprint, or `None` when the app is gone.
     pub spec_fingerprint: Option<&'a str>,
+    /// The node the council places the replica on, or `None` when a stop
+    /// or a scale-in has taken it away.
+    pub placed_on: Option<&'a NodeId>,
     /// Now, in milliseconds since the Unix epoch.
     pub now_unix_ms: u64,
 }
@@ -60,6 +64,12 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             }
             Some(_) => {}
         }
+        if context.placed_on != Some(&record.source) {
+            return Some(cancel(format!(
+                "{} is no longer placed on {}: the app was stopped or scaled in",
+                record.replica, record.source
+            )));
+        }
         if waited > PREPARE_DEADLINE_MS {
             return Some(cancel(format!(
                 "{} had not finished after {} minutes",
@@ -69,6 +79,12 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         }
     }
 
+    // After activation the replica is the target's. If a stop or a scale-in
+    // has since taken it away, the target retires it the ordinary way, and
+    // there's no start or health left for the move to wait for.
+    if record.phase.activated() && context.placed_on != Some(&record.target) {
+        return record.phase.next().map(advance);
+    }
     match record.phase {
         MovePhase::Requested => seen(MoveReport::Prepared {
             id: record.id,
@@ -150,9 +166,21 @@ mod tests {
         Context {
             reports,
             spec_fingerprint: Some("v1"),
+            placed_on: Some(&*A),
             now_unix_ms: now,
         }
     }
+
+    /// The same, once activation has placed the replica on the target.
+    fn activated(reports: &BTreeSet<MoveReport>, now: u64) -> Context<'_> {
+        Context {
+            placed_on: Some(&*B),
+            ..context(reports, now)
+        }
+    }
+
+    static A: std::sync::LazyLock<NodeId> = std::sync::LazyLock::new(|| NodeId("a".into()));
+    static B: std::sync::LazyLock<NodeId> = std::sync::LazyLock::new(|| NodeId("b".into()));
 
     fn to(change: Option<MoveChange>) -> Option<MovePhase> {
         match change? {
@@ -231,15 +259,18 @@ mod tests {
     fn a_new_spec_before_activation_cancels_the_move() {
         let none = BTreeSet::new();
         let changed = Context {
-            reports: &none,
             spec_fingerprint: Some("v2"),
-            now_unix_ms: 2_000,
+            ..context(&none, 2_000)
         };
         assert_eq!(
             to(next(&record(MovePhase::StateReady), changed)),
             Some(MovePhase::Cancelled)
         );
         // After activation a new spec is an ordinary deploy on the target.
+        let changed = Context {
+            spec_fingerprint: Some("v2"),
+            ..activated(&none, 2_000)
+        };
         assert_eq!(
             to(next(&record(MovePhase::Active), changed)),
             Some(MovePhase::SourceIndependent)
@@ -258,11 +289,40 @@ mod tests {
         assert_eq!(
             to(next(
                 &record(MovePhase::ActivationAuthorised),
-                context(&none, late)
+                activated(&none, late)
             )),
             Some(MovePhase::RecoveryRequired),
             "never cancelled: the target's copy may be running"
         );
+    }
+
+    #[test]
+    fn a_replica_stopped_before_activation_cancels_the_move() {
+        let none = BTreeSet::new();
+        let gone = Context {
+            placed_on: None,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            to(next(&record(MovePhase::StateReady), gone)),
+            Some(MovePhase::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_replica_stopped_after_activation_lets_the_move_finish() {
+        let none = BTreeSet::new();
+        let gone = Context {
+            placed_on: None,
+            ..context(&none, 2_000)
+        };
+        for (from, onto) in [
+            (MovePhase::ActivationAuthorised, MovePhase::Active),
+            (MovePhase::Active, MovePhase::SourceIndependent),
+            (MovePhase::SourceIndependent, MovePhase::Completed),
+        ] {
+            assert_eq!(to(next(&record(from), gone)), Some(onto));
+        }
     }
 
     #[test]
@@ -277,7 +337,7 @@ mod tests {
         assert_eq!(
             to(next(
                 &record(MovePhase::ActivationAuthorised),
-                context(&started, 2_000)
+                activated(&started, 2_000)
             )),
             Some(MovePhase::Active)
         );

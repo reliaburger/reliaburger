@@ -237,6 +237,31 @@ impl MoveRecord {
     }
 }
 
+/// What `relish move` sends to `POST /v1/moves`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveCommand {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The replica's ordinal; may be left out when the app has one replica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica: Option<u32>,
+    /// The node to move it to.
+    pub to: String,
+    /// What the move preserves.
+    #[serde(default)]
+    pub mode: MoveMode,
+}
+
+/// What `GET /v1/moves` answers: the moves in flight and the last ones that
+/// ended, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveListing {
+    /// The moves.
+    pub moves: Vec<MoveRecord>,
+}
+
 /// One change to the cluster's moves: a Raft entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "change")]

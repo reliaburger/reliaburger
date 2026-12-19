@@ -14819,22 +14819,24 @@ mod tests {
     fn a_move_waits_for_the_apps_rollout_to_end() {
         let mut inner = StateMachineInner::default();
         let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
-        let mut rollouts = crate::meat::deploy_types::AppRollouts::default();
-        rollouts.active = Some(crate::meat::deploy_types::ClusterRollout {
-            id: 1,
-            fingerprint: "v2".into(),
-            image: None,
-            kind: crate::meat::deploy_types::RolloutKind::Deploy,
-            budget: crate::meat::deploy_types::RolloutBudget {
-                max_surge: 1,
-                max_unavailable: 0,
-            },
-            started_at_unix_ms: 1,
-            steps: Vec::new(),
-            steps_dropped: 0,
-            outcome: None,
-            finished_at_unix_ms: None,
-        });
+        let rollouts = crate::meat::deploy_types::AppRollouts {
+            active: Some(crate::meat::deploy_types::ClusterRollout {
+                id: 1,
+                fingerprint: "v2".into(),
+                image: None,
+                kind: crate::meat::deploy_types::RolloutKind::Deploy,
+                budget: crate::meat::deploy_types::RolloutBudget {
+                    max_surge: 1,
+                    max_unavailable: 0,
+                },
+                started_at_unix_ms: 1,
+                steps: Vec::new(),
+                steps_dropped: 0,
+                outcome: None,
+                finished_at_unix_ms: None,
+            }),
+            ..Default::default()
+        };
         inner.state.rollouts.insert(app_id.clone(), rollouts);
         let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
         assert!(reason.contains("rolling out"), "{reason}");

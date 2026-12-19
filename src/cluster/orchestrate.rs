@@ -266,6 +266,17 @@ pub struct NodeAssignments {
     /// Cluster-wide ingress routes, independent of local placements.
     #[serde(default)]
     pub ingress: Vec<IngressAssignment>,
+    /// The ownership epoch of each replica placed here that a move has
+    /// touched (#657). A replica missing from it is at epoch 0. The node
+    /// runs a replica only at an epoch above its move fence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epochs: Vec<crate::moves::node::ReplicaGrant>,
+    /// The moves this node takes part in, as source or target (#657).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::moves::node::NodeMoves::is_empty"
+    )]
+    pub moves: crate::moves::node::NodeMoves,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -3563,6 +3574,25 @@ fn spawn_placement_reconciler_with_io_timeout(
                 _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
             }
         };
+        // The node's move fence (#657), read before the first pass acts:
+        // a replica the node gave up must never start again on a poll.
+        let mut move_guard = loop {
+            let dir = state_dir.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::cluster::move_guard::MoveGuard::load(dir.as_deref())
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+            match loaded {
+                Ok(guard) => break guard,
+                Err(error) => crate::diag!("orchestrator: cannot load the move fence: {error}"),
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
+            }
+        };
         let mut checkpoint_verified = false;
         let mut receipt_cursor = 0usize;
         // Placements already reported as waiting for their allocation, so
@@ -3612,7 +3642,7 @@ fn spawn_placement_reconciler_with_io_timeout(
 
             let Some(ConsumerPoll {
                 leader_url,
-                assignments,
+                mut assignments,
                 requires_allocations,
             }) = poll_consumer(
                 &node_name,
@@ -3630,6 +3660,15 @@ fn spawn_placement_reconciler_with_io_timeout(
             else {
                 continue;
             };
+
+            // Fence what a move asks this node to give up, durably, before
+            // acting on anything, and leave out what the fence covers (#657).
+            if let Err(error) = move_guard.admit(&mut assignments).await {
+                crate::diag!(
+                    "orchestrator: cannot write the move fence; not acting on this poll: {error}"
+                );
+                continue;
+            }
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -3771,13 +3810,16 @@ fn spawn_placement_reconciler_with_io_timeout(
                         _ = tick.tick() => {
                             // The producer can need our own withdrawal receipt before
                             // it can emit the terminal deployment event.
-                            let Some(ConsumerPoll { leader_url: fresh_url, assignments: fresh, .. }) = poll_consumer(
+                            let Some(ConsumerPoll { leader_url: fresh_url, assignments: mut fresh, .. }) = poll_consumer(
                                 &node_name, &metrics_rx, &directory_rx, raft_to_api_offset,
                                 &service_token, &cmd_tx, &shutdown, &cluster_http,
                                 &mut receipt_cursor, io_timeout,
                             ).await else {
                                 continue;
                             };
+                            if move_guard.admit(&mut fresh).await.is_err() {
+                                continue;
+                            }
                             withdrawn.extend(seen.difference(&assigned_keys(&fresh)).cloned());
                             // A retirement must not wait out a deploy of some other app.
                             let retired = retirer
@@ -3876,8 +3918,69 @@ fn spawn_placement_reconciler_with_io_timeout(
             backoff.retain(|key| seen.contains(key));
             awaiting.retain(|key| seen.contains(key));
             publish_converged(&cmd_tx, &applied);
+            report_moves(
+                &move_guard,
+                &node_name,
+                &assignments,
+                &cmd_tx,
+                &cluster_http,
+                &service_token,
+                &leader_url,
+                io_timeout,
+            )
+            .await;
         }
     })
+}
+
+/// Tell the leader what this node has done about its moves (#657), from
+/// what its runtime runs once the pass has acted. A lost report is sent
+/// again on the next pass.
+#[allow(clippy::too_many_arguments)]
+async fn report_moves(
+    guard: &crate::cluster::move_guard::MoveGuard,
+    node_name: &str,
+    assignments: &NodeAssignments,
+    cmd_tx: &mpsc::Sender<AgentCommand>,
+    cluster_http: &crate::cluster::ClusterHttp,
+    service_token: &Option<String>,
+    leader_url: &str,
+    io_timeout: Duration,
+) {
+    if assignments.moves.is_empty() {
+        return;
+    }
+    let inventory = async {
+        let (response, received) = tokio::sync::oneshot::channel();
+        cmd_tx.send(AgentCommand::Status { response }).await.ok()?;
+        received.await.ok()
+    };
+    let Ok(Some(statuses)) = tokio::time::timeout(io_timeout, inventory).await else {
+        return;
+    };
+    let reports = guard.reports(node_name, assignments, &statuses);
+    if reports.is_empty() {
+        return;
+    }
+    let body = crate::moves::node::NodeReports {
+        node: node_name.to_string(),
+        reports,
+    };
+    let mut request = cluster_http
+        .client()
+        .post(format!("{leader_url}/v1/moves/report"))
+        .json(&body);
+    if let Some(token) = service_token {
+        request = request.bearer_auth(token);
+    }
+    match tokio::time::timeout(io_timeout, request.send()).await {
+        Ok(Ok(response)) if response.status().is_success() => {}
+        Ok(Ok(response)) => crate::diag!(
+            "orchestrator: the leader refused this node's move reports: {}",
+            response.status()
+        ),
+        _ => crate::diag!("orchestrator: could not send this node's move reports to the leader"),
+    }
 }
 
 /// Whether a held assignment (#692) may deploy here: when this node runs

@@ -501,6 +501,42 @@ cluster. Don't write a new `state-format.json` by hand; the stamp is the only
 thing standing between the new binary and data it can't read. The policy is
 in [docs/releasing.md](https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100).
 
+## Moving a replica to another node
+
+`relish move` takes one replica of an app off its node and starts it on
+another, cold: it stops on the source, then starts fresh on the target. It
+keeps its ordinal, so its instance name (`web-0`), its service name and its
+DNS don't change; its processes, PIDs and cgroups are new. Moving takes an
+admin token.
+
+```sh
+relish move default/web --to node-3
+relish move status
+relish move status m4
+relish move cancel m4
+```
+
+An app with more than one replica needs `--replica N` to say which. The
+command prints the move as the council recorded it, and `relish move status`
+follows it through its phases, leading with the outcome: where it goes from
+and to, the phase, and what it's waiting for.
+
+A move never lets two copies run at once. The source writes a fence to its
+own disk before it stops the replica and reports only once it has, and the
+target starts the replica only after the council has committed the move's
+*activation*. From activation on, the target's copy is the current one:
+`relish move cancel` works only before it, and then the replica stays where
+it was. A move that waits more than ten minutes for its source and target is
+cancelled the same way. One whose target doesn't confirm a start within ten
+minutes of activation is marked `recovery-required` instead: the replica is
+the target's now, and nothing else starts it until someone looks.
+
+The council refuses a move, and says why, for an app with a managed volume
+(carrying volumes comes in a later 0.4.1 step), one that reads a host path,
+a daemon set, an app whose rollout is in flight, a replica already moving,
+and a target that's retired. An app may have as many replicas moving at once
+as its `[deploy] max_unavailable` allows, and at least one.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,

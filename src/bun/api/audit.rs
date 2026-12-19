@@ -160,6 +160,8 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/cluster/elect", "council.elect", Operation),
     audited(Post, "/v1/cluster/export", "cluster.exported", Operation),
     audited(Post, "/v1/acme/settings", "acme.configured", Operation),
+    audited(Post, "/v1/moves", "move.requested", Operation),
+    audited(Post, "/v1/moves/{id}/cancel", "move.cancelled", Operation),
     audited(
         Post,
         "/v1/addresses/move",
@@ -319,6 +321,11 @@ pub(crate) const UNAUDITED_ROUTES: &[(RouteMethod, &str, &str)] = &[
         Post,
         "/v1/discovery/withdrawn",
         "node-to-node service discovery",
+    ),
+    (
+        Post,
+        "/v1/moves/report",
+        "node-to-node move reports, once a reconciler pass",
     ),
     (
         Post,

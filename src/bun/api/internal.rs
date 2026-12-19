@@ -672,6 +672,7 @@ pub(super) async fn placements_handler(
                     })
                     .collect(),
                 ingress: crate::cluster::orchestrate::cluster_ingress(desired),
+                moves: crate::moves::node_view(desired, &node),
             })
         })
         .await;
@@ -695,6 +696,8 @@ pub(super) async fn placements_handler(
         endpoint_catalog: (*snapshot.endpoint_catalog).clone(),
         endpoint_withdrawals: snapshot.endpoint_withdrawals,
         ingress: snapshot.ingress,
+        epochs: snapshot.moves.0,
+        moves: snapshot.moves.1,
     })
     .into_response()
 }
@@ -707,6 +710,11 @@ struct PlacementSnapshot {
     endpoint_catalog: crate::council::types::Shared<crate::onion::catalog::EndpointCatalog>,
     endpoint_withdrawals: Vec<crate::onion::withdrawal::EndpointWithdrawalInstruction>,
     ingress: Vec<crate::cluster::orchestrate::IngressAssignment>,
+    /// Each moved replica's epoch here, and the moves the node is in (#657).
+    moves: (
+        Vec<crate::moves::node::ReplicaGrant>,
+        crate::moves::node::NodeMoves,
+    ),
 }
 
 /// The confirmed-cleanup instructions for `node`: placements of cleaning
