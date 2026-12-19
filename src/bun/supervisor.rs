@@ -83,8 +83,8 @@ pub struct WorkloadInstance {
     /// The instance has been ready (`Running`) at least once. A restart
     /// keeps it. A deploy replaces replicas that never were in place,
     /// instead of rolling over them: they have nothing to keep serving
-    /// (#2951). An adopted instance counts as ready: it was running when
-    /// its node restarted.
+    /// (#2951). An adopted instance with a health check earns it again
+    /// with a probe after the restart; one without counts as ready.
     pub became_ready: bool,
 }
 
@@ -1126,11 +1126,14 @@ impl<G: Grill> WorkloadSupervisor<G> {
         );
         if let Some(new_state) = transition {
             instance.state = instance.state.transition_to(new_state)?;
-            instance.became_ready |= new_state == ContainerState::Running;
             if new_state == ContainerState::Unhealthy {
                 instance.health_counters.record_withdrawal(now);
             }
         }
+        // Ready is `Running` after a passing probe. An adopted instance is
+        // `Running` before its first probe here, so the state alone doesn't
+        // earn it (#2951).
+        instance.became_ready |= instance.state == ContainerState::Running && status.is_healthy();
         instance.health_counters.advance_clocks(instance.state, now);
 
         if let Some(new_state) = transition {

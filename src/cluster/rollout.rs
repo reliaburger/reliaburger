@@ -107,9 +107,17 @@ pub struct RolloutGate<'a> {
 /// (#1776): applying the old spec again mid-rollout is a rollback, and it
 /// spends the same budget as the rollout it replaces. Its held nodes hold
 /// on `desired` itself, which a held node only starts as a first placement.
-pub fn rollout_gate<'a>(
+///
+/// An app that never released a version is gated the same way only while
+/// some node reports a healthy share of another version (#2951): those
+/// replicas serve, so the budget bounds how many go at once. A first
+/// deploy (every share empty) and a fix over shares that never became
+/// healthy have nothing serving to protect, and stay ungated. `shares` are
+/// the nodes' shares, as their reports say.
+pub fn rollout_gate<'a, 's>(
     desired: &'a AppSpec,
     rollouts: Option<&'a AppRollouts>,
+    shares: impl IntoIterator<Item = &'s NodeShare>,
 ) -> Option<RolloutGate<'a>> {
     let fingerprint = rollout_fingerprint(desired);
     let failed = rollouts
@@ -132,16 +140,16 @@ pub fn rollout_gate<'a>(
     let previous = match previous {
         Some(previous) => previous,
         None if failed || in_flight => desired,
-        // An app that never released a version (its first never ran healthy
-        // everywhere) gets its next spec on every node at once, outside the
-        // budget (decided for #2951). A node whose replicas never became
-        // healthy replaces them in place, which takes nothing down that
-        // isn't down already, so the budget has nothing to bound there. A
-        // node whose replicas did become healthy rolls them with the app's
-        // own `[deploy]` table, so the app keeps serving on it, but the
-        // nodes roll together. Gating this path with `previous = desired`
-        // would make every first deploy a rollout of its own. Drains (#656)
-        // go through this path too.
+        // Never released, but some node serves another version: a stop-first
+        // app with one replica per node would otherwise stop them all at
+        // once. Its held nodes hold on `desired`, so they keep what they run
+        // until the leader grants them a step.
+        None if serves_another_version(&fingerprint, shares) => desired,
+        // Nothing serves that the next spec would replace: a first deploy,
+        // or a fix over replicas that never became healthy, which each node
+        // replaces in place (#2951). Gating it would make every first
+        // deploy a rollout of its own. Drains (#656) go through this path
+        // too.
         None => return None,
     };
     Some(RolloutGate {
@@ -149,6 +157,26 @@ pub fn rollout_gate<'a>(
         failed,
         previous,
     })
+}
+
+/// Whether some node reports a healthy share of a version other than
+/// `fingerprint`.
+fn serves_another_version<'s>(
+    fingerprint: &str,
+    shares: impl IntoIterator<Item = &'s NodeShare>,
+) -> bool {
+    shares.into_iter().any(|share| {
+        matches!(share, NodeShare::Converged { fingerprint: running, healthy: true }
+            if running != fingerprint)
+    })
+}
+
+/// Whether [`rollout_gate`] could gate `desired` for some reports: the
+/// leader reads the app's reports only then. In steady state, a released
+/// version and nothing in flight, it can't.
+pub fn may_gate(desired: &AppSpec, rollouts: Option<&AppRollouts>) -> bool {
+    let never_released = rollouts.and_then(AppRollouts::last_released).is_none();
+    never_released || rollout_gate(desired, rollouts, []).is_some()
 }
 
 /// Decide, for every node an app is placed on, whether it gets the app's
@@ -175,7 +203,7 @@ pub fn plan_release<'a>(
         fingerprint,
         failed,
         previous,
-    }) = rollout_gate(desired, rollouts)
+    }) = rollout_gate(desired, rollouts, shares.values())
     else {
         return shares
             .keys()
@@ -315,7 +343,7 @@ pub fn plan_advance(
     nodes: &BTreeMap<NodeId, NodeProgress>,
     now_unix_ms: u64,
 ) -> Option<RolloutAdvance> {
-    let gate = rollout_gate(desired, rollouts)?;
+    let gate = rollout_gate(desired, rollouts, nodes.values().map(|node| &node.share))?;
     let fingerprint = gate.fingerprint;
     let empty = AppRollouts::default();
     let record = rollouts.unwrap_or(&empty);
@@ -619,7 +647,9 @@ pub fn rollout_advances(
         .filter_map(|(app_id, spec)| {
             let rollouts = desired.rollouts.get(app_id);
             // Steady state reads no reports.
-            rollout_gate(spec, rollouts)?;
+            if !may_gate(spec, rollouts) {
+                return None;
+            }
             let nodes = app_progress(desired, reports, app_id, now);
             plan_advance(app_id, spec, rollouts, &nodes, now_unix_ms)
         })
@@ -1280,6 +1310,102 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_step_over_never_healthy_replicas_stops_the_rollout() {
+        // #2951 review: node-1's v1 replica never became healthy, so its
+        // step replaces it in place. v2 fails there too, and the node
+        // reports the rollout failure, so the leader marks v2: no more steps,
+        // and the nodes that serve v1 keep it.
+        let v1 = budgeted("web:v1", 1, 0);
+        let v2 = budgeted("web:v2", 1, 0);
+        let mut rollouts = AppRollouts::default();
+        rollouts.release(&v1);
+        let nodes = progress(&[
+            ("node-1", on_spec(&v1, false)),
+            ("node-2", on_spec(&v1, true)),
+            ("node-3", on_spec(&v1, true)),
+        ]);
+        let advance = tick(&v2, &mut rollouts, &nodes, 1).unwrap();
+        let granted: Vec<&str> = advance.grant.iter().map(|s| s.node.as_str()).collect();
+        assert_eq!(granted, ["node-1"]);
+        rollouts.failed = Some(RolloutFailure {
+            fingerprint: rollout_fingerprint(&v2),
+            node: "node-1".into(),
+            reason: "replacing web in place failed".into(),
+            at_unix_ms: 2,
+        });
+        let after = progress(&[
+            ("node-1", NodeShare::Empty),
+            ("node-2", on_spec(&v1, true)),
+            ("node-3", on_spec(&v1, true)),
+        ]);
+        let next = plan_advance(&app(), &v2, Some(&rollouts), &after, 3);
+        assert!(
+            next.as_ref().is_none_or(|advance| advance.grant.is_empty()),
+            "{next:?}"
+        );
+        let plan = plan_release(
+            &v2,
+            Some(&rollouts),
+            &shares(&[
+                ("node-2", on_spec(&v1, true)),
+                ("node-3", on_spec(&v1, true)),
+            ]),
+        );
+        assert_eq!(desired_nodes(&plan), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_never_released_app_is_gated_while_a_node_serves_another_version() {
+        // #2951 review: v1 ran healthy on node-1 and node-2 but never on
+        // node-3, so it was never released. Handing v2 to every node at
+        // once would stop a stop-first app's serving replicas together, so
+        // the nodes that run v1 hold on v2 (they keep v1) until the leader
+        // grants them a step, within the budget.
+        let v1 = budgeted("web:v1", 1, 0);
+        let v2 = budgeted("web:v2", 1, 0);
+        let entries = [
+            ("node-1", on_spec(&v1, true)),
+            ("node-2", on_spec(&v1, true)),
+            ("node-3", on_spec(&v1, false)),
+        ];
+        let plan = plan_release(&v2, None, &shares(&entries));
+        assert_eq!(desired_nodes(&plan), Vec::<String>::new());
+        assert!(may_gate(&v2, None));
+        let mut rollouts = AppRollouts::default();
+        tick(&v2, &mut rollouts, &progress(&entries), 1);
+        let active = rollouts.active.as_ref().expect("a rollout started");
+        let in_flight: Vec<&str> = active.in_flight().map(|s| s.node.as_str()).collect();
+        assert_eq!(in_flight, ["node-1"]);
+    }
+
+    #[test]
+    fn a_first_deploy_and_a_fix_over_never_healthy_shares_stay_ungated() {
+        // #2951: nothing serves that the new spec would replace, so every
+        // node gets it at once, and no rollout starts.
+        let v1 = budgeted("web:v1", 1, 0);
+        let v2 = budgeted("web:v2", 1, 0);
+        let first = [("node-1", NodeShare::Empty), ("node-2", NodeShare::Empty)];
+        let fix = [
+            ("node-1", on_spec(&v1, false)),
+            ("node-2", NodeShare::Unsettled),
+            ("node-3", NodeShare::Empty),
+        ];
+        for entries in [&first[..], &fix[..]] {
+            let plan = plan_release(&v2, None, &shares(entries));
+            assert_eq!(desired_nodes(&plan).len(), entries.len(), "{entries:?}");
+            assert_eq!(
+                plan_advance(&app(), &v2, None, &progress(entries), 1),
+                None,
+                "{entries:?}"
+            );
+        }
+        // Once released, steady state reads no reports.
+        let mut released = AppRollouts::default();
+        released.release(&v2);
+        assert!(!may_gate(&v2, Some(&released)));
+    }
+
+    #[test]
     fn a_step_over_a_share_that_is_all_down_spends_no_new_unavailability() {
         // #2951: node-1's replica never became healthy, so its node will
         // replace it in place, stop then start. The leader sees only that
@@ -1637,13 +1763,13 @@ mod tests {
         let mut done = ended.active.take().unwrap();
         done.outcome = Some(RolloutOutcome::Completed);
         ended.history.push(done);
-        assert!(rollout_gate(&v1, Some(&ended)).is_some());
+        assert!(rollout_gate(&v1, Some(&ended), []).is_some());
         // Once v1 completes again, steady state reads nothing.
         let mut back = ended.clone();
         let mut again = back.history.last().unwrap().clone();
         again.fingerprint = rollout_fingerprint(&v1);
         back.history.push(again);
-        assert!(rollout_gate(&v1, Some(&back)).is_none());
+        assert!(rollout_gate(&v1, Some(&back), []).is_none());
     }
 
     mod model {

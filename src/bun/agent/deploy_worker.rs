@@ -133,9 +133,17 @@ pub(super) enum Replacing {
     /// version that never passed its health check. They have nothing to
     /// keep serving and nothing to roll back to, so they stop first and
     /// the new ones start in their place. That needs no room for two, and
-    /// a failure is a failed deploy, as a first deploy's is, not a rollout
-    /// to roll back.
-    NeverReady,
+    /// there's nothing to roll back to.
+    NeverReady {
+        /// The deploy retries the version those replicas run, as the
+        /// reconciler retries a first deploy whose start failed (#2950).
+        /// Its failure is a failed deploy, as a first deploy's is: marking
+        /// the app's only version failed would say something nobody tried.
+        /// A new version that fails here is a rollout failure like any
+        /// other, so the leader marks it and stops granting it (#2951
+        /// review).
+        same_version: bool,
+    },
 }
 
 impl Replacing {
@@ -148,7 +156,7 @@ impl Replacing {
         existing: usize,
     ) -> crate::meat::deploy_types::DeployConfig {
         let mut config = crate::meat::deploy_types::DeployConfig::for_app(spec);
-        if self == Replacing::NeverReady {
+        if let Replacing::NeverReady { .. } = self {
             let replicas = u32::try_from(existing)
                 .unwrap_or(u32::MAX)
                 .max(spec.replica_ordinals().len() as u32)
@@ -446,9 +454,19 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 // Replicas that never became ready have nothing to keep
                 // serving, so they're replaced in place, stop then start,
                 // whatever the strategy: no room for two, and nothing to
-                // roll back to (#2951).
+                // roll back to (#2951). The answer isn't asked again before
+                // each stop: a restarted replica can pass its first probe in
+                // between and be stopped with the rest. It never served
+                // before that, so the cost is one just-ready replica for the
+                // length of a replacement, and asking per replica would mix
+                // stop-first and surge-first in one share.
                 let replacing = if self.ops.never_became_ready(&existing).await {
-                    Replacing::NeverReady
+                    let fingerprint = crate::meat::deploy_types::rollout_fingerprint;
+                    Replacing::NeverReady {
+                        same_version: previous
+                            .as_ref()
+                            .is_some_and(|previous| fingerprint(previous) == fingerprint(spec)),
+                    }
                 } else {
                     Replacing::Serving
                 };
@@ -467,7 +485,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         )
                         .await
                     }
-                    (Replacing::NeverReady, _)
+                    (Replacing::NeverReady { .. }, _)
                     | (Replacing::Serving, crate::meat::deploy_types::DeployStrategy::Rolling) => {
                         self.rolling_redeploy(
                             app_name,
@@ -1195,7 +1213,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 "rolling redeploy {app_name} ({} existing instance(s))",
                 existing.len()
             ),
-            Replacing::NeverReady => format!(
+            Replacing::NeverReady { .. } => format!(
                 "replacing {app_name} in place: its {} instance(s) never became healthy, \
                  so they stop before the new ones start",
                 existing.len()
@@ -1823,7 +1841,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     errors.join("; ")
                 ),
             )
-        } else if replacing == Replacing::NeverReady {
+        } else if let Replacing::NeverReady { .. } = replacing {
             (
                 crate::meat::deploy_types::DeployResult::Failed,
                 format!(
@@ -1904,13 +1922,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             ))
             .await;
         // An operator's cancellation isn't evidence that the spec is bad.
-        // Nor is a replacement in place a rollout: it failed as a first
-        // deploy fails, with no version kept to roll back to (#2951).
+        // Nor is the retry of a version whose replicas never became ready:
+        // it failed as a first deploy fails (#2950, #2951).
         let cancelled = self
             .operation
             .as_ref()
             .is_some_and(|operation| operation.cancellation_requested());
-        if !cancelled && replacing == Replacing::Serving {
+        let retried_first_deploy =
+            matches!(replacing, Replacing::NeverReady { same_version: true });
+        if !cancelled && !retried_first_deploy {
             let _ = events
                 .send(ApplyEvent::RolloutAborted {
                     app: app_name.to_string(),
