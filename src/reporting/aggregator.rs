@@ -794,7 +794,7 @@ mod tests {
         let handle = tokio::spawn(async move { aggregator.run().await });
 
         // Wait until both legitimate reports are visible.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(50), watch_rx.changed()).await;
             let state = watch_rx.borrow();
@@ -831,7 +831,7 @@ mod tests {
         drop(state);
         // Rollups are ingested off the report loop (#2443): give the
         // honest one a moment to land.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while rollups.read().await.buffer_len() == 0 && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -844,6 +844,12 @@ mod tests {
         shutdown.cancel();
         let _ = handle.await;
     }
+
+    /// How long a test waits for the aggregator to publish. A hang guard:
+    /// the work is in memory, but 100-500 ms failed on a busy host (#2955).
+    /// The locked-store test holds its lock past this, so a report that
+    /// waited for it still fails.
+    const WATCH_HANG_GUARD: Duration = Duration::from_secs(10);
 
     #[tokio::test]
     async fn without_mtls_reports_are_stored_unchanged() {
@@ -867,7 +873,7 @@ mod tests {
             .await
             .unwrap();
         let handle = tokio::spawn(async move { aggregator.run().await });
-        tokio::time::timeout(Duration::from_millis(200), watch_rx.changed())
+        tokio::time::timeout(WATCH_HANG_GUARD, watch_rx.changed())
             .await
             .unwrap()
             .unwrap();
@@ -903,7 +909,7 @@ mod tests {
         let handle = tokio::spawn(async move { aggregator.run().await });
 
         // Wait for the watch to update
-        tokio::time::timeout(Duration::from_millis(100), watch_rx.changed())
+        tokio::time::timeout(WATCH_HANG_GUARD, watch_rx.changed())
             .await
             .unwrap()
             .unwrap();
@@ -967,7 +973,7 @@ mod tests {
             .unwrap();
         let handle = tokio::spawn(async move { aggregator.run().await });
 
-        tokio::time::timeout(Duration::from_millis(500), watch_rx.changed())
+        tokio::time::timeout(WATCH_HANG_GUARD, watch_rx.changed())
             .await
             .expect("the report waited for the rollup store's lock")
             .unwrap();
@@ -975,7 +981,7 @@ mod tests {
 
         // The rollup isn't lost: it lands once the lock is free.
         drop(guard);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while rollups.read().await.buffer_len() == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1116,7 +1122,7 @@ mod tests {
             .unwrap();
 
         // Watch should update
-        tokio::time::timeout(Duration::from_millis(100), watch_rx.changed())
+        tokio::time::timeout(WATCH_HANG_GUARD, watch_rx.changed())
             .await
             .unwrap()
             .unwrap();

@@ -1352,7 +1352,7 @@ mod tests {
                     if cancelled { return Ok(Json(json!({"batch_id":7,"done":true,"held":0,"active_commands":0,"succeeded":9000}))); }
                     if status_error { return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE); }
                     let first=p.fetch_add(1,Ordering::SeqCst)==0;
-                    if late && !first {tokio::time::sleep(Duration::from_millis(1500)).await;}
+                    if late && !first {tokio::time::sleep(LATE_WINDOW + Duration::from_millis(500)).await;}
                     Ok(Json(json!({"batch_id":7,"kind":"array","total":16000000,"succeeded":if first {1000}else{5000},"failed":0,"not_run":0,"retried":0,"done":false,"nodes":[{"node":"node-1","slots":27,"counters":{"running":0,"attempts_started":1000,"succeeded":if first {1000}else{5000},"failed":0,"retried":0}}]})))
                 }
             }))
@@ -1367,10 +1367,20 @@ mod tests {
         (client, cancels, server)
     }
 
+    /// The measurement window of the late-status test. Five seconds, so the
+    /// submission and first status land inside it on a busy host; at one,
+    /// they sometimes didn't, and nothing was credited (#2955). The late
+    /// answer comes half a second after it closes.
+    const LATE_WINDOW: Duration = Duration::from_secs(5);
+
     #[tokio::test]
     async fn late_status_and_post_cutoff_drain_are_never_credited() {
         let (client, cancels, server) = fixture(true, false, false).await;
-        let report = measure_public(&args(), &client, &CancellationToken::new()).await;
+        let args = JobBenchArgs {
+            seconds: LATE_WINDOW.as_secs() as u32,
+            ..args()
+        };
+        let report = measure_public(&args, &client, &CancellationToken::new()).await;
         assert_eq!(report.unique_accepted_successes, 1000);
         // The per-node breakdown uses the same cutoff as the total.
         assert_eq!(report.per_node.as_ref().unwrap().nodes[0].successes, 1000);

@@ -166,7 +166,7 @@ mod tests {
             ("workload_identity", include_str!("workload_identity.rs")),
         ];
         for (group, source) in sources {
-            let cases = source.split("#[cfg(test)]").next().unwrap_or(source);
+            let cases = crate::relish::agent::source::production_lines(source).join("\n");
             let compact: String = cases.chars().filter(|c| !c.is_whitespace()).collect();
             for call in [".client.exec(", ".client.exec_with_timeout("] {
                 assert!(

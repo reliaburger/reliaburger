@@ -1442,6 +1442,10 @@ pub fn spawn_cluster_lease_reaper(
 mod tests {
     use super::*;
 
+    /// How long a test waits for the expiry reaper, whose first tick is
+    /// immediate: one in-memory or file pass, so only a hang fails (#2955).
+    const REAPER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
     fn lease(id: &str, now: u64, expires: u64) -> TestLease {
         TestLease::new(
             id.to_string(),
@@ -1751,7 +1755,9 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let reaper =
             spawn_local_lease_reaper(store.clone(), tx, Some(service.clone()), shutdown.clone());
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // The reaper's first tick is immediate, so this is one pass; the
+        // bound only catches a reaper that never finishes (#2955).
+        tokio::time::timeout(REAPER_HANG_GUARD, async {
             while store.get(&id).await.is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -1924,7 +1930,9 @@ mod tests {
         let (commands, _receiver) = tokio::sync::mpsc::channel(1);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let reaper = spawn_local_lease_reaper(store.clone(), commands, None, shutdown.clone());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        // A busy lease that blocked the pass would block every later pass
+        // too, so the bound only has to catch that hang (#2955).
+        let result = tokio::time::timeout(REAPER_HANG_GUARD, async {
             while store.get("b").await.is_some() {
                 tokio::task::yield_now().await;
             }
@@ -2042,7 +2050,9 @@ mod tests {
         let (command_tx, _command_rx) = tokio::sync::mpsc::channel(1);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let task = spawn_local_lease_reaper(reopened.clone(), command_tx, None, shutdown.clone());
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // A hang guard: the restarted reaper finishes the lease or never
+        // does (#2955).
+        tokio::time::timeout(REAPER_HANG_GUARD, async {
             loop {
                 if reopened.get("abc").await.is_none() {
                     break;

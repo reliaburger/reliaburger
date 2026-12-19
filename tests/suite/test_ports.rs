@@ -28,7 +28,9 @@ fn a_reserved_address_stays_leased_against_other_processes_until_the_test_exits(
     if let Ok(port) = std::env::var(CHILD_PORT) {
         let port: u16 = port.parse().unwrap();
         assert!(
-            PortBlockReservation::try_reserve(port, 1).is_none(),
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none(),
             "another process leased {port} while its holder was still running"
         );
         return;
@@ -61,11 +63,19 @@ fn a_reserved_address_stays_leased_against_other_processes_until_the_test_exits(
 #[test]
 fn reserved_ports_and_blocks_stay_leased_until_the_test_exits() {
     for port in reserve_ports() {
-        assert!(PortBlockReservation::try_reserve(port, 1).is_none());
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none()
+        );
     }
     let base = reserve_port_block(4);
     for port in base..base + 4 {
-        assert!(PortBlockReservation::try_reserve(port, 1).is_none());
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 

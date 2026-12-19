@@ -1143,7 +1143,10 @@ mod tests {
         let server = node_identity(&hierarchy, "server", 10, Duration::from_secs(3600));
         let old_leaf = node_identity(&hierarchy, "client", 11, Duration::from_secs(120));
         let old_leaf_expires = leaf_not_after(&old_leaf.certificate_der);
-        let lifetime = Duration::from_millis(400);
+        // Long enough that a busy host's first request lands inside it: at
+        // 400 ms, a slow handler read the old leaf as already expired
+        // (#2955).
+        let lifetime = Duration::from_secs(3);
         let directory = tempfile::tempdir().unwrap();
         identity_store::save(directory.path(), &old_leaf).unwrap();
         let live = LiveNodeIdentity::load(directory.path()).unwrap();
@@ -1194,7 +1197,7 @@ mod tests {
             mtls::build_live_cluster_http_client(&live, mtls::CrlHandle::default(), None).unwrap();
         let presented = || async {
             http.get(&url)
-                .timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
                 .send()
                 .await?
                 .text()
@@ -1211,7 +1214,7 @@ mod tests {
             let renewed = node_identity(&hierarchy, "client", 12, Duration::from_secs(3600));
             let trust = renewed.trust.clone();
             live.replace(renewed, &trust).await.unwrap();
-            let finish = expires + Duration::from_secs(5);
+            let finish = expires + Duration::from_secs(20);
             let mut observed_renewal = false;
             while tokio::time::Instant::now() < finish {
                 let sent_at = tokio::time::Instant::now();

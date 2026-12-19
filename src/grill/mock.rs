@@ -137,6 +137,8 @@ pub struct MockGrill {
     /// How many times `network_reference` was asked. Kept apart from
     /// `calls`, which records what a runtime handle was made to do.
     network_reference_reads: Arc<AtomicUsize>,
+    /// How many times `launch_inventory` was asked.
+    inventory_reads: Arc<AtomicUsize>,
     /// Per-instance captured-output stems, as a file-capturing runtime reports.
     log_stems: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     /// How long each kind of call takes, as a loaded host makes runc do.
@@ -226,6 +228,7 @@ impl Default for MockGrill {
             forgotten: Arc::default(),
             exit_code_failures: Arc::default(),
             network_reference_reads: Arc::default(),
+            inventory_reads: Arc::default(),
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
@@ -422,6 +425,11 @@ impl MockGrill {
     /// How many times `network_reference` has been asked.
     pub fn network_reference_reads(&self) -> usize {
         self.network_reference_reads.load(Ordering::SeqCst)
+    }
+
+    /// How many times `launch_inventory` has been asked.
+    pub fn inventory_reads(&self) -> usize {
+        self.inventory_reads.load(Ordering::SeqCst)
     }
 
     /// Return a clone of all recorded calls.
@@ -826,6 +834,7 @@ impl super::Grill for MockGrill {
     }
 
     async fn launch_inventory(&self) -> Result<Option<Vec<super::RuntimeLaunch>>, GrillError> {
+        self.inventory_reads.fetch_add(1, Ordering::SeqCst);
         let delay = *self.inventory_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;

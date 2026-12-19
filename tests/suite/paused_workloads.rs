@@ -147,7 +147,7 @@ fn gone(pid: u32) -> bool {
 
 #[tokio::test]
 async fn a_paused_then_resumed_workload_keeps_its_evidence_and_stops() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let ready = dir.path().join("ready");
     let grill = runtime(&dir.path().join("owners"));
     let id = InstanceId("gym-staging__paused-0".into());
@@ -179,7 +179,7 @@ async fn a_paused_then_resumed_workload_keeps_its_evidence_and_stops() {
 /// cleared, nor fall back on the force-kill.
 #[tokio::test]
 async fn a_still_paused_workload_takes_its_stop_signal_at_once() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
     let grill = runtime(&dir.path().join("owners"));
     let id = InstanceId("gym-staging__paused-stop-0".into());

@@ -103,6 +103,7 @@ pub(super) async fn gather_cluster_summary_for(
     );
     let mut shares = vec![local];
     shares.extend(peers);
+    let permissions = permission_map(state).await;
     let leader = leader.map(|view| {
         let mut view = scope_leader_view(view, auth);
         if let Some(namespace) = namespace {
@@ -111,7 +112,7 @@ pub(super) async fn gather_cluster_summary_for(
         view
     });
     for share in &mut shares {
-        scope_node_summary(share, auth);
+        scope_node_summary(share, auth, &permissions);
         if let Some(namespace) = namespace {
             share.apps.retain(|app| app.namespace == namespace);
         }
@@ -791,19 +792,30 @@ fn scope_leader_view(
 }
 
 /// Trim one node's share to what `auth` may see.
-fn scope_node_summary(share: &mut NodeSummary, auth: Option<&crate::sesame::auth::AuthContext>) {
+///
+/// A fault line stays exactly when `GET /v1/fault` would list the fault:
+/// its scope covers it and its `[permission]` block, if any, grants `fault`
+/// on it (#3019). That narrows an unscoped token with a block too. An app
+/// row holds instance counts, which `GET /v1/status` shows by scope alone,
+/// so the scope alone decides it here as well.
+fn scope_node_summary(
+    share: &mut NodeSummary,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) {
+    share.faults.retain(|fault| {
+        super::faults::fault_target_visible_to(
+            auth,
+            &fault.target,
+            fault.namespace.as_deref(),
+            permissions,
+        )
+    });
     if crate::sesame::auth::require_unscoped(auth).is_ok() {
         return;
     }
-    let visible = |app: &str, namespace: &str| {
-        crate::sesame::auth::authorize_scoped(auth, app, namespace).is_ok()
-    };
-    share.apps.retain(|app| visible(&app.app, &app.namespace));
-    share.faults.retain(|fault| {
-        fault
-            .namespace
-            .as_deref()
-            .is_some_and(|namespace| visible(&fault.target, namespace))
+    share.apps.retain(|app| {
+        crate::sesame::auth::authorize_scoped(auth, &app.app, &app.namespace).is_ok()
     });
     // Alerts and usage are cluster metrics; `assemble` drops those
     // sections for a scoped token, and these never leave the node.

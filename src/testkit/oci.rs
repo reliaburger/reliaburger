@@ -778,8 +778,10 @@ mod tests {
             "v1",
             &build_synthetic_image("lasting"),
             None,
+            // Two seconds: a busy host's first push took all of 300 ms,
+            // leaving no second attempt to count (#2955).
             RegistryRetry {
-                window: std::time::Duration::from_millis(300),
+                window: std::time::Duration::from_secs(2),
                 pause: std::time::Duration::from_millis(20),
             },
         )
@@ -788,7 +790,8 @@ mod tests {
         task.abort();
         assert!(error.contains("503"), "{error}");
         assert!(starts.load(std::sync::atomic::Ordering::SeqCst) > 1);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // It gives up: far short of retrying for ever.
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
