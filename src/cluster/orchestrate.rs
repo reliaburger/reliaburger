@@ -277,6 +277,11 @@ pub struct NodeAssignments {
         skip_serializing_if = "crate::moves::node::NodeMoves::is_empty"
     )]
     pub moves: crate::moves::node::NodeMoves,
+    /// Which council the epochs belong to ([`crate::moves::council_generation`]).
+    /// Empty from a leader that doesn't say; the node's fence then keeps the
+    /// council it has.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub move_generation: String,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -5027,6 +5032,85 @@ mod tests {
         );
     }
 
+    /// #657 review, H1: a source whose runtime still lists its replica as
+    /// stopping (a slow stop, or a retirement that timed out) fences it, but
+    /// never reports `Fenced` until the runtime says it has stopped.
+    #[tokio::test]
+    async fn a_source_whose_stop_is_slow_reports_fenced_only_once_it_has_stopped() {
+        use crate::moves::node::{MoveOrder, MoveReport, NodeMoves};
+        use crate::moves::{MoveId, MovePhase, Replica};
+        let replica = Replica {
+            app: crate::meat::types::AppId::new("web", "default"),
+            ordinal: 0,
+        };
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![assigned("web", "default", SCALED_WEB)],
+            moves: NodeMoves {
+                outgoing: vec![MoveOrder {
+                    id: MoveId(1),
+                    replica: replica.clone(),
+                    epoch: 0,
+                    phase: MovePhase::Prepared,
+                }],
+                incoming: vec![],
+            },
+            ..Default::default()
+        })
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_with_retire_deadline(
+            leader.address,
+            root.path(),
+            commands,
+            Duration::from_millis(500),
+        );
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let has_stopped = stopped.clone();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                if let AgentCommand::Status { response } = command {
+                    let state = if has_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        "stopped"
+                    } else {
+                        "stopping"
+                    };
+                    let instance = serde_json::from_value(serde_json::json!({
+                        "id": "default__web-0", "app_name": "web", "namespace": "default",
+                        "state": state, "restart_count": 0, "host_port": null, "pid": null,
+                    }))
+                    .unwrap();
+                    let _ = response.send(vec![instance]);
+                } else if let Some(AgentCommand::Retire { .. }) = answer_housekeeping(command) {
+                    // A stop that hangs: never answered.
+                }
+            }
+        });
+        let fenced = || {
+            leader
+                .move_reports
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|report| matches!(report, MoveReport::Fenced { .. }))
+        };
+        assert!(
+            !leader.within_cycles(6, fenced).await,
+            "Fenced while the replica was still stopping"
+        );
+        let fence = crate::moves::fence::load(&crate::moves::fence::path(root.path())).unwrap();
+        assert_eq!(fence.retired_at(&replica), Some(0), "fenced on disk first");
+        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            leader.within_cycles(6, fenced).await,
+            "never reported Fenced once stopped"
+        );
+        reconciler.abort();
+        let _ = reconciler.await;
+        agent.abort();
+        let _ = agent.await;
+    }
+
     /// A stand-in leader whose placement answer a test rewrites as it goes,
     /// counting every lease-retirement acknowledgement it receives.
     struct ScriptedLeader {
@@ -5037,6 +5121,8 @@ mod tests {
         polls: Arc<std::sync::atomic::AtomicUsize>,
         /// Every `/v1/rollouts/failed` report a node posted.
         rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
+        /// Every move report a node posted (#657).
+        move_reports: Arc<std::sync::Mutex<Vec<crate::moves::node::MoveReport>>>,
         address: std::net::SocketAddr,
         server: tokio::task::JoinHandle<()>,
     }
@@ -5051,7 +5137,18 @@ mod tests {
             let reported = rollout_failures.clone();
             let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let polled = polls.clone();
+            let move_reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let moved = move_reports.clone();
             let router = axum::Router::new()
+                .route(
+                    "/v1/moves/report",
+                    axum::routing::post(
+                        move |axum::Json(posted): axum::Json<crate::moves::node::NodeReports>| {
+                            moved.lock().unwrap().extend(posted.reports);
+                            async { axum::http::StatusCode::OK }
+                        },
+                    ),
+                )
                 .route(
                     "/v1/rollouts/failed",
                     axum::routing::post(move || {
@@ -5082,6 +5179,7 @@ mod tests {
                 acknowledgements,
                 polls,
                 rollout_failures,
+                move_reports,
                 address,
                 server,
             }

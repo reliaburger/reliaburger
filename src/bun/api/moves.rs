@@ -230,6 +230,66 @@ pub(super) async fn move_cancel_handler(
     }
 }
 
+/// `POST /v1/moves/{id}/resolve` — release a move's hold on its replica
+/// after activation (admin only): a move that needs recovery, or one stuck
+/// waiting on its target. The replica stays where it's placed, and ordinary
+/// scheduling takes it from there.
+pub(super) async fn move_resolve_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let id: MoveId = match id.parse() {
+        Ok(id) => id,
+        Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
+    };
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "moves need a cluster; this node is standalone",
+        );
+    };
+    let path = format!("/v1/moves/{id}/resolve");
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        &path,
+        &headers,
+        "",
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let by = auth
+        .as_deref()
+        .map_or_else(|| "an operator".to_string(), |auth| auth.token_name.clone());
+    let change = MoveChange::Resolve {
+        id,
+        reason: format!("resolved by {by}"),
+        at_unix_ms: now_unix_ms(),
+    };
+    match council
+        .write(crate::council::RaftRequest::Move(Box::new(change)))
+        .await
+    {
+        Ok(crate::council::CouncilResponse::Refused { reason }) => {
+            refuse(StatusCode::CONFLICT, reason)
+        }
+        Ok(_) => Json(serde_json::json!({ "status": "released", "id": id })).into_response(),
+        Err(error) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not resolve the move: {error}"),
+        ),
+    }
+}
+
 /// `POST /v1/moves/report` — a node tells the leader what it has done
 /// about its moves. A node speaks only for itself.
 pub(super) async fn move_report_handler(
@@ -275,6 +335,38 @@ pub(super) async fn move_report_handler(
             "move reports go to the current leader",
         );
     }
-    council.move_reports().lock().await.extend(posted.reports);
+    // Keep only what a move that holds a replica can use, from the node its
+    // kind must come from; anything else is refused, not stored.
+    let records: Vec<MoveRecord> = council
+        .read_desired(|desired| {
+            desired
+                .moves
+                .records
+                .values()
+                .filter(|record| desired.moves.holds(&record.replica))
+                .cloned()
+                .collect()
+        })
+        .await;
+    let mut useful = Vec::new();
+    for report in posted.reports {
+        let fits = records.iter().any(|record| {
+            record.id == report.id() && crate::bun::moves::report_fits(&report, record)
+        });
+        if !fits {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} has no move in flight that {} takes that part in",
+                    report.id(),
+                    posted.node
+                ),
+            );
+        }
+        useful.push(report);
+    }
+    let mut reports = council.move_reports().lock().await;
+    reports.extend(useful);
+    crate::bun::moves::prune_reports(&mut reports, &records);
     Json(serde_json::json!({ "status": "accepted" })).into_response()
 }

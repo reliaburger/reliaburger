@@ -81,6 +81,21 @@ pub fn node_view(
     (grants, moves)
 }
 
+/// Which council a node's move fence belongs to: its root CA and its
+/// recovery epoch. A council recovered with `council recover --force`, or
+/// one restored from another cluster's backup, has another, so a fence from
+/// before says nothing about its epochs (#657 review, M3).
+pub fn council_generation(state: &crate::council::types::DesiredState) -> String {
+    use sha2::Digest;
+    let root = state
+        .security_state
+        .certificate_authorities
+        .first()
+        .map(|ca| hex::encode(&sha2::Sha256::digest(&ca.certificate_der)[..8]))
+        .unwrap_or_else(|| "no-ca".to_string());
+    format!("{root}:{}", state.recovery_epoch)
+}
+
 /// Whether the app has a rollout in flight (#1776), which a move must not
 /// race: the target would start a version the source never ran, and the
 /// move and the rollout would both spend the app's unavailable budget. The

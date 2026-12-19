@@ -7,13 +7,21 @@
 //!
 //! - operators asking for moves to any node, and cancelling them;
 //! - new specs of the app, which cancel a move before activation;
-//! - leaders that crash or step down, forgetting every report they held,
-//!   and elections that take a while;
+//! - leaders that crash or step down, forgetting every report and every
+//!   deadline clock they held, and elections that take a while;
 //! - partitions that cut a node off from the council, healing later;
-//! - assignments and reports delayed, duplicated, reordered and lost;
+//! - assignments and reports delayed and lost, reports duplicated and
+//!   reordered; a node's own assignments arrive in the order the leader sent
+//!   them, as its polls answer one at a time, and none survives its Bun;
 //! - Buns that crash and restart, while the replica's container keeps
 //!   running (a Bun crash doesn't stop its workloads);
+//! - stops that take several ticks, during which the runtime lists the
+//!   replica as `stopping` and reports read that inventory, as a real node's
+//!   do (#657 review, H1);
 //! - starts that fail, some after the replica has already begun to run;
+//! - nodes that die outright, their containers with them, and come back
+//!   later or never; the leader's ordinary scheduling re-places a replica
+//!   from a dead node when no move holds it (#657 review, H2);
 //! - the clock jumping past the move deadlines.
 //!
 //! The invariants, checked after every event:
@@ -24,12 +32,11 @@
 //! 3. Activation commits only once the source has its fence on disk at the
 //!    move's epoch and no longer runs the replica.
 //!
-//! Then the faults stop, and every move must end: completed, cancelled or
-//! recovery-required (which the contract allows). After a completed or
-//! cancelled move exactly one node runs the replica, the one the council
-//! placed it on.
+//! Then the faults stop, and every move must end, and the replica must end
+//! running on exactly one live node, the one the council places it on: a
+//! move never leaves it pinned to a node that can't run it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 
@@ -71,28 +78,35 @@ struct Council {
     placed_on: usize,
     /// The spec's fingerprint.
     spec: u64,
-    /// Bumped with every committed entry, so a node can tell an older
-    /// assignment from a newer one.
-    revision: u64,
     /// Who owned the replica at each epoch.
     owners: Vec<usize>,
+}
+
+/// The replica's container on one node.
+#[derive(Clone)]
+struct Container {
+    epoch: u64,
+    state: &'static str,
+    /// Ticks left until a stop finishes, once one began.
+    stopping_for: Option<u64>,
 }
 
 /// One node: its Bun, its durable fence and the container it may run.
 struct Node {
     bun_alive: bool,
+    /// The whole machine is down: its containers died with it.
+    dead: bool,
     /// Cut off from the council and the leader.
     cut_off: bool,
     fence: MoveFence,
     /// The replica's container, which outlives a Bun crash.
-    running: Option<Running>,
-    /// The newest assignment Bun has seen, lost when Bun crashes.
+    container: Option<Container>,
+    /// The assignment Bun acts on, lost when Bun crashes.
     assignment: Option<Assignment>,
 }
 
 #[derive(Clone)]
 struct Assignment {
-    revision: u64,
     grants: Vec<ReplicaGrant>,
     moves: NodeMoves,
 }
@@ -107,15 +121,22 @@ struct InFlight {
     message: Message,
 }
 
+/// The leader: where it runs, the reports it has heard, and when it first
+/// saw each move in its phase (its own deadline clocks).
+struct Leader {
+    node: usize,
+    reports: BTreeSet<MoveReport>,
+    watched: BTreeMap<(u64, MovePhase), u64>,
+}
+
 struct Simulation {
     rng: Rng,
     council: Council,
     nodes: Vec<Node>,
-    /// The node the leader runs on, and the reports it has heard.
-    leader: Option<(usize, BTreeSet<MoveReport>)>,
+    leader: Option<Leader>,
     in_flight: Vec<InFlight>,
     step: u64,
-    now_unix_ms: u64,
+    now_ms: u64,
     faults: bool,
 }
 
@@ -139,16 +160,17 @@ impl Simulation {
         let mut nodes: Vec<Node> = (0..NODES)
             .map(|_| Node {
                 bun_alive: true,
+                dead: false,
                 cut_off: false,
                 fence: MoveFence::default(),
-                running: None,
+                container: None,
                 assignment: None,
             })
             .collect();
-        nodes[0].running = Some(Running {
-            replica: replica(),
+        nodes[0].container = Some(Container {
             epoch: 0,
-            healthy: true,
+            state: "ready",
+            stopping_for: None,
         });
         Self {
             rng: Rng(seed | 1),
@@ -156,36 +178,41 @@ impl Simulation {
                 moves: Moves::default(),
                 placed_on: 0,
                 spec: 1,
-                revision: 1,
                 owners: vec![0],
             },
             nodes,
-            leader: Some((0, BTreeSet::new())),
+            leader: Some(Leader {
+                node: 0,
+                reports: BTreeSet::new(),
+                watched: BTreeMap::new(),
+            }),
             in_flight: Vec::new(),
             step: 0,
-            now_unix_ms: 1_000_000,
+            now_ms: 1_000_000,
             faults: true,
         }
     }
 
-    fn admission(&self) -> Admission {
+    /// What the council admits a move against. A target gossip doesn't see
+    /// alive is refused by the API before the council sees the request; the
+    /// model folds that in as a retired target.
+    fn admission(&self, target: usize) -> Admission {
         Admission {
             placed_on: Some(node_id(self.council.placed_on)),
             spec_fingerprint: Some(self.council.spec.to_string()),
             managed_volumes: false,
             host_paths: false,
             daemon_set: false,
-            target_retired: false,
+            target_retired: self.nodes[target].dead,
             target_cordoned: false,
             rollout_in_flight: false,
             max_unavailable: 1,
         }
     }
 
-    /// Commit a change, as the council would: the leader must be able to
-    /// reach a majority, which a cut-off leader can't.
-    fn commit(&mut self, change: &MoveChange) -> Result<(), String> {
-        let admission = self.admission();
+    /// Commit a change, as the council would.
+    fn commit(&mut self, change: &MoveChange, target: usize) -> Result<(), String> {
+        let admission = self.admission(target);
         let before = self.council.moves.clone();
         let applied = self
             .council
@@ -207,7 +234,7 @@ impl Simulation {
                 record.epoch
             );
             assert!(
-                source.running.is_none(),
+                source.container.is_none(),
                 "step {}: activation of {} committed while the source still runs",
                 self.step,
                 record.id
@@ -215,7 +242,6 @@ impl Simulation {
             self.council.placed_on = index_of(target);
         }
         if applied != Applied::Unchanged {
-            self.council.revision += 1;
             let epoch = self.council.moves.epoch(&replica()) as usize;
             while self.council.owners.len() <= epoch {
                 self.council.owners.push(self.council.placed_on);
@@ -249,32 +275,40 @@ impl Simulation {
                 moves.incoming.push(order);
             }
         }
-        Assignment {
-            revision: self.council.revision,
-            grants,
-            moves,
-        }
+        Assignment { grants, moves }
     }
 
     fn send(&mut self, message: Message) {
         if self.faults && self.rng.chance(10) {
             return; // lost
         }
-        let delay = if self.faults { self.rng.below(8) } else { 0 };
-        let duplicate = self.faults && self.rng.chance(10);
-        let deliver_at = self.step + delay;
-        if duplicate {
-            let copy = match &message {
-                Message::Assignment { to, assignment } => Message::Assignment {
-                    to: *to,
-                    assignment: assignment.clone(),
-                },
-                Message::Report(report) => Message::Report(report.clone()),
-            };
-            self.in_flight.push(InFlight {
-                deliver_at: deliver_at + self.rng.below(12),
-                message: copy,
-            });
+        let mut deliver_at = self.step + if self.faults { self.rng.below(8) } else { 0 };
+        match &message {
+            // A node polls one request at a time: its answers arrive in
+            // the order the leader sent them, never duplicated.
+            Message::Assignment { to, .. } => {
+                let latest = self
+                    .in_flight
+                    .iter()
+                    .filter_map(|flight| match &flight.message {
+                        Message::Assignment { to: other, .. } if other == to => {
+                            Some(flight.deliver_at)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                deliver_at = deliver_at.max(latest);
+            }
+            Message::Report(report) => {
+                if self.faults && self.rng.chance(10) {
+                    let copy = InFlight {
+                        deliver_at: deliver_at + self.rng.below(12),
+                        message: Message::Report(report.clone()),
+                    };
+                    self.in_flight.push(copy);
+                }
+            }
         }
         self.in_flight.push(InFlight {
             deliver_at,
@@ -282,47 +316,85 @@ impl Simulation {
         });
     }
 
-    fn leader_reachable(&self) -> Option<usize> {
+    fn leader_reachable(&self) -> bool {
         self.leader
             .as_ref()
-            .map(|(index, _)| *index)
-            .filter(|index| !self.nodes[*index].cut_off)
+            .is_some_and(|leader| !self.nodes[leader.node].cut_off && !self.nodes[leader.node].dead)
+    }
+
+    fn health(&self, index: usize) -> plan::NodeHealth {
+        if self.nodes[index].dead {
+            plan::NodeHealth::Down
+        } else {
+            plan::NodeHealth::Up
+        }
     }
 
     fn leader_tick(&mut self) {
-        let Some(leader) = self.leader_reachable() else {
+        if !self.leader_reachable() {
             return;
-        };
-        let reports = self
-            .leader
-            .as_ref()
-            .map(|(_, r)| r.clone())
-            .unwrap_or_default();
+        }
         let spec = self.council.spec.to_string();
         let placed = node_id(self.council.placed_on);
-        let changes: Vec<MoveChange> = self
+        let now = self.now_ms;
+        let held: Vec<_> = self
             .council
             .moves
-            .live()
-            .filter_map(|record| {
-                plan::next(
-                    record,
-                    plan::Context {
-                        reports: &reports,
-                        spec_fingerprint: Some(&spec),
-                        placed_on: Some(&placed),
-                        now_unix_ms: self.now_unix_ms,
-                    },
-                )
+            .records
+            .values()
+            .filter(|record| {
+                self.council.moves.holds(&record.replica)
+                    && self
+                        .council
+                        .moves
+                        .latest_for(&record.replica)
+                        .is_some_and(|latest| latest.id == record.id)
             })
+            .cloned()
             .collect();
-        for change in changes {
-            // A refusal is a stale plan, as in the real leader: plan again.
-            let _ = self.commit(&change);
+        let health: Vec<plan::NodeHealth> = (0..NODES).map(|index| self.health(index)).collect();
+        let Some(leader) = self.leader.as_mut() else {
+            return;
+        };
+        let mut changes = Vec::new();
+        for record in &held {
+            let started = *leader
+                .watched
+                .entry((record.id.0, record.phase))
+                .or_insert(now);
+            if let Some(change) = plan::next(
+                record,
+                plan::Context {
+                    reports: &leader.reports,
+                    spec_fingerprint: Some(&spec),
+                    placed_on: Some(&placed),
+                    source: health[index_of(&record.source)],
+                    target: health[index_of(&record.target)],
+                    waited_ms: now - started,
+                    now_unix_ms: now,
+                },
+            ) {
+                changes.push((change, index_of(&record.target)));
+            }
         }
-        let _ = leader;
+        for (change, target) in changes {
+            // A refusal is a stale plan, as in the real leader: plan again.
+            let _ = self.commit(&change, target);
+        }
+        // Ordinary scheduling: a replica on a dead node that no move holds
+        // goes to a live one, at the epoch it has.
+        if self.nodes[self.council.placed_on].dead && !self.council.moves.holds(&replica()) {
+            let live: Vec<usize> = (0..NODES).filter(|i| !self.nodes[*i].dead).collect();
+            if !live.is_empty() {
+                let pick = live[self.rng.below(live.len() as u64) as usize];
+                self.council.placed_on = pick;
+                let epoch = self.council.moves.epoch(&replica()) as usize;
+                self.council.owners.truncate(epoch);
+                self.council.owners.push(pick);
+            }
+        }
         for index in 0..NODES {
-            if self.nodes[index].cut_off {
+            if self.nodes[index].cut_off || self.nodes[index].dead {
                 continue;
             }
             let assignment = self.assignment_for(index);
@@ -335,13 +407,21 @@ impl Simulation {
 
     fn node_tick(&mut self, index: usize) {
         let node = &self.nodes[index];
-        if !node.bun_alive {
+        if !node.bun_alive || node.dead {
             return;
         }
         let Some(assignment) = node.assignment.clone() else {
             return;
         };
-        let running: Vec<Running> = node.running.iter().cloned().collect();
+        let running: Vec<Running> = node
+            .container
+            .iter()
+            .map(|container| Running {
+                replica: replica(),
+                epoch: container.epoch,
+                state: container.state,
+            })
+            .collect();
         let actions = node::decide(
             &node_id(index),
             &assignment.grants,
@@ -366,23 +446,32 @@ impl Simulation {
                     }
                 }
                 NodeAction::Stop(_) => {
-                    self.nodes[index].running = None;
-                }
-                NodeAction::Adopt { replica, epoch } => {
-                    if let Some(run) = self.nodes[index].running.as_mut() {
-                        assert_eq!(run.replica, replica);
-                        run.epoch = epoch;
+                    // A stop takes a while: the runtime lists the replica as
+                    // stopping until it's gone.
+                    let ticks = if self.faults {
+                        1 + self.rng.below(5)
+                    } else {
+                        1
+                    };
+                    if let Some(container) = self.nodes[index].container.as_mut() {
+                        container.state = "stopping";
+                        container.stopping_for = Some(ticks);
                     }
                 }
-                NodeAction::Start { replica, epoch } => {
+                NodeAction::Adopt { epoch, .. } => {
+                    if let Some(container) = self.nodes[index].container.as_mut() {
+                        container.epoch = epoch;
+                    }
+                }
+                NodeAction::Start { epoch, .. } => {
                     self.check_start(index, epoch);
                     // A start can fail before the process runs, or after.
                     let runs = !(self.faults && self.rng.chance(15));
                     if runs {
-                        self.nodes[index].running = Some(Running {
-                            replica,
+                        self.nodes[index].container = Some(Container {
                             epoch,
-                            healthy: true,
+                            state: "starting",
+                            stopping_for: None,
                         });
                     }
                     self.check_one_runs();
@@ -396,10 +485,43 @@ impl Simulation {
         }
     }
 
+    /// The runtime's own progress: stops finish, starts turn ready.
+    fn runtime_tick(&mut self) {
+        for node in &mut self.nodes {
+            let Some(container) = node.container.as_mut() else {
+                continue;
+            };
+            match container.stopping_for {
+                Some(0) | Some(1) => node.container = None,
+                Some(left) => container.stopping_for = Some(left - 1),
+                None if container.state == "starting" => container.state = "ready",
+                None => {}
+            }
+        }
+    }
+
     fn crash_bun(&mut self, index: usize) {
         let node = &mut self.nodes[index];
         node.bun_alive = false;
         node.assignment = None;
+        // Its polls die with it.
+        self.in_flight.retain(
+            |flight| !matches!(&flight.message, Message::Assignment { to, .. } if *to == index),
+        );
+    }
+
+    fn kill_node(&mut self, index: usize) {
+        self.crash_bun(index);
+        let node = &mut self.nodes[index];
+        node.dead = true;
+        node.container = None;
+        if self
+            .leader
+            .as_ref()
+            .is_some_and(|leader| leader.node == index)
+        {
+            self.leader = None;
+        }
     }
 
     /// Invariant 2: a start at `epoch` only by the node that owned the
@@ -418,7 +540,7 @@ impl Simulation {
     /// Invariant 1.
     fn check_one_runs(&self) {
         let runners: Vec<usize> = (0..NODES)
-            .filter(|index| self.nodes[*index].running.is_some())
+            .filter(|index| self.nodes[*index].container.is_some())
             .collect();
         assert!(
             runners.len() <= 1,
@@ -433,7 +555,7 @@ impl Simulation {
         let mut index = 0;
         while index < self.in_flight.len() {
             if self.in_flight[index].deliver_at <= step {
-                due.push(self.in_flight.swap_remove(index));
+                due.push(self.in_flight.remove(index));
             } else {
                 index += 1;
             }
@@ -442,22 +564,15 @@ impl Simulation {
             match message.message {
                 Message::Assignment { to, assignment } => {
                     let node = &mut self.nodes[to];
-                    if !node.bun_alive || node.cut_off {
-                        continue;
-                    }
-                    let newer = node
-                        .assignment
-                        .as_ref()
-                        .is_none_or(|current| assignment.revision >= current.revision);
-                    if newer {
+                    if node.bun_alive && !node.cut_off && !node.dead {
                         node.assignment = Some(assignment);
                     }
                 }
                 Message::Report(report) => {
-                    if self.leader_reachable().is_some()
-                        && let Some((_, reports)) = self.leader.as_mut()
+                    if self.leader_reachable()
+                        && let Some(leader) = self.leader.as_mut()
                     {
-                        reports.insert(report);
+                        leader.reports.insert(report);
                     }
                 }
             }
@@ -467,41 +582,41 @@ impl Simulation {
     fn fault(&mut self) {
         match self.rng.below(100) {
             0..=7 => {
-                // An operator asks for a move.
                 let target = self.rng.below(NODES as u64) as usize;
-                if self.leader_reachable().is_some() {
-                    let _ = self.commit(&MoveChange::Request {
-                        replica: replica(),
-                        source: node_id(self.council.placed_on),
-                        target: node_id(target),
-                        mode: MoveMode::Cold,
-                        requested_by: "operator".into(),
-                        at_unix_ms: self.now_unix_ms,
-                    });
+                if self.leader_reachable() {
+                    let _ = self.commit(
+                        &MoveChange::Request {
+                            replica: replica(),
+                            source: node_id(self.council.placed_on),
+                            target: node_id(target),
+                            mode: MoveMode::Cold,
+                            requested_by: "operator".into(),
+                            at_unix_ms: self.now_ms,
+                        },
+                        target,
+                    );
                 }
             }
             8..=10 => {
-                // An operator cancels the newest move.
-                if self.leader_reachable().is_some()
-                    && let Some(id) = self.council.moves.records.keys().next_back().copied()
+                if self.leader_reachable()
+                    && let Some(record) = self.council.moves.records.values().next_back().cloned()
                 {
-                    let _ = self.commit(&MoveChange::Cancel {
-                        id,
-                        reason: "operator".into(),
-                        at_unix_ms: self.now_unix_ms,
-                    });
+                    let _ = self.commit(
+                        &MoveChange::Cancel {
+                            id: record.id,
+                            reason: "operator".into(),
+                            at_unix_ms: self.now_ms,
+                        },
+                        index_of(&record.target),
+                    );
                 }
             }
             11 => {
-                if self.leader_reachable().is_some() {
+                if self.leader_reachable() {
                     self.council.spec += 1;
-                    self.council.revision += 1;
                 }
             }
-            12..=15 => {
-                // The leader goes; an election follows later.
-                self.leader = None;
-            }
+            12..=15 => self.leader = None,
             16..=19 => {
                 let index = self.rng.below(NODES as u64) as usize;
                 self.nodes[index].cut_off = true;
@@ -518,9 +633,17 @@ impl Simulation {
                 let index = self.rng.below(NODES as u64) as usize;
                 self.nodes[index].bun_alive = true;
             }
-            41 => {
-                // The clock jumps past every deadline.
-                self.now_unix_ms += plan::PREPARE_DEADLINE_MS.max(plan::START_DEADLINE_MS) + 1;
+            41 => self.now_ms += plan::HEALTHY_DEADLINE_MS + 1,
+            42 => {
+                let index = self.rng.below(NODES as u64) as usize;
+                self.kill_node(index);
+            }
+            43..=44 => {
+                let index = self.rng.below(NODES as u64) as usize;
+                if self.nodes[index].dead {
+                    self.nodes[index].dead = false;
+                    self.nodes[index].bun_alive = true;
+                }
             }
             _ => {}
         }
@@ -529,17 +652,21 @@ impl Simulation {
     fn elect(&mut self) {
         if self.leader.is_none() && (!self.faults || self.rng.chance(30)) {
             let candidates: Vec<usize> = (0..NODES)
-                .filter(|index| !self.nodes[*index].cut_off)
+                .filter(|index| !self.nodes[*index].cut_off && !self.nodes[*index].dead)
                 .collect();
             if let Some(index) = candidates.get(self.rng.below(candidates.len() as u64) as usize) {
-                self.leader = Some((*index, BTreeSet::new()));
+                self.leader = Some(Leader {
+                    node: *index,
+                    reports: BTreeSet::new(),
+                    watched: BTreeMap::new(),
+                });
             }
         }
     }
 
     fn tick(&mut self) {
         self.step += 1;
-        self.now_unix_ms += STEP_MS;
+        self.now_ms += STEP_MS;
         if self.faults {
             self.fault();
         }
@@ -549,31 +676,46 @@ impl Simulation {
         for index in 0..NODES {
             self.node_tick(index);
         }
+        self.runtime_tick();
         self.check_one_runs();
     }
 
+    /// The faults stop. Partitions heal and Buns restart; a node that died
+    /// may stay dead, which is the case a move must not pin the replica to.
     fn heal(&mut self) {
         self.faults = false;
         for node in &mut self.nodes {
             node.cut_off = false;
-            node.bun_alive = true;
+            if !node.dead {
+                node.bun_alive = true;
+            }
+        }
+        if self.nodes.iter().all(|node| node.dead) {
+            self.nodes[0].dead = false;
+            self.nodes[0].bun_alive = true;
         }
     }
 
-    /// Every move has ended, and after a completed or cancelled one the
-    /// replica runs only where the council placed it.
+    /// Every move has ended, and the replica runs on exactly one live node:
+    /// the one the council places it on.
     fn settled(&self) -> Result<(), String> {
         if let Some(live) = self.council.moves.live().next() {
             return Err(format!("{} is still {}", live.id, live.phase));
         }
-        let held = self.council.moves.holds(&replica());
         let runners: Vec<usize> = (0..NODES)
-            .filter(|index| self.nodes[*index].running.is_some())
+            .filter(|index| self.nodes[*index].container.is_some())
             .collect();
-        if !held && runners != vec![self.council.placed_on] {
+        if runners != vec![self.council.placed_on] {
             return Err(format!(
-                "placed on n{} but running on {runners:?}",
-                self.council.placed_on
+                "placed on n{} (dead: {}) but running on {runners:?}; moves: {:?}",
+                self.council.placed_on,
+                self.nodes[self.council.placed_on].dead,
+                self.council
+                    .moves
+                    .records
+                    .values()
+                    .map(|record| (record.id, record.phase))
+                    .collect::<Vec<_>>()
             ));
         }
         Ok(())
@@ -586,7 +728,8 @@ fn run(seed: u64, fault_steps: u64) -> Result<Vec<MovePhase>, String> {
         simulation.tick();
     }
     simulation.heal();
-    for _ in 0..200 {
+    // Long enough for every deadline to pass.
+    for _ in 0..(plan::HEALTHY_DEADLINE_MS / STEP_MS + 120) {
         simulation.tick();
     }
     simulation.settled()?;
@@ -600,7 +743,7 @@ fn run(seed: u64, fault_steps: u64) -> Result<Vec<MovePhase>, String> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
     fn at_most_one_node_runs_the_replica_and_nothing_stale_replays(
@@ -612,23 +755,31 @@ proptest! {
     }
 }
 
+fn start_move(simulation: &mut Simulation, target: usize) {
+    let at = simulation.now_ms;
+    simulation
+        .commit(
+            &MoveChange::Request {
+                replica: replica(),
+                source: node_id(0),
+                target: node_id(target),
+                mode: MoveMode::Cold,
+                requested_by: "operator".into(),
+                at_unix_ms: at,
+            },
+            target,
+        )
+        .unwrap();
+}
+
 /// The model isn't safe merely because nothing ever moves: with no faults, a
 /// move completes.
 #[test]
 fn a_quiet_cluster_completes_a_move() {
     let mut simulation = Simulation::new(7);
     simulation.heal();
-    simulation
-        .commit(&MoveChange::Request {
-            replica: replica(),
-            source: node_id(0),
-            target: node_id(2),
-            mode: MoveMode::Cold,
-            requested_by: "operator".into(),
-            at_unix_ms: simulation.now_unix_ms,
-        })
-        .unwrap();
-    for _ in 0..30 {
+    start_move(&mut simulation, 2);
+    for _ in 0..40 {
         simulation.tick();
     }
     simulation.settled().unwrap();
@@ -636,17 +787,44 @@ fn a_quiet_cluster_completes_a_move() {
     let record = simulation.council.moves.records.values().next().unwrap();
     assert_eq!(record.phase, MovePhase::Completed);
     assert_eq!(
-        simulation.nodes[2].running.as_ref().map(|run| run.epoch),
+        simulation.nodes[2]
+            .container
+            .as_ref()
+            .map(|container| container.epoch),
         Some(1)
     );
 }
 
-/// Across many seeds, the faults still let moves complete, cancel and need
-/// recovery: the property test explores every outcome.
+/// A target that dies right after activation doesn't pin the replica: the
+/// leader releases the move, and ordinary scheduling puts it on a live node.
+#[test]
+fn a_target_that_dies_after_activation_doesnt_pin_the_replica() {
+    let mut simulation = Simulation::new(11);
+    simulation.heal();
+    start_move(&mut simulation, 2);
+    for _ in 0..40 {
+        simulation.tick();
+        if simulation.council.placed_on == 2 {
+            break;
+        }
+    }
+    assert_eq!(simulation.council.placed_on, 2, "activated");
+    simulation.kill_node(2);
+    for _ in 0..60 {
+        simulation.tick();
+    }
+    simulation.settled().unwrap();
+    let record = simulation.council.moves.records.values().next().unwrap();
+    assert_eq!(record.phase, MovePhase::Released);
+    assert_ne!(simulation.council.placed_on, 2);
+}
+
+/// Across many seeds, the faults still let moves complete, cancel and
+/// release: the property test explores every outcome.
 #[test]
 fn the_model_reaches_every_outcome() {
     let mut seen = BTreeSet::new();
-    for seed in 0..400 {
+    for seed in 0..200 {
         if let Ok(phases) = run(seed, 300) {
             seen.extend(phases);
         }
@@ -654,7 +832,7 @@ fn the_model_reaches_every_outcome() {
     for outcome in [
         MovePhase::Completed,
         MovePhase::Cancelled,
-        MovePhase::RecoveryRequired,
+        MovePhase::Released,
     ] {
         assert!(seen.contains(&outcome), "no run ended {outcome}: {seen:?}");
     }

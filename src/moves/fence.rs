@@ -27,6 +27,11 @@ const MAX_FENCE_BYTES: u64 = 16 * 1024 * 1024;
 /// The fence: each replica the node gave up, and the epoch it gave it up at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MoveFence {
+    /// The council whose epochs these are ([`crate::moves::council_generation`]).
+    /// A fence from another council (one restored from an older backup, or
+    /// another cluster the node's data directory came from) says nothing
+    /// about this one's epochs.
+    generation: Option<String>,
     retired: BTreeMap<Replica, u64>,
 }
 
@@ -59,12 +64,35 @@ impl MoveFence {
     pub fn is_empty(&self) -> bool {
         self.retired.is_empty()
     }
+
+    /// The council the fence's epochs belong to, once it has one.
+    pub fn generation(&self) -> Option<&str> {
+        self.generation.as_deref()
+    }
+
+    /// Bind the fence to `generation`. A fence bound to another council is
+    /// emptied: its epochs mean nothing here. Returns how many entries it
+    /// dropped, or `None` when nothing changed.
+    pub fn bind(&mut self, generation: &str) -> Option<usize> {
+        if self.generation.as_deref() == Some(generation) {
+            return None;
+        }
+        let dropped = if self.generation.is_some() {
+            std::mem::take(&mut self.retired).len()
+        } else {
+            0
+        };
+        self.generation = Some(generation.to_string());
+        Some(dropped)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FenceFile {
     schema: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
     retired: Vec<Entry>,
 }
 
@@ -99,7 +127,10 @@ pub fn load(path: &Path) -> std::io::Result<MoveFence> {
             file.schema
         )));
     }
-    let mut fence = MoveFence::default();
+    let mut fence = MoveFence {
+        generation: file.generation,
+        ..MoveFence::default()
+    };
     for entry in file.retired {
         if fence.retired.insert(entry.replica, entry.epoch).is_some() {
             return Err(std::io::Error::other(format!(
@@ -116,6 +147,7 @@ pub fn load(path: &Path) -> std::io::Result<MoveFence> {
 pub fn save(path: &Path, fence: &MoveFence) -> std::io::Result<()> {
     let file = FenceFile {
         schema: SCHEMA,
+        generation: fence.generation.clone(),
         retired: fence
             .retired
             .iter()
@@ -200,5 +232,20 @@ mod tests {
         assert!(load(&path).is_err());
         std::fs::write(&path, br#"{"schema":99,"retired":[]}"#).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn a_fence_from_another_council_is_dropped_and_this_one_kept() {
+        let mut fence = MoveFence::default();
+        assert_eq!(fence.bind("c1:0"), Some(0), "an unbound fence binds");
+        fence.retire(&web(0), 4);
+        assert_eq!(fence.bind("c1:0"), None, "the same council changes nothing");
+        assert_eq!(fence.retired_at(&web(0)), Some(4));
+        // The council was recovered from an older backup: its epochs restart.
+        assert_eq!(fence.bind("c1:1"), Some(1));
+        assert!(fence.allows(&web(0), 0));
+        let root = tempfile::tempdir().unwrap();
+        save(&path(root.path()), &fence).unwrap();
+        assert_eq!(load(&path(root.path())).unwrap().generation(), Some("c1:1"));
     }
 }

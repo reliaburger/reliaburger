@@ -2226,6 +2226,14 @@ enum MoveAction {
         /// The move's id, such as m3.
         id: String,
     },
+    /// Release a move's hold on its replica after it activated (admin
+    /// only): one that needs recovery, or one waiting on its target. The
+    /// replica stays where it's placed and is scheduled as usual from then
+    /// on.
+    Resolve {
+        /// The move's id, such as m3.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3791,6 +3799,9 @@ async fn main() -> ExitCode {
             }
             (Some(MoveAction::Cancel { id }), _, _) => {
                 reliaburger::relish::move_cmd::move_cancel(id, cli.output).await
+            }
+            (Some(MoveAction::Resolve { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_resolve(id, cli.output).await
             }
             // Only cold moves exist, so there's no --mode to pick one.
             (None, Some(target), Some(to)) => {

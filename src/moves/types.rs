@@ -123,9 +123,17 @@ pub enum MovePhase {
     /// Stopped before activation; the replica stays with the source, at a
     /// new epoch, and the source runs it again.
     Cancelled,
-    /// Ownership or state can't be established. Nothing runs the replica
-    /// until someone resolves it.
+    /// After activation, the move couldn't confirm the replica started or
+    /// turned healthy on the target. The replica stays placed on the target,
+    /// which keeps running or retrying it; the move holds it there (no other
+    /// node gets it) until an operator resolves the move, or the leader
+    /// releases it because the target is down or retired.
     RecoveryRequired,
+    /// Ended after activation without completing: an operator resolved it,
+    /// or the leader released it because its target went down or was
+    /// retired. The replica is ordinary again, and the scheduler places it
+    /// as it would any other.
+    Released,
 }
 
 impl MovePhase {
@@ -140,7 +148,7 @@ impl MovePhase {
             ActivationAuthorised => Some(Active),
             Active => Some(SourceIndependent),
             SourceIndependent => Some(Completed),
-            Completed | Cancelled | RecoveryRequired => None,
+            Completed | Cancelled | RecoveryRequired | Released => None,
         }
     }
 
@@ -148,7 +156,10 @@ impl MovePhase {
     pub fn is_finished(self) -> bool {
         matches!(
             self,
-            MovePhase::Completed | MovePhase::Cancelled | MovePhase::RecoveryRequired
+            MovePhase::Completed
+                | MovePhase::Cancelled
+                | MovePhase::RecoveryRequired
+                | MovePhase::Released
         )
     }
 
@@ -183,6 +194,7 @@ impl MovePhase {
             Completed => "completed",
             Cancelled => "cancelled",
             RecoveryRequired => "recovery-required",
+            Released => "released",
         }
     }
 }
@@ -303,7 +315,20 @@ pub enum MoveChange {
         /// When.
         at_unix_ms: u64,
     },
-    /// Hold a move as recovery-required.
+    /// Release a move's hold on its replica after activation (#657 review,
+    /// H2): an operator resolving a move that needs recovery, or the leader
+    /// releasing one whose target is down or retired. The replica stays
+    /// where it's placed, and ordinary scheduling takes it from there.
+    Resolve {
+        /// The move.
+        id: MoveId,
+        /// Why, in words.
+        reason: String,
+        /// When.
+        at_unix_ms: u64,
+    },
+    /// Hold a move as recovery-required. Only after activation: before it,
+    /// a move that can't go on is cancelled instead.
     RecoveryRequired {
         /// The move.
         id: MoveId,
@@ -458,6 +483,9 @@ pub enum MoveRefusal {
     /// The move has ended.
     #[error("move {0} has ended")]
     Finished(MoveId),
+    /// Resolve or recovery-required before activation.
+    #[error("move {0} hasn't activated; cancel it instead")]
+    NotActivated(MoveId),
 }
 
 /// Every move the cluster knows of, and each replica's ownership epoch.
@@ -566,6 +594,28 @@ impl Moves {
                 reason,
                 at_unix_ms,
             } => self.cancel(*id, reason, *at_unix_ms),
+            MoveChange::Resolve {
+                id,
+                reason,
+                at_unix_ms,
+            } => {
+                let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
+                match record.phase {
+                    MovePhase::Released => return Ok(Applied::Unchanged),
+                    MovePhase::Completed | MovePhase::Cancelled => {
+                        return Err(MoveRefusal::Finished(*id));
+                    }
+                    MovePhase::RecoveryRequired => {}
+                    phase if phase.activated() => {}
+                    _ => return Err(MoveRefusal::NotActivated(*id)),
+                }
+                record.stopped_in = Some(record.phase);
+                record.phase = MovePhase::Released;
+                record.reason = Some(reason.clone());
+                record.changed_at_unix_ms = *at_unix_ms;
+                self.forget_finished();
+                Ok(Applied::Recorded(*id))
+            }
             MoveChange::RecoveryRequired {
                 id,
                 reason,
@@ -577,6 +627,12 @@ impl Moves {
                 }
                 if record.phase.is_finished() {
                     return Err(MoveRefusal::Finished(*id));
+                }
+                // Before activation the source holds the replica's fence at
+                // the move's epoch; holding the move there would leave the
+                // replica running nowhere for good. A cancel hands it back.
+                if !record.phase.activated() {
+                    return Err(MoveRefusal::NotActivated(*id));
                 }
                 record.stopped_in = Some(record.phase);
                 record.phase = MovePhase::RecoveryRequired;
@@ -745,7 +801,12 @@ impl Moves {
         let finished: Vec<MoveId> = self
             .records
             .values()
-            .filter(|record| matches!(record.phase, MovePhase::Completed | MovePhase::Cancelled))
+            .filter(|record| {
+                matches!(
+                    record.phase,
+                    MovePhase::Completed | MovePhase::Cancelled | MovePhase::Released
+                )
+            })
             .map(|record| record.id)
             .collect();
         let excess = finished.len().saturating_sub(FINISHED_MOVES_KEPT);
@@ -1105,6 +1166,78 @@ mod tests {
                 id: MoveId(1)
             })
         );
+    }
+
+    #[test]
+    fn resolving_a_move_releases_its_replica_to_ordinary_scheduling() {
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        walk_to(&mut moves, MoveId(1), MovePhase::ActivationAuthorised);
+        moves
+            .apply(
+                &MoveChange::RecoveryRequired {
+                    id: MoveId(1),
+                    reason: "target silent".into(),
+                    at_unix_ms: 4,
+                },
+                &admission(),
+            )
+            .unwrap();
+        let resolve = MoveChange::Resolve {
+            id: MoveId(1),
+            reason: "resolved by alice".into(),
+            at_unix_ms: 5,
+        };
+        moves.apply(&resolve, &admission()).unwrap();
+        assert_eq!(moves.records[&MoveId(1)].phase, MovePhase::Released);
+        assert!(!moves.holds(&web(0)));
+        assert_eq!(moves.apply(&resolve, &admission()), Ok(Applied::Unchanged));
+        assert_eq!(moves.epoch(&web(0)), 1, "the target's epoch stands");
+        let on_b = Admission {
+            placed_on: Some(node("b")),
+            ..admission()
+        };
+        let again = MoveChange::Request {
+            replica: web(0),
+            source: node("b"),
+            target: node("c"),
+            mode: MoveMode::Cold,
+            requested_by: "alice".into(),
+            at_unix_ms: 6,
+        };
+        moves.apply(&again, &on_b).unwrap();
+    }
+
+    #[test]
+    fn nothing_holds_a_move_for_recovery_or_resolves_it_before_activation() {
+        for phase in [
+            MovePhase::Requested,
+            MovePhase::Prepared,
+            MovePhase::SourceFenced,
+            MovePhase::StateReady,
+        ] {
+            let mut moves = Moves::default();
+            moves.apply(&request(0, "b"), &admission()).unwrap();
+            walk_to(&mut moves, MoveId(1), phase);
+            let hold = MoveChange::RecoveryRequired {
+                id: MoveId(1),
+                reason: "x".into(),
+                at_unix_ms: 4,
+            };
+            assert_eq!(
+                moves.apply(&hold, &admission()),
+                Err(MoveRefusal::NotActivated(MoveId(1)))
+            );
+            let resolve = MoveChange::Resolve {
+                id: MoveId(1),
+                reason: "x".into(),
+                at_unix_ms: 4,
+            };
+            assert_eq!(
+                moves.apply(&resolve, &admission()),
+                Err(MoveRefusal::NotActivated(MoveId(1)))
+            );
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ Raft for leadership, capped at seven voters. SWIM gossip to spread the news. eBP
 
 - ### Small enough to hold in a context window.
 
-  Reliaburger has 9 resource kinds and 231 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
+  Reliaburger has 9 resource kinds and 232 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
 
 - ### Rules it can’t talk its way past.
 

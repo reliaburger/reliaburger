@@ -644,6 +644,7 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish move [TARGET]`: Move one replica of an app, and its volumes, to another node (admin only): it stops on its node and starts fresh on the target, keeping its name, service and DNS. `move status` follows moves, `move cancel` stops one before it activates *(0.4.0, not in 0.3.6)*
   - `relish move status [ID]`: One move, or every move the cluster keeps, newest first. Leads with the outcome: source, target, phase and what's unresolved *(0.4.0, not in 0.3.6)*
   - `relish move cancel <ID>`: Cancel a move before it activates (admin only): the replica stays on its source. After activation the target's copy is the current one, and the council refuses *(0.4.0, not in 0.3.6)*
+  - `relish move resolve <ID>`: Release a move's hold on its replica after it activated (admin only): one that needs recovery, or one waiting on its target. The replica stays where it's placed and is scheduled as usual from then on *(0.4.0, not in 0.3.6)*
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost

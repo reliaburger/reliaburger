@@ -720,3 +720,67 @@ bit every placement decision reads, and a move is a placement decision.
 
 The design doc, [`docs/design/moves.md`](../design/moves.md), keeps the full
 table of phases and who moves each one.
+
+### What review found
+
+An independent review of the first version found one hole in safety and two
+in liveness, and every one of them lived in the gap between the model and
+the real node.
+
+The safety hole was a list. The real node decided whether its replica had
+stopped by asking the runtime for its instances and counting the ones in a
+*running* state: `pending`, `starting`, `ready` and so on. `stopping` wasn't
+on the list. A stop takes as long as the app's grace period and its pre-stop
+hook, and longer if the kill fails, and the reconciler's retirement can give
+up waiting. So a source could report `Fenced` while its process was still
+alive, the leader would activate three seconds later, and two copies would
+run. The model never saw it, because its `Stop` took effect at once.
+
+The fix turned the list inside out. `moves::node::may_still_run` says an
+instance may still run unless the runtime says it has *stopped*: stopping
+counts, a failed instance counts unless its exit is confirmed, a state word
+this code has never heard of counts, and so does an instance whose id
+doesn't name an ordinal. An allow-list of "what's alive" fails open the day
+someone adds a state; a deny-list of "what's definitely dead" fails closed.
+For a fence, closed is the only acceptable way to fail.
+
+The model changed too. A stop now takes several ticks, the runtime lists the
+replica as `stopping` meanwhile, and `decide` reports from the inventory as
+it stands, not as it will be once this pass's stops land. With the old rule
+put back, the model fails within a few hundred steps
+("activation of m3 committed while the source still runs").
+
+The liveness holes were about nodes that die. After activation the move held
+its replica on the target until it saw the replica healthy, with no deadline,
+and a move marked `recovery-required` held it there for good, with no command
+to let it go. A target that died after activation pinned its replica to a
+dead node, where ordinary failover would have moved it in seconds. Moving
+made a node failure worse than not moving.
+
+So a move now has a way to end without completing: `Released`. The leader
+releases a move whose target is down or retired, and `relish move resolve`
+releases one an operator has looked at. Either way the move stops holding the
+replica, and the scheduler places it as it would any other. Every phase after
+activation has a deadline that ends in `recovery-required` rather than
+waiting forever. Before activation, the leader now cancels as soon as it can
+tell the move can't finish: a target that's down, cordoned or retired, or a
+source that died before it fenced. And the state machine refuses to activate
+onto a retired or cordoned target, because writing a placement onto a
+retired node would have made the scheduler's next all-or-nothing pass for
+that app fail, again and again.
+
+The model now kills nodes with their containers, brings some of them back
+later and some never, and lets ordinary scheduling re-place a replica that no
+move holds. Its last check became a liveness check: once the faults stop, the
+replica must end up running on exactly one live node. With the release taken
+out, it fails ("placed on n0 (dead: true) but running on []").
+
+Two smaller fixes are worth a sentence each. The deadlines used to compare
+the leader's clock with a timestamp another leader had written into the
+record, so a new leader whose clock ran ahead could cancel a healthy move the
+moment it took over. Now each leader times a phase from when it first saw it,
+with an `Instant` it keeps in memory and forgets when it stops leading. And
+the node's fence now records which council its epochs belong to, the root
+CA and the recovery epoch, so a council recovered from an old backup, whose
+epochs start again from zero, doesn't find every replica a node once gave up
+stripped from it forever.
