@@ -14,9 +14,14 @@ use bun_process::{
     wait_for_relish_output, write_portable_node_config,
 };
 
-/// Long enough for a loaded runner to launch and refuse once, far shorter
-/// than the deploy's health budget the old behaviour waited out.
-const FAIL_FAST: Duration = Duration::from_secs(15);
+/// Long enough for a loaded runner, or a coverage build on a busy host, to
+/// launch and refuse once (#2955), far shorter than [`HEALTH_BUDGET`], which
+/// the old behaviour waited out.
+const FAIL_FAST: Duration = Duration::from_secs(45);
+
+/// The manifest's deploy health budget: far past [`FAIL_FAST`], so a deploy
+/// that waits it out can't be mistaken for one that failed fast.
+const HEALTH_BUDGET: &str = "10m";
 
 #[test]
 fn a_process_app_with_a_missing_binary_fails_fast_with_binary_not_found() {
@@ -38,7 +43,13 @@ fn a_process_app_with_a_missing_binary_fails_fast_with_binary_not_found() {
     wait_for_relish(&mut bun, &["--endpoint", &endpoint, "status"]);
 
     let manifest = root.path().join("ghost.toml");
-    std::fs::write(&manifest, format!("[app.ghost]\nexec = {missing:?}\n")).unwrap();
+    std::fs::write(
+        &manifest,
+        format!(
+            "[app.ghost]\nexec = {missing:?}\n[app.ghost.deploy]\nhealth_timeout = {HEALTH_BUDGET:?}\n"
+        ),
+    )
+    .unwrap();
     let started = Instant::now();
     let apply = run_relish(&["--endpoint", &endpoint, "apply", manifest.to_str().unwrap()]);
     let elapsed = started.elapsed();

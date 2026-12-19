@@ -90,7 +90,9 @@ class WarmExecutablesTests(unittest.TestCase):
         # would, so the timeout only has to cover its run.
         subprocess.run([str(relish), "--help"], env=dict(os.environ, CALLS=os.devnull),
                        check=True, timeout=120)
-        status, output = self.run_warm(timeout=0.5)
+        # Three seconds, still a tenth of the hang: 0.5 s left a loaded
+        # host's healthy run too little (#2955).
+        status, output = self.run_warm(timeout=3)
         self.assertEqual(status, 0)
         self.assertIn("bun did not exit", output)
         self.assertEqual(self.calls_made(), [f"{relish} --help"])

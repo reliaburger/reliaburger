@@ -687,15 +687,13 @@ async fn runc_cancelling_an_array_interrupts_a_slow_cold_pull() {
         () = fixture.registry.wait_for_blob_bytes(INTO_THE_LAYER, Duration::from_secs(60)) => {}
     }
     cancel.cancel();
-    let cancelled_at = std::time::Instant::now();
+    // The pull takes 600 s, so a cancel that waited for it would run past
+    // this guard by minutes. Tearing the partial launch down takes about a
+    // second, which a busy host stretches; a 5 s bound on it said nothing
+    // the guard doesn't (#2955).
     let outcome = tokio::time::timeout(Duration::from_secs(30), running)
         .await
         .expect("cancel did not interrupt the cold pull");
-    assert!(
-        cancelled_at.elapsed() < Duration::from_secs(5),
-        "cancel waited {:?} for the cold pull",
-        cancelled_at.elapsed()
-    );
     assert_eq!(outcome.result.not_run, TASKS, "{outcome:?}");
     assert_eq!(outcome.result.succeeded, 0, "{outcome:?}");
     assert_eq!(outcome.result.failed_count, 0, "{outcome:?}");
@@ -1438,7 +1436,7 @@ async fn runc_common_job_api_runs_encrypted_singletons_and_gates_hooks_on_accept
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !council.is_leader().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1819,7 +1817,9 @@ async fn runc_reusable_commands_keep_the_container_but_retire_task_state_and_idl
         Some(launcher),
         "a second command must retain the same owned container"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Hang guards here and below: the executor may start cold, and a busy
+    // host stretches that well past a few seconds (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         while budget.available() != Resources::new(500, 64 << 20, 0) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1907,7 +1907,7 @@ async fn runc_reusable_commands_keep_the_container_but_retire_task_state_and_idl
         let long = long.clone();
         async move { runner.run(&long, Duration::from_secs(20), &stopped).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if std::fs::read_to_string(base.join("task/cgroup.procs")).is_ok_and(|p| !p.is_empty())
             {
@@ -1918,7 +1918,7 @@ async fn runc_reusable_commands_keep_the_container_but_retire_task_state_and_idl
     })
     .await
     .expect("cancel regression never started its task");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while runner.active_commands(42, Some(&template)).await != Some(1) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2541,7 +2541,7 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !council.is_leader().await {
             tokio::time::sleep(Duration::from_millis(10)).await
         }
@@ -2882,7 +2882,9 @@ async fn cgroup_host_jobs_reuse_owned_helpers_with_fresh_processes_and_enforced_
     };
     let execution = runner.run(&task, Duration::from_secs(10), &cancel_command);
     let trigger = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // A hang guard: the helper may start cold, and a busy host
+        // stretches that well past a few seconds (#2955).
+        tokio::time::timeout(Duration::from_secs(30), async {
             while runner.active_commands(77, task.template.as_deref()).await != Some(1) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -3364,15 +3366,29 @@ async fn cgroup_host_executor_drains_output_buffered_at_exit() {
     // helper sees the exit. Running, it would drain them as they arrive.
     // Look the helper up only once the command holds its slot: the pool
     // retires an executor idle for a second, and on a loaded host the warm
-    // one can go before the command starts, leaving a stale pid (#715).
-    let python = shell_task(
+    // one can go before the command starts, leaving a stale pid (#715). A
+    // fixed 200 ms used to stand in for "holds its slot"; the pool's own
+    // count of started commands says it (#2955). The task carries a run so
+    // the pool can count it.
+    let mut python = shell_task(
         &template,
         1,
         "exec /usr/bin/python3 -c 'import fcntl, os, time; fcntl.fcntl(1, 1031, 1 << 20); time.sleep(0.5); os.write(1, b\"x\" * 500000)'",
     );
+    python.run = Some(reliaburger::bun::task_executor::RunIdentity {
+        batch_id: 91,
+        task_count: 2,
+        job_name: None,
+    });
     let buffered = runner.run(&python, Duration::from_secs(10), &cancel);
     let pause = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runner.active_commands(91, Some(&template)).await != Some(1) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the buffered command never started");
         let helper = running_helper(&runtime).await;
         kill(helper, Signal::SIGSTOP).unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;

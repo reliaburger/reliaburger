@@ -13,25 +13,95 @@ use super::output::{OutputFormat, print_output, progress};
 use super::quickstart::lima::{GuestFile, Lima, POWER_OFF_DEADLINE};
 use super::quickstart::runner::JOIN_SCRIPT;
 
-/// Command to launch the bun agent in a cluster VM. `--cluster` is essential:
-/// without it the agent ignores the `[cluster]` config and runs single-node.
-/// Launched via `sudo bash -c` so bun gets root (runc/netns) and can write the
-/// log file under `/var/log`.
 /// The command that launches a node's `bun` agent under the given runtime,
-/// at the same OOM score (-900) as the systemd units we ship.
+/// at the same OOM score (-900) as the systemd units we ship. `--cluster` is
+/// essential: without it the agent ignores the `[cluster]` config and runs
+/// single-node. It runs under `sudo bash -c`, so Bun gets root (runc and
+/// network namespaces) and can write its log under `/var/log`.
 ///
 /// `runc` is the default for a realistic cluster; `process` runs workloads as
 /// host processes, which is what the built-in `relish test` suite needs — its
 /// `testapp` workload is a `bun` subcommand, so a process-runtime node runs it
 /// straight from the installed binary with no image.
 fn agent_launch_cmd(runtime: &str) -> String {
-    // The shell lowers its own OOM score first and Bun inherits it, as the
-    // shipped units' `OOMScoreAdjust=-900` would (#984).
-    format!(
-        "echo -900 > /proc/self/oom_score_adj && \
-         nohup bun --cluster --config /etc/reliaburger/node.toml --listen 0.0.0.0:9117 \
-         --runtime {runtime} > /var/log/bun.log 2>&1 &"
+    agent_launch_script(
+        runtime,
+        std::path::Path::new("/proc/self/oom_score_adj"),
+        std::path::Path::new("/var/log/bun.log"),
     )
+}
+
+/// [`agent_launch_cmd`] with the OOM score file and the log file named, so a
+/// test can run the real script on a machine without `/proc` or root.
+fn agent_launch_script(
+    runtime: &str,
+    oom_score_path: &std::path::Path,
+    log_path: &std::path::Path,
+) -> String {
+    let oom_score_path = shell_word(&oom_score_path.to_string_lossy());
+    let log_path = shell_word(&log_path.to_string_lossy());
+    // The shell lowers its own OOM score first and Bun inherits it, as the
+    // shipped units' `OOMScoreAdjust=-900` would (#984). If that fails, the
+    // launch fails rather than start Bun at the default score.
+    //
+    // Only Bun goes to the background, with all three streams away from the
+    // `limactl shell` session. `echo && bun ... &` would background the whole
+    // list as a subshell that keeps the session's stdout open while it waits
+    // on Bun, and `limactl shell` would wait on that pipe for ever (#2975).
+    format!(
+        "echo -900 > {oom_score_path} || exit 1; \
+         nohup bun --cluster --config /etc/reliaburger/node.toml --listen 0.0.0.0:9117 \
+         --runtime {runtime} < /dev/null > {log_path} 2>&1 &"
+    )
+}
+
+/// How long starting one node's agent may take. The launch returns as soon as
+/// Bun is in the background, so this only trips when something holds
+/// `limactl shell`'s output open (#2975) or the VM stops answering.
+const AGENT_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Start a node's `bun` agent with `launch` (from [`agent_launch_cmd`]).
+async fn start_agent(node_name: &str, launch: &str) -> Result<(), RelishError> {
+    start_agent_with("limactl", node_name, launch, AGENT_START_DEADLINE).await
+}
+
+/// [`start_agent`] through the given `limactl` program, failing once
+/// `deadline` passes instead of waiting for ever.
+async fn start_agent_with(
+    limactl_program: &str,
+    node_name: &str,
+    launch: &str,
+    deadline: std::time::Duration,
+) -> Result<(), RelishError> {
+    let args = ["shell", node_name, "sudo", "bash", "-c", launch];
+    let command = format!("limactl shell {node_name} sudo bash -c <bun launch>");
+    // `kill_on_drop` stops `limactl` when the timeout drops the future, so a
+    // hung launch doesn't outlive `relish`.
+    let run = tokio::process::Command::new(limactl_program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(deadline, run)
+        .await
+        .map_err(|_| RelishError::LimaError {
+            command: command.clone(),
+            stderr: format!(
+                "the agent launch on {node_name} did not return within {}s",
+                deadline.as_secs_f32()
+            ),
+        })?
+        .map_err(|e| RelishError::LimaError {
+            command: command.clone(),
+            stderr: e.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(RelishError::LimaError {
+            command,
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn invalid_input(reason: impl Into<String>) -> RelishError {
@@ -975,7 +1045,7 @@ pub async fn create(
     // it: a join token bound to the node's name, then `relish join`.
     progress(output, "  starting bun agents...");
     let launch = agent_launch_cmd(&cluster.runtime);
-    limactl(&["shell", &first_name, "sudo", "bash", "-c", &launch]).await?;
+    start_agent(&first_name, &launch).await?;
     for node in cluster.nodes.iter().skip(1) {
         progress(output, format_args!("  enrolling {}...", node.name));
         enrol(
@@ -985,7 +1055,7 @@ pub async fn create(
             first_ip,
         )
         .await?;
-        limactl(&["shell", &node.name, "sudo", "bash", "-c", &launch]).await?;
+        start_agent(&node.name, &launch).await?;
     }
 
     save_cluster(&cluster)?;
@@ -1212,7 +1282,7 @@ pub async fn start(name: &str, output: OutputFormat) -> Result<(), RelishError> 
     // Restart bun agents with the runtime this cluster was created with.
     let launch = agent_launch_cmd(&cluster.runtime);
     for node in &cluster.nodes {
-        limactl(&["shell", &node.name, "sudo", "bash", "-c", &launch]).await?;
+        start_agent(&node.name, &launch).await?;
     }
 
     print_output(
@@ -1843,12 +1913,123 @@ mod tests {
         // before Bun starts, so Bun and only Bun inherits it (#984).
         let launch = agent_launch_cmd("runc");
         let lowered = launch
-            .find("echo -900 > /proc/self/oom_score_adj")
+            .find("echo -900 > '/proc/self/oom_score_adj'")
             .expect(&launch);
         assert!(
             lowered < launch.find("nohup bun").expect(&launch),
             "{launch}"
         );
+    }
+
+    /// A fake `limactl` that runs `limactl shell NODE sudo bash -c LAUNCH`
+    /// as plain `bash -c LAUNCH` on this machine, with a fake `bun` first on
+    /// its `PATH`. The fake `bun` records its PID and sleeps, standing in
+    /// for an agent that runs until the VM stops.
+    fn fake_lima(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let write_script = |name: &str, body: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        write_script(
+            "bun",
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                dir.join("bun.pid").display()
+            ),
+        );
+        write_script(
+            "limactl",
+            format!(
+                "#!/bin/sh\nPATH='{}':\"$PATH\"\nexport PATH\nshift 3\nexec \"$@\"\n",
+                dir.display()
+            ),
+        )
+    }
+
+    /// Kill the fake `bun` a test started, once it has written its PID.
+    fn kill_fake_bun(dir: &std::path::Path) {
+        let pid_file = dir.join("bun.pid");
+        for _ in 0..50 {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_an_agent_returns_while_bun_keeps_running() {
+        // `limactl shell` returns only when every copy of its output pipe is
+        // closed. The launch used to background the whole `echo && bun`
+        // list, so a subshell holding that pipe waited on Bun for ever and
+        // `relish dev create` hung at "starting bun agents" (#2975).
+        let dir = tempfile::tempdir().unwrap();
+        let limactl = fake_lima(dir.path());
+        let launch = agent_launch_script(
+            "process",
+            &dir.path().join("oom_score_adj"),
+            &dir.path().join("bun.log"),
+        );
+        let started = std::time::Instant::now();
+        let result = start_agent_with(
+            limactl.to_str().unwrap(),
+            "reliaburger-dev-1",
+            &launch,
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        kill_fake_bun(dir.path());
+        result.unwrap();
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        let oom = std::fs::read_to_string(dir.path().join("oom_score_adj")).unwrap();
+        assert_eq!(oom.trim(), "-900");
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_hangs_fails_at_the_deadline() {
+        // Whatever holds the pipe, `create` must fail with an error rather
+        // than sit at "starting bun agents" for ever.
+        let dir = tempfile::tempdir().unwrap();
+        let limactl = fake_lima(dir.path());
+        let started = std::time::Instant::now();
+        let error = start_agent_with(
+            limactl.to_str().unwrap(),
+            "reliaburger-dev-1",
+            "exec sleep 30",
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(error.to_string().contains("reliaburger-dev-1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_oom_score_write_fails_the_launch_instead_of_starting_bun() {
+        // Bun must never run at the default OOM score (#984), and the error
+        // must reach `create` now that the write no longer runs in the
+        // background.
+        let dir = tempfile::tempdir().unwrap();
+        let limactl = fake_lima(dir.path());
+        let launch = agent_launch_script(
+            "process",
+            &dir.path().join("missing").join("oom_score_adj"),
+            &dir.path().join("bun.log"),
+        );
+        let result = start_agent_with(
+            limactl.to_str().unwrap(),
+            "reliaburger-dev-1",
+            &launch,
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!dir.path().join("bun.pid").exists());
     }
 
     #[test]

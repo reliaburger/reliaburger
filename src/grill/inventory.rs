@@ -68,7 +68,9 @@ mod tests {
                 })
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        // Hang guards on in-memory work; the short wait below is the negative
+        // check, which a busy host only makes easier (#2955).
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
             .await
             .unwrap();
         first.abort();
@@ -85,10 +87,11 @@ mod tests {
         .await;
         // Release the surviving operation even if the assertion below fails.
         release.notify_one();
-        let final_read = tokio::time::timeout(Duration::from_secs(1), reader.read(async { Ok(7) }))
-            .await
-            .unwrap()
-            .unwrap();
+        let final_read =
+            tokio::time::timeout(Duration::from_secs(10), reader.read(async { Ok(7) }))
+                .await
+                .unwrap()
+                .unwrap();
         assert!(
             second.is_err(),
             "the timed-out caller released a still-running reader's slot"
@@ -107,8 +110,9 @@ mod tests {
             .read(async { Err::<(), _>(io::Error::other("fixture read failure")) })
             .await;
         assert!(result.is_err());
+        // A hang guard on in-memory work (#2955).
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), reader.read(async { Ok(11) }))
+            tokio::time::timeout(Duration::from_secs(10), reader.read(async { Ok(11) }))
                 .await
                 .unwrap()
                 .unwrap(),

@@ -1,0 +1,16 @@
+# Wyse lab workload for the 0.3.4 lab: six nginx replicas, one CPU each, so they spread over the three nodes (an app with no CPU request packs onto one node).
+
+[app.nginx]
+image = "nginx:alpine"
+port = 80
+replicas = 6
+cpu = "1"
+memory = "16Mi-128Mi"
+
+[app.nginx.health]
+path = "/"
+interval = 5
+timeout = 3
+
+[app.nginx.ingress]
+host = "nginx.localhost"

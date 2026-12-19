@@ -38,6 +38,29 @@ pub struct Paths {
     pub claim_dir: Option<PathBuf>,
     /// `/etc/hostname`: a prepared node is named after its node (#2604).
     pub hostname_file: PathBuf,
+    /// The node's data volume, which [`mark_node_disk`] labels once the
+    /// node is prepared. `None` leaves every volume alone.
+    pub data_volume: Option<DataVolume>,
+}
+
+/// The btrfs filesystem label of a prepared node's data volume. The image
+/// ships the data partition as `reliaburger-data`; [`mark_node_disk`]
+/// relabels its filesystem to this once `node.toml` is in place. The
+/// netboot installer reports every filesystem label on a disk it would
+/// overwrite, so `relish netboot` sees this one without mounting anything
+/// and never wipes the disk unless the operator says yes at its terminal,
+/// even when `--wipe` lists the machine (#2885). The GPT partition name
+/// stays `reliaburger-data`.
+pub const NODE_DATA_LABEL: &str = "reliaburger-node";
+
+/// Where the data volume is mounted, and the `btrfs` program that labels
+/// it.
+#[derive(Debug, Clone)]
+pub struct DataVolume {
+    /// `btrfs`, from btrfs-progs.
+    pub btrfs: PathBuf,
+    /// `/`: the data partition is the appliance's root filesystem.
+    pub mount: PathBuf,
 }
 
 impl Paths {
@@ -51,6 +74,10 @@ impl Paths {
             net_dir: PathBuf::from("/sys/class/net"),
             claim_dir: Some(PathBuf::from("/var/lib/reliaburger/claim")),
             hostname_file: PathBuf::from("/etc/hostname"),
+            data_volume: Some(DataVolume {
+                btrfs: PathBuf::from("btrfs"),
+                mount: PathBuf::from("/"),
+            }),
         }
     }
 
@@ -169,6 +196,8 @@ pub async fn run(paths: &Paths) -> Result<Step, PrepareError> {
         say("node.toml is in place");
         // BLOCKING-OK: appliance prepare: its own process, one step at a time before bun starts, with nothing else on its runtime
         name_host(paths);
+        // BLOCKING-OK: appliance prepare: its own process, one step at a time before bun starts, with nothing else on its runtime
+        mark_node_disk(paths);
         // A power cut can land between writing node.toml and clearing the
         // claimed seed below, so clear it here too.
         clear_claimed_seed(paths).await;
@@ -197,6 +226,8 @@ pub async fn run(paths: &Paths) -> Result<Step, PrepareError> {
                 say("node.toml is in place");
                 // BLOCKING-OK: appliance prepare: its own process, one step at a time before bun starts, with nothing else on its runtime
                 name_host(paths);
+                // BLOCKING-OK: appliance prepare: its own process, one step at a time before bun starts, with nothing else on its runtime
+                mark_node_disk(paths);
                 clear_claimed_seed(paths).await;
                 if let (Some(Source::Stick { file }), Some(Seed::V1 { config, .. })) =
                     (&source, &seed)
@@ -795,6 +826,47 @@ pub fn name_host(paths: &Paths) {
     }
 }
 
+/// Label a prepared node's data volume [`NODE_DATA_LABEL`], so the
+/// netboot installer's disk report shows `relish netboot` that wiping
+/// this disk loses a node (#2885). Only once `node.toml` is in place, and
+/// only if the label isn't there yet. Best effort: a node whose disk
+/// can't be labelled still starts. Prepare runs it, and bun on every start
+/// on an appliance, so nodes prepared before this get the label too.
+/// Blocking.
+pub fn mark_node_disk(paths: &Paths) {
+    let Some(volume) = &paths.data_volume else {
+        return;
+    };
+    if !paths.node_toml().is_file() {
+        return;
+    }
+    let label = |new: Option<&str>| {
+        let mut command = std::process::Command::new(&volume.btrfs);
+        command.args(["filesystem", "label"]).arg(&volume.mount);
+        command.args(new);
+        command.output()
+    };
+    let current = label(None);
+    if let Ok(output) = &current
+        && output.status.success()
+        && String::from_utf8_lossy(&output.stdout).trim() == NODE_DATA_LABEL
+    {
+        return;
+    }
+    match label(Some(NODE_DATA_LABEL)) {
+        Ok(output) if output.status.success() => say(&format!(
+            "labelled the data volume {NODE_DATA_LABEL}: relish netboot asks before it wipes this disk"
+        )),
+        Ok(output) => say(&format!(
+            "can't label the data volume {NODE_DATA_LABEL}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => say(&format!(
+            "can't label the data volume {NODE_DATA_LABEL}: {error}"
+        )),
+    }
+}
+
 /// A seed's `authorized_keys` (the lab image only: it has sshd) becomes
 /// root's, and starts sshd.
 fn install_ssh_key(paths: &Paths) {
@@ -915,6 +987,7 @@ mod tests {
             net_dir: dir.join("net"),
             claim_dir: None,
             hostname_file: dir.join("hostname"),
+            data_volume: None,
         }
     }
 
@@ -938,6 +1011,98 @@ mod tests {
             std::fs::read_to_string(&paths.hostname_file).unwrap(),
             "wyse-2\n"
         );
+    }
+
+    /// A fake `btrfs` that keeps the label in `<dir>/label` and logs each
+    /// call to `<dir>/calls`. Written beside and renamed into place, so no
+    /// test execs a file that's still open for writing (ETXTBSY).
+    fn fake_btrfs(dir: &Path, label: &str) -> DataVolume {
+        use std::os::unix::fs::PermissionsExt;
+        let state = dir.join("btrfs-state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("label"), format!("{label}\n")).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >>'{state}/calls'\n\
+             if [ $# -eq 4 ]; then printf '%s\\n' \"$4\" >'{state}/label'; else cat '{state}/label'; fi\n",
+            state = state.display()
+        );
+        let staged = dir.join("btrfs.staged");
+        std::fs::write(&staged, script).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let btrfs = dir.join("btrfs");
+        std::fs::rename(&staged, &btrfs).unwrap();
+        DataVolume {
+            btrfs,
+            mount: dir.join("root"),
+        }
+    }
+
+    fn btrfs_calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("btrfs-state/calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn btrfs_label(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("btrfs-state/label"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// #2885: `relish netboot --reinstall --wipe` wiped the cluster's
+    /// leader. A prepared node's data volume carries its own label, which
+    /// the installer's disk report shows relish, so `--wipe` alone can't
+    /// wipe it.
+    #[tokio::test]
+    async fn a_prepared_node_labels_its_data_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = paths(dir.path());
+        paths.data_volume = Some(fake_btrfs(dir.path(), "reliaburger-data"));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_dir.join("node.toml"),
+            "[node]\nname = \"wyse-2\"\n",
+        )
+        .unwrap();
+        assert_eq!(run(&paths).await.unwrap(), Step::Done);
+        assert_eq!(btrfs_label(dir.path()), NODE_DATA_LABEL);
+        let root = dir.path().join("root");
+        assert_eq!(
+            btrfs_calls(dir.path()),
+            [
+                format!("filesystem label {}", root.display()),
+                format!("filesystem label {} {NODE_DATA_LABEL}", root.display()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_data_volume_labelled_already_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = paths(dir.path());
+        paths.data_volume = Some(fake_btrfs(dir.path(), NODE_DATA_LABEL));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_dir.join("node.toml"), "[node]\n").unwrap();
+        mark_node_disk(&paths);
+        let calls = btrfs_calls(dir.path());
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(btrfs_label(dir.path()), NODE_DATA_LABEL);
+    }
+
+    /// Until `node.toml` is written the node holds nothing a reinstall
+    /// would lose, so its disk stays as the image shipped it.
+    #[test]
+    fn a_node_not_yet_prepared_leaves_its_data_volume_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = paths(dir.path());
+        paths.data_volume = Some(fake_btrfs(dir.path(), "reliaburger-data"));
+        mark_node_disk(&paths);
+        assert_eq!(btrfs_calls(dir.path()), Vec::<String>::new());
+        assert_eq!(btrfs_label(dir.path()), "reliaburger-data");
     }
 
     #[test]

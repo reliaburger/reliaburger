@@ -223,7 +223,9 @@ mod tests {
             matches!(&busy, Err(CapacityAdmissionError::Unavailable(why)) if why.contains("busy")),
             "{busy:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // A forecast that waited would wait out its 5 s reply timeout; 4 s
+        // still fails that and leaves a busy host room (#2955).
+        assert!(started.elapsed() < Duration::from_secs(4));
         for task in waiting {
             task.abort();
         }

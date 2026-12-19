@@ -2459,20 +2459,22 @@ pub struct ClusterFaultList {
 /// `?cluster=true`, one row per injection with the nodes it's on.
 ///
 /// A scoped caller (a workload's JWT, or a tenant token) sees only the faults
-/// on its own apps, here and cluster-wide (#2844). Node faults belong to no
-/// tenant, so only an unscoped caller sees them.
+/// on its own apps, here and cluster-wide (#2844), and a caller with a
+/// `[permission]` block only those it grants `fault` on (#2986). Node faults
+/// belong to no tenant, so only an unscoped caller sees them.
 pub(super) async fn fault_list_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     Query(query): Query<FaultListQuery>,
 ) -> Response {
+    let permissions = permission_map(&state).await;
     if query.cluster {
         // Peers answer the service token with every fault they hold, so the
         // scope filter runs here, on the node the caller asked.
         let (faults, warnings) = collect_cluster_faults(&state, CLUSTER_STATUS_TIMEOUT).await;
         let faults = faults
             .into_iter()
-            .filter(|fault| fault_visible_to(auth.as_deref(), fault))
+            .filter(|fault| fault_visible_to(auth.as_deref(), fault, &permissions))
             .collect();
         // One row per injection, however many nodes it's on (#2876).
         let faults = crate::smoker::types::group_injections(faults);
@@ -2486,7 +2488,7 @@ pub(super) async fn fault_list_handler(
         Ok(summaries) => {
             let visible: Vec<_> = summaries
                 .into_iter()
-                .filter(|fault| fault_visible_to(auth.as_deref(), fault))
+                .filter(|fault| fault_visible_to(auth.as_deref(), fault, &permissions))
                 .collect();
             Json(serde_json::json!(visible)).into_response()
         }
@@ -2494,8 +2496,13 @@ pub(super) async fn fault_list_handler(
     }
 }
 
-/// Whether `auth` may see `fault` in a list: always when unscoped, otherwise
-/// only a workload fault on an app in its scope.
+/// Whether `auth` may see `fault` in a list: exactly when it could clear it.
+///
+/// A workload fault needs the caller's scope to cover its target app and
+/// namespace, and its `[permission]` block, if it has one, to grant `fault`
+/// there, the two checks [`fault_ids_in_clear_scope`] makes (#2986). A node
+/// fault belongs to no tenant, so it needs an unscoped caller whose block,
+/// if any, grants `fault` across the cluster.
 ///
 /// A network fault counts as its target's, never its source's. Its source
 /// app is always in the fault's own namespace, so for a namespace-scoped
@@ -2505,15 +2512,44 @@ pub(super) async fn fault_list_handler(
 pub(super) fn fault_visible_to(
     auth: Option<&crate::sesame::auth::AuthContext>,
     fault: &crate::smoker::types::FaultSummary,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
 ) -> bool {
-    if crate::sesame::auth::require_unscoped(auth).is_ok() {
-        return true;
-    }
-    match fault.namespace.as_deref() {
-        Some(namespace) if !fault.target_service.is_empty() => {
-            crate::sesame::auth::authorize_scoped(auth, &fault.target_service, namespace).is_ok()
+    fault_target_visible_to(
+        auth,
+        &fault.target_service,
+        fault.namespace.as_deref(),
+        permissions,
+    )
+}
+
+/// [`fault_visible_to`] for a fault known only by its target: `service` in
+/// `namespace` for a workload fault, no namespace or no service for a node
+/// fault. The cluster summary's fault lines carry no more than that, and
+/// pass the same check (#3019).
+pub(super) fn fault_target_visible_to(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    service: &str,
+    namespace: Option<&str>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) -> bool {
+    let action = crate::config::PermissionAction::Fault;
+    match namespace {
+        Some(namespace) if !service.is_empty() => {
+            crate::sesame::auth::authorize_scoped(auth, service, namespace).is_ok()
+                && crate::sesame::auth::authorize_permission(
+                    auth,
+                    action,
+                    service,
+                    namespace,
+                    permissions,
+                )
+                .is_ok()
         }
-        _ => false,
+        _ => {
+            crate::sesame::auth::require_unscoped(auth).is_ok()
+                && crate::sesame::auth::authorize_cluster_permission(auth, action, permissions)
+                    .is_ok()
+        }
     }
 }
 
@@ -2532,6 +2568,7 @@ mod tests {
             author: None,
             id,
             fault_type: "pause".to_string(),
+            kind: crate::smoker::types::FaultType::Pause,
             target_service: service.to_string(),
             namespace: namespace.map(str::to_string),
             target_instance: None,
@@ -2627,5 +2664,50 @@ mod tests {
             )),
             vec![1]
         );
+    }
+
+    #[test]
+    fn a_list_leaves_out_the_apps_its_permission_block_does_not_grant() {
+        // A token scoped to `shop` whose block grants `fault` on `web` only
+        // sees `shop/web`'s fault, and not `shop/api`'s (#2986).
+        let mut permissions = std::collections::BTreeMap::new();
+        permissions.insert(
+            "chaos".to_string(),
+            crate::config::PermissionSpec {
+                actions: vec!["fault".to_string()],
+                apps: vec!["web".to_string()],
+                namespaces: None,
+            },
+        );
+        let on_web = fault(1, "web", Some("shop"));
+        let on_api = fault(2, "api", Some("shop"));
+        let on_node = fault(3, "", None);
+        let scoped = deployer(Some(&["shop"]));
+        assert!(fault_visible_to(Some(&scoped), &on_web, &permissions));
+        assert!(!fault_visible_to(Some(&scoped), &on_api, &permissions));
+        assert!(!fault_visible_to(Some(&scoped), &on_node, &permissions));
+        // The block narrows an unscoped token the same way, and a grant on
+        // one app doesn't reach the node faults, which need it cluster-wide.
+        let unscoped = deployer(None);
+        assert!(fault_visible_to(Some(&unscoped), &on_web, &permissions));
+        assert!(!fault_visible_to(Some(&unscoped), &on_api, &permissions));
+        assert!(!fault_visible_to(Some(&unscoped), &on_node, &permissions));
+    }
+
+    #[test]
+    fn a_list_without_a_permission_block_follows_the_scope_alone() {
+        let none = std::collections::BTreeMap::new();
+        let on_api = fault(2, "api", Some("shop"));
+        let elsewhere = fault(4, "api", Some("other"));
+        let on_node = fault(3, "", None);
+        let scoped = deployer(Some(&["shop"]));
+        assert!(fault_visible_to(Some(&scoped), &on_api, &none));
+        assert!(!fault_visible_to(Some(&scoped), &elsewhere, &none));
+        assert!(!fault_visible_to(Some(&scoped), &on_node, &none));
+        let unscoped = deployer(None);
+        for listed in [&on_api, &elsewhere, &on_node] {
+            assert!(fault_visible_to(Some(&unscoped), listed, &none));
+            assert!(fault_visible_to(None, listed, &none));
+        }
     }
 }

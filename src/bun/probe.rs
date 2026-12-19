@@ -365,9 +365,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_tcp_probe_fails_on_a_refusing_port() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Port 1 refuses at once: a port from `bind(0)`, once dropped, can be
+        // handed to another process that answers (#1844, #3030).
+        let port = crate::refused_address::refused_address().port();
         let status = probe(&tcp_config(port, Duration::from_secs(2)), "127.0.0.1")
             .await
             .unwrap();
