@@ -913,16 +913,19 @@ One row per node: `NODE ADDRESS STATE COUNCIL LEADER VERSION CPU MEM DISK
 ALLOCATED`, problems first. `STATE` is the gossip state, with `cordoned` or
 `disk` (disk pressure, 85% or more) added, as in `alive,cordoned`.
 `ALLOCATED` is what the scheduler has placed there (`cpu 75% mem 25%`). Under
-the table, a line names each cordoned node and what cordoned it (the bun
-upgrade or the OS rollout, with the command that shows its progress), and a
+the table, a line names each cordoned node, every reason it's cordoned for
+(an operator, the bun upgrade, the OS rollout or a node-drain fault), who set
+each and when, and the commands that say more, and a
 line names each node that didn't answer and why. `--unhealthy` keeps nodes
 that aren't alive, are cordoned, are under disk pressure or didn't answer.
 `-o json` adds `version`, `cpu_percent`, `memory_percent`, `disk_percent`,
-`allocated`, `cordoned`, `cordoned_by` (`upgrade`, `os_rollout` or null),
-`disk_pressure` and `unanswered` to each node's record. `relish status`
-counts cordons on its `nodes` line by owner (`1 cordoned by the OS
-rollout`), and its JSON carries `cordoned_by_upgrade` and
-`cordoned_by_os_rollout` beside the `cordoned` total.
+`allocated`, `cordoned`, `cordoned_by` (a list of `reason`, `set_by` and `set_at_unix_ms`,
+empty when it isn't cordoned), `disk_pressure` and `unanswered` to each
+node's record. `relish status` counts cordons on its `nodes` line by reason
+(`1 cordoned by the OS rollout`), a node held for two reasons counted under
+both, and its JSON carries `cordoned_by_operator`, `cordoned_by_upgrade`,
+`cordoned_by_os_rollout` and `cordoned_by_fault` beside the `cordoned`
+total. All of it reads the council's one cordon record (#2106).
 
 **`relish apply <path>`**
 
