@@ -712,6 +712,20 @@ mod tests {
         );
     }
 
+    /// #2106: an operator's cordon and a node-drain fault's are each named,
+    /// a node holding both counted under both.
+    #[test]
+    fn every_cordon_reason_is_named() {
+        let mut summary = healthy();
+        let nodes = summary.nodes.value.as_mut().unwrap();
+        nodes.cordoned = 1;
+        nodes.cordoned_by_operator = 1;
+        nodes.cordoned_by_fault = 1;
+        let data = status_data(summary, checked(0, 0));
+        assert_eq!(data.verdict, Verdict::Healthy);
+        insta::assert_snapshot!(render(&data, false));
+    }
+
     #[test]
     fn a_node_that_did_not_answer_makes_its_sections_partial() {
         let mut summary = healthy();

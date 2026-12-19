@@ -8,7 +8,8 @@ connection, so the test talks to a stranger.
 
 These ports come from the range the Rust fixtures lease from
 (reliaburger::testkit::ports::TEST_PORTS), below every ephemeral range, and
-take the same lease: an flock on $TMPDIR/reliaburger-test-ports-$EUID/<port>.
+take the same lease: an flock on $TMPDIR/reliaburger-test-ports-$EUID/<port>
+($RELIABURGER_SHARED_TMPDIR when a run's $TMPDIR is its own).
 So a Python test and a Rust test running side by side never get the same
 port. A lease is held until this process exits.
 """
@@ -26,9 +27,13 @@ _held = []
 
 
 def lease_directory():
-    """Where the leases live: Rust's std::env::temp_dir() reads TMPDIR and
-    falls back to /tmp, so this does too (tempfile.gettempdir() may not)."""
-    return os.path.join(os.environ.get("TMPDIR") or "/tmp", f"reliaburger-test-ports-{os.geteuid()}")
+    """Where the leases live, as src/testkit/ports.rs puts them: in
+    $RELIABURGER_SHARED_TMPDIR, which scripts/ci/tmp_leaks.py sets to the
+    temporary directory every run shares when it gives a run its own (#3039),
+    else where Rust's std::env::temp_dir() looks: TMPDIR, then /tmp
+    (tempfile.gettempdir() may not)."""
+    base = os.environ.get("RELIABURGER_SHARED_TMPDIR") or os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(base, f"reliaburger-test-ports-{os.geteuid()}")
 
 
 def _free(port):
