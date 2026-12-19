@@ -241,8 +241,7 @@ impl Fixture {
             seeds,
             // Cancelling a node's own token kills that node only.
             shutdown: self.root.child_token(),
-            data_dir_prefix: "rb-failover",
-            data_root: Some(self.data.path().to_path_buf()),
+            data_root: self.data.path().to_path_buf(),
             stale_report_timeout_secs: 10,
             stale_node_grace: None,
             metrics_rollup: None,

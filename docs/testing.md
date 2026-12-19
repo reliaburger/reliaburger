@@ -29,6 +29,7 @@ run it.
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
 | Filter test names | Every `test(NAME)` and `test(=NAME)` in a Makefile `-E` filter or a workflow's `filter:` line names a test the source still defines, so a gated target can't claim a deleted test ([#2589](https://github.com/reliaburger/reliaburger/issues/2589)). It greps the source for `fn NAME`, with no build; an exact name must sit in its module, and regex predicates are skipped | [`filter_names.py`](../scripts/ci/filter_names.py) and its tests | `make test-ci-scripts` |
+| Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests and every script suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts` |
 
 `make ci` runs the portable set locally, the same way CI does, quickest
 first: formatting, the ignored-test owner check and the CI scripts' tests
@@ -66,8 +67,10 @@ disclaims responsibility (`posix_spawn` with
 `responsibility_spawnattrs_setdisclaim`); the measurements are in the book's
 [Chapter 14](book/14-changing-the-tyres.md#the-deadline-was-timing-macos-not-the-candidate).
 
-`make test` runs the suite with a `TMPDIR` of its own (`/tmp/rbt.XXXXXX`,
-short so an owner's socket path fits), and after it runs
+`make test` runs the suite with a `TMPDIR` of its own (`/tmp/rb-XXXXXXXX`,
+short so an owner's socket path fits, made by the
+[leak guard](#temporary-files), which fails the run if a test leaves
+anything in it), and after it runs
 [`leftover_processes.py`](../scripts/ci/leftover_processes.py). Any process
 still running a binary from the run's target directory (`bun`, a process
 owner, `testapp`, `relish`) that started during the run gets ten seconds to
@@ -2423,6 +2426,82 @@ wider window to catch the same bug.
 The same check for job outcomes (exactly one completion per task-array chunk)
 is later work.
 
+## Temporary files
+
+A test cleans up what it creates in `$TMPDIR`. macOS never empties that
+directory short of a reboot, and by December 2026 a few weeks of `make ci`,
+the gated suites and the script tests had left about 275,000 entries, some
+45 GB, on the Studio ([#3039](https://github.com/reliaburger/reliaburger/issues/3039)).
+
+[`scripts/ci/tmp_leaks.py`](../scripts/ci/tmp_leaks.py) keeps it that way.
+`make test`, `make test-macos`, `make test-doc` and each suite of
+`make test-ci-scripts` run under it: it gives the command a fresh directory
+inside your `$TMPDIR` (in `/tmp` for `make test`) as its `TMPDIR` (and `TMP` and `TEMP`), and when the
+command exits, anything left there fails the run, listed by name with the
+random tails folded:
+
+```text
+tmp_leaks: `cargo nextest run ...` left 3 entries in its temporary directory (#3039, docs/testing.md):
+  2  .tmp*
+  1  reliaburger-build-test
+```
+
+The guard removes the directory either way, so a failed run doesn't leak
+either; `python3 scripts/ci/tmp_leaks.py --keep -- COMMAND` keeps it for a
+look. To find which test leaked, run a narrower filter under the guard
+(`python3 scripts/ci/tmp_leaks.py -- cargo nextest run -E 'test(/^bun::api::/)'`).
+
+The usual causes, and their fixes:
+
+- **`TempDir::keep()` in a test.** It turns the guard into a bare path that
+  nothing deletes. Keep the `TempDir` alive for as long as the test needs
+  it; return it from a setup helper beside what it built, as
+  `setup_with_leases_council_and_arrays` in `src/bun/api/tests.rs` does.
+  Production code keeps a directory on purpose (a staged transaction, an
+  unpublished artefact); a test doesn't.
+- **A path built from `std::env::temp_dir()`.** A fixed or port-numbered
+  name outlives the test. Put it inside a `TempDir`. A wired cluster node
+  takes a `data_root` the test owns, which is no longer optional.
+- **Something beside a `TempDir`, not in it.** The Raft directory's
+  recovery lock goes next to the directory, as `raft.recovery-lock`, so a
+  Raft directory that *is* a `TempDir` leaves the lock loose in `$TMPDIR`.
+  Use a subdirectory, `tempdir.path().join("raft")`.
+- **A background task that outlives its directory.** A task still running
+  when the test's `TempDir` drops (a task-array leader loop, a blocking
+  write in flight) creates its files again after the delete. Stop the task
+  and await it before the directory goes, or, where the fixture can't, use
+  `process_scratch_dir()` from
+  [`tests/support/process_scratch.rs`](../tests/support/process_scratch.rs)
+  (`crate::process_scratch` in the library's tests; `ScratchDir` stands in
+  for a fixture's `TempDir` where callers only read `path()`): a directory under one
+  root per test process, which `atexit` removes when the process exits.
+  Nextest runs each test in its own process, so that is the test's end.
+  The registry tests' `test_state` uses one: a test that drops a stalled
+  upload leaves Pickle's `initiate_upload` blocking task to create the
+  upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
+  start a node again on the directory a stopped one left.
+- **Python's `tempfile.mkdtemp()` with no cleanup.** Use
+  `tempfile.TemporaryDirectory()`, with `self.addCleanup(directory.cleanup)`
+  in `setUp`. The gym's tests import `setUpModule` and `tearDownModule` from
+  [`scripts/gym/module_tmp.py`](../scripts/gym/module_tmp.py), which points
+  `tempfile` and `$TMPDIR` at one directory per test module and removes it,
+  because the code they drive makes its own scratch directories too.
+
+A few things must be shared with other runs, at the same time or later, and
+so can't live in a private directory: the [port leases](#how-tests-get-ports)
+that keep two agents' runs off each other's ports, and the fixture scripts
+and installer tools that macOS assesses once per content
+(`tests/support/first_launch.rs`, `scripts/release/test_installer_path.py`).
+They go in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to your own
+`$TMPDIR`; each is one directory per user that doesn't grow from run to run.
+
+The gated suites (`make test-cluster`, `test-slow`, `test-linux` and the
+rest) don't run under the guard. Their fixtures keep a failed run's
+directory for its evidence: the Linux root suites print the fixture path and
+remove it only when the test passes. Note that macOS's `mktemp` with no
+template ignores `$TMPDIR`, so a shell script's leak escapes the guard; give
+it a template, `mktemp -d "${TMPDIR:-/tmp}/name.XXXXXX"`.
+
 ## How tests get ports
 
 Several test processes share one host: two agents' `make test` and
@@ -2442,8 +2521,9 @@ through
   `bind(0)` for a port Bun binds later: on macOS the next outgoing
   connection anywhere on the host gets it.
 - Each port is leased: a file lock under
-  `$TMPDIR/reliaburger-test-ports-<uid>/` that every helper checks before it
-  hands the port out. `reserve_port_block_lease` returns the lease as a
+  `$RELIABURGER_SHARED_TMPDIR/reliaburger-test-ports-<uid>/` (your own
+  `$TMPDIR` outside the [leak guard](#temporary-files)) that every helper
+  checks before it hands the port out. `reserve_port_block_lease` returns the lease as a
   guard; keep it for as long as anything may bind the port, restarts and
   upgrade execs included. `reserve_address`, `reserve_ports` and
   `reserve_port_block` keep theirs until the test process exits, which under
