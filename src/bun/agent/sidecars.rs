@@ -1809,6 +1809,46 @@ mod tests {
         app.sidecar
     }
 
+    /// #1315: while the kill a failing health check asked for is in
+    /// flight, the sidecar's identity isn't free: its instance counts as
+    /// relaunching, and the sidecar isn't due, even once a sweep has seen
+    /// it exit, until the kill has ended.
+    #[test]
+    fn a_health_checks_kill_in_flight_holds_the_sidecars_identity() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        let app: AppSpec = toml::from_str(
+            "image = \"a:1\"\n[[sidecar]]\nname = \"proxy\"\n\
+             [sidecar.health]\nprotocol = \"tcp\"\nport = 9901\n\
+             threshold_unhealthy = 1\nrestart_after = 1\n",
+        )
+        .unwrap();
+        sidecars.register(&parent, &app.sidecar).unwrap();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let mut outcome = None;
+        for now in [start, later] {
+            let (_, epoch) = sidecars.begin_probe(&proxy).unwrap();
+            outcome = sidecars.apply_probe(
+                &proxy,
+                epoch,
+                Ok(crate::bun::health::HealthStatus::Timeout),
+                now,
+            );
+        }
+        assert!(outcome.unwrap().restart);
+        assert!(sidecars.relaunching(&parent));
+
+        assert!(sidecars.mark_exited(&proxy, later));
+        assert!(sidecars.due(later + SIDECAR_MAX_BACKOFF).is_empty());
+        assert!(
+            !sidecars.health_kill_ended(&proxy, 0),
+            "of an earlier runtime"
+        );
+        assert!(!sidecars.relaunching(&parent));
+        assert_eq!(sidecars.due(later).len(), 1);
+    }
+
     #[test]
     fn the_first_restart_is_at_once_and_later_ones_back_off_to_a_minute() {
         assert_eq!(sidecar_backoff(0), Duration::ZERO);
