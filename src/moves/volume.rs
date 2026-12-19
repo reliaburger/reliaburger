@@ -187,18 +187,19 @@ pub enum TransferError {
     #[error("{0:?} is neither a directory, a file nor a symlink; a volume can't move with it")]
     Unsupported(String),
     /// I/O.
-    #[error("{context}: {source}")]
+    #[error("{context}: {error}")]
     Io {
         /// What was being done.
         context: String,
-        /// The error.
-        source: io::Error,
+        /// The error, printed in the message (so not also returned as the
+        /// source).
+        error: io::Error,
     },
 }
 
 fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> TransferError {
     let context = context.into();
-    move |source| TransferError::Io { context, source }
+    move |error| TransferError::Io { context, error }
 }
 
 impl VolumeManifest {
@@ -604,7 +605,7 @@ pub fn import(
         if crash(step) {
             Err(TransferError::Io {
                 context: format!("crash injected after {step:?}"),
-                source: io::Error::other("crash"),
+                error: io::Error::other("crash"),
             })
         } else {
             Ok(())
@@ -659,7 +660,7 @@ pub fn import(
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| TransferError::Io {
         context: "encode the receipt".into(),
-        source: io::Error::other(error),
+        error: io::Error::other(error),
     })?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(io_error(format!("receipt in {}", parent.display())))?;
@@ -672,7 +673,7 @@ pub fn import(
         .persist(&paths.receipt)
         .map_err(|error| TransferError::Io {
             context: format!("rename the receipt to {}", paths.receipt.display()),
-            source: error.error,
+            error: error.error,
         })?;
     sync_dir(parent)?;
     stop(Step::ReceiptDurable, &mut crash)?;

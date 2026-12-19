@@ -731,7 +731,7 @@ summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.1: its move records and fencing are on the train, and the council refuses to move an app with a managed volume until the transfer lands; the removal a move needs to clear its source copy, `relish volumes delete`, is built on the 0.4.1 train (#2121)."
+evidence = "#657 in 0.4.1: its move records and fencing are on the train; on the step 2 branch a plain-directory volume travels with its replica (verified per file, crash-tested at every step, a test moving one over HTTP between two nodes' APIs), and the source keeps a tombstone that `relish volumes delete` (#2121) removes. Loop-ext4 and Btrfs are step 3."
 
 # --- Registry and images -----------------------------------------------------
 
