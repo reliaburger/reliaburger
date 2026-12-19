@@ -349,12 +349,6 @@ pub fn os_rollout_setter(rollout_id: &str) -> String {
     format!("OS rollout {rollout_id}")
 }
 
-/// Whether `set_by` names an OS rollout, this one or an earlier run's:
-/// the drain records it holds are its own (#661).
-pub fn is_os_rollout_setter(set_by: &str) -> bool {
-    set_by.starts_with("OS rollout ")
-}
-
 /// Who a node-drain fault's mark is set by.
 pub fn fault_setter(sequence: u64) -> String {
     format!("node-drain fault {sequence}")

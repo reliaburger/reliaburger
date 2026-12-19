@@ -599,20 +599,21 @@ rule. Every entry that changes the rollout (`OsRolloutStart`, `Update`,
 match the nodes the rollout holds:
 
 ```rust
-self.state
-    .drains
-    .retain(|node, record| !is_os_rollout_setter(&record.set_by) || holders.contains_key(node));
+self.state.drains.retain(|node, record| {
+    !record.owned_by_os_rollout() || holders.contains_key(node)
+});
 for (node, since_ms) in holders {
     if self
         .state
         .drains
         .get(&node)
-        .is_some_and(|record| !is_os_rollout_setter(&record.set_by))
+        .is_some_and(|record| !record.owned_by_os_rollout())
     {
         continue;
     }
     self.state.drains.insert(node, DrainRecord {
-        set_by: set_by.clone(),
+        set_by: os_rollout_setter(&rollout_id),
+        owner: DrainOwner::OsRollout { rollout_id: rollout_id.clone() },
         started_at_unix_secs: since_ms / 1000,
         timeout_secs: DRAIN_TIMEOUT.as_secs(),
         force: false,
@@ -622,14 +623,30 @@ for (node, since_ms) in holders {
 ```
 
 `retain` keeps the map entries its closure says yes to, Rust's in-place
-filter; Python would build a new dict. The record's start time is the node's
+filter; Python would build a new dict. Whose drain it is lives in its own
+field, `owner`, an enum with `Operator` and `OsRollout { rollout_id }`. The
+first version asked whether `set_by` started with `"OS rollout "`, and the
+review pointed out that `set_by` is an operator's principal, which for an
+OIDC login is whatever the identity provider says. A person whose id
+happened to start that way would have had their drain ended by the rollout.
+A field the operator can't write can't be spoofed by a name. The record's start time is the node's
 `since`, which the leader wrote into the rollout, because the state machine
 mustn't read a clock: every replica applies the same entry, maybe minutes
 apart after a restart, and must end up with the same state. A drain an
 operator started on the node is theirs. The rollout waits on it but never
 rewrites it, and it outlives the rollout. The other way round, `relish
-uncordon` on a node the rollout is about to reboot leaves the rollout's drain
-alone; `relish os abort` is how you end that.
+uncordon` on a node the rollout is about to reboot ends the operator's own
+drain but not the rollout's; `relish os abort` is how you end that.
+
+The review found the gap in that first version. `sync_os_rollout_drains` ran
+only in the rollout's own entries, and a node that's draining makes the
+rollout's step change nothing, so nothing is written for up to half an
+hour. An operator who drained such a node and then ran `relish uncordon`
+removed the only drain record it had, and for that half hour its replicas
+moved the old way, no surge and no floor, which is the dip this chapter is
+about. So `DrainStart`, `DrainEnd` and `DecommissionNode` now end by calling
+the same sync. A rule that holds "after every entry that changes the rollout"
+has to hold after every entry that changes what the rule reads, too.
 
 The leader then reads each held node's drain with `drain::status`, the same
 function `relish drain status` calls, with the node's fresh report from the
@@ -640,11 +657,12 @@ isn't on the list. A volume app keeps its data on the node, and it rides
 through the reboot as it did before drains existed; until cold moves (#657)
 land, that's every volume app.
 
-One cluster gets no list at all: a cluster of one node. Its drain can
+One cluster gets no list at all: a cluster with one live node. Its drain can
 never finish, because there's nowhere to put a replacement, so waiting on it
-would only stall every weekly update for half an hour and then pause. A
-rollout whose plan holds a single node reboots it without waiting, as every
-rollout did before drains.
+would only stall every weekly update for half an hour and then pause. The
+leader counts live gossip members each tick, itself included, rather than
+the rollout's list of nodes: a node that joins after a one-node rollout
+starts is somewhere to move to.
 
 What if the list never empties? Five minutes and reboot anyway was the old
 answer, and it's the one the plan's question 15 rejected: the rollout should
@@ -677,9 +695,30 @@ The last piece is where the moved replicas land. The move plan asked the
 rollout to prefer nodes already on the new image, so most workloads move
 once, old to new, and only the first node's move between two old ones.
 `plan_pass` gives the scheduler's cache the nodes a running rollout has
-finished (`set_preferred_targets`), and `score_nodes` sorts them first right
-after the replica count. Spread still wins: a replica never doubles up on an
+finished (`set_preferred_targets`), and the score gains a part for them,
+`updated`, at weight 10 beside fit's 50. The first version sorted them first
+right after the replica count, above the whole score, and the review asked
+what that does over a long rollout: every placement, a new deploy as well
+as a move, piles onto the first node to finish until it's full, then the
+second, so the cluster gets lopsided just while its nodes go down one by
+one. As a weight, it decides between nodes of about the same room and loses
+to a much emptier one. Outside a rollout every node scores 0 there, so
+nothing changes. Spread still comes first: a replica never doubles up on an
 updated node while an old one has none of the app.
+
+The last resort is the operator's. A drain that keeps stalling, an app
+with nowhere to go, would otherwise pause the rollout every 30 minutes for
+ever. `relish os resume --skip-drain node-2` sets `skip_drain` on that node's
+record, and the rollout reboots it without waiting, which is what every
+rollout did before drains. `resume` refuses a node whose drain hasn't
+stalled, so it can't be used to skip a drain pre-emptively, and the audit
+record names the node.
+
+None of this covers a volume app yet. It's blocked, the rollout doesn't wait
+for it, and it goes down with its node for the reboot, as before. That
+changes with cold moves (#657). Nor does it cover a replica whose host port
+collided with another app's on its node: the pass leaves that one out of the
+drain's surge, as #3090 did, so it moves the old way, stop then start.
 
 The rollout's loop is generic now, `run_rollout<C: OsControl>`, where it
 used to take the HTTP implementation by name. A generic function in Rust is

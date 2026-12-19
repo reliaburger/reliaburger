@@ -99,6 +99,9 @@ pub struct OsNodeRecord {
     pub since: u64,
     /// Unix seconds of the first transient directive failure in a row.
     pub retrying_since: Option<u64>,
+    /// The operator chose to reboot it without waiting on its drain
+    /// (`relish os resume --skip-drain`), after the drain stalled.
+    pub skip_drain: bool,
 }
 
 /// Where one node is.
@@ -217,6 +220,9 @@ pub struct RolloutContext {
     /// Each drained node's drain, as `relish drain status` reads it: from
     /// the council's record and the node's own fresh report.
     pub drains: BTreeMap<String, DrainStatus>,
+    /// How many nodes gossip lists as members now. With one, a drain has
+    /// nowhere to move anything.
+    pub live_nodes: usize,
     /// Unix seconds.
     pub now: u64,
 }
@@ -254,7 +260,7 @@ pub async fn step<C: OsControl>(
         channel_url: rollout.channel_url.clone(),
     };
     let target = rollout.target.clone();
-    let alone = rollout.nodes.len() == 1;
+    let alone = context.live_nodes <= 1;
     let node = &mut rollout.nodes[index];
     let failure = match node.phase.clone() {
         OsNodePhase::Pending => {
@@ -264,9 +270,10 @@ pub async fn step<C: OsControl>(
             None
         }
         OsNodePhase::Draining => {
-            // A lone node has nowhere to move anything to: its work rides
-            // the reboot, as it did before drains.
-            let left = if alone {
+            // A lone node has nowhere to move anything to, and the operator
+            // may tell a stalled one not to wait: its work rides the
+            // reboot, as it did before drains.
+            let left = if alone || node.skip_drain {
                 Vec::new()
             } else {
                 left_on(&node.node_id, context.drains.get(&node.node_id))
@@ -454,6 +461,7 @@ pub fn plan(
             from_version,
             since: now,
             retrying_since: None,
+            skip_drain: false,
         })
         .collect();
     nodes.sort_by_key(|node| (node.node_id == leader, node.council, node.node_id.clone()));
@@ -468,7 +476,28 @@ pub fn plan(
 
 /// Resume a paused rollout under a new id: failed nodes start again from
 /// the beginning, and a stalled drain goes on with a fresh timeout.
-pub fn resume(mut rollout: OsRollout, now: u64) -> OsRollout {
+///
+/// `skip_drain` names a node whose drain stalled that should reboot
+/// without waiting on it any more: what still runs there goes down with
+/// the node, as before drains. Any other node is refused, with the reason.
+pub fn resume(
+    mut rollout: OsRollout,
+    now: u64,
+    skip_drain: Option<&str>,
+) -> Result<OsRollout, String> {
+    if let Some(name) = skip_drain {
+        let node = rollout
+            .nodes
+            .iter_mut()
+            .find(|node| node.node_id == name)
+            .ok_or_else(|| format!("{name} isn't in OS rollout {}", rollout.rollout_id))?;
+        if !matches!(node.phase, OsNodePhase::DrainStalled { .. }) {
+            return Err(format!(
+                "{name}'s drain hasn't stalled, so there's no drain to skip"
+            ));
+        }
+        node.skip_drain = true;
+    }
     rollout.rollout_id = format!("{}-retry", rollout.rollout_id);
     rollout.phase = OsRolloutPhase::Running;
     for node in &mut rollout.nodes {
@@ -478,7 +507,7 @@ pub fn resume(mut rollout: OsRollout, now: u64) -> OsRollout {
             _ => {}
         }
     }
-    rollout
+    Ok(rollout)
 }
 
 /// [`OsControl`] over each node's bun API.
@@ -639,10 +668,18 @@ pub async fn run_rollout<C: OsControl>(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
+        // This node counts whether or not gossip lists itself.
         let members: BTreeSet<String> = membership
             .iter()
-            .filter(|member| member.state != crate::mustard::state::NodeState::Dead)
+            .filter(|member| {
+                matches!(
+                    member.state,
+                    crate::mustard::state::NodeState::Alive
+                        | crate::mustard::state::NodeState::Suspect
+                )
+            })
             .map(|member| member.node_id.0.clone())
+            .chain(std::iter::once(self_node_id.clone()))
             .collect();
         // Read in one statement, with no other watch borrow held and
         // nothing awaited: two borrows at once can deadlock (#1273).
@@ -650,6 +687,7 @@ pub async fn run_rollout<C: OsControl>(
         let context = RolloutContext {
             quorum_ok: crate::upgrade::orchestrator::live_quorum_headroom_ok(configured, live),
             drains,
+            live_nodes: members.len(),
             now,
         };
         let next = step(rollout.clone(), &control, &context).await;
@@ -787,6 +825,7 @@ mod tests {
         RolloutContext {
             quorum_ok: true,
             drains: BTreeMap::new(),
+            live_nodes: 3,
             now,
         }
     }
@@ -1013,20 +1052,14 @@ mod tests {
         .await;
         assert_eq!(again, rollout);
 
-        let resumed = resume(rollout, 5000);
+        let resumed = resume(rollout, 5000, None).unwrap();
         assert_eq!(resumed.nodes[0].phase, OsNodePhase::Draining);
         assert_eq!(resumed.nodes[0].since, 5000, "a fresh timeout");
         assert!(resumed.is_node_cordoned("w1"));
     }
 
-    /// A one-node cluster has nowhere to move anything, so its drain can't
-    /// finish: the rollout reboots the node without waiting on it, as a
-    /// rollout did before drains, rather than stall for half an hour and
-    /// pause on a cluster that can never do better.
-    #[tokio::test]
-    async fn a_lone_node_reboots_without_waiting_on_its_drain() {
-        let fleet = Fleet::default();
-        let rollout = plan(
+    fn solo_rollout() -> OsRollout {
+        plan(
             "r1",
             "2026.42.0",
             "https://example/os-channel.json",
@@ -1038,13 +1071,72 @@ mod tests {
                 "2026.41.0".into(),
             )],
             0,
-        );
-        let rollout = step(rollout, &fleet, &context(0)).await;
-        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Draining);
+        )
+    }
+
+    /// A one-node cluster has nowhere to move anything, so its drain can't
+    /// finish: the rollout reboots the node without waiting on it, as a
+    /// rollout did before drains, rather than stall for half an hour and
+    /// pause on a cluster that can never do better. "One node" is the live
+    /// membership, not the rollout's list (the review of #3106): a node
+    /// that joined after the rollout started is somewhere to move to.
+    #[tokio::test]
+    async fn a_lone_node_reboots_without_waiting_on_its_drain() {
         let mut stuck = drained("solo");
         stuck.moving.push(workload("web", 0));
-        let rollout = step(rollout, &fleet, &draining(10, stuck)).await;
+
+        let fleet = Fleet::default();
+        let mut alone = context(0);
+        alone.live_nodes = 1;
+        let rollout = step(solo_rollout(), &fleet, &alone).await;
+        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Draining);
+        let mut alone = draining(10, stuck.clone());
+        alone.live_nodes = 1;
+        let rollout = step(rollout, &fleet, &alone).await;
         assert_eq!(rollout.nodes[0].phase, OsNodePhase::Updating);
+
+        // Another node has joined since: the drain has somewhere to go.
+        let mut joined = draining(10, stuck);
+        joined.live_nodes = 2;
+        let rollout = step(
+            step(solo_rollout(), &fleet, &context(0)).await,
+            &fleet,
+            &joined,
+        )
+        .await;
+        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Draining);
+    }
+
+    /// The review of #3106 (L2): a drain that keeps stalling has an
+    /// escape. `relish os resume --skip-drain NODE` reboots that node
+    /// without waiting on its drain, for a stalled node only.
+    #[tokio::test]
+    async fn resume_can_skip_a_stalled_nodes_drain_and_only_a_stalled_ones() {
+        let fleet = Fleet::default();
+        let mut rollout = step(three_nodes(), &fleet, &context(0)).await;
+        let mut busy = drained("w1");
+        busy.moving.push(workload("web", 2));
+        rollout = step(
+            rollout,
+            &fleet,
+            &draining(DRAIN_TIMEOUT.as_secs(), busy.clone()),
+        )
+        .await;
+        assert!(matches!(
+            rollout.nodes[0].phase,
+            OsNodePhase::DrainStalled { .. }
+        ));
+
+        assert!(
+            resume(rollout.clone(), 5000, Some("n2")).is_err(),
+            "n2 hasn't stalled"
+        );
+        assert!(resume(rollout.clone(), 5000, Some("nope")).is_err());
+        let resumed = resume(rollout, 5000, Some("w1")).unwrap();
+        assert!(resumed.nodes[0].skip_drain);
+        let stepped = step(resumed, &fleet, &draining(5010, busy)).await;
+        assert_eq!(stepped.nodes[0].phase, OsNodePhase::Updating);
+        assert_eq!(*fleet.directed.lock().unwrap(), ["10.0.0.3:9117"]);
     }
 
     /// An abort ends the rollout's hold on every node, a stalled drain's
@@ -1134,7 +1226,7 @@ mod tests {
         let again = step(rollout.clone(), &fleet, &context(200)).await;
         assert_eq!(again, rollout);
 
-        let resumed = resume(rollout, 300);
+        let resumed = resume(rollout, 300, None).unwrap();
         assert_eq!(resumed.rollout_id, "r1-retry");
         assert_eq!(resumed.phase, OsRolloutPhase::Running);
         assert_eq!(resumed.nodes[0].phase, OsNodePhase::Pending);
@@ -1221,7 +1313,7 @@ mod tests {
             Some("2026.42.0".into()),
         );
 
-        rollout = resume(rollout, 200);
+        rollout = resume(rollout, 200, None).unwrap();
         rollout = step(rollout, &fleet, &context(210)).await;
         rollout = step(rollout, &fleet, &draining(220, drained("w1"))).await;
         assert_eq!(rollout.nodes[0].phase, OsNodePhase::Updating);

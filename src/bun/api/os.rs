@@ -345,13 +345,35 @@ pub(super) async fn os_rollout_resume_handler(
     {
         return forwarded;
     }
+    #[derive(serde::Deserialize, Default)]
+    struct ResumeRequest {
+        /// A node whose stalled drain to stop waiting on (#661).
+        #[serde(default)]
+        skip_drain: Option<String>,
+    }
+    let request: ResumeRequest = if body.trim().is_empty() {
+        ResumeRequest::default()
+    } else {
+        match serde_json::from_str(&body) {
+            Ok(request) => request,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, format!("invalid request: {e}")),
+        }
+    };
+    if let Some(node) = &request.skip_drain {
+        crate::bun::audit::annotate(crate::bun::audit::AuditNote {
+            details: std::collections::BTreeMap::from([("skip_drain".to_string(), node.clone())]),
+            ..crate::bun::audit::AuditNote::default()
+        });
+    }
     match council.desired_state().await.os_rollout {
         Some(rollout) if matches!(rollout.phase, OsRolloutPhase::Paused { .. }) => {
             let replaces = crate::council::types::ReplacesPaused::Resume {
                 id: rollout.rollout_id.clone(),
             };
-            let resumed = crate::os::rollout::resume(rollout, unix_now());
-            write_rollout(council, resumed, Some(replaces)).await
+            match crate::os::rollout::resume(rollout, unix_now(), request.skip_drain.as_deref()) {
+                Ok(resumed) => write_rollout(council, resumed, Some(replaces)).await,
+                Err(reason) => refuse(StatusCode::CONFLICT, reason),
+            }
         }
         Some(rollout) => refuse(
             StatusCode::CONFLICT,

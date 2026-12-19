@@ -11294,6 +11294,7 @@ image = "web:v1"
             node.to_string(),
             crate::cluster::drain::DrainRecord {
                 set_by: "alice".into(),
+                owner: crate::cluster::drain::DrainOwner::Operator,
                 started_at_unix_secs: 0,
                 timeout_secs: 600,
                 force,

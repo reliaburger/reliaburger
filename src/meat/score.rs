@@ -2,13 +2,16 @@
 ///
 /// Ranks candidate nodes. Spread comes first: a node running fewer replicas
 /// of the app always outranks one running more. Among nodes that run the
-/// same number, a weighted score on a 0–90 scale decides (higher is better):
+/// same number, a weighted score on a 0–100 scale decides (higher is better):
 /// - Fit (50): by default prefer the node emptiest in CPU and memory after
 ///   placement (spread); an app with `strategy = "pack"` prefers the fullest
 ///   (#2859). Both prefer an even node over a lopsided one.
 /// - Preferred labels (20): prefer nodes matching soft constraints
 /// - Image locality (15): prefer nodes with cached images
 /// - Stability (5): prefer longer-running nodes
+/// - Updated (10): during an OS rollout, prefer nodes already on its target
+///   (#661), so most workloads it moves move once. Every node scores 0
+///   outside a rollout, so it changes nothing then.
 use std::collections::BTreeMap;
 
 use super::cluster_state::{ClusterStateCache, scoring_request};
@@ -27,11 +30,11 @@ const WEIGHT_FIT: u32 = 50;
 const WEIGHT_PREFERRED: u32 = 20;
 const WEIGHT_IMAGE: u32 = 15;
 const WEIGHT_STABILITY: u32 = 5;
+const WEIGHT_UPDATED: u32 = 10;
 
 /// Score all candidate nodes and return them best first: fewest replicas of
-/// `app_id`, then a node an OS rollout has already updated
-/// ([`ClusterStateCache::set_preferred_targets`], #661), then highest score,
-/// then lowest `NodeId` for a deterministic tiebreak. Each comes with its 0-90 total; the order compares the score
+/// `app_id`, then highest score, then lowest `NodeId` for a deterministic
+/// tiebreak. Each comes with its 0-100 total; the order compares the score
 /// at full resolution ([`ScoreParts::rank`]), so a difference smaller than
 /// one whole point still counts.
 pub fn score_nodes(
@@ -61,11 +64,6 @@ pub fn score_nodes(
 
     scored.sort_by(|a, b| {
         a.1.cmp(&b.1)
-            .then(
-                cluster
-                    .is_preferred_target(&b.0)
-                    .cmp(&cluster.is_preferred_target(&a.0)),
-            )
             .then(b.2.rank().cmp(&a.2.rank()))
             .then(a.0.cmp(&b.0))
     });
@@ -93,6 +91,9 @@ pub struct ScoreParts {
     pub image: u32,
     /// Its uptime, 100 at 24 hours or more (weight 5).
     pub stability: u32,
+    /// 100 when a running OS rollout has already put it on its target
+    /// (weight 10, #661).
+    pub updated: u32,
 }
 
 impl ScoreParts {
@@ -101,7 +102,7 @@ impl ScoreParts {
         self.fit_basis_points / 100
     }
 
-    /// The weighted sum `score_nodes` sorts by, 0-900,000: every part at
+    /// The weighted sum `score_nodes` sorts by, 0-1,000,000: every part at
     /// its weight, with the fit in basis points and the rest scaled to
     /// match. Nothing is divided away, so on a 64-core node one request-less
     /// app (0.16% of its CPU) still makes it rank lower (#2859).
@@ -109,11 +110,12 @@ impl ScoreParts {
         self.fit_basis_points * WEIGHT_FIT
             + (self.preferred * WEIGHT_PREFERRED
                 + self.image * WEIGHT_IMAGE
-                + self.stability * WEIGHT_STABILITY)
+                + self.stability * WEIGHT_STABILITY
+                + self.updated * WEIGHT_UPDATED)
                 * 100
     }
 
-    /// The weighted total, 0-90, as `relish agent explain --placement`
+    /// The weighted total, 0-100, as `relish agent explain --placement`
     /// shows it: [`ScoreParts::rank`] in whole points.
     pub fn total(&self) -> u32 {
         self.rank() / 10_000
@@ -167,6 +169,11 @@ pub fn score_parts(
         preferred,
         image: image_locality,
         stability,
+        updated: if cluster.is_preferred_target(node_id) {
+            100
+        } else {
+            0
+        },
     }
 }
 
@@ -277,27 +284,28 @@ mod tests {
     }
 
     /// With the pack opt-in, the fuller node wins.
-    /// #661: during an OS rollout the scheduler places on nodes already on
-    /// the new image first, so a drained node's workloads move once, old to
-    /// new. Spread still comes first: a preferred node that already runs
-    /// more of the app's replicas loses.
+    /// #661: during an OS rollout the scheduler leans towards nodes already
+    /// on the new image, so a drained node's workloads mostly move once,
+    /// old to new. It's a weight (10), not an override (the review of
+    /// #3106): it wins between nodes of about the same fit, and a much
+    /// emptier node still wins over it. Spread comes first either way.
     #[test]
-    fn nodes_already_updated_come_first_after_spread() {
-        let mut cluster = ClusterStateCache::new();
-        // "busy" is fuller, so it would lose on fit alone.
-        cluster.set_node(node_state("busy", 1000, 700, BTreeMap::new()));
-        cluster.set_node(node_state("idle", 1000, 0, BTreeMap::new()));
-        cluster.set_preferred_targets([NodeId::new("busy")].into_iter().collect());
-        let candidates = vec![NodeId::new("idle"), NodeId::new("busy")];
+    fn nodes_already_updated_win_a_close_fit_but_not_a_wide_one() {
         let app = AppId::new("web", "prod");
         let res = Resources::new(100, 100, 0);
-        let order = |cluster: &ClusterStateCache| -> Vec<NodeId> {
+        let order = |updated_used: u64, preferred: bool| -> Vec<NodeId> {
+            let mut cluster = ClusterStateCache::new();
+            cluster.set_node(node_state("updated", 1000, updated_used, BTreeMap::new()));
+            cluster.set_node(node_state("old", 1000, 0, BTreeMap::new()));
+            if preferred {
+                cluster.set_preferred_targets([NodeId::new("updated")].into_iter().collect());
+            }
             score_nodes(
-                &candidates,
+                &[NodeId::new("old"), NodeId::new("updated")],
                 &app,
                 &res,
                 &BTreeMap::new(),
-                cluster,
+                &cluster,
                 None,
                 PlacementStrategy::Spread,
             )
@@ -305,10 +313,13 @@ mod tests {
             .map(|(node, _)| node)
             .collect()
         };
-        assert_eq!(order(&cluster), [NodeId::new("busy"), NodeId::new("idle")]);
-
-        cluster.set_preferred_targets(Default::default());
-        assert_eq!(order(&cluster), [NodeId::new("idle"), NodeId::new("busy")]);
+        let updated_first = [NodeId::new("updated"), NodeId::new("old")];
+        let old_first = [NodeId::new("old"), NodeId::new("updated")];
+        // 10% fuller: the preference decides.
+        assert_eq!(order(100, false), old_first);
+        assert_eq!(order(100, true), updated_first);
+        // 70% fuller: fit still decides.
+        assert_eq!(order(700, true), old_first);
     }
 
     #[test]
@@ -381,7 +392,7 @@ mod tests {
                 strategy,
             );
             proptest::prop_assert_eq!(scored[0].1, parts.total());
-            proptest::prop_assert!(parts.total() <= 90);
+            proptest::prop_assert!(parts.total() <= 100);
         }
     }
 

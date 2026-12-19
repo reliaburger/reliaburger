@@ -328,6 +328,77 @@ async fn delete_exec_upgrade_and_decommission_are_audited() {
     upgrade_abort_is_audited_where_it_was_asked().await;
 }
 
+/// #661 (the review of #3106): `relish os resume --skip-drain NODE` reboots
+/// a node without waiting on its stalled drain, so the audit record names
+/// the node. A node whose drain hasn't stalled is refused.
+#[tokio::test]
+async fn resuming_with_a_skipped_drain_is_audited_with_its_node() {
+    use crate::os::rollout::{OsNodePhase, OsRolloutPhase};
+    let council = seeded_council("audit-skip-drain").await;
+    let (admin, admin_key) = named_user_token("operator", ApiRole::Admin);
+    let audit = audited();
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin],
+        Some("internal".into()),
+        crate::bun::readiness::ReadinessTracker::new(),
+        lease_static_capabilities(),
+        None,
+        Some(Arc::clone(&audit.events)),
+        Some(council.clone()),
+    )
+    .await;
+    let mut rollout = crate::os::rollout::plan(
+        "os-1",
+        "2026.42.0",
+        "https://example/os-channel.json",
+        "n1",
+        vec![
+            ("n1".into(), "a".into(), true, "2026.41.0".into()),
+            ("w1".into(), "b".into(), false, "2026.41.0".into()),
+        ],
+        0,
+    );
+    rollout.nodes[0].phase = OsNodePhase::DrainStalled {
+        reason: "w1: its drain didn't finish".into(),
+    };
+    rollout.phase = OsRolloutPhase::Paused {
+        reason: "w1: its drain didn't finish".into(),
+    };
+    council
+        .write(crate::council::types::RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        })
+        .await
+        .unwrap();
+
+    let (status, reply) = call(
+        &app,
+        "POST",
+        "/v1/os/rollout/resume",
+        &admin_key,
+        r#"{"skip_drain":"n1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "n1 hasn't stalled: {reply}");
+    let (status, reply) = call(
+        &app,
+        "POST",
+        "/v1/os/rollout/resume",
+        &admin_key,
+        r#"{"skip_drain":"w1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let records = audit.records("os.rollout_resumed").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(detail(&records[0], "skip_drain"), Some("w1"));
+    let resumed = council.desired_state().await.os_rollout.unwrap();
+    assert!(resumed.nodes[0].skip_drain);
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 /// An upgrade call a worker forwards to the leader is recorded on the
 /// worker, which is where the operator's request arrived.
 async fn upgrade_abort_is_audited_where_it_was_asked() {

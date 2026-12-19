@@ -581,7 +581,7 @@ publishes a channel,
 | `relish os list [--channel URL] [--key PEM]` | the newest version on the channel, and each node's |
 | `relish os upgrade [VERSION] [--channel URL] [--key PEM] [--allow-downgrade]` | start a rollout, to the newest version by default, once the image's bun formats match the cluster's |
 | `relish os status` | the active rollout, and the last one |
-| `relish os resume` | restart a paused rollout |
+| `relish os resume [--skip-drain NODE]` | restart a paused rollout; with `--skip-drain`, reboot a node whose drain stalled without waiting on it |
 | `relish os abort` | stop a rollout |
 | `relish os boot-logs [--to ADDRESS[:PORT] \| --off] [--node NODE]…` | where each node streams its boot logs (#2149), or change it |
 
@@ -639,17 +639,23 @@ transition per tick:
    fresh report from the node), the leader sends the stage directive. What's
    blocked (an app with a managed volume or a host-path mount) isn't waited
    for: the scheduler keeps it on the node through the drain and the reboot
-   (#2120). Until cold moves (#657) that's every volume app. A one-node
-   cluster doesn't wait on its drain at all: there's nowhere to move to. While a
-   rollout runs, the scheduler places on nodes already on the target first,
-   after spread (`ClusterStateCache::set_preferred_targets`), so most
-   workloads move once.
+   (#2120). Until cold moves (#657) that's every volume app, which goes down
+   with the node for the reboot. A cluster with one live gossip member (the
+   leader counts itself) doesn't wait on the drain at all: there's nowhere
+   to move to. Nor does a node `relish os resume --skip-drain NODE` named,
+   which must have stalled (audited, `skip_drain`). While a rollout runs,
+   the score weighs nodes already on the target at 10 of 100 (`updated`,
+   `ClusterStateCache::set_preferred_targets`), so most workloads move once
+   without piling onto the first node done.
 3. **Updating → Done.** The node reports the target version, healthy, on a
    blessed boot. The same entry removes the node's drain record and both
    marks: the node is uncordoned.
 
-A node's drain record is the rollout's while the rollout holds the node:
-`DrainEnd` (`relish uncordon`) leaves it, and `relish os abort` ends it.
+A node's drain record is the rollout's (`DrainOwner::OsRollout`) while the
+rollout holds the node. `DrainStart`, `DrainEnd` and `DecommissionNode` end
+with the same sync as the rollout's entries, so `relish uncordon` ends an
+operator's drain there and the rollout's is back in the same entry;
+`relish os abort` ends the rollout's.
 
 **Pauses.** The rollout pauses, marking the node Failed, when:
 - the node refuses the directive;

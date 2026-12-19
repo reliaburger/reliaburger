@@ -399,8 +399,10 @@ pub async fn status(output: OutputFormat) -> Result<(), RelishError> {
 }
 
 /// `relish os resume`.
-pub async fn resume(output: OutputFormat) -> Result<(), RelishError> {
-    let answer = BunClient::default_local().os_rollout_resume().await?;
+pub async fn resume(skip_drain: Option<&str>, output: OutputFormat) -> Result<(), RelishError> {
+    let answer = BunClient::default_local()
+        .os_rollout_resume(skip_drain)
+        .await?;
     let rollout: OsRollout =
         serde_json::from_value(answer).map_err(|e| failed(&format!("the answer: {e}")))?;
     print_output(&RolloutReport(rollout), output)

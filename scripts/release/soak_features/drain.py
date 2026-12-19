@@ -13,7 +13,9 @@ From them it proves, for the features page's "Cordon, drain and moving
 workloads" row: every drain finishes (nothing left moving, stopping or held
 within its budget), no app's ready instances fall below the count it had
 before the drain (the planner surges before it stops), and uncordon ends
-the drain.
+the drain. The drain promises each app its replica count less its
+`max_unavailable`; no soak app sets that, so it's 0 and the count before is
+the promise. An app that sets it would need its own budget read here.
 
 The lane is new in 0.4.1, so it starts on probation, as 0.3.6's and 0.4.0's
 new checks did (maintainer decision, 5 December 2026): a failure is recorded

@@ -54,8 +54,11 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// may take, and whether it may stop what can't move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrainRecord {
-    /// Who started it: the operator's principal.
+    /// Who started it: the operator's principal, or `OS rollout <id>`.
     pub set_by: String,
+    /// Whose drain it is: an operator's, or an OS rollout's (#661), which
+    /// the council writes and ends with the rollout.
+    pub owner: DrainOwner,
     /// When it started, on the clock of the node that took the request.
     pub started_at_unix_secs: u64,
     /// How long it may take before its status says it timed out.
@@ -68,7 +71,23 @@ pub struct DrainRecord {
     pub forced_stops: Vec<ForcedStop>,
 }
 
+/// Whose a drain is. An enum, not a prefix of `set_by`: an operator's
+/// principal can be any text, an OIDC `sub` included (the review of #3106).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrainOwner {
+    /// `relish drain`.
+    Operator,
+    /// The OS rollout `rollout_id`, which drains each node it holds.
+    OsRollout { rollout_id: String },
+}
+
 impl DrainRecord {
+    /// Whether an OS rollout, this one or an earlier run's, owns it.
+    pub fn owned_by_os_rollout(&self) -> bool {
+        matches!(self.owner, DrainOwner::OsRollout { .. })
+    }
+
     /// When its status turns to timed out.
     pub fn deadline_unix_secs(&self) -> u64 {
         self.started_at_unix_secs.saturating_add(self.timeout_secs)
@@ -491,6 +510,7 @@ mod tests {
             node.to_string(),
             DrainRecord {
                 set_by: "alice".into(),
+                owner: DrainOwner::Operator,
                 started_at_unix_secs: 100,
                 timeout_secs: 60,
                 force,
@@ -707,6 +727,7 @@ mod tests {
     fn the_record_serialises_with_its_forced_stops() {
         let record = DrainRecord {
             set_by: "alice".into(),
+            owner: DrainOwner::Operator,
             started_at_unix_secs: 1,
             timeout_secs: 2,
             force: true,
