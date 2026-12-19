@@ -3,6 +3,10 @@
 CARGO = cargo
 NEXTEST_PROFILE ?= default
 NEXTEST = $(CARGO) nextest run --profile $(NEXTEST_PROFILE) --no-tests=fail
+# The portable suites run with their own $TMPDIR, and fail when a test leaves
+# anything in it (#3039, docs/testing.md). macOS never cleans $TMPDIR, and
+# leaked test directories once reached 45 GB on the Studio.
+TMP_GUARD = python3 scripts/ci/tmp_leaks.py --
 COVERAGE_MIN_LINES ?= 87.60
 # Crash-recovery tests SIGKILL instrumented Bun, owner and workload processes
 # on purpose; one killed while it writes its profile at exit leaves a
@@ -57,22 +61,23 @@ release: ## Compile all crates (optimised release)
 # A process a test started that outlives the run, such as a detached process
 # owner whose test was killed before its fixture's `Drop`, holds ports, files
 # and CPU for days (#3017). Nextest's leak check sees only a test's own
-# stdout and stderr. The suite runs with a TMPDIR of its own, which every
-# test's temporary directory, and so every Bun config, data directory and
-# owner it starts, sits under; it's short, so an owner's socket path stays
-# within the platform's limit. After the suite, leftover_processes.py names
-# and stops any process from this target directory that started during the
-# run and names that TMPDIR, and fails the target if there was one. Any
-# other process from this target directory (a hand-started
-# `target/debug/bun`, a `make test-cluster` beside the run) is only reported.
-# The directory's path goes through a file, since each recipe line runs in a
-# shell of its own; the tests remove their own temporary directories in it,
-# and the system's /tmp clean-up takes what's left.
+# stdout and stderr. The suite runs under the leak guard (TMP_GUARD above)
+# with a TMPDIR of its own in /tmp, which every test's temporary directory,
+# and so every Bun config, data directory and owner it starts, sits under;
+# it's short, so an owner's socket path stays within the platform's limit.
+# After the suite, leftover_processes.py names and stops any process from
+# this target directory that started during the run and names that TMPDIR,
+# and fails the target if there was one. Any other process from this target
+# directory (a hand-started `target/debug/bun`, a `make test-cluster` beside
+# the run) is only reported. The guard writes the directory's path to a
+# file, since each recipe line runs in a shell of its own; the guard has
+# removed the directory by the time the check runs, and failed the run if a
+# test left anything in it (#3039).
 LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-tmpdir"
-test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that no test process outlived it
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py --parent /tmp --root-file "$(TARGET_DIR)/test-run-tmpdir" --
+test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that it left no temporary files and no test process outlived it
 	date +%s > "$(TARGET_DIR)/test-run-started"
-	mktemp -d /tmp/rbt.XXXXXX > "$(TARGET_DIR)/test-run-tmpdir"
-	TMPDIR="$$(cat "$(TARGET_DIR)/test-run-tmpdir")" $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
+	$(TMP_GUARD_RUN) $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 # `cargo test --no-run` builds the binaries exactly as the suite does. A plain
@@ -98,13 +103,13 @@ test-macos: ## Run relish's tests and the macOS-only tests (the macOS CI job; `t
 	$(CARGO) test --no-run --lib
 	$(CARGO) test --no-run --lib --bin relish --test suite --test runtime_selection
 	python3 scripts/ci/warm_executables.py
-	$(NEXTEST) --lib --bin relish --test suite --test runtime_selection -E 'binary_id(reliaburger::bin/relish) | (binary_id(reliaburger) & (test(/^relish::/) | test(/^grill::apple::/) | test(/^grill::records::tests::absolute_start_time/))) | (binary_id(reliaburger::suite) & (test(/^relish_/) | test(/^user_directories::macos_/))) | binary_id(reliaburger::runtime_selection)'
+	$(TMP_GUARD) $(NEXTEST) --lib --bin relish --test suite --test runtime_selection -E 'binary_id(reliaburger::bin/relish) | (binary_id(reliaburger) & (test(/^relish::/) | test(/^grill::apple::/) | test(/^grill::records::tests::absolute_start_time/))) | (binary_id(reliaburger::suite) & (test(/^relish_/) | test(/^user_directories::macos_/))) | binary_id(reliaburger::runtime_selection)'
 
 test-cargo: ## Run the portable suite with Cargo's built-in runner
 	$(CARGO) test
 
 test-doc: ## Run doctests (nextest does not run them)
-	$(CARGO) test --doc
+	$(TMP_GUARD) $(CARGO) test --doc
 
 test-slow: ## Run required wall-clock acceptance tests
 	$(NEXTEST) $(call only_test,integration) --run-ignored=only -E 'binary(integration)'
@@ -301,12 +306,12 @@ toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 
 test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
 	python3 scripts/release/require_python.py
-	python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 	python3 scripts/ci/filter_names.py
-	python3 -m unittest discover -s scripts/release -p 'test_*.py'
-	python3 -m unittest discover -s scripts/gym -p 'test_*.py'
-	python3 -m unittest discover -s scripts/record -p 'test_*.py'
-	python3 -m unittest discover -s image/tests -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/release -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/gym -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/record -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s image/tests -p 'test_*.py'
 
 check-ignored: ## Fail when an #[ignore] reason names no gate, script, fixture parent or issue
 	python3 scripts/ci/ignored_owners.py reasons

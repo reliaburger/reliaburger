@@ -3250,7 +3250,12 @@ mod tests {
         assert!(!uploads.exists() || std::fs::read_dir(uploads).unwrap().count() == 0);
     }
 
-    async fn leased_registry_state() -> (PickleState, tempfile::TempDir, String, String) {
+    async fn leased_registry_state() -> (
+        PickleState,
+        crate::process_scratch::ScratchDir,
+        String,
+        String,
+    ) {
         use crate::sesame::{
             auth, token,
             types::{ApiRole, TokenScope},
@@ -4596,8 +4601,12 @@ mod tests {
         }
     }
 
-    fn test_state() -> (PickleState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+    /// Not a `TempDir`: a test that drops a stalled upload leaves its
+    /// `initiate_upload` blocking task running, and it created the upload
+    /// file after the directory was gone, loose in $TMPDIR (#3039). The
+    /// directory goes when the test process exits.
+    fn test_state() -> (PickleState, crate::process_scratch::ScratchDir) {
+        let dir = crate::process_scratch::ScratchDir::new();
         let store = BlobStore::new(dir.path());
         let state = PickleState {
             store: Arc::new(store),
@@ -4623,7 +4632,7 @@ mod tests {
 
     /// A state whose registry is published on a routable address and holds
     /// one ReadOnly token, so the O1 read gate is live.
-    async fn read_gated_state() -> (PickleState, tempfile::TempDir, String) {
+    async fn read_gated_state() -> (PickleState, crate::process_scratch::ScratchDir, String) {
         let (mut state, dir) = test_state();
         let created = crate::sesame::token::create_token(
             "puller",
@@ -4710,7 +4719,12 @@ mod tests {
 
     /// A routable registry holding one Deployer and one ReadOnly token.
     /// Returns `(state, dir, deployer, reader)`.
-    async fn standard_client_state() -> (PickleState, tempfile::TempDir, String, String) {
+    async fn standard_client_state() -> (
+        PickleState,
+        crate::process_scratch::ScratchDir,
+        String,
+        String,
+    ) {
         use crate::sesame::types::{ApiRole, TokenScope};
         let (mut state, dir) = test_state();
         let deployer = crate::sesame::token::create_token(
@@ -5112,7 +5126,11 @@ mod tests {
     const SERVICE_TOKEN: &str = "rbrg_service_token_for_tests";
 
     /// A routable registry with scoped and unscoped tokens and a service token.
-    async fn scoped_state() -> (PickleState, tempfile::TempDir, ScopedTokens) {
+    async fn scoped_state() -> (
+        PickleState,
+        crate::process_scratch::ScratchDir,
+        ScopedTokens,
+    ) {
         use crate::sesame::types::{ApiRole, TokenScope};
         let (mut state, dir) = test_state();
         let team_a = || TokenScope {
