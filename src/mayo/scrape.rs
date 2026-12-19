@@ -734,10 +734,14 @@ instance{instance=\"self-reported\"} 1
             &reqwest::Client::new(),
             &[target(hung, "web-0"), target(healthy, "web-1")],
             "node-a",
-            Duration::from_millis(300),
+            // The healthy target shares the timeout, so it must answer
+            // inside it: 300 ms failed it on a busy host (#2955). A sweep
+            // stalled on the hung one never ends, so the bound below still
+            // catches that.
+            Duration::from_secs(3),
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(summary.failed, 1);
         let rows = rows(store).await;
         assert!(

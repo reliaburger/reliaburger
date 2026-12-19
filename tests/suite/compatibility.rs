@@ -38,11 +38,9 @@ async fn unmarked_development_state_is_refused_before_subsystems_start() {
     std::fs::write(&legacy, b"preserve this state").unwrap();
     let config = directory.path().join("node.toml");
     let root = directory.path().display();
-    let registry_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased: Bun binds it later, and a released `bind(0)` port can be
+    // another process's by then (#3030).
+    let registry_port = crate::bun_process::reserve_port_block(1);
     std::fs::write(
         &config,
         format!(

@@ -12,8 +12,8 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
-#[path = "support/root_processes.rs"]
-mod root_processes;
+// `bun_process` includes `root_processes.rs` itself (#3017).
+use bun_process::root_processes;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

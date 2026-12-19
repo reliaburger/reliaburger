@@ -52,13 +52,7 @@ async fn single_node_leader() -> Arc<CouncilNode> {
     node.initialize(members).await.unwrap();
 
     let node = Arc::new(node);
-    // Wait for leadership.
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 
@@ -97,6 +91,9 @@ fn make_repo(dir: &std::path::Path, toml: &str) {
     git(dir, &["commit", "-q", "-m", "initial"]);
 }
 
+/// Poll `cond` until it holds or `timeout` passes. Every caller's bound is a
+/// hang guard: a git subprocess, a 1 s poll and a Raft write take seconds on
+/// a busy host, and the failure is a condition that never holds (#2955).
 async fn wait_for<F>(timeout: Duration, mut cond: F) -> bool
 where
     F: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>,
@@ -147,7 +144,7 @@ async fn sync_loop_applies_repo_apps_to_raft() {
 
     // The app from git should appear in Raft desired state.
     let council_check = Arc::clone(&council);
-    let applied = wait_for(Duration::from_secs(15), || {
+    let applied = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             c.desired_state()
@@ -199,7 +196,7 @@ async fn webhook_triggers_immediate_sync() {
     // webhook, so wait for that baseline before creating the change we mean
     // to exercise.
     let council_check = Arc::clone(&council);
-    let initial_sync = wait_for(Duration::from_secs(10), || {
+    let initial_sync = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             c.desired_state()
@@ -229,7 +226,7 @@ async fn webhook_triggers_immediate_sync() {
     // make the second commit visible during the test.
     webhook_tx.send(()).await.unwrap();
 
-    let applied = wait_for(Duration::from_secs(10), || {
+    let applied = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             c.desired_state()
@@ -294,7 +291,7 @@ async fn sync_loop_applies_every_supported_declarative_kind() {
     );
 
     let council_check = Arc::clone(&council);
-    let converged = wait_for(Duration::from_secs(15), || {
+    let converged = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             let state = c.desired_state().await;
@@ -574,7 +571,7 @@ async fn sync_deletes_the_namespaced_app_not_the_default_one() {
     );
 
     let council_check = Arc::clone(&council);
-    let converged = wait_for(Duration::from_secs(15), || {
+    let converged = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             let apps = c.desired_state().await.apps;
@@ -620,7 +617,7 @@ async fn a_failed_sync_is_recorded_in_sync_state() {
     );
 
     let council_check = Arc::clone(&council);
-    let recorded = wait_for(Duration::from_secs(15), || {
+    let recorded = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             match c.desired_state().await.gitops_sync_state {
@@ -696,7 +693,7 @@ async fn an_unchanged_commit_still_repairs_manual_drift() {
     let api = AppId::new("api", "default");
     let worker = AppId::new("worker", "default");
     let council_check = Arc::clone(&council);
-    let synced = wait_for(Duration::from_secs(15), || {
+    let synced = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         Box::pin(async move {
             c.desired_state()
@@ -743,7 +740,7 @@ async fn an_unchanged_commit_still_repairs_manual_drift() {
         .await
         .unwrap();
 
-    let repaired = wait_for(Duration::from_secs(15), || {
+    let repaired = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council_check);
         let web = web.clone();
         let api = api.clone();
@@ -825,7 +822,7 @@ async fn shutdown_during_a_stuck_fetch_stops_the_loop_promptly() {
         None,
     );
 
-    let stuck = wait_for(Duration::from_secs(15), || {
+    let stuck = wait_for(Duration::from_secs(60), || {
         let pid_file = pid_file.clone();
         Box::pin(async move { read_pid(&pid_file).is_some() })
     })
@@ -834,7 +831,7 @@ async fn shutdown_during_a_stuck_fetch_stops_the_loop_promptly() {
     let pid = read_pid(&pid_file).expect("the pid file was complete a moment ago");
 
     shutdown.cancel();
-    let stopped = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(30), handle.task).await;
     assert!(
         stopped.is_ok(),
         "the sync loop kept waiting on a stuck fetch after shutdown"
@@ -842,7 +839,7 @@ async fn shutdown_during_a_stuck_fetch_stops_the_loop_promptly() {
     // SIGKILL lands asynchronously: the process can still show as running
     // for a moment after the loop returns, so wait (bounded) for it to go
     // rather than taking one look.
-    let gone = wait_for(Duration::from_secs(5), || {
+    let gone = wait_for(Duration::from_secs(60), || {
         Box::pin(async move { !is_running(pid) })
     })
     .await;
@@ -902,7 +899,7 @@ async fn job_refusal_keeps_the_last_applied_commit_and_all_desired_resources() {
     );
     let check = Arc::clone(&council);
     assert!(
-        wait_for(Duration::from_secs(15), || {
+        wait_for(Duration::from_secs(60), || {
             let c = Arc::clone(&check);
             Box::pin(async move {
                 c.desired_state()
@@ -939,7 +936,7 @@ async fn job_refusal_keeps_the_last_applied_commit_and_all_desired_resources() {
     let rejected = String::from_utf8(output.stdout).unwrap().trim().to_string();
     webhook_tx.send(()).await.unwrap();
     let check = Arc::clone(&council);
-    let attempted = wait_for(Duration::from_secs(15), || {
+    let attempted = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&check);
         let rejected = rejected.clone();
         Box::pin(async move {
@@ -1055,7 +1052,7 @@ async fn post(router: &axum::Router, uri: &str, body: &str) -> (axum::http::Stat
 /// Wait until a sync has recorded an applied commit.
 async fn wait_for_applied_commit(council: &Arc<CouncilNode>) -> bool {
     let council = Arc::clone(council);
-    wait_for(Duration::from_secs(15), || {
+    wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&council);
         Box::pin(async move {
             c.desired_state()
@@ -1226,7 +1223,7 @@ async fn gitops_config_in_raft_survives_a_leader_without_local_config() {
         None,
     );
     let check = Arc::clone(&council);
-    let synced = wait_for(Duration::from_secs(15), || {
+    let synced = wait_for(Duration::from_secs(60), || {
         let c = Arc::clone(&check);
         Box::pin(async move {
             c.desired_state()

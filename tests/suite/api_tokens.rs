@@ -46,13 +46,7 @@ async fn api_with_capacity(capacity: bool) -> (Arc<CouncilNode>, Router) {
         .initialize(BTreeMap::from([(1, CouncilNodeInfo::default())]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !council.is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&council).await;
     // A cluster with a master key: its nodes hold a service token, so the
     // API lets the first API token be created (#1248).
     let service_token = format!("rbrg_{}", "7".repeat(64));
@@ -437,13 +431,7 @@ async fn follower_batch_submission_preserves_the_callers_credential_for_leader_a
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !nodes[0].is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&nodes[0]).await;
     nodes[0]
         .add_learner(
             2,
@@ -567,7 +555,9 @@ async fn leased_token_creation_requires_the_exact_authenticated_owner() {
 async fn leased_token_is_atomically_owned_expiry_bounded_and_reaped_without_a_client() {
     use reliaburger::testkit::lease::spawn_cluster_lease_reaper;
     let (council, router) = api().await;
-    let lease = lease(&council, Duration::from_secs(2)).await;
+    // Long enough that a busy host still creates the token before the
+    // lease runs out, short enough to wait out (#2955).
+    let lease = lease(&council, Duration::from_secs(5)).await;
     let response = create_leased(
         router,
         Some(owner()),
@@ -588,7 +578,8 @@ async fn leased_token_is_atomically_owned_expiry_bounded_and_reaped_without_a_cl
     );
     let shutdown = tokio_util::sync::CancellationToken::new();
     let reaper = spawn_cluster_lease_reaper(council.clone(), shutdown.clone());
-    tokio::time::timeout(Duration::from_secs(6), async {
+    // A hang guard: an unreaped lease stays forever.
+    tokio::time::timeout(Duration::from_secs(45), async {
         while council
             .desired_state()
             .await

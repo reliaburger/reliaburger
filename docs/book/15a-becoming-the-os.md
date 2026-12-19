@@ -66,7 +66,7 @@ Packages=
         iproute2
 ```
 
-`resolute` is 26.04's codename. `Format=disk` produces a whole partitioned disk image, and `SplitArtifacts=` also writes the pieces an update needs as separate files. The boot artefact is a UKI (Unified Kernel Image): the kernel, the initrd and the kernel command line glued into one EFI executable, which systemd-boot starts like any other EFI program. `%i_%v` names it `reliaburger-os_<version>.efi`, a name that matters later. The locked root password means there's no console login at all. The last six packages match the quickstart guest's list, `scripts/release/guest-images.json`, less its runc, which the image builds for itself ("A runc that couldn't wait", below), and Buildah included, so an appliance cluster can run `relish build` too. It didn't always ("A tour that couldn't build", below). From 0.3.0 the quickstart guest runs Ubuntu 26.04 too, so the two channels install the same packages from the same archive and test the same userland. mkosi can't read a JSON file, so rather than generate one list from the other we let a test hold them together: `test_guest_images.py` parses the `Packages=` block and fails if its tail and the guest's list drift apart.
+`resolute` is 26.04's codename. `Format=disk` produces a whole partitioned disk image, and `SplitArtifacts=` also writes the pieces an update needs as separate files. The boot artefact is a UKI (Unified Kernel Image): the kernel, the initrd and the kernel command line glued into one EFI executable, which systemd-boot starts like any other EFI program. `%i_%v` names it `reliaburger-os_<version>.efi`, a name that matters later. The locked root password means there's no console login at all. The rest of the keyboard is shut too (#2279): a logind drop-in with `NAutoVTs=0` and `ReserveVT=0` leaves tty2 to tty6 without even a login prompt, a mask on `ctrl-alt-del.target` plus `CtrlAltDelBurstAction=none` makes Ctrl-Alt-Del do nothing (masking the target alone isn't enough, since seven quick presses make PID 1 force a reboot by itself; nor did the mask survive the first CI build, because `ctrl-alt-del.target` is `reboot.target`'s alias and systemd's own preset enables `reboot.target`, so `preset-all` swapped our mask for the alias, and our preset now disables it), and `kernel.sysrq = 176` keeps only SysRq's sync, read-only remount and reboot, the gentlest way to restart a hung node that has no login. None of it stops someone at the keyboard: physical access is still root. `image/tests/local_keyboard.py` checks all of it in each built image's `/usr` partition, settling every value the way systemd would across every file the image ships. It checks the other direction too: hardening is easy to overdo, so the script fails if the console unit is masked or no longer owns tty1's keyboard, or if the SysRq mask is tightened to 0, which would leave a hung node with no way back but the plug. When it rejects a mask it names each bit it found missing or extra, so `kernel.sysrq is 0` reads as "without 16 sync, 32 remount read-only, 128 reboot, Alt-SysRq-S, U, B can't restart a hung node". One thing `kernel.sysrq` never limits is root: the mask gates the keyboard and a serial break, and writing a letter to `/proc/sysrq-trigger` works whatever it says. That matters twice over, since the boot check's last-resort reboot is `echo b` to that file, and so are the Wyse lab's hard resets over SSH. The script's `config` mode, run on the repository, also insists the mask is in the image's `/etc`; only a built image may get away with having no `ctrl-alt-del.target` at all, because only there do we know systemd didn't ship the alias. The last six packages match the quickstart guest's list, `scripts/release/guest-images.json`, less its runc, which the image builds for itself ("A runc that couldn't wait", below), and Buildah included, so an appliance cluster can run `relish build` too. It didn't always ("A tour that couldn't build", below). From 0.3.0 the quickstart guest runs Ubuntu 26.04 too, so the two channels install the same packages from the same archive and test the same userland. mkosi can't read a JSON file, so rather than generate one list from the other we let a test hold them together: `test_guest_images.py` parses the `Packages=` block and fails if its tail and the guest's list drift apart.
 
 The kernel package drags in the full `linux-firmware` set, hundreds of megabytes, unless something else provides it. `linux-firmware-minimal` does, and we add back only the Wyse's Realtek NIC firmware (and its Intel graphics firmware on x86-64, in `mkosi.conf.d/10-x86-64.conf`, a drop-in whose `[Match] Architecture=` line applies it to one architecture only).
 
@@ -502,6 +502,8 @@ pub fn decide(
 | used | no | anything else | leave it alone |
 | used | no | no answer in 10 minutes | leave it alone |
 | used | no | no terminal (stdin isn't a TTY) | leave it alone |
+| a node's | either | `y` | wipe, install |
+| a node's | either | anything else, no answer or no terminal | leave it alone |
 
 A disk that already holds Reliaburger OS never reaches the table: as before, the installer boots it. Unless the operator asked for a reinstall. Then the installer would boot the old system, because nothing told it otherwise, and `--reinstall` used to stop there. Now the install script adds `reliaburger.reinstall=1` to the command line, and the installer's "already installed" check steps aside, so the disk reaches the table as a used one: a yes or `--wipe`, never a silent wipe.
 
@@ -559,17 +561,99 @@ Matching on a tuple checks all three flags at once, `_` matches anything, and `|
 
 The same evening showed a second problem, in the banner. With a terminal attached, it printed `--wipe: wiping the disk of <macs> without asking` and, two lines later, `a machine whose disk isn't blank asks here first`. Read together, the listed machines seem to get a question too. They don't. The question is for every *other* machine, and the line now says `any other machine whose disk isn't blank asks here first` whenever `--wipe` lists anything. Both lines come from `wipe_summary`, a plain function returning `Vec<String>`, so a unit test reads them side by side, not a person squinting at a terminal.
 
-What doesn't this fix? A machine more than a day past its install is still wiped if `--wipe` names it and it reaches the network while relish runs, and so is one installed from a different directory. The lab's run sheet keeps its own guard for that: a wipe script that refuses to run twice. A stronger rule, never wiping a claimed node's data volume without a question, is a decision for the maintainer, since it would cost unattended reinstalls of a running cluster.
+What doesn't the hold fix? A machine more than a day past its install would still be wiped if `--wipe` named it and it reached the network while relish ran, and so would one installed from a different directory. That needed a stronger rule, and a decision only the maintainer could make, because it costs something: you can no longer reinstall a running cluster unattended. On 17 December the call came: never wipe a disk that holds a node's data without asking at the terminal, whatever `--wipe` says.
+
+#### A label the installer can read
+
+The rule needs the installer to tell a node's disk from a disk that merely has Reliaburger OS on it. An installed machine that nobody claimed holds nothing; wiping it loses an image you can download again. A claimed one holds the node's identity, its share of the Raft log and its volumes. Where should the difference live?
+
+The obvious place is a file, say `/etc/reliaburger/node.toml`, which prepare writes last. But the installer would have to mount the data partition to look, and the data partition is btrfs. The installer runs from RAM, its kernel modules are picked by hand (`image/tests/installer_modules.py` checks the list), and btrfs isn't among them. Adding it grows the image every netboot downloads, and mounting a filesystem the installer may be about to destroy, even read-only, is one more thing to go wrong on a disk that's half there. Asking relish, or the cluster, whether the machine is a member needs a network round trip the installer can't trust anyway: the machine is the one asking.
+
+So the marker is the filesystem's label. A btrfs superblock carries a label, and `lsblk` reads it from user space through libblkid, which knows btrfs without the kernel driver. The image ships the data partition as `reliaburger-data`, and once `node.toml` is in place, `bun appliance prepare` relabels its filesystem:
+
+```rust
+pub const NODE_DATA_LABEL: &str = "reliaburger-node";
+```
+
+`mark_node_disk` runs `btrfs filesystem label /` to read the label and, if it isn't that one yet, `btrfs filesystem label / reliaburger-node` to set it, which btrfs allows on a mounted filesystem. Prepare calls it when it finds `node.toml`, and so does bun on every start on an appliance, next to `name_host`, so nodes prepared before this change get the label on their next boot. The GPT partition name stays `reliaburger-data`, because the installer's "this disk holds Reliaburger OS, boot it" test reads that one, and it should go on recognising a claimed node.
+
+The best part is what the installer needed for relish: nothing. `ask-to-wipe` already posts `lsblk -nbpPo NAME,TYPE,SIZE,PTTYPE,FSTYPE,LABEL,PARTLABEL`, and the `LABEL` column was always there. relish reads it:
+
+```rust
+pub fn holds_node(&self) -> bool {
+    self.label.as_deref() == Some(NODE_DATA_LABEL)
+        || self
+            .volumes
+            .iter()
+            .any(|volume| volume.label.as_deref() == Some(NODE_DATA_LABEL))
+}
+```
+
+`as_deref` turns an `Option<String>` into an `Option<&str>`, borrowing the string inside rather than moving it, so it compares with a `&str` constant. `any` stops at the first volume that matches. And `without_asking` checks it before the `--wipe` list:
+
+```rust
+if report.is_blank() {
+    Some(WipeDecision::Install)
+} else if report.holds_node() {
+    None
+} else if mac.is_some_and(|mac| pre_approved.contains(&mac)) {
+    Some(WipeDecision::WipeAndInstall)
+} else {
+    None
+}
+```
+
+`None` means "ask", so a node's disk falls through to the operator's answer like any unlisted machine. With no terminal, `Answer::NoTerminal` declines, and the log line says why: `leaving it alone (it holds a node's data, and there's no terminal to ask on)`. The question itself ends the summary with `it holds a Reliaburger node's data`, so the operator knows this `y` costs a member of the cluster. The banner changed to match: `--wipe: the disks of <macs> are wiped without asking, unless one holds a node's data`.
+
+That leaves the one path that doesn't go through relish: `reliaburger.wipe=1` typed on a kernel command line by hand. It has no terminal to ask on, so the installer refuses it for a node's disk. A small script, `holds-node`, runs `lsblk -nlo LABEL` and greps for the label with `-x`, a whole-line match, so `old-reliaburger-node` doesn't count. If lsblk fails, it answers "yes, a node": not knowing mustn't be what lets a wipe through. Its tests run it against a fake `lsblk`, and one of them reads `NODE_DATA_LABEL` out of `prepare.rs`, so the shell script and the Rust constant can't drift apart unnoticed.
+
+Is a label a strong guard? Against a person, yes: it turns "this flag wipes these machines" into "this flag wipes these machines, unless one has become a node", which is what the person meant on 5 December. Against a hostile machine it's nothing, and doesn't need to be: a machine that hides its label only loses its own disk.
+
+Even for a person, it's best effort, and the manual says so. `mark_node_disk` logs a failed `btrfs filesystem label` and carries on, because a node that can't relabel its disk should still start. That node keeps `reliaburger-data`, and `--wipe` erases it without asking. Bun tries again on every start, so a passing failure heals at the next boot, but a lasting one never does. There's also a window: prepare writes `node.toml` first and sets the label after, so for a moment the disk holds a node and doesn't say so; a machine that loses power in that moment stays unlabelled until Bun's next start. And nothing ever takes the label off. A node removed from its cluster keeps it, so reinstalling that machine always needs a `y` at a terminal, `--wipe` or not. That's the safe way to be wrong: a question too many costs a keystroke, and a wipe too many costs a node.
+
+One more gap remains. A node is marked only once `node.toml` exists, so one that's still enrolling has no label yet; it holds a join token at most.
+
+#### A no that switches the node off
+
+The guard's first version had a sting in its tail. After a no, the installer printed `/dev/mmcblk0 is untouched; powering off in 60 s` and did just that. For a second-hand Wyse with ThinOS on it, that's right: nobody wants it, so off it goes. For a node, it's an outage. A `--reinstall` run that reaches a live node by mistake, with no terminal to ask on, declines the wipe and then switches the node off. Off is better than wiped. Off is still not what anyone asked for (#3023).
+
+What should happen instead? The node should come back, on its own, with nobody walking to the machine. And the installer already knows how to send a machine back to its disk. When it network-boots onto a disk with a `reliaburger-data` partition and nobody asked for a reinstall, it puts that disk's boot entry first in the firmware's boot order, sets `BootNext` to it and reboots. `BootNext` is a UEFI variable naming the entry to boot once, next time, ahead of `BootOrder`; `efibootmgr -n` writes it. So a declined disk that holds Reliaburger OS can take exactly that path.
+
+We could have skipped the firmware altogether with kexec, which loads a new kernel from the running one and jumps into it. It's faster, because the machine never goes back through POST. But the installer doesn't carry kexec-tools, and the installed system is a set of UKIs that systemd-boot chooses between, with boot counting deciding when a slot has failed too often. A kexec would have to pick a UKI itself and step around both. Going through the firmware boots the node exactly as a power-on would, through the same steps the installer already takes for an installed disk. Slower and boring beats fast and new, for the one code path that runs when something has already gone wrong.
+
+So the decline path became a script of its own, `leave-disk`:
+
+```bash
+if labels=$(lsblk -nlo PARTLABEL "$disk") && grep -qx reliaburger-data <<<"$labels"; then
+    if entry=$("$libexec/boot-entry" "$disk") && efibootmgr -q -n "$entry"; then
+        say "$disk is untouched, and it holds Reliaburger OS; booting it (boot entry $entry, now first)"
+        systemctl reboot
+        exit 0
+    fi
+    say "$disk is untouched, and it holds Reliaburger OS, but no boot entry could be made for it"
+fi
+say "$disk is untouched; powering off in 60 s"
+sleep 60
+systemctl poweroff
+```
+
+It reads the GPT partition names, not the filesystem label: the question here is "is this Reliaburger OS?", not "is this a node?", and an installed machine that nobody claimed boots too. `grep -x` matches whole lines, so `old-reliaburger-data` doesn't count, and `<<<"$labels"` (a "here string", bash feeding a variable to a command's stdin) sidesteps a race that `lsblk | grep -q` has under `pipefail`: `grep -q` can exit at its first match before `lsblk` finishes writing, and `lsblk` then dies of a broken pipe. If lsblk fails, the disk counts as foreign. Booting something it can't read is no better than switching it off.
+
+The failure branch matters as much as the happy one. If the firmware refuses the new entry, rebooting anyway would only network-boot the installer again, which asks again, which declines again: a loop with the node off in all but name. Powering off, as before, at least ends the run with a machine someone can switch on.
+
+`boot-entry` is the old `boot_disk_first` shell function, moved into a file of its own so `install` and `leave-disk` share one copy. The installer calls `leave-disk` with `exec`, which replaces the installer's bash process with the script rather than starting a child, so whatever `leave-disk` does is the last thing the installer does. Both declines go there: relish's no, and `reliaburger.wipe=1` meeting a node's disk, which used to end in `FAILED`, with the machine left running the installer until someone switched it off.
+
+Why separate files, rather than a function inside `install`? Because `install` can't run on a laptop. It reads `/proc/cmdline`, sources `/usr/lib/os-release`, and streams a disk image. `leave-disk` takes one argument and calls five commands, so its tests put fake `lsblk`, `efibootmgr`, `systemctl`, `sleep` and `uname` scripts first on `PATH` and run the real thing. The fake `efibootmgr` keeps a little boot-entry table in a file, so the test can check that the new entry went first in `BootOrder` and that `BootNext` names it. A declined node's disk reboots, and never sleeps or powers off; a ThinOS disk, a blank partition table, a near-miss name, an unreadable disk and a firmware that won't take the entry all sleep 60 s and power off. What the fakes can't show is a real Wyse's firmware honouring `BootNext` after a decline, and the node rejoining its cluster. That's for the lab.
 
 #### Why a machine can't approve its own wipe
 
-Look at what each endpoint accepts. `POST /disk` takes lsblk output and returns a random ticket. It never returns a decision, and nothing in the body is a decision: the only thing a report can influence is whether the disk looks blank. `GET /disk/<ticket>` reads. There's no `PUT`, no `POST` to a ticket, no `?answer=yes`, and a test sends all four write methods to a ticket and expects `405 Method Not Allowed`. The decision comes from exactly two places: a line typed on the terminal's stdin, or the `--wipe` list on the command line. Neither is reachable over the network.
+Look at what each endpoint accepts. `POST /disk` takes lsblk output and returns a random ticket. It never returns a decision, and nothing in the body is a decision: the only things a report can influence are whether the disk looks blank and whether it looks like a node's, and the second can only add a question. `GET /disk/<ticket>` reads. There's no `PUT`, no `POST` to a ticket, no `?answer=yes`, and a test sends all four write methods to a ticket and expects `405 Method Not Allowed`. The decision comes from exactly two places: a line typed on the terminal's stdin, or the `--wipe` list on the command line. Neither is reachable over the network.
 
 Why tickets rather than polling by MAC? Because MACs are easy to fake. If the installer polled `GET /disk?mac=…`, any machine on the LAN could post a blank-looking report under a Wyse's MAC, collect an `install`, and the real Wyse would read that answer as its own. With tickets, each report gets its own question and its own answer, and the installer only ever reads the answer to *its* report. It also refuses `install` for a disk it saw was used ("that answer wasn't for this disk"), so only the word `wipe` lets it write over anything.
 
 That doesn't make the network trusted. A machine can still lie about its own disk, but all it achieves is wiping itself, which it could do anyway. And a forged report under someone else's MAC shows up as a second question about the same machine, which an operator who's paying attention will notice. The `--mac` allow-list has the same limit: it trusts what the switch tells it.
 
-A "no" means no for the rest of the session. `DiskSession` remembers the machine, its next `boot.ipxe` is an `exit 1` that sends it to its own disk, and it never gets an entry in `netboot-installed.json`, since its installer reports no install, so the next `relish netboot` run asks afresh. The installer prints why on the console and powers off.
+A "no" means no for the rest of the session. `DiskSession` remembers the machine, its next `boot.ipxe` is an `exit 1` that sends it to its own disk, and it never gets an entry in `netboot-installed.json`, since its installer reports no install, so the next `relish netboot` run asks afresh. The installer prints why on the console, then boots the disk if it holds Reliaburger OS and powers off if it doesn't.
 
 #### Asking from async code
 
@@ -1801,6 +1885,36 @@ Three things stayed, each for a reason we could write down:
 One idea went without ever being built: `relish netboot --node`, a node serving the netboot for the rest of the fleet. The lab doesn't need it, and a feature nobody needs is a feature nobody tests.
 
 Deleting code is easy; keeping it deleted takes a test. `image/tests/test_retired_tools.py` walks the repository and fails if anything but the history (this book, the plans and the qualification records) still names a retired script, so a stale README line or a lab script reaching for `image/tools/` breaks the build rather than a lab day.
+
+### From a run sheet to a lane
+
+The QEMU lab proves what it can, and then three real Wyses prove the rest. For the first month that was a shell script on the maintainer's laptop, `~/wyse-lab/run-lab.sh`: reinstall the units, claim them, then chaos, the fallback cases, a cable pull, an OS update, reboots, drills, a power pull, a network cut and a soak. It worked, but seven of its steps stopped and waited for a person to pull a plug or type a `pfctl` command, and its findings stayed in a results folder until someone wrote them up. Every release cost an afternoon of the maintainer standing next to a switch.
+
+In 0.4.1 it moved into the repository as `image/lab/run-lab.sh`, the release gate's hardware lane (#2656). Three things changed.
+
+First, the lab's own facts left the script. The MACs, addresses, the router and the adapter's name used to be literals; now they're in `lab.toml`, which git ignores, with a committed `lab.example.toml` beside it. Bash can't read TOML, so a small Python helper, `hardware/labconf.py`, checks the file and prints shell assignments that the script `eval`s:
+
+```bash
+conf=$("$PY" -I "$HW/labconf.py" shell "$CONFIG") || exit 2
+eval "$conf"     # NAMES=(wyse-1 wyse-2 wyse-3), IPS=(...), POWER_PLUGS=(...)
+```
+
+`eval` on generated text sounds risky, so every value goes through Python's `shlex.quote`, and a test feeds it a `$(touch pwned)` to prove nothing runs. The helper refuses a missing, partial or misspelled file and lists every problem at once, before any step touches a machine.
+
+Second, the hands came out of the loop where they could. A cheap Tuya smart plug on each unit's power, switched over the LAN with its local key, does the power pull. A second plug on a little switch between one unit and the lab's switch does the cable pull, or, on a router that can do it, a port going down. The network cut was always a `pfctl` command the person typed; now the script runs it, in an anchor of its own, and hands pf's reference back with `pfctl -X` afterwards. If the lane stops half way, an `EXIT` trap switches the plugs back on and lifts the cut. Where `lab.toml` names no plug, the step asks a person as before. Starting netboot (it wants sudo in a terminal of its own) and looking at the console still need someone.
+
+Third, it writes its own record. Each check appends a `pass` or `fail` line to `results/verdicts.tsv`, and the last step turns those, and the step markers, into `docs/qualification/DATE-vX.Y.Z-hardware.md`. A lane with a record counts as the gate (the maintainer's decision of 5 December 2026), so the hardware now gets the same treatment as a CI job.
+
+The script also keeps three lessons from its first full runs. A fresh appliance keeps SSH off until it's claimed, so "did the install finish?" is answered by `relish machines` listing the unit, not by SSH. Boot logs are matched from a line count taken before each action, never by clock time. And no check pipes into `grep -q`:
+
+```bash
+set -o pipefail
+relish nodes | grep -q "wyse-1 .* alive"   # can fail on a match
+```
+
+`grep -q` exits as soon as it finds a match. If `relish` is still writing, its next write hits a closed pipe and it dies of `SIGPIPE`, and with `pipefail` the whole pipeline reports that failure. The check fails because it succeeded. Capturing the output first (`out=$(relish nodes)`, then `grep -q ... <<<"$out"`) removes the race.
+
+The one step that can do real damage is the install, which wipes every disk it netboots. On 5 December a restarted netboot, from a script written for the morning's install, wiped the council's leader in the afternoon. So only the install step writes the wiping script, only after `LAB_CONFIRM_WIPE` names the lab or someone types `wipe <lab name>`, and both the step and the script refuse once the lab is marked installed. A test reads the run sheet and fails if any other function asks for a wipe.
 
 ## What bit us
 

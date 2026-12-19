@@ -9,17 +9,19 @@ Workload CA, leaves with a SPIFFE URI SAN)."""
 import contextlib
 import importlib.util
 import json
+import queue
 import re
 import os
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
 
+import leased_ports
 import sustained_check as checker
 from test_soak_feature_layer import bash, define, shell_functions
 
@@ -486,9 +488,11 @@ def refused(verdict):
 
 
 def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    """A leased port, not one from bind(0): the script binds it later, on the
+    wildcard address, and on macOS that bind succeeds beside another
+    process's 127.0.0.1 listener on a released port, which then answers for
+    it (#3030)."""
+    return leased_ports.lease_port()
 
 
 class ProbeScripts(unittest.TestCase):
@@ -618,13 +622,28 @@ class MtlsScript(unittest.TestCase):
         process = subprocess.Popen(["python3", "-c", self.script], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, env=env)
         self.processes.append(process)
-        # Its peer dials it at once: wait until it listens.
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=1):
-                break
-            time.sleep(0.05)
         return process
+
+    def serve(self, app, peer, port, peer_port):
+        """Start APP in the background and wait until it answers on PORT
+        itself. A connection alone would accept any listener there; each
+        round's `wrong=` exchange is the script asking its own port, and
+        `forbidden` is its own answer to its own certificate (#3030). A
+        reader thread keeps the pipe drained after that."""
+        process = self.start(app, peer, port, peer_port)
+        lines = queue.Queue()
+        reader = threading.Thread(target=lambda: [lines.put(line) for line in process.stdout], daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 20
+        seen = []
+        while time.monotonic() < deadline:
+            with contextlib.suppress(queue.Empty):
+                line = lines.get(timeout=0.5)
+                seen.append(line)
+                if " wrong=forbidden " in line:
+                    return process
+            self.assertIsNone(process.poll(), f"{app} exited: {process.stderr.read()}")
+        self.fail(f"{app} never answered on its own port {port}: {seen}")
 
     def lines(self, process):
         stdout, stderr = process.communicate(timeout=60)
@@ -636,7 +655,7 @@ class MtlsScript(unittest.TestCase):
     def pair(self, rounds=3):
         """soak-mtls-b serving in the background; soak-mtls-a's lines."""
         port_a, port_b = free_port(), free_port()
-        self.start("soak-mtls-b", "soak-mtls-a", port_b, port_a)
+        self.serve("soak-mtls-b", "soak-mtls-a", port_b, port_a)
         return self.lines(self.start("soak-mtls-a", "soak-mtls-b", port_a, port_b, rounds))
 
     def test_mutual_tls_with_spiffe_identities(self):
@@ -665,7 +684,7 @@ class MtlsScript(unittest.TestCase):
         self.identity("soak-mtls-a")
         self.identity("soak-mtls-b")
         port_a, port_b = free_port(), free_port()
-        self.start("soak-mtls-b", "soak-mtls-a", port_b, port_a)
+        self.serve("soak-mtls-b", "soak-mtls-a", port_b, port_a)
         client = self.start("soak-mtls-a", "soak-mtls-b", port_a, port_b, rounds=40)
         first = client.stdout.readline()
         self.assertIn(" ok=ok ", first)

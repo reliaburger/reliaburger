@@ -5811,6 +5811,19 @@ ran. And Bun logs it:
 batch 26 task 20 attempt 1/3: launch failed, will retry: image pull failed: ...
 ```
 
+An unknown outcome went unlogged until #3025. A tester's once-a-minute job ended
+every run "unknown", and Bun's log was silent. The reason was in the attempt's
+output, but a job without `replay_unknown` stops at an unknown outcome and its
+task record keeps no output, so the reason was dropped. The choice of line is
+now a pure function, `attempt_log_line`, which takes the outcome, the attempt
+number, `max_attempts` and `replay_unknown` and returns the reason and verdict,
+or `None` for a command that ran. A pure function needs no runtime to test, so
+the tests just call it:
+
+```
+batch 7 task 0 attempt 1/4: outcome unknown, held for an operator (replay_unknown is off): ...
+```
+
 A million-task array whose image can't be pulled would write three million of
 those lines, so each array's pool logs at most twenty a minute and then
 counts. The next line it logs says how many it left out. The limiter's state
@@ -5912,6 +5925,30 @@ join.
 The dev cluster launches Bun with `nohup`, not a unit, so its shell writes -900
 to its own `oom_score_adj` first and Bun inherits it. The job benchmark passes
 `--property=OOMScoreAdjust=-900` to `systemd-run`.
+
+That launch line hid a hang. It read `echo -900 > ... && nohup
+bun ... > /var/log/bun.log 2>&1 &`, and the `&` at the end doesn't background
+Bun. It backgrounds the whole `&&` list, as a subshell. That subshell kept the
+`limactl shell` session's stdout open while it waited for Bun to exit, and
+`limactl` waits for end-of-file on its output, so `relish dev create` sat at
+"starting bun agents" for as long as Bun ran
+([#2975](https://github.com/reliaburger/reliaburger/issues/2975)). Bun's own
+redirect was fine. The process holding the pipe was the shell around it.
+
+The launch now writes the score as its own statement, `echo -900 > ... ||
+exit 1;`, and backgrounds only Bun, with stdin from `/dev/null` and stdout and
+stderr in the log. A failed write now fails the launch, where before it failed
+quietly in the background. `start_agent` also gives each launch a 60-second
+deadline. On the Rust side that's `tokio::time::timeout` around the child's
+`output()` future. When the timeout fires it drops that future, and
+`kill_on_drop(true)` on the `Command` makes dropping it kill `limactl` too.
+Without that, a hung `limactl` would outlive the `relish` that gave up on it.
+
+The test needs no Lima. `fake_lima` writes a `limactl` script that turns
+`limactl shell NODE sudo bash -c LAUNCH` into a local `bash -c LAUNCH`, and a
+`bun` script that sleeps. `starting_an_agent_returns_while_bun_keeps_running`
+runs the real launch line through `start_agent_with`. With the old line it
+timed out after 10 seconds; with the new one it returns at once.
 
 The tests come in three layers. `workloads_are_the_oom_killers_first_choice_before_bun`
 checks every spec generator carries the score, and

@@ -13,8 +13,6 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
-#[path = "support/root_processes.rs"]
-mod root_processes;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -60,11 +58,11 @@ fn kill_root_processes(root: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let mut needle = root.as_os_str().as_bytes().to_vec();
     needle.push(b'/');
-    let named: Vec<_> = root_processes::matching(&[needle])
+    let named: Vec<_> = bun_process::root_processes::matching(&[needle])
         .into_iter()
         .filter(|process| process.names_needle)
         .collect();
-    root_processes::kill_owned(&named);
+    bun_process::root_processes::kill_owned(&named);
     std::thread::sleep(Duration::from_millis(500));
 }
 
