@@ -365,7 +365,7 @@ impl TestContext {
                 if instances.iter().any(|instance| {
                     instance.app_name == app
                         && instance.namespace == self.namespace
-                        && instance.state == "running"
+                        && instance.is_ready()
                 }) {
                     return Ok((node, client));
                 }
@@ -590,9 +590,7 @@ impl TestContext {
         self.wait_for(
             app,
             &format!("{replicas} running replica(s)"),
-            |instances| {
-                instances.iter().filter(|i| i.state == "running").count() as u32 >= replicas
-            },
+            |instances| instances.iter().filter(|i| i.is_ready()).count() as u32 >= replicas,
         )
         .await
     }
@@ -655,7 +653,8 @@ impl TestContext {
              interval = 1\n\
              timeout = 1\n\
              threshold_unhealthy = 3\n\
-             threshold_healthy = 1\n",
+             threshold_healthy = 1\n\
+             restart_after = 3\n",
             ns = self.namespace,
         )
     }
@@ -827,9 +826,7 @@ impl TestContext {
         self.wait_for_cluster(
             app,
             &format!("{replicas} running replica(s)"),
-            |instances| {
-                instances.iter().filter(|i| i.state == "running").count() as u32 >= replicas
-            },
+            |instances| instances.iter().filter(|i| i.is_ready()).count() as u32 >= replicas,
         )
         .await
     }
@@ -1511,10 +1508,15 @@ pub(crate) fn container_http_script(port: u16, startup_delay_secs: u32) -> Strin
     // SIGTERM instead of sitting out the stop grace.
     exit_on_sigterm(&format!(
         "{delay}/bin/busybox mkdir -p {HTTP_ROOT}; \
-         printf 'reliaburger-test' > {HTTP_ROOT}/hostname; \
+         printf '{HTTP_PAGE}' > {HTTP_ROOT}/hostname; \
          /bin/busybox httpd -f -p {port} -h {HTTP_ROOT}"
     ))
 }
+
+/// The page [`container_http_script`] serves at `/hostname`. It has no
+/// trailing newline, so whatever a client prints after it lands on the same
+/// line (#2910).
+pub(crate) const HTTP_PAGE: &str = "reliaburger-test";
 
 /// The directory [`container_http_script`] creates and serves.
 const HTTP_ROOT: &str = "/tmp/reliaburger-test-http";
@@ -1892,7 +1894,7 @@ mod tests {
                     get(|| async {
                         axum::Json(serde_json::json!([
                             {"id":"web-0", "app_name":"web", "namespace":"rbtest-nodes-00",
-                             "state":"running", "restart_count":0, "host_port":null, "pid":null}
+                             "state":"ready", "restart_count":0, "host_port":null, "pid":null}
                         ]))
                     }),
                 );
@@ -2054,7 +2056,7 @@ mod tests {
     fn exec_router(namespace: &str, exec: axum::routing::MethodRouter) -> axum::Router {
         let instances = serde_json::json!([{
             "id": "web-0", "app_name": "web", "namespace": namespace,
-            "state": "running", "restart_count": 0, "host_port": null, "pid": null
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": null
         }]);
         axum::Router::new()
             .route(
@@ -2111,7 +2113,7 @@ mod tests {
         let counted = reads.clone();
         let instances = serde_json::json!([{
             "id": "web-0", "app_name": "web", "namespace": "rbtest-wait",
-            "state": "running", "restart_count": 0, "host_port": null, "pid": null
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": null
         }]);
         let router = axum::Router::new()
             .route(
@@ -2684,7 +2686,7 @@ mod tests {
         let certificate =
             rcgen::generate_simple_self_signed(vec!["workload.example".into()]).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

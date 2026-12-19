@@ -92,6 +92,7 @@ async fn partition(
     inject_node_fault_once_council_settles(
         node,
         &reliaburger::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: reliaburger::smoker::types::FaultType::CouncilPartition {
@@ -765,6 +766,7 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
     "#,
     )
     .unwrap();
+    listen_on_app_ports(&config);
     let apps = [("backend", 2), ("frontend", 3)];
     let names = ["backend", "frontend"];
     let converged = async |cycle: usize| {
@@ -778,7 +780,7 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
                             .iter()
                             .filter(|i| i.contains(&format!("/default__{app}-")))
                             .collect();
-                        if mine.len() != replicas || mine.iter().any(|i| !i.ends_with(":running")) {
+                        if mine.len() != replicas || mine.iter().any(|i| !i.ends_with(":ready")) {
                             why = Some(format!("{instances:?}"));
                         }
                     }
@@ -1164,7 +1166,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
     let serving = loop {
         let instances = every_instance_of(&nodes, "edge").await;
         if let [(node, id, state, Some(pid), _)] = instances.as_slice()
-            && state == "running"
+            && state == "ready"
             && status_line(app_port).await.as_deref() == Some("HTTP/1.1 200 OK")
         {
             assert_eq!(node, "h1");
@@ -1195,7 +1197,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
             [(
                 "h1".to_string(),
                 serving.0.clone(),
-                "running".to_string(),
+                "ready".to_string(),
                 Some(serving.1),
                 0
             )],
@@ -1479,7 +1481,7 @@ async fn web_pids(node: &Node) -> Vec<u32> {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| s.app_name == "web" && s.state == "running")
+        .filter(|s| s.app_name == "web" && s.is_ready())
         .filter_map(|s| s.pid)
         .collect()
 }
@@ -2349,6 +2351,189 @@ async fn an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable() 
     }
 }
 
+/// #2867: once the scheduler records the app pinned to a cut-off node as
+/// short, because it can't move it, the readers that read that record agree
+/// with the summary: `relish apps ledger`, `relish agent explain --placement
+/// ledger` and the timeline's scheduler event all say `ledger` is unknown on
+/// k3, with "can't move it elsewhere" as the detail, not that it's
+/// unschedulable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown() {
+    use reliaburger::mustard::state::NodeState;
+    use reliaburger::relish::agent::{timeline, why};
+
+    let auth = NodeFaultAuth::admin("pinned-readers-admin");
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let zone = |zone: &str| NodeSetup {
+        labels: std::collections::BTreeMap::from([("zone".to_string(), zone.to_string())]),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("r1", base, vec![], &shutdown, Some(auth.clone()), zone("a")).await;
+    let n2 = start_node_with(
+        "r2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        zone("a"),
+    )
+    .await;
+    let n3 = start_node_with(
+        "r3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth),
+        zone("b"),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let converged = wait_until(Duration::from_secs(30), || {
+        nodes.iter().all(|observer| {
+            ["r1", "r2", "r3"]
+                .iter()
+                .all(|name| peer_state(observer, name) == Some(NodeState::Alive))
+        }) && council_membership_settled(&nodes, 3)
+    })
+    .await;
+    assert!(
+        converged,
+        "gossip and the three-voter council never converged"
+    );
+
+    let pinned = r#"
+        [app.ledger]
+        image = "app:v1"
+        command = ["sleep", "600"]
+
+        [app.ledger.placement]
+        required = ["zone=b"]
+    "#;
+    let home = apply_until_live(&n1, &nodes, pinned, "ledger").await;
+    assert_eq!(home, ["r3"], "ledger is pinned to r3");
+
+    partition(&n3, &["r1".to_string(), "r2".to_string()])
+        .await
+        .expect("partition injection should succeed");
+
+    // The partition lasts a minute. Inside it, the scheduler records ledger
+    // as short, keeps it on r3, and every reader must call it unknown there.
+    let scope = timeline::Scope {
+        window: timeline::Window {
+            since: 0,
+            until: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3_600,
+        },
+        app: Some("ledger"),
+        namespace: Some("default"),
+        limit: usize::MAX,
+    };
+    let question = why::Question::placement("ledger", "default").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    let mut last = String::new();
+    let (apps_text, placement, event) = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the readers never agreed ledger is unknown on r3; last saw {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Ok(desired) = n1.client.desired_apps().await else {
+            continue;
+        };
+        let Some(ledger) = desired.iter().find(|app| app.app == "ledger") else {
+            continue;
+        };
+        if ledger.unschedulable.is_none() {
+            last = format!("ledger not yet short: {ledger:?}");
+            continue;
+        }
+        let Ok(instances) = reliaburger::relish::apps_cmd::collect_instances(&n1.client).await
+        else {
+            continue;
+        };
+        if !instances.unreachable.contains_key("r3") {
+            last = format!("r3 not yet unreachable: {:?}", instances.unreachable);
+            continue;
+        }
+        let rows: Vec<_> = instances
+            .rows
+            .iter()
+            .filter(|row| row.instance.app_name == "ledger")
+            .cloned()
+            .collect();
+        let apps_text =
+            reliaburger::relish::apps_cmd::render_instances(&rows, &desired, &instances);
+        let inputs = timeline::collect(&n1.client, &scope).await;
+        let events = timeline::timeline(inputs, &scope).data.entries;
+        let event = events.into_iter().find(|entry| {
+            entry.rule.as_deref() == Some("placement.short")
+                && entry.details.get("unreachable").map(String::as_str) == Some("r3")
+        });
+        let Some(event) = event else {
+            last = format!("no unknown placement event yet; apps said {apps_text}");
+            continue;
+        };
+        let inputs = timeline::collect(&n1.client, &scope).await;
+        let answer = why::placement(
+            &question,
+            Ok(&desired[..]),
+            &instances.unreachable,
+            inputs,
+            None,
+        )
+        .expect("explain --placement answers");
+        let placement = answer.data.placement.expect("an app placement");
+        break (apps_text, placement, event);
+    };
+
+    // `relish apps ledger`.
+    assert!(
+        apps_text.contains("ledger (namespace default) is unknown: 1 replica on r3, state unknown"),
+        "{apps_text}"
+    );
+    assert!(
+        apps_text.contains("can't move it elsewhere: no ready node has its required labels"),
+        "{apps_text}"
+    );
+    assert!(!apps_text.contains("unschedulable"), "{apps_text}");
+
+    // `relish agent explain --placement ledger`.
+    assert_eq!(placement.unplaced_reason, None, "{placement:?}");
+    let unknown = placement.unknown.as_deref().unwrap_or_default();
+    assert!(
+        unknown.starts_with("1 replica on r3, state unknown since "),
+        "{placement:?}"
+    );
+    assert_eq!(
+        placement.cannot_move_reason.as_deref(),
+        Some("no_label_match")
+    );
+
+    // The timeline's scheduler event.
+    let message = event.message.lines().join(" ");
+    assert!(
+        message.contains("default/ledger is unknown: 1 replica on r3"),
+        "{message}"
+    );
+    assert!(
+        message.contains("can't move it elsewhere: no ready node has its required labels"),
+        "{message}"
+    );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// W11 (L15): a chaos partition populates the real gossip + Raft
 /// transport blocklists, so the isolated node stops answering SWIM
 /// probes and its peers mark it Dead. Healing clears the blocklists and
@@ -2595,6 +2780,7 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
         .copied()
         .expect("follower exists");
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -2758,6 +2944,7 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
 
     // c3 dies: its cluster transports close and its containers go.
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -2767,7 +2954,8 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
         namespace: None,
         target_instance: None,
         target_node: Some("c3".to_string()),
-        duration: Duration::from_secs(120),
+        // Long enough that the fault outlasts every wait below under load.
+        duration: Duration::from_secs(600),
         injected_by: String::new(),
         reason: Some("#2809 acceptance".to_string()),
         include_leader: true,
@@ -2786,8 +2974,38 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
     .await;
     assert!(failed, "c1 and c2 still see c3 alive");
 
+    // #2862: c3's own Bun still runs. It sees the killed container exit and
+    // restarts it, and wtf can still reach c3 directly. Wait until the
+    // observer calls c3 dead and c3 reports api running again: that is
+    // the state load used to reach before wtf's first look, and the
+    // replica there mustn't count.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        // The live membership view drops a dead member; the API's node
+        // list, which wtf reads, still calls it dead.
+        let state = peer_state(observer, "c3");
+        let dead = matches!(state, Some(NodeState::Dead) | None);
+        let restarted = tokio::time::timeout(Duration::from_secs(5), n3.client.status())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|statuses| {
+                statuses
+                    .iter()
+                    .any(|status| status.app_name == "api" && status.is_ready())
+            });
+        if dead && restarted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "c3 never went dead with api restarted on it (state: {state:?}, restarted: {restarted})"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
     // Ask wtf until the app's findings are tied to the node.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let report = loop {
         let latest = match wtf::collect(&observer.client, None).await {
             Ok(inputs) => Some(wtf::diagnose(&inputs)),
@@ -2919,6 +3137,7 @@ async fn start_spread_cluster_running(
         assert!(ready, "no leader elected");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let config = reliaburger::config::Config::parse(config).unwrap();
+        listen_on_app_ports(&config);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut last_apply: Option<tokio::time::Instant> = None;
         loop {
@@ -3076,7 +3295,7 @@ async fn losing_the_leader_node_places_only_its_replica_on_the_survivors() {
             .await
             .unwrap()
             .into_iter()
-            .filter(|status| status.app_name == "web" && status.state == "running")
+            .filter(|status| status.app_name == "web" && status.is_ready())
             .filter_map(|status| status.pid)
             .collect();
         assert!(
@@ -3096,7 +3315,7 @@ async fn losing_the_leader_node_places_only_its_replica_on_the_survivors() {
     let mut leftovers = Vec::new();
     for node in &survivors {
         for status in node.client.status().await.unwrap() {
-            if status.app_name == "web" && status.state != "running" {
+            if status.app_name == "web" && !status.is_ready() {
                 leftovers.push(format!("{}/{} {}", node.name, status.id, status.state));
             }
         }
@@ -3168,6 +3387,7 @@ async fn a_killed_worker_has_its_replica_rescheduled_on_the_survivors() {
     let summary = inject_node_fault_once_council_settles(
         entry,
         &FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::NodeKill {
@@ -3243,7 +3463,7 @@ async fn running_web_instances(nodes: &[&Node]) -> usize {
         if let Ok(statuses) = node.client.status().await {
             count += statuses
                 .iter()
-                .filter(|s| s.app_name == "web" && s.state == "running")
+                .filter(|s| s.app_name == "web" && s.is_ready())
                 .count();
         }
     }
@@ -3276,7 +3496,7 @@ async fn web_process(node: &Node) -> Option<(u32, u32)> {
         .await
         .ok()?
         .into_iter()
-        .find(|status| status.app_name == "web" && status.state == "running")
+        .find(|status| status.app_name == "web" && status.is_ready())
         .and_then(|status| Some((status.pid?, status.restart_count)))
 }
 
@@ -3309,6 +3529,7 @@ async fn a_kill_sent_to_one_node_kills_a_replica_on_another() {
     let (bystander_pid, _) = web_process(bystander).await.expect("bystander runs web");
 
     let kill = |count, node: Option<&str>| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count },
@@ -3402,6 +3623,7 @@ async fn a_network_fault_sent_to_one_node_is_installed_where_every_caller_runs()
     let summary = entry
         .client
         .inject_fault(&FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::DnsNxdomain,
@@ -3427,14 +3649,18 @@ async fn a_network_fault_sent_to_one_node_is_installed_where_every_caller_runs()
     names.sort();
     assert_eq!(holders, names);
 
+    // One injection is one fault with one id, on every node (#2876).
     let listing = entry.client.list_cluster_faults().await.unwrap();
-    assert_eq!(listing.faults.len(), 3, "{:?}", listing.faults);
+    assert_eq!(listing.faults.len(), 1, "{:?}", listing.faults);
+    assert_eq!(listing.faults[0].nodes, names);
+    assert_eq!(listing.faults[0].id, summary.id);
 
+    // Clearing that id clears every node's copy.
     entry
         .client
-        .clear_faults_by_service("web", Some("default"))
+        .clear_fault(summary.id, listing.faults[0].node.as_deref(), false)
         .await
-        .expect("clear by service reaches every node");
+        .expect("clear by id reaches every node's copy");
     let listing = entry.client.list_cluster_faults().await.unwrap();
     assert!(listing.faults.is_empty(), "{:?}", listing.faults);
 
@@ -3994,7 +4220,7 @@ async fn brioche_says_why_a_quota_blocked_app_isnt_placed_on_every_node() {
     for html in &pages {
         assert!(html.contains("Not placed, blocked:"), "{html}");
         assert!(html.contains("would exceed CPU quota"), "{html}");
-        assert!(html.contains("Instances: <strong>0/2</strong>"), "{html}");
+        assert!(html.contains("Ready: <strong>0/2</strong>"), "{html}");
     }
     for node in nodes {
         let placed = node
@@ -4036,6 +4262,7 @@ async fn ingress_reaches_nodes_without_local_replicas() {
     "#,
     )
     .unwrap();
+    listen_on_app_ports(&config);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut converged = false;
     let mut last_apply = tokio::time::Instant::now() - Duration::from_secs(8);
@@ -4208,6 +4435,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         .copied()
         .collect();
     let request = |target: &Node, duration| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -4735,7 +4963,7 @@ async fn capacity_refusal_from_the_live_scheduler_forwards_without_committing_an
                 .filter(|row| {
                     row.instance.app_name == "capacity"
                         && row.instance.namespace == lease.namespace
-                        && row.instance.state == "running"
+                        && row.instance.is_ready()
                 })
                 .count()
                 == 1
@@ -4845,9 +5073,7 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
             let rows = leader.client.cluster_status().await.unwrap();
             if rows
                 .iter()
-                .filter(|row| {
-                    row.instance.namespace == lease.namespace && row.instance.state == "running"
-                })
+                .filter(|row| row.instance.namespace == lease.namespace && row.instance.is_ready())
                 .count()
                 == 3
             {
@@ -4886,9 +5112,7 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
             let rows = leader.client.cluster_status().await.unwrap();
             if rows
                 .iter()
-                .filter(|row| {
-                    row.instance.namespace == lease.namespace && row.instance.state == "running"
-                })
+                .filter(|row| row.instance.namespace == lease.namespace && row.instance.is_ready())
                 .count()
                 == 1
             {
@@ -5255,9 +5479,21 @@ async fn wait_for_released_web(node: &Node, count: usize) {
     }
 }
 
+/// Stand in for every app in `config` listening on its `port`, so each
+/// one's implicit TCP check passes (#634): the in-process nodes share this
+/// host, so their replicas couldn't each bind it.
+fn listen_on_app_ports(config: &reliaburger::config::Config) {
+    for app in config.app.values() {
+        if let Some(port) = app.port {
+            cluster_support::listen_on(port);
+        }
+    }
+}
+
 /// Apply `toml` through `node` until the council holds its `web` spec.
 async fn apply_web(node: &Node, toml: &str) {
     let config = reliaburger::config::Config::parse(toml).unwrap();
+    listen_on_app_ports(&config);
     // A host `script` app's version is its script (#914).
     let web = config.app.get("web").unwrap();
     let wanted = (web.command.clone(), web.script.clone());
@@ -5288,7 +5524,7 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
         running.push(
             statuses
                 .iter()
-                .filter(|s| s.app_name == "web" && s.state == "running")
+                .filter(|s| s.app_name == "web" && s.is_ready())
                 .count(),
         );
         generated.extend(
@@ -5777,7 +6013,7 @@ async fn running_instances(nodes: &[&Node], app: &str) -> Vec<String> {
             found.extend(
                 statuses
                     .iter()
-                    .filter(|s| s.app_name == app && s.state == "running")
+                    .filter(|s| s.app_name == app && s.is_ready())
                     .map(|s| format!("{}/{}", node.name, s.id)),
             );
         }
@@ -5815,7 +6051,7 @@ async fn apply_and_wait_once_routed(
         match reliaburger::relish::apply_wait::apply_and_wait(
             source,
             reliaburger::relish::OutputFormat::Json,
-            timeout,
+            Some(timeout),
             poll,
             client,
         )
@@ -6004,6 +6240,9 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     for round in 0..3 {
         let queue = format!("queue{round}");
         let port = 6379 + round;
+        // The queue listens on its port, so its implicit TCP check passes
+        // (#634).
+        cluster_support::listen_on(port);
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]

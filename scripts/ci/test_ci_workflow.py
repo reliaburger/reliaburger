@@ -21,8 +21,10 @@ NOT_NEXTEST = {"test-doc", "test-images", "test-ci-scripts"}
 # every evidence mode is a fixed set of owners, so the final gate checks its
 # job's result instead of binding its two tests. `make test-linux` runs
 # directly only in `linux-next`, the Ubuntu 26.04 parity leg (#1559); the
-# `linux` job still owns its evidence.
-UNBOUND_SUITES = {"test-s3", "test-linux"}
+# `linux` job still owns its evidence. `make test-acme` runs Pebble against
+# the ACME tests in its own job (#1667); like test-s3, the final gate checks
+# that job's result.
+UNBOUND_SUITES = {"test-s3", "test-linux", "test-acme"}
 
 # The no-op job a closed pull request's run starts instead of CI.
 CLOSED_JOB = "closed-pull-request"
@@ -581,6 +583,19 @@ class TrainAndQueueTests(unittest.TestCase):
                 self.assertIn("fetch-depth: 0", text)
                 self.assertIn("git branch -r --list 'origin/release-*'", text)
                 self.assertIn("sort -V | tail -n 1", text)
+
+    def test_the_mutants_nightly_gets_swap_before_it_builds(self):
+        # It builds the lib tests for the baseline and again for every
+        # mutant: about 15.6 GB in one rustc (#2622). Without the top-up
+        # its runner was lost on six nights out of seven, 4 to 10 December
+        # 2026, and a lost runner leaves no summary and no cache. The step
+        # comes before the job switches to the train, so it runs the copy
+        # of give-swap that came with this workflow.
+        text = (WORKFLOWS / "mutants.yml").read_text()
+        swap = text.index("scripts/ci/give-swap 8388608 /")
+        self.assertLess(swap, text.index('git checkout --quiet --detach "$ref"'))
+        self.assertLess(swap, text.index("cargo mutants --list"))
+        self.assertIn("swapon --show", text[swap:text.index("- name: Choose what to mutate")])
 
     def test_a_merge_group_is_judged_against_the_commit_it_sits_on(self):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
@@ -1345,11 +1360,13 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         # A swap file on / once spent 5 GB of a disk that ran out (run
         # 44293229949), so the step kept to /mnt. On 24.04 /mnt is on /,
         # which left 3 GiB of swap, and the job lost its runner four times
-        # on 3 Dec 2026 with / still 34 GB free (#2622). Now /mnt when it
-        # is separate, else /; give-swap uses zram on device-mapper.
+        # on 3 Dec 2026 with / still 34 GB free (#2622). Back on /, the
+        # 0.4.0 train's tests left 8.6 GiB of it, under the headroom floor
+        # (12 Dec 2026). Now /mnt when it is separate, else zram.
         self.assertIn("if mountpoint -q /mnt; then", self.steps[swap])
         self.assertIn("scripts/ci/give-swap 8388608 /mnt", self.steps[swap])
-        self.assertIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
+        self.assertIn("scripts/ci/give-swap 8388608 zram\n", self.steps[swap])
+        self.assertNotIn("scripts/ci/give-swap 8388608 /\n", self.steps[swap])
 
     def test_headroom_is_watched_from_before_the_run_and_reported_and_kept_after_it(self):
         watch = self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')
@@ -1378,6 +1395,21 @@ class PortableLinuxRunnerTests(unittest.TestCase):
         self.assertIn('nohup scripts/ci/free-runner-disk > "$RUNNER_TEMP/free-runner-disk.log"', self.steps[free])
         report = self.steps[self.step('kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")"')]
         self.assertIn('cat "$RUNNER_TEMP/free-runner-disk.log"', report)
+
+    # On 14 and 15 Dec 2026 the 0.4.0 train's queue runs (49413127303,
+    # 49422481817) bottomed at 9.5 and 10.0 GiB free: 90 to 100 GB of
+    # profiles, against 26 GiB free on main. A profile is mostly zero
+    # counters and compresses about 3.7 to 1.
+    def test_the_target_directory_is_compressed_before_the_cache_fills_it(self):
+        compress = self.step("scripts/ci/compress-target")
+        self.assertGreater(compress, self.step("actions/checkout@"))
+        self.assertLess(compress, self.step("Swatinem/rust-cache"))
+        self.assertLess(compress, self.producer())
+        self.assertNotIn("if: always()", self.steps[compress])
+        self.assertIn('compress-target target "$RUNNER_TEMP/target.btrfs" 140G', self.steps[compress])
+        report = self.steps[self.step('kill "$(cat "$RUNNER_TEMP/portable-linux-resources.pid")"')]
+        self.assertIn('du -sh --apparent-size target', report)
+        self.assertIn('du -sh "$RUNNER_TEMP/target.btrfs"', report)
 
     def test_the_watcher_stops_the_tests_before_a_full_disk_takes_the_runner(self):
         watch = self.steps[self.step('scripts/ci/watch-runner "$RUNNER_TEMP/runner-pids"')]
@@ -2099,6 +2131,13 @@ class ReleaseSmokeTests(unittest.TestCase):
         self.assertIn("demo_start", script)
         self.assertIn('"${RELISH}" apply', script)
         self.assertIn("running", script)
+
+    def test_the_smoke_script_refuses_a_bun_without_2_mib_segments(self):
+        # #3012: build.rs links bun with -z max-page-size=0x200000; a build
+        # that lost it must not ship.
+        script = (REPO / "scripts" / "release" / "smoke-release-bun.sh").read_text()
+        self.assertIn('elf_alignment.py" "${BUN}"', script)
+        self.assertLess(script.index("elf_alignment.py"), script.index("demo_start"))
 
 
 class ReleaseKeyEnvironmentTests(unittest.TestCase):

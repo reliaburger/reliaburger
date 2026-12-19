@@ -595,6 +595,84 @@ async fn an_agent_token_is_never_admin_and_short_lived() {
     );
 }
 
+/// #2923: `relish mcp`, started from an admin context, makes its own agent
+/// tokens through this API: a read-only one, and a deployer one for
+/// `--propose`. Its stand-in clusters took any lifetime, so it asked for
+/// one in days, which an agent token refuses, and on a real cluster every
+/// tool that needs the cluster failed with `api`. Here it asks the real
+/// router.
+#[tokio::test]
+async fn relish_mcp_makes_its_own_agent_tokens_on_a_real_cluster() {
+    use crate::relish::mcp::credentials::{self, Credential, Obtained, Purpose, Scope};
+
+    let cluster = cluster("proposal-relish-mcp-token").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = cluster.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let admin = crate::relish::client::BunClient::new_with_token(&endpoint, Some(&cluster.alice));
+    let directory = tempfile::tempdir().unwrap();
+    for (purpose, namespace, role) in [
+        (Purpose::Read, None, ApiRole::ReadOnly),
+        (Purpose::Propose, Some("shop"), ApiRole::Deployer),
+        (Purpose::Chaos, Some("shop"), ApiRole::Deployer),
+    ] {
+        let scope = Scope {
+            owner: "laptop".to_string(),
+            endpoint: endpoint.clone(),
+            namespace: namespace.map(str::to_string),
+            purpose,
+        };
+        let path = directory.path().join(format!("{purpose:?}.json"));
+        let now = credentials::now();
+        let (credential, obtained) = credentials::obtain(&path, &scope, &admin, now, None)
+            .await
+            .unwrap_or_else(|error| panic!("{role}: {error}"));
+        assert_eq!(obtained, Obtained::Minted, "{role}");
+        let Credential::Minted(token) = credential else {
+            panic!("{role}: the admin context minted nothing");
+        };
+
+        let stored = credentials::StoredToken::load(&path).unwrap().unwrap();
+        assert!(credentials::made_by_relish_mcp(&stored.name), "{role}");
+        let day = credentials::TOKEN_TTL_DAYS * 24 * 60 * 60;
+        let expires = stored.expires_at.expect("an agent token expires");
+        assert!(
+            (now + day - 60..=now + day + 60).contains(&expires),
+            "{role}: expires at {expires}, not a day after {now}"
+        );
+
+        // The cluster holds it as an agent token with the role asked for.
+        let security = cluster.council.security_state().await;
+        let made = security
+            .api_tokens
+            .iter()
+            .find(|token| token.name == stored.name)
+            .unwrap_or_else(|| panic!("{role}: {} isn't on the cluster", stored.name));
+        assert_eq!(made.role, role);
+        assert_eq!(made.kind, TokenKind::Agent);
+        // Only `--chaos`'s token holds the fault grant (#2845), sponsored by
+        // the admin context that made it.
+        assert_eq!(
+            made.fault_grant
+                .as_ref()
+                .map(|grant| grant.sponsor.as_str()),
+            (purpose == Purpose::Chaos).then_some("alice"),
+            "{role}"
+        );
+
+        // And the agent's tools can read with it.
+        let (status, body) = cluster.get("/v1/apps", &token).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {body}");
+    }
+}
+
 /// The example guardrails (#1682).
 const GUARDRAILS: &str = include_str!("../../../examples/agents/guardrails.toml");
 
@@ -923,6 +1001,48 @@ async fn an_agents_undo_starts_from_what_the_original_left() {
     );
 }
 
+/// #2865: the revisions a reader sees cover only what the redacted spec
+/// shows. Two proposals that differ only in a weak secret, one per guess,
+/// show the same `after`, so the answer can't confirm a guess offline; the
+/// field keeps its shape, 12 hex digits per end.
+#[tokio::test]
+async fn proposal_revisions_reveal_nothing_about_a_secret() {
+    let cluster = cluster("proposal-revision-secret").await;
+    let apply = |password: &str| {
+        serde_json::json!({
+            "kind": "apply", "namespace": "shop", "reason": "set the password",
+            "config": format!(
+                "[app.web]\nimage = \"web:1.4\"\nreplicas = 3\nnamespace = \"shop\"\n\
+                 [app.web.env]\nDB_PASSWORD = \"{password}\"\n"
+            ),
+        })
+    };
+    let (status, real) = cluster
+        .post(
+            "/v1/proposals?dry_run=true",
+            &cluster.holmes,
+            apply("hunter2").to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{real}");
+    let (_, guess) = cluster
+        .post(
+            "/v1/proposals?dry_run=true",
+            &cluster.holmes,
+            apply("letmein").to_string(),
+        )
+        .await;
+    let revision = &real["revisions"][0];
+    assert_eq!(revision["app"], "shop/web", "{real}");
+    for end in ["before", "after"] {
+        let shown = revision[end].as_str().unwrap();
+        assert_eq!(shown.len(), 12, "{real}");
+        assert!(shown.chars().all(|c| c.is_ascii_hexdigit()), "{real}");
+    }
+    assert_eq!(revision["after"], guess["revisions"][0]["after"]);
+    assert!(!real.to_string().contains("hunter2"), "{real}");
+}
+
 /// `relish status`'s agents line reads the summary: the lease a proposal
 /// pins and the proposal waiting, within the caller's scope, and the
 /// proposal turns stale once a person changes its app.
@@ -1078,6 +1198,161 @@ async fn a_proposals_app_records_name_the_agent_author_and_every_record_its_prin
         .get("/v1/audit?principal_kind=robot", &cluster.alice)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// #2116's exit test, at the router: a person's `relish undo` of an
+/// agent's proposal is audited with the same attribution as its apply.
+/// `proposal.undone` and the undo's app records name the agent that
+/// proposed it, the person who approved it and, as their principal, the
+/// person who undid it, so the audit log answers "who" at every step.
+#[tokio::test]
+async fn a_persons_undo_names_the_agent_author_and_the_approver() {
+    let cluster = cluster("proposal-undo-records").await;
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "web", 5).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/undo", &cluster.alice, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approval"]["undone_by"], "alice", "{body}");
+
+    let undone = cluster.records("proposal.undone").await;
+    assert_eq!(undone.len(), 1, "{undone:?}");
+    let record = &undone[0];
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(record.details["reason"], "p99 over the SLO");
+    assert_eq!(record.details["state"], "undone");
+    assert_eq!(record.details["token_name"], "alice");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // Two app records for web: the apply, as bob, and the undo, as alice.
+    let applied = cluster.records("app.applied").await;
+    assert_eq!(applied.len(), 2, "{applied:?}");
+    let undo: Vec<&AuditRecord> = applied
+        .iter()
+        .filter(|record| record.details.get("undo").map(String::as_str) == Some("true"))
+        .collect();
+    assert_eq!(undo.len(), 1, "{applied:?}");
+    let record = undo[0];
+    assert_eq!(record.app.as_deref(), Some("web"));
+    assert_eq!(record.namespace.as_deref(), Some("shop"));
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(record.details["reason"], "p99 over the SLO");
+    assert_eq!(record.details["token_name"], "alice");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // `relish audit --proposal 1` finds the whole story: created by the
+    // agent, applied and undone by people, every record naming the agent.
+    let (status, body) = cluster.get("/v1/audit?proposal=1", &cluster.alice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut story: Vec<(String, String)> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| {
+            (
+                record["action"].as_str().unwrap().to_string(),
+                record["principal_kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    story.sort();
+    let expected: Vec<(String, String)> = [
+        ("app.applied", "human"),
+        ("app.applied", "human"),
+        ("proposal.applied", "human"),
+        ("proposal.created", "agent"),
+        ("proposal.undone", "human"),
+    ]
+    .iter()
+    .map(|(action, kind)| (action.to_string(), kind.to_string()))
+    .collect();
+    assert_eq!(story, expected);
+    for record in body["records"].as_array().unwrap() {
+        assert_eq!(record["details"]["author"], "holmes", "{record}");
+    }
+}
+
+/// The other way to undo (#1682): the agent proposes the undo and a
+/// person approves it. The undo proposal's records and its app record
+/// name the agent, the approver and the proposal it undoes, and the
+/// original says who undid it.
+#[tokio::test]
+async fn an_agents_undo_proposal_names_the_agent_the_approver_and_the_original() {
+    let cluster = cluster("proposal-agent-undo-records").await;
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "web", 5).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let undo = serde_json::json!({
+        "kind": "undo", "namespace": "shop", "of": 1, "reason": "the scale didn't help",
+    });
+    let (status, body) = cluster.propose(&cluster.holmes, undo).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["id"], 2);
+    let (status, body) = cluster
+        .post("/v1/proposals/2/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied");
+    assert_eq!(
+        cluster.replicas("web", "shop").await,
+        crate::config::Replicas::Fixed(3)
+    );
+    let (_, original) = cluster.get("/v1/proposals/1", &cluster.alice).await;
+    assert_eq!(original["state"], "undone", "{original}");
+    assert_eq!(original["approval"]["approved_by"], "bob", "{original}");
+    assert_eq!(original["approval"]["undone_by"], "bob", "{original}");
+
+    let of_two = |records: Vec<AuditRecord>| {
+        records
+            .into_iter()
+            .find(|record| record.details.get("proposal").map(String::as_str) == Some("2"))
+            .unwrap()
+    };
+    let created = of_two(cluster.records("proposal.created").await);
+    assert_eq!(created.details["author"], "holmes");
+    assert_eq!(created.details["author_kind"], "agent");
+    assert_eq!(created.details["undo_of"], "1");
+    assert_eq!(
+        created.principal_kind,
+        crate::sesame::types::PrincipalKind::Agent
+    );
+    let applied = of_two(cluster.records("proposal.applied").await);
+    assert_eq!(applied.details["author"], "holmes");
+    assert_eq!(applied.details["approved_by"], "bob");
+    assert_eq!(applied.details["undo_of"], "1");
+    assert_eq!(applied.details["token_name"], "bob");
+
+    let app_record = of_two(cluster.records("app.applied").await);
+    assert_eq!(app_record.app.as_deref(), Some("web"));
+    assert_eq!(app_record.details["author"], "holmes");
+    assert_eq!(app_record.details["author_kind"], "agent");
+    assert_eq!(app_record.details["approved_by"], "bob");
+    assert_eq!(app_record.details["undo_of"], "1");
+    assert_eq!(app_record.details["token_name"], "bob");
+    assert_eq!(
+        app_record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
 }
 
 /// A restart (#1682) stamps the spec when a person approves it, so the
@@ -1440,6 +1715,8 @@ async fn a_clear_fault_proposal_records_what_clearing_did() {
         of: None,
         fault: Some(7),
         node: None,
+        set: Default::default(),
+        unset: Vec::new(),
         reason: "the experiment is over".to_string(),
         ttl_seconds: None,
         idempotency_key: None,
@@ -2312,4 +2589,685 @@ async fn the_reaper_checks_ingress_hosts_as_the_author() {
             .apps
             .contains_key(&crate::meat::AppId::new("till", "billing"))
     );
+}
+
+/// A `set_env` proposal for `namespace/app`: `set` pairs and `unset` keys.
+fn set_env_proposal(
+    namespace: &str,
+    app: &str,
+    set: &[(&str, &str)],
+    unset: &[&str],
+) -> serde_json::Value {
+    let set: serde_json::Map<String, serde_json::Value> = set
+        .iter()
+        .map(|(key, value)| (key.to_string(), serde_json::json!(value)))
+        .collect();
+    serde_json::json!({
+        "kind": "set_env", "namespace": namespace, "app": app,
+        "set": set, "unset": unset, "reason": "the pool is too small",
+    })
+}
+
+impl Cluster {
+    async fn env(&self, app: &str, namespace: &str) -> Vec<(String, String)> {
+        self.council.desired_state().await.apps[&crate::meat::AppId::new(app, namespace)]
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_str().to_string()))
+            .collect()
+    }
+}
+
+/// An agent proposes an env change (#2858): the cluster's summary names
+/// the keys, the diff shows a setting that isn't a secret, a person
+/// approves and the new env is the stored spec's, with the rest of the
+/// spec kept; `relish undo` puts the env back.
+#[tokio::test]
+async fn an_agent_proposes_an_env_change_and_a_person_approves_it() {
+    let cluster = cluster("proposal-set-env").await;
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "web", &[("POOL_SIZE", "12")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["kind"], "set_env");
+    assert_eq!(body["author_kind"], "agent");
+    assert_eq!(
+        body["summary"][0],
+        "Change the environment of shop/web: set POOL_SIZE."
+    );
+    assert_eq!(body["diff"][0]["field"], "env.POOL_SIZE");
+    assert_eq!(body["diff"][0]["to"], "12");
+    assert_eq!(body["reversibility"], "exact");
+    assert_eq!(body["undo"]["command"], "relish undo 1");
+    assert!(cluster.env("web", "shop").await.is_empty());
+
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied");
+    assert_eq!(
+        cluster.env("web", "shop").await,
+        vec![("POOL_SIZE".to_string(), "12".to_string())]
+    );
+    let desired = cluster.council.desired_state().await;
+    let web = &desired.apps[&crate::meat::AppId::new("web", "shop")];
+    assert_eq!(web.image.as_deref(), Some("web:1.4"));
+    assert_eq!(web.replicas, crate::config::Replicas::Fixed(3));
+
+    // A second proposal unsets it, and undo puts it back.
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "web", &[], &["POOL_SIZE"]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["summary"][0],
+        "Change the environment of shop/web: unset POOL_SIZE."
+    );
+    let (status, body) = cluster
+        .post("/v1/proposals/2/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cluster.env("web", "shop").await.is_empty());
+    let (status, body) = cluster
+        .post("/v1/proposals/2/undo", &cluster.alice, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cluster.env("web", "shop").await,
+        vec![("POOL_SIZE".to_string(), "12".to_string())]
+    );
+}
+
+/// A value that looks secret never leaves the leader: not in the answer,
+/// the listing, one proposal's read, the audit log or the event stream.
+/// The diff says `(secret)` for it and shows the setting beside it.
+#[tokio::test]
+async fn a_proposed_env_change_shows_no_secret_value() {
+    let cluster = cluster("proposal-set-env-secret").await;
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal(
+                "shop",
+                "web",
+                &[("DB_PASSWORD", "hunter2"), ("POOL_SIZE", "12")],
+                &[],
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(!body.to_string().contains("hunter2"), "{body}");
+    let diff: Vec<(String, String)> = body["diff"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            (
+                change["field"].as_str().unwrap().to_string(),
+                change["to"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        diff,
+        vec![
+            ("env.DB_PASSWORD".to_string(), "(secret)".to_string()),
+            ("env.POOL_SIZE".to_string(), "12".to_string()),
+        ]
+    );
+    for uri in ["/v1/proposals", "/v1/proposals/1"] {
+        let (status, listing) = cluster.get(uri, &cluster.alice).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert!(listing.to_string().contains("DB_PASSWORD"), "{listing}");
+        assert!(!listing.to_string().contains("hunter2"), "{listing}");
+    }
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("hunter2"), "{body}");
+    let records = cluster.log.query(AuditFilter::default()).await.unwrap();
+    assert!(!records.is_empty());
+    for record in &records {
+        let text = serde_json::to_string(record).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+    let (status, events) = cluster.get("/v1/events?limit=500", &cluster.alice).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert!(events.to_string().contains("proposal"), "{events}");
+    assert!(!events.to_string().contains("hunter2"), "{events}");
+    // The secret itself was stored.
+    assert!(
+        cluster
+            .env("web", "shop")
+            .await
+            .contains(&("DB_PASSWORD".to_string(), "hunter2".to_string()))
+    );
+}
+
+/// A host app's env decides what runs on the host (`LD_PRELOAD`), so
+/// approving a proposed change to it needs `host-exec` as well as
+/// `deploy`, judged as the approver, as `relish set env` judges the
+/// caller. A deploy-only approver is refused and nothing changes; an
+/// approver with no permission block applies it.
+#[tokio::test]
+async fn a_host_apps_env_proposal_needs_an_approver_with_host_exec() {
+    let cluster = cluster("proposal-set-env-host").await;
+    let tool: crate::config::app::AppSpec =
+        toml::from_str("exec = \"/bin/sleep\"\nnamespace = \"shop\"\n").unwrap();
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new("tool", "shop"),
+            spec: Box::new(tool),
+        })
+        .await
+        .unwrap();
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::PermissionSpec {
+            name: "bob".to_string(),
+            spec: Box::new(toml::from_str("actions = [\"deploy\"]\napps = [\"*\"]\n").unwrap()),
+        })
+        .await
+        .unwrap();
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "tool", &[("LD_PRELOAD", "/tmp/x.so")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{id}/approve"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("host-exec"), "{body}");
+    assert!(cluster.env("tool", "shop").await.is_empty());
+    let (status, body) = cluster
+        .get(&format!("/v1/proposals/{id}"), &cluster.alice)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "pending");
+
+    // An image app's env stays a plain deploy for him.
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "web", &[("POOL_SIZE", "12")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let web = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{web}/approve"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Alice has no permission block: her role decides, and it applies.
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{id}/approve"),
+            &cluster.alice,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cluster.env("tool", "shop").await,
+        vec![("LD_PRELOAD".to_string(), "/tmp/x.so".to_string())]
+    );
+}
+
+/// The same rule holds for a proposed apply that writes a host app: the
+/// apply route asks `host-exec` of the caller, so approving the proposal
+/// asks it of the approver.
+#[tokio::test]
+async fn a_host_app_apply_proposal_needs_an_approver_with_host_exec() {
+    let cluster = cluster("proposal-apply-host").await;
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::PermissionSpec {
+            name: "bob".to_string(),
+            spec: Box::new(toml::from_str("actions = [\"deploy\"]\napps = [\"*\"]\n").unwrap()),
+        })
+        .await
+        .unwrap();
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            serde_json::json!({
+                "kind": "apply", "namespace": "shop", "reason": "a helper",
+                "config": "[app.tool]\nexec = \"/bin/sleep\"\nnamespace = \"shop\"\n",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{id}/approve"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        !cluster
+            .council
+            .desired_state()
+            .await
+            .apps
+            .contains_key(&crate::meat::AppId::new("tool", "shop"))
+    );
+}
+
+/// A proposed env change is stale once someone changes the app, as every
+/// proposal is: approving it answers `stale`, records it failed, and the
+/// person's change stays.
+#[tokio::test]
+async fn a_proposed_env_change_is_stale_once_the_app_changed() {
+    let cluster = cluster("proposal-set-env-stale").await;
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "web", &[("POOL_SIZE", "12")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new("web", "shop"),
+            spec: web_spec(4),
+        })
+        .await
+        .unwrap();
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "stale");
+    assert_eq!(body["view"]["state"], "failed");
+    assert!(cluster.env("web", "shop").await.is_empty());
+    assert_eq!(
+        cluster.replicas("web", "shop").await,
+        crate::config::Replicas::Fixed(4)
+    );
+}
+
+/// An env change no environment can hold is refused when it's proposed,
+/// with `relish set env`'s limits: no key, too many keys, a key both set
+/// and unset, a bad key, a NUL or oversized value, and the `[redacted]`
+/// placeholder a spec read shows in place of a secret. Nothing is stored.
+#[tokio::test]
+async fn a_proposed_env_change_that_cant_apply_is_refused() {
+    let cluster = cluster("proposal-set-env-refused").await;
+    let many: Vec<(String, String)> = (0..101)
+        .map(|index| (format!("K{index}"), "v".to_string()))
+        .collect();
+    let many: Vec<(&str, &str)> = many
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let big = "x".repeat(128 * 1024 + 1);
+    let long_key = "K".repeat(257);
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("no key", set_env_proposal("shop", "web", &[], &[])),
+        ("too many", set_env_proposal("shop", "web", &many, &[])),
+        (
+            "both",
+            set_env_proposal("shop", "web", &[("A", "1")], &["A"]),
+        ),
+        (
+            "equals",
+            set_env_proposal("shop", "web", &[("A=B", "1")], &[]),
+        ),
+        (
+            "long key",
+            set_env_proposal("shop", "web", &[(&long_key, "1")], &[]),
+        ),
+        (
+            "nul",
+            set_env_proposal("shop", "web", &[("A", "a\0b")], &[]),
+        ),
+        ("big", set_env_proposal("shop", "web", &[("A", &big)], &[])),
+        (
+            "placeholder",
+            set_env_proposal("shop", "web", &[("DB_PASSWORD", "[redacted]")], &[]),
+        ),
+    ];
+    for (case, request) in cases {
+        let (status, body) = cluster.propose(&cluster.holmes, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+        assert_eq!(body["code"], "invalid", "{case}: {body}");
+    }
+    // `set` and `unset` go with set_env only.
+    let mut stray = set_env_proposal("shop", "web", &[("A", "1")], &[]);
+    stray["kind"] = serde_json::json!("restart");
+    let (status, body) = cluster.propose(&cluster.holmes, stray).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (_, listing) = cluster.get("/v1/proposals", &cluster.alice).await;
+    assert_eq!(listing["proposals"], serde_json::json!([]), "{listing}");
+}
+
+/// Commit `spec_toml` as `shop/{name}`, as an admin's apply would.
+async fn write_app(cluster: &Cluster, name: &str, spec_toml: &str) {
+    let spec: crate::config::app::AppSpec = toml::from_str(spec_toml).unwrap();
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new(name, "shop"),
+            spec: Box::new(spec),
+        })
+        .await
+        .unwrap();
+}
+
+/// Give `token` a `[permission]` block that grants only `deploy`.
+async fn deploy_only(cluster: &Cluster, token: &str) {
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::PermissionSpec {
+            name: token.to_string(),
+            spec: Box::new(toml::from_str("actions = [\"deploy\"]\napps = [\"*\"]\n").unwrap()),
+        })
+        .await
+        .unwrap();
+}
+
+const HOST_TOOL: &str = "exec = \"/bin/sleep\"\nnamespace = \"shop\"\n";
+const HOST_TOOL_PRELOADED: &str =
+    "exec = \"/bin/sleep\"\nnamespace = \"shop\"\n[env]\nLD_PRELOAD = \"/tmp/x.so\"\n";
+
+/// A policy may approve an agent's env changes, but never one to an app
+/// that runs on the host: no person with `host-exec` would be behind it,
+/// and an agent token with no `[permission]` block passes the author's
+/// check. Built-in rule 3 holds it for a person, at creation and in the
+/// reaper, and `proposal.host_access` tells a policy which it is.
+#[tokio::test]
+async fn a_policy_never_approves_a_change_to_what_runs_on_the_host() {
+    let cluster = cluster("proposal-policy-host").await;
+    write_app(&cluster, "tool", HOST_TOOL).await;
+    cluster
+        .write_policies(
+            "[policy.agents-env-shop]\napplies_to = \"proposals\"\naction = \"approve\"\n\
+             match = 'proposal.kind == \"set_env\" && proposal.namespace == \"shop\"'\n",
+        )
+        .await;
+
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "tool", &[("LD_PRELOAD", "/tmp/x.so")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["state"], "pending", "{body}");
+    assert_eq!(body["policy_input"]["proposal"]["host_access"], true);
+    let id = body["id"].as_u64().unwrap();
+    assert!(cluster.env("tool", "shop").await.is_empty());
+    let created = cluster.records("proposal.created").await;
+    assert!(
+        created[0].message.contains("host"),
+        "{}",
+        created[0].message
+    );
+
+    // The reaper judges it again, and holds it again.
+    crate::bun::proposals::auto_approve_pending(&cluster.council, None, "node-1")
+        .await
+        .unwrap();
+    let (_, body) = cluster
+        .get(&format!("/v1/proposals/{id}"), &cluster.alice)
+        .await;
+    assert_eq!(body["state"], "pending", "{body}");
+    assert!(cluster.env("tool", "shop").await.is_empty());
+
+    // An image app's env change is the policy's to approve.
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "web", &[("POOL_SIZE", "12")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["policy_input"]["proposal"]["host_access"], false);
+    assert_eq!(body["state"], "applied", "{body}");
+}
+
+/// The author is judged too: an agent whose `[permission]` grants only
+/// `deploy` can't propose a change to what a host app runs, as it
+/// couldn't make one, and its image apps are unaffected.
+#[tokio::test]
+async fn an_author_without_host_exec_cant_propose_a_host_apps_env() {
+    let cluster = cluster("proposal-author-host").await;
+    write_app(&cluster, "tool", HOST_TOOL).await;
+    deploy_only(&cluster, "holmes").await;
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "tool", &[("LD_PRELOAD", "/tmp/x.so")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("host-exec"), "{body}");
+    let (_, listing) = cluster.get("/v1/proposals", &cluster.alice).await;
+    assert_eq!(listing["proposals"], serde_json::json!([]), "{listing}");
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "web", &[("POOL_SIZE", "12")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// A rollback or an undo can put back an earlier host spec, `LD_PRELOAD`
+/// and all, as surely as a new one can set it. So any proposal, of any
+/// kind, that changes the version of an app running on the host needs the
+/// approver's `host-exec`, and so does a person's direct undo. A scale of
+/// the same app doesn't change what runs, and doesn't.
+#[tokio::test]
+async fn a_rollback_or_undo_that_changes_host_code_needs_host_exec() {
+    let cluster = cluster("proposal-host-rollback").await;
+    write_app(&cluster, "tool", HOST_TOOL_PRELOADED).await;
+    cluster
+        .council
+        .write(crate::council::types::RaftRequest::RolloutReleased {
+            app_id: crate::meat::AppId::new("tool", "shop"),
+            spec: Box::new(toml::from_str(HOST_TOOL_PRELOADED).unwrap()),
+        })
+        .await
+        .unwrap();
+    write_app(&cluster, "tool", HOST_TOOL).await;
+    deploy_only(&cluster, "bob").await;
+
+    // A proposed rollback would bring LD_PRELOAD back.
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            serde_json::json!({
+                "kind": "rollback", "namespace": "shop", "app": "tool", "reason": "r",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rollback = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{rollback}/approve"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(cluster.env("tool", "shop").await.is_empty());
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{rollback}/withdraw"),
+            &cluster.holmes,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A person who may run host code changes it; undoing that is a change
+    // to host code too, for bob directly and for an agent's undo.
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            set_env_proposal("shop", "tool", &[("LD_PRELOAD", "/tmp/y.so")], &[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let set = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{set}/approve"),
+            &cluster.alice,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{set}/undo"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = cluster
+        .propose(
+            &cluster.holmes,
+            serde_json::json!({"kind": "undo", "of": set, "reason": "r"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let undo = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{undo}/approve"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        cluster.env("tool", "shop").await,
+        vec![("LD_PRELOAD".to_string(), "/tmp/y.so".to_string())]
+    );
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{undo}/withdraw"),
+            &cluster.holmes,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Scaling it changes nothing that runs: bob approves.
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "tool", 2).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let scale = body["id"].as_u64().unwrap();
+    let (status, body) = cluster
+        .post(
+            &format!("/v1/proposals/{scale}/approve"),
+            &cluster.bob,
+            String::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Roll `shop/tool` back, as `bob`, from the plain host spec to the one
+/// that preloads a library, where bob's `[permission]` block grants
+/// `actions`. Answers the status, the body and the env the app has after.
+async fn direct_rollback_of_a_host_app(
+    name: &str,
+    actions: &str,
+) -> (
+    StatusCode,
+    String,
+    std::collections::BTreeMap<String, crate::config::EnvValue>,
+) {
+    let council = seeded_council(name).await;
+    let app_id = crate::meat::AppId::new("tool", "shop");
+    for request in [
+        crate::council::types::RaftRequest::AppSpec {
+            app_id: app_id.clone(),
+            spec: Box::new(toml::from_str(HOST_TOOL_PRELOADED).unwrap()),
+        },
+        crate::council::types::RaftRequest::RolloutReleased {
+            app_id: app_id.clone(),
+            spec: Box::new(toml::from_str(HOST_TOOL_PRELOADED).unwrap()),
+        },
+        crate::council::types::RaftRequest::AppSpec {
+            app_id: app_id.clone(),
+            spec: Box::new(toml::from_str(HOST_TOOL).unwrap()),
+        },
+        crate::council::types::RaftRequest::PermissionSpec {
+            name: "bob".to_string(),
+            spec: Box::new(
+                toml::from_str(&format!("actions = {actions}\napps = [\"*\"]\n")).unwrap(),
+            ),
+        },
+    ] {
+        council.write(request).await.unwrap();
+    }
+    let (bob_token, bob) = named_user_token("bob", ApiRole::Deployer);
+    let (app, _shutdown) =
+        super::tests::setup_with_council_and_deploy_history(vec![bob_token], Arc::clone(&council))
+            .await;
+    let request = axum::http::Request::post("/v1/rollback/tool/shop")
+        .header("authorization", format!("Bearer {bob}"))
+        .extension(axum::extract::ConnectInfo(
+            "203.0.113.9:40000".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let env = council.desired_state().await.apps[&app_id].env.clone();
+    (status, body, env)
+}
+
+/// A person's direct `relish rollback` meets the same rule: rolling a host
+/// app back to a spec that runs other host code needs `host-exec`.
+#[tokio::test]
+async fn a_direct_rollback_of_a_host_app_needs_host_exec() {
+    let (status, body, env) = direct_rollback_of_a_host_app("rollback-host", "[\"deploy\"]").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("host-exec"), "{body}");
+    assert!(env.is_empty(), "{env:?}");
+}
+
+/// The check refuses only those without `host-exec`: a person who holds it
+/// rolls the host app back, and the earlier spec is the app's again.
+#[tokio::test]
+async fn a_direct_rollback_of_a_host_app_goes_through_with_host_exec() {
+    let (status, body, env) =
+        direct_rollback_of_a_host_app("rollback-host-allowed", "[\"deploy\", \"host-exec\"]").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("host-exec"), "{body}");
+    assert!(env.contains_key("LD_PRELOAD"), "{env:?}");
 }

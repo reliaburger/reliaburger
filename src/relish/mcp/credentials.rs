@@ -37,6 +37,11 @@ use crate::relish::client::{BunClient, TokenAccess, TokenLifetime, TokenRequest}
 /// `relish token create --ttl-days 1` suggests.
 pub const TOKEN_TTL_DAYS: u64 = 1;
 
+/// [`TOKEN_TTL_DAYS`] in seconds, the unit an agent token's lifetime is
+/// asked for in: the cluster refuses an agent token's lifetime in days
+/// (#2923).
+const TOKEN_TTL_SECONDS: u64 = TOKEN_TTL_DAYS * 24 * 60 * 60;
+
 /// A token this close to its expiry is renewed rather than used.
 const RENEW_MARGIN_SECONDS: u64 = 5 * 60;
 
@@ -127,6 +132,9 @@ pub enum Purpose {
     /// --propose`. The cluster lets an agent token's deployer role propose
     /// and take leases, and nothing else.
     Propose,
+    /// A game day (#2845): a deployer agent token with the fault grant, for
+    /// `relish mcp --chaos`. It also proposes and takes leases.
+    Chaos,
 }
 
 impl Purpose {
@@ -134,8 +142,13 @@ impl Purpose {
     pub fn role(self) -> &'static str {
         match self {
             Purpose::Read => "read-only",
-            Purpose::Propose => "deployer",
+            Purpose::Propose | Purpose::Chaos => "deployer",
         }
+    }
+
+    /// Whether the token is made with the fault grant (`--faults`).
+    pub fn faults(self) -> bool {
+        self == Purpose::Chaos
     }
 
     /// The file name before any `-<namespace>` and `.json`.
@@ -143,6 +156,7 @@ impl Purpose {
         match self {
             Purpose::Read => "mcp-token",
             Purpose::Propose => "mcp-propose-token",
+            Purpose::Chaos => "mcp-chaos-token",
         }
     }
 
@@ -151,6 +165,7 @@ impl Purpose {
         match self {
             Purpose::Read => "",
             Purpose::Propose => "propose-",
+            Purpose::Chaos => "chaos-",
         }
     }
 }
@@ -267,7 +282,7 @@ pub fn shape(scope: &Scope, stored: Option<&StoredToken>, now: u64) -> String {
         namespace: scope.namespace.clone(),
         name: token_name(scope.purpose, now),
         token: String::new(),
-        expires_at: Some(now.saturating_add(TOKEN_TTL_DAYS * 24 * 60 * 60)),
+        expires_at: Some(now.saturating_add(TOKEN_TTL_SECONDS)),
     });
     preview.token = crate::redact::REDACTED.to_string();
     // Strings, numbers and options only: serialising it can't fail.
@@ -305,14 +320,16 @@ pub fn files_beside(context: &Path) -> Result<Vec<PathBuf>, CredentialError> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let token_file = [Purpose::Read, Purpose::Propose].iter().any(|purpose| {
-            let stem = purpose.file_stem();
-            name.strip_prefix(stem)
-                .and_then(|rest| rest.strip_suffix(".json"))
-                .is_some_and(|rest| {
-                    rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_namespace)
-                })
-        });
+        let token_file = [Purpose::Read, Purpose::Propose, Purpose::Chaos]
+            .iter()
+            .any(|purpose| {
+                let stem = purpose.file_stem();
+                name.strip_prefix(stem)
+                    .and_then(|rest| rest.strip_suffix(".json"))
+                    .is_some_and(|rest| {
+                        rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_namespace)
+                    })
+            });
         if token_file {
             files.push(context.with_file_name(name));
         }
@@ -415,11 +432,12 @@ pub async fn obtain(
         role: scope.purpose.role().to_string(),
         apps: None,
         namespaces: scope.namespace.clone().map(|namespace| vec![namespace]),
-        lifetime: TokenLifetime::Days(TOKEN_TTL_DAYS),
+        lifetime: TokenLifetime::Seconds(TOKEN_TTL_SECONDS),
         inherit_permissions: false,
         // An agent's MCP connection carries an agent token (#1682): the
         // audit log names it as one, and a deployer one only proposes.
         agent: true,
+        faults: scope.purpose.faults(),
     };
     let issued = bounded(admin.token_create(&request)).await?;
     let fresh = StoredToken {

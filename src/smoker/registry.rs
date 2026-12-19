@@ -50,6 +50,7 @@ impl FaultRegistry {
         rule.task_index = request.task_index;
         rule.target_node = request.target_node.clone();
         rule.reason = request.reason.clone();
+        rule.author = request.author.clone();
         if matches!(rule.fault_type, FaultType::Kill { .. }) {
             // A kill is instantaneous, but stays listed while its replicas
             // count as out (`KILL_SETTLE`).
@@ -110,6 +111,32 @@ impl FaultRegistry {
             }
         });
         removed
+    }
+
+    /// Remove the workload faults among `ids`, for a clear that the API has
+    /// already confined to the caller's scope (#2844). Returns the removed
+    /// rules. Admin-class faults stay even when listed, as in
+    /// [`Self::clear_workload_faults`].
+    pub fn clear_workload_faults_by_id(&mut self, ids: &[FaultId]) -> Vec<FaultRule> {
+        let mut removed = Vec::new();
+        self.faults.retain(|fault| {
+            if ids.contains(&fault.id) && !fault.fault_type.requires_admin_reversal() {
+                removed.push(fault.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// How many faults a workload clear leaves behind: the node faults,
+    /// which only a clear by id reverses.
+    pub fn node_fault_count(&self) -> usize {
+        self.faults
+            .iter()
+            .filter(|fault| fault.fault_type.requires_admin_reversal())
+            .count()
     }
 
     /// Remove all workload faults targeting a specific service. Returns removed
@@ -213,6 +240,22 @@ impl FaultRegistry {
             .fold(0, u32::saturating_add)
     }
 
+    /// The recent kills among the faults [`Self::count_out_of_service`]
+    /// counts, for a replica-minimum refusal to name (#2833).
+    pub fn settling_kills(
+        &self,
+        namespace: Option<&str>,
+        service: &str,
+    ) -> Vec<crate::smoker::types::SettlingKill> {
+        self.faults
+            .iter()
+            .filter(|f| f.target_service == service && f.namespace.as_deref() == namespace)
+            .filter_map(|f| {
+                crate::smoker::types::SettlingKill::from_summary(&FaultSummary::from(f))
+            })
+            .collect()
+    }
+
     /// Read-only library count of faults targeting a specific node.
     /// This is not the cluster-wide node-experiment admission gate; Raft's
     /// durable reservation owns that decision.
@@ -230,6 +273,29 @@ impl Default for FaultRegistry {
     }
 }
 
+/// What a clear removed, for its answer (#2877): `cleared 2 fault(s):
+/// fault 3 (delay 200ms on shop/db), fault 4 (kill on shop/web)`, or
+/// `cleared 0 fault(s)`.
+pub fn describe_cleared(removed: &[FaultRule]) -> String {
+    if removed.is_empty() {
+        return "cleared 0 fault(s)".to_string();
+    }
+    let each: Vec<String> = removed
+        .iter()
+        .map(|fault| {
+            let target = match (&fault.namespace, &fault.target_node) {
+                (Some(namespace), _) if !fault.target_service.is_empty() => {
+                    format!("{namespace}/{}", fault.target_service)
+                }
+                (_, Some(node)) => format!("node {node}"),
+                _ => fault.target_service.clone(),
+            };
+            format!("fault {} ({} on {target})", fault.id.0, fault.fault_type)
+        })
+        .collect();
+    format!("cleared {} fault(s): {}", removed.len(), each.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -238,6 +304,7 @@ mod tests {
 
     fn delay_request(service: &str, duration_secs: u64) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Delay {
@@ -260,6 +327,7 @@ mod tests {
 
     fn kill_request(service: &str) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Kill { count: 1 },
@@ -362,6 +430,21 @@ mod tests {
         assert_eq!(reg.iter().next().unwrap().target_service, "api");
     }
 
+    /// #2877: a clear's answer names each fault it removed.
+    #[test]
+    fn a_clear_says_which_faults_it_removed() {
+        let mut reg = FaultRegistry::new();
+        let mut delay = delay_request("db", 60);
+        delay.namespace = Some("shop".to_string());
+        reg.insert(&delay);
+        let removed = reg.clear_workload_faults();
+        assert_eq!(
+            describe_cleared(&removed),
+            "cleared 1 fault(s): fault 1 (delay 200ms on shop/db)"
+        );
+        assert_eq!(describe_cleared(&[]), "cleared 0 fault(s)");
+    }
+
     #[test]
     fn clear_by_service_no_match() {
         let mut reg = FaultRegistry::new();
@@ -433,6 +516,30 @@ mod tests {
         let removed = reg.clear_by_service("", None);
         assert!(removed.is_empty());
         assert_eq!(reg.len(), 2);
+    }
+
+    /// A scoped clear (#2844) names the workload faults it may reverse by id;
+    /// an id that isn't listed stays, and so does a node fault even when its
+    /// id is listed.
+    #[test]
+    fn clear_by_id_removes_only_the_listed_workload_faults() {
+        let mut reg = FaultRegistry::new();
+        let listed = reg.insert(&delay_request("web", 60)).id;
+        let unlisted = reg.insert(&delay_request("api", 60)).id;
+        let mut drain = delay_request("", 60);
+        drain.fault_type = FaultType::NodeDrain;
+        drain.target_node = Some("node-a".to_string());
+        let node = reg.insert(&drain).id;
+
+        let removed = reg.clear_workload_faults_by_id(&[listed, node, FaultId(99)]);
+
+        assert_eq!(
+            removed.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+            vec![listed]
+        );
+        let mut left: Vec<_> = reg.iter().map(|rule| rule.id).collect();
+        left.sort_by_key(|id| id.0);
+        assert_eq!(left, vec![unlisted, node]);
     }
 
     #[test]
@@ -546,6 +653,29 @@ mod tests {
         assert_eq!(reg.count_out_of_service(Some("default"), "redis"), 2);
         assert_eq!(reg.count_out_of_service(Some("default"), "api"), 1);
         assert_eq!(reg.count_out_of_service(Some("default"), "web"), 0);
+    }
+
+    #[test]
+    fn settling_kills_name_the_recent_kills_of_one_service() {
+        let mut reg = FaultRegistry::new();
+        let in_default = |mut request: FaultRequest| {
+            request.namespace = Some("default".into());
+            request
+        };
+        let mut named = in_default(kill_request("redis"));
+        named.target_instance = Some("default/redis-0".into());
+        let kill = reg.insert(&named);
+        reg.insert(&pause_request("redis", "default"));
+        reg.insert(&in_default(kill_request("api")));
+        reg.insert(&pause_request("redis", "team-a"));
+
+        let settling = reg.settling_kills(Some("default"), "redis");
+        assert_eq!(settling.len(), 1, "{settling:?}");
+        assert_eq!(settling[0].fault_id, kill.id.0);
+        assert_eq!(settling[0].instance.as_deref(), Some("default/redis-0"));
+        let window = crate::smoker::types::KILL_SETTLE.as_secs();
+        assert!(settling[0].settles_in_secs <= window, "{settling:?}");
+        assert!(reg.settling_kills(Some("team-a"), "redis").is_empty());
     }
 
     #[test]

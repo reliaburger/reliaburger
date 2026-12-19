@@ -68,6 +68,22 @@ the `ufw` rule to add, or the SSH tunnel to use instead. The
 [Linux servers guide](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md)
 covers doing all this by hand.
 
+Setup uses your own `ssh`, with your keys, `~/.ssh/config` and
+`known_hosts`, and never asks a question, so a machine whose host key your
+`known_hosts` doesn't hold yet stops it before anything changes
+(`host_key_unknown`). Check that machine's SSH host key fingerprint on its
+console or in your provider's panel, then add `--accept-new-host-keys`.
+Setup then records the key of each machine your `known_hosts` holds no key
+for, on first contact, as OpenSSH's `StrictHostKeyChecking=accept-new` does,
+and its report lists every machine's fingerprints and marks the ones it just
+accepted, so you can compare them. A key that changed since it was recorded
+is refused even with the flag (`host_key_changed`), and so is a key of
+another type from a machine you already know. If you reinstalled that machine, check its new
+key and forget the old one with `ssh-keygen -R HOST`; if you didn't,
+something may be intercepting the connection. `--remove` takes the same
+flag, and lists the fingerprints the same way before it asks. On a new cloud machine, setup waits for cloud-init to finish before it
+installs packages, so the two don't fight over `apt`.
+
 To remove such a cluster, name the same machines with `--remove`:
 
 ```sh
@@ -108,9 +124,11 @@ It's the same binary and the same cluster. Setup writes
 - samples its own metrics and scrapes its apps every 60 seconds instead of
   every 10 (`[metrics] collection_interval_secs` and
   `app_scrape_interval_secs`, which you can change);
-- flushes its metrics buffer to disk at 10,000 rows instead of 50,000, and
-  keeps at most 100,000 unflushed rows instead of 1,000,000, so a disk that
-  refuses writes can't grow Bun by 200 MB.
+- keeps at most 100,000 unflushed metric rows instead of 1,000,000, so a
+  disk that refuses writes can't grow Bun by 200 MB;
+- holds at most 256 connections open on its API (from 0.4.0), so a flood
+  of clients can't take the node's memory. A client that connects while
+  256 are open is disconnected at once, and gets in once another closes.
 
 `relish status` shows a `profile` line on a cluster with a lite node, and
 `relish agent context` carries the same line.

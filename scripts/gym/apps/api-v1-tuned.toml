@@ -1,0 +1,7 @@
+# api v1 with a longer cache: a person's harmless change (what-changed).
+
+[app.api]
+exec = "@TESTAPP@"
+command = ["--mode", "healthy", "--port", "@SECOND_PORT@"]
+port = @SECOND_PORT@
+env = { CACHE_TTL = "120" }

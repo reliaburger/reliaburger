@@ -249,7 +249,12 @@ mod tests {
     /// set. 7 MiB is still about 7% of a 100 MB `relish`. 7.5 MiB since
     /// 0.3.6: the train with #2812, #2820 and #2828 measured 7,349,528
     /// bytes, 9 KB over 7 MiB, from the agent work's code, tests and book.
-    const SIZE_CEILING: usize = 7 * 1024 * 1024 + 512 * 1024;
+    /// 10 MiB since 0.4.0 (maintainer, 13 Dec 2026): the train with the
+    /// failover address (#2109) and the health lifecycle (#634) measured
+    /// 7,890,079 bytes, 25 KB over 7.5 MiB, with more of both still to
+    /// come. Nothing in it was spare, so the ceiling moved with room to
+    /// spare rather than in small steps.
+    const SIZE_CEILING: usize = 10 * 1024 * 1024;
 
     fn write(root: &Path, path: &str, contents: &str) {
         let full = root.join(path);
@@ -416,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bundle_stays_under_seven_megabytes_at_release_level() {
+    fn the_bundle_stays_under_ten_megabytes_at_release_level() {
         // Only a release build embeds at level 19; measure what one would
         // embed, whatever this build did.
         let size = embedded_at_release_level().unwrap_or_else(|| {
@@ -538,6 +543,80 @@ mod tests {
             std::fs::read_to_string(target.path().join("keep.txt")).unwrap(),
             "mine"
         );
+    }
+
+    /// A tar of `(type, name, link target, content)` entries, with names
+    /// and targets written verbatim so `..` and absolute paths get through.
+    fn raw_tar(entries: &[(tar::EntryType, &str, &str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (kind, name, target, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+            gnu.linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            builder.append(&header, *content).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A bundle can't write outside the directory it's extracted into:
+    /// `..` is refused, an absolute path lands inside, and links are
+    /// skipped, so `link -> /outside` then `link/passwd` makes a real
+    /// directory `link` inside.
+    #[test]
+    fn extraction_never_writes_outside_its_directory() {
+        use tar::EntryType::{Link, Regular, Symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "host").unwrap();
+        let outside_text = outside.to_str().unwrap().to_string();
+        let secret = format!("{outside_text}/secret");
+        let absolute = format!("{outside_text}/absolute");
+
+        let out = tmp.path().join("dotdot");
+        let tar = raw_tar(&[(Regular, "../outside/dotdot", "", b"x")]);
+        let error = extract_from(&tar, &out).unwrap_err();
+        assert!(matches!(error, SourceBundleError::UnsafePath(_)), "{error}");
+
+        let out = tmp.path().join("links");
+        let tar = raw_tar(&[
+            (Symlink, "link", &outside_text, b""),
+            (Regular, "link/passwd", "", b"x"),
+            (Link, "hard", &secret, b""),
+            (Symlink, "over", &secret, b""),
+            (Regular, "over", "", b"bundle"),
+            (Regular, &absolute, "", b"inside"),
+        ]);
+        assert_eq!(extract_from(&tar, &out).unwrap(), 3);
+        assert_eq!(names_in(&outside), ["secret"]);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "host"
+        );
+        assert!(
+            std::fs::symlink_metadata(out.join("link"))
+                .unwrap()
+                .is_dir()
+        );
+        assert!(!out.join("hard").exists());
+        assert_eq!(std::fs::read_to_string(out.join("over")).unwrap(), "bundle");
+        let landed = out.join(absolute.trim_start_matches('/'));
+        assert_eq!(std::fs::read_to_string(landed).unwrap(), "inside");
     }
 
     /// `relative`, read from the directory `file` is in, as a

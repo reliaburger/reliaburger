@@ -520,6 +520,9 @@ pub enum SafetyViolation {
         service: String,
         current_replicas: u32,
         surviving: u32,
+        /// Recent kills (younger than KILL_SETTLE) the rail counted as
+        /// taking replicas out; the refusal names each one (#2833).
+        settling: Vec<SettlingKill>,
     },
 
     /// Fault targets the cluster leader without --include-leader.
@@ -543,6 +546,8 @@ pub struct SafetyContext {
     pub target_service_faulted_replicas: u32,
     /// App, job or task array; only apps meet the replica minimum.
     pub workload: WorkloadKind,
+    /// The recent kills among the faulted replicas, for the refusal.
+    pub settling_kills: Vec<SettlingKill>,
 }
 ```
 
@@ -1400,8 +1405,10 @@ answers:
 }
 ```
 
-The reversals are `fault.cleared` (by id), `fault.cleared-by-service` and
-`fault.cleared-all-workload`, attributed to the caller, and `fault.expired`,
+The reversals are `fault.cleared` (by id), `fault.cleared-by-service`,
+`fault.cleared-all-workload` and `fault.cleared-in-scope` (a clear with no
+service from a scoped token or with `?namespace=`, carrying the `fault_ids`
+it removed and their `count`, #2844), attributed to the caller, and `fault.expired`,
 which the agent records as principal `system` when a fault's duration runs
 out and it reverses the effect. When a person approves an agent's `clear_fault`
 proposal, the approval clears the fault through the same handler with
@@ -1431,6 +1438,25 @@ that class of fault, but it deliberately doesn't require destructive
 acknowledgement or `allow_protected_mutation`. Removing an active fault must
 remain possible after policy is tightened. Council partitions are node faults
 on the same route, so they share this model.
+
+**Agent tokens (#2845).** An agent token is read-only on every route, but
+one a person minted with `relish token create --agent --role deployer
+--namespaces NS --faults` holds a fault grant (`ApiToken::fault_grant`,
+which records the minting token as its sponsor). The fault routes alone
+read it (`src/bun/api/agent_faults.rs`): they check the agent rails, then
+judge the request with the granted Deployer role for that request, so every
+check above still runs. The agent rails, which nothing overrides: the token
+must be scoped to namespaces and the target in them; no node faults,
+council partitions, `include_leader` or `override_safety`, and no clear of a
+node fault; `[testing].allowed_operations` must also contain
+`inject_agent_workload_faults`; a duration of 5 minutes when none is given,
+at most 15, never past the token's expiry, refused rather than clamped;
+and a live agent lease (council `agent_leases`) on the app or its namespace
+when it injects. A granted agent may clear any workload fault in its scope.
+Its faults carry `FaultAuthor { kind: agent, sponsor }`, every `fault.*`
+record from it adds `author_kind`, `sponsor` and `sponsor_principal`, and
+revoking the token clears its faults on every node through `DELETE
+/v1/fault?agent_token=NAME`, recorded as `fault.cleared-on-revoke`.
 
 `FaultSummary.injected_by` is the human-readable authenticated token name. It
 is not the audit key. The event's `principal` is the stable

@@ -337,6 +337,26 @@ async fn ingress_rate_limit_returns_429_with_retry_after() {
 }
 
 /// Read a full HTTP head (`\r\n\r\n`) plus any trailing bytes from a stream.
+/// Wait until every instance of `app` is ready.
+async fn wait_ready(client: &BunClient, app: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let ready = client.status().await.is_ok_and(|instances| {
+            let mine: Vec<_> = instances.iter().filter(|i| i.app_name == app).collect();
+            !mine.is_empty() && mine.iter().all(|instance| instance.is_ready())
+        });
+        if ready {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{app} never became ready: {:?}",
+            client.status().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn read_head(stream: &mut TcpStream) -> (String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
@@ -436,7 +456,10 @@ async fn ingress_proxies_websocket_handshake_and_bytes() {
     .unwrap();
     harness.client.apply(&config).await.unwrap();
 
-    // Wait until the route is live (a non-WS GET stops returning 404).
+    // Wait until the app is ready, its port having accepted its implicit
+    // TCP check (#634), and then until the route is live (a non-WS GET
+    // stops returning 404).
+    wait_ready(&harness.client, "ws").await;
     let http_client = reqwest::Client::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -516,7 +539,10 @@ async fn ingress_relays_a_refused_websocket_upgrade() {
     .unwrap();
     harness.client.apply(&config).await.unwrap();
 
-    // Wait until the route is live (a non-WS GET stops returning 404).
+    // Wait until the app is ready, its port having accepted its implicit
+    // TCP check (#634), and then until the route is live (a non-WS GET
+    // stops returning 404).
+    wait_ready(&harness.client, "ws").await;
     let http_client = reqwest::Client::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {

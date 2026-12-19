@@ -174,8 +174,9 @@ impl CaughtBy {
 /// `data` for `relish agent report`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ReportData {
-    /// The directory written, as given; `null` with `--out -`, which
+    /// The directory written, as given; absent with `--out -`, which
     /// writes nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     /// The issue title, redacted, after the form's `agent: ` prefix, with
     /// `[unverified]` when there's no reproducer.
@@ -184,10 +185,12 @@ pub struct ReportData {
     pub verified: bool,
     /// The fingerprint to search for duplicates with, when there's
     /// something to make one from.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,
     /// The labels the agent-drafted issue form applies.
     pub labels: Vec<String>,
     /// The issue this adds evidence to, when it's a duplicate.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<u64>,
     /// Whether a release already has the fix.
     pub fix: FixStatus,
@@ -202,8 +205,10 @@ pub struct ReportData {
     pub post: String,
     /// The agent-drafted form, pre-filled, when the URL is short enough to
     /// open: another way for the human to post, in the browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub new_issue_url: Option<String>,
-    /// The draft itself, with `--out -`; `null` when it went into files.
+    /// The draft itself, with `--out -`; absent when it went into files.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Draft>,
 }
 
@@ -233,10 +238,13 @@ pub struct Fingerprint {
     /// The version that saw it.
     pub version: String,
     /// The error code or variant, when there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// The finding id, when a diagnosis produced one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub finding: Option<String>,
     /// `path::function`, when the agent found where the bug lives.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
 }
 
@@ -276,10 +284,13 @@ pub struct ReportBuild {
     /// The Cargo package version.
     pub version: String,
     /// The commit the binary was built from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Whether the bundled source had uncommitted changes, when git could say.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dirty: Option<bool>,
     /// The Rust target triple.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// The cluster formats this binary speaks.
     pub formats: Formats,
@@ -1081,6 +1092,7 @@ struct Item {
     /// Rule name to how often it fired.
     redactions: BTreeMap<String, usize>,
     /// Why it was left out, or what was trimmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
 }
 

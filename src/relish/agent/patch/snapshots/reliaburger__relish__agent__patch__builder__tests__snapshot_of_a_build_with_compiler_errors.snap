@@ -7,7 +7,6 @@ expression: "normalised(&rendered, fixture.root.path())"
   "data": {
     "binaries": [],
     "build_changes": [],
-    "cargo_output": null,
     "dir": "[root]/work",
     "errors": [
       {
@@ -51,7 +50,7 @@ expression: "normalised(&rendered, fixture.root.path())"
     "source_digest": "sha256:1639b607afe38bc2d97354cd49b82921653880e34c8d918491816b50df78c953",
     "version": "0.2.7"
   },
-  "schema": "relish.agent/v1",
+  "schema": "relish.agent/v2",
   "truncated": false,
   "warnings": []
 }

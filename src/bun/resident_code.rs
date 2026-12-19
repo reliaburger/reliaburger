@@ -11,21 +11,38 @@
 //! deadline by more than half a second.
 //!
 //! So at startup Bun locks its executable's code (`r-xp`) and read-only data
-//! (`r--p`) mappings with `mlock2(MLOCK_ONFAULT)`. A page stays resident once
-//! it has been touched, and a page that never runs is never read in, so the
-//! cost is the code Bun actually uses, about 80 MiB at steady state. Heap,
-//! stacks and other anonymous memory aren't locked: on a node without swap
-//! the kernel can't page them out anyway. corosync and keepalived lock their
-//! memory for the same reason: a heartbeat mustn't wait on the disk to run.
+//! (`r--p`) mappings, and the code of the shared libraries it links, with
+//! plain `mlock2`. That reads every page in at once, about 120 MiB, and
+//! keeps it. A first version used `MLOCK_ONFAULT`, which locks a page only
+//! once it has run. It held about 85 MiB and kept used code from being
+//! evicted, but a restarted Bun still read each page of cold code from the
+//! disk the first time it ran it, and on a busy node that first touch
+//! stalled a runtime worker just the same (the 0.3.6 gate). The read runs
+//! on a thread of its own, so startup doesn't wait for it. Heap, stacks and
+//! other anonymous memory aren't locked: on a node without swap the kernel
+//! can't page them out anyway. corosync and keepalived lock their memory for
+//! the same reason: a heartbeat mustn't wait on the disk to run.
 //!
 //! Locking needs `CAP_IPC_LOCK` or a large enough `RLIMIT_MEMLOCK`. Bun runs
 //! as root on a node, which has the capability, so the limit doesn't apply.
 //! Run unprivileged, the lock fails; Bun says so once and carries on with
 //! its code pageable, as before.
 //!
-//! The lock pins about 100 MB on a busy 2 GB node, which the kernel can't
-//! reclaim. A small node can turn it off with `[node] lock_code_in_memory =
-//! false` and accept slow turns under memory pressure instead (#2757).
+//! The lock pins about 120 MiB, which the kernel can't reclaim. A small node
+//! can turn it off with `[node] lock_code_in_memory = false` and accept slow
+//! turns under memory pressure instead (#2757).
+//!
+//! A lock holds only while the kernel leaves locked pages where they are
+//! (#3012). With `vm.compact_unevictable_allowed = 1`, the kernel's default,
+//! memory compaction may move locked pages too. The page cache holds Bun's
+//! code in large folios, up to 1 MiB each, and a folio that compaction can't
+//! move whole it splits, and the split unmaps the pieces despite the lock.
+//! Reclaim then takes them, and the next instruction fetch waits for the
+//! disk, as if there had been no lock at all. So the appliance image and the
+//! quickstart VM set it to 0, and Bun warns at startup when it's still on.
+//! Bun is also linked with 2 MiB-aligned segments, so no large folio of its
+//! code straddles a 2 MiB boundary, where the kernel doesn't count it as
+//! locked.
 
 /// One line of `/proc/<pid>/maps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,14 +105,21 @@ fn parse_line(line: &str) -> Option<Mapping> {
     })
 }
 
-/// The mappings of `executable` to lock: its code (`r-xp`) and its
-/// read-only data (`r--p`). Writable data, shared mappings, other files and
-/// anonymous memory are left out.
+/// The mappings to lock: `executable`'s code (`r-xp`) and read-only data
+/// (`r--p`), and the code (`r-xp`) of every other file mapped, which is the
+/// shared libraries Bun links (libc, libm, libgcc_s, the dynamic loader).
+/// Writable data, the libraries' read-only data, shared mappings,
+/// pseudo-mappings such as `[vdso]` and anonymous memory are left out.
 pub fn code_mappings(mappings: &[Mapping], executable: &str) -> Vec<Mapping> {
     mappings
         .iter()
-        .filter(|mapping| mapping.path.as_deref() == Some(executable))
-        .filter(|mapping| matches!(mapping.permissions.as_str(), "r-xp" | "r--p"))
+        .filter(|mapping| match mapping.path.as_deref() {
+            Some(path) if path == executable => {
+                matches!(mapping.permissions.as_str(), "r-xp" | "r--p")
+            }
+            Some(path) if path.starts_with('/') => mapping.permissions == "r-xp",
+            _ => false,
+        })
         .filter(|mapping| !mapping.is_empty())
         .cloned()
         .collect()
@@ -106,8 +130,7 @@ pub fn code_mappings(mappings: &[Mapping], executable: &str) -> Vec<Mapping> {
 pub struct LockedCode {
     /// How many mappings were locked.
     pub mappings: usize,
-    /// Their total size. Only the pages that have been touched are
-    /// resident, so this is the ceiling, not what's held.
+    /// Their total size, all of it read in and held.
     pub bytes: u64,
 }
 
@@ -145,9 +168,13 @@ pub enum LockError {
     },
 }
 
-/// Lock this process's executable code and read-only data, so a page stays
-/// resident once it has been used. Mappings locked before a failure stay
-/// locked.
+/// Read in and lock this process's executable code and read-only data, and
+/// its shared libraries' code, so no page of code ever has to come from the
+/// disk again. Mappings locked before a failure stay locked.
+///
+/// This reads every page of those mappings that isn't already in memory,
+/// about 120 MB, so it blocks; call it before the runtime is built or from
+/// a thread of its own, never on a runtime worker.
 pub fn lock_code() -> Result<LockedCode, LockError> {
     let maps = std::fs::read_to_string("/proc/self/maps").map_err(|error| LockError::Read {
         what: "/proc/self/maps",
@@ -163,7 +190,7 @@ pub fn lock_code() -> Result<LockedCode, LockError> {
         return Err(LockError::NoMappings { executable });
     }
     for mapping in &mappings {
-        lock_on_fault(mapping)?;
+        lock_mapping(mapping)?;
     }
     Ok(LockedCode {
         mappings: mappings.len(),
@@ -172,7 +199,7 @@ pub fn lock_code() -> Result<LockedCode, LockError> {
 }
 
 #[cfg(target_os = "linux")]
-fn lock_on_fault(mapping: &Mapping) -> Result<(), LockError> {
+fn lock_mapping(mapping: &Mapping) -> Result<(), LockError> {
     let refused = |error| LockError::Lock {
         start: mapping.start,
         length: mapping.len(),
@@ -182,12 +209,17 @@ fn lock_on_fault(mapping: &Mapping) -> Result<(), LockError> {
         .map_err(|_| refused(std::io::Error::other("range larger than the address space")))?;
     let start = usize::try_from(mapping.start)
         .map_err(|_| refused(std::io::Error::other("address beyond the address space")))?;
-    // SAFETY: mlock2 reads and writes no user memory. It only marks the
-    // pages of [start, start + length) to stay resident once faulted in.
-    // The range is one of this process's own mappings, read from
-    // /proc/self/maps just now; if it had been unmapped since, the kernel
-    // returns ENOMEM rather than touching anything.
-    let result = unsafe { libc::mlock2(start as *const libc::c_void, length, libc::MLOCK_ONFAULT) };
+    // No MLOCK_ONFAULT: that flag locks a page only once it has run, so
+    // the first run of cold code after a restart still read it from the
+    // disk, and stalled a worker on a busy node (#2726). Without it the
+    // kernel reads every page of the range in now and keeps it.
+    //
+    // SAFETY: mlock2 reads and writes no user memory. It only faults in
+    // the pages of [start, start + length) and marks them to stay
+    // resident. The range is one of this process's own mappings, read
+    // from /proc/self/maps just now; if it had been unmapped since, the
+    // kernel returns ENOMEM rather than touching anything.
+    let result = unsafe { libc::mlock2(start as *const libc::c_void, length, 0) };
     if result != 0 {
         return Err(refused(std::io::Error::last_os_error()));
     }
@@ -195,7 +227,7 @@ fn lock_on_fault(mapping: &Mapping) -> Result<(), LockError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn lock_on_fault(_mapping: &Mapping) -> Result<(), LockError> {
+fn lock_mapping(_mapping: &Mapping) -> Result<(), LockError> {
     Err(LockError::Unsupported)
 }
 
@@ -234,7 +266,7 @@ impl Residency {
             ),
             Self::Unsupported => None,
             Self::Locked(locked) => Some(format!(
-                "bun: keeping its code resident: {} mapping(s), {} MiB, locked as each page is first used",
+                "bun: keeping its code resident: {} mapping(s), {} MiB, all read in and locked",
                 locked.mappings,
                 locked.bytes / (1024 * 1024)
             )),
@@ -263,19 +295,58 @@ pub fn decide(wanted: bool, lock: impl FnOnce() -> Result<LockedCode, LockError>
 /// Lock Bun's code at startup unless `wanted` is false, and say once on
 /// stderr what happened. A failure never stops Bun: its code just stays
 /// pageable.
+///
+/// The lock reads about 120 MB from the disk, so it runs on a thread of its
+/// own and Bun's startup doesn't wait for it; should that thread fail to
+/// start, the lock runs here instead.
 pub fn keep_code_resident(wanted: bool) {
-    if let Some(message) = decide(wanted, lock_code).message() {
+    let spawned = std::thread::Builder::new()
+        .name("bun-code-lock".to_string())
+        .spawn(move || lock_and_say(wanted));
+    if spawned.is_err() {
+        lock_and_say(wanted);
+    }
+}
+
+fn lock_and_say(wanted: bool) {
+    let residency = decide(wanted, lock_code);
+    if let Some(message) = residency.message() {
         crate::diag!("{message}");
     }
+    if matches!(residency, Residency::Locked(_)) {
+        let setting = std::fs::read_to_string(COMPACT_UNEVICTABLE_ALLOWED).ok();
+        if let Some(warning) = compaction_warning(setting.as_deref()) {
+            crate::diag!("{warning}");
+        }
+    }
+}
+
+/// The kernel setting that says whether memory compaction may move locked
+/// pages: `1` (the default) or `0`.
+pub const COMPACT_UNEVICTABLE_ALLOWED: &str = "/proc/sys/vm/compact_unevictable_allowed";
+
+/// The warning Bun writes after locking its code, given the contents of
+/// [`COMPACT_UNEVICTABLE_ALLOWED`]: one when compaction may move locked
+/// pages, since that can unmap the code the lock was meant to keep (#3012),
+/// and none when it may not. A kernel without compaction has no such file,
+/// and an unreadable or unexpected value says nothing either.
+pub fn compaction_warning(setting: Option<&str>) -> Option<String> {
+    (setting?.trim() == "1").then(|| {
+        "bun: warning: vm.compact_unevictable_allowed = 1 lets memory compaction unmap \
+         its locked code under memory pressure, which can stall the agent loop; \
+         set vm.compact_unevictable_allowed = 0 in /etc/sysctl.d/"
+            .to_string()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The `Locked:` total, in KiB, of the `/proc/<pid>/smaps` block for the
-    /// mapping that starts at `start`, or `None` if there's no such block.
-    fn locked_kib(smaps: &str, start: u64) -> Option<u64> {
+    /// The value of `field` (such as `Locked` or `VmFlags`) in the
+    /// `/proc/<pid>/smaps` block for the mapping that starts at `start`, or
+    /// `None` if there's no such block or field.
+    fn smaps_field<'a>(smaps: &'a str, start: u64, field: &str) -> Option<&'a str> {
         let mut in_block = false;
         for line in smaps.lines() {
             if let Some(mapping) = parse_line(line) {
@@ -285,11 +356,23 @@ mod tests {
             if !in_block {
                 continue;
             }
-            if let Some(value) = line.strip_prefix("Locked:") {
-                return value.trim().trim_end_matches("kB").trim().parse().ok();
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name == field {
+                return Some(value.trim());
             }
         }
         None
+    }
+
+    /// A `smaps` size field, such as `Rss`, in KiB.
+    fn smaps_kib(smaps: &str, start: u64, field: &str) -> Option<u64> {
+        smaps_field(smaps, start, field)?
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()
     }
 
     #[test]
@@ -317,7 +400,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 residency.message().unwrap(),
-                "bun: keeping its code resident: 2 mapping(s), 80 MiB, locked as each page is first used"
+                "bun: keeping its code resident: 2 mapping(s), 80 MiB, all read in and locked"
             );
         } else {
             assert!(matches!(residency, Residency::Unsupported));
@@ -348,6 +431,25 @@ mod tests {
         assert!(wanted_by(Some(&dir.path().join("absent.toml"))));
     }
 
+    #[test]
+    fn bun_warns_when_compaction_may_move_its_locked_code() {
+        let warning = compaction_warning(Some("1\n")).unwrap();
+        assert!(
+            warning.contains("vm.compact_unevictable_allowed = 0"),
+            "{warning}"
+        );
+        assert!(warning.starts_with("bun: warning: "), "{warning}");
+    }
+
+    #[test]
+    fn bun_says_nothing_when_compaction_leaves_locked_pages_alone() {
+        assert_eq!(compaction_warning(Some("0\n")), None);
+        // A kernel built without compaction has no such file.
+        assert_eq!(compaction_warning(None), None);
+        assert_eq!(compaction_warning(Some("")), None);
+        assert_eq!(compaction_warning(Some("garbage")), None);
+    }
+
     const MAPS: &str = "\
 aaaab0000000-aaaab4c00000 r-xp 00000000 fd:01 1048601                    /usr/local/bin/bun
 aaaab4c00000-aaaab5600000 r--p 04c00000 fd:01 1048601                    /usr/local/bin/bun
@@ -355,6 +457,8 @@ aaaab5600000-aaaab5680000 rw-p 05600000 fd:01 1048601                    /usr/lo
 aaaab5680000-aaaab5700000 rw-p 00000000 00:00 0
 aaaac0000000-aaaac2000000 rw-p 00000000 00:00 0                          [heap]
 ffff80000000-ffff80200000 r-xp 00000000 fd:01 2097300                    /usr/lib/aarch64-linux-gnu/libc.so.6
+ffff80200000-ffff80210000 r--p 00200000 fd:01 2097300                    /usr/lib/aarch64-linux-gnu/libc.so.6
+ffffb0000000-ffffb0030000 r-xp 00000000 fd:01 2097311                    /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 ffff90000000-ffff90001000 r--s 00000000 fd:01 1048601                    /usr/local/bin/bun
 ffffa0000000-ffffa0021000 rw-p 00000000 00:00 0                          [stack]
 ";
@@ -362,7 +466,7 @@ ffffa0000000-ffffa0021000 rw-p 00000000 00:00 0                          [stack]
     #[test]
     fn a_maps_line_is_parsed_with_and_without_a_path() {
         let mappings = parse_maps(MAPS);
-        assert_eq!(mappings.len(), 8);
+        assert_eq!(mappings.len(), 10);
         assert_eq!(
             mappings[0],
             Mapping {
@@ -377,18 +481,36 @@ ffffa0000000-ffffa0021000 rw-p 00000000 00:00 0                          [stack]
     }
 
     #[test]
-    fn only_the_executables_code_and_read_only_data_are_locked() {
+    fn the_executables_code_and_read_only_data_and_the_libraries_code_are_locked() {
         let locked = code_mappings(&parse_maps(MAPS), "/usr/local/bin/bun");
         let ranges: Vec<(u64, &str)> = locked
             .iter()
             .map(|mapping| (mapping.start, mapping.permissions.as_str()))
             .collect();
-        // Not its writable data, not the shared mapping, not libc, not the
-        // heap, stack or anonymous memory.
+        // Bun's code and read-only data, then libc's code. Not Bun's
+        // writable data, not libc's read-only data, not the shared mapping,
+        // not the heap, stack, vDSO or anonymous memory.
         assert_eq!(
             ranges,
-            vec![(0xaaaa_b000_0000, "r-xp"), (0xaaaa_b4c0_0000, "r--p")]
+            vec![
+                (0xaaaa_b000_0000, "r-xp"),
+                (0xaaaa_b4c0_0000, "r--p"),
+                (0xffff_8000_0000, "r-xp"),
+                (0xffff_b000_0000, "r-xp"),
+            ]
         );
+    }
+
+    #[test]
+    fn a_pseudo_mapping_with_code_is_never_locked() {
+        let maps = "\
+ffffb8000000-ffffb8002000 r-xp 00000000 00:00 0                          [vdso]
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]
+00400000-00800000 r-xp 00000000 fd:01 77 /usr/local/bin/bun
+";
+        let locked = code_mappings(&parse_maps(maps), "/usr/local/bin/bun");
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].start, 0x40_0000);
     }
 
     #[test]
@@ -417,45 +539,81 @@ zz-10 r-xp 0 0 0 /bin/x
     }
 
     #[test]
-    fn the_locked_total_is_read_from_the_mappings_own_smaps_block() {
+    fn a_smaps_total_is_read_from_the_mappings_own_block() {
         let smaps = "\
 00400000-00800000 r-xp 00000000 fd:01 77 /usr/local/bin/bun
 Size:               4096 kB
 Rss:                2048 kB
 Locked:             2040 kB
+VmFlags: rd ex mr mw me lo dw
 00800000-00900000 rw-p 00400000 fd:01 77 /usr/local/bin/bun
 Size:               1024 kB
 Locked:                0 kB
 ";
-        assert_eq!(locked_kib(smaps, 0x40_0000), Some(2040));
-        assert_eq!(locked_kib(smaps, 0x80_0000), Some(0));
-        assert_eq!(locked_kib(smaps, 0x90_0000), None);
+        assert_eq!(smaps_kib(smaps, 0x40_0000, "Locked"), Some(2040));
+        assert_eq!(smaps_kib(smaps, 0x40_0000, "Rss"), Some(2048));
+        assert_eq!(smaps_kib(smaps, 0x40_0000, "Size"), Some(4096));
+        assert_eq!(smaps_kib(smaps, 0x80_0000, "Locked"), Some(0));
+        assert_eq!(smaps_kib(smaps, 0x80_0000, "Rss"), None);
+        assert_eq!(smaps_kib(smaps, 0x90_0000, "Locked"), None);
+        assert_eq!(
+            smaps_field(smaps, 0x40_0000, "VmFlags"),
+            Some("rd ex mr mw me lo dw")
+        );
     }
 
     /// The real thing, in this test process: lock the test binary's code,
-    /// then read `/proc/self/smaps` and find its text mapping holding
-    /// locked pages. Needs root (or `CAP_IPC_LOCK`), like Bun on a node.
+    /// then read `/proc/self/smaps` and find every page of its text mapping
+    /// resident and locked, not just the pages that have run (#2726). Needs
+    /// root (or `CAP_IPC_LOCK`), like Bun on a node.
+    ///
+    /// `Locked:` in smaps is proportional, like `Pss:`: a page shared with
+    /// another process (libc, or this binary while nextest runs another test
+    /// from it) counts in part. So "every page locked" is `Locked:` equal to
+    /// `Pss:` with `lo` in `VmFlags`, and "every page resident" is `Rss:`
+    /// equal to `Size:`.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root for mlock2; run with make test-linux"]
-    fn resident_code_is_locked_once_it_has_run() {
+    fn every_page_of_the_code_is_locked_from_the_start() {
         let locked = lock_code().unwrap();
-        assert!(locked.mappings >= 1);
+        assert!(locked.mappings >= 2, "{locked:?}");
         let executable = std::fs::read_link("/proc/self/exe").unwrap();
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        let text = parse_maps(&maps)
-            .into_iter()
+        let mappings = parse_maps(&maps);
+        let text = mappings
+            .iter()
             .find(|mapping| {
                 mapping.permissions == "r-xp"
                     && mapping.path.as_deref() == Some(&*executable.to_string_lossy())
             })
             .unwrap();
+        // And libc's code, which every test binary links.
+        let libc = mappings
+            .iter()
+            .find(|mapping| {
+                mapping.permissions == "r-xp"
+                    && mapping
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| path.contains("libc.so"))
+            })
+            .unwrap();
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-        let kib = locked_kib(&smaps, text.start).unwrap();
-        assert!(
-            kib > 0,
-            "the text mapping at {:#x} has no locked pages",
-            text.start
-        );
+        for (what, mapping) in [("text", text), ("libc", libc)] {
+            let kib = |name| smaps_kib(&smaps, mapping.start, name).unwrap();
+            let (size, rss, pss, locked_kib) = (kib("Size"), kib("Rss"), kib("Pss"), kib("Locked"));
+            eprintln!(
+                "{what} mapping at {:#x}: Size {size} kB, Rss {rss} kB, Pss {pss} kB, Locked {locked_kib} kB",
+                mapping.start
+            );
+            let flags = smaps_field(&smaps, mapping.start, "VmFlags").unwrap();
+            assert!(
+                flags.split_whitespace().any(|flag| flag == "lo"),
+                "{what}: VmFlags {flags}"
+            );
+            assert_eq!(rss, size, "{what}: not every page is resident");
+            assert_eq!(locked_kib, pss, "{what}: not every resident page is locked");
+        }
     }
 }

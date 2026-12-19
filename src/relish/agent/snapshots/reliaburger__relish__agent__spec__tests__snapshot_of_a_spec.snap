@@ -6,10 +6,8 @@ expression: value
   "command": "spec",
   "data": {
     "app": "payments",
-    "declared": null,
     "gitops_owned": false,
     "namespace": "default",
-    "owner": null,
     "redacted": [
       "spec.env.DB_URL",
       "spec.env.STRIPE_SECRET",
@@ -48,10 +46,9 @@ expression: value
   "relish": {
     "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
     "dirty": false,
-    "source_digest": null,
     "version": "0.3.6"
   },
-  "schema": "relish.agent/v1",
+  "schema": "relish.agent/v2",
   "truncated": false,
   "warnings": []
 }

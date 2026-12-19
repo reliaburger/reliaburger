@@ -122,6 +122,108 @@ pub fn sidecar_records_dir(records_dir: &Path) -> PathBuf {
     records_dir.join("sidecars")
 }
 
+/// Where the node keeps each app's recorded spec, beside its instances'
+/// records (#2802). Like [`sidecar_records_dir`], a directory of its own,
+/// which [`load_records`] skips.
+pub fn app_specs_dir(records_dir: &Path) -> PathBuf {
+    records_dir.join("apps")
+}
+
+/// The spec this node last recorded for one app: the version a deploy, a
+/// rollout or a share change is bringing it to, or the one an aborted
+/// change put back. Unlike an [`InstanceRecord`]'s spec, which is the one
+/// that instance was launched from, it says what the app as a whole runs
+/// here, so adoption takes the app's current spec from it (#2802).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppSpecRecord {
+    /// Record format version. Currently [`APP_SPEC_SCHEMA`].
+    pub schema: u32,
+    pub namespace: String,
+    pub app_name: String,
+    pub spec: AppSpec,
+}
+
+/// The app spec record format this build writes and reads.
+pub const APP_SPEC_SCHEMA: u32 = 1;
+
+/// An app spec record is one app's spec: far below this.
+const MAX_APP_SPEC_BYTES: u64 = 4 * 1024 * 1024;
+
+fn app_spec_path(records_dir: &Path, namespace: &str, app_name: &str) -> PathBuf {
+    app_specs_dir(records_dir).join(format!("{namespace}__{app_name}.json"))
+}
+
+/// Persist `spec` as `namespace/app_name`'s recorded spec, atomically and
+/// synced, replacing the one before.
+pub fn write_app_spec(
+    records_dir: &Path,
+    namespace: &str,
+    app_name: &str,
+    spec: &AppSpec,
+) -> std::io::Result<()> {
+    let directory = app_specs_dir(records_dir);
+    std::fs::create_dir_all(&directory)?;
+    let record = AppSpecRecord {
+        schema: APP_SPEC_SCHEMA,
+        namespace: namespace.to_string(),
+        app_name: app_name.to_string(),
+        spec: spec.clone(),
+    };
+    let json = serde_json::to_vec_pretty(&record)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    crate::sesame::identity::atomic_write_mode(
+        &app_spec_path(records_dir, namespace, app_name),
+        &json,
+        Some(0o600),
+    )
+}
+
+/// Remove `namespace/app_name`'s recorded spec. A missing one is fine.
+pub fn remove_app_spec(records_dir: &Path, namespace: &str, app_name: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(app_spec_path(records_dir, namespace, app_name)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Load every app's recorded spec, refusing unreadable or malformed state,
+/// as [`load_records`] does. A missing directory holds none.
+pub fn load_app_specs(records_dir: &Path) -> std::io::Result<Vec<AppSpecRecord>> {
+    let directory = app_specs_dir(records_dir);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut specs = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let record: AppSpecRecord = crate::durable::read_json(
+            &path,
+            MAX_APP_SPEC_BYTES,
+            crate::durable::Access::OwnerOnly,
+        )?;
+        if record.schema != APP_SPEC_SCHEMA
+            || path != app_spec_path(records_dir, &record.namespace, &record.app_name)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "cannot read app spec record {}: unsupported schema or mismatched app",
+                    path.display()
+                ),
+            ));
+        }
+        specs.push(record);
+    }
+    Ok(specs)
+}
+
 /// Record path for an instance id within the records directory.
 pub fn record_path(records_dir: &Path, instance_id: &str) -> PathBuf {
     records_dir.join(format!("{instance_id}.json"))
@@ -464,6 +566,36 @@ mod tests {
             rootless_network: None,
             sidecar_restarts: None,
         }
+    }
+
+    /// #2802: an app's recorded spec round-trips, a newer one replaces it,
+    /// instance-record loading ignores its directory, and a record filed
+    /// under another app's name is refused.
+    #[test]
+    fn app_spec_records_round_trip_beside_the_instance_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1: AppSpec = toml::from_str("image = 'web:v1'\n").unwrap();
+        let v2: AppSpec = toml::from_str("image = 'web:v2'\n").unwrap();
+        write_app_spec(dir.path(), "default", "web", &v1).unwrap();
+        write_app_spec(dir.path(), "default", "web", &v2).unwrap();
+
+        let specs = load_app_specs(dir.path()).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].namespace, "default");
+        assert_eq!(specs[0].app_name, "web");
+        assert_eq!(specs[0].spec, v2);
+        assert!(load_records(dir.path()).unwrap().is_empty());
+
+        std::fs::rename(
+            app_specs_dir(dir.path()).join("default__web.json"),
+            app_specs_dir(dir.path()).join("default__api.json"),
+        )
+        .unwrap();
+        assert!(load_app_specs(dir.path()).is_err());
+
+        remove_app_spec(dir.path(), "default", "api").unwrap();
+        remove_app_spec(dir.path(), "default", "api").unwrap();
+        assert!(load_app_specs(dir.path()).unwrap().is_empty());
     }
 
     #[test]

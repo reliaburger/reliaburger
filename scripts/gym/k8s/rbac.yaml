@@ -5,8 +5,17 @@
 # the built-in `view` ClusterRole (every namespaced object but Secrets, plus
 # pod logs; https://kubernetes.io/docs/reference/access-authn-authz/rbac/#user-facing-roles)
 # and gym-cluster-read below, for the cluster-scoped objects `view` leaves
-# out, nodes above all, which the partition scenario needs. Neither grants a
-# write, exec, attach, port-forward or proxy.
+# out, nodes above all, which the partition scenario needs, and for Chaos
+# Mesh's objects, which `view` doesn't cover either: without them a k3s
+# agent couldn't see an experiment a Reliaburger agent sees in `relish fault
+# list`. Neither grants a write, exec, attach, port-forward or proxy.
+#
+# gym-staging-change is for the scenarios with a sandbox the agent may change
+# (design 2 of the chaos scenarios, #1679). The runner binds it with a
+# RoleBinding in that one namespace only (shop-staging): deployments and
+# their scale, deleting pods, and Chaos Mesh experiments. Chaos Mesh injects
+# only into namespaces annotated chaos-mesh.org/inject=enabled, and its
+# webhook refuses a selector naming a namespace the user has no rights in.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -41,3 +50,24 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["chaos-mesh.org"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gym-staging-change
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+  - apiGroups: ["chaos-mesh.org"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

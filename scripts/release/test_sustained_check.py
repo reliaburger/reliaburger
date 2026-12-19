@@ -134,6 +134,39 @@ class WriterAndRedis(Evidence):
         code, verdict = self.evaluate(self.snapshot(**{"redis__log_txt": "ERR Could not connect\nINCR 3\nINCR 4\n"}))
         self.assertIn("redis-log-order", self.failures(verdict))
 
+    PARTIAL = "warning: no logs from node rb-a-2: not in the membership table\n"
+
+    def test_a_dip_in_a_view_that_left_a_node_out_is_info_and_keeps_the_baseline(self):
+        # 0.3.6 jobs final, 12 Dec 2026: node 1's fan-out left node 2 out, and
+        # the tail was the client's old run on node 1 (#2926).
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15178\nINCR 15179\n"}))
+        code, verdict = self.evaluate(self.snapshot(ts=NOW + 6, **{
+            "redis__log_txt": self.PARTIAL + "INCR 13376\nINCR 13377\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        detail = next(item["detail"] for item in verdict["findings"] if item["check"] == "redis-log-order")
+        self.assertIn("rb-a-2", detail)
+        # The baseline didn't move: a complete view still below 15179 fails.
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 36, **{"redis__log_txt": "INCR 13400\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    def test_a_complete_view_after_a_partial_one_is_judged_against_the_old_baseline(self):
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15179\n"}))
+        self.evaluate(self.snapshot(ts=NOW + 6, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 36, **{"redis__log_txt": "INCR 15212\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_view_that_stays_partial_past_the_grace_period_fails(self):
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15179\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 6, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        late = NOW + 6 + checker.PARTIAL_LOG_VIEW_GRACE + 1
+        _, verdict = self.evaluate(self.snapshot(ts=late, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    def test_a_partial_view_going_backwards_within_a_run_still_fails(self):
+        _, verdict = self.evaluate(self.snapshot(**{"redis__log_txt": self.PARTIAL + "INCR 42\nINCR 41\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
     def test_one_instance_on_two_nodes_is_ordered_per_node(self):
         # V02 final tier, 28 Sep 2026 (ff854cb): the rollback walk moved
         # soak-redis-client-0 from rb-2 to rb-3 under the same name. The tail
@@ -647,6 +680,7 @@ class DayHookApply(unittest.TestCase):
             script = f"""set -eu
 evidence={evidence}; repository={self.release.parent.parent}; workloads_template={template}
 day_workloads={evidence / "day.toml"}; tier=day; generation=4; slo_generation=7; hook_applies=0
+. {self.release / "sustained" / "feature-layer.sh"}; soak_features=()
 rel() {{ echo "rel $*" >> {evidence}/calls; }}
 event() {{ echo "event $*" >> {evidence}/calls; }}
 meta_get() {{ echo "{stop_at or ''}"; }}
@@ -782,6 +816,24 @@ class Leaks(Evidence):
         self.assertIn("leak-runc", self.failures(verdict))
         self.assertIn("leak-netns", self.failures(verdict))
 
+    def test_a_live_instances_sidecar_container_is_not_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__web-0__sidecar-helper\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_sidecar_whose_instance_is_gone_is_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__old-0__sidecar-helper\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+
+    def test_a_sidecar_of_an_instance_on_another_node_is_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "default__api-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + "runc default__api-0__sidecar-helper\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+
     def test_extra_veths_beyond_new_instances_are_leaks(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
@@ -791,6 +843,34 @@ class Leaks(Evidence):
     def test_a_new_instance_may_bring_its_own_veth(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_an_instance_placed_while_the_inventories_were_read_is_not_a_leak(self):
+        # The instance list is read before the per-node inventories and again
+        # after them; an autoscaler placed web-1 in between (#2925).
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\nnetns rb-default__web-1\nlease default__web-1\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_container_in_neither_instance_list_is_still_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nveth veth-3\nrunc default__old-0\nnetns rb-default__old-0\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+        self.assertIn("leak-netns", self.failures(verdict))
+        # web-1 brings one veth, not two.
+        self.assertIn("leak-veth", self.failures(verdict))
+
+    def test_the_larger_instance_list_sets_the_veth_allowance(self):
+        # An instance retired between the two reads still had its veth when
+        # its node's inventory was read.
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}],
             "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
         self.assertEqual(self.failures(verdict), [])
 
@@ -1665,6 +1745,37 @@ class GuestClock(Evidence):
         self.assertIn("- Guest clock steps by Lima's guest agent: rb-a-1 3", record.read_text())
 
 
+class GuestMemory(Evidence):
+    """The record shows each node's lowest MemAvailable outside fault
+    windows, from the heavy checks' memory reports: recorded, not gated
+    (the soak coverage plan's resource budget)."""
+
+    def meminfo(self, available_kb):
+        return f"## meminfo\nMemTotal:        1997476 kB\nMemAvailable:     {available_kb} kB\n## processes by RSS (KiB)\n"
+
+    def test_the_lowest_reading_outside_fault_windows_is_kept(self):
+        self.evaluate(self.snapshot(ts=NOW, kind="light", **{"memory-rb-a-1.txt": self.meminfo(900_000)},
+                                    **{"memory-rb-a-2.txt": self.meminfo(800_000)}))
+        self.evaluate(self.snapshot(ts=NOW + 300, kind="light", **{"memory-rb-a-1.txt": self.meminfo(606_332)}))
+        self.evaluate(self.snapshot(ts=NOW + 600, kind="light", **{"memory-rb-a-1.txt": self.meminfo(700_000)}))
+        checker.main(["window", str(self.evidence), "open", "power-off"])
+        self.evaluate(self.snapshot(ts=NOW + 900, kind="light", **{"memory-rb-a-1.txt": self.meminfo(100_000)}))
+        lowest = checker.load_state(self.evidence)["guest_memory_low"]
+        self.assertEqual(lowest, {"rb-a-1": {"available_kb": 606_332, "ts": NOW + 300},
+                                  "rb-a-2": {"available_kb": 800_000, "ts": NOW}})
+        line = checker.guest_memory_line(checker.load_state(self.evidence))
+        self.assertEqual(line, "- Lowest guest MemAvailable outside fault windows (recorded, not gated): "
+                               f"rb-a-1 592 MiB at {time.strftime('%H:%M', time.gmtime(NOW + 300))} UTC, "
+                               f"rb-a-2 781 MiB at {time.strftime('%H:%M', time.gmtime(NOW))} UTC")
+
+    def test_a_low_reading_fails_nothing(self):
+        code, verdict = self.evaluate(self.snapshot(kind="light", **{"memory-rb-a-1.txt": self.meminfo(1024)}))
+        self.assertEqual((code, self.failures(verdict)), (0, []))
+
+    def test_without_reports_the_record_says_not_measured(self):
+        self.assertIn("not measured", checker.guest_memory_line({}))
+
+
 class Record(Evidence):
     def write_run(self, failures=()):
         (self.evidence / "metadata.json").write_text(json.dumps({
@@ -1687,6 +1798,17 @@ class Record(Evidence):
             directory = self.evidence / "failures" / str(number)
             directory.mkdir(parents=True)
             (directory / "summary.json").write_text(json.dumps({"ts": NOW + 100, "check": "settle", "detail": detail}))
+
+    def test_each_feature_slot_is_a_row_with_its_length_and_an_overrun_counts_as_failed(self):
+        self.write_run()
+        checker.append_event(self.evidence, ts=NOW + 500, phase="slot:feature-capacity", verdict="ok", duration=40)
+        checker.append_event(self.evidence, ts=NOW + 1100, phase="slot:feature-capacity", verdict="overrun",
+                             duration=700)
+        record = self.evidence / "record.md"
+        checker.render(self.evidence, record)
+        text = record.read_text()
+        self.assertIn("| slot:feature-capacity | 2 | 1 | 1 | 0 | 700 s / 700 s |", text)
+        self.assertIn("Settle or slot length (median / max)", text)
 
     def test_a_clean_run_renders_pass_with_counts(self):
         self.write_run()
@@ -1885,6 +2007,12 @@ class ExecutionInventory(unittest.TestCase):
             for kind in NODE_FAULT_KINDS:
                 if "fault:node-" + kind not in drop:
                     self.settled("fault:node-" + kind, dict(exit=0, command=kind, target="rb-a-1"))
+            for kind in checker.JOB_FAULT_KINDS:
+                if "fault:job-" + kind not in drop:
+                    self.settled("fault:job-" + kind, dict(exit=0, command=kind, target="soak-c-1", verdict="ok"))
+        for kind in checker.SMOKER_KINDS:
+            if "fault:smoker-" + kind not in drop:
+                self.settled("fault:smoker-" + kind, dict(exit=0, command=kind, target="rb-a-2", verdict="ok"))
         for _ in range(4 - (1 if "walk" in drop else 0)):
             self.event("upgrade:upgrade", verdict="ok", duration=200)
             self.event("upgrade:rollback", verdict="ok", duration=200)
@@ -1895,12 +2023,22 @@ class ExecutionInventory(unittest.TestCase):
                 if phase == "special:quorum-loss":
                     self.event("special:quorum-back", verdict="ok", duration=30)
                 self.event(phase, verdict="settled", settle_seconds=90)
-        for _ in range(8 - (1 if "pulse" in drop else 0)):
-            self.event("pulse", exit=0, verdict="ok")
+        for index in range(8 - (1 if "pulse" in drop else 0)):
+            self.pulse(index)
         if "export" not in drop:
             self.event("storage:offline-export", target="rb-a-2", verdict="ok")
         if "quiet" not in drop:
             self.quiet_tail()
+
+    def pulse(self, index, failed=0, report=True):
+        """A catalogue pulse, with its `relish test` report unless `report` is false."""
+        detail = f"pulse-{NOW + index}.json"
+        if report:
+            (self.evidence / "snapshots").mkdir(exist_ok=True)
+            (self.evidence / "snapshots" / detail).write_text(json.dumps(dict(
+                schema_version=2, total=23, passed=19 - failed, failed=failed, skipped=4, unknown=0, results=[])))
+        self.event("pulse", exit=1 if failed or not report else 0, verdict="fail" if failed or not report else "ok",
+                   detail=detail)
 
     def quiet_tail(self, interruption=None):
         """The quiet tail after the faults: nothing injected, walked or stopped."""
@@ -1924,6 +2062,37 @@ class ExecutionInventory(unittest.TestCase):
         self.assertIn("| upgrade walk (to the soak build and back) | 4 | 4 | ok |", text)
         self.assertIn("| fault:chaos-memory | 1 | 1 | ok |", text)
         self.assertNotIn("MISSING", text)
+
+    def rerun_pulses(self, failed=(), no_report=()):
+        """Replace the final's eight passing pulses with ones that failed or left no report."""
+        events = [event for event in checker.read_events(self.evidence) if event.get("phase") != "pulse"]
+        (self.evidence / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+        for snapshot in (self.evidence / "snapshots").glob("pulse-*.json"):
+            snapshot.unlink()
+        for index in range(8):
+            self.pulse(index, failed=1 if index in failed else 0, report=index not in no_report)
+
+    def test_pulses_that_ran_and_failed_are_failures_not_missing_coverage(self):
+        # #2889: final-8h-10 ran all eight pulses and three found bugs.
+        self.final_run()
+        self.rerun_pulses(failed=(1, 3, 6))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 8 (3 failed) | ok |", text)
+        self.assertNotIn("MISSING", text)
+
+    def test_a_pulse_that_exited_with_no_report_is_missing(self):
+        self.final_run()
+        self.rerun_pulses(no_report=(2,))
+        code, text = self.render()
+        self.assertEqual(code, 1)
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
+
+    def test_a_pulse_report_with_no_results_is_missing(self):
+        self.final_run()
+        self.rerun_pulses()
+        (self.evidence / "snapshots" / f"pulse-{NOW + 4}.json").write_text(json.dumps(dict(total=0, results=[])))
+        _code, text = self.render()
+        self.assertIn("| catalogue pulse | 8 | 7 | MISSING |", text)
 
     def test_a_complete_v02_final_alone_passes_the_v02_gate_but_not_the_release_gates_final(self):
         self.final_run(job_final=False)
@@ -2111,8 +2280,13 @@ class ExecutionInventory(unittest.TestCase):
                 names = ["fault:chaos-" + kind for kind in line[3:]]
             elif slot == "node-fault":
                 names = ["fault:node-" + line[3]]
+            elif slot in ("smoker", "job-fault"):
+                names = [("fault:smoker-" if slot == "smoker" else "fault:job-") + line[3]]
             elif slot == "special":
                 names = ["special:" + line[3]]
+            elif slot == "feature":
+                # A soak feature's slot: the inventory items its plan hook names.
+                names = line[4:]
             else:
                 names = [slot]
             for name in names:
@@ -2130,6 +2304,15 @@ class ExecutionInventory(unittest.TestCase):
             self.assertGreaterEqual(planned.get("fault:node-" + kind, 0), required["fault:node-" + kind], kind)
         for slot in ("follower-kill", "leader-kill", "deploy-kill", "power-off"):
             self.assertGreaterEqual(planned.get(slot, 0), 1, slot)
+        # Smoker's node and disk faults and the job faults (the soak coverage plan's chunk E).
+        for kind in checker.SMOKER_KINDS:
+            self.assertGreaterEqual(planned.get("fault:smoker-" + kind, 0), required["fault:smoker-" + kind], kind)
+        for kind in checker.JOB_FAULT_KINDS:
+            self.assertGreaterEqual(planned.get("fault:job-" + kind, 0), required["fault:job-" + kind], kind)
+        # Each soak feature's items (test_soak_feature_layer checks a test feature's).
+        for item, need in required.items():
+            if item.startswith("feature:"):
+                self.assertGreaterEqual(planned.get(item, 0), need, item)
 
 
 class FinalTierDriver(unittest.TestCase):
@@ -2794,6 +2977,47 @@ class BunMemory(Evidence):
                                                  "7f2000000000 8000 other", "555555600000 5000 heap",
                                                  "7f1000001000 300 stack"])
 
+    def test_arena_heaps_split_at_two_mebibytes_on_the_26_04_guest_are_arenas(self):
+        # #2890: node 3's Bun in final-8h-10 (kernel 7.0), from the 22:15:56
+        # memory.jsonl row's top mappings: two full arena heaps and one in
+        # use up to 20 MiB, each a 2 MiB mapping on the 64 MiB boundary
+        # followed by the rest. The awk counted all three as other memory.
+        values = checker.parse_inventory(self.breakdown([
+            ("bd5e86e00000", "bd5e8e600000", "rw-p", "[heap]", 119660),
+            ("f8e2a4000000", "f8e2a4200000", "rw-p", "", 2048),
+            ("f8e2a4200000", "f8e2a5600000", "rw-p", "", 20252),
+            ("f8e2a5600000", "f8e2a8000000", "---p", "", 0),
+            ("f8e2ac000000", "f8e2ac200000", "rw-p", "", 2048),
+            ("f8e2ac200000", "f8e2b0000000", "rw-p", "", 63488),
+            ("f8e2b5d0b000", "f8e2b5d0c000", "---p", "", 0),
+            ("f8e2b5d0c000", "f8e2b650c000", "rw-p", "", 4244),
+            ("f8e2c0000000", "f8e2c0200000", "rw-p", "", 2048),
+            ("f8e2c0200000", "f8e2c4000000", "rw-p", "", 63488),
+            ("f8e2c4000000", "f8e2c4100000", "rw-p", "", 500),    # a large malloc's own mmap
+        ], threads=159))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (153372, 3))
+        self.assertEqual(number("bun_mem_heap_kb"), 119660)
+        self.assertEqual((number("bun_mem_stack_kb"), number("bun_mem_stacks")), (4244, 1))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 500)
+        self.assertEqual(values["bun_mem_top"], ["bd5e86e00000 119660 heap", "f8e2ac200000 63488 arena",
+                                                 "f8e2c0200000 63488 arena", "f8e2a4200000 20252 arena",
+                                                 "f8e2b5d0c000 4244 stack"])
+
+    def test_a_split_run_that_is_not_a_whole_arena_heap_stays_other(self):
+        # Aligned and contiguous, but neither 64 MiB in all nor ended by an
+        # aligned reserve: a run of large mallocs, not an arena.
+        values = checker.parse_inventory(self.breakdown([
+            ("7f4000000000", "7f4000200000", "rw-p", "", 2048),
+            ("7f4000200000", "7f4001000000", "rw-p", "", 1000),
+            ("7f4001000000", "7f4001010000", "r--p", "/usr/lib/libz.so", 8),
+            ("7f5000000000", "7f5000200000", "rw-p", "", 2048),
+            ("7f5000200000", "7f5005000000", "rw-p", "", 3000),    # runs past the boundary
+        ]))
+        number = lambda kind: checker.inventory_number(values, kind)
+        self.assertEqual((number("bun_mem_arena_kb"), number("bun_mem_arenas")), (0, 0))
+        self.assertEqual(number("bun_mem_other_anon_kb"), 8096)
+
     def test_glibc_named_mappings_are_classified_by_name(self):
         values = checker.parse_inventory(self.breakdown([
             ("7f6000100000", "7f6000200000", "rw-p", "[anon: glibc: malloc arena]", 700),
@@ -3035,11 +3259,12 @@ bun_mem_heap_kb 92058
 bun_mem_arena_kb 89907
 bun_mem_other_anon_kb 717
 @@ attach
+via gdb
 start 1794571200.250
 Attaching to process 1813
 $1 = 1
 [Inferior 1 (process 1813) detached]
-gdb_exit 0
+exit 0
 end 1794571202.750
 @@ after
 bun_pid 1813
@@ -3063,6 +3288,13 @@ max mmap regions =         12
 max mmap bytes   =    3667824
 """
 
+# The same point taken with SIGUSR2 rather than gdb (#2946).
+SIGNAL_REPORT = (MALLOC_REPORT
+                 .replace("via gdb\n", "via signal\n")
+                 .replace("Attaching to process 1813\n$1 = 1\n[Inferior 1 (process 1813) detached]\n", "")
+                 .replace("@@ stats\n", "@@ stats\nbun: malloc point on SIGUSR2: malloc_stats above, "
+                          "malloc_trim took 21 ms, released memory: yes\n"))
+
 
 class MallocPoints(Evidence):
     """#1417, the 0.2.8 memory run: at hours 6, 12, 18 and 24 the harness
@@ -3070,11 +3302,11 @@ class MallocPoints(Evidence):
     it can (malloc_trim), through gdb, so the record can say whether the
     growth is live heap or malloc's high-water mark."""
 
-    def point(self, node="rb-a-2", hour=6, report=MALLOC_REPORT):
-        path = self.evidence / f"malloc-{node}-{hour}.txt"
+    def point(self, node="rb-a-2", hour=6, report=MALLOC_REPORT, after=None):
+        path = self.evidence / f"malloc-{node}-{hour}-{after}.txt"
         path.write_text(report)
-        return checker.main(["malloc-point", str(self.evidence), "--node", node, "--hour", str(hour),
-                             "--report", str(path)])
+        when = ["--after", after] if after else ["--hour", str(hour)]
+        return checker.main(["malloc-point", str(self.evidence), "--node", node, *when, "--report", str(path)])
 
     def rows(self):
         return [json.loads(line) for line in (self.evidence / "malloc.jsonl").read_text().splitlines()]
@@ -3094,7 +3326,8 @@ class MallocPoints(Evidence):
     def test_a_point_appends_one_row_with_rss_before_and_after_the_trim(self):
         self.assertEqual(self.point(), 0)
         [row] = self.rows()
-        self.assertEqual((row["node"], row["hour"], row["pid"], row["gdb_exit"]), ("rb-a-2", 6, 1813, 0))
+        self.assertEqual((row["node"], row["hour"], row["pid"], row["exit"]), ("rb-a-2", 6, 1813, 0))
+        self.assertEqual((row["via"], row["after_fault"]), ("gdb", None))
         self.assertEqual((row["attach_start"], row["attach_end"]), (1794571200.25, 1794571202.75))
         self.assertEqual((row["before"]["rss_kb"], row["after"]["rss_kb"]), (271776, 180000))
         self.assertEqual((row["before"]["heap_kb"], row["after"]["arena_kb"]), (92058, 50000))
@@ -3106,13 +3339,126 @@ class MallocPoints(Evidence):
         self.assertEqual((event["target"], event["ts"], event["duration"]), ("rb-a-2", 1794571200, 3))
 
     def test_a_point_whose_gdb_failed_is_kept_and_says_so(self):
-        report = MALLOC_REPORT.replace("gdb_exit 0", "gdb_exit 1").split("@@ stats")[0] + "@@ stats\n"
+        report = MALLOC_REPORT.replace("exit 0", "exit 1").split("@@ stats")[0] + "@@ stats\n"
         self.assertEqual(self.point(report=report), 0)
         [row] = self.rows()
-        self.assertEqual(row["gdb_exit"], 1)
+        self.assertEqual(row["exit"], 1)
         self.assertIsNone(row["in_use_bytes"])
         text = "\n".join(checker.malloc_points.section(self.evidence))
         self.assertIn("gdb exited 1", text)
+
+    def test_a_signal_point_after_a_slow_disk_fault_is_kept_beside_the_hour_points(self):
+        # #2946: after a node-slow-fsync hold the harness sends Bun SIGUSR2,
+        # which prints malloc_stats and trims, before leak-rss judges the node.
+        self.assertEqual(self.point(report=SIGNAL_REPORT, after="node-slow-fsync-3"), 0)
+        [row] = self.rows()
+        self.assertEqual((row["via"], row["exit"], row["hour"], row["after_fault"]),
+                         ("signal", 0, None, "node-slow-fsync-3"))
+        self.assertEqual((row["before"]["rss_kb"], row["after"]["rss_kb"]), (271776, 180000))
+        self.assertEqual(row["in_use_bytes"], 113000000)
+        [event] = [item for item in checker.read_events(self.evidence) if item["phase"] == "diagnostic:malloc-trim"]
+        self.assertIn("after node-slow-fsync-3", event["detail"])
+        text = "\n".join(checker.malloc_points.section(self.evidence))
+        self.assertIn("| rb-a-2 | after node-slow-fsync-3 | signal | 1813 |", text)
+        # The hour points still fall due as before.
+        self.assertEqual(self.due(NOW + 6 * 3600), "6")
+
+    def test_a_signal_point_that_failed_is_a_harness_error(self):
+        # #2946 review: leak-rss would then judge a node nobody trimmed, so
+        # the failed point must show beside the run's harness errors.
+        for exit_code, after in ((124, "node-slow-fsync-3"), (3, "node-slow-fsync-6"), (0, "node-slow-fsync-9")):
+            self.point(report=SIGNAL_REPORT.replace("exit 0", f"exit {exit_code}"), after=after)
+        errors = [item for item in checker.read_events(self.evidence) if item["phase"] == "harness-error"]
+        # Exit 3 is an older Bun that doesn't catch SIGUSR2: not sent, by design.
+        self.assertEqual([item["detail"] for item in errors],
+                         ["rb-a-2 after node-slow-fsync-3: the SIGUSR2 malloc point exited 124, so leak-rss "
+                          "judged this node untrimmed"])
+        self.assertEqual(errors[0]["target"], "malloc-point")
+        text = "\n".join(checker.malloc_points.section(self.evidence))
+        self.assertIn("- rb-a-2, after node-slow-fsync-3: signal exited 124", text)
+        self.assertIn("- rb-a-2, after node-slow-fsync-6: Bun doesn't catch SIGUSR2, so no point was taken", text)
+
+    def run_guest_signal_point(self, caught, journal_line):
+        """sustained/malloc-point.sh's signal branch, with systemctl,
+        journalctl, kill and date stubbed and a fake /proc."""
+        import subprocess
+        temp = Path(self.temp.name)
+        proc = temp / "proc" / "4242"
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / "status").write_text(f"Name:\tbun\nSigCgt:\t{caught}\n")
+        sent = temp / "kills.txt"
+        stubs = (f"bun_memory_awk='{{}}'\nmalloc_via=signal\nproc={temp / 'proc'}\npoint_wait=2\n"
+                 "systemctl() { echo 4242; }\n"
+                 f"journalctl() {{ printf '%s\\n' {journal_line!r}; }}\n"
+                 f"kill() {{ echo \"$*\" >> {sent}; }}\n"
+                 "date() { echo 1794571200.25; }\n"
+                 "sleep() { :; }\n")
+        guest = (Path(__file__).parent / "sustained" / "malloc-point.sh").read_text()
+        result = subprocess.run(["bash", "-s"], input=stubs + guest, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        attach = checker.malloc_points.sections(result.stdout)["attach"]
+        return attach, sent.read_text() if sent.exists() else ""
+
+    def test_the_guest_script_does_not_signal_a_bun_that_would_die_of_it(self):
+        attach, sent = self.run_guest_signal_point("0000000180004002", "")
+        self.assertIn("exit 3", attach)
+        self.assertIn("does not catch SIGUSR2", attach)
+        self.assertEqual(sent, "")
+
+    def test_the_guest_script_gives_up_when_bun_never_logs_its_point(self):
+        attach, sent = self.run_guest_signal_point("0000000000004a02", "bun: something else")
+        self.assertEqual(sent.strip(), "-USR2 4242")
+        self.assertIn("exit 124", attach)
+
+    def test_the_guest_script_reports_bun_s_line_once_it_appears(self):
+        line = "bun: malloc point on SIGUSR2: malloc_stats above, malloc_trim took 3 ms, released memory: yes"
+        attach, sent = self.run_guest_signal_point("0000000000004a02", line)
+        self.assertEqual(sent.strip(), "-USR2 4242")
+        self.assertIn(line, attach)
+        self.assertIn("exit 0", attach)
+
+    def test_a_signal_point_excuses_no_failure(self):
+        # SIGUSR2 doesn't stop Bun the way a gdb attach does.
+        self.point(report=SIGNAL_REPORT, after="node-slow-fsync-3")
+        failures = [{"number": "1", "ts": 1794571200 + 1, "check": "agent-loop-turn", "detail": "slow"}]
+        excused = checker.malloc_points.excuse(failures, checker.malloc_points.read(self.evidence))
+        self.assertEqual(excused[0].get("disposition", "open"), "open")
+
+    def test_a_bun_that_does_not_catch_sigusr2_is_not_sent_it(self):
+        # SIGUSR2's default action ends the process: an older Bun, say mid
+        # upgrade walk, must not get it.
+        import re
+        import subprocess
+        guest = (Path(__file__).parent / "sustained" / "malloc-point.sh").read_text()
+        function = re.search(r"^catches_usr2\(\) \{\n.*?^\}\n", guest, re.S | re.M).group(0)
+        status = Path(self.temp.name) / "status"
+        for caught, expected in (("0000000000004a02", 0), ("0000000180004002", 1), ("0000000000000800", 0)):
+            status.write_text(f"Name:\tbun\nSigCgt:\t{caught}\n")
+            result = subprocess.run(["bash", "-c", function + 'catches_usr2 "$1"', "_", str(status)], timeout=30)
+            self.assertEqual(result.returncode, expected, caught)
+        status.write_text("Name:\tbun\n")
+        self.assertEqual(subprocess.run(["bash", "-c", function + 'catches_usr2 "$1"', "_", str(status)],
+                                        timeout=30).returncode, 1)
+        subprocess.run(["bash", "-n", str(Path(__file__).parent / "sustained" / "malloc-point.sh")], check=True)
+
+    def test_a_slow_fsync_hold_takes_a_signal_point_before_its_settle(self):
+        script = (Path(__file__).parent / "qualify-sustained.sh").read_text()
+        slot = script[script.index("\nslot_node_fault() {"):]
+        slot = slot[:slot.index("\n}\n")]
+        removed = slot.index('node_fault_script "$kind" stop')
+        point = slot.index('malloc_point_after "$node" "node-$kind-$node_fault_index"')
+        self.assertLess(removed, point)
+        self.assertLess(point, slot.index('settle "fault:node-$kind"'))
+        self.assertIn('[ "$kind" != slow-fsync ] ||', slot[removed:point + 80])
+        function = script[script.index("malloc_point_after() {"):]
+        function = function[:function.index("\n}\n")]
+        self.assertIn("malloc_via=signal", function)
+        self.assertIn("--after", function)
+        # The record says once per run that the harness trimmed the throttled
+        # node, as install_gdb does for the day tier's points (#2946 review).
+        self.assertIn("meta deviations+", function)
+        self.assertIn('[ "$malloc_after_recorded" = true ] ||', function)
+        self.assertIn("malloc_after_recorded=false", script)
 
     def due(self, now, warm=("rb-a-1", "rb-a-2", "rb-a-3")):
         state = checker.load_state(self.evidence)
@@ -3146,7 +3492,7 @@ class MallocPoints(Evidence):
         self.point()
         text = "\n".join(checker.malloc_points.section(self.evidence))
         self.assertIn("## malloc_stats and malloc_trim", text)
-        self.assertIn("| rb-a-2 | 6 | 1813 | 2026-11-13 12:00:00 | 2.5 s | 265.4 | 175.8 | 89.6 | 89.9 → 39.1 | "
+        self.assertIn("| rb-a-2 | hour 6 | gdb | 1813 | 2026-11-13 12:00:00 | 2.5 s | 265.4 | 175.8 | 89.6 | 89.9 → 39.1 | "
                       "87.8 → 48.8 | 107.8 | 181.2 |", text)
         self.assertIn("- rb-a-2, hour 6: arena 0 57.2 of 89.9 MiB in use; arena 1 47.7 of 87.8 MiB in use", text)
 
@@ -3164,7 +3510,7 @@ class MallocPoints(Evidence):
 
     def test_a_run_whose_only_failure_is_an_attach_renders_pass(self):
         Record.write_run(self, failures=["agent loop turn over budget"])
-        row = dict(node="rb-a-2", hour=6, pid=1, attach_start=NOW + 90, attach_end=NOW + 92, gdb_exit=0,
+        row = dict(node="rb-a-2", hour=6, pid=1, attach_start=NOW + 90, attach_end=NOW + 92, exit=0, via="gdb",
                    before={}, after={}, arenas=[], system_bytes=None, in_use_bytes=None)
         checker.malloc_points.append(self.evidence, row)
         record = self.evidence / "record.md"
@@ -3348,7 +3694,8 @@ class LogStoreAB(Evidence):
         function = function[:function.index("\n}\n") + 3]
         prelude = (f"tier={tier} generation=0 slo_generation=0 "
                    f"workloads_template={self.release / 'sustained' / 'soak-workloads.toml'} "
-                   f"day_workloads={self.release / 'sustained' / 'soak-workloads-day.toml'}\n")
+                   f"day_workloads={self.release / 'sustained' / 'soak-workloads-day.toml'}\n"
+                   f". {self.release / 'sustained' / 'feature-layer.sh'}; soak_features=()\n")
         out = subprocess.run(["bash", "-c", prelude + function + "soak_workloads"], stdout=subprocess.PIPE,
                              text=True, check=True).stdout
         return tomllib.loads(out)["app"]

@@ -296,6 +296,43 @@ fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
 
 `saturating_sub` stops at zero instead of wrapping around, which unsigned subtraction in C would do. A 60-second window now reads the newest complete minute, and never the one before it. The test that pins it, `a_one_minute_window_reads_the_newest_complete_minute`, uses fixed clock values, so it doesn't depend on when it runs. A second test, `a_one_minute_window_scales_on_the_minute_a_node_just_rolled_up`, stamps a rollup the way a node does and reads it back through the store with the soak app's numbers: 50m pinned at its limit is 100% of its request.
 
+### The window that was empty a quarter of the time
+
+"Never the one before it" turned out to be the next bug. The soaks after that fix scaled `soak-autoscale` most of the time, and then the 0.3.6 final didn't, three burns out of eight (#2882). Nothing was logged. The first theory blamed the leader: the three failures all happened while node 2 led. The full table killed it, because a fourth burn scaled fine with node 2 leading and the burner on the same node as one that failed. What had changed between those two burns was the processes: both nodes had restarted in between.
+
+Here's why that matters. A node doesn't push its rollup the instant a minute ends. It pushes once a minute, on a 60-second `tokio::time::interval` that started when the node did, so node 1 might push at 17 seconds past every minute and node 3 at 52 past. The leader's autoscaler ticks every 30 seconds, on an interval that started when *it* did. And at any `now`, the window above holds exactly one minute stamp, the newest complete minute. The one before it is just outside, unless `now` lands exactly on a minute boundary. So a tick sees the app only if this minute's push has already landed. Say the burner's node pushes 52 seconds in and the leader ticks at 10 and 40 seconds past. Every tick comes before the push and reads an empty window, minute after minute, until one of the two processes restarts. With random phases that's about one pair in four. That's roughly what four soaks had shown all along (4 failed burns of 19), with each failing pair stuck until a restart.
+
+The fix counts the window back from the newest complete minute rather than from `now`:
+
+```rust
+fn rollup_window_start(now: u64, window: std::time::Duration) -> u64 {
+    let minute = crate::mayo::rollup_generator::DEFAULT_ROLLUP_WINDOW_SECS;
+    let newest_complete = (now - now % minute).saturating_sub(minute);
+    newest_complete.saturating_sub(window.as_secs())
+}
+```
+
+A 60-second window now reads the newest complete minute *and* the one before it. The newest may still be on its way, but the older one always reached the leader in the previous minute, so the window is never empty. The cost is up to one extra minute of averaging, which a decision with a 60-second cooldown doesn't notice.
+
+The old test had pinned the bug. Its comment said that just past a boundary "the one before it may still count", and then asserted `rollup_window_start(6005, window) > 5880`, which excludes exactly that minute. Now the test loops over every second of a minute and asserts the opposite. A second test, `every_tick_reads_a_minute_whatever_the_phases`, sweeps every second a rollup could land against every pair of tick seconds and checks that every tick's window holds a minute the leader already has. On the old function it fails for a quarter of the pairs. Two more tests go through real code. One reads a store where only the older minute has landed, five seconds into the next. The other has a follower push 50 seconds into the minute through the real `RollupWorker` and the leader's real `ReportAggregator`, then has the leader tick at 20 seconds into the next minute. That test only works because `RollupWorker::push_rollup_at` takes the instant to push at, a seam #2767 added so tests can't straddle a minute boundary. We gave the autoscaler's read the same seam, `apps_metric_utilisation_at`.
+
+The silence was the other half of the bug. An app with no data hit `continue; // no data yet`, so three failed burns left no trace anywhere. Now a small `MetricsGapTracker` remembers when each app's gap started. Once a gap outlasts the app's window plus two minutes (the most a minute's rollup can take to arrive), the leader logs one line and records one `autoscale` warning event. When the data comes back, it records one info event. It records nothing on every tick in between, because a warning repeated every 30 seconds is a warning nobody reads. The core of it is a function that returns `Option`:
+
+```rust
+if has_metrics {
+    let gap = self.gaps.remove(app_id)?;
+    return gap.reported.then_some(MetricsGapChange::Ended);
+}
+```
+
+The `?` works on `Option` as well as `Result`: if `remove` finds no gap, the function returns `None` right there. `bool::then_some(x)` is `Some(x)` when the bool is true and `None` otherwise, so a gap that never got reported ends without a word. A failed rollup-store read, which the loop also used to drop, now logs once when it starts failing and once when it recovers.
+
+### Leaving out the replicas still warming up
+
+Scaling up has a feedback loop in it. A new replica of a JVM service spends its first minute compiling, and a model server spends it loading weights; both burn CPU before they answer a single request. The autoscaler averages every replica's use, so the replicas it just added raise the average it added them to lower, and it adds more. Kubernetes' HPA sets not-ready pods aside for the same reason.
+
+The leader knows which replicas are starting: each node's report gives every instance a `ReportHealthStatus`, `Starting` until its first passing probe (#634). So the autoscaler takes the reports' watch channel as well, builds a `StartingInstances` set of `(node, namespace, app, ordinal)` in one statement (no watch borrow is held across the store read, the rule chapter 2 explained), and `app_utilisation` skips the metric rows whose `node` and `instance` labels name one. Only *starting* replicas go: one withdrawn because it's overloaded is exactly the load the autoscaler exists to see. `the_autoscaler_leaves_starting_instances_out_of_the_average` feeds it two rows, a ready replica at 10 % and a warming one at 90 %, and checks the average is the ready one's alone.
+
 ### What about zero?
 
 `min = 0` used to pass validation. Then `compute_desired` returned early whenever the current count was zero, so an app that scaled down to nothing could never come back. Even without that early return, what would bring it back? Both metrics come from running replicas. At zero there's no process to sample, so there's no signal to scale up on.
@@ -321,6 +358,8 @@ The first wired autoscaler had four subtle bugs the review caught, and each one 
 **Clear an override the moment its baseline moves.** An override is a runtime adjustment *relative to a baseline*. Redeploy the app with a different replica count, or delete it entirely, and the old override is meaningless — worse than meaningless, because a stale "scale to 7" left sitting in Raft would quietly resize a freshly redeployed app. So the state machine clears the override in the same apply that changes the baseline: on `AppDelete`, and on an `AppSpec` whose replica count differs from the stored one. An image-only redeploy (same replica baseline) leaves the override alone — you don't want a routine version bump throwing away a legitimate scale-up.
 
 The baseline isn't the only thing an override leans on. It also lives inside the `[autoscale]` bounds, and the 0.2.1 audit found both edges unguarded (#701). Remove the `[autoscale]` block from an app scaled to 8 and the autoscaler stops looking at it, but the scheduler kept applying the override, so the app stayed at 8 with nothing left that could ever change it. Narrow `max` from 10 to 5 and the 8 stayed too. Now `apply_app_spec` drops the override when `autoscale` becomes `None` and clamps it into the new `[min, max]` otherwise, and applying an `AutoscaleOverride` refuses an app without the block and clamps into its bounds. The second guard matters because the autoscaler reads desired state, decides, then writes: a deploy that removes the block can commit in between. Both checks run in the Raft apply, so every council member reaches the same answer from the same log.
+
+Every reader of desired state has to lean on the override too, not only the scheduler. Until #2895 they didn't: `council_app_evidence`, which answers `/v1/diagnostics/apps` for `relish status`, `apps`, `inspect` and `wtf`, read the spec's `replicas` and ignored the override. An app the autoscaler had taken from 1 to 3 was judged against 1, so losing two of its three replicas looked whole. Now it takes the override first, the same order as the scheduler's `effective_replicas`, so both agree on what "whole" means. The test `council_app_evidence_desires_the_autoscalers_count` writes an override of 3 over a spec of 1 and expects 3, and two `wtf` tests check that 3 of 3 is fine and 1 of 3 is under-replicated. A stopped app is the exception. It runs nothing for the autoscaler to judge, so it shows the file's count, though the council keeps the override for when it's applied again; `council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app` pins that.
 
 **`min > max` is an error, not a clamp.** The old code fed `min` and `max` straight into `.clamp()`, which silently swaps them if they're out of order — so `min = 10, max = 3` quietly became "always 3", hiding an obvious operator typo. Now the `[autoscale]` block is validated at config time: `min > max`, a zero `max` or `min`, an unparseable or zero window, an out-of-range threshold — every one fails the deploy loudly with a message naming the field. A validation error the operator reads beats a clamp the operator never sees.
 
@@ -830,7 +869,7 @@ A Kubernetes Deployment becomes an `AppSpec`. The mapping isn't one-to-one, but 
 - `metadata.namespace` → `namespace`
 - the Service's `targetPort` (named or numeric), else `containers[0].ports[0].containerPort` → `port`
 - `env[].value` → `env` (plain values)
-- `readinessProbe.httpGet` → `health` (path, and the port when it isn't the app's)
+- `readinessProbe` (`httpGet`, `tcpSocket` or `exec`) → `health`, with the liveness and startup probes folded in (below)
 - `strategy.rollingUpdate.maxSurge` → `deploy.max_surge`
 - `terminationGracePeriodSeconds` → `stop_grace`, and the container's `lifecycle.stopSignal` and exec `preStop` → `stop_signal` and `pre_stop` (chapter 18 tells that story; until 0.2.4 the grace became `deploy.drain_timeout`, which is the drain before the signal, not the wait after it)
 - `nodeSelector` → `placement.required`
@@ -842,7 +881,9 @@ Three of those rows have a history: `command`, `namespace`, and env values used 
 
 `args` has a history of its own. For a long time the importer glued `command` and `args` into one vector, which was harmless while runc ignored the image's config anyway. Once runc started honouring `Entrypoint` and `Cmd` (Chapter 1), gluing became a bug: a manifest with only `args` would have replaced the image's entrypoint with its arguments. So they're separate fields now, on both sides (the exporter took longer to catch up than it should have; see the third pass below).
 
-Ports are the other place where a quiet mapping would lie. A Kubernetes Service can listen on port 80 and forward to container port 9898, and it can expose several ports. A Reliaburger app has one port, and `frontend:9898` reaches it on the same number. The importer follows the Service's `targetPort` (resolving names like `http` against the container's ports) to pick the app's port, and then says what it couldn't keep: the Service port that clients used to dial, any further Service ports, container ports nothing routes to, a readiness probe that runs a command or opens a TCP socket, and a Service that selects no workload.
+Ports are the other place where a quiet mapping would lie. A Kubernetes Service can listen on port 80 and forward to container port 9898, and it can expose several ports. A Reliaburger app has one port, and `frontend:9898` reaches it on the same number. The importer follows the Service's `targetPort` (resolving names like `http` against the container's ports) to pick the app's port, and then says what it couldn't keep: the Service port that clients used to dial, any further Service ports, container ports nothing routes to, and a Service that selects no workload. (A readiness probe that ran a command or opened a TCP socket was on that list until 0.4.0.)
+
+Probes were the next place a quiet mapping would have lied, and 0.4.0 gave them somewhere to go (#634). Kubernetes has three probes; Reliaburger has one check that decides startup, readiness and restart (chapter 1, "Withdraw early, restart late"). So `import_probes` folds three into one. The readiness probe is the check, whatever its kind. A liveness probe that asks the same question (`same_handler` compares the `httpGet`, `tcpSocket`, `exec` and `grpc` fields, which `k8s-openapi` derives `PartialEq` for) becomes `restart_after = failureThreshold × periodSeconds`; one that asks a different question is dropped with a warning, because we restart on the one check. A manifest with *no* liveness probe gets `restart = false`. That one surprised us while writing it: Kubernetes never restarts a pod for failing readiness, so an import that left our default `restart_after` in place would have quietly added restarts the manifest never asked for. A `startupProbe` becomes `startup_timeout`. gRPC probes stay out, with a warning that names `grpc_health_probe`, which runs as an exec check. Each mapping has its own test, and every one ends with `config.validate()`: an import that writes TOML `relish apply` refuses is a bug, not a warning.
 
 Env vars that use `valueFrom` (secret refs, configmap refs, field refs) still can't map automatically — there's no way to reach into another cluster's secret store. But now they land in the migration report as warnings naming each variable, instead of vanishing. The rule the importer follows: convert what you can, warn about what you can't, drop nothing silently.
 
@@ -1019,6 +1060,8 @@ A `run_before` job gets one attempt unless it sets `max_attempts`, so the
 line now says to set one. And a missing file said only `No such file or
 directory`; it names the file now.
 
+
+Health checks came in two halves. A `healthcheck` that runs `curl` or `wget` against a local URL became an HTTP probe from the node from the start: cheaper than a process, and the same answer. Everything else (`pg_isready`, `redis-cli ping`, the three most common) was dropped until exec probes landed in 0.4.0 (#634). Now it runs as an exec check, the same command in the same container: `CMD` as written, `CMD-SHELL` or a bare string through `/bin/sh -c`, as Docker does. Compose never restarts a container for failing its check, so the import sets `restart = false`. `start_period`, the time in which Compose doesn't count failures, used to become `initial_delay`; it's now `startup_timeout`, plus the `retries` intervals Compose allows after it, because a five-second `start_period` on its own would give an app five seconds before it's given up.
 ### Export: the reverse direction
 
 `relish export` reads a TOML config and produces multi-document K8s YAML. Each app becomes a Deployment + Service (or DaemonSet). Ingress, HPA, ConfigMap, and Secret resources are added when the relevant config sections exist.
@@ -2306,11 +2349,13 @@ constant and an `if` in a validation function; here the type system holds the
 list of profiles, and every `match` on one has to handle both.
 
 Bun reads the profile for the one thing that had no key: its metrics buffer.
-A standard node flushes at 50,000 rows and keeps at most 1,000,000 unflushed
-before shedding the oldest. That second number is about 200 MB, and you only
-reach it when flushes keep failing, say on a full disk. That's a bad day on
-any node, and on a 1 GiB node it's an OOM kill. A lite node flushes at 10,000
-and keeps 100,000.
+A standard node keeps at most 1,000,000 unflushed rows before shedding the
+oldest. That's about 200 MB, and you only reach it when flushes keep failing,
+say on a full disk. That's a bad day on any node, and on a 1 GiB node it's an
+OOM kill. A lite node keeps 100,000. (At first a lite node also flushed at
+10,000 rows rather than 50,000. From 0.4.0 every node flushes at 10,000, for
+the memory reasons in "Writing less" in chapter 6, so that difference is
+gone.)
 
 The profile also travels to `relish status`. Each node's share of the cluster
 summary (chapter 19) now says which profile it runs, with
@@ -2376,6 +2421,60 @@ The biggest cost on a busy lite node, it turned out, isn't Bun at all. Each
 container keeps a `runc` process for its lifetime, about 10 MiB each: twelve
 containers, 117 MiB. That's the next thing to look at if 1 GiB nodes are to
 run more than a tour.
+
+#### A ceiling on the API's connections
+
+The measurement covered what a node does on a good day. The issue also asked
+about a bad one: a client, or a script gone wrong, that opens connections to
+the API faster than it closes them. Each open connection costs Bun its TLS
+session and Hyper's buffers, about 32 KB idle (chapter 3 measured it after
+fixing the write buffer that once made it megabytes), and a busy one more.
+Ten thousand of them is a third of a 1 GiB node.
+
+Chapter 3 gave the ingress a cap on open connections and kept the API
+uncapped on purpose: while you debug a flood, the last thing you want is an
+API that quietly turns you away. On a 2 GiB node with room to spare that
+still holds. On a 1 GiB node the flood doesn't end with a slow API, it ends
+with the kernel killing something, and an API that's gone is harder to debug
+than one that's full. So a lite node caps its API at 256 open connections,
+and a standard one still doesn't:
+
+```rust
+pub fn api_max_connections(self) -> Option<usize> {
+    match self {
+        NodeProfile::Standard => None,
+        NodeProfile::Lite => Some(LITE_API_MAX_CONNECTIONS),
+    }
+}
+```
+
+`Option<usize>` says "a number, or no limit" in the type, rather than with a
+sentinel like `0` or `usize::MAX` that every caller has to know about. Bun
+turns it into a `tokio::sync::Semaphore` and gives the standard case every
+permit tokio allows, `Semaphore::MAX_PERMITS`, so one accept loop serves
+both profiles and there's no second code path to test.
+
+The plain-TCP listener already had a capped version,
+`serve_router_plain_capped`, from the ingress work. The API normally runs
+over TLS, and its loop had none, so `serve_router_over_tls_capped` takes the
+same semaphore. It takes a permit with `try_acquire_owned` straight after
+`accept`, before the handshake, because the handshake is the expensive part:
+a cap that only counted finished handshakes would let a flood of half-open
+connections through. With no permit free, `continue` drops the socket, which
+closes it. With one, the permit moves into the connection's task and comes
+back when that task ends, however it ends. The test,
+`a_capped_tls_listener_closes_connections_over_the_cap`, holds the one slot
+with a bare TCP socket that never says hello, checks that a second connection
+is closed at once, then drops the first and waits for a third to be kept.
+
+Why 256? It's a judgement, not a measurement. At the idle cost it's about
+8 MB. The busiest API node we've measured, the 0.2.0 soak's, held 220 to 320
+descriptors under a job load no lite node is sized for, most of them idle
+connections Lima's port forwarder never closed; since chapter 3's deadlines,
+those close after 75 idle seconds. We haven't counted what a lite cluster
+holds, which the 12-hour soak on a 1 GiB node will tell us. A lite node
+lists the cap in `relish status`'s `profile` line, next to the metrics
+buffer, so an operator who's turned away can see why.
 
 ### Status from any node
 
@@ -2648,6 +2747,37 @@ call rewrites the status file to `Stopped`; when it doesn't, the status stays
 `Running` and the test passes a 300 ms deadline, then checks that the next
 call was `stop`. A third test makes the shell fail and expects the fallback
 straight away.
+
+`--no-block` narrows the race but doesn't close it. Re-recording the homepage
+tour for 0.3.6, the "Lose a node" step printed `could not power rb-…-3 off
+from inside (Lima command failed (exit status: 255): ); falling back to
+limactl stop` (#2935). The node had stopped, and the fallback did nothing
+harmful, but the message was wrong. Exit status 255 is ssh's own: the
+connection dropped, which is what happens when the guest beats ssh to
+closing the session. The request had worked.
+
+To tell that apart from a real failure, `power_off` needs the exit code, and
+an `anyhow::Error` only carries text. So `Lima::run` now returns a small
+typed error, `CommandFailed`, defined with `thiserror`, and wraps it in
+`anyhow` as before. Callers that only print it see the same message. The
+one caller that cares asks for it back with `downcast_ref`, which is
+`anyhow`'s way of checking "is the error inside this box a
+`CommandFailed`?", much as `errors.As` does in Go:
+
+```rust
+fn is_dropped_session(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CommandFailed>()
+        .is_some_and(|failed| failed.code == Some(SSH_CONNECTION_LOST))
+}
+```
+
+`code` is an `Option<i32>` because a process killed by a signal has no exit
+code at all. A dropped session is then handled like success: we wait for
+`Stopped`, and only print and fall back if the guest is still up at the
+deadline. Any other exit code still falls back at once. Two more tests make
+the fake `limactl` exit 255, once with a guest that stops, which must not
+call `stop`, and once with one that doesn't, which must.
 
 Numbers are the other trap. `relish fault --duration 5m` must fit the request's seconds field:
 

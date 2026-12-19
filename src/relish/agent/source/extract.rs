@@ -56,7 +56,9 @@ pub enum GitRecord {
 #[derive(Debug, Serialize)]
 struct Stamp<'a> {
     version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dirty: Option<bool>,
     digest: String,
 }

@@ -316,7 +316,7 @@ async fn output_streams_before_the_command_exits_and_the_exit_code_comes_last() 
     );
     command
         .events
-        .send(ExecEvent::Exit(ExecExit { code: Some(42) }))
+        .send(ExecEvent::Exit(ExecExit::exited(Some(42))))
         .await
         .unwrap();
     assert_eq!(
@@ -459,7 +459,7 @@ async fn a_finished_session_records_its_exit_code() {
     next_control(&mut socket).await;
     command
         .events
-        .send(ExecEvent::Exit(ExecExit { code: Some(1) }))
+        .send(ExecEvent::Exit(ExecExit::exited(Some(1))))
         .await
         .unwrap();
     assert_eq!(
@@ -471,6 +471,39 @@ async fn a_finished_session_records_its_exit_code() {
         ended[0].details.get("exit_code").map(String::as_str),
         Some("1")
     );
+}
+
+/// A command the runtime couldn't start ends the session as `not_started`,
+/// with the errno, not as an exit, and the audit record says so (#2830).
+#[tokio::test]
+async fn a_command_that_never_started_ends_the_session_as_not_started() {
+    let (token, plaintext) = deployer();
+    let mut fixture = Fixture::start(vec![token]).await;
+    let mut socket = fixture
+        .open("/v1/ws/exec/web/default?command=nosuchcmd", &plaintext)
+        .await
+        .unwrap();
+    let command = fixture.command().await;
+    next_control(&mut socket).await;
+    let missing = crate::grill::StartFailure::from_errno(nix::libc::ENOENT);
+    command
+        .events
+        .send(ExecEvent::Exit(ExecExit {
+            code: Some(1),
+            start_failure: Some(missing.clone()),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_control(&mut socket).await,
+        ServerControl::NotStarted(missing)
+    );
+    let ended = fixture.wait_for_records("app.exec_session_ended", 1).await;
+    assert_eq!(
+        ended[0].details.get("outcome").map(String::as_str),
+        Some("not started: No such file or directory")
+    );
+    assert_eq!(ended[0].details.get("exit_code"), None);
 }
 
 /// An idle session is closed, with a reason, and its command killed.

@@ -3,6 +3,7 @@
 //! Provides the cryptographic foundation for Reliaburger: CA hierarchy,
 //! certificate signing, key wrapping, secret encryption, and API tokens.
 
+pub mod age_classic;
 pub mod auth;
 pub mod bootstrap;
 pub mod ca;

@@ -12,7 +12,7 @@
 //! ([`crate::redact::is_secret_env_name`]: `DB_PASS`, `APP_KEY`,
 //! `BASIC_AUTH`) or when it looks like a credential
 //! ([`crate::redact::looks_like_credential`]: a vendor token, a JWT, a URL's
-//! password, a long random string). Plain config such as `POOL_SIZE = "5"`
+//! password, a long random string). Plain config such as `WORKERS = "4"`
 //! stays, because it's what you need to see to diagnose an app (#2857).
 //! `[security] spec_redaction = "all"` hides every env value instead, and
 //! the strictest mode of the nodes an answer passes through wins. A
@@ -183,12 +183,8 @@ pub(crate) fn redact_spec(
         redact_text(script, &format!("{prefix}.script"), redactions);
     }
     // A probe or route path can carry a query string, `?token=…`.
-    if let Some(health) = &mut spec.health {
-        redact_text(
-            &mut health.path,
-            &format!("{prefix}.health.path"),
-            redactions,
-        );
+    if let Some(path) = spec.health.as_mut().and_then(|health| health.path.as_mut()) {
+        redact_text(path, &format!("{prefix}.health.path"), redactions);
     }
     if let Some(path) = spec
         .ingress
@@ -881,6 +877,7 @@ mod tests {
                 .health
                 .unwrap()
                 .path
+                .unwrap()
                 .starts_with("/healthz?token=")
         );
         assert!(view.redacted.contains(&"spec.health.path".to_string()));

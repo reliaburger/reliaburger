@@ -1325,7 +1325,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     message: format!("starting new instance {}", new_id.0),
                 })
                 .await;
-            let wait = effective_health_wait(&deploy_config);
+            let wait = effective_health_wait(spec);
             if let Err(message) = self
                 .start_replacement(
                     app_name,
@@ -1627,6 +1627,13 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             })
             .await
             .map_err(|error| error.to_string())?;
+        // Identity before health, as on the fresh path: an app that reads
+        // its certificate before it listens can't pass a health check
+        // without one (#3005). A failed signing doesn't fail the
+        // replacement; the rotation tick retries it.
+        self.ops
+            .provision_identity(app_name, namespace, new_id)
+            .await;
 
         let container_ip = self.grill.container_ip(new_id).await;
 
@@ -1643,9 +1650,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .send(ApplyEvent::Progress {
                 message: format!("{} healthy ✓", new_id.0),
             })
-            .await;
-        self.ops
-            .provision_identity(app_name, namespace, new_id)
             .await;
 
         started.specs.insert(new_id.clone(), oci_spec);
@@ -1919,8 +1923,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .next_deploy_gen(rollout.app_name)
             .await
             .map_err(|error| error.to_string())?;
-        let wait =
-            effective_health_wait(&crate::meat::deploy_types::DeployConfig::for_app(previous));
+        let wait = effective_health_wait(previous);
         let mut restored = Replacements::default();
         let mut to_retire: std::collections::VecDeque<InstanceId> =
             rollout.started.healthy.iter().cloned().collect();
@@ -2392,6 +2395,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 new_failed = true;
                 break;
             }
+            // Identity before health, as on the rolling path (#3005).
+            self.ops
+                .provision_identity(app_name, namespace, &new_id)
+                .await;
 
             let container_ip = self.grill.container_ip(&new_id).await;
 
@@ -2399,7 +2406,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             // once its configured HTTP probe passes, not merely on Running —
             // otherwise a green fleet that starts but can't serve replaces a
             // blue fleet that can.
-            let wait = effective_health_wait(&deploy_config);
+            let wait = effective_health_wait(spec);
             match self
                 .wait_for_deploy_health(&new_id, spec, container_ip, wait)
                 .await
@@ -2409,9 +2416,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         .send(ApplyEvent::Progress {
                             message: format!("{} healthy ✓", new_id.0),
                         })
-                        .await;
-                    self.ops
-                        .provision_identity(app_name, namespace, &new_id)
                         .await;
                 }
                 Err(message) => {
@@ -2575,15 +2579,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
     }
 }
 
-/// The health-wait deadline for a rolling redeploy: the configured
-/// `health_timeout`, uncapped (M7).
+/// The health-wait deadline for a rolling or blue-green replacement of
+/// `spec`: `[deploy] health_timeout` when it's set, or else the app's
+/// `startup_timeout` (#634), uncapped (M7).
 ///
 /// The rolling redeploy runs on a spawned per-deploy task, so a long wait
 /// doesn't stall the command loop; the previous `.min(5s)` cap silently
 /// clamped a configured 60s timeout to 5s and rolled back any container slower
 /// than that to become healthy.
-pub(super) fn effective_health_wait(
-    config: &crate::meat::deploy_types::DeployConfig,
-) -> std::time::Duration {
-    config.health_timeout
+pub(super) fn effective_health_wait(spec: &AppSpec) -> std::time::Duration {
+    crate::meat::deploy_types::DeployConfig::health_wait(spec)
 }

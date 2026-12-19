@@ -300,6 +300,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     instance.container_ip = ip;
                     if has_health {
                         instance.state = ContainerState::HealthWait;
+                        instance
+                            .health_counters
+                            .start_startup(std::time::Instant::now());
                     }
                 }
             }

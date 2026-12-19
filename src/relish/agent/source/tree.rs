@@ -14,9 +14,11 @@ const MANY_ENTRIES: usize = 100;
 /// `data` for `relish agent source tree`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TreeData {
-    /// The prefix the listing is under, or `null` for the whole bundle.
+    /// The prefix the listing is under; absent for the whole bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    /// The `--depth` it was rolled up to, or `null` for every file.
+    /// The `--depth` it was rolled up to; absent for every file.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
     /// How many files are under the prefix.
     pub files: usize,
@@ -35,10 +37,12 @@ pub struct TreeEntry {
     pub kind: EntryKind,
     /// Size in bytes; a directory's is its files' total.
     pub bytes: u64,
-    /// Line count, or `null` for a binary file; a directory's counts its
+    /// Line count, absent for a binary file; a directory's counts its
     /// text files.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<u64>,
-    /// How many files a directory holds; `null` for a file.
+    /// How many files a directory holds; absent for a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<usize>,
 }
 

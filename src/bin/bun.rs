@@ -141,7 +141,9 @@ enum Command {
     /// standalone `testapp` binary is the same code; this subcommand means a
     /// node needs nothing but `bun` on its PATH.
     Testapp {
-        /// Behaviour: healthy, unhealthy-after, hang, exit-after, slow, alloc.
+        /// Behaviour: healthy, unhealthy-after, hang, exit-after, slow, alloc,
+        /// shop-web, shop-db, loadgen (the agent benchmark's shop, set up by
+        /// environment variables).
         #[arg(long, default_value = "healthy")]
         mode: String,
         /// Port to listen on.
@@ -829,19 +831,9 @@ async fn run_testapp(
     delay_ms: u64,
     alloc_mib: usize,
 ) -> anyhow::Result<()> {
-    let parsed = reliaburger::bun::testapp::parse_mode(mode, count, delay_ms, alloc_mib)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let app = reliaburger::bun::testapp::TestApp::start_on_port(parsed, port)
+    reliaburger::bun::testapp::run_until_interrupted(mode, port, count, delay_ms, alloc_mib)
         .await
-        .with_context(|| format!("failed to bind testapp on port {port}"))?;
-    reliaburger::diag_stdout!(
-        "testapp: listening on 0.0.0.0:{} (mode: {mode})",
-        app.port()
-    );
-    tokio::signal::ctrl_c().await.ok();
-    reliaburger::diag_stdout!("testapp: shutting down");
-    app.shutdown();
-    Ok(())
+        .map_err(|e| anyhow::anyhow!(e))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -943,8 +935,9 @@ fn main() -> anyhow::Result<()> {
     if let Err(error) = reliaburger::diag::start() {
         eprintln!("bun: warning: diagnostics write directly to stderr: {error}");
     }
-    // Before any worker runs: a page of Bun's code that the kernel evicts
-    // under memory pressure holds whichever worker runs it next (#2726).
+    // A page of Bun's code that isn't in memory holds whichever worker runs
+    // it next (#2726). The lock reads all of it in on a thread of its own,
+    // started before any worker, so startup doesn't wait for the disk.
     // Only the node agent: the testapp and appliance steps have no loop.
     // node.toml can turn it off (#2757); run_agent reads the file again
     // below and refuses one that doesn't parse.
@@ -1132,6 +1125,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("console: {e}")),
         };
     }
+
+    // Catch SIGUSR2 first, before anything slow: its default action ends the
+    // process, and an operator may send it as soon as Bun's pid exists
+    // (#2946). The points themselves start once the shutdown token does.
+    #[cfg(unix)]
+    let malloc_point_requests = reliaburger::bun::malloc_trim::listen_for_points();
 
     // Resolve the running version from the real executable path (not argv[0]):
     // in debug builds a `.version` sidecar next to the binary can override it,
@@ -1351,6 +1350,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         config.runtime.stop_confirmation_timeout(),
     )
     .await?;
+    // Housekeeping before recovery: a failure leaves files, never a workload.
+    if let Err(error) = runtime.remove_owner_leftovers().await {
+        reliaburger::diag!("bun: cannot tidy process owner leftovers: {error}");
+    }
     #[cfg(target_os = "linux")]
     let (durable_discovery, durable_kernel) = match &runtime {
         AnyGrill::Runc(runtime) if runtime.is_rootless() => {
@@ -1406,6 +1409,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // there's nothing to bind to a digest at apply (F03 U1, decision 5).
     let runtime_pulls_images = !matches!(runtime, AnyGrill::Process(_));
     let runtime_version = runtime_version(runtime_kind).await;
+    // A runc that can lose a fast exec's exit (runc#5208) works, because
+    // the exec helper answers for it, but the node's log should say so
+    // once (#2897). `relish wtf` says it too.
+    if matches!(runtime_kind, "runc" | "runc+process")
+        && let Some(note) = runtime_version
+            .as_deref()
+            .and_then(reliaburger::grill::runc_version::fast_exec_exit_note)
+    {
+        reliaburger::diag!("bun: note: {note}");
+    }
     let host_kernel = host_kernel().await;
     // Image-store handle for installing the cluster P2P image source
     // once the registry and catalog exist — the runtime is selected
@@ -1430,6 +1443,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     tokio::spawn(reliaburger::bun::malloc_trim::run_malloc_trim_loop(
         shutdown.clone(),
     ));
+    // `kill -USR2` asks for malloc_stats and a trim now (#2946). The
+    // handler went in at the top of run_agent; signals since then wait.
+    #[cfg(unix)]
+    if let Some(requests) = malloc_point_requests {
+        tokio::spawn(reliaburger::bun::malloc_trim::run_point_loop(
+            requests,
+            shutdown.clone(),
+            reliaburger::bun::malloc_trim::point_now,
+        ));
+    }
     let readiness = reliaburger::bun::readiness::ReadinessTracker::new();
     for name in ["agent", "api", "registry"] {
         readiness.register(name, true).await;
@@ -1643,6 +1666,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
     let event_store = Arc::new(RwLock::new(events));
     agent.set_event_store(Arc::clone(&event_store));
+    // Each node caps every route's request body at its own setting, and the
+    // agent says so when a route asks for more (#1215).
+    if config.ingress.enabled {
+        agent.set_ingress_body_cap(config.ingress.max_request_body_bytes as u64);
+    }
     let loop_meter = agent.loop_meter();
     // A std thread that snapshots every Bun thread when a loop turn stalls
     // (#1707). It lives as long as this binding: to the end of the run.
@@ -1936,12 +1964,17 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     > = None;
 
     let mut capacity_admission = None;
+    let mut address_link: Option<reliaburger::bun::addresses::HttpLeaderLink> = None;
+    let mut address_handover: Option<reliaburger::bun::addresses::HandoverHandle> = None;
     // L1 orchestration: the leader schedules desired apps into
     // placements, every node keeps a fresh peer-API table, and every
     // node reconciles its instances against its assignments.
     if let Some((membership_rx, metrics_rx, aggregated_rx, directory_rx, roster_rx)) = orchestration
     {
         upgrade_membership_rx = Some(membership_rx.clone());
+        // The autoscaler leaves starting instances out of its averages
+        // (#634), and the reports say which they are.
+        let autoscaler_reports = aggregated_rx.clone();
         if let Some(council) = &api_council {
             capacity_admission = Some(reliaburger::cluster::orchestrate::spawn_leader_scheduler(
                 Arc::clone(council),
@@ -1964,7 +1997,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 reliaburger::cluster::orchestrate::spawn_autoscaler(
                     Arc::clone(council),
                     Arc::clone(rollup_store),
+                    autoscaler_reports.clone(),
                     std::time::Duration::from_secs(30),
+                    Some(Arc::clone(&event_store)),
                     shutdown.clone(),
                 );
             }
@@ -2020,7 +2055,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 };
                 // Live members for fan-out; every known member for the relay,
                 // fault reversal and the nodes listing, which must reach and
-                // report a node-killed peer.
+                // report a node-killed peer, and for the log query, which
+                // asks suspect members too and names a dead one (#2926).
                 let live: Vec<api::NodeMembershipInfo> = roster
                     .iter()
                     .filter(|member| member.state == NodeState::Alive)
@@ -2068,6 +2104,21 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     api_port as i32 - config.cluster.raft_port as i32,
                 ),
             );
+            // Failover addresses (#2109): every node runs the leader's
+            // loop, and an ingress node renews with whoever leads.
+            if let Some(council) = &api_council {
+                tokio::spawn(reliaburger::bun::addresses::run_address_leader(
+                    Arc::clone(council),
+                    reliaburger::meat::NodeId(node_name.clone()),
+                    shutdown.clone(),
+                ));
+            }
+            address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
+                cluster_http.clone().with_bearer(service_token.clone()),
+                metrics_rx.clone(),
+                directory_rx.clone(),
+                api_port as i32 - config.cluster.raft_port as i32,
+            ));
             reliaburger::cluster::orchestrate::spawn_placement_reconciler(
                 node_name.clone(),
                 metrics_rx,
@@ -2295,6 +2346,51 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             node_name.clone(),
             shutdown.clone(),
         );
+        // Leader-only: the cluster's ACME client (#1667). It seeds the
+        // cluster's settings from this node's [ingress] and orders
+        // certificates for `tls = "acme"` routes. Followers tick and wait.
+        // Reads `acme_ca_root` from disk: off the runtime (review L9).
+        let acme_ingress = config.ingress.clone();
+        let acme_local = match tokio::task::spawn_blocking(move || acme_ingress.acme_settings())
+            .await
+        {
+            Ok(Ok(settings)) => settings,
+            Ok(Err(error)) => {
+                reliaburger::diag!(
+                    "bun: WARNING: ignoring this node's [ingress] ACME settings: {error}"
+                );
+                None
+            }
+            Err(error) => {
+                reliaburger::diag!("bun: WARNING: reading the [ingress] ACME settings: {error}");
+                None
+            }
+        };
+        // Before the CA validates, the leader checks every node's plain
+        // ingress listener answers the challenge, seatless nodes included
+        // (#2751). Nodes advertise their API address over gossip; the
+        // ingress listens on the same address, on this cluster's port.
+        let acme_probe = registry_directory.clone().and_then(|directory| {
+            let http_port = config.ingress.http_port;
+            reliaburger::bun::acme::IngressProbe::new(move || {
+                directory
+                    .borrow()
+                    .endpoints
+                    .values()
+                    .map(|endpoints| {
+                        std::net::SocketAddr::new(endpoints.api_address.ip(), http_port)
+                    })
+                    .collect()
+            })
+            .map_err(|error| reliaburger::diag!("bun: WARNING: no ACME ingress probe: {error}"))
+            .ok()
+        });
+        tokio::spawn(reliaburger::bun::acme::run_acme_loop(
+            Arc::clone(council),
+            acme_local,
+            acme_probe,
+            shutdown.clone(),
+        ));
         // Leader-only: drop tokens a day past their expiry, never the last
         // Admin (F05 I2). Followers tick too, and do nothing.
         tokio::spawn(reliaburger::bun::token_sweep::run_token_sweep_loop(
@@ -2513,16 +2609,87 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 None => None,
             };
         ingress_cluster_tls_ready = ingress_resolver.is_some();
-        let bound = reliaburger::wrapper::proxy::bind_proxy_with_tls(
+        // Every node answers the leader's ACME challenges on port 80 from
+        // its own replica (#1667).
+        let acme_updates =
+            api_council
+                .as_ref()
+                .map(|council| reliaburger::wrapper::acme::IngressAcme {
+                    updates: council.acme_updates(),
+                    wrapping_key: council.wrapping_ikm().copied(),
+                });
+        let bound = reliaburger::wrapper::proxy::bind_proxy_with_acme(
             wrapper_config,
             routing_table,
             Some(drains),
             ingress_resolver,
+            acme_updates,
             Some(agent.view_lease_handle()),
             ingress_shutdown,
         )
         .await
         .map_err(|e| anyhow::anyhow!("failed to bind ingress listeners: {e}"))?;
+        // An ingress node in a cluster may hold a failover address (#2109).
+        if let Some(link) = address_link.take() {
+            let (declared_tx, declared_rx) =
+                tokio::sync::watch::channel(std::collections::BTreeSet::new());
+            agent.follow_failover_addresses(
+                declared_rx,
+                vec![bound.http_addr.port(), bound.https_addr.port()],
+            );
+            let view_lease = agent.view_lease_handle();
+            let mut settings = reliaburger::bun::addresses::HolderSettings::new(
+                reliaburger::meat::NodeId(node_name.clone()),
+            );
+            settings.address_interface = config.ingress.address_interface.clone();
+            // A stalled agent loop is reported apart: the Wrapper still
+            // serves, so the leader moves the address only to a node that
+            // can take it.
+            let loop_stalled = reliaburger::bun::addresses::stalled_loop_check(
+                loop_meter.heartbeat(),
+                reliaburger::bun::addresses::STALLED_LOOP_UNREADY,
+            );
+            settings.unready = Arc::new(move || {
+                (view_lease.is_enforced() && !view_lease.is_valid())
+                    .then(|| "this node's view of the cluster has lapsed".to_string())
+            });
+            settings.stalled = loop_stalled;
+            settings.in_flight = bound.in_flight();
+            settings.connection_drain = Some(bound.connection_drain());
+            settings.ingress_http_port = Some(bound.http_addr.port());
+            settings.declared = Some(Arc::new(declared_tx));
+            #[cfg(target_os = "linux")]
+            let (handover, _) = {
+                if reliaburger::grill::rootless::is_rootless() {
+                    settings.cannot_hold = Some(
+                        "Bun runs rootless: holding an address needs CAP_NET_ADMIN and CAP_NET_RAW"
+                            .to_string(),
+                    );
+                }
+                reliaburger::bun::addresses::spawn_address_holder(
+                    reliaburger::bun::addresses::HolderTask::new(
+                        settings,
+                        link,
+                        Arc::new(reliaburger::address::layer::LinuxLayer::new()),
+                    ),
+                    shutdown.clone(),
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (handover, _) = {
+                settings.cannot_hold = Some("failover addresses need Linux".to_string());
+                reliaburger::bun::addresses::spawn_address_holder(
+                    reliaburger::bun::addresses::HolderTask::new(
+                        settings,
+                        link,
+                        Arc::new(reliaburger::address::layer::UnsupportedLayer),
+                    ),
+                    shutdown.clone(),
+                )
+            };
+            agent.set_address_handover(handover.clone());
+            address_handover = Some(handover);
+        }
         service_endpoints.ingress_http = Some(format!("http://{}", bound.http_addr));
         service_endpoints.ingress_https = Some(format!("https://{}", bound.https_addr));
         reliaburger::diag_stdout!(
@@ -2599,7 +2766,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Clamp to ≥1s: a zero period makes `tokio::time::interval` panic (OBS4).
     let collection_interval = config.metrics.collection_interval_secs.max(1);
     let collection_shutdown = shutdown.clone();
-    let metrics_flush_rows = config.resources.profile.metrics_flush_rows();
     let collection_cmd_tx = cmd_tx.clone();
     let collection_node = node_name.clone();
     let collection_loop_meter = Arc::clone(&loop_meter);
@@ -2620,7 +2786,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(collection_interval));
         let mut flush_schedule = reliaburger::mayo::flush_schedule::FlushSchedule::new(
             reliaburger::mayo::flush_schedule::METRICS_FLUSH_INTERVAL,
-            metrics_flush_rows,
+            reliaburger::mayo::flush_schedule::METRICS_FLUSH_ROWS,
             std::time::Instant::now(),
         );
         loop {
@@ -3417,6 +3583,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         token_lifetime: config.security.token_lifetime(),
         profile: config.resources.profile,
         spec_redaction: config.security.spec_redaction,
+        app_scrape_interval_secs: config.metrics.app_scrape_interval_secs,
     };
 
     // Enable workload-JWT bearer authentication when the cluster has an OIDC
@@ -3542,6 +3709,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         )),
         None => app,
     };
+    // An upgrade hands this node's failover addresses over before its exec
+    // (#2109).
+    let app = match &address_handover {
+        Some(handover) => app.layer(axum::Extension(handover.clone())),
+        None => app,
+    };
     let app = match capacity_admission {
         Some(admission) => app.layer(axum::Extension(admission)),
         None => app,
@@ -3648,6 +3821,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // A lite node caps the connections its API holds open (#2561); a
+    // standard node's semaphore has every permit tokio allows, so no cap.
+    let api_connections = Arc::new(tokio::sync::Semaphore::new(
+        config
+            .resources
+            .profile
+            .api_max_connections()
+            .unwrap_or(tokio::sync::Semaphore::MAX_PERMITS),
+    ));
     let server_handle = reliaburger::bun::readiness::spawn_owned(
         "api",
         true,
@@ -3659,20 +3841,22 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             let timeouts = reliaburger::sesame::connection::ConnectionTimeouts::PRODUCTION;
             match api_acceptor {
                 Some(acceptor) => {
-                    reliaburger::sesame::connection::serve_router_over_tls(
+                    reliaburger::sesame::connection::serve_router_over_tls_capped(
                         listener,
                         acceptor,
                         app,
                         timeouts,
+                        api_connections,
                         server_shutdown,
                     )
                     .await
                 }
                 None => {
-                    reliaburger::sesame::connection::serve_router_plain(
+                    reliaburger::sesame::connection::serve_router_plain_capped(
                         listener,
                         app,
                         timeouts,
+                        api_connections,
                         server_shutdown,
                     )
                     .await
@@ -3847,15 +4031,23 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // The registry replication/P2P client presents the internal service token
     // as a bearer: Pickle authorises node-to-node writes by that token, not by
     // the client certificate, so it is required even under mTLS (M2).
+    //
+    // Under mTLS it follows the node's live identity, as `cluster_http` does,
+    // and starts a new connection pool when the node renews its leaf, so no
+    // P2P pull, replica copy or heal request goes out on a connection that
+    // handshook with a leaf from a retired Node CA (#2770). Its users take a
+    // client from it per request rather than keeping one.
     let registry_client = match &api_identity {
-        Some(identity) => reliaburger::sesame::mtls::build_live_cluster_http_client(
-            identity,
+        Some(identity) => reliaburger::cluster::ClusterHttp::live_with_default_bearer(
+            identity.clone(),
             crl_refresh.clone().unwrap_or_default(),
             service_token.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("failed to build registry mTLS client: {e}"))?,
-        None => reliaburger::sesame::mtls::build_bearer_http_client(service_token.as_deref())
-            .map_err(|e| anyhow::anyhow!("failed to build registry client: {e}"))?,
+        None => reliaburger::cluster::ClusterHttp::plaintext_with_client(
+            reliaburger::sesame::mtls::build_bearer_http_client(service_token.as_deref())
+                .map_err(|e| anyhow::anyhow!("failed to build registry client: {e}"))?,
+        ),
     };
 
     // Cluster-first image pulls (Phase 12 C2): the grill consults the
@@ -4082,6 +4274,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let gc_retain =
             std::time::Duration::from_secs(u64::from(config.images.gc_retain_days) * 86_400);
         let gc_shutdown = shutdown.clone();
+        let gc_keep_tags = config.images.tag_retention();
         let gc_config = GcConfig {
             retain_days: config.images.gc_retain_days,
             node_id: node_raft_id,
@@ -4126,7 +4319,27 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     }
                 };
 
-                // Expiry first (#697): untagged manifests older than
+                // Tag retention first (#2539): tags beyond each
+                // repository's newest `keep_tags` lose their tag, so the
+                // expiry below picks their images up `gc_retain_days` later.
+                if let Some(keep) = gc_keep_tags {
+                    match gc_registry
+                        .prune_tags(
+                            reliaburger::pickle::types::unix_millis(std::time::SystemTime::now()),
+                            keep,
+                            &active,
+                        )
+                        .await
+                    {
+                        Ok(pruned) if !pruned.is_empty() => {
+                            reliaburger::diag_stdout!("bun: untagged {} old tag(s)", pruned.len());
+                        }
+                        Ok(_) => {}
+                        Err(error) => reliaburger::diag!("bun: tag retention will retry: {error}"),
+                    }
+                }
+
+                // Expiry next (#697): untagged manifests older than
                 // `gc_retain_days` leave the catalogue (through Raft on the
                 // leader, locally standalone), so this sweep can reclaim
                 // their layers. Images running here count as pinned.
@@ -4260,7 +4473,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     &live,
                     redundancy,
                     10,
-                    &client,
+                    // Per tick, so a tick after a renewal starts a new pool.
+                    &client.client(),
                 )
                 .await;
 
@@ -4298,6 +4512,17 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         }
         reliaburger::diag_stdout!("\nbun: received shutdown signal");
+        // Hand any failover address over while Wrapper and the council
+        // still run, so the next node takes it in a couple of seconds
+        // instead of after the lease (#2109).
+        if let Some(handover) = &address_handover {
+            handover
+                .hand_over(
+                    reliaburger::address::ReleaseReason::Stopping,
+                    reliaburger::bun::addresses::HANDOVER_WAIT,
+                )
+                .await;
+        }
         signal_shutdown.cancel();
     });
 
@@ -5457,7 +5682,7 @@ mod tests {
     #[test]
     fn development_plaintext_init_sets_the_insecure_cluster_ack() {
         let dir = tempfile::tempdir().unwrap();
-        let operator = age::x25519::Identity::generate();
+        let operator = reliaburger::sesame::age_classic::generate_identity();
         reliaburger::relish::commands::init_with_security(
             dir.path(),
             "dev",
@@ -5544,7 +5769,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            reliaburger::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

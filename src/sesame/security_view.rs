@@ -7,7 +7,8 @@
 //! time Bun's security refresh ticks, and the council handle serves that view
 //! to every reader until the node's own replica holds the state. The view
 //! carries the `[permission]` blocks too, so such a node narrows a token as
-//! a voter does (#2538).
+//! a voter does (#2538), and the ACME state, so such a node answers ACME
+//! challenges and serves ACME certificates as a voter does (#2751).
 //!
 //! The leader's address comes from gossip, and gossip is authenticated only
 //! by a key every node holds, so a hint proves nothing (#2406). A node takes
@@ -40,6 +41,22 @@ pub struct SecurityView {
     /// so a node that takes its tokens from this view must take their
     /// blocks too, or it treats a narrowed token as unrestricted (#2538).
     pub permissions: std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+    /// The ACME state, less the account (#2751): pending HTTP-01 challenges,
+    /// the settings, and the certificates with their sealed keys, which the
+    /// node unseals with the cluster wrapping key as a voter does. Only the
+    /// leader talks to the CA, so the account stays in council state.
+    /// `None` when the node said it already holds this generation of it, so
+    /// a hundred workers don't download every certificate every five
+    /// seconds (review M7).
+    pub acme: Option<crate::wrapper::acme::AcmeState>,
+}
+
+/// The query a node sends with its view request: the ACME generation it
+/// already holds.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SecurityViewQuery {
+    /// [`crate::wrapper::acme::AcmeState::generation`] of the node's copy.
+    pub acme_generation: Option<u64>,
 }
 
 /// The leader's side: read the state linearizably, so a deposed leader can't
@@ -48,6 +65,7 @@ pub struct SecurityView {
 pub async fn issue_view(
     council: &CouncilNode,
     peer: &TlsPeerCertificate,
+    query: &SecurityViewQuery,
 ) -> Result<SecurityView, RenewalError> {
     let state = council
         .security_state_confirmed(crate::council::LEADER_CONFIRMATION)
@@ -56,13 +74,18 @@ pub async fn issue_view(
     validate_peer(peer, &state)?;
     // Read after the leadership proof, so the blocks are at least as fresh
     // as the security state they go with.
-    let permissions = council
-        .read_desired(|desired| desired.permissions.clone())
+    let (permissions, acme) = council
+        .read_desired(|desired| {
+            let acme = (query.acme_generation != Some(desired.acme.generation))
+                .then(|| desired.acme.node_view());
+            (desired.permissions.clone(), acme)
+        })
         .await;
     Ok(SecurityView {
         compatibility: crate::compatibility::CURRENT,
         security: state.node_view(),
         permissions,
+        acme,
     })
 }
 
@@ -134,8 +157,13 @@ impl SecurityViewClient {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|error| format!("security view HTTP client: {error}"))?;
+        // The ACME generation this node holds, so an unchanged ACME state
+        // isn't sent again.
+        let acme_generation = council.acme_updates().borrow().generation;
         let response = http
-            .get(format!("https://{address}/v1/cluster/security-view"))
+            .get(format!(
+                "https://{address}/v1/cluster/security-view?acme_generation={acme_generation}"
+            ))
             .send()
             .await
             .map_err(|error| error.to_string())?;

@@ -142,7 +142,7 @@ bootstrap_peers = ["192.168.0.101", "192.168.0.102", "192.168.0.0/24"]
 
 ```sh
 relish token create --name ci-deploy --role deployer --namespaces shop
-relish token list      # name, role, times (UTC), last use and scope
+relish token list      # name, role, times (UTC), last use, scope and fault grant
 relish token rotate ci-deploy
 relish token revoke ci-deploy
 ```
@@ -171,7 +171,7 @@ all use one rule. An env value reads `[redacted]` when it's:
   `X-Amz-Signature=`, or one long random-looking token.
 
 Inline config file content always reads `[redacted]`. Plain config, such as
-`POOL_SIZE = "5"`, is shown, because that's what you need to diagnose an
+`WORKERS = "4"`, is shown, because that's what you need to diagnose an
 app. The rule leans towards hiding: `SESSION_TIMEOUT` is hidden too. The
 answer's `reasons` says why each field went. A secret kept as plain text
 under a bland name, in no shape the rules know, gets through: encrypt it,
@@ -294,11 +294,14 @@ caller and the end of the grace period.
 
 `relish token list` shows, for each token, its role, when it was created, when
 it expires (`never`, `(in 30d)` or `(expired)`), when it was **last used** and
-its **scope** (`all`, or `apps=… namespaces=…`). New columns are added on the
+its **scope** (`all`, or `apps=… namespaces=…`). The `FAULTS` column says
+`granted by <name>` for an agent token made with `--faults`, naming the person
+who made it, and `-` for every other token. New columns are added on the
 right, so a script that cuts the older ones out keeps working;
 `relish -o json token list` gives the same fields (`scope`, `expires_at`, `last_used` in Unix seconds, `null` for
-never) plus a `principal` id that matches the `principal` of that token's audit
-events.
+never; `fault_grant` with its `sponsor` and `sponsor_principal`, `null` without
+the grant) plus a `principal` id that matches the `principal` of that token's
+audit events.
 
 Last use is kept in memory on each node, not in the cluster's replicated state,
 so it's cheap. The node you ask collects every node's answer and shows the
@@ -354,7 +357,7 @@ block reaches it within one security refresh (five seconds):
 | `deploy` | apply, delete and roll back the listed apps, cancel their deploys, create, restore and delete their volume snapshots, and push images to their repositories, with `relish build` or any registry client (see `images-and-volumes`) |
 | `scale` | stop the listed apps |
 | `exec` | `relish exec` (one-shot, or a session with `-i` and `-t`) and `relish port-forward` into the listed apps |
-| `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below) |
+| `host-exec` | jobs and process workloads that run host commands, apps with a host-path `source` on a volume or `config_file` (each node also needs an allowlist entry, and mounts the resolved path it checked; see `images-and-volumes`), and apps with `[runtime]` knobs (each node also lists each knob; see "Runtime knobs" below); changing what such an app runs (its env, a rollback, approving or undoing a proposal) needs it too |
 | `fault` | `relish fault` inject and clear on the listed apps; node faults and clearing every fault need it with `apps = ["*"]` and no `namespaces` |
 | `logs` | the listed apps' logs: `relish logs`, follow, WebSocket stream, entries |
 | `metrics` | the listed apps' metrics and charts, and their rows in `relish top` |
@@ -476,6 +479,25 @@ It can't apply, stop, delete or roll back anything itself. That's the
 boundary the cluster enforces: an agent using your admin token is you, as far
 as the cluster can tell.
 
+One exception, which you grant by name: `--faults` lets a deployer agent
+token scoped to `--namespaces` inject and clear workload faults there, for
+a game day, and nothing else:
+
+```sh
+relish token create --name holmes-chaos --agent --role deployer \
+  --namespaces shop-staging --faults --ttl 2h
+```
+
+You're its **sponsor**: the token records who made it, and every `fault.*`
+audit record from it carries `author_kind = "agent"` and `sponsor`, your
+token's name (and `sponsor_principal`, its credential id). The faults are
+held to rails no flag overrides: workload faults only, no safety-rail
+overrides, the node's `inject_agent_workload_faults` operation, a lease on
+the app or namespace, and at most 15 minutes, never past the token's
+expiry. Revoking the token clears every fault it injected, on every node
+(`fault.cleared-on-revoke`). `relish token list` shows the grant and its
+sponsor in its `FAULTS` column. `chaos` has the whole list.
+
 A proposal is a question for a person. The cluster writes everything you read
 about it from its own state, not the agent's words: a plain-language summary,
 the field diff, the blast radius (apps, nodes, instances replaced, started
@@ -583,7 +605,7 @@ it, or the author again when a policy approves it) and `source`, which is
 
 | Variable | Fields |
 |----------|--------|
-| `proposal` | `kind` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`, `cancel_deploy`, `clear_fault`, `undo`), `namespace`, `apps` (names), `nodes`, `instances` (replaced, started and stopped), `replicas_from` and `replicas_to` (a scale's, else 0), `reversibility` (`exact`, `lossy`, `none`), `fields` (the changed field paths) and `images` (in the new specs) |
+| `proposal` | `kind` (`apply`, `scale`, `rollback`, `stop`, `delete`, `restart`, `cancel_deploy`, `set_env`, `clear_fault`, `undo`), `namespace`, `apps` (names), `nodes`, `instances` (replaced, started and stopped), `replicas_from` and `replicas_to` (a scale's, else 0), `reversibility` (`exact`, `lossy`, `none`), `fields` (the changed field paths), `images` (in the new specs) and `host_access` (true when it changes what an app on the host runs) |
 | `author` | `name`, `kind` (`agent` or `human`) and `role` |
 
 The agent's reason isn't a variable: a guardrail that read it could be
@@ -610,8 +632,11 @@ with no person, as soon as it's made, or within a second for one already
 waiting. The cluster never lets a policy approve a change it can't undo
 exactly (a delete of an app with managed volumes, a cleared fault), one a
 `warn` policy flagged, one whose blast radius it couldn't fully see, or one
-that starts instances the scheduler forecasts it can't place; those wait
-for a person, and the `proposal.created` record says why. A `restart` is the
+that starts instances the scheduler forecasts it can't place, or one that
+changes what an app on the host runs (`proposal.host_access`: an `exec` or
+`script` app, a host path or a runtime knob at another version, which needs
+`host-exec`); those wait for a person, and the `proposal.created` record
+says why. A `restart` is the
 one exception to the first rule: it changes nothing but the restart stamp,
 so a policy may approve it. Only an admin writes
 policies, so only an admin grants approval. A new cluster has none: every
@@ -702,7 +727,8 @@ The cluster checks a policy when you apply it, and refuses one that:
 - has a name that isn't a lowercase DNS label;
 - has an empty `deny` or `match`, or one over 1024 bytes, or a `message` over
   512 bytes;
-- isn't valid CEL;
+- isn't valid CEL, which includes a chain of more than 96 operators such as
+  `1 + 1 + 1 + …`;
 - nests brackets and `? :` conditionals more than 32 deep;
 - nests `all`, `exists`, `exists_one`, `map` or `filter` more than two deep
   (`app.args.all(a, app.args.exists_one(b, a == b))` is as deep as it goes),
@@ -1110,7 +1136,7 @@ What's recorded:
 | The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
 | Trust | `token.created`, `token.revoked`, `token.rotated`, `token.expired_swept`, `join_token.created`, `join_token.revoked`, `secret.rotated`, `secret.rotation_finalised`, `secret.namespace_key_created`, `ca.rotation_prepared`, `ca.rotation_begun`, `ca.rotation_finalised`, `identity.signed` |
-| Chaos | `fault.injected`, `fault.cleared`, `fault.cleared-by-service`, `fault.cleared-all-workload`, `fault.expired` |
+| Chaos | `fault.injected`, `fault.cleared`, `fault.cleared-by-service`, `fault.cleared-all-workload`, `fault.cleared-in-scope`, `fault.expired` |
 
 The cluster's own actions (a fault expiring, an expired token being swept)
 are recorded as `system`.
@@ -1267,7 +1293,9 @@ public key, while the old one keeps decrypting. Re-encrypt your values with the
 new key, re-apply, then run `relish secret rotate --finalize`. It refuses, and
 names the offenders, while any stored secret still needs the old key. Plain
 `secret pubkey` follows the rotation; the offline form reads the file from
-`init`, which still holds the original key.
+`init`, which still holds the original key. Either step works through any
+node: a node that isn't the council leader passes it on to the leader, which
+checks your token again and makes the change.
 
 Finalising retires every old key. Nothing else is sealed to them: the root CA
 backup is sealed to you, not to a cluster key (see "The root CA backup").
@@ -1548,8 +1576,9 @@ relish ca rotate --role node --finalize
 ```
 
 For the Node CA that's refused until every node has acknowledged the new
-trust set and holds a certificate from the new CA, and the refusal names the
-nodes still waiting. Decommission a node that's gone for good, or it holds the
+trust set and has shown the leader its certificate from the new CA, and the
+refusal names the nodes still waiting. A node does both on its own within
+seconds of renewing. Decommission a node that's gone for good, or it holds the
 rotation up. For the Workload and Ingress CAs, finalise waits until every
 certificate the old CA could have signed has expired: an hour for workloads,
 90 days for ingress. One rotation per CA at a time: finalise before starting

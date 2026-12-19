@@ -1,0 +1,13 @@
+# A soak feature for the feature layer's tests (test_soak_feature_layer.py),
+# never applied to a cluster. Real features live in
+# scripts/release/sustained/features/.
+[policy.soak-fixture-policy]
+match = "app.name == 'soak-fixture'"
+
+[app.soak-fixture]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "sleep 3600"]
+replicas = 3
+
+[app.soak-fixture.env]
+SOAK_GENERATION = "0"

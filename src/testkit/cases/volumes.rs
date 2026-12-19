@@ -179,7 +179,7 @@ mod tests {
         ]);
         let running = serde_json::json!([{
             "id": format!("{NAMESPACE}__{app}-0"), "app_name": app, "namespace": NAMESPACE,
-            "state": "running", "restart_count": 0, "host_port": null, "pid": 42
+            "state": "ready", "restart_count": 0, "host_port": null, "pid": 42
         }]);
         axum::Router::new()
             .route(
@@ -277,6 +277,8 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         }
     }
 

@@ -261,6 +261,7 @@ mod tests {
             rollout_failed: None,
             owner: None,
             stopped: false,
+            cpu_autoscale: None,
         }
     }
 

@@ -1,7 +1,7 @@
 //! `relish agent`: commands for LLM agents, with one output contract.
 //!
 //! Every command here prints one JSON document on stdout, the
-//! `relish.agent/v1` [`Envelope`], within a byte budget, and exits with a
+//! `relish.agent/v2` [`Envelope`], within a byte budget, and exits with a
 //! code that says only whether it answered. None of them is interactive: no
 //! prompt and no TUI, and only `report --evidence -` reads stdin, which it
 //! refuses when stdin is a terminal. `-o` is accepted and ignored, because
@@ -20,6 +20,7 @@ pub mod budget;
 pub mod context;
 pub mod diagnose;
 pub mod envelope;
+pub mod fault;
 pub mod fit;
 pub mod guide;
 pub mod lease;
@@ -49,7 +50,7 @@ pub use envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, Exit
 #[derive(Debug, Clone, clap::Args)]
 pub struct AgentOptions {
     /// Largest answer to print, in bytes (at least 1024; by default 24576,
-    /// 81920 for `guide` and 40960 for `schema`). A bigger answer is
+    /// 40960 for `schema`). A bigger answer is
     /// trimmed, marked `truncated`, and says how to get the rest.
     // No clap default: the default depends on the command, so `None` means
     // "not given" and [`AgentOptions::max_bytes`] picks the command's.
@@ -72,7 +73,8 @@ pub fn agent_command() -> clap::Command {
 /// The `relish agent` commands.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum AgentCommand {
-    /// How to use relish as an agent: the manual chapter, as Markdown sections.
+    /// How to use relish as an agent: the guide's core, with an index of the
+    /// sections to fetch.
     Guide(guide::GuideArgs),
     /// This binary's version, commit, target and cluster formats.
     Version,
@@ -105,6 +107,8 @@ pub enum AgentCommand {
     Explain(why::ExplainArgs),
     /// What changed in a window: events, audit and deploys, newest first
     Timeline(timeline::TimelineArgs),
+    /// Smoker faults: list them; inject and clear them with a --faults agent token.
+    Fault(fault::FaultOptions),
     /// Whether the cluster can take the latest release: `ready`,
     /// `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`.
     UpgradeCheck(upgrade_check::UpgradeCheckArgs),
@@ -186,6 +190,7 @@ impl AgentCommand {
             | AgentCommand::Diagnose(_)
             | AgentCommand::Explain(_)
             | AgentCommand::Timeline(_)
+            | AgentCommand::Fault(_)
             | AgentCommand::UpgradeCheck(_)
             | AgentCommand::Verify(_)
             | AgentCommand::Report(_)
@@ -221,6 +226,7 @@ impl AgentCommand {
             AgentCommand::Diagnose(_) => CommandName::Diagnose,
             AgentCommand::Explain(_) => CommandName::Explain,
             AgentCommand::Timeline(_) => CommandName::Timeline,
+            AgentCommand::Fault(options) => options.command.name(),
             AgentCommand::UpgradeCheck(_) => CommandName::UpgradeCheck,
             AgentCommand::Verify(_) => CommandName::Verify,
             AgentCommand::Report(_) => CommandName::Report,
@@ -280,6 +286,7 @@ pub async fn run(options: &AgentOptions, rerun: &str) -> Rendered {
         AgentCommand::Diagnose(args) => diagnose::run_diagnose(args, max_bytes, rerun).await,
         AgentCommand::Explain(args) => why::run(args, max_bytes, rerun).await,
         AgentCommand::Timeline(args) => timeline::run(args, max_bytes, rerun).await,
+        AgentCommand::Fault(options) => fault::run(options, max_bytes, rerun).await,
         AgentCommand::UpgradeCheck(args) => upgrade_check::run(args, max_bytes, rerun).await,
         AgentCommand::Verify(args) => verify::run(args, max_bytes, rerun).await,
         AgentCommand::Report(args) => report::run(args, max_bytes, rerun).await,
@@ -305,8 +312,10 @@ pub struct VersionData {
     /// The Cargo package version.
     pub version: String,
     /// The git commit the binary was built from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// The Rust target triple the binary was built for.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// The wire and durable-state formats this binary speaks. Nodes with
     /// different numbers can't join the same cluster.
@@ -386,6 +395,9 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::Diagnose => Some(schema_of::<diagnose::DiagnoseData>()),
         CommandName::Explain => Some(schema_of::<diagnose::ExplainData>()),
         CommandName::Timeline => Some(schema_of::<timeline::TimelineData>()),
+        CommandName::FaultList => Some(schema_of::<fault::FaultListData>()),
+        CommandName::FaultInject => Some(schema_of::<fault::FaultInjectData>()),
+        CommandName::FaultClear => Some(schema_of::<fault::FaultClearData>()),
         CommandName::UpgradeCheck => Some(schema_of::<upgrade_check::UpgradeCheckData>()),
         CommandName::Verify => Some(schema_of::<verify::VerifyData>()),
         CommandName::Report => Some(schema_of::<report::ReportData>()),
@@ -410,6 +422,7 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::SetupRemove => Some(schema_of::<
             crate::relish::quickstart::server_removal::RemoveData,
         >()),
+        CommandName::SetupSsh => Some(schema_of::<crate::relish::quickstart::report::SetupData>()),
         // Only their failure is an envelope; status answers with the plain
         // status, and the others with their human lines.
         CommandName::LocalStatus
@@ -457,8 +470,8 @@ pub fn invoked(args: &[String]) -> bool {
 }
 
 /// The command `args` named after `agent`, or [`CommandName::Agent`] when
-/// they named none it knows. `source`, `manual` and `patch` take the word
-/// after them too, as in `source grep`.
+/// they named none it knows. `source`, `manual`, `patch` and `fault` take
+/// the word after them too, as in `source grep`.
 pub fn command_named(args: &[String]) -> CommandName {
     let mut words = args
         .iter()
@@ -466,7 +479,7 @@ pub fn command_named(args: &[String]) -> CommandName {
         .skip(1)
         .filter(|arg| !arg.starts_with('-'));
     let name = match words.next().map(String::as_str) {
-        Some(family @ ("source" | "manual" | "patch")) => match words.next() {
+        Some(family @ ("source" | "manual" | "patch" | "fault")) => match words.next() {
             Some(word) => format!("{family}-{word}"),
             None => return CommandName::Agent,
         },
@@ -516,14 +529,67 @@ pub fn usage_failure(args: &[String], message: &str, lead: Option<&str>) -> Rend
 /// it: `--max-bytes` dropped, because the hint sets its own, and `--token`
 /// dropped, because a secret has no place in the output.
 pub fn rerun_command(args: &[String]) -> String {
+    // Clap knows which of propose's flags take no value; only a `set-env`
+    // line needs to ask.
+    let booleans = if proposes_set_env(args) {
+        agent_command()
+            .find_subcommand("propose")
+            .map(boolean_flags)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    rerun_with(args, &booleans)
+}
+
+/// Whether `args` is a `propose set-env` line, whose `KEY=VALUE` words
+/// carry env values that may be secrets.
+fn proposes_set_env(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "propose")
+        && args
+            .iter()
+            .any(|arg| arg == "set-env" || arg == "--kind=set-env")
+}
+
+/// The `--long` names of `command`'s flags that take no value (`SetTrue`,
+/// `SetFalse`, `Count`, `--help`): the word after one isn't its value.
+fn boolean_flags(command: &clap::Command) -> Vec<String> {
+    command
+        .get_arguments()
+        .filter(|arg| !arg.get_action().takes_values())
+        .filter_map(|arg| arg.get_long())
+        .map(|long| format!("--{long}"))
+        .collect()
+}
+
+/// [`rerun_command`], with `booleans` the `--flags` that take no value.
+fn rerun_with(args: &[String], booleans: &[String]) -> String {
+    // `propose set-env`'s KEY=VALUE words carry env values, which may be
+    // secrets: the rerun keeps each key and drops its value.
+    let set_env = proposes_set_env(args);
     let mut words = vec!["relish".to_string()];
     let mut iter = args.iter();
+    // Whether the word before was a `--flag` whose value is this word.
+    let mut flag_value = false;
     while let Some(arg) = iter.next() {
         if arg == "--max-bytes" || arg == "--token" {
             iter.next();
             continue;
         }
         if arg.starts_with("--max-bytes=") || arg.starts_with("--token=") {
+            continue;
+        }
+        let value = flag_value;
+        flag_value = arg.starts_with("--")
+            && arg.len() > 2
+            && !arg.contains('=')
+            && !booleans.iter().any(|flag| flag == arg);
+        if set_env
+            && !value
+            && !arg.starts_with('-')
+            && let Some((key, _)) = arg.split_once('=')
+        {
+            words.push(shell_quote(&format!("{key}=…")));
             continue;
         }
         words.push(shell_quote(arg));
@@ -601,18 +667,17 @@ mod tests {
     }
 
     #[test]
-    fn guide_defaults_to_80_kib_schema_to_40_and_every_other_command_to_24() {
+    fn schema_defaults_to_40_kib_and_every_other_command_to_24() {
         use clap::ValueEnum;
         for &command in CommandName::value_variants() {
             let expected = match command {
-                CommandName::Guide => 80 * 1024,
                 CommandName::Schema => 40 * 1024,
                 _ => 24 * 1024,
             };
             assert_eq!(default_max_bytes(command), expected, "{command:?}");
         }
         assert_eq!(default_max_bytes(CommandName::Agent), 24 * 1024);
-        assert_eq!(parse("agent guide").unwrap().max_bytes(), 80 * 1024);
+        assert_eq!(parse("agent guide").unwrap().max_bytes(), 24 * 1024);
         assert_eq!(parse("agent schema status").unwrap().max_bytes(), 40 * 1024);
         for line in [
             "agent version",
@@ -649,7 +714,7 @@ mod tests {
         let rendered = run(&parse("agent version").unwrap(), "relish agent version").await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["schema"], "relish.agent/v1");
+        assert_eq!(value["schema"], "relish.agent/v2");
         assert_eq!(value["command"], "version");
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
@@ -674,6 +739,9 @@ mod tests {
         // The whole schema passed 128 KiB when 0.2.8's timeline, verify,
         // leases and proposals met on the train, and 192 KiB when #2837's
         // `spec` met the train's `exec` and the fault findings (#2843).
+        // `relish.agent/v2` (#2829) took it from 198,769 bytes to 186,635,
+        // back under 192 KiB. `fault list` (#2846) took it to 198,710
+        // bytes, so the bounded call is 200 KiB.
         let rendered = run(
             &parse("agent schema --max-bytes 204800").unwrap(),
             "relish agent schema",
@@ -707,6 +775,9 @@ mod tests {
                 "diagnose",
                 "explain",
                 "timeline",
+                "fault list",
+                "fault inject",
+                "fault clear",
                 "upgrade-check",
                 "verify",
                 "report",
@@ -729,6 +800,7 @@ mod tests {
                 "apply",
                 "exec",
                 "setup remove",
+                "setup ssh",
             ]
         );
         let envelope = &value["data"]["envelope"];
@@ -991,6 +1063,67 @@ mod tests {
         let rerun = rerun_command(&line);
         assert_eq!(rerun, r"relish agent version 'it'\''s here'");
         assert!(!rerun.contains("secret"));
+    }
+
+    /// A `propose set-env` line carries env values, which may be secrets:
+    /// the rerun keeps each key and drops its value, from the shell and
+    /// from MCP's `--` form alike. A flag's value that holds `=` is kept.
+    #[test]
+    fn rerun_keeps_set_env_keys_and_drops_their_values() {
+        for line in [
+            "agent propose set-env web DB_PASSWORD=hunter2 POOL_SIZE=12 --reason a=b",
+            "agent propose --kind=set-env --reason=a=b -- web DB_PASSWORD=hunter2 POOL_SIZE=12",
+        ] {
+            let rerun = rerun_command(&args(line));
+            assert!(!rerun.contains("hunter2"), "{rerun}");
+            assert!(!rerun.contains("=12"), "{rerun}");
+            assert!(rerun.contains("DB_PASSWORD=…"), "{rerun}");
+            assert!(rerun.contains("a=b"), "{rerun}");
+        }
+        // Other commands keep their words.
+        assert_eq!(
+            rerun_command(&args("agent logs web --grep a=b")),
+            "relish agent logs web --grep a=b"
+        );
+    }
+
+    /// Which of propose's flags take no value comes from clap, so a boolean
+    /// flag added later can't swallow the `KEY=VALUE` word after it and
+    /// leave a secret in the rerun line.
+    #[test]
+    fn rerun_reads_proposes_boolean_flags_from_clap() {
+        let propose = agent_command().find_subcommand("propose").cloned().unwrap();
+        let booleans = boolean_flags(&propose);
+        assert!(booleans.contains(&"--dry-run".to_string()), "{booleans:?}");
+        for flag in &booleans {
+            let line = format!("agent propose set-env web {flag} DB_PASSWORD=hunter2 --reason r");
+            let rerun = rerun_command(&args(&line));
+            assert!(!rerun.contains("hunter2"), "{flag}: {rerun}");
+            assert!(rerun.contains("DB_PASSWORD=…"), "{flag}: {rerun}");
+        }
+
+        // A boolean flag propose doesn't have yet is read the same way, and
+        // a flag that takes a value still keeps it.
+        let extended = propose
+            .arg(
+                clap::Arg::new("force")
+                    .long("force")
+                    .action(clap::ArgAction::SetTrue),
+            )
+            .arg(
+                clap::Arg::new("verbose")
+                    .long("verbose")
+                    .action(clap::ArgAction::Count),
+            );
+        let booleans = boolean_flags(&extended);
+        for flag in ["--force", "--verbose"] {
+            assert!(booleans.contains(&flag.to_string()), "{booleans:?}");
+            let line = format!("agent propose set-env web {flag} DB_PASSWORD=hunter2 --reason r");
+            let rerun = rerun_with(&args(&line), &booleans);
+            assert!(!rerun.contains("hunter2"), "{flag}: {rerun}");
+        }
+        assert!(!booleans.contains(&"--reason".to_string()), "{booleans:?}");
+        assert!(!booleans.contains(&"--unset".to_string()), "{booleans:?}");
     }
 
     #[test]

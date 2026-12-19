@@ -26,10 +26,14 @@ use super::{
     },
     security::Bootstrap,
     server::{Facts, PACKAGES, PREFLIGHT},
-    ssh::{Ssh, SshTarget, Tunnel},
+    ssh::{
+        HostKey, HostKeyProblem, HostKeyRefused, RunAs, Ssh, SshTarget, Tunnel, host_key_problem,
+    },
     state::{ClusterSpec, NodePhase, Operation},
 };
 use crate::relish::{
+    CommandOutcome, RelishError,
+    agent::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode},
     client::BunClient,
     local_context::LocalContext,
     output::{self, OutputFormat},
@@ -62,16 +66,26 @@ pub struct Options {
     pub release_mirror: Option<String>,
     /// What every node is sized for: `lite` for 1 GiB machines (#2561).
     pub profile: crate::config::node::NodeProfile,
+    /// `--accept-new-host-keys`: record a machine's unknown SSH host key
+    /// on first contact; a changed one is still refused (#2557, gap 1).
+    pub accept_new_host_keys: bool,
     /// Lines for people, or the [`SetupReport`] as JSON or YAML with the
     /// progress on standard error.
     pub output: OutputFormat,
 }
 
 /// The shell that installs what a node needs from the distribution.
+///
+/// A new cloud machine may still be running cloud-init, which installs
+/// packages of its own, and two `apt-get`s fight over its lock. So it waits
+/// for cloud-init first, whatever cloud-init's verdict: exit 2 is "done,
+/// with warnings", often from the provider's own config (#2557).
 fn package_script() -> String {
     format!(
-        "set -eu\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\n\
-         apt-get install -y -qq {}\n",
+        "set -eu\nexport DEBIAN_FRONTEND=noninteractive\n\
+         if command -v cloud-init >/dev/null 2>&1; then \
+         cloud-init status --wait >/dev/null 2>&1 || true; fi\n\
+         apt-get update -qq\napt-get install -y -qq {}\n",
         PACKAGES.join(" ")
     )
 }
@@ -105,40 +119,64 @@ fn server_files(
         .collect()
 }
 
-/// What every machine reported, or everything wrong with them.
-fn judge(
-    reports: &[(SshTarget, Result<Facts>, bool)],
-    profile: crate::config::node::NodeProfile,
-) -> Result<()> {
+/// One machine's pre-flight: its destination, what it reported (with
+/// whatever else was read alongside), and whether this operation already
+/// changed it.
+type MachineCheck<T> = (SshTarget, Result<(Facts, T)>, bool);
+
+/// What every machine reported, or everything wrong with them. A changed
+/// host key stays findable with [`host_key_problem`] whatever else is
+/// wrong, so the answer gets its own error code; an unknown one does only
+/// when unknown keys are every problem, since its hint, "run it again with
+/// the flag", fixes nothing else (#2938).
+fn judge<T>(reports: &[MachineCheck<T>], profile: crate::config::node::NodeProfile) -> Result<()> {
     let mut problems = Vec::new();
-    for (target, facts, resuming) in reports {
-        match facts {
-            Ok(facts) => problems.extend(
+    let mut host_keys = Vec::new();
+    for (target, checked, resuming) in reports {
+        match checked {
+            Ok((facts, _)) => problems.extend(
                 facts
                     .problems(*resuming, profile)
                     .into_iter()
                     .map(|problem| format!("{target} {problem}")),
             ),
-            Err(error) => problems.push(format!("{error:#}")),
+            Err(error) => {
+                host_keys.push(host_key_problem(error));
+                problems.push(format!("{error:#}"));
+            }
         }
     }
     if problems.is_empty() {
         return Ok(());
     }
-    bail!(
+    let message = format!(
         "nothing was changed on any machine. Fix these and run the same command again:\n  {}",
         problems.join("\n  ")
-    )
+    );
+    let only_unknown_keys = host_keys.len() == problems.len()
+        && host_keys
+            .iter()
+            .all(|problem| *problem == Some(HostKeyProblem::Unknown));
+    let problem = if host_keys.contains(&Some(HostKeyProblem::Changed)) {
+        Some(HostKeyProblem::Changed)
+    } else if only_unknown_keys {
+        Some(HostKeyProblem::Unknown)
+    } else {
+        None
+    };
+    Err(match problem {
+        Some(problem) => HostKeyRefused { problem, message }.into(),
+        None => anyhow::anyhow!(message),
+    })
 }
 
-/// Say what's needed when `ssh` couldn't get in, which is usually first contact.
-fn connection_hint(error: anyhow::Error) -> anyhow::Error {
-    let text = format!("{error:#}");
-    if text.contains("Host key verification failed") {
-        return error.context(
-            "ssh doesn't know this machine yet; connect to it once by hand to accept its host key",
-        );
+/// Say what's needed when `ssh` couldn't get in to `target`, which is
+/// usually first contact.
+fn connection_hint(target: &SshTarget, error: anyhow::Error) -> anyhow::Error {
+    if let Some(problem) = host_key_problem(&error) {
+        return error.context(super::ssh::host_key_hint(problem, target));
     }
+    let text = format!("{error:#}");
     if text.contains("Permission denied") {
         return error.context("ssh couldn't log in without a password; load a key into your agent");
     }
@@ -333,6 +371,24 @@ async fn enrol(
     result
 }
 
+/// What [`prepare`] found: each machine's facts and host key, in `--ssh`
+/// order, and the binaries for each architecture among them.
+struct Prepared {
+    facts: Vec<Facts>,
+    host_keys: Vec<HostKey>,
+    binaries: Vec<(String, PathBuf, PathBuf)>,
+}
+
+/// Run pre-flight on `target`, and read its host key before and after that
+/// first contact, which records it with `--accept-new-host-keys`.
+async fn check_machine(ssh: &Ssh, target: &SshTarget) -> Result<(Facts, HostKey)> {
+    let (report, host_key) = ssh
+        .first_contact(target, PREFLIGHT, &[], RunAs::User)
+        .await
+        .map_err(|error| connection_hint(target, error))?;
+    Ok((Facts::parse(&report), host_key))
+}
+
 /// Check every machine, then fetch binaries for each architecture among them.
 async fn prepare(
     root: &Path,
@@ -342,16 +398,12 @@ async fn prepare(
     development: Option<&Path>,
     downloader: &Downloader,
     progress: &Progress,
-) -> Result<(Vec<Facts>, Vec<(String, PathBuf, PathBuf)>)> {
+) -> Result<Prepared> {
     let spec = operation.state.spec.clone();
     let step = progress.step(Stage::Host, "check machines");
-    let checks = futures_util::future::join_all(spec.ssh.iter().map(|target| async move {
-        ssh.user_script(target, PREFLIGHT, &[])
-            .await
-            .map(|report| Facts::parse(&report))
-            .map_err(connection_hint)
-    }))
-    .await;
+    let checks =
+        futures_util::future::join_all(spec.ssh.iter().map(|target| check_machine(ssh, target)))
+            .await;
     let reports: Vec<_> = spec
         .ssh
         .iter()
@@ -360,10 +412,20 @@ async fn prepare(
         .map(|((target, facts), node)| (target.clone(), facts, node.phase != NodePhase::Planned))
         .collect();
     step.record(judge(&reports, spec.profile))?;
-    let facts: Vec<Facts> = reports
+    let (facts, host_keys): (Vec<Facts>, Vec<HostKey>) = reports
         .into_iter()
-        .map(|(_, facts, _)| facts)
-        .collect::<Result<_>>()?;
+        .map(|(_, checked, _)| checked)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    for (target, key) in spec.ssh.iter().zip(&host_keys) {
+        if key.newly_accepted {
+            progress.note(format!(
+                "{target}: accepted its new SSH host key {}",
+                key.fingerprints.join(", ")
+            ));
+        }
+    }
     for (index, facts) in facts.iter().enumerate() {
         let address = match advertise.get(index) {
             Some(address) => *address,
@@ -415,13 +477,19 @@ async fn prepare(
         let (bun, relish) = step.record(fetched)?;
         binaries.push((arch.clone(), bun, relish));
     }
-    Ok((facts, binaries))
+    Ok(Prepared {
+        facts,
+        host_keys,
+        binaries,
+    })
 }
 
 /// Configure every machine, then prove the cluster runs a container.
 ///
-/// Returns what to tell the operator when this machine can't reach the API
-/// directly, which the rest of `relish` needs once setup's tunnels close.
+/// Returns the warnings for the report: what to tell the operator when this
+/// machine can't reach the API directly, which the rest of `relish` needs
+/// once setup's tunnels close, and Pickle still copying the demo's image
+/// when setup stopped waiting for it.
 async fn build(
     root: &Path,
     ssh: &Ssh,
@@ -430,7 +498,7 @@ async fn build(
     facts: &[Facts],
     binaries: &[(String, PathBuf, PathBuf)],
     progress: &Progress,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let setup = Setup::new(ssh, progress, operation, bootstrap, facts, binaries).await?;
     let spec = setup.spec.clone();
     let names: Vec<_> = operation
@@ -441,6 +509,7 @@ async fn build(
         .collect();
     let first = spec.ssh.first().context("no machines")?;
     let client = bootstrap.client(&setup.tunnel_endpoint(0))?;
+    let mut warnings = Vec::new();
     {
         // Peers enrol through the first node, so it must be ready first.
         let checkpoints = tokio::sync::Mutex::new(&mut *operation);
@@ -462,6 +531,10 @@ async fn build(
         }
         .await;
         demo_step.record(result)?;
+        let pickle_step = progress.step(Stage::Verify, "Pickle copies the demo's image");
+        let copied = wait_for_pickle(&client, spec.nodes, PICKLE_DEADLINE).await;
+        pickle_step.record(Ok::<_, anyhow::Error>(()))?;
+        warnings.extend(copied);
     }
     let context = machines_context(
         &operation.state.id,
@@ -473,14 +546,74 @@ async fn build(
     save_context(context, root.join("context.json")).await?;
     let direct = bootstrap.client(&endpoint)?;
     let reachable = tokio::time::timeout(Duration::from_secs(5), direct.node_version()).await;
-    if matches!(reachable, Ok(Ok(_))) {
-        return Ok(None);
+    if !matches!(reachable, Ok(Ok(_))) {
+        // First: until it's dealt with, nothing else in the report works.
+        warnings.insert(
+            0,
+            format!(
+                "the cluster is up, but relish on this machine can't reach its API at \
+                 {endpoint}, and every relish command needs it.\n{}",
+                unreachable_api_advice(first, spec.api_port, &bootstrap.directory, setup.operator)
+            ),
+        );
     }
-    Ok(Some(format!(
-        "the cluster is up, but relish on this machine can't reach its API at {endpoint}, \
-         and every relish command needs it.\n{}",
-        unreachable_api_advice(first, spec.api_port, &bootstrap.directory, setup.operator)
-    )))
+    Ok(warnings)
+}
+
+/// How long setup waits for Pickle to hold every layer of the demo's image
+/// on as many nodes as it should. The 0.3.6 session saw it settle within
+/// two minutes (#2557, gap 6).
+const PICKLE_DEADLINE: Duration = Duration::from_secs(180);
+
+/// Wait until every node's Pickle is ready, reachable and holds each layer
+/// it knows as often as it should, so `relish wtf` straight after setup
+/// doesn't report a registry that is only still copying (#2557, gap 6).
+///
+/// One node has nothing to copy to. A cluster that's still copying at
+/// `deadline` isn't broken, so that's a warning for the report, not a
+/// failed setup.
+async fn wait_for_pickle(client: &BunClient, nodes: usize, deadline: Duration) -> Option<String> {
+    if nodes < 2 {
+        return None;
+    }
+    let settled = tokio::time::timeout(deadline, async {
+        loop {
+            if let Ok(Ok(report)) =
+                tokio::time::timeout(Duration::from_secs(10), client.cluster_capabilities()).await
+                && pickle_settled(&report)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+    settled.err().map(|_| {
+        format!(
+            "Pickle was still copying the demo's image between nodes after {} s, so `relish wtf` \
+             may say \"Pickle is degraded\" until it finishes, usually within minutes",
+            deadline.as_secs()
+        )
+    })
+}
+
+/// Whether every node's Pickle is ready, reachable, and missing no copy it
+/// could make. A node whose registry is off has nothing to copy.
+fn pickle_settled(report: &crate::bun::capabilities::ClusterCapabilityReport) -> bool {
+    use crate::bun::capabilities::CollectedNodeCapability;
+    !report.nodes.is_empty()
+        && report.nodes.iter().all(|node| match node {
+            CollectedNodeCapability::Evidence { report, .. } if !report.registry => true,
+            CollectedNodeCapability::Evidence { report, .. } => {
+                report.placement.as_ref().is_some_and(|placement| {
+                    let registry = &placement.registry;
+                    registry.ready
+                        && registry.peer_reachable
+                        && (!registry.redundancy_possible || registry.under_replicated_layers == 0)
+                })
+            }
+            CollectedNodeCapability::Unknown { .. } => false,
+        })
 }
 
 /// The relish context for the cluster on `machines`: the first machine's
@@ -593,6 +726,14 @@ fn saved_operator(config: &Path) -> Option<Ipv4Addr> {
     cidr.strip_suffix("/32")?.parse().ok()
 }
 
+/// What [`provision_cluster`] tells the report.
+struct Provisioned {
+    /// Anything to deal with first.
+    warnings: Vec<String>,
+    /// Each machine's SSH host key, in `--ssh` order.
+    host_keys: Vec<HostKey>,
+}
+
 /// Check every machine, then configure them and prove the cluster works:
 /// everything `relish setup --ssh` does to machines, through `ssh`.
 async fn provision_cluster(
@@ -603,8 +744,12 @@ async fn provision_cluster(
     options: &Options,
     downloader: &Downloader,
     progress: &Progress,
-) -> Result<Option<String>> {
-    let (facts, binaries) = prepare(
+) -> Result<Provisioned> {
+    let Prepared {
+        facts,
+        host_keys,
+        binaries,
+    } = prepare(
         root,
         ssh,
         operation,
@@ -614,28 +759,173 @@ async fn provision_cluster(
         progress,
     )
     .await?;
-    build(root, ssh, operation, bootstrap, &facts, &binaries, progress).await
+    let mut warnings = build(root, ssh, operation, bootstrap, &facts, &binaries, progress).await?;
+    warnings.extend(Facts::no_builder_warning(&facts));
+    Ok(Provisioned {
+        warnings,
+        host_keys,
+    })
 }
 
-/// Build or resume a cluster on the machines in `options`.
-pub async fn run(options: Options) -> Result<()> {
-    if options.release_mirror.is_some() && options.development_binaries.is_some() {
+/// `relish setup --ssh` as the command line gives it, before parsing.
+pub struct Request {
+    /// The machines, comma separated, as `--ssh` names them.
+    pub machines: String,
+    /// `--advertise` lists, each comma separated.
+    pub advertise: Vec<String>,
+    /// Stable cluster name.
+    pub name: String,
+    /// First loopback port setup tunnels each machine's API through.
+    pub api_port: u16,
+    /// Loopback port setup tunnels the first machine's ingress through.
+    pub ingress_port: u16,
+    /// Directory of explicitly supplied Linux binaries.
+    pub development_binaries: Option<PathBuf>,
+    /// HTTPS directory of unchanged signed release candidate assets.
+    pub release_mirror: Option<String>,
+    /// What every node is sized for.
+    pub profile: crate::config::node::NodeProfile,
+    /// `--accept-new-host-keys`.
+    pub accept_new_host_keys: bool,
+    /// Lines for people, or the agent envelope.
+    pub output: OutputFormat,
+}
+
+/// Why setup stopped, with the envelope's code.
+struct Stopped {
+    code: ErrorCode,
+    error: anyhow::Error,
+}
+
+impl Stopped {
+    fn usage(error: anyhow::Error) -> Self {
+        Self {
+            code: ErrorCode::Usage,
+            error,
+        }
+    }
+}
+
+/// The options `request` describes, or why they're wrong.
+fn options_from(request: Request) -> Result<Options> {
+    let targets = super::ssh::parse_targets(&request.machines)?;
+    let advertise = request
+        .advertise
+        .iter()
+        .flat_map(|list| list.split(','))
+        .map(str::parse)
+        .collect::<Result<Vec<Ipv4Addr>, _>>()?;
+    if request.release_mirror.is_some() && request.development_binaries.is_some() {
         bail!("a release mirror cannot be combined with development binaries");
     }
-    if !options.advertise.is_empty() && options.advertise.len() != options.targets.len() {
+    if !advertise.is_empty() && advertise.len() != targets.len() {
         bail!("--advertise needs one address for each machine, in the same order");
     }
-    let version = env!("CARGO_PKG_VERSION").parse::<BinaryVersion>()?;
+    Ok(Options {
+        name: request.name,
+        targets,
+        advertise,
+        api_port: request.api_port,
+        ingress_port: request.ingress_port,
+        development_binaries: request.development_binaries,
+        release_mirror: request.release_mirror,
+        profile: request.profile,
+        accept_new_host_keys: request.accept_new_host_keys,
+        output: request.output,
+    })
+}
+
+/// Run `relish setup --ssh` as `relish` does: the report's lines, or with
+/// `-o json` or `yaml` the `relish.agent` envelope on stdout, for a failure
+/// too, with the envelope's exit code (#2557, gap 3). Progress goes to
+/// stderr then.
+pub async fn run_command(request: Request) -> Result<CommandOutcome, RelishError> {
+    let output = request.output;
+    let result = match options_from(request) {
+        Ok(options) => run(options).await,
+        Err(error) => Err(Stopped::usage(error)),
+    };
+    if output == OutputFormat::Human {
+        let report =
+            result.map_err(|stopped| RelishError::InitFailed(format!("{:#}", stopped.error)))?;
+        output::print_output(&report, output)?;
+        return Ok(CommandOutcome::Clean);
+    }
+    let (envelope, code) = match result {
+        Ok(report) => (
+            serde_json::to_value(report.into_envelope()).map_err(RelishError::SerialiseJson)?,
+            0,
+        ),
+        Err(stopped) => {
+            let mut error = AgentError::new(stopped.code, format!("{:#}", stopped.error));
+            match stopped.code {
+                ErrorCode::SetupStopped => {
+                    error = error.with_hint(
+                        "fix what the message names, then run the same command again: it resumes",
+                    );
+                }
+                ErrorCode::HostKeyUnknown => {
+                    error = error.with_hint(HOST_KEY_UNKNOWN_HINT);
+                }
+                ErrorCode::HostKeyChanged => {
+                    error = error.with_hint(HOST_KEY_CHANGED_HINT);
+                }
+                _ => {}
+            }
+            let envelope =
+                Envelope::<()>::failed(CommandName::SetupSsh, BuildInfo::current(), error);
+            let code = envelope.exit_status().code();
+            (
+                serde_json::to_value(envelope).map_err(RelishError::SerialiseJson)?,
+                code,
+            )
+        }
+    };
+    super::server_removal::print_envelope(&envelope, output)?;
+    Ok(CommandOutcome::Exited(code))
+}
+
+/// The envelope's hint when setup or its removal met a machine whose host
+/// key this computer has never seen.
+pub(super) const HOST_KEY_UNKNOWN_HINT: &str = "ask your human to compare each machine's SSH host key fingerprint with its console or the \
+     provider's panel; with their yes, run the same command with --accept-new-host-keys";
+
+/// The envelope's hint when a machine's host key changed.
+pub(super) const HOST_KEY_CHANGED_HINT: &str = "a recorded host key changed, and no flag accepts that: tell your human, who checks the \
+     machine before anyone removes the old key";
+
+/// The envelope's code for a refused host key.
+pub(super) fn host_key_code(problem: HostKeyProblem) -> ErrorCode {
+    match problem {
+        HostKeyProblem::Unknown => ErrorCode::HostKeyUnknown,
+        HostKeyProblem::Changed => ErrorCode::HostKeyChanged,
+    }
+}
+
+/// Build or resume a cluster on the machines in `options`, and say what it
+/// built.
+async fn run(options: Options) -> Result<SetupReport, Stopped> {
+    let version = env!("CARGO_PKG_VERSION")
+        .parse::<BinaryVersion>()
+        .map_err(|error| Stopped::usage(error.into()))?;
     check_release_source(
         &version,
         options.development_binaries.is_some(),
         options.release_mirror.is_some(),
-    )?;
-    let mut downloader = Downloader::new(DOWNLOAD_STALL)?;
+    )
+    .map_err(Stopped::usage)?;
+    let stopped = |error: anyhow::Error| Stopped {
+        code: ErrorCode::SetupStopped,
+        error,
+    };
+    let mut downloader = Downloader::new(DOWNLOAD_STALL).map_err(stopped)?;
     if let Some(mirror) = &options.release_mirror {
-        downloader = downloader.with_release_mirror(&version, mirror)?;
+        downloader = downloader
+            .with_release_mirror(&version, mirror)
+            .map_err(Stopped::usage)?;
     }
-    let root = crate::relish::local_context::root_directory()?;
+    let root =
+        crate::relish::local_context::root_directory().map_err(|error| stopped(error.into()))?;
     let spec = ClusterSpec {
         name: options.name.clone(),
         nodes: options.targets.len(),
@@ -646,8 +936,9 @@ pub async fn run(options: Options) -> Result<()> {
         ssh: options.targets.clone(),
         profile: options.profile,
     };
-    let (mut operation, bootstrap, _setup_lock) = open_operation(&root, spec).await?;
-    let ssh = Ssh::new(COMMAND_DEADLINE);
+    let (mut operation, bootstrap, _setup_lock) =
+        open_operation(&root, spec).await.map_err(stopped)?;
+    let ssh = Ssh::new(COMMAND_DEADLINE).accepting_new_host_keys(options.accept_new_host_keys);
     let progress = Progress::for_output(options.output);
     let result = provision_cluster(
         &root,
@@ -661,41 +952,43 @@ pub async fn run(options: Options) -> Result<()> {
     .await;
     let timings = progress.finish().await;
     output::progress(options.output, timings.summary());
-    match result {
-        Ok(unreachable) => {
-            let context = root.join("context.json");
-            let relish = crate::relish::install::invocation();
-            // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
-            let warning = crate::relish::overrides::warning_after_saving(
-                &context,
-                &crate::relish::overrides::Environment::from_process(),
-            );
-            if let Some(warning) = &warning {
-                eprintln!("warning: {warning}");
-            }
-            let report = SetupReport::servers(ServerFacts {
-                operation: &operation,
-                timings: &timings,
-                api: saved_endpoint(&context).await,
-                context,
-                back_up: bootstrap.directory.clone(),
-                unreachable,
-                relish: &relish,
-                root_backup: bootstrap.root_backup.clone(),
-            })
-            .with_override_warning(warning, options.output);
-            output::print_output(&report, options.output)?;
-            Ok(())
+    let provisioned = result.map_err(|error| {
+        let code = host_key_problem(&error).map_or(ErrorCode::SetupStopped, host_key_code);
+        Stopped {
+            code,
+            error: error.context(format!(
+                "setup stopped; checkpoints are in {}. Run the same setup command to resume",
+                operation.directory.display()
+            )),
         }
-        Err(error) => Err(error.context(format!(
-            "setup stopped; checkpoints are in {}. Run the same setup command to resume",
-            operation.directory.display()
-        ))),
+    })?;
+    let context = root.join("context.json");
+    let relish = crate::relish::install::invocation();
+    // BLOCKING-OK: relish CLI: a one-shot read of the context setup just saved
+    let warning = crate::relish::overrides::warning_after_saving(
+        &context,
+        &crate::relish::overrides::Environment::from_process(),
+    );
+    if let Some(warning) = &warning {
+        eprintln!("warning: {warning}");
     }
+    Ok(SetupReport::servers(ServerFacts {
+        operation: &operation,
+        timings: &timings,
+        api: saved_endpoint(&context).await,
+        context,
+        back_up: bootstrap.directory.clone(),
+        warnings: provisioned.warnings,
+        host_keys: provisioned.host_keys,
+        relish: &relish,
+        root_backup: bootstrap.root_backup.clone(),
+    })
+    .with_override_warning(warning, options.output))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::ssh::test_support::{HOST_KEY_CHECKS, HOST_KEYS, OTHER_TYPE, REINSTALLED};
     use super::*;
 
     fn version() -> BinaryVersion {
@@ -766,7 +1059,7 @@ mod tests {
         let target = |text: &str| -> SshTarget { text.parse().unwrap() };
         let error = judge(
             &[
-                (target("u@a"), Ok(Facts::parse("sudo=yes")), false),
+                (target("u@a"), Ok((Facts::parse("sudo=yes"), ())), false),
                 (
                     target("u@b"),
                     Err(anyhow::anyhow!("u@b: no route to host")),
@@ -783,12 +1076,147 @@ mod tests {
         assert!(error.contains("u@b: no route to host"), "{error}");
     }
 
+    /// `host_key_unknown`'s hint says "run it again with the flag", which
+    /// can't fix low memory on another machine. Only when host keys are the
+    /// whole problem is that the answer; a changed key, which needs a
+    /// person whatever else is wrong, still outranks everything. Every
+    /// problem is listed either way (#2938).
+    #[test]
+    fn an_unknown_host_key_is_the_answer_only_when_it_is_the_only_problem() {
+        let target = |text: &str| -> SshTarget { text.parse().unwrap() };
+        let refused = |host: &str, problem| -> Result<(Facts, ())> {
+            Err(HostKeyRefused {
+                problem,
+                message: format!("u@{host}: Host key verification failed."),
+            }
+            .into())
+        };
+        let healthy = "os=ubuntu\nkernel=6.8.0-45-generic\narch=aarch64\ncpus=4\n\
+                       memory_kib=8000000\ndisk_kib=40000000\ncgroup2=yes\nsystemd=yes\n\
+                       sudo=yes\naddresses=10.0.0.1\n";
+        let judged = |b: Result<(Facts, ())>, c: Result<(Facts, ())>| {
+            judge(
+                &[
+                    (target("u@a"), Ok((Facts::parse(healthy), ())), false),
+                    (target("u@b"), b, false),
+                    (target("u@c"), c, false),
+                ],
+                crate::config::node::NodeProfile::Standard,
+            )
+            .unwrap_err()
+        };
+        let low_memory = || Ok((Facts::parse(&healthy.replace("8000000", "100000")), ()));
+
+        let error = judged(refused("b", HostKeyProblem::Unknown), low_memory());
+        let message = format!("{error:#}");
+        assert_eq!(host_key_problem(&error), None, "{message}");
+        assert!(
+            message.contains("u@b: Host key verification failed"),
+            "{message}"
+        );
+        assert!(message.contains("u@c has"), "{message}");
+
+        let error = judged(
+            refused("b", HostKeyProblem::Unknown),
+            refused("c", HostKeyProblem::Unknown),
+        );
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Unknown));
+
+        let error = judged(refused("b", HostKeyProblem::Changed), low_memory());
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Changed));
+        let error = judged(
+            refused("b", HostKeyProblem::Changed),
+            refused("c", HostKeyProblem::Unknown),
+        );
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Changed));
+    }
+
     #[test]
     fn a_host_key_or_login_failure_says_what_to_do() {
-        let hint = |text: &str| format!("{:#}", connection_hint(anyhow::anyhow!(text.to_owned())));
-        assert!(hint("Host key verification failed.").contains("accept its host key"));
-        assert!(hint("Permission denied (publickey).").contains("load a key"));
-        assert_eq!(hint("no route to host"), "no route to host");
+        let target: SshTarget = "u@a".parse().unwrap();
+        let hint = |error: anyhow::Error| format!("{:#}", connection_hint(&target, error));
+        let unknown = hint(
+            HostKeyRefused {
+                problem: HostKeyProblem::Unknown,
+                message: "u@a: Host key verification failed.".to_string(),
+            }
+            .into(),
+        );
+        assert!(unknown.contains("--accept-new-host-keys"), "{unknown}");
+        assert!(!unknown.contains("by hand"), "{unknown}");
+        let text = |text: &str| hint(anyhow::anyhow!(text.to_owned()));
+        assert!(text("Permission denied (publickey).").contains("load a key"));
+        assert_eq!(text("no route to host"), "no route to host");
+    }
+
+    /// A node's capability report with Pickle in the state `registry`.
+    async fn node_with(
+        name: &str,
+        registry: crate::pickle::capability::RegistryCapabilityEvidence,
+    ) -> crate::bun::capabilities::CollectedNodeCapability {
+        let tracker = crate::bun::readiness::ReadinessTracker::new();
+        tracker.set_registry(registry).await;
+        crate::bun::capabilities::CollectedNodeCapability::Evidence {
+            node_id: name.to_string(),
+            address: format!("{name}:9117"),
+            report: Box::new(crate::bun::capabilities::ClusterCapabilities {
+                registry: true,
+                placement: Some(tracker.capability_snapshot().await),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn report(
+        nodes: Vec<crate::bun::capabilities::CollectedNodeCapability>,
+    ) -> crate::bun::capabilities::ClusterCapabilityReport {
+        crate::bun::capabilities::ClusterCapabilityReport {
+            schema_version: 3,
+            collected_by: "node-1".to_string(),
+            observed_at_unix_ms: 1,
+            deadline_at_unix_ms: 2,
+            nodes,
+        }
+    }
+
+    /// Setup waits until every node's Pickle has copied what it should, so
+    /// `relish wtf` right after setup doesn't call it degraded (#2557,
+    /// gap 6).
+    #[tokio::test]
+    async fn pickle_has_settled_only_when_every_node_holds_enough_copies() {
+        let settled = crate::pickle::capability::RegistryCapabilityEvidence {
+            ready: true,
+            peer_reachable: true,
+            redundancy_target: 2,
+            known_nodes: 3,
+            redundancy_possible: true,
+            under_replicated_layers: 0,
+            ..Default::default()
+        };
+        let copying = crate::pickle::capability::RegistryCapabilityEvidence {
+            under_replicated_layers: 5,
+            ..settled.clone()
+        };
+        let all = report(vec![
+            node_with("node-1", settled.clone()).await,
+            node_with("node-2", settled.clone()).await,
+        ]);
+        assert!(pickle_settled(&all));
+        let one_copying = report(vec![
+            node_with("node-1", settled.clone()).await,
+            node_with("node-2", copying).await,
+        ]);
+        assert!(!pickle_settled(&one_copying));
+        let unknown = report(vec![
+            node_with("node-1", settled).await,
+            crate::bun::capabilities::CollectedNodeCapability::Unknown {
+                node_id: "node-2".to_string(),
+                address: "node-2:9117".to_string(),
+                reason: "deadline expired".to_string(),
+            },
+        ]);
+        assert!(!pickle_settled(&unknown));
+        assert!(!pickle_settled(&report(Vec::new())));
     }
 
     #[test]
@@ -810,14 +1238,34 @@ mod tests {
     /// already holds an identity, so enrolment needs no API. Any step fails
     /// while `fail/<host>-<step>` exists.
     ///
+    /// It plays OpenSSH's host-key checks too, with
+    /// [`HOST_KEY_CHECKS`]: each machine offers the key in
+    /// `offered/<host>`, `known_hosts` is this computer's record, `-G`
+    /// points at it, and `StrictHostKeyChecking=accept-new` records an
+    /// unknown key but never replaces a changed one.
+    ///
     /// It can't stand in for Bun, so a tunnel to a node's API always closes:
     /// that's where these tests stop. Readiness, the council and the demo
     /// need a real cluster (`scripts/release/qualify-ssh-setup.sh`).
     const FAKE_SSH: &str = r#"tunnel=no
-while [ "$1" != -- ]; do [ "$1" = -N ] && tunnel=yes; shift; done
+config=no
+accept=no
+while [ "$1" != -- ]; do
+  case "$1" in
+    -N) tunnel=yes;;
+    -G) config=yes;;
+    StrictHostKeyChecking=accept-new) accept=yes;;
+  esac
+  shift
+done
 shift
 host=${1#*@}
 remote=$2
+if [ "$config" = yes ]; then
+  ssh_config "$host"
+  exit 0
+fi
+check_host_key "$host" "$accept" || exit 255
 machine="$FAKE/machines/$host"
 mkdir -p "$machine"
 case "$remote" in "sudo -n "*) as=root;; *) as=user;; esac
@@ -857,11 +1305,18 @@ exit 0
         fn new() -> Self {
             let fake = tempfile::tempdir().unwrap();
             let script = fake.path().join("ssh");
-            let preamble = format!("FAKE='{}'\n", fake.path().display());
-            std::fs::write(&script, format!("{preamble}{FAKE_SSH}")).unwrap();
-            for directory in ["facts", "fail", "bin"] {
+            let preamble = format!("FAKE='{0}'\nkeys='{0}'\n", fake.path().display());
+            std::fs::write(&script, format!("{preamble}{HOST_KEY_CHECKS}{FAKE_SSH}")).unwrap();
+            for directory in ["facts", "fail", "bin", "offered"] {
                 std::fs::create_dir(fake.path().join(directory)).unwrap();
             }
+            // Every machine is known here, as after a first `ssh` by hand.
+            let mut known_hosts = String::new();
+            for (host, (key, _)) in HOSTS.iter().zip(HOST_KEYS) {
+                std::fs::write(fake.path().join("offered").join(host), key).unwrap();
+                known_hosts.push_str(&format!("{host} {key}\n"));
+            }
+            std::fs::write(fake.path().join("known_hosts"), known_hosts).unwrap();
             for (index, host) in HOSTS.iter().enumerate() {
                 let facts = format!(
                     "os=ubuntu\nkernel=6.8.0-45-generic\narch=aarch64\ncpus=4\n\
@@ -909,6 +1364,7 @@ exit 0
                 development_binaries: Some(self.fake.path().join("bin")),
                 release_mirror: None,
                 profile: crate::config::node::NodeProfile::Standard,
+                accept_new_host_keys: false,
                 output: OutputFormat::Human,
             }
         }
@@ -928,7 +1384,7 @@ exit 0
         }
 
         /// What `run` does after parsing its options, up to the first tunnel.
-        async fn set_up(&self) -> Result<Option<String>> {
+        async fn set_up(&self) -> Result<Vec<String>> {
             let options = self.options();
             let (mut operation, bootstrap, _lock) =
                 open_operation(self.home.path(), self.spec()).await?;
@@ -945,7 +1401,31 @@ exit 0
             )
             .await;
             progress.finish().await;
-            result
+            result.map(|provisioned| provisioned.warnings)
+        }
+
+        /// This computer forgets `host`'s key, as if it had never met it.
+        fn forget_host_key(&self, host: &str) {
+            let path = self.fake.path().join("known_hosts");
+            let kept: String = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{host} ")))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            std::fs::write(path, kept).unwrap();
+        }
+
+        /// `host` offers another key, as a reinstalled machine (or someone
+        /// in the middle) does.
+        fn change_host_key(&self, host: &str) {
+            self.offer(host, REINSTALLED);
+        }
+
+        /// `host` offers the key `HOST_KEYS[index]`.
+        fn offer(&self, host: &str, index: usize) {
+            let path = self.fake.path().join("offered").join(host);
+            std::fs::write(path, HOST_KEYS[index].0).unwrap();
         }
 
         fn fail(&self, host: &str, step: &str) {
@@ -1007,7 +1487,9 @@ exit 0
         let progress = super::super::progress::tests_support::silent();
         let downloader = Downloader::new(DOWNLOAD_STALL).unwrap();
         let options = machines.options();
-        let (facts, binaries) = prepare(
+        let Prepared {
+            facts, binaries, ..
+        } = prepare(
             machines.home.path(),
             &machines.ssh,
             &mut operation,
@@ -1116,6 +1598,134 @@ exit 0
             ["a user preflight", "b user preflight", "c user preflight"]
         );
         assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// A machine this computer has never met stops setup before anything
+    /// changes, with its own code and a hint that names the flag, not
+    /// "connect to it once by hand" (#2557, gap 1).
+    #[tokio::test]
+    async fn an_unknown_host_key_stops_setup_and_names_the_flag() {
+        let machines = Machines::new();
+        machines.forget_host_key("b");
+        let error = machines.set_up().await.unwrap_err();
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Unknown));
+        let message = format!("{error:#}");
+        assert!(message.contains("nothing was changed"), "{message}");
+        assert!(message.contains("--accept-new-host-keys"), "{message}");
+        assert!(
+            message.contains("Host key verification failed"),
+            "{message}"
+        );
+        let calls = machines.take_calls();
+        assert!(calls.iter().all(|call| call.ends_with("user preflight")));
+        assert!(
+            !calls.iter().any(|call| call.starts_with("b ")),
+            "{calls:?}"
+        );
+        assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// With the flag, the first contact records a new machine's key, and
+    /// setup says which keys it accepted, with their fingerprints, and
+    /// which it already knew.
+    #[tokio::test]
+    async fn with_the_flag_a_new_host_key_is_recorded_and_reported() {
+        let mut machines = Machines::new();
+        machines.forget_host_key("b");
+        machines.ssh = machines.ssh.clone().accepting_new_host_keys(true);
+        let (mut operation, _bootstrap, _lock) =
+            open_operation(machines.home.path(), machines.spec())
+                .await
+                .unwrap();
+        let progress = super::super::progress::tests_support::silent();
+        let downloader = Downloader::new(DOWNLOAD_STALL).unwrap();
+        let prepared = prepare(
+            machines.home.path(),
+            &machines.ssh,
+            &mut operation,
+            &[],
+            machines.options().development_binaries.as_deref(),
+            &downloader,
+            &progress,
+        )
+        .await
+        .unwrap();
+        progress.finish().await;
+        let keys: Vec<(Vec<String>, bool)> = prepared
+            .host_keys
+            .into_iter()
+            .map(|key| (key.fingerprints, key.newly_accepted))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (vec![HOST_KEYS[0].1.to_string()], false),
+                (vec![HOST_KEYS[1].1.to_string()], true),
+                (vec![HOST_KEYS[2].1.to_string()], false),
+            ]
+        );
+        let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
+        assert!(known.contains(&format!("b {}", HOST_KEYS[1].0)), "{known}");
+    }
+
+    /// A key that changed since this computer recorded it is refused even
+    /// with the flag, and the recorded key stays.
+    #[tokio::test]
+    async fn a_changed_host_key_is_refused_even_with_the_flag() {
+        let mut machines = Machines::new();
+        machines.change_host_key("a");
+        machines.ssh = machines.ssh.clone().accepting_new_host_keys(true);
+        let error = machines.set_up().await.unwrap_err();
+        assert_eq!(host_key_problem(&error), Some(HostKeyProblem::Changed));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("never replaces a recorded key"),
+            "{message}"
+        );
+        assert!(message.contains("ssh-keygen -R a"), "{message}");
+        let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
+        assert!(known.contains(&format!("a {}", HOST_KEYS[0].0)), "{known}");
+        assert!(!known.contains(HOST_KEYS[REINSTALLED].0), "{known}");
+        assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+    }
+
+    /// A machine this computer knows, offering a key of a type nothing is
+    /// recorded for, is a changed key, with the flag or without: someone in
+    /// the middle may offer only a type the operator never recorded. The
+    /// flag never applies to a machine with recorded keys, so it isn't
+    /// recorded, and the hint doesn't offer the flag as the way out (#2938).
+    #[tokio::test]
+    async fn a_known_machine_offering_a_key_of_another_type_is_refused_as_changed() {
+        for accept in [true, false] {
+            let mut machines = Machines::new();
+            machines.offer("a", OTHER_TYPE);
+            machines.ssh = machines.ssh.clone().accepting_new_host_keys(accept);
+            let error = machines.set_up().await.unwrap_err();
+            let message = format!("{error:#}");
+            assert_eq!(
+                host_key_problem(&error),
+                Some(HostKeyProblem::Changed),
+                "accept={accept}: {message}"
+            );
+            assert!(
+                message.contains("never replaces a recorded key"),
+                "{message}"
+            );
+            assert!(message.contains(HOST_KEYS[0].1), "{message}");
+            let known = std::fs::read_to_string(machines.fake.path().join("known_hosts")).unwrap();
+            assert!(!known.contains(HOST_KEYS[OTHER_TYPE].0), "{known}");
+            assert_eq!(machines.phases(), [NodePhase::Planned; 3]);
+        }
+    }
+
+    /// The package step waits for cloud-init first, so a new cloud machine's
+    /// own `apt-get` and setup's don't fight over the lock (#2557).
+    #[test]
+    fn the_package_step_waits_for_cloud_init_before_apt() {
+        let script = package_script();
+        let wait = script.find("cloud-init status --wait").unwrap();
+        assert!(wait < script.find("apt-get update").unwrap(), "{script}");
+        assert!(script.contains("command -v cloud-init"), "{script}");
     }
 
     #[tokio::test]

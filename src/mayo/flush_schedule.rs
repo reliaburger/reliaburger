@@ -20,10 +20,13 @@ pub const METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Buffered metric rows that bring a flush forward.
 ///
-/// At about 200 bytes a row this is about 10 MB of memory, and a busy
-/// node reaches it long before the buffer's cap (1,000,000 rows) sheds
-/// anything. An idle node buffers about 6,000 rows in ten minutes.
-pub const METRICS_FLUSH_ROWS: usize = 50_000;
+/// At about 200 bytes a row this is about 2 MB of memory, and a busy node
+/// reaches it long before the buffer's cap (1,000,000 rows) sheds anything.
+/// An idle node buffers about 6,000 rows in ten minutes, so it still
+/// flushes on the interval. It was 50,000 in 0.3.5, which cost a 3-node
+/// cluster about 50 MiB of Bun memory for no write saving an idle node
+/// sees (#2663).
+pub const METRICS_FLUSH_ROWS: usize = 10_000;
 
 /// How often Bun flushes the rollup buffer to Parquet. Ten minutes, for the
 /// same reasons as [`METRICS_FLUSH_INTERVAL`].
@@ -31,7 +34,8 @@ pub const ROLLUP_FLUSH_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Buffered rollup rows that bring a flush forward: well under the rollup
 /// buffer's 1,000,000-row cap, so a large cluster flushes before shedding.
-pub const ROLLUP_FLUSH_ROWS: usize = 50_000;
+/// 10,000, like [`METRICS_FLUSH_ROWS`] (#2663).
+pub const ROLLUP_FLUSH_ROWS: usize = 10_000;
 
 /// Decides when a buffer is due a flush: once `interval` has passed since
 /// the last attempt, or sooner once it holds `max_rows`.
@@ -82,6 +86,14 @@ mod tests {
 
     fn schedule(start: Instant) -> FlushSchedule {
         FlushSchedule::new(10 * MINUTE, 100, start)
+    }
+
+    /// #2663: a 50,000-row threshold cost a 3-node cluster about 50 MiB of
+    /// Bun memory in 0.3.5. Both buffers flush by 10,000 rows, every profile.
+    #[test]
+    fn both_buffers_flush_by_ten_thousand_rows() {
+        assert_eq!(METRICS_FLUSH_ROWS, 10_000);
+        assert_eq!(ROLLUP_FLUSH_ROWS, 10_000);
     }
 
     #[test]

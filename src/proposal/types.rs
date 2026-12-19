@@ -128,6 +128,8 @@ pub enum ProposalKind {
     /// leader clears the fault when the proposal is approved, and records
     /// the outcome in the same Raft entry. Can't be undone.
     ClearFault,
+    /// Set or unset keys in one app's `env`, as `relish set env` does.
+    SetEnv,
     /// Undo an applied proposal: its `after` back to its `before`.
     Undo {
         /// The proposal being undone.
@@ -147,6 +149,7 @@ impl ProposalKind {
             ProposalKind::Restart => "restart",
             ProposalKind::CancelDeploy => "cancel_deploy",
             ProposalKind::ClearFault => "clear_fault",
+            ProposalKind::SetEnv => "set_env",
             ProposalKind::Undo { .. } => "undo",
         }
     }
@@ -199,6 +202,15 @@ impl AppRevision {
             stopped,
             revision,
         }
+    }
+
+    /// The revision readers see ([`super::revision::shown_revision`]), or
+    /// empty once a compacted proposal has dropped the spec it came from.
+    pub fn shown(&self) -> String {
+        if self.spec.is_none() && self.exists() {
+            return String::new();
+        }
+        super::revision::shown_revision(self.spec.as_deref(), self.stopped)
     }
 
     /// Whether the app exists in this revision.

@@ -101,6 +101,44 @@ async fn launcher_stderr(context: &ClaimedCommandExecutor) -> io::Result<String>
     }
 }
 
+/// How long a launch waits to open its host paths. A source on an NFS or
+/// autofs server that doesn't answer fails the start instead of holding it.
+const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Stage `sources`, the approved host paths a bundle mounts, off the
+/// runtime ([`crate::grill::host_mounts`]). Rootless runc can't mount, so
+/// there each source is only checked again, and runc mounts it by name.
+/// The outer error is the launch's own (the check didn't answer); the inner
+/// one fails the start.
+async fn stage_host_paths(
+    rootless: bool,
+    bundle: PathBuf,
+    sources: Vec<PathBuf>,
+) -> io::Result<Result<crate::grill::host_mounts::StagedSources, crate::grill::host_mounts::PinError>>
+{
+    use crate::grill::host_mounts::{StagedSources, bind_descriptor, check_sources, stage_bundle};
+    if sources.is_empty() {
+        return Ok(Ok(StagedSources::default()));
+    }
+    let stage = tokio::task::spawn_blocking(move || {
+        if rootless {
+            check_sources(&sources).map(|()| StagedSources::default())
+        } else {
+            stage_bundle(&bundle, &sources, bind_descriptor)
+        }
+    });
+    tokio::time::timeout(STAGE_TIMEOUT, stage)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "opening the host paths didn't answer within 10 s; a source on NFS or \
+                 autofs may not be responding",
+            )
+        })?
+        .map_err(io::Error::other)
+}
+
 impl RuncGrill {
     /// Retain the original rootful address before a publisher exposes it.
     pub(super) async fn owned_retain_network_reference(
@@ -311,10 +349,14 @@ impl RuncGrill {
                             .await?,
                     )
                 };
-                runtime
+                let image_stop_signal = runtime
                     .prepare_with_commands(&id, &spec, index, &context)
                     .await
                     .map_err(io::Error::other)?;
+                // Before the start, so no stop can come first (#1309).
+                if let Some(signal) = image_stop_signal {
+                    context.record_image_stop_signal(signal).await?;
+                }
                 if runtime.rootless {
                     runtime.owned_prepare_rootless(&id, &context).await?;
                 }
@@ -421,7 +463,18 @@ impl RuncGrill {
                         .into(),
                     id.0.clone(),
                 ];
+                let bundle = runtime.bundle_base.join(&id.0);
+                let sources = intent.spec.host_path_sources.clone();
                 let result = async {
+                    // runc mounts by name, so each host path reaches it as a
+                    // staging point bound to what the node opened and
+                    // approved, held until runc has mounted it (#2644).
+                    let _staged = match stage_host_paths(runtime.rootless, bundle, sources).await? {
+                        Ok(staged) => staged,
+                        Err(error) => {
+                            return Ok(Some(RuncRunFailure::Failed(error.to_string())));
+                        }
+                    };
                     context
                         .start_role(
                             RuntimeRole::Launcher,
@@ -698,8 +751,9 @@ impl RuncGrill {
                     .owned_cleanup_after(&id, &context, Some(launcher))
                     .await;
             }
-            // The app's own stop signal (#1121), from its original intent.
-            let signal = context.intent().await?.spec.stop_signal().name();
+            // The app's own stop signal (#1121), else its image's (#1309),
+            // as the intent recorded them.
+            let signal = context.intent().await?.stop_signal().name();
             let output = runtime
                 .owned_runc_command(&context, &["kill", &id.0, signal])
                 .await?;
@@ -1167,6 +1221,8 @@ impl RuncGrill {
                 if crate::grill::rootfs::is_mountpoint(&bundle.join("rootfs")) {
                     return Err(io::Error::other("retired instance still mounts its rootfs"));
                 }
+                // Or into a host directory a crashed launch left staged.
+                crate::grill::host_mounts::detach_bundle(&bundle)?;
                 std::fs::remove_dir_all(&bundle)
             })
             .await
@@ -1438,20 +1494,24 @@ impl RuncGrill {
         // One failed start would leave this instance out of the log store
         // until Bun restarted, as a failed check later on would (#1493).
         let mut watch = SourceWatch::new(UNKNOWN_SOURCE_LIMIT);
-        let (stem, context) = loop {
+        let (stem, context, generation) = loop {
             let source = self
                 .owned_operation(instance, |_runtime, _id, context| async move {
                     let stem = context.role_log_stem(RuntimeRole::Launcher).await?;
-                    let retired =
-                        matches!(context.intent().await?.phase, IntentPhase::Retired { .. });
+                    let intent = context.intent().await?;
+                    let retired = matches!(intent.phase, IntentPhase::Retired { .. });
                     // Immutable retired logs need no lifecycle claim. A slow reader
                     // must not retain the lock required to prepare the next generation.
-                    Ok((stem, if retired { None } else { Some(context) }))
+                    Ok((
+                        stem,
+                        if retired { None } else { Some(context) },
+                        intent.generation,
+                    ))
                 })
                 .await;
             match source {
-                Ok((Some(stem), context)) => break (stem, context),
-                Ok((None, _)) | Err(GrillError::NotFound { .. }) => return,
+                Ok((Some(stem), context, generation)) => break (stem, context, generation),
+                Ok((None, _, _)) | Err(GrillError::NotFound { .. }) => return,
                 Err(error) => {
                     if sender.is_closed() || watch.check_failed(tokio::time::Instant::now()) {
                         crate::diag!("ketchup: not following {instance}: {error}");
@@ -1466,16 +1526,33 @@ impl RuncGrill {
             CaptureReader::resume(LogStream::Stderr, stem.with_extension("stderr"), resume).await,
         ];
         // Follow the captured generation, never a successor using its name.
+        let journal = self.intent_journal();
         follow_capture(readers, sender, UNKNOWN_SOURCE_LIMIT, || {
             let context = context.as_ref();
+            let journal = journal.as_ref();
+            let generation = &generation;
             async move {
                 let Some(context) = context else {
                     return Ok(false);
                 };
-                Ok(matches!(
-                    context.role_state(RuntimeRole::Launcher).await?,
-                    Some(CommandState::Running { .. })
-                ))
+                match context.role_state(RuntimeRole::Launcher).await {
+                    Ok(state) => Ok(matches!(state, Some(CommandState::Running { .. }))),
+                    // The claim this follower shares is consumed when the
+                    // generation retires, and never answers again. Without
+                    // this the follower read on for `UNKNOWN_SOURCE_LIMIT`,
+                    // and a single-task run waiting on it stayed pending
+                    // (#2879). A retired generation is positive evidence.
+                    Err(error) => {
+                        let Ok(journal) = journal else {
+                            return Err(error);
+                        };
+                        if journal.generation_ended(instance, generation).await? {
+                            Ok(false)
+                        } else {
+                            Err(error)
+                        }
+                    }
+                }
             }
         })
         .await;

@@ -490,17 +490,18 @@ async fn unsetting_a_key_that_isnt_set_succeeds() {
     );
 }
 
-/// A key longer than [`super::env::MAX_KEY_BYTES`], or more keys in one
-/// change than [`super::env::MAX_KEYS`], is refused.
+/// A key longer than [`crate::config::env_change::MAX_KEY_BYTES`], or more keys in one
+/// change than [`crate::config::env_change::MAX_KEYS`], is refused.
 #[tokio::test]
 async fn oversized_changes_are_refused() {
     let cluster = cluster("env-limits").await;
     cluster.apply(WEB).await;
-    let long_key = "K".repeat(super::env::MAX_KEY_BYTES + 1);
-    let too_many: serde_json::Map<String, serde_json::Value> = (0..=super::env::MAX_KEYS)
+    let long_key = "K".repeat(crate::config::env_change::MAX_KEY_BYTES + 1);
+    let too_many: serde_json::Map<String, serde_json::Value> = (0
+        ..=crate::config::env_change::MAX_KEYS)
         .map(|index| (format!("K{index}"), serde_json::json!("1")))
         .collect();
-    let long_value = "v".repeat(super::env::MAX_VALUE_BYTES + 1);
+    let long_value = "v".repeat(crate::config::env_change::MAX_VALUE_BYTES + 1);
     for body in [
         serde_json::json!({ "set": { long_key: "1" } }),
         serde_json::json!({ "set": too_many }),
@@ -566,7 +567,11 @@ async fn an_agent_token_is_refused() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.contains("relish agent propose"), "{body}");
+    // The hint is the exact command, so an agent needn't guess the kind.
+    assert!(
+        body.contains("relish agent propose set-env web KEY=VALUE --namespace shop --reason"),
+        "{body}"
+    );
     // The same token's apply is refused the same way.
     let (status, _) = post(agent.plaintext, "/v1/apply", WEB.to_string()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -719,4 +724,37 @@ async fn a_knob_or_host_path_app_needs_the_host_exec_permission() {
         );
     }
     assert!(cluster.records("app.env_changed").await.is_empty());
+}
+
+/// Two changes to different keys of one app at the same time both land
+/// (#2872). Each reads the stored spec and writes back the whole of it, so
+/// without anything ordering them the later write put back the spec the
+/// earlier one replaced, and its key was lost.
+#[tokio::test]
+async fn concurrent_changes_to_different_keys_all_land() {
+    let cluster = cluster("env-concurrent").await;
+    cluster.apply(WEB).await;
+
+    let keys = ["A", "B", "C", "D", "E", "F"];
+    let changes = keys.iter().map(|key| {
+        let body = format!(r#"{{"set":{{"{key}":"1"}}}}"#);
+        let cluster = &cluster;
+        async move {
+            cluster
+                .set_env(&cluster.deployer, "/v1/env/web/shop", &body)
+                .await
+        }
+    });
+    for (status, body) in futures_util::future::join_all(changes).await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("committed"), "{body}");
+    }
+    let env = cluster.env().await;
+    for key in keys {
+        assert!(
+            env.iter().any(|(name, value)| name == key && value == "1"),
+            "{key} was lost: {env:?}"
+        );
+    }
+    assert!(env.iter().any(|(name, _)| name == "POOL_SIZE"), "{env:?}");
 }

@@ -416,6 +416,7 @@ allowed_operations = ["inject_workload_faults"]
     .await;
     let client = demo.client();
     let fault = |fault_type| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type,
@@ -617,7 +618,7 @@ async fn frontend_restarts(client: &BunClient, instance: &str) -> u32 {
         .await
         .unwrap_or_default()
         .into_iter()
-        .find(|status| status.id == instance && status.state == "running")
+        .find(|status| status.id == instance && status.is_ready())
         .map(|status| status.restart_count)
         .unwrap_or_default()
 }

@@ -3,6 +3,8 @@
 /// Manages workload instances on a single node: deploying containers,
 /// supervising their lifecycle, running health checks, computing restart
 /// backoff, detecting GPU hardware, and serving a local HTTP API.
+pub mod acme;
+pub mod addresses;
 pub mod agent;
 pub mod api;
 pub mod audit;
@@ -66,6 +68,7 @@ pub mod top;
 mod unanswered;
 pub mod volume_maintenance;
 pub mod volume_retirement;
+pub mod withheld;
 
 pub use gpu::{GpuDetector, GpuInfo, NvidiaGpuDetector, StubGpuDetector};
 pub use health::{HealthCheckConfig, HealthChecker, HealthCounters, HealthStatus, evaluate_result};

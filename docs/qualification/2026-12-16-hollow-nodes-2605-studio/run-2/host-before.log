@@ -1,0 +1,14 @@
+before 2026-12-16T02:27:31Z
+ 2:27  up 41 days,  4:52, 4 users, load averages: 3.69 4.32 5.52
+ %CPU COMM
+ 99.2 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd
+ 11.7 /opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python
+ 11.3 /usr/libexec/spotlightknowledged.updater
+  8.6 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores
+  5.6 /usr/libexec/syspolicyd
+  5.2 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  4.5 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds
+  3.4 /System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor
+  3.3 /usr/libexec/sysmond
+  3.2 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+  2.2 /System/Library/PrivateFrameworks/XprotectFramework.framework/Versions/A/XPCServices/XprotectService.xpc/Contents/MacOS/XprotectService

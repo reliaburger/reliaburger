@@ -73,8 +73,14 @@ pub const MAX_SNAPSHOTS_PER_HOUR: usize = 10;
 /// Threads listed in one snapshot, at most.
 const MAX_THREADS: usize = 256;
 
-/// Kernel stack frames kept per thread.
+/// Kernel stack frames kept per thread from the top of the stack.
 const MAX_STACK_FRAMES: usize = 12;
+
+/// Kernel stack frames kept per thread from the bottom of the stack, after
+/// the top [`MAX_STACK_FRAMES`]. They say how the thread entered the
+/// kernel, such as `el0_ia` (a fault on an instruction fetch) or `el0_da`
+/// (one on data) on arm64 (#2726).
+const STACK_TAIL_FRAMES: usize = 3;
 
 /// One snapshot's size cap, so a process with hundreds of threads can't
 /// flood the journal.
@@ -596,7 +602,8 @@ pub fn describe_syscall(raw: &str) -> String {
 }
 
 /// The kernel stack's frames, without the `[<0>] ` address prefix the
-/// kernel hides behind, at most [`MAX_STACK_FRAMES`] of them.
+/// kernel hides behind: the top [`MAX_STACK_FRAMES`] and the bottom
+/// [`STACK_TAIL_FRAMES`], with a `... N more` line for any in between.
 pub fn parse_stack(stack: &str) -> Vec<String> {
     let frames: Vec<&str> = stack
         .lines()
@@ -607,14 +614,16 @@ pub fn parse_stack(stack: &str) -> Vec<String> {
         })
         .filter(|frame| !frame.is_empty())
         .collect();
-    let mut kept: Vec<String> = frames
+    if frames.len() <= MAX_STACK_FRAMES + STACK_TAIL_FRAMES {
+        return frames.iter().map(|frame| frame.to_string()).collect();
+    }
+    let tail_start = frames.len() - STACK_TAIL_FRAMES;
+    let mut kept: Vec<String> = frames[..MAX_STACK_FRAMES]
         .iter()
-        .take(MAX_STACK_FRAMES)
         .map(|frame| frame.to_string())
         .collect();
-    if frames.len() > MAX_STACK_FRAMES {
-        kept.push(format!("... {} more", frames.len() - MAX_STACK_FRAMES));
-    }
+    kept.push(format!("... {} more", tail_start - MAX_STACK_FRAMES));
+    kept.extend(frames[tail_start..].iter().map(|frame| frame.to_string()));
     kept
 }
 
@@ -946,9 +955,29 @@ mod tests {
             .map(|frame| format!("[<0>] frame_{frame}+0x10/0x20\n"))
             .collect();
         let parsed = parse_stack(&frames);
-        assert_eq!(parsed.len(), MAX_STACK_FRAMES + 1);
+        assert_eq!(parsed.len(), MAX_STACK_FRAMES + 1 + STACK_TAIL_FRAMES);
         assert_eq!(parsed[0], "frame_0+0x10/0x20");
-        assert_eq!(parsed[MAX_STACK_FRAMES], "... 8 more");
+        assert_eq!(parsed[MAX_STACK_FRAMES], "... 5 more");
+        // The bottom frames say how the thread entered the kernel: el0_ia
+        // is a fault on an instruction fetch, el0_da one on data (#2726).
+        assert_eq!(
+            &parsed[MAX_STACK_FRAMES + 1..],
+            [
+                "frame_17+0x10/0x20",
+                "frame_18+0x10/0x20",
+                "frame_19+0x10/0x20"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kernel_stack_just_over_the_head_is_kept_whole() {
+        let frames: String = (0..MAX_STACK_FRAMES + STACK_TAIL_FRAMES)
+            .map(|frame| format!("[<0>] frame_{frame}\n"))
+            .collect();
+        let parsed = parse_stack(&frames);
+        assert_eq!(parsed.len(), MAX_STACK_FRAMES + STACK_TAIL_FRAMES);
+        assert!(parsed.iter().all(|frame| !frame.starts_with("...")));
     }
 
     /// Lay out a fake `/proc/self/task` with one directory per thread.

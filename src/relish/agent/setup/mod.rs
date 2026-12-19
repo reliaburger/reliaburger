@@ -46,7 +46,7 @@ use super::envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, N
 use clients::{Client, Home};
 use edit::Existing;
 
-pub use clients::{MCP_COMMAND_LINE, MCP_DESCRIPTION, MCP_SERVER_NAME, Mode, mcp_command_line};
+pub use clients::{Launcher, MCP_COMMAND_LINE, MCP_DESCRIPTION, MCP_SERVER_NAME, Mode};
 
 /// The Reliaburger skill for agents that read Agent Skills, as `make
 /// agent-docs` generates it from the manual's agent chapter. Setup installs
@@ -188,10 +188,12 @@ pub struct Change {
     /// Whether setup wrote it this time.
     pub written: bool,
     /// The change as a unified diff with no context lines, so it shows only
-    /// what setup adds or takes away. `null` when nothing changes.
+    /// what setup adds or takes away. Absent when nothing changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
     /// Why setup left it alone, for `conflict` and `unreadable`, or why a
     /// write failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -376,7 +378,7 @@ pub fn setup(
         applied: options.yes,
         server: Server {
             name: MCP_SERVER_NAME.to_string(),
-            command: mode.command_line(),
+            command: mode.command_line(&home.relish),
         },
         agents,
         mcp_tokens: token.map_or_else(Vec::new, |token| plan_tokens(token, action, options.yes)),
@@ -449,7 +451,7 @@ fn plan_server(client: Client, home: &Home, mode: &Mode, action: Action, force: 
         }
     };
     let text = before.as_deref().unwrap_or("");
-    let ours = client.entry_for(mode);
+    let ours = client.entry_for(mode, &home.relish);
     let current = match edit::current(config.format, text, config.parent, MCP_SERVER_NAME) {
         Ok(current) => current,
         Err(error) => {
@@ -465,7 +467,7 @@ fn plan_server(client: Client, home: &Home, mode: &Mode, action: Action, force: 
         Some(value) if value == ours => Existing::Same,
         // Setup's own entry for the other mode (or another namespace):
         // switching to or from --propose replaces it without --force.
-        Some(value) if client.is_own(&value) => Existing::Own,
+        Some(value) if client.is_own(&value, &home.relish) => Existing::Own,
         Some(_) => Existing::Different,
     };
     let status = match (action, existing, force) {

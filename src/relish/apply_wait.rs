@@ -63,6 +63,21 @@ use crate::onion::types::ResolveResponse;
 /// long.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long `relish apply --wait` waits for `config` when `--timeout`
+/// isn't given: [`DEFAULT_TIMEOUT`], or the slowest app's rollout bound
+/// plus a minute if that's longer, so the wait never gives up while a
+/// rollout (or its rollback) is still going (review of #2958).
+pub fn default_timeout(config: &Config) -> Duration {
+    config
+        .app
+        .values()
+        .map(crate::meat::deploy_types::DeployConfig::rollout_bound)
+        .max()
+        .map_or(DEFAULT_TIMEOUT, |bound| {
+            DEFAULT_TIMEOUT.max(bound.saturating_add(Duration::from_secs(60)))
+        })
+}
+
 /// How often the cluster is asked again.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -255,7 +270,7 @@ fn assess_app(
     } else {
         on_applied_image(target, &all).unwrap_or_else(|| all.clone())
     };
-    let is_running = |row: &&&ClusterInstanceStatus| row.instance.state == "running";
+    let is_running = |row: &&&ClusterInstanceStatus| row.instance.is_ready();
     let running = u32::try_from(own.iter().filter(is_running).count()).unwrap_or(u32::MAX);
     let older = u32::try_from(all.iter().filter(is_running).count())
         .unwrap_or(u32::MAX)
@@ -534,10 +549,27 @@ const ON_THE_WAY: &[(&str, &str)] = &[
     ("preparing", "preparing"),
     ("initialising", "running init containers"),
     ("starting", "starting"),
-    ("health-wait", "waiting for the health check"),
-    ("unhealthy", "failing the health check"),
+    ("not-ready", "not ready"),
     ("failed", "failed"),
 ];
+
+/// `2m10s of 10m`: how far the furthest-along starting instance in `own`
+/// is into its startup window, from the health its node reports.
+fn startup_progress(own: &[&ClusterInstanceStatus]) -> Option<String> {
+    use crate::bun::health::{HealthPhase, compact_duration};
+    own.iter()
+        .filter_map(|row| row.instance.health.as_ref())
+        .filter(|health| health.phase == HealthPhase::Starting)
+        .filter_map(|health| Some((health.for_seconds?, health.limit_seconds?)))
+        .max()
+        .map(|(elapsed, limit)| {
+            format!(
+                "{} of {}",
+                compact_duration(elapsed),
+                compact_duration(limit)
+            )
+        })
+}
 
 #[allow(clippy::too_many_arguments)]
 fn phase(
@@ -556,7 +588,7 @@ fn phase(
     }
     let mut nodes: Vec<&str> = own
         .iter()
-        .filter(|row| row.instance.state == "running")
+        .filter(|row| row.instance.is_ready())
         .map(|row| row.node.as_str())
         .collect();
     nodes.sort_unstable();
@@ -581,6 +613,12 @@ fn phase(
         let (state, words) = ON_THE_WAY[*order];
         let words = match (state, &target.image) {
             ("preparing", Some(image)) => format!("pulling {image}"),
+            // How far into its startup window the furthest one is, so a
+            // slow database doesn't look stuck (#634).
+            ("starting", _) => match startup_progress(own) {
+                Some(progress) => format!("{words} ({progress})"),
+                None => words.to_string(),
+            },
             _ => words.to_string(),
         };
         let on: Vec<&str> = on.iter().copied().collect();
@@ -594,7 +632,7 @@ fn phase(
             .filter(|row| {
                 row.instance.app_name == target.app
                     && row.instance.namespace == target.namespace
-                    && row.instance.state == "running"
+                    && row.instance.is_ready()
                     && !own
                         .iter()
                         .any(|kept| kept.node == row.node && kept.instance.id == row.instance.id)
@@ -1105,7 +1143,7 @@ pub async fn run(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
     break_lease: bool,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<CommandOutcome, RelishError> {
     let client = BunClient::default_local().breaking_leases(break_lease);
     run_with_client(source, output, timeout, POLL_INTERVAL, &client).await
@@ -1119,7 +1157,7 @@ pub async fn run(
 pub async fn run_with_client(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
-    timeout: Duration,
+    timeout: Option<Duration>,
     poll: Duration,
     client: &BunClient,
 ) -> Result<CommandOutcome, RelishError> {
@@ -1144,11 +1182,12 @@ pub async fn run_with_client(
 pub async fn apply_and_wait(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
-    timeout: Duration,
+    timeout: Option<Duration>,
     poll: Duration,
     client: &BunClient,
 ) -> Result<ApplyWaitData, RelishError> {
     let config = super::commands::load_manifest(source).await?;
+    let timeout = timeout.unwrap_or_else(|| default_timeout(&config));
     client.health().await?;
     let result = client.apply(&config).await?;
     let targets = targets(&config);
@@ -1221,6 +1260,7 @@ mod tests {
             stopped: false,
             rollout_failed: None,
             owner: None,
+            cpu_autoscale: None,
         };
         Evidence {
             desired,
@@ -1282,6 +1322,8 @@ mod tests {
                 image: None,
                 data_on_node: false,
                 sidecars: Vec::new(),
+                health: None,
+                runtime_state: None,
             },
         }
     }
@@ -1294,14 +1336,34 @@ mod tests {
         }
     }
 
+    /// Review of #2958: `apply --wait` with no `--timeout` waits at least
+    /// as long as the slowest app's rollout may take, so it never reports
+    /// "not ready in time" while the rollout is still going, or rolling
+    /// back.
+    #[test]
+    fn the_default_wait_outlives_the_slowest_rollout() {
+        let quick = Config::parse("[app.web]\nimage = \"web:1\"").unwrap();
+        assert_eq!(default_timeout(&quick), DEFAULT_TIMEOUT);
+        let slow = Config::parse(
+            "[app.db]\nimage = \"postgres:17\"\nport = 5432\nreplicas = 2\n[app.db.health]\n\
+             protocol = \"tcp\"\nstartup_timeout = 600",
+        )
+        .unwrap();
+        assert!(
+            default_timeout(&slow) > Duration::from_secs(2 * 600),
+            "{:?}",
+            default_timeout(&slow)
+        );
+    }
+
     #[test]
     fn an_app_is_ready_when_every_replica_runs_its_rolled_out_spec() {
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 2, Some(true))],
             &instances(vec![
-                instance("node-1", "web", "web-0", "running"),
-                instance("node-2", "web", "web-1", "running"),
+                instance("node-1", "web", "web-0", "ready"),
+                instance("node-2", "web", "web-1", "ready"),
             ]),
         );
         assert!(seen[0].ready, "{seen:?}");
@@ -1316,16 +1378,40 @@ mod tests {
             &[target("web")],
             &[evidence("web", 3, Some(false))],
             &instances(vec![
-                instance("node-1", "web", "web-0", "running"),
+                instance("node-1", "web", "web-0", "ready"),
                 instance("node-2", "web", "web-1", "preparing"),
-                instance("node-3", "web", "web-2", "health-wait"),
+                instance("node-3", "web", "web-2", "starting"),
             ]),
         );
         assert!(!seen[0].ready);
         assert_eq!(
             seen[0].phase,
             "1/3 running; 1 pulling nginx:1.27 on node-2; \
-             1 waiting for the health check on node-3"
+             1 starting on node-3"
+        );
+    }
+
+    /// #634: a slow starter says how far into its startup window it is,
+    /// so a database replaying its log doesn't look stuck.
+    #[test]
+    fn a_starting_replica_says_how_far_into_its_startup_window_it_is() {
+        let mut starting = instance("node-3", "web", "web-0", "starting");
+        starting.instance.health = Some(crate::bun::health::InstanceHealth {
+            phase: crate::bun::health::HealthPhase::Starting,
+            for_seconds: Some(130),
+            limit_seconds: Some(600),
+            probe: "tcp port 5432".to_string(),
+            last_failure: Some("refused".to_string()),
+            withdrawals_last_hour: 0,
+        });
+        let seen = assessed(
+            &[target("web")],
+            &[evidence("web", 1, Some(false))],
+            &instances(vec![starting]),
+        );
+        assert_eq!(
+            seen[0].phase,
+            "0/1 running; 1 starting (2m10s of 10m) on node-3"
         );
     }
 
@@ -1336,7 +1422,7 @@ mod tests {
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 1, Some(false))],
-            &instances(vec![instance("node-1", "web", "web-0", "running")]),
+            &instances(vec![instance("node-1", "web", "web-0", "ready")]),
         );
         assert!(!seen[0].ready);
         assert_eq!(seen[0].phase, "1/1 running; finishing the rollout");
@@ -1344,7 +1430,7 @@ mod tests {
 
     /// One running instance of `app` from `image`.
     fn running_image(node: &str, app: &str, id: &str, image: &str) -> ClusterInstanceStatus {
-        let mut row = instance(node, app, id, "running");
+        let mut row = instance(node, app, id, "ready");
         row.instance.image = Some(image.to_string());
         row
     }
@@ -1410,7 +1496,7 @@ mod tests {
         };
         let observation = look(
             vec![evidence("web", 1, None)],
-            vec![instance("node-1", "web", "web-0", "running")],
+            vec![instance("node-1", "web", "web-0", "ready")],
         );
         assert!(assess(std::slice::from_ref(&process), &observation)[0].ready);
         let notice = rollouts_notice(&[process], &observation).unwrap();
@@ -1437,7 +1523,7 @@ mod tests {
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 1, None)],
-            &instances(vec![instance("local", "web", "web-0", "running")]),
+            &instances(vec![instance("local", "web", "web-0", "ready")]),
         );
         assert!(seen[0].ready);
     }
@@ -1487,8 +1573,8 @@ mod tests {
         let mut placed = evidence("agent", 3, Some(true));
         placed.desired.scheduled_replicas = 2;
         let rows = instances(vec![
-            instance("node-1", "agent", "agent-0", "running"),
-            instance("node-2", "agent", "agent-1", "running"),
+            instance("node-1", "agent", "agent-0", "ready"),
+            instance("node-2", "agent", "agent-1", "ready"),
         ]);
         let seen = assessed(&[daemon], &[placed.clone()], &rows);
         assert!(seen[0].ready, "{seen:?}");
@@ -1506,8 +1592,8 @@ mod tests {
         let mut held = evidence("api", 4, Some(true));
         held.desired.scheduled_replicas = 2;
         let rows = instances(vec![
-            instance("node-1", "api", "api-0", "running"),
-            instance("node-2", "api", "api-1", "running"),
+            instance("node-1", "api", "api-0", "ready"),
+            instance("node-2", "api", "api-1", "ready"),
         ]);
         assert!(assessed(&[scaled.clone()], &[held.clone()], &rows)[0].ready);
         // Not while some of its replicas found no node.
@@ -1558,7 +1644,7 @@ mod tests {
 
     /// A service `web` replica on `node` with host port `port`, running.
     fn replica(node: &str, id: &str, port: u16) -> ClusterInstanceStatus {
-        let mut row = instance(node, "web", id, "running");
+        let mut row = instance(node, "web", id, "ready");
         row.instance.host_port = Some(port);
         row
     }
@@ -1882,8 +1968,8 @@ mod tests {
                     evidence("db", 1, Some(false)),
                 ],
                 vec![
-                    instance("node-1", "web", "web-0", "running"),
-                    instance("node-2", "db", "db-0", "running"),
+                    instance("node-1", "web", "web-0", "ready"),
+                    instance("node-2", "db", "db-0", "ready"),
                 ],
             )),
             Ok(look(
@@ -1892,8 +1978,8 @@ mod tests {
                     evidence("db", 1, Some(true)),
                 ],
                 vec![
-                    instance("node-1", "web", "web-0", "running"),
-                    instance("node-2", "db", "db-0", "running"),
+                    instance("node-1", "web", "web-0", "ready"),
+                    instance("node-2", "db", "db-0", "ready"),
                 ],
             )),
         ];
@@ -1936,7 +2022,7 @@ mod tests {
             Ok(look(vec![evidence("web", 1, None)], Vec::new())),
             Ok(look(
                 vec![evidence("web", 1, None)],
-                vec![instance("node-1", "web", "web-0", "running")],
+                vec![instance("node-1", "web", "web-0", "ready")],
             )),
         ];
         let mut notices = Vec::new();
@@ -2042,7 +2128,7 @@ mod tests {
         });
         let looks = vec![Ok(look(
             vec![failed],
-            vec![instance("node-2", "web", "web-0", "running")],
+            vec![instance("node-2", "web", "web-0", "ready")],
         ))];
         let report = wait_until_ready(
             &[target("web")],
@@ -2134,7 +2220,7 @@ mod tests {
     fn the_json_answer_is_an_agent_envelope_pointing_at_the_stuck_app() {
         let data = data(vec![readiness("web", "default", false)], false);
         let value = serde_json::to_value(envelope(&data)).unwrap();
-        assert_eq!(value["schema"], "relish.agent/v1");
+        assert_eq!(value["schema"], "relish.agent/v2");
         assert_eq!(value["command"], "apply");
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["ready"], false);

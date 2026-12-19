@@ -431,7 +431,7 @@ async fn a_never_healthy_instance_is_stopped_before_it_is_failed() {
     let id = InstanceId(WEB_0.into());
     let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
 
-    while agent.supervisor.get_instance(&id).unwrap().state == ContainerState::HealthWait {
+    for _ in 0..3 {
         agent
             .complete_health_probe(
                 id.clone(),
@@ -440,6 +440,19 @@ async fn a_never_healthy_instance_is_stopped_before_it_is_failed() {
             )
             .await;
     }
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait,
+        "failures inside the startup window change nothing"
+    );
+    super::age_startup_window(&mut agent, &id);
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(crate::bun::health::HealthStatus::ConnectionRefused),
+        )
+        .await;
     assert_eq!(
         agent.supervisor.get_instance(&id).unwrap().state,
         ContainerState::Stopping
@@ -505,7 +518,7 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
             .is_none()
     );
 
-    while agent.supervisor.get_instance(&id).unwrap().state == ContainerState::HealthWait {
+    for _ in 0..3 {
         agent
             .complete_health_probe(
                 id.clone(),
@@ -514,6 +527,19 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
             )
             .await;
     }
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait,
+        "failures inside the startup window change nothing"
+    );
+    super::age_startup_window(&mut agent, &id);
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(crate::bun::health::HealthStatus::ConnectionRefused),
+        )
+        .await;
     assert_eq!(
         agent.supervisor.get_instance(&id).unwrap().state,
         ContainerState::Stopping
@@ -539,10 +565,7 @@ async fn a_replica_never_healthy_without_its_identity_is_restarted_not_failed() 
     // The probe evidence tells a signer outage from a wrong probe.
     let recorded = events.read().await.recent(1, None, None);
     let details = &recorded[0].details;
-    assert_eq!(
-        details["consecutive_failures"],
-        crate::bun::health::STARTUP_FAILURE_LIMIT.to_string()
-    );
+    assert_eq!(details["consecutive_failures"], "4");
     assert!(details["probe"].contains("/healthz"), "{details:?}");
     assert!(details.contains_key("interval_seconds"), "{details:?}");
     assert_eq!(details["attempt"], "1");
@@ -610,6 +633,7 @@ async fn a_replica_never_healthy_with_its_identity_is_still_failed() {
     agent.supervisor.get_instance_mut(&id).unwrap().identity = Some(identity);
     let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
 
+    super::age_startup_window(&mut agent, &id);
     while agent.supervisor.get_instance(&id).unwrap().state == ContainerState::HealthWait {
         agent
             .complete_health_probe(
@@ -691,9 +715,9 @@ async fn an_identity_landing_late_in_the_grace_gives_a_fresh_grace() {
         agent.finish_identity_provision(outcome).await;
     }
     let id = InstanceId(WEB_0.into());
-    let limit = crate::bun::health::STARTUP_FAILURE_LIMIT;
-
-    probe(&mut agent, &id, HealthStatus::ConnectionRefused, limit - 2).await;
+    probe(&mut agent, &id, HealthStatus::ConnectionRefused, 3).await;
+    // The leader comes back as the startup window runs out.
+    super::age_startup_window(&mut agent, &id);
     land_signed_identity(&mut agent, volumes.path(), &id).await;
     assert!(
         agent

@@ -340,6 +340,9 @@ pub(super) struct SpecChangeCaller {
 /// scope and `[permission]` action, in its own handler, where the
 /// route-matrix tests look for them; an app GitOps manages needs `force`.
 ///
+/// A test lease namespace (`rbtest-*`) is refused with 409 before anything
+/// else: only an apply carrying its lease may change an app there.
+///
 /// The read and the write both happen on the leader, in this one request,
 /// so the change lands on the spec the leader holds and not on a copy the
 /// caller fetched earlier. A follower forwards the request whole.
@@ -358,6 +361,20 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
         binder,
         headers,
     } = caller;
+    // Only an apply carrying the namespace's test lease writes to a test
+    // namespace, and the council refuses anything else when it commits.
+    // Refuse here, as `apply_handler` does, so a doomed change judges no
+    // policy, binds no image and breaks no agent lease first (#2873).
+    if crate::testkit::lease::valid_test_namespace(&namespace) {
+        return change_refused(
+            StatusCode::CONFLICT,
+            format!(
+                "{} can't change an app in test lease namespace {namespace}: only an apply \
+                 with its x-reliaburger-test-lease changes it",
+                change.verb
+            ),
+        );
+    }
     // Parsed after the checks above, so a caller who may not change the
     // app learns that, not what's wrong with their body.
     let request: R = match serde_json::from_str(&body) {
@@ -405,10 +422,19 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
     {
         return refusal;
     }
-    let config = match (change.build)(&council.desired_state().await, &app_id, request) {
+    // One stored-spec change at a time on the leader, from this read to
+    // its Raft write, and the write fenced on the revision read here: a
+    // concurrent scale or env change waits its turn and lands on top of
+    // this one, and an apply that lands in between makes this one a
+    // conflict instead of being undone (#2872).
+    let turn = Arc::clone(&state.stored_spec_changes).lock_owned().await;
+    let desired = council.desired_state().await;
+    let revision = crate::proposal::revision::current_revision(&desired, &app_id);
+    let config = match (change.build)(&desired, &app_id, request) {
         Ok(config) => config,
         Err((status, message)) => return change_refused(status, message),
     };
+    drop(desired);
     // The checks `apply_handler` makes before it calls `cluster_apply`,
     // which doesn't make them itself: a `[redacted]` placeholder sent back
     // as a value would overwrite the secret it stands for, and a host app's
@@ -441,6 +467,11 @@ pub(super) async fn change_stored_spec<R: serde::de::DeserializeOwned>(
         None,
         binder,
         auth,
+        Some(super::apply::RevisionFence {
+            app_id,
+            revision,
+            _turn: turn,
+        }),
     )
     .await;
     crate::sesame::auth::end_with_credential(

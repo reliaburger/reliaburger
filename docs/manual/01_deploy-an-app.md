@@ -135,6 +135,9 @@ listed in `reference`.
 
 ## Health checks
 
+One check answers three questions: has a new instance finished starting,
+should it get traffic, and should it be restarted?
+
 ```toml
 [app.api]
 image = "ghcr.io/example/api:1.4.2"
@@ -144,33 +147,187 @@ path = "/healthz"
 port = 8081               # default: the app's `port`
 interval = 10             # seconds between probes (default 10)
 timeout = 5               # seconds per probe, at most interval (default 5, or interval if shorter)
-threshold_unhealthy = 3   # failed probes before Unhealthy (default 3)
-threshold_healthy = 1     # passing probes before Running (default 1)
+startup_timeout = 300     # seconds a new instance has to pass its first probe (default 300)
+threshold_unhealthy = 3   # failed probes before traffic stops (default 3)
+threshold_healthy = 1     # passing probes before traffic (re)starts (default 1)
+restart_after = 60        # seconds failing while not ready before a restart (default 60)
+restart = true            # false: stop its traffic, never restart it on health
 initial_delay = 0         # seconds before the first probe (default 0)
 ```
 
+Each instance goes through three phases:
+
+- **Starting.** From the moment its process is up. Probes run every
+  `interval` after `initial_delay`, and failures change nothing: the instance
+  gets no traffic and isn't restarted. `threshold_healthy` passes in a row
+  make it ready. If `startup_timeout` runs out first, the instance is given
+  up (see below). A database replaying its log or a model loading its
+  weights says how long it needs here, and isn't killed while it loads.
+- **Ready.** It gets traffic: Onion, the ingress and the service catalogue
+  route to it. `threshold_unhealthy` failed probes in a row make it not
+  ready.
+- **Not ready.** It's withdrawn from traffic at once, everywhere, but its
+  process keeps running and its open connections are left alone.
+  `threshold_healthy` passes put it back, with no restart. Only if it stays not ready
+  for `restart_after` seconds is it restarted, with the usual backoff, and
+  the node records `restart.health_failed` with the probe, how long it had
+  been not ready and the `restart_after` it hit. Only a return to ready
+  (`threshold_healthy` passes in a row) starts that clock again, so a hung
+  app whose probe passes now and then is still restarted (the maintainer's
+  decision of 13 December 2026).
+
+Withdrawing is cheap and undoes itself; restarting throws away the
+instance's caches and moves its load to the others. So an app that's
+overloaded for half a minute, or whose database blips, leaves traffic and
+comes back, instead of every replica being restarted in turn. A deadlocked
+app still gets restarted, a minute later. Set `restart = false` for an app
+whose check only says whether it can serve (a dependency's health, say), and
+whose process you never want killed for it.
+
+`relish lint` and `relish apply` warn about a check that looks like it probes
+a dependency and still restarts the instance: an HTTP `path` with `deps`,
+`dependencies` or `upstream` in it, or an `exec` command that reaches another
+host (`pg_isready -h db.internal`, `curl http://payments.internal/health`).
+When that dependency is down, every replica is restarted in turn and none of
+them recovers. Set `restart = false`, or check the app itself. It's a guess,
+so it warns and doesn't refuse; a client talking to its own instance
+(`pg_isready -q`, `redis-cli ping`, anything on `localhost`) isn't warned.
+
+`protocol` says how to probe. `http` (the default) and `https` send a `GET`
+for `path` and pass on a 2xx answer (`https` doesn't check the
+certificate). `tcp` connects to the port and passes when the connection is
+accepted, which is what Redis, PostgreSQL, MySQL and most TCP services need:
+
+```toml
+[app.cache]
+image = "redis:7"
+port = 6379
+
+[app.cache.health]
+protocol = "tcp"          # probes health.port, or the app's port
+```
+
+`exec` runs a `command` inside the instance, where the app runs, with the
+app's own environment, and passes when it exits 0 within `timeout`. It's for
+the services whose own client says whether they're up:
+
+```toml
+[app.db]
+image = "postgres:17"
+port = 5432
+
+[app.db.health]
+protocol = "exec"
+command = ["pg_isready", "-q"]
+interval = 10             # at least 5 for exec
+startup_timeout = 600     # a database replaying its log may need longer than 300
+```
+
+`redis-cli ping` and `mysqladmin ping` work the same way, and so does
+`grpc_health_probe` for a gRPC service. An exec probe is a process, and on
+runc a `runc exec` too, so it costs more than a TCP connect: `relish apply`
+refuses an `interval` under 5 seconds or a `timeout` over 60 for one, and a
+node runs at most four exec probes at once, no more than two of them for any
+one app. A probe waiting for its turn isn't failing; its `timeout` starts
+once it runs. One that waits a whole `interval` for its turn gives up as the
+node's problem, not the app's. A command that doesn't exit within its
+`timeout` fails the probe and is killed, along with anything it started.
+Use commands that don't leave a daemon behind. A program the image doesn't
+have fails the probe too, and the decision says `couldn't start`. The first
+4 KiB of what the command printed, and its exit status, go into the
+`restart.health_failed` and `restart.never_healthy` decisions as
+`probe_output`, which `relish ... -o json` shows inside `untrusted`: the app
+wrote it.
+
+On an `exec` or `script` app the check runs on the host, beside the app, so
+the node's `[process_workloads] allowed_binaries` must name its program, as it
+must the app's own (placement and the node both check). Until mount isolation
+lands (#714), it sees the host as the app does.
+
+An app with a `port` and no `[health]` still gets a check: a TCP connect to
+its port, at the defaults above (every 10 seconds, a 5 second timeout and a
+300 second `startup_timeout`). It decides traffic only. The instance is
+routed once its port accepts a connection, withdrawn after three refused
+connects in a row and routed again when the port accepts, but it's never
+restarted for it, as if `restart = false`. An instance whose port never opens
+is given up when its `startup_timeout` runs out, like any check that never
+passes, and records `restart.never_healthy`. A crash is still restarted. An
+app with no `port` has nothing to connect to, so it's ready once its process
+runs. Write a `[health]` to change any of this: an explicit check replaces
+the implicit one. An app that takes longer than five minutes to open its
+port, such as a model server loading its weights, needs one, with
+`protocol = "tcp"` and a longer `startup_timeout`.
+`relish lint -o json` lists each app that gets the implicit check under
+`advice`, since it never restarts a hung instance.
+
+> **Changed in 0.4.0.** Before 0.4.0 an app without `[health]` got traffic
+> as soon as its process started, so its first clients could get refused
+> connections while it opened its port. Now it waits for the port to accept,
+> up to five minutes, before it takes traffic, and a deploy waits for it as
+> long. An app that declares a `port` it never listens on (an `nginx`
+> left on `port = 8080` when it listens on 80, say) never becomes ready and
+> is given up after five minutes: set `port` to the port the app listens on,
+> or drop it if nothing connects to the app.
+
 `health.port` works without an app `port`, so an app can probe a separate
-admin listener. `relish apply` refuses a health check with neither, a zero
-interval, timeout or threshold, an `interval` or `initial_delay` over a day
-(86400 seconds), a `timeout` longer than the `interval`, and a `path` that
+admin listener. `relish apply` refuses an `http` or `https` check without a
+`path`, a `path` on a `tcp` or `exec` check, a `command` on anything but
+`exec`, an `exec` check without one or with an `interval` under 5 seconds, a
+check with no port to probe, a zero interval, timeout, threshold,
+`startup_timeout` or `restart_after`, an `interval`, `initial_delay`,
+`startup_timeout` or `restart_after` over a day (86400 seconds), a
+`timeout` longer than the `interval`, a `startup_timeout` shorter than
+`initial_delay` plus one `timeout`, a `restart_after` shorter than one
+`interval`, a `restart_after` with `restart = false`, and a `path` that
 doesn't start with a single `/` or that holds whitespace or a control
-character. A query string is fine: `path = "/healthz?full=1"`. Leave `timeout` out and it's 5 seconds or the interval,
-whichever is shorter, so `interval = 2` on its own is fine.
+character. A query string is fine: `path = "/healthz?full=1"`. Defaults bend
+to fit what you did write: leave `timeout` out and it's 5 seconds or the
+interval, whichever is shorter, so `interval = 2` on its own is fine; leave
+`startup_timeout` out and it's 300 seconds or `initial_delay` plus one
+`timeout`, whichever is longer; leave `restart_after` out and it's 60
+seconds or one `interval`, whichever is longer.
 
 A new instance that crashes before its first passing probe is restarted at
 once, with the usual backoff, and records a `restart` event, so `relish wtf`
-sees a crash loop. One whose process stays up but never passes (a wrong
-`path` or `port`, say) is given up after 60 failed probes in a row (about ten
-minutes at the default interval). The node stops its process and marks it
-`failed` instead of restarting it, and records why under
-`restart.never_healthy`. Restarting wouldn't help: the same probe fails the
-same way. Fix the check and apply again.
+sees a crash loop. So is one that crashes while it's not ready. One whose
+process stays up but never passes (a wrong `path` or `port`, say) is given
+up when its `startup_timeout` runs out, however many probes that took. The
+node stops its process and marks it `failed` instead of restarting it, and
+records why under `restart.never_healthy`. Restarting wouldn't help: the
+same probe fails the same way. Fix the check, or give a slow starter a
+longer `startup_timeout`, and apply again. A probe the node couldn't run at all
+(a local error, never counted against the app) doesn't hold the window open
+either: the decision then names the error under `probe_error`.
+
+`relish apps NAME` names the three phases, with how long and why under any
+instance that isn't ready:
+
+```text
+$ relish apps db
+NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
+node-1                   default__db-0        db              default      starting   4121       0        2m
+                                              starting 2m10s/10m (exec pg_isready -q)
+node-2                   default__db-1        db              default      not-ready  3990       0        3h
+                                              not-ready 40s (restart in 20s): exited 2 (exec pg_isready -q)
+```
+
+`-o json` says the phase in each instance's `state`, with the details under
+`health`, and the runtime's own word (`health-wait`, `running`,
+`unhealthy`) in `runtime_state`. `relish apply --wait`
+says how far into its window a slow starter is (`1 starting (2m10s of 10m) on
+node-1`), so a database replaying its log doesn't look stuck. The node records
+`health.not_ready` and `health.ready` decisions as an instance leaves and
+rejoins traffic. An instance that does that four times in an hour without a
+restart is flapping: the node stops recording each flip, and `relish wtf`
+raises `health-flapping`. It also raises `never-ready` for an instance given up
+at its `startup_timeout`, and notes one that's past half its window.
 
 On a cluster there's one exception. An instance that still has no workload
-identity when its grace runs out, because the leader couldn't sign its
-certificate yet, is restarted under its restart policy instead, and records
-`restart.identity_missing`. An app that waits for its certificate before it
-answers its health check isn't given up while the leader restarts.
+identity when its startup window runs out, because the leader couldn't sign
+its certificate yet, is restarted under its restart policy instead, and
+records `restart.identity_missing`. An app that waits for its certificate
+before it answers its health check isn't given up while the leader restarts.
+The certificate landing starts its startup window again.
 
 An app instance that crashes is restarted after a backoff that doubles with
 each restart: 1 s, 2 s, 4 s, up to five minutes. A run of ten minutes
@@ -250,6 +407,16 @@ warning: app default/worker: init container command "echo" is a bare name, but i
 A sidecar is a container that runs beside every instance of an app for the
 instance's whole life: a proxy in front of it, a log shipper reading its
 files, an adapter for a protocol it doesn't speak.
+
+> **Known issue in 0.3.5
+> ([#2693](https://github.com/reliaburger/reliaburger/issues/2693)), fixed in
+> 0.4.0.** On a Linux node with eBPF, a node running an app with a sidecar
+> can't restart Bun: after a crash, a `systemctl restart` or `relish upgrade`,
+> every start fails with `cannot restore workload ownership: kernel source
+> entries have no original ownership`. Until 0.4.0, don't run sidecars on
+> eBPF nodes you need to keep. A node already stuck comes back only when it's
+> wiped and enrolled again, or with a fresh cluster; 0.4.0 starts a fresh
+> cluster anyway.
 
 ```toml
 [app.api]
@@ -337,7 +504,7 @@ state and how often each has restarted on its own:
 
 ```text
 NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
-node-1                   default__api-0       api             default      running    4211       0        2h
+node-1                   default__api-0       api             default      ready      4211       0        2h
                          + proxy              sidecar                      running    -          0        -
                          + logs               sidecar                      backoff    -          3        -
 ```
@@ -404,6 +571,37 @@ max = 10
 running replicas, so an app at zero would have nothing to scale back up on, and
 `relish apply` refuses `min = 0`. To park an app at zero by hand, use
 `relish stop`.
+
+Once the autoscaler has scaled an app, its count is the app's desired
+replicas everywhere: `relish status`, `relish apps`, `relish inspect` and
+`relish wtf` judge `api` at 4 replicas against the 4 the autoscaler wants, not
+the `replicas` in your file. Applying a spec that changes `replicas`, or drops
+`[autoscale]`, hands the count back to the file. A stopped app shows the
+file's `replicas` as its desired count.
+
+Every 30 seconds the leader averages each replica's use over
+`evaluation_window` (default `5m`) and compares it with `target`. Each node
+sends the leader one summary per minute, after the minute is over. So the
+leader counts the window back from the newest complete minute, plus the
+minute before that one in case the newest hasn't arrived yet. Expect the first
+scale 1–3 minutes after load changes, depending on the window. Replicas still
+in their startup window are left out of the average: a JVM or a model warming
+up burns CPU before it serves anything, and counting it would make a scale-up
+look like more load and scale again. A replica that's not ready (withdrawn
+after failing its check) still counts: that's load the app has.
+
+If the leader has no usage for an app for longer than its window plus two
+minutes, it can't scale it. It says so once, with a warning event, and again
+with an info event when the usage comes back:
+
+```text
+$ relish events --app api --severity warning
+TIME (UTC)            SEVERITY  KIND            NODE          TARGET                    MESSAGE
+2026-12-10 07:31:30   warning   autoscale       node-2        api@default               autoscaler: no process_cpu_percent for default/api in the last 180 s; it can't scale until its metrics reach the leader
+```
+
+Check that the app's replicas are running and that `relish metrics api` shows
+`process_cpu_percent` (or `process_memory_bytes`) for them.
 
 ## Namespace quotas
 
@@ -555,7 +753,9 @@ relish delete web                # remove the app from the cluster
 
 `relish exec` runs a command inside a running instance, where the app runs:
 in its container for an image app, as the app's own user and environment for
-a host app. Its output streams back as the command writes it, stdout to your
+a host app. A `not-ready` instance counts: it's withdrawn from traffic but
+kept up so you can get in and fix it. Without `--instance`, `relish exec`
+picks a `ready` instance when there is one. Its output streams back as the command writes it, stdout to your
 stdout and stderr to your stderr, and `relish` exits with the command's own
 exit code, so `relish exec web ls /ready` works in a shell `if`.
 
@@ -584,7 +784,9 @@ The flags are `docker exec`'s and `kubectl exec`'s:
   runs one, and otherwise on the lowest-named node that does, so you don't
   need to know where the app runs. Either way it says where, on stderr, before
   the command starts: `exec: default__web-1 on node-2`. Your stdout gets only
-  the command's output.
+  the command's output. If you meant the node you're connected to, check that
+  line: when that node has no running instance, it names another node. To be
+  sure, name the instance with `--instance`.
 
 `relish`'s own flags go before the app name. After it, `--` starts the
 command, and everything from there on is the command's. You can leave `--`
@@ -612,7 +814,8 @@ it has exited. A command that ran is an answer, whatever its exit code: `ok`
 is `true` and `data` is `{app, namespace, command, instance, node, exit_code,
 output}`, `instance` and `node` saying where it ran. When
 `relish` can't run it, `ok` is `false` and `error.code` says why:
-`not_found` (no running instance), `forbidden` (the token), `unreachable`,
+`not_found` (no running instance), `command_not_found` (the instance is
+there, the command isn't), `forbidden` (the token), `unreachable`,
 `usage` or `api` (the node couldn't start it). The output is at most 1 MiB,
 stdout first and then stderr; past that it's cut, and its last line reads
 `[output cut at 1 MiB]`. That's what an agent wants, so `-o json` with `-i`
@@ -623,9 +826,12 @@ When `relish exec` can't find a running instance on any node it reached, it
 says no running instance was found on any reachable node and points at
 `relish apps web --namespace default`, whatever the reason: a typo, the wrong `--namespace`, a stopped app or a crashed one.
 `relish apps` (or `relish inspect web`) tells them apart. A
-command that doesn't exist in the instance (`relish exec web
-nosuch`) prints `Error: No such file or directory (os error 2)` and exits
-`1`, which you can't tell from the command's own exit `1` by the code alone.
+command that doesn't exist in the instance (`relish exec web nosuch`) says
+`relish: command not found in the instance: nosuch` and exits `127`, as a
+shell would; a file that's there but not executable exits `126`. On a node
+older than 0.4.0 it printed `Error: No such file or directory (os error 2)`
+and exited `1` instead. A runc instance reports a missing command through
+runc, as runc's own exit code.
 
 `apply` and `deploy` check the file's syntax and field values locally. In a cluster, the leader checks permission/build namespace references against both the file and namespaces already created. You don't need to repeat a namespace declaration, which could replace its existing budget. `relish lint` works offline, so it requires those references to be declared in the file. Applying a build declaration validates its namespace; use `relish build` to execute the build.
 
@@ -655,8 +861,8 @@ applied 2 app(s); waiting up to 5m for them to run
 ```
 
 An app is ready when it runs as many replicas as it wants, each of them has
-passed its health check (an app without one counts as healthy once its
-process starts), and, on a cluster, its spec has finished rolling out. That
+passed its health check (an app with a `port` and no `[health]` once its
+port accepts a connection, and an app with neither once its process starts), and, on a cluster, its spec has finished rolling out. That
 last part matters for an update: the old version's instances are still
 running when `apply` returns, so `--wait` waits for the leader to record
 that the new spec runs healthy on every node it's placed on, after the
@@ -762,7 +968,10 @@ changes the spec the council holds, the same one `relish apply` writes, and
 leaves the rest of the spec alone: the image stays the digest it was bound
 to. It isn't an override. Apply the file again and the file's count comes
 back, and until you do, `relish apply app.toml --dry-run` shows the app as
-changed. If the new count should stay, put it in the file.
+changed. If the new count should stay, put it in the file. A scale and a
+`relish set env` at the same moment both land; a scale that an apply beats
+to the write changes nothing and fails with status 409, as
+[`set env`](#changing-env-without-editing-the-file) does, so run it again.
 
 ```sh
 relish scale web --replicas 3
@@ -787,7 +996,9 @@ the old and new counts. In the terminal UI (`relish tui`), the app's
 Instances tab does the same with `+` and `-`, after asking
 `Scale web from 2 to 3? Applying its file again puts back the file's count. [y/N]`.
 A standalone node has no cluster state to change, so there you edit
-`replicas` and apply.
+`replicas` and apply. An app in a `relish test` namespace (`rbtest-*`)
+changes only through an apply that carries the test's lease, so a scale or
+`relish set env` there is refused at once with 409.
 
 ### Changing env without editing the file
 
@@ -813,9 +1024,14 @@ through the same path as `relish apply`: validation, policies, owners,
 agent leases, the audit record and a [rolling deploy](#rolling-deploys).
 Because the leader reads and writes the spec in one request, the change
 lands on the spec the cluster has now, not on a copy someone fetched a
-minute ago. An apply that commits in the moment between that read and
-write can still be lost, as with `relish scale`. The rest of the spec stays as it was, and the image stays the
-digest it was bound to. As with a scale, the file wins in the end: apply it
+minute ago. Two changes at once, two `relish set env` calls or a
+`set env` and a `relish scale`, take turns on the leader, so both land.
+If an apply or a GitOps sync changes the app in the moment between the
+leader's read and its write, nothing is written, and the command fails
+with `app web changed while this change was being made: another write
+committed first, and nothing was written; run it again` (status 409).
+Running it again makes the change on the app as it is now. The rest of
+the spec stays as it was, and the image stays the digest it was bound to. As with a scale, the file wins in the end: apply it
 again and its env comes back, and until you do, `relish apply app.toml
 --dry-run` shows the app as changed. If the new value should stay, put it
 in the file.
@@ -846,7 +1062,9 @@ token with the `deploy` permission on the app, since new env means new
 instances. An app that runs on the host (`exec`, `script`, a host path or a
 runtime knob) needs `host-exec` too, as applying it does: its env reaches a
 host process, where `LD_PRELOAD` alone runs code. An agent token is refused,
-as it is for `apply`; it proposes instead. An agent's lease on the app
+as it is for `apply`, and the refusal names the command it can run instead,
+`relish agent propose set-env web KEY=VALUE --namespace shop --reason WHY`,
+which you then approve with `relish proposal approve`. An agent's lease on the app
 refuses the change unless you pass `--break-lease`, and policies judge the
 changed spec as they judge an apply. It's audited as `app.env_changed`, with `env_set` and
 `env_unset` listing the keys, so `relish audit` and `relish timeline --app
@@ -1028,7 +1246,7 @@ image = "nginx:alpine"
 strategy = "rolling"      # or "blue-green"
 max_surge = 1             # default 1
 max_unavailable = 0       # default 0
-health_timeout = "60s"    # default 60s
+health_timeout = "60s"    # default: a written startup_timeout; 300s with a port and no [health]; else 60s
 drain_timeout = "30s"     # default 30s
 auto_rollback = true      # default true
 ```
@@ -1074,14 +1292,31 @@ falls back to the cluster-wide history. A rollback changes the version and
 keeps the scale: an app running three replicas still runs three, and a deploy
 that only changed `replicas` isn't a version to roll back to.
 
-A new instance that doesn't turn healthy within `health_timeout` fails the
-deploy. With `auto_rollback` (the default) the node puts the previous version
+A new instance that doesn't become ready within `health_timeout` fails the
+deploy. Leave `health_timeout` out and the deploy waits 60 seconds, or as long
+as the check needs to pass once (`initial_delay`, `threshold_healthy`
+intervals and a `timeout`) if that's longer. An app that writes
+`[health] startup_timeout` gets that instead, so a database with
+`startup_timeout = 600` isn't rolled back at one minute. An app with a `port`
+and no `[health]` waits up to the implicit check's 300 seconds for its port to
+accept, so a JVM or a model server that opens its port after a couple of
+minutes deploys as it did before 0.4.0. `relish apply` refuses
+a `health_timeout` too short for the check to pass `threshold_healthy` times
+from `initial_delay` (the deploy probes every half second, or every interval
+for exec): every deploy would roll back before its check could pass. A
+blue-green deploy waits the same way for every green instance before it
+switches. `relish apply --wait` without `--timeout` waits at least as long as
+the slowest app's rollout may take (each replica's wait and drain, one at a
+time, and a minute), so it doesn't give up while a rollout is still going. With `auto_rollback` (the default) the node puts the previous version
 back without ever running fewer replicas than it started with: if old
 instances had already retired, it restarts them on the previous spec first and
 only then stops the new ones. If even the previous spec won't start, it keeps
 the healthy new instances serving and reports the rollout halted. With
 `auto_rollback = false` the deploy stops where it failed, both versions
-running.
+running. Each instance keeps the version it was started with: an old one that
+crashes or fails its health check restarts on the old version, and the next
+deploy rolls it, even when the two versions differ only in their environment,
+resources or command.
 
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
@@ -1212,6 +1447,16 @@ A stop then runs four steps, each with its own limit:
 3. `stop_grace`, while Bun waits for the instance to exit.
 4. SIGKILL, if it's still running.
 
+An image can ask for its own signal too, with `STOPSIGNAL` in its
+Dockerfile; the official nginx image asks for SIGQUIT. When the app sets no
+`stop_signal`, a container gets its image's, as under Docker and Kubernetes,
+and SIGTERM only when the image doesn't say. The image's signal may be a name
+or a Linux number (`3` is SIGQUIT). One Reliaburger can't send, such as
+systemd's `SIGRTMIN+3`, doesn't stop the app from starting: Bun logs it and
+the stop sends SIGTERM, so set `stop_signal` if that's wrong for your app.
+Host (`exec` or `script`) workloads have no image, so theirs is always
+`stop_signal` or SIGTERM.
+
 The grace counts from when Bun first asks for the signal. On the process
 runtime, a process owner stalled by a long disk flush can miss its 2 s
 request timeout; Bun then asks again until the grace runs out. The owner may
@@ -1230,10 +1475,12 @@ can't move it off its node first, so make sure it can stop cleanly in well
 under 20 s.
 
 The longest a stop can now take is `pre_stop_timeout` plus `stop_grace` plus
-a few seconds for the runtime. That can outlast the placement loop's deadline
-for one retirement, which is sized for the default grace. The loop then logs
-that the retirement ran over and asks again on its next pass, and that
-request joins the stop already running, so a long grace is still honoured.
+a few seconds for the runtime, and then each sidecar's own stop. When the
+leader moves a replica off a node, the placement loop waits that long for the
+retirement: its deadline grows by the whole `pre_stop_timeout`, by however
+much `stop_grace` exceeds the node's 10 s, and by a stop for each sidecar.
+Two limits still cap the hooks: Bun's own shutdown, which shares 20 s across
+the node as above, and an hour for any one step.
 
 `relish lint` and `apply` refuse a signal outside that list (`SIGKILL`
 included, since that's what the grace ends in, and numbers, which differ

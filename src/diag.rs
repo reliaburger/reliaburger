@@ -396,6 +396,14 @@ mod tests {
     /// How long the fixture's timer task asks to sleep.
     const NAP: Duration = Duration::from_millis(100);
 
+    /// How long the fixture watches the control's nap, which never ends.
+    const CONTROL_WATCH: Duration = Duration::from_secs(3);
+
+    /// How long the fixture waits for the `diag!` nap before it calls the
+    /// worker stuck. Not a bound on how long the nap may take: a nap that
+    /// ends at all proves the worker wasn't stuck in `write(2)` (#2680).
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
     /// Fill this process's stderr, a pipe nobody reads, until not one
     /// more byte fits, so the next write to it waits for good. Without
     /// this, the fixture's nap raced the printing: a loaded host could
@@ -439,6 +447,15 @@ mod tests {
         if mode == "diag" {
             start().unwrap();
         }
+        // The control's worker is stuck for good, so watching it for
+        // [`CONTROL_WATCH`] is enough. With `diag!` the nap ends; however
+        // late a loaded host makes it, it isn't counted as stuck until
+        // [`HANG_GUARD`] has passed.
+        let patience = if mode == "diag" {
+            HANG_GUARD
+        } else {
+            CONTROL_WATCH
+        };
         let (slept, nap) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -467,7 +484,7 @@ mod tests {
                 let _ = tokio::join!(printing, napping);
             });
         });
-        match nap.recv_timeout(Duration::from_secs(3)) {
+        match nap.recv_timeout(patience) {
             Ok(took) => println!("diag-fixture nap_ms={}", took.as_millis()),
             Err(_) => println!("diag-fixture nap_ms=never"),
         }
@@ -528,10 +545,14 @@ mod tests {
             printed.is_none(),
             "eprintln! to a full pipe let a {NAP:?} nap end in {printed:?} ms"
         );
-        let queued = nap_with_stderr_unread("diag").expect("the nap never ended with diag!");
+        // With `diag!` the same nap ends. How late isn't the question: a
+        // loaded host can stretch a 100 ms sleep past a second, and a
+        // fixed bound measured the host (#2680). A worker stuck in
+        // `write(2)` never fires the timer at all, as the control shows.
+        let queued = nap_with_stderr_unread("diag");
         assert!(
-            queued < 1000,
-            "with diag! to a full pipe a {NAP:?} nap took {queued} ms"
+            queued.is_some(),
+            "with diag! to a full pipe a {NAP:?} nap never ended in {HANG_GUARD:?}"
         );
     }
 }

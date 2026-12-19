@@ -117,6 +117,7 @@ pub fn create_token(
 
     let secret = mint_secret()?;
     let token = ApiToken {
+        fault_grant: None,
         name: name.to_string(),
         token_hash: secret.token_hash,
         role,
@@ -778,6 +779,7 @@ mod tests {
     /// A token with a fixed expiry, `expires_ms` after the epoch.
     fn expiring(name: &str, role: ApiRole, expires_ms: Option<u64>) -> ApiToken {
         ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: name.as_bytes().to_vec(),
             role,

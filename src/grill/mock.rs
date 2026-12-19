@@ -54,6 +54,9 @@ pub struct MockGrill {
     cgroup_paths: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     rootless_network: Arc<Mutex<Option<crate::grill::records::RootlessNetworkRecord>>>,
     exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Whole answers for successive `exec()` calls, taken before
+    /// `exec_outputs`: an exit code and a start failure as well as output.
+    exec_results: Arc<Mutex<std::collections::VecDeque<super::ExecOutput>>>,
     /// Deterministic gate for tests that need `exec()` to remain in flight.
     block_exec: Arc<AtomicBool>,
     block_network_release: Arc<AtomicBool>,
@@ -140,6 +143,10 @@ pub struct MockGrill {
     call_delays: Arc<Mutex<HashMap<MockCall, std::time::Duration>>>,
     /// What `logs` returns per instance; empty when unset.
     captured_logs: Arc<Mutex<HashMap<InstanceId, String>>>,
+    /// Whether `follow_logs` never ends: it sends a line every millisecond
+    /// for as long as its receiver is open, as a follower that never sees
+    /// its source stop does (#2879).
+    endless_follow: Arc<AtomicBool>,
     /// The spec each instance was last created from.
     created_specs: Arc<Mutex<HashMap<InstanceId, OciSpec>>>,
     /// Each identity's current launch generation, as a journalling runtime
@@ -173,6 +180,7 @@ impl Default for MockGrill {
             cgroup_paths: Arc::default(),
             rootless_network: Arc::default(),
             exec_outputs: Arc::default(),
+            exec_results: Arc::default(),
             block_exec: Arc::new(AtomicBool::new(false)),
             block_network_release: Arc::new(AtomicBool::new(false)),
             network_release_started: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -221,6 +229,7 @@ impl Default for MockGrill {
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
+            endless_follow: Arc::default(),
             created_specs: Arc::default(),
             generations: Arc::default(),
             last_generation: Arc::default(),
@@ -272,6 +281,11 @@ impl MockGrill {
             .lock()
             .unwrap()
             .insert(instance.clone(), stem);
+    }
+
+    /// Make `follow_logs` never end on its own (#2879).
+    pub fn set_endless_follow(&self, value: bool) {
+        self.endless_follow.store(value, Ordering::SeqCst);
     }
 
     /// Keep reporting the existing state after an acknowledged kill.
@@ -460,6 +474,12 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_exec_outputs(&self, outputs: impl IntoIterator<Item = String>) {
         *self.exec_outputs.lock().unwrap() = outputs.into_iter().collect();
+    }
+
+    /// Queue a whole answer, exit code included, for the next `exec()` call
+    /// that finds none queued before it.
+    pub fn push_exec_result(&self, result: super::ExecOutput) {
+        self.exec_results.lock().unwrap().push_back(result);
     }
 
     /// Hold future `exec()` calls until [`Self::release_execs`] is called.
@@ -1087,6 +1107,28 @@ impl super::Grill for MockGrill {
         self.log_stems.lock().unwrap().get(instance).cloned()
     }
 
+    async fn follow_logs(
+        &self,
+        _instance: &InstanceId,
+        lines_tx: tokio::sync::mpsc::Sender<crate::ketchup::types::CapturedLine>,
+        _resume: &crate::ketchup::types::CaptureOffsets,
+    ) {
+        if !self.endless_follow.load(Ordering::SeqCst) {
+            return;
+        }
+        loop {
+            let line = crate::ketchup::types::CapturedLine {
+                stream: crate::ketchup::types::LogStream::Stdout,
+                line: "still following".into(),
+                position: None,
+            };
+            if lines_tx.send(line).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     async fn container_ip(&self, _instance: &InstanceId) -> Option<std::net::Ipv4Addr> {
         *self.container_ip.lock().unwrap()
     }
@@ -1183,6 +1225,9 @@ impl super::Grill for MockGrill {
             let permit = self.exec_release.acquire().await.expect("exec gate closed");
             permit.forget();
         }
+        if let Some(result) = self.exec_results.lock().unwrap().pop_front() {
+            return Ok(result);
+        }
         self.exec_outputs
             .lock()
             .unwrap()
@@ -1190,6 +1235,7 @@ impl super::Grill for MockGrill {
             .map(|output| super::ExecOutput {
                 output,
                 exit_code: 0,
+                start_failure: None,
             })
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
@@ -1226,7 +1272,7 @@ impl super::Grill for MockGrill {
                 }
             }
             let _ = events_tx
-                .send(ExecEvent::Exit(ExecExit { code: Some(0) }))
+                .send(ExecEvent::Exit(ExecExit::exited(Some(0))))
                 .await;
         });
         Ok(super::exec_stream::ExecSession::from_channels(
@@ -1286,4 +1332,28 @@ impl super::Grill for MockGrill {
         }
         Ok(adopted)
     }
+}
+
+/// A port on 127.0.0.1 that accepts every connection, for test fixtures
+/// whose app declares a `port`.
+///
+/// An app with a `port` and no `[health]` is ready only once that port
+/// accepts a connection (#634, decision 6), and the probe is a real TCP
+/// connect even when the runtime is this mock. A fixture that declares this
+/// port is an app that listens; one that declares a port nothing listens on
+/// is an app that never becomes ready. One listener serves the whole test
+/// process: a thread accepts each connection and closes it at once.
+#[cfg(test)]
+pub fn listening_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    })
 }

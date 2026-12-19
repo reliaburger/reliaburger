@@ -118,7 +118,8 @@ pub struct AppView {
     pub exists: bool,
     /// Its owner, if any.
     pub owner: Option<String>,
-    /// How many of its instances are `running`, which means healthy.
+    /// How many of its instances are `ready`: running, and passing their
+    /// health check (#634; `runtime_state` keeps the runtime's own word).
     pub running: usize,
 }
 
@@ -285,7 +286,10 @@ impl Api {
     /// A client for `settings.endpoint`, presenting `settings.token`.
     pub fn new(settings: Settings) -> Result<Self, String> {
         // reqwest is built without a default TLS crypto provider, so pick
-        // one. A second call finds it installed, which is fine.
+        // one. A second call finds it installed, which is fine. rustls
+        // deprecated ring's provider for lacking post-quantum key exchange;
+        // the controller uses ring because Reliaburger does.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
         if let Some(pem) = &settings.ca_cert {
@@ -382,7 +386,7 @@ impl Api {
                     .filter(|instance| {
                         instance.app_name == name
                             && instance.namespace == self.settings.namespace
-                            && instance.state == "running"
+                            && instance.state == "ready"
                     })
                     .count(),
             }

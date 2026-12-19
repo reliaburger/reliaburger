@@ -371,6 +371,9 @@ pub enum AgentCommand {
         /// Cluster-wide replica counts for a workload fault, gathered by the
         /// API from every node. `None` falls back to this node's own view.
         replica_evidence: Option<crate::smoker::types::ReplicaEvidence>,
+        /// The injection this fault is a further copy of, when one request
+        /// put it on several nodes (#2876).
+        injection: Option<crate::smoker::types::InjectionId>,
         response: oneshot::Sender<Result<crate::smoker::types::FaultSummary, BunError>>,
     },
     /// Clear a specific fault by ID.
@@ -386,6 +389,13 @@ pub enum AgentCommand {
     },
     /// Clear all active faults.
     ClearAllFaults {
+        response: oneshot::Sender<Result<String, BunError>>,
+    },
+    /// Clear the workload faults with these ids: the ones the API found in
+    /// the caller's scope for a clear that names no service (#2844). Node
+    /// faults stay even when listed.
+    ClearFaultsById {
+        ids: Vec<crate::smoker::types::FaultId>,
         response: oneshot::Sender<Result<String, BunError>>,
     },
     /// Clear every active fault targeting a given service. `namespace`
@@ -488,6 +498,7 @@ impl AgentCommand {
             AgentCommand::ClearFault { .. } => "clear_fault",
             AgentCommand::ClearAllFaults { .. } => "clear_all_faults",
             AgentCommand::ClearFaultsByService { .. } => "clear_faults_by_service",
+            AgentCommand::ClearFaultsById { .. } => "clear_faults_by_id",
             AgentCommand::ListFaults { .. } => "list_faults",
             AgentCommand::SignImage { .. } => "sign_image",
             AgentCommand::AppConfig { .. } => "app_config",
@@ -669,6 +680,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             // owned; an app with only those is stopped.
                             stopped: self.app_is_stopped(app, namespace),
                             owner: spec.owner.clone(),
+                            // Only a council leader runs the autoscaler.
+                            cpu_autoscale: None,
                         },
                     )
                     .collect::<Vec<_>>();
@@ -749,7 +762,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // long command (`relish exec app -- sleep 3600`) stall health
                 // checks, restarts and every other command — the exact reason
                 // Trace was moved off the loop.
-                match self.resolve_running_instance(&app_name, &namespace, instance.as_deref()) {
+                match self.resolve_exec_target(&app_name, &namespace, instance.as_deref()) {
                     Ok(instance_id) => {
                         let grill = self.supervisor.grill().clone();
                         tokio::spawn(async move {
@@ -778,7 +791,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // As exec: resolve on the loop, start the session off it. Only
                 // the start is bounded; the session runs as long as its caller
                 // keeps it.
-                match self.resolve_running_instance(&app_name, &namespace, instance.as_deref()) {
+                match self.resolve_exec_target(&app_name, &namespace, instance.as_deref()) {
                     Ok(instance_id) => {
                         let grill = self.supervisor.grill().clone();
                         tokio::spawn(async move {
@@ -1041,6 +1054,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 reservation,
                 mut request,
                 replica_evidence,
+                injection,
                 response,
             } => {
                 // Duration bounds first (server-side, so a direct API call
@@ -1105,7 +1119,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // registry if injection succeeded — a fault that can't
                 // be applied must not report success (the old code
                 // recorded everything, injecting nothing).
-                let rule = self.fault_registry.insert(&request);
+                let mut rule = self.fault_registry.insert(&request);
+                if let Some(stamp) = injection {
+                    if let Some(kept) = self.fault_registry.get_mut(rule.id) {
+                        kept.injection = Some(stamp.clone());
+                    }
+                    rule.injection = Some(stamp);
+                }
                 if let Some(grant) = &reservation {
                     self.node_fault_fence.active = Some((grant.sequence, rule.id));
                 }
@@ -1244,7 +1264,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.reconcile_network_faults().await;
                 // Republish the (now empty) DnsNxdomain set for the responder.
                 self.publish_dns_faults();
-                let msg = format!("cleared {} fault(s)", removed.len());
+                let mut msg = crate::smoker::registry::describe_cleared(&removed);
+                let left = self.fault_registry.node_fault_count();
+                if left > 0 {
+                    // A workload clear never reverses a node fault: say how.
+                    msg.push_str(&format!(
+                        "; {left} node fault(s) left, cleared only by id: \
+                         relish fault clear ID (relish fault list shows the ids)"
+                    ));
+                }
                 let _ = response.send(Ok(msg));
             }
             AgentCommand::ClearFaultsByService {
@@ -1260,7 +1288,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
                 self.reconcile_network_faults().await;
                 self.publish_dns_faults();
-                let msg = format!("cleared {} fault(s) for {service}", removed.len());
+                let msg = crate::smoker::registry::describe_cleared(&removed);
+                let _ = response.send(Ok(msg));
+            }
+            AgentCommand::ClearFaultsById { ids, response } => {
+                let removed = self.fault_registry.clear_workload_faults_by_id(&ids);
+                for rule in &removed {
+                    self.reverse_fault(rule).await;
+                }
+                self.reconcile_network_faults().await;
+                self.publish_dns_faults();
+                let msg = crate::smoker::registry::describe_cleared(&removed);
                 let _ = response.send(Ok(msg));
             }
             AgentCommand::ListFaults { response } => {
@@ -1338,7 +1376,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             AgentCommand::Routes { response } => {
                 let table = self.routing_table.read().await;
-                let _ = response.send(table.list_routes());
+                let _ = response.send(table.list_routes(self.ingress_body_cap));
             }
             AgentCommand::SignImage {
                 submission,
@@ -1362,11 +1400,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.begin_upgrade_apply(directive, response, answer_delivered);
             }
             AgentCommand::UpgradeStatus { response } => {
-                let result = match &self.upgrade {
-                    Some(manager) => Ok(manager.status()),
-                    None => Err(BunError::UpgradesUnavailable),
+                let Some(manager) = self.upgrade.clone() else {
+                    let _ = response.send(Err(BunError::UpgradesUnavailable));
+                    return;
                 };
-                let _ = response.send(result);
+                // The status reads the marker and the history from the data
+                // directory: answer from a task, off the loop (#2915).
+                tokio::spawn(async move {
+                    let result = manager.status().await.map_err(BunError::Upgrade);
+                    let _ = response.send(result);
+                });
             }
             AgentCommand::UpgradeRollback {
                 version,

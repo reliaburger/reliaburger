@@ -817,7 +817,7 @@ is `src/bun/task_array_leader.rs`.
   scheduler would place a new app replica there: its readiness evidence says
   ready, its egress enforcement isn't degraded, its identity isn't retired,
   and no bun upgrade or OS rollout has
-  cordoned it (`withheld_nodes` in `src/bun/task_array_leader.rs`). A
+  cordoned it (`withheld_causes` in `src/bun/withheld.rs`). A
   withheld node still answers syncs: the chunks it already holds keep
   running, and their results count. Only its free slots are ignored. A
   `relish fault node-drain` withdraws the node's readiness, so for the
@@ -825,6 +825,13 @@ is `src/bun/task_array_leader.rs`.
   nodes, and with none ready they wait in the queue (#2754). A node whose
   readiness hasn't reached the leader yet isn't withheld, so jobs don't
   stall while reports catch up after a leader change.
+  A run waiting because every node that could run it is withheld says so:
+  `GET /v1/batch/{id}` and `GET /v1/batch/summaries` carry
+  `withheld_reason` and `withheld_nodes` (each node and its cause), worked
+  out by the leader when read from the same `withheld_causes`, never stored,
+  so nothing in the council's state changes (#2763). A follower forwards
+  both reads to the leader. A run waiting on its quota keeps its quota
+  reason instead.
 - **Unknown outcomes.** A holder that goes quiet past the silence window, or
   refuses the array, loses its chunks. With `replay_unknown = true` the
   leader requeues them (`TaskArrayWrite::Requeue`) at the next grant attempt.
@@ -848,6 +855,12 @@ is `src/bun/task_array_leader.rs`.
   not replayed (`MissedRunPolicy::Skip`). An occurrence with no active-run
   slot free is recorded as skipped for capacity, and while a definition has
   an unknown owner its occurrences are skipped too, whatever `overlap` says.
+  Every skip is recorded in the definition with its reason (`capacity`,
+  `overlap {run}` or `unknown_outcome {run}`, naming the run that held it
+  back), and the leader logs it and emits a `job-skipped` event, so a stuck
+  run can't stop a schedule silently (#2879). A fresh-container singleton
+  reports once its task exits: its log forwarder gets a 5 s drain, then the
+  attempt stops it (`SINGLETON_LOG_DRAIN`).
 - **Hooks.** An apply with `run_before` jobs writes `DeployBegin`, which
   persists the deployment intent and admits only the hooks. When every hook
   has an accepted successful outcome, `DeployCommitted` publishes the apps
@@ -958,13 +971,14 @@ The autoscaler runs as a periodic task within Meat (default interval: 30 seconds
 
 #### Metric semantics
 
-Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` plus one rollup minute (a minute's rollup is stamped with its start and only exists once the minute is over, so without the extra minute a `60s` window never held one, #2722); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
+Utilisation follows the Kubernetes HPA convention: the average per-replica use divided by the per-replica **request**. The leader reads the rollup store for the metric's collector series (`process_cpu_percent` or `process_memory_bytes`), filtered to the app's exact `namespace/app` label, over `evaluation_window` counted back from the newest complete minute, plus that minute (a minute's rollup is stamped with its start and only exists once the minute is over, so a window counted from `now` never held one with `60s`, #2722; and each node pushes its rollup once a minute at a phase set by its own start, so the newest complete minute may not have reached the leader yet, while the one before it always has: a window holding only the newest read empty on every tick whenever the burner node's push landed later in the minute than both of the leader's 30 s ticks, about one leader/node process pair in four, #2882); averages the per-instance, per-minute means; and divides by the request. `target = "50%"` on `cpu` with `cpu = "500m-1000m"` therefore means "a quarter of a core per replica on average".
 
 - **CPU with no CPU request** is measured against one whole core. ProcessGrill and rootless nodes refuse apps that declare `cpu` (they can't enforce the limit), so refusing here would make CPU autoscaling impossible on them.
 - **Memory with no memory request** fails config validation: there's no natural unit to fall back on.
 - **Any other `metric`** fails config validation. Custom (scraped) metrics are not supported.
 - **`min = 0`** fails config validation. Scale-to-zero needs a wake-up signal that exists while no replica runs (requests queued at the ingress, say), and both metrics are sampled from running instances: an app at zero replicas reports nothing to scale back up on. `min` must be at least 1; `relish stop` parks an app at zero by hand.
 - **Limits.** The collector measures each instance's cgroup (`cpu.stat` `usage_usec`, `memory.current`), so every process in it counts, children included. Without a readable cgroup (ProcessGrill on macOS, a node without cgroup v2) it falls back to the process the runtime reports. Runc reports its `runc run` launcher, not the container's process, so before the cgroup read a runc app always read idle (#2722). Only runtimes that report a host PID produce per-app metrics: ProcessGrill and runc do; direct Apple Container (VM-isolated, disabled in 0.1.0) doesn't, so its apps can't autoscale. Rollups cover the previous complete minute, so the first signal reaches the leader 60–120 s after load changes.
+- **No metrics.** An app with no data in its window can't be evaluated. Once that has lasted longer than `evaluation_window` plus two minutes (`METRICS_GAP_GRACE`), the leader logs it and records one `autoscale` warning event; when data returns it records one `autoscale` info event (`MetricsGapTracker`, #2882). A failed rollup-store read is logged once when it starts and once when it clears. Neither repeats every tick.
 
 #### Algorithm
 
@@ -1654,8 +1668,10 @@ A rolling or blue-green replacement refused for room job work holds claims
 that one replacement's request the same way (#2699); the deploy worker asks
 again every 500 ms until it's admitted, the claim lapses into a full refusal
 and the rollout rolls back, or the deploy is cancelled, which withdraws the
-claim. The leader's wait for a node's deploy allows each replica a claim's
-patience on top of its health, drain and stop time.
+claim. That includes the retry of a first deploy whose start failed: the
+failed replica stays owned, so the retry rolls over it. The leader's wait for a
+node's deploy allows each replica a claim's patience on top of its health,
+drain and stop time.
 
 Workers persist control provenance (recovery epoch, leadership term, committed
 log index) and highest chunk generation. Task outcomes stream into checksummed

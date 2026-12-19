@@ -193,7 +193,8 @@ pub struct TickReport {
 
 /// One sweep: snapshot, export, prune. `now` is injected so tests are
 /// deterministic; the loop passes the wall clock. `cancel` stops an export
-/// in flight without writing its receipt.
+/// in flight without writing its receipt, even one waiting on a stalled
+/// store or disk, and a cancelled sweep leaves pruning to the next one.
 pub async fn snapshot_tick(
     volumes_dir: &Path,
     retain: usize,
@@ -280,7 +281,12 @@ pub async fn snapshot_tick(
         }
     }
 
-    // Phase 3: prune past retention, holding anything not yet exported.
+    // Phase 3: prune past retention, holding anything not yet exported. A
+    // cancelled sweep leaves it to the next one: it's shutting down, and
+    // pruning is disk work the token can't interrupt (#3028).
+    if cancel.is_cancelled() {
+        return report;
+    }
     let dir = volumes_dir.to_path_buf();
     let destination = uploader.map(|uploader| uploader.destination().to_string());
     match tokio::task::spawn_blocking(move || prune(&dir, retain, destination.as_deref())).await {
@@ -389,7 +395,7 @@ async fn export_snapshot(
     // Dropping the spool deletes it and closes the last handle on a file
     // that may be gigabytes, which waits on the filesystem journal: that
     // runs on the blocking pool, not on this worker (#2565).
-    let spooled = tokio::task::spawn_blocking(move || {
+    let archiving = tokio::task::spawn_blocking(move || {
         spool_archive(
             &snapshot_dir,
             &spool_dir,
@@ -397,17 +403,29 @@ async fn export_snapshot(
             deadline,
             &archive_cancel,
         )
-    })
-    .await
-    .map_err(|e| format!("archive task: {e}"))?
-    .map(crate::off_runtime_drop::DropOffRuntime::new)?;
+    });
+    // The archiver checks the token before each write, but a write (or a
+    // close, or a free-space read) that a stalled disk is holding can't be
+    // interrupted, so the sweep stops waiting for it instead (#3028). The
+    // task finishes on its own thread, and the spool file it made deletes
+    // itself when it's dropped there.
+    let spooled = tokio::select! {
+        archived = archiving => archived
+            .map_err(|e| format!("archive task: {e}"))?
+            .map(crate::off_runtime_drop::DropOffRuntime::new)?,
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+    };
 
     let published = publish_spooled(volumes_dir, uploader, meta, &spooled, cancel).await;
     // Waited for, not left to a detached drop: the next export reads the
     // spool's free space for its quota, and a caller sees an empty spool
-    // once this returns (#2600). A cancelled export still drops the spool
-    // off the runtime, through the wrapper's own `Drop`.
-    spooled.drop_and_wait().await;
+    // once this returns (#2600). A cancelled sweep has no next export, so
+    // it stops waiting; the spool is still dropped off the runtime, by the
+    // blocking task `drop_and_wait` started or by the wrapper's own `Drop`.
+    tokio::select! {
+        () = spooled.drop_and_wait() => {}
+        _ = cancel.cancelled() => {}
+    }
     published
 }
 
@@ -498,6 +516,9 @@ fn spool_archive(
     };
     let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
+    // The workload writes this volume and Bun runs as root: following a
+    // link it planted would archive whatever host file the link names.
+    builder.follow_symlinks(false);
     builder
         .append_dir_all(".", snapshot_dir)
         .map_err(|e| format!("tar: {e}"))?;
@@ -617,10 +638,16 @@ async fn upload_archive(
         ExistingArchive::Absent => {}
     }
 
-    let mut upload = tokio::time::timeout_at(deadline, uploader.store.put_multipart(key))
-        .await
-        .map_err(|_| timed_out())?
-        .map_err(|e| format!("put: {e}"))?;
+    // Starting the upload is a request of its own (S3's
+    // CreateMultipartUpload), and a stalled store can hold it until the
+    // deadline (#3028). Cancelled here, an upload the store did start has
+    // no handle to abort it with; a bucket lifecycle rule clears those.
+    let mut upload = tokio::select! {
+        result = tokio::time::timeout_at(deadline, uploader.store.put_multipart(key)) => result
+            .map_err(|_| timed_out())?
+            .map_err(|e| format!("put: {e}"))?,
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+    };
     // A second descriptor on the same open file, not a second open by
     // path: `dup` never touches the disk. It shares the spool's offset,
     // which the write left at the end, so the upload seeks back first.
@@ -1426,32 +1453,158 @@ mod tests {
         assert_eq!(report.uploaded, 1, "{:?}", report.errors);
     }
 
-    /// Cancelling mid-upload (Bun shutting down) stops the export and
-    /// leaves no receipt.
-    #[tokio::test]
-    async fn cancelling_mid_upload_leaves_no_receipt() {
-        let volumes_dir = tempfile::tempdir().unwrap();
-        fake_snapshot(volumes_dir.path(), &meta("db", "/data", "1000", 1000), b"x");
-        let stalled = store_uploader(stalled_store(), "memory:///shared", "n");
+    /// Where a [`StallingStore`] stops answering.
+    #[derive(Debug, Clone, Copy)]
+    enum StallAt {
+        /// Starting the multipart upload (S3's CreateMultipartUpload).
+        CreateUpload,
+        /// Sending a part.
+        Part,
+    }
+
+    /// An in-memory store that never answers at one point and says when
+    /// it got there, so a test can cancel at exactly that moment instead
+    /// of after a guessed delay (#3028).
+    #[derive(Debug)]
+    struct StallingStore {
+        inner: object_store::memory::InMemory,
+        at: StallAt,
+        stalled: Arc<tokio::sync::Notify>,
+    }
+
+    impl std::fmt::Display for StallingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "stalling store")
+        }
+    }
+
+    /// Say the store has stalled, then never finish.
+    async fn stall(stalled: &tokio::sync::Notify) -> ! {
+        // `notify_one` keeps a permit, so a waiter that subscribes late
+        // still hears it.
+        stalled.notify_one();
+        std::future::pending().await
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for StallingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            if let StallAt::CreateUpload = self.at {
+                stall(&self.stalled).await;
+            }
+            Ok(Box::new(StallingUpload {
+                inner: self.inner.put_multipart_opts(location, options).await?,
+                stalled: self.stalled.clone(),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A multipart upload whose parts never land.
+    #[derive(Debug)]
+    struct StallingUpload {
+        inner: Box<dyn object_store::MultipartUpload>,
+        stalled: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::MultipartUpload for StallingUpload {
+        fn put_part(&mut self, _data: PutPayload) -> object_store::UploadPart {
+            let stalled = self.stalled.clone();
+            Box::pin(async move { stall(&stalled).await })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.inner.abort().await
+        }
+    }
+
+    /// Run a sweep that cancels the moment `stalled` fires, and give it
+    /// ten seconds to stop. Then check it uploaded nothing, said it was
+    /// cancelled and wrote no receipt.
+    async fn assert_cancelled_sweep_stops(
+        volumes_dir: &Path,
+        uploader: &SnapshotUploader,
+        stalled: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            stalled.await;
             trigger.cancel();
         });
 
         let report = tokio::time::timeout(
             Duration::from_secs(10),
             snapshot_tick(
-                volumes_dir.path(),
+                volumes_dir,
                 7,
-                Some(&stalled),
+                Some(uploader),
                 SystemTime::UNIX_EPOCH,
                 &cancel,
             ),
         )
         .await
-        .expect("cancellation must stop the upload");
+        .expect("cancellation must stop the export");
         assert_eq!(report.uploaded, 0);
         assert!(
             report
@@ -1461,12 +1614,105 @@ mod tests {
             "{:?}",
             report.errors
         );
-        let snapshots = SnapshotManager::new(volumes_dir.path());
+        let snapshots = SnapshotManager::new(volumes_dir);
         assert!(
             snapshots.list("default", "db").unwrap()[0]
                 .exports
                 .is_empty()
         );
+    }
+
+    /// Cancelling mid-upload (Bun shutting down) stops the export and
+    /// leaves no receipt.
+    #[tokio::test]
+    async fn cancelling_mid_upload_leaves_no_receipt() {
+        let volumes_dir = tempfile::tempdir().unwrap();
+        fake_snapshot(volumes_dir.path(), &meta("db", "/data", "1000", 1000), b"x");
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let store = StallingStore {
+            inner: object_store::memory::InMemory::new(),
+            at: StallAt::Part,
+            stalled: stalled.clone(),
+        };
+        let uploader = store_uploader(Arc::new(store), "memory:///shared", "n");
+
+        assert_cancelled_sweep_stops(volumes_dir.path(), &uploader, async move {
+            stalled.notified().await
+        })
+        .await;
+    }
+
+    /// A store that never answers the request starting a multipart upload
+    /// doesn't hold a cancelled sweep until the stage deadline.
+    #[tokio::test]
+    async fn cancelling_while_the_upload_is_being_started_stops_the_export() {
+        let volumes_dir = tempfile::tempdir().unwrap();
+        fake_snapshot(volumes_dir.path(), &meta("db", "/data", "1000", 1000), b"x");
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let store = StallingStore {
+            inner: object_store::memory::InMemory::new(),
+            at: StallAt::CreateUpload,
+            stalled: stalled.clone(),
+        };
+        let uploader = store_uploader(Arc::new(store), "memory:///shared", "n");
+
+        assert_cancelled_sweep_stops(volumes_dir.path(), &uploader, async move {
+            stalled.notified().await
+        })
+        .await;
+    }
+
+    /// Set once [`held_disk`] is holding the archiver.
+    static DISK_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Set to let [`held_disk`] go.
+    static DISK_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A disk that doesn't answer: the archiver's free-space read blocks
+    /// its blocking-pool thread until the test lets it go (or 30 s pass),
+    /// the way a write held by a stalled disk would. Only
+    /// `cancelling_while_the_disk_holds_the_archiver_stops_the_export`
+    /// uses it.
+    fn held_disk(path: &Path) -> Result<DiskSpace, String> {
+        use std::sync::atomic::Ordering;
+        DISK_HELD.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !DISK_RELEASED.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        roomy_disk(path)
+    }
+
+    /// Lets [`held_disk`] go when dropped, so a failed assertion doesn't
+    /// leave the runtime waiting on its thread.
+    struct ReleaseDisk;
+
+    impl Drop for ReleaseDisk {
+        fn drop(&mut self) {
+            DISK_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Archiving runs on the blocking pool, where the token can't interrupt
+    /// a call the disk is holding. The sweep stops waiting for it anyway
+    /// (#3028).
+    #[tokio::test]
+    async fn cancelling_while_the_disk_holds_the_archiver_stops_the_export() {
+        let _release = ReleaseDisk;
+        let volumes_dir = tempfile::tempdir().unwrap();
+        fake_snapshot(volumes_dir.path(), &meta("db", "/data", "1000", 1000), b"x");
+        let mut uploader = store_uploader(
+            Arc::new(object_store::memory::InMemory::new()),
+            "memory:///shared",
+            "n",
+        );
+        uploader.spool_space = held_disk;
+
+        assert_cancelled_sweep_stops(volumes_dir.path(), &uploader, async {
+            while !DISK_HELD.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
     }
 
     // -- power cuts between upload and receipt (#287) ------------------------
@@ -1805,5 +2051,122 @@ mod tests {
             total: 4096 * GIB,
         };
         assert_eq!(spool_quota(large), 0);
+    }
+
+    /// One archive entry: path, type, link target and content.
+    type ArchiveEntry = (PathBuf, tar::EntryType, Option<PathBuf>, Vec<u8>);
+
+    /// Every entry of a `.tar.gz` spool file, plus the whole decompressed
+    /// tar stream.
+    fn archive_entries(path: &Path) -> (Vec<ArchiveEntry>, Vec<u8>) {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_end(&mut raw)
+            .unwrap();
+        let mut tar = tar::Archive::new(raw.as_slice());
+        let mut entries = Vec::new();
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().into_owned();
+            let kind = entry.header().entry_type();
+            let target = entry.link_name().unwrap().map(|link| link.into_owned());
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            entries.push((name, kind, target, content));
+        }
+        (entries, raw)
+    }
+
+    /// A workload owns its volume, so it can plant a symlink there to any
+    /// host path. Bun archives the snapshot as root: following the link
+    /// would copy the host file into the object store. The archive must
+    /// hold the link itself, and nothing behind it.
+    #[test]
+    fn spool_archive_keeps_symlinks_as_links_and_never_reads_their_targets() {
+        let host = tempfile::tempdir().unwrap();
+        let marker = b"HOST-SECRET-7f3a9c";
+        let secret_file = host.path().join("shadow");
+        std::fs::write(&secret_file, marker).unwrap();
+        let secret_dir = host.path().join("private");
+        std::fs::create_dir(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("key"), marker).unwrap();
+
+        let snapshot = tempfile::tempdir().unwrap();
+        std::fs::write(snapshot.path().join("state"), b"ordinary").unwrap();
+        std::os::unix::fs::symlink(&secret_file, snapshot.path().join("file-link")).unwrap();
+        std::os::unix::fs::symlink(&secret_dir, snapshot.path().join("dir-link")).unwrap();
+
+        let spool = tempfile::tempdir().unwrap();
+        let spooled = spool_archive(
+            snapshot.path(),
+            spool.path(),
+            roomy_disk,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let (entries, raw) = archive_entries(spooled.file.path());
+
+        for (link, target) in [("file-link", &secret_file), ("dir-link", &secret_dir)] {
+            let entry = entries
+                .iter()
+                .find(|(name, ..)| name.ends_with(link))
+                .unwrap_or_else(|| panic!("archive has no {link} entry: {entries:?}"));
+            assert_eq!(entry.1, tar::EntryType::Symlink, "{link}");
+            assert_eq!(entry.2.as_deref(), Some(target.as_path()), "{link}");
+            assert!(entry.3.is_empty(), "{link} carries content");
+        }
+        assert!(
+            !entries
+                .iter()
+                .any(|(name, ..)| name.ends_with("dir-link/key")),
+            "the linked directory was descended into: {entries:?}"
+        );
+        assert!(
+            !raw.windows(marker.len()).any(|window| window == marker),
+            "a host file behind a symlink reached the archive"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(name, _, _, content)| name.ends_with("state") && content == b"ordinary")
+        );
+    }
+
+    /// The export pass end to end: a link planted in the snapshot reaches a
+    /// `file://` destination as a link, and the host file it names doesn't.
+    #[tokio::test]
+    async fn exported_archive_holds_a_planted_symlink_not_the_host_file() {
+        let host = tempfile::tempdir().unwrap();
+        let marker = b"HOST-SECRET-c41d08";
+        let secret_file = host.path().join("shadow");
+        std::fs::write(&secret_file, marker).unwrap();
+
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"snapshot-content");
+        let dir = SnapshotManager::new(volumes_dir.path()).snapshot_path(&snapshot);
+        std::os::unix::fs::symlink(&secret_file, dir.join("planted")).unwrap();
+        let uploader = file_uploader(dest.path(), "node-a");
+
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "errors: {:?}", report.errors);
+        let listed = SnapshotManager::new(volumes_dir.path())
+            .list("default", "db")
+            .unwrap();
+        let archive = Path::new("/").join(&listed[0].exports[0].archive);
+        let (entries, raw) = archive_entries(&archive);
+
+        let planted = entries
+            .iter()
+            .find(|(name, ..)| name.ends_with("planted"))
+            .unwrap_or_else(|| panic!("archive has no planted link: {entries:?}"));
+        assert_eq!(planted.1, tar::EntryType::Symlink);
+        assert_eq!(planted.2.as_deref(), Some(secret_file.as_path()));
+        assert!(
+            !raw.windows(marker.len()).any(|window| window == marker),
+            "the host file behind the link reached the destination"
+        );
     }
 }

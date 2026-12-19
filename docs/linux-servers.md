@@ -34,6 +34,11 @@ Every node must meet the following minimum specification:
 - **BPF filesystem**: `bpffs` mounted at `/sys/fs/bpf`.
 - **Resources**: At least 2 CPU cores, 2 GiB RAM, and 10 GiB available disk space per node.
 - **Required packages**: `runc`, `uidmap`, `iptables`, `iproute2`, `nftables`, `btrfs-progs`, and `curl`.
+  runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, Ubuntu 24.04's 1.3.4 among them, can
+  lose a fast `runc exec` command's exit
+  ([runc#5208](https://github.com/opencontainers/runc/issues/5208)). Bun works
+  around it and `relish wtf` notes it; take 1.3.6 or 1.4.2 when your
+  distribution ships them.
 - **Optional**: `buildah` on at least one node, for `relish build`. Nodes without it hand builds to one that has it.
 
 Install the required packages on all three nodes:
@@ -137,8 +142,8 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH; the release has x86_64 and aarch64 builds" >&2 ;;
 esac
 
-# Release version to install (e.g. v0.3.5 or vX.Y.Z)
-VERSION="v0.3.5"
+# Release version to install (e.g. v0.3.6 or vX.Y.Z)
+VERSION="v0.3.6"
 BASE_URL="https://github.com/reliaburger/reliaburger/releases/download/${VERSION}"
 
 # Download binaries and SHA256SUMS into /tmp
@@ -165,7 +170,7 @@ relish --version
 ```
 
 Each prints its version and the commit it was built from, such as
-`bun 0.3.5 (6c93075)`. Every node should print the same commit.
+`bun 0.3.6 (66882e5)`. Every node should print the same commit.
 
 *(Optional: If building from source instead of using pre-built releases, install
 `build-essential clang llvm libbpf-dev` (the static job executor helpers need a
@@ -197,6 +202,27 @@ This only matters on a node with unprivileged local accounts: a jump host, a
 CI runner's user, a shared lab machine. The appliance image has none. If yours
 does, also keep that group out of your directory service: no real user should
 have gid 2,000,000,000.
+
+### 2.3 Keep Bun's code in memory
+
+Bun locks its own code in memory at startup, so the node agent never waits
+on the disk for an instruction when memory runs short. The kernel's default
+lets memory compaction move locked pages, and under memory pressure that
+undoes the lock: compaction splits the large page-cache blocks that hold
+Bun's code, the split unmaps them, and the kernel then drops them. Bun's
+next instruction from those pages waits for the disk, which on a busy node
+can stall its agent loop for most of a second. Turn that off on every node:
+
+```sh
+echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/60-reliaburger-memory.conf
+sudo sysctl -p /etc/sysctl.d/60-reliaburger-memory.conf
+```
+
+The appliance image and the quickstart's VMs set this already. `relish setup
+--ssh` doesn't change kernel settings on machines you own, so set it yourself
+there too. With it set, compaction leaves locked pages alone; the cost is
+only that a few large allocations may not find room they otherwise would.
+Bun warns at startup while it's still `1`.
 
 ---
 
@@ -603,8 +629,8 @@ curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only
 # The macOS build is Apple silicon only (arm64)
 ARCH="aarch64"
 
-# Release version to install (e.g. v0.3.5 or vX.Y.Z)
-VERSION="v0.3.5"
+# Release version to install (e.g. v0.3.6 or vX.Y.Z)
+VERSION="v0.3.6"
 BASE_URL="https://github.com/reliaburger/reliaburger/releases/download/${VERSION}"
 
 # Download relish binary and SHA256SUMS into /tmp
@@ -872,8 +898,9 @@ Reliaburger includes a built-in chaos engineering subsystem (Smoker) for injecti
 Faults can take down real traffic, so Bun enforces a server-side safety policy
 (the `[testing]` section in `node.toml`). The node configs above leave it out
 on purpose: with no `[testing]` section, the safety class is `unknown`, which
-is protected, and every fault is refused (`403: cluster policy does not allow
-this operation`).
+is protected, and every fault is refused (`403: fault injection is off on
+this cluster: inject_workload_faults isn't in [testing] allowed_operations
+...`).
 
 Only opt in on a test cluster you're happy to break. Add this to
 `/etc/reliaburger/node.toml` on every node, then restart the nodes one at a

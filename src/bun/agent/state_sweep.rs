@@ -57,9 +57,14 @@ impl Incarnation {
 /// Whether the sweep watches an app in `state` for its process exiting.
 /// A `HealthWait` app's process is started, so a crash before its first
 /// healthy probe is an exit like any other: no probe would notice, because
-/// a startup probe that fails only counts towards giving up.
+/// a startup probe that fails only counts towards giving up. An
+/// `Unhealthy` (not ready) app stays up for its `restart_after`, or for
+/// good with `restart = false`, so a crash then is an exit too (#634).
 pub(super) fn watches_exit(state: ContainerState) -> bool {
-    matches!(state, ContainerState::HealthWait | ContainerState::Running)
+    matches!(
+        state,
+        ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy
+    )
 }
 
 /// One instance the sweep asks the runtime about.

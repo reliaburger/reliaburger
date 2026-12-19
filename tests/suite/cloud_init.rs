@@ -4,12 +4,12 @@
 //! what `relish setup --ssh` and the installer really need, from their own
 //! code: the user it creates is the one the playbook's setup line logs in
 //! as, with passwordless sudo and key-only login; its packages are exactly
-//! the ones setup installs; it carries no secret; and the install and setup
-//! lines next to it use flags that exist.
+//! the ones setup installs, then Buildah for builds; it carries no secret;
+//! and the install and setup lines next to it use flags that exist.
 
 use std::process::Command;
 
-use reliaburger::relish::quickstart::server::PACKAGES;
+use reliaburger::relish::quickstart::server::{BUILD_PACKAGES, PACKAGES};
 
 use super::website::read;
 
@@ -79,22 +79,31 @@ fn setup_logs_in_as_the_user_the_user_data_creates() {
             "{line}"
         );
     }
-    let wait = read(CHAPTER);
+    // A fresh machine's host key is unknown, so the agent's own first
+    // `ssh` stopped at "Host key verification failed" (#2557, gap 1).
+    // Setup waits for cloud-init now, and meets each machine first, with
+    // --accept-new-host-keys once the human has said yes.
+    let chapter = read(CHAPTER);
     assert!(
-        wait.contains(&format!("`ssh {name}@<address> cloud-init status --wait`")),
-        "the playbook waits for cloud-init as {name}"
+        !chapter.contains(&format!("`ssh {name}@<address> cloud-init status --wait`")),
+        "the playbook has the agent ssh to a machine before setup has its host key"
     );
+    assert!(chapter.contains("waits for cloud-init"), "{name}");
+    assert!(chapter.contains("--accept-new-host-keys"));
 }
 
+/// Setup's packages, then Buildah, without which the tour's first
+/// `relish build` fails on every node (#2557, gap 2).
 #[test]
-fn the_packages_are_exactly_the_ones_setup_installs() {
+fn the_packages_are_the_ones_setup_installs_and_buildah() {
     let packages: Vec<String> = parsed()["packages"]
         .as_array()
         .unwrap()
         .iter()
         .map(|package| package.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(packages, PACKAGES);
+    let expected: Vec<&str> = PACKAGES.iter().chain(&BUILD_PACKAGES).copied().collect();
+    assert_eq!(packages, expected);
 }
 
 #[test]

@@ -295,7 +295,7 @@ async fn a_published_green_instance_is_starting_while_blue_drains() {
     });
 
     fn bg_config() -> Config {
-        Config::parse(
+        Config::parse(&listening(
             r#"
                 [app.web]
                 image = "myapp:v1"
@@ -305,7 +305,7 @@ async fn a_published_green_instance_is_starting_while_blue_drains() {
                 strategy = "blue-green"
                 health_timeout = "1s"
             "#,
-        )
+        ))
         .unwrap()
     }
 
@@ -463,9 +463,9 @@ async fn roll_against(
 }
 
 fn rolling_config(image: &str, replicas: u32) -> Config {
-    Config::parse(&format!(
+    Config::parse(&listening(&format!(
         "[app.web]\nimage = '{image}'\nport = 8080\nreplicas = {replicas}\n"
-    ))
+    )))
     .unwrap()
 }
 

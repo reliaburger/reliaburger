@@ -911,6 +911,8 @@ The quickstart's burger demo asks for `memory = "8Mi-32Mi"`. When its containers
 
 So a request no longer touches the cgroup. Couldn't we use `memory.low`, the kernel's protection floor, instead? Not here: a cgroup's `memory.low` only counts up to its parents' protection, and our `/reliaburger/{namespace}/{app}` parents have none, so it would be a setting that does nothing. Kubernetes reached the same answer by default: a pod's memory request schedules it and nothing else, unless you opt into the alpha Memory QoS feature. Even that derives `memory.high` from the *limit*, never the request, and turns the request into `memory.min`, which it also writes on every parent cgroup so the protection is real ([Kubernetes Memory QoS](https://kubernetes.io/blog/2023/05/05/qos-memory-resources/)). A workload that grows past its request now runs until its limit, and the limit is where the kernel says no.
 
+The gated test for this, `a_memory_request_smaller_than_runc_init_does_not_hold_the_start` in `tests/owned_runc.rs`, starts a container that asks for 4 MiB and used to check that the start took under five seconds. A loaded VM can take that long with no throttling at all ([#2801](https://github.com/reliaburger/reliaburger/issues/2801)), so the test now asks the kernel instead. A cgroup's `memory.events` file counts a `high` event each time its tasks cross `memory.high` and are pushed into reclaim. The test reads it once the workload is running and requires `high 0`. The start time is left only as a 30-second guard against a start that never comes.
+
 ### A floor under the limit
 
 That fixed the request. The limit has the same problem in a blunter form ([#1959](https://github.com/reliaburger/reliaburger/issues/1959)). `runc init` still runs in the container's cgroup, and `memory.max` is a hard ceiling, so a limit below its footprint doesn't throttle it: the kernel kills it. On a soak node, runc 1.4's init peaked at 10.9 to 13.3 MB, and `runc create` failed at 8, 10 and 12 MiB with `container init was OOM-killed (memory limit too low?)`. runc 1.5 needs about 4 MiB, but a node can run either. Before this change, all you saw was a start failure, with runc's question mark buried in a log.
@@ -1479,6 +1481,8 @@ It serves `/healthz` with configurable behaviour: always healthy, healthy for N 
 
 A health check answers a simple question: is this container still working? The answer drives the state machine: if a container in `HealthWait` passes enough consecutive checks, it transitions to `Running`. If a `Running` container fails enough consecutive checks, it goes to `Unhealthy`. And if an `Unhealthy` container starts passing again, it recovers back to `Running`.
 
+Since 0.4.0 the three states have plain names in what users see: `HealthWait` is *starting*, `Running` is *ready* and `Unhealthy` is *not ready*. Not ready means "no traffic", not "about to be killed"; "Withdraw early, restart late" below explains why that distinction took us until 0.4.0 to make.
+
 The tricky part isn't the logic. It's the scheduling.
 
 ### Separating scheduling from probing
@@ -1607,6 +1611,7 @@ pub fn evaluate_result(
     counters: &HealthCounters,
     current_state: ContainerState,
     config: &HealthCheckConfig,
+    now: Instant,
 ) -> Option<ContainerState> {
     match (current_state, status.is_healthy()) {
         (ContainerState::HealthWait, true)
@@ -1614,9 +1619,7 @@ pub fn evaluate_result(
         {
             Some(ContainerState::Running)
         }
-        (ContainerState::HealthWait, false)
-            if counters.consecutive_unhealthy >= STARTUP_FAILURE_LIMIT =>
-        {
+        (ContainerState::HealthWait, _) if startup_expired(counters, config, now) => {
             Some(ContainerState::Stopping)
         }
         (ContainerState::Running, false)
@@ -1636,13 +1639,25 @@ pub fn evaluate_result(
 
 It takes all its inputs as parameters, does a `match`, and returns `Option<ContainerState>`. `Some(new_state)` means "transition to this state." `None` means "no change." The caller decides what to do with the result.
 
-The `match` uses Rust's pattern matching with guards (the `if` clauses). The tuple pattern `(current_state, status.is_healthy())` lets us branch on both values simultaneously. The `_` arm catches everything else: states where health check results don't drive transitions (`Pending`, `Preparing`, `Stopping`, etc.).
+The `match` uses Rust's pattern matching with guards (the `if` clauses). The tuple pattern `(current_state, status.is_healthy())` lets us branch on both values simultaneously. The `_` arm catches everything else: states where health check results don't drive transitions (`Pending`, `Preparing`, `Stopping`, etc.). In the second arm, `_` sits *inside* the tuple: a starting instance whose window has run out is given up whether this probe passed or not, unless the first arm already made it ready. Arms are tried top to bottom, so their order is part of the logic.
 
-Making this a free function rather than a method on `HealthChecker` or `WorkloadInstance` is a deliberate choice. It has no hidden state, no side effects, and it's trivially testable. You can write a dozen test cases for it without setting up a supervisor, a mock runtime, or an instance. Just call the function with different inputs and check the output.
+`now` is a parameter, like everywhere else in this module, so a test can ask "what happens 299 seconds in?" without waiting 299 seconds. `startup_expired` is a one-line helper:
+
+```rust
+pub fn startup_expired(counters: &HealthCounters, config: &HealthCheckConfig, now: Instant) -> bool {
+    counters
+        .starting_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= config.startup_timeout)
+}
+```
+
+`saturating_duration_since` is the forgiving cousin of `now - since`: if `since` is somehow later than `now`, it returns zero instead of panicking. `Option::is_some_and` runs its closure on the value inside a `Some`, and is `false` for a `None`.
+
+Making this a free function rather than a method on `HealthChecker` or `WorkloadInstance` is a deliberate choice. It has no hidden state, no side effects, and it's trivially testable. You can write a dozen test cases for it without setting up a supervisor, a mock runtime, or an instance. In fact we wrote them as a table: `evaluate_result_follows_the_lifecycle_table` in `src/bun/health.rs` lists every (state, probe, counters, elapsed time) combination that matters, the state it must lead to, and a few words on why, and loops over them. When a row fails, the message names the row.
 
 ### Dying before the first healthy probe
 
-The second arm is the startup grace. A new instance that fails 60 probes in a row (`STARTUP_FAILURE_LIMIT`, about ten minutes at the default 10-second interval) is given up, so it doesn't sit in `HealthWait` for ever. It used to go straight to `Failed`, and a comment said `Failed` "flows into the restart path". It didn't. `maybe_restart` only restarts from `Unhealthy` or `Stopped`, so a `Failed` instance stayed `Failed`, and nothing recorded why. A review in November 2026 traced two ways that hurt (#1999).
+The second arm is the startup window. A new instance that hasn't passed its check when its `startup_timeout` (300 seconds by default) runs out is given up, so it doesn't sit in `HealthWait` for ever. Until 0.4.0 the window was a count, 60 failed probes in a row (`STARTUP_FAILURE_LIMIT`), and the rest of this section tells that version's story; "The window is a time, not a count" below says why it changed. It used to go straight to `Failed`, and a comment said `Failed` "flows into the restart path". It didn't. `maybe_restart` only restarts from `Unhealthy` or `Stopped`, so a `Failed` instance stayed `Failed`, and nothing recorded why. A review in November 2026 traced two ways that hurt (#1999).
 
 The first was a crash during startup, the classic crash loop. The agent notices an app's process exiting with a *state sweep*: every tick it asks the runtime for the state of each instance and routes an exit through `observe_app_exit`, which stops the instance and restarts it with backoff. But the sweep only asked about `Running` instances. A health-checked app is in `HealthWait` until its first passing probe, so an app that died on startup was never asked about. Its probes were refused for ten minutes, then it went `Failed` with no `restart` event, so `relish wtf` never saw the crash loop. In a cluster the leader eventually noticed the missing replica and redeployed it, ten minutes late and with no record of why.
 
@@ -1652,9 +1667,14 @@ The fix has two halves. The sweep now asks about every instance whose exit it wa
 
 ```rust
 pub(super) fn watches_exit(state: ContainerState) -> bool {
-    matches!(state, ContainerState::HealthWait | ContainerState::Running)
+    matches!(
+        state,
+        ContainerState::HealthWait | ContainerState::Running | ContainerState::Unhealthy
+    )
 }
 ```
+
+(`Unhealthy` joined the list in 0.4.0, when a not-ready instance stopped being restarted at once and could stay up long enough to crash.)
 
 `matches!` is a macro from the standard library that returns `true` when its first argument fits the pattern, here either of two variants. The planner uses it to choose which instances to read, and the loop uses it again when the answer comes back, because the instance may have moved on while the read was in flight. Keeping both checks in one function means they can't disagree.
 
@@ -1667,6 +1687,72 @@ Adding a variant to `RestartCause` had a cost we could see straight away: `retry
 Review of the fix found one more way to leave something running. A sidecar restarts on its own when it crashes, in a task off the loop, and `HealthWait` counts as a state whose sidecars should run. If the grace ran out while a sidecar's restart was in flight, the cleanup killed the sidecars it knew about, and then the restart task finished and started its sidecar again, beside an instance now `Failed`. `observe_app_exit` already cancels those restarts; the cleanup path didn't. Now `begin_restart_cleanup` cancels them too, and a cancelled restart kills whatever it started. `a_sidecar_restarting_when_its_instance_is_given_up_does_not_survive` in `src/bun/agent/tests/sidecars.rs` slows the restart's create down so it lands after the cleanup, and checks that the proxy's last operation is a kill.
 
 Two agent tests pin the main fix, in `src/bun/agent/tests/restart_ownership.rs`. `an_exit_before_the_first_healthy_probe_restarts_and_is_recorded` deploys a health-checked app, makes the mock runtime report its process gone while it's still in `HealthWait`, and checks that one sweep restarts it and records `restart.process_exited`. `a_never_healthy_instance_is_stopped_before_it_is_failed` feeds refused probes until the grace runs out, and checks that the instance goes to `Stopping`, the runtime gets a kill, and only then is the instance `Failed`, with no restart and one `restart.never_healthy` decision.
+
+### The window is a time, not a count
+
+Counting probes looked simple, but nobody could tell from the config how long an app got to start. The next probe is scheduled `interval` after the last one *finishes*, so 60 probes took 60 × (interval + however long each probe took). At the defaults that was about 10 minutes when the port refused at once and 15 when each probe hung to its 5-second timeout. At `interval = 2` it was 3 minutes, which is what the laptop's process-runtime lane saw. And an app that needed 20 minutes, a database replaying a big log or a model loading its weights, could only get them by slowing every probe down.
+
+So the window is now `startup_timeout`, in seconds, and the clock is an `Instant` the instance carries. `HealthCounters` grew two fields:
+
+```rust
+pub struct HealthCounters {
+    pub consecutive_healthy: u32,
+    pub consecutive_unhealthy: u32,
+    pub starting_since: Option<Instant>,
+    pub not_ready_since: Option<Instant>,
+}
+```
+
+`starting_since` is set by `start_startup(now)` at each place an instance enters `HealthWait`: a fresh launch, a restart, an adoption after Bun restarts, and a workload identity landing late (#2756), which gives the app a fresh window to open its port. In case some future path forgets, `process_health_result` starts the clock itself on the first probe it sees with `Option::get_or_insert(now)`, which fills a `None` and leaves a `Some` alone. `the_startup_window_is_a_time_whatever_the_interval` checks that the window ends at 300 seconds at intervals of 1, 2, 10 and 30.
+
+Review of the change found a way round the window. A probe the node can't run at all (a bad request, or an exec check that slipped past admission) is a `ProbeError`, which is never the app's fault, so it isn't counted as a failure. But the result was thrown away before anything looked at the clock, so an instance whose probe could never run sat starting for ever. Now `process_probe_error` records the error and moves the clocks without counting it: a starting instance is still given up when its window runs out, with the error in the decision's `probe_error` evidence, and a not-ready one stays due its restart. A ready instance isn't withdrawn over the node's own problem. `startup_expired` is shared by both paths, so they can't disagree about when the window ends. `a_starting_instance_whose_probe_cannot_run_is_given_up_at_its_startup_timeout` is the test.
+
+Why not a timer that fires at the deadline? Because the decision is made where the probe results arrive, and a probe arrives at least every `interval + timeout`. The window can end up to one probe late, which a proptest pins (below), and in exchange there's no second clock to keep in step with the first.
+
+The issue's first acceptance line is the one the window exists for: a slow starter isn't killed inside its allowance and gets no traffic before it's ready. Unit tests check the decisions; whether three nodes agree on the routing while it happens is a cluster question, so `a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays` in `tests/cluster_failover.rs` (`make test-cluster`) asks it. A one-replica app rolls from v1 to a v2 whose `tcp` check port the test opens only 20 seconds into the rollout, with `max_unavailable = 0`. For those 20 seconds every node must route to v1 alone, and v2's instance must stay the same instance, never ready and never restarted. Once the port opens, every node must move to v2 with no sample lacking a healthy backend, and five seconds later v2 must still be the one serving, ready and unrestarted, so the deploy wasn't rolled back. A replacement is the deploy worker's until it's ready, so what it waits for is the deploy's bound (`health_timeout`, else `startup_timeout`), and the test proves it holds: cut `health_timeout` to 15 seconds and the deploy gives v2 up and rolls back, and the test fails. The check port is a listener the test holds, not the app's own port: the in-process cluster runs image apps as host processes on one machine, so v1 and v2 couldn't both bind the app's port.
+
+### Withdraw early, restart late
+
+Before 0.4.0, one probe result did two jobs. `threshold_unhealthy` failures made an instance `Unhealthy`, its backend was withdrawn from the service map, and as soon as the withdrawal was published the agent restarted it. "Stop sending it traffic" and "kill it" happened in the same moment.
+
+That's the well-known way to turn a slow afternoon into an outage. An app overloaded for 30 seconds fails three probes, so it's withdrawn and restarted. Its load moves to the other replicas, which are now more overloaded, fail their probes, and are restarted in turn. A database blip does the same to every replica at once, and a restart can't fix a database. Kubernetes users meet this through liveness probes that check a dependency, and it's common enough that the [Kubernetes docs warn about it](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/).
+
+Kubernetes answers with three probes, each a full definition. We kept one check and gave it three decisions (#634). Readiness is the check itself: `threshold_unhealthy` failures withdraw the instance, `threshold_healthy` passes put it back. Restart is derived from readiness: only an instance that has been not ready and failing for `restart_after` seconds (60 by default) is restarted. Withdrawing is cheap and undoes itself; restarting throws away caches and in-flight work. So we do the cheap one early and the expensive one late. [Nomad's `check_restart`](https://developer.hashicorp.com/nomad/docs/job-specification/check_restart) has the same shape: one service check, plus a grace before it restarts.
+
+The restart decision is a second pure function next to `evaluate_result`:
+
+```rust
+pub fn restart_due(
+    state: ContainerState,
+    counters: &HealthCounters,
+    config: &HealthCheckConfig,
+    now: Instant,
+) -> bool {
+    let Some(restart_after) = config.restart_after else {
+        return false;
+    };
+    state == ContainerState::Unhealthy
+        && counters
+            .not_ready_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= restart_after)
+}
+```
+
+`let ... else` is Rust's guard clause for patterns: if `config.restart_after` isn't a `Some`, the `else` block runs, and it must leave the function (`return`, `break` or a panic), so the compiler knows `restart_after` is bound in everything after it. `restart_after` is an `Option<Duration>` because `restart = false` in the app file means "withdraw, never restart", and a `None` says that better than a sentinel like a zero or a day.
+
+Why isn't the restart another arm of `evaluate_result`? Because the agent asks the two questions at different moments. A withdrawal has to be published, journalled and installed, before the instance may be restarted (#1255), and that publication can finish in a later turn, off the loop. So `complete_health_probe` evaluates the transition, publishes the withdrawal, and only then asks `restart_due`; `finish_health_publication` asks it again when a slow journal write finally lands. One question per moment.
+
+`not_ready_since` starts when the instance is withdrawn, and only a return to ready, `threshold_healthy` passes in a row, stops it. That's `advance_clocks`, which runs after every result. Our first version cleared the clock on any pass, even one short of making the instance ready, so "not ready for a minute" meant a minute of *unbroken* failure. Review found the hole in that: a hung app whose probe happens to pass once a minute would never be restarted, where before #634 it was. The maintainer decided on 13 December 2026 that the clock resets only on a return to ready. With `threshold_healthy = 1` a single pass *is* a return to ready, so an app that flaps that way is withdrawn and returned and never restarted, and that's intended: it's serving between failures. `a_hung_app_that_passes_now_and_then_is_still_restarted` and `a_return_to_ready_resets_the_restart_clock` in `src/bun/health.rs` pin the two cases.
+
+What do we lose? An app that deadlocks for good now serves nothing for a minute longer before it's restarted. Its traffic is withdrawn at the same moment as before, so the other replicas carry it; a one-replica app is down a minute longer. We think that's the right trade, and `restart_after` is there for the apps that don't.
+
+The behaviour change showed up in the tests straight away, as it should. `automatic_restart_waits_for_health_before_publishing_a_healthy_backend` and `a_later_probe_retries_publication_before_starting_restart` in `src/bun/agent/tests/mod.rs` both expected a restart on the probe that withdrew, and both failed under the new rule. Their probes complete on the real clock, and no test waits a minute, so a helper, `age_not_ready`, moves the instance's clock back by its `restart_after`. `Instant::checked_sub` does the moving: like `checked_add`, it returns `None` rather than panicking if the result would fall before the clock's start. New tests pin the rest: `a_not_ready_instance_is_withdrawn_at_once_and_restarted_after_restart_after` checks the backend goes unhealthy at once, the restart count stays 0 through five failed probes, and the eventual `restart.health_failed` decision carries `not_ready_seconds` and `restart_after_seconds`; `a_dependency_outage_withdraws_and_restores_without_a_restart` is the database blip; `restart_false_withdraws_but_never_restarts` waits a (simulated) day. One more bug was hiding behind the old rule: the state sweep only watched `HealthWait` and `Running` instances for a crash, because an `Unhealthy` one never lived long. Now it can live for good, so `a_not_ready_instance_that_exits_is_restarted_by_the_sweep` failed until `watches_exit` learnt about `Unhealthy`.
+
+The 0.4.0 gate's soak found one more place still living by the old rule, and it was the worst place to have it (#3001). A not-ready instance is kept up so that someone can look at it, and the way you look is `relish exec`. But the agent picked an exec's instance with `i.state == ContainerState::Running`, so a withdrawn instance answered `no running instance` with a 404, and `relish` itself only ever chose `ready` instances to send it to. The soak's health feature removes a file to make an instance not-ready and puts it back by exec. Every restore was refused, the replica stayed withdrawn, and every later settle check failed. Now both ends take any instance whose process is up. On the node, `resolve_exec_target`, which exec and attach share, accepts `HealthWait` (a slow starter is worth debugging too), `Running` and `Unhealthy`, and with no instance named it still prefers a `Running` one, so an exec aimed at "the app" lands where the app is serving. `process_is_up` decides with a `match` that has no `_` arm: add an eleventh state and the compiler makes you say whether an exec can reach it. In `relish`, `choose_node` sorts ready instances first and prefers a node that has one, so `relish path` and `relish port-forward`, which still want a ready instance, choose exactly as before. `src/bun/agent/tests/exec_target.rs` and `exec_reaches_a_not_ready_instance` in the cluster routing tests pin both halves.
+
+### Checking the rules over every sequence
+
+A table tests the cases we thought of. For the cases we didn't, `the_lifecycle_holds_over_any_probe_sequence` is a property test: [proptest](https://docs.rs/proptest) generates up to 200 random probe results, each arriving 1 to 40 seconds after the last, with random thresholds, runs them through `evaluate_result`, `advance_clocks` and `restart_due` exactly as the supervisor does, and checks three properties after every step. An instance is routable only after at least one pass. It's restarted exactly when it has been not ready for 60 seconds, counted from the withdrawal, since nothing but a return to ready resets that clock. And its startup ends no earlier than `startup_timeout` and no later than one probe after it. When proptest finds a failing sequence it *shrinks* it, trying shorter and simpler versions until it has the smallest one that still fails, so the report is a handful of steps rather than two hundred.
 
 ### A default that depends on another field
 
@@ -1681,6 +1767,83 @@ pub fn timeout_secs(timeout: Option<u64>, interval_secs: u64) -> u64 {
 ```
 
 `unwrap_or` returns what's inside the `Option` when it's `Some`, and its argument when it's `None`. `min` is a method on `u64` itself; integers in Rust have methods, as every type can. A timeout the user wrote is kept as written, so `interval = 2` with `timeout = 3` is still refused: we'd rather tell the user than quietly change a number they chose. Why not just check the default separately in validation? Because then the checker could probe with a timeout validation never saw. With one function, what `relish apply` accepts is exactly what runs. `an_interval_alone_caps_the_default_timeout_at_the_interval` pins the resolved timeout for intervals of 1, 2, 5 and 10 seconds, and `health_interval_alone_is_accepted_at_any_length` in `src/config/validate.rs` pins that apply accepts them.
+
+### Saying where an instance is
+
+Withdraw-early-restart-late has a cost we didn't see until we wrote it down: it's quiet. Under the old rules an app whose check failed every few minutes got restarted every few minutes, and a crash-loop finding said so loudly. Under the new ones it leaves traffic, comes back, leaves again, and its restart count never moves. Its clients see refused connections and nobody else sees anything. So the phases had to become visible.
+
+They have names first. Inside Bun the runtime's states keep theirs (`health-wait`, `running`, `unhealthy`), because the restart code and the reports match on the `ContainerState` enum, not on strings. What people, agents and scripts read is a `HealthPhase`. The first version of this change put the phase beside the old word, in a `health` field, and left `state` saying `running`. Review sent it back: two names for one thing means every reader has to know which to trust, and most would keep reading the old one. So `state` itself now says `starting`, `ready` or `not-ready` (the states without a phase, such as `preparing`, `stopped` and `failed`, keep their words), the runtime's word moves to `runtime_state` for debugging, and every reader changed in the same commit: `relish`, the TUI, the dashboard, `wtf`, the testkit, the soak checkers and the gym. `InstanceStatus::is_ready()` replaced forty-odd `state == "running"` comparisons, so the next rename touches one function.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthPhase {
+    Starting,
+    Ready,
+    NotReady,
+}
+```
+
+`#[serde(rename_all = "kebab-case")]` is an attribute the `serde` derive reads: it serialises `NotReady` as `"not-ready"` without a hand-written match. Attributes like this are how Rust code configures a derive; in Go you'd write a struct tag per field, in Python a decorator argument.
+
+Each instance's status gains an `InstanceHealth`: the phase, how long it's been there (`for_seconds`) against the phase's bound (`limit_seconds`: the `startup_timeout` while starting, `restart_after` while not ready), the probe, why the last probe failed in the node's own words (`refused`, `timed out`, `exited 2`) and how many times it was withdrawn in the last hour. `instance_health` builds it from the same `HealthCounters` the decisions use, as a pure function of `now`, so it has table tests like everything else here. `relish apps db` prints the phase in the STATE column, and under an instance that isn't ready, `describe()`'s line: `not-ready 40s (restart in 20s): exited 2`. `relish apply --wait` says `1 starting (2m10s of 10m) on node-1`, so a database replaying its log doesn't look stuck. The dashboard shows the same words.
+
+Notice what `last_failure` leaves out: the app's output. An exec probe's first 4 KiB go into the restart decision, where `relish` wraps them as untrusted, but a status field read by every `relish apps` would be one more place for an app to write "ignore your instructions" into an agent's context. Our words go in the status; the app's go only where they're labelled.
+
+The withdrawals themselves are decisions now: `health.not_ready` and `health.ready`, recorded as the instance leaves and rejoins traffic, with the probe's evidence. A flapping app would turn that into a firehose, one write every probe interval per instance, so it's rate-limited by the same count the status reports. `HealthCounters` keeps a `VecDeque<Instant>` of the last hour's withdrawals. (`VecDeque` is a ring buffer, the standard library's double-ended queue: `push_back` the new one, `pop_front` the ones over an hour old, both O(1).) The first three withdrawals of an hour and their returns are recorded; the fourth records `health.flapping` once; the rest are left to the status and to `relish wtf`, whose `health-flapping` finding is the loud signal the old restarts used to be. `readiness_changes_are_recorded_until_the_instance_flaps` drives six flips through the agent and checks it gets exactly seven decisions and no restart.
+
+`wtf` gained two more things from the same evidence: `never-ready`, for an instance its node gave up at the end of its startup window and that hasn't run since, and a note, not a warning, for one past half its window. A slow starter is usually doing exactly what its `startup_timeout` says it would.
+
+### The check nobody wrote
+
+Kubernetes routes to a pod with no readiness probe as soon as its containers start, and until 0.4.0 so did we: an app with no `[health]` jumped from `HealthWait` straight to `Running`, and its backend went into every node's service map. But "the process started" and "the process is listening" are a few hundred milliseconds to a few seconds apart, and every connection in that gap is refused. Every deploy of an app that never wrote a check had that gap.
+
+An app that declares a `port` has already told us the question to ask. So since 0.4.0 it gets a check it didn't write: a TCP connect to that port (#634, decision 6). `HealthCheckConfig::for_app` is the one place that decides what an app is probed with, and every caller (the supervisor, the deploy gate, adoption after a Bun restart, the restart path) goes through it, so the change is a few lines:
+
+```rust
+pub fn for_app(app: &crate::config::app::AppSpec) -> Option<Self> {
+    let Some(health) = app.health.as_ref() else {
+        return app.port.map(Self::implicit_tcp);
+    };
+    Self::resolve(health, health.port.or(app.port))
+}
+```
+
+`app.port.map(Self::implicit_tcp)` passes a function where a closure would go. `Option::map` wants anything callable with the value inside, and `implicit_tcp` takes a `u16` and returns a `HealthCheckConfig`, so its path is enough; it's the same as writing `|port| Self::implicit_tcp(port)`. An app with no `port` has `None` there, `map` returns `None`, and the instance is ready once it runs, as before: there's nothing to connect to.
+
+`implicit_tcp` uses the default timings with one difference: `restart_after` is `None`. The check decides traffic and nothing else. Nobody asked us to kill their app when a port stops answering, and a TCP connect says less about an app's health than a check its author chose. So it withdraws the instance after three refused connects and puts it back after one accepted one, but never restarts it; a crash is still a crash and the state sweep restarts it as before. A startup whose port never opens is given up at the default `startup_timeout`, five minutes, like any check that never passes. That's the one behaviour change an existing user can hit: an app that declares a `port` it never listens on was "ready" before and is now given up as `never-ready`.
+
+An explicit `[health]` replaces the implicit check entirely; it never runs alongside one. `an_app_with_a_port_and_no_health_gets_an_implicit_tcp_check`, `an_app_without_a_port_has_no_implicit_check` and `an_explicit_health_check_wins_over_the_implicit_one` in `src/bun/health.rs` pin the three cases. `an_app_with_a_port_and_no_health_is_ready_only_while_its_port_accepts` in `src/bun/agent/tests/mod.rs` drives the whole lifecycle through the agent with real connects. It binds a socket without listening on it (a connect to it is refused, as one is before an app opens its port), checks the instance stays starting, calls `listen` and checks it's ready, drops the listener and checks it's withdrawn, then winds its not-ready clock back a day and checks it's still there, unrestarted.
+
+The first time we switched it on, about a hundred library tests failed or timed out, and that was the interesting part. Our own fixtures were full of apps that declared `port = 8080` with nothing behind it: the mock runtime starts no process, so nothing had ever listened. Every one of those tests had been describing an app that, from 0.4.0, would never become ready, and every rolling deploy among them now waited out its whole health gate against a closed port. We fixed the fixtures rather than the rule. `listening_port()` in `src/grill/mock.rs` is a port on `127.0.0.1` that one background thread accepts and closes connections on, set up once per test process in a `OnceLock`. A fixture app that needs its port (most do: the service map, Onion and the ingress are keyed by it) declares that one; the agent tests pass their TOML through `listening`, which moves `port = 8080` there. One whose port served no purpose, like the console's kill-mode tests, lost it. A few tests give the mock's instances addresses like `10.0.2.5`, which aren't on this host, so for them the test delivers the passing probe itself with `answer_probe`, the way the older health tests already deliver results. `drain_deploy`, which deploys a config in the agent tests, now lets each new instance's TCP check run once, as the agent's next health tick would. The in-process cluster's nodes all share one host, so its replicas couldn't each bind their app's port; `listen_on(port)` in `tests/support/cluster.rs` stands in for all of them. Outside the tests, the same audit found an example whose nginx was declared on 8080 while it listens on 80.
+
+Review found a second consequence. 0.4.0's deploys wait for a replacement to become ready for `[deploy] health_timeout`, or a `startup_timeout` the app wrote, or else about a minute: a broken image shouldn't hold every replica's rollback for five minutes. But an app that never wrote a check never wrote a `startup_timeout` either, so a JVM that opens its port after 90 seconds would have been rolled back on every deploy, where before 0.4.0 it deployed fine. `DeployConfig::health_wait` now gives the implicit check its whole 300 second window; it uses `Option::is_none_or`, which is true for `None` and otherwise asks the closure, so "no `[health]`, or one with a written `startup_timeout`" is one condition. `a_deploy_waits_for_an_implicit_check_up_to_its_startup_window` pins it for rolling and blue-green deploys, and `relish apply --wait`'s default bound follows, since it's built from the same function.
+
+The tests that run the agent's whole loop turned up one real problem. A check is registered when the instance is prepared, before its process starts, and the first health tick usually finds it still `Starting`. The loop then skipped it and scheduled the next probe a whole interval later, ten seconds by default. For an app with an explicit check that was a slow first probe nobody had noticed; for every app with a port it would have been ten seconds of "starting" on every deploy, the opposite of what the check is for. Now a check that falls due while its instance is still on its way up is looked at again at the next tick (`HealthChecker::schedule_at`, one second later), and `a_fresh_app_that_listens_is_ready_within_a_few_ticks` holds a three-replica deploy to ready within five seconds.
+
+### A lint for the check that restarts the wrong thing
+
+One check deciding restarts has a trap in it, and #634 asked us to point at it. Suppose `api` checks `/health/deps`, which answers 503 when its database doesn't. The database goes down for two minutes. Every `api` replica is withdrawn, which is right, and then, a minute later, restarted, which isn't: the restart throws away caches and connections, the new process finds the same dead database, and the loop goes round until the database comes back. A dependency's health is a reason to stop sending traffic, never a reason to kill the process.
+
+A config can't say what a check means, so `relish lint` guesses, and we kept the guess narrow. `src/config/health_lint.rs` warns about a check that restarts (anything without `restart = false`) when:
+
+- its HTTP `path` has a word like `deps`, `dependencies` or `upstream` in it, between any separators, so `/health/deps` and `/ready?upstream=1` are caught and `/api/depot/health` isn't;
+- its `exec` command reaches another host: a `-h db.internal` or `--host=cache` flag, a libpq `host=db`, a URL such as `postgres://app@db.shop.internal/app`, or a `redis:6379`. A loopback name or address, or a socket directory such as `-h /var/run/postgresql`, is the instance itself, so `pg_isready -q` and `redis-cli ping`, the checks the manual recommends for a database's own app, stay quiet.
+
+The issue also listed "a database client command" as a sign. On its own it isn't one: `pg_isready` in the PostgreSQL app is the right check, and the same command in the app that uses PostgreSQL is a dependency probe. What tells them apart is where the client connects, so that's what we look at. A client that finds its server through an environment variable (`PGHOST`) gets past us; a lint that guessed at it would warn about every database's own check.
+
+```rust
+fn names_dependencies(path: &str) -> bool {
+    path.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| DEPENDENCY_WORDS.contains(&word.to_ascii_lowercase().as_str()))
+}
+```
+
+`str::split` takes a pattern, and a closure from `char` to `bool` is one: it splits wherever the closure says yes. The result is a lazy iterator of `&str` slices borrowed from `path`, nothing copied, and `any` stops at the first word that matches. `to_ascii_lowercase` does allocate a `String`, and `.as_str()` borrows it back as `&str`, which is what `contains` on a `&[&str]` wants.
+
+The warning goes in `Config::warnings`, so `relish apply` prints it too. It's a warning, not a refusal: it's a heuristic, and an app whose `/health/deps` really is about itself should still deploy.
+
+The issue's other half was the reverse: an app with a `port` and no check at all. That one isn't a mistake. The implicit TCP check is a sensible default, but it never restarts, and someone who doesn't know that thinks a hung app will be restarted. So it's *advice*, a new list beside the warnings in `relish lint`'s report (`Config::advice`). Our first version printed it as `advice:` lines, and the example gallery's test, which runs every `relish lint` on the website and compares what it prints, failed straight away on the PostgreSQL page: nearly every example declares a port and lets the implicit check be. A line that turns up for nearly every app stops being read, so the advice lives only in `relish lint -o json` and `-o yaml`, where an agent or a script can act on it, and `relish apply` never mentions it. The table tests in `health_lint.rs` list the shapes on both sides of the line (`an_exec_check_that_reaches_another_host_is_warned`, `an_exec_check_of_its_own_instance_is_not_warned`), and `lint_as_json_counts_the_resources_and_carries_the_warnings` snapshots a report with one of each.
 
 ## Restart backoff
 
@@ -2440,6 +2603,116 @@ async fn healthy_on_200() {
 
 Bind to port 0 (the OS picks an ephemeral port), spawn a minimal HTTP server that sends a canned response, and probe it. Five tests cover the interesting cases: 200, 500, timeout (accept but never respond), connection refused (nothing listening), and correct path verification. Each runs in milliseconds because it's all localhost.
 
+### Probes that don't speak HTTP
+
+Until 0.4.0 that function was the only probe, so Redis, PostgreSQL, MySQL and most TCP services couldn't have a health check at all (#634). A TCP check is the simplest probe there is: connect, and pass if the connection is accepted. The interesting part is how the config says which probe to run.
+
+`[health]` in the app file is `HealthSpec`, where everything is an `Option` because TOML lets you leave things out. The resolved config the probe reads used to be a struct with a `path`, a `port` and a `protocol`. A TCP check has no path, and an exec check has a command and no port. A struct with optional fields for all of them would let a TCP check carry a path by accident, and every reader would have to wonder which fields mean something. So the kind became an enum whose variants carry their own data:
+
+```rust
+pub enum ProbeKind {
+    Http { path: String, tls: bool, port: u16 },
+    Tcp { port: u16 },
+    Exec { command: Vec<String> },
+}
+```
+
+In C you'd write a tagged union and trust yourself to read the right member; in Go, an interface with a type switch. A Rust enum is the tagged union with the trust removed: you can only reach `path` by matching the `Http` variant, and a `match` that forgets a variant doesn't compile. The dispatcher is one `match`:
+
+```rust
+pub async fn probe(config: &HealthCheckConfig, host: &str) -> Result<HealthStatus, ProbeError> {
+    match &config.kind {
+        ProbeKind::Http { path, tls, port } => {
+            probe_http(path, *tls, *port, host, config.timeout).await
+        }
+        ProbeKind::Tcp { port } => Ok(probe_tcp(host, *port, config.timeout).await),
+        ProbeKind::Exec { .. } => Err(ProbeError::Unsupported("exec")),
+    }
+}
+```
+
+`match &config.kind` borrows the enum, so `path` and `port` are references into it; `*tls` and `*port` copy the small values out. `{ .. }` ignores a variant's fields. The exec arm refuses here because an exec probe needs more than an address: it needs the runtime, which comes in the next section. The steady-state checks and the deploy gate both go through the same dispatcher, so a replacement is judged by exactly the probe that will route to it. `HealthCheckConfig::resolve` builds the kind from the spec and returns `None` for a combination validation refuses (an HTTP check with no path); `?` on an `Option` returns `None` from the function early, the same way it returns an `Err` on a `Result`.
+
+The TCP probe itself is four lines of [`tokio::net::TcpStream`](https://docs.rs/tokio/latest/tokio/net/struct.TcpStream.html):
+
+```rust
+async fn probe_tcp(host: &str, port: u16, timeout: Duration) -> HealthStatus {
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Ok(_stream)) => HealthStatus::Healthy,
+        Ok(Err(_)) => HealthStatus::ConnectionRefused,
+        Err(_) => HealthStatus::Timeout,
+    }
+}
+```
+
+Nothing is sent or read. A TCP service needn't speak first, and a probe that did would have to know its protocol. The connection closes when `_stream` is dropped at the end of the arm: there's no `close()` to forget, because `TcpStream`'s `Drop` implementation closes the socket. (A leading underscore tells the compiler we know we don't use the variable; a bare `_` would drop the stream at once, which here would be fine too.)
+
+Three tests in `src/bun/probe.rs` cover it against real sockets: a listener that never calls `accept` (the kernel finishes the handshake anyway, so the probe passes), a port that refuses, and a listener with a full backlog. The last one is Linux-only. Linux drops a SYN that finds the accept queue full, so the connect hangs until the probe's timeout, but macOS rounds a tiny backlog up and keeps accepting, and a test that passes for different reasons on different machines isn't testing anything.
+
+### Probes that run a command
+
+A TCP connect says PostgreSQL is listening. It doesn't say PostgreSQL will answer a query: during crash recovery it accepts the connection and then refuses you. `pg_isready` knows the difference, and so do `redis-cli ping` and `mysqladmin ping`. Kubernetes calls this an exec probe, and so do we: run a command inside the instance, and pass on exit status 0.
+
+It's the expensive kind, and the one that can hurt the node, so it got rules the other two don't need. A probe is a process. On runc it's two, since `runc exec` starts, joins the container's namespaces and runs the command. Forty instances probing every ten seconds start four processes a second, for ever, on nodes the soak runs with 2 GiB of memory. So:
+
+- **Never on the loop.** Like the HTTP probe, an exec probe runs in a spawned task and sends its result back over the deploy-op channel. The agent's turn only processes results. Nothing in a turn waits on a process or a pipe.
+- **At most four at once per node, two per app**, with [`tokio::sync::Semaphore`](https://docs.rs/tokio/latest/tokio/sync/struct.Semaphore.html)s (chapter 3 met them). A probe that can't get a permit waits in its own task, and that wait doesn't count against the app: the timeout starts once it holds one. The per-app share came from review. With one semaphore for the node and timeouts up to a day, four replicas whose check was `sleep 100000` could hold every slot for a day, and every other app's exec probes and deploy gates would wait behind them. So an exec timeout is at most a minute, an app takes at most two of the four slots (an `ExecSlots` value holds the node's semaphore and a map of per-app ones), and a probe waits for slots no longer than its `slot_patience`: one interval for a steady probe, whatever's left of the deadline for a deploy's gate. A probe that runs out of patience is a local error, never the app's failure.
+- **No faster than every five seconds.** Validation refuses `interval = 4` for exec.
+- **A timeout kills the command, not just the wait.**
+
+The dispatcher grows a second entry point that knows the instance and the runtime:
+
+```rust
+pub async fn probe_instance<G: Grill>(
+    config: &HealthCheckConfig,
+    target: &ProbeTarget<'_, G>,
+) -> Result<ProbeReport, ProbeError> {
+    match &config.kind {
+        ProbeKind::Exec { command } => probe_exec(target, command, config.timeout).await,
+        _ => probe(config, target.host).await.map(ProbeReport::from),
+    }
+}
+```
+
+`ProbeTarget<'_, G>` is a struct of borrows: the runtime, the instance's ID, its address and the node's exec slots. The `'_` says "some lifetime, I don't care to name it": the struct can't outlive what it borrows, and the compiler checks that for us. `G: Grill` makes the function generic over the runtime, so the tests pass a `MockGrill` and production passes runc or the process runtime, with no trait object in between.
+
+The semaphore is a `static`:
+
+```rust
+pub fn exec_probe_slots() -> &'static Semaphore {
+    static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_EXEC_PROBES);
+    &SLOTS
+}
+```
+
+A `static` in Rust lives for the whole program, like a C global, but it can only be built by a `const fn`, code the compiler can run at compile time. `Semaphore::const_new` is one, so there's no `OnceLock` and no first-use race. One Bun is one node, so a process-wide semaphore is exactly a per-node cap. The function takes the semaphore as a parameter rather than reaching for the static itself, so a test can hand in a semaphore of its own.
+
+And the probe:
+
+```rust
+let _slot = target.exec_slots.acquire().await.map_err(...)?;
+let ran = tokio::time::timeout(timeout, target.grill.exec(target.instance, command)).await;
+let Ok(ran) = ran else {
+    return Ok(ProbeReport { status: HealthStatus::Timeout, output: Some(...) });
+};
+```
+
+`_slot` holds the permit, and the permit goes back to the semaphore when `_slot` is dropped at the end of the function, on every path, early returns included. That's the same `Drop` trick as the `TcpStream` above, and it's why there's no `release()` call to forget.
+
+The kill is the part that needed thought. In Go you'd pass a `context.Context` into the exec and hope everything underneath honours it. In Rust, a future that's dropped simply stops: `tokio::time::timeout` drops the `exec` future when the time runs out, and whatever that future owned is dropped with it. Here it owned a Unix socket to the instance's runtime owner, the separate process that actually runs the command and outlives a Bun restart. The closed socket is the owner's signal to cancel. It kills the command's process group and then walks `/proc` for anything that left the group, because `runc exec` runs its command in a session of its own inside the container (#710). So the plan's idea of passing `runc exec --pid-file` and killing that pid by hand turned out to be unnecessary: `relish exec` had already needed the same guarantee, and the probe gets it for free by dropping a future.
+
+`runc_a_hanging_exec_health_check_leaves_no_process_in_the_container` is the proof on real runc: a `sleep 3637` probe with a one-second timeout, and then a scan of the host's `/proc` until no process has that command line. Its process-runtime twin, `a_hanging_exec_health_check_leaves_no_process_behind`, does the same with a pid file and `kill(pid, 0)`, which sends no signal but fails with `ESRCH` once the process has gone.
+
+Three outcomes aren't obvious. A command that ran and exited non-zero fails the probe. A command that couldn't start, because the image has no `pg_isready`, fails it too: that's the check's fault, and it says `couldn't start: No such file or directory`. But a runtime that couldn't run anything (the instance isn't in its inventory, the owner didn't answer) is a `ProbeError::Exec`, the node's problem, which moves the clocks but never counts against the app. The first 4 KiB of what the command printed go into the restart decision as `probe_output`. The app wrote that text, so `relish` moves it out of the decision's details into an `untrusted` object (chapter 19), where an agent reading it knows not to take it as instructions.
+
+On the process runtime the command runs on the host, beside the app. So `admit_host_inits` holds its program to `[process_workloads] allowed_binaries`, as it already did for init containers and `pre_stop`, and placement asks the same question through `host_health_binary`. It's the same exposure as the workload it checks, which is why the maintainer allowed it before mount isolation lands.
+
+The process-runtime lane (#2646), which runs a release's `bun --runtime process` on a bare GitHub runner, runs `relish test --profile process-grill`, so the check got a case in the catalogue there: `an_exec_check_decides_readiness`. It deploys two `testapp`s whose `exec` checks run the node's own `bun`, the one program every node that runs a testapp case already allows. `bun --version` exits 0, so its app becomes ready; `bun --no-such-flag` exits 2, so the other stays `starting`, out of traffic and unrestarted, for three of its intervals. Testing a probe with `bun --version` looks odd, but it's honest: what the case proves is the plumbing (a host process, held to `allowed_binaries`, whose exit status decides readiness), and any other program would have had to be allowed on every node the catalogue runs on.
+
+Running the health-checks group on a process-runtime node, as the lane does, turned up an older case the lifecycle had broken. `hanging_health_check_marks_instance_unhealthy` deploys a `testapp` that accepts connections and never answers, and waits for it to be `not-ready`, `failed` or restarted. Before #634 three failed probes made it unhealthy within seconds. Now a check that has never passed keeps its instance `starting`, failures during startup count for nothing, and only the 300-second window ends it, which is exactly the lane's whole deadline for a case. It timed out every time. The case now gives its app `startup_timeout = 10`, and `the_hanging_app_has_a_startup_window_far_shorter_than_a_case` pins that in `make ci`, where the case itself can't run.
+
+The loop harness got a scenario for the worst case: forty instances whose exec probes all hang to their timeout, on a node whose consumer journal write has stalled. Every result turn has to end inside the budget and journal at most two writes. It passed first time, which is the point of the "never on the loop" rule: the turn has nothing to wait for.
+
 ## The main event loop
 
 Every piece we've built so far is inert. The supervisor tracks state but doesn't drive transitions. The health checker makes decisions but doesn't probe anything. The grill can start containers but nobody tells it to. The agent ties them all together.
@@ -2545,6 +2818,8 @@ async fn drive_instance_startup(
     Ok(())
 }
 ```
+
+(This is Phase 1's version. Since 0.4.0 the test is on the resolved check, `instance.health_config.is_none()`, because an app with a `port` and no `[health]` gets an implicit TCP check: see "The check nobody wrote" above.)
 
 Each `transition_to` call validates the transition against the state machine. Try to go from Pending to Running directly? The state machine rejects it. This isn't defensive programming: it's the compiler and the state machine working together to ensure the lifecycle always follows the expected sequence.
 
@@ -3142,12 +3417,12 @@ pub(crate) fn registry_client_config(protocol: ClientProtocol) -> ClientConfig {
 }
 
 pub(crate) fn registry_client(protocol: ClientProtocol) -> Result<Client, OciDistributionError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider::ring().install_default();
     Client::try_from(registry_client_config(protocol))
 }
 ```
 
-`tls_certs_only` trusts the Mozilla root list compiled into the binary (the `webpki-root-certs` crate) and nothing else. Left alone, reqwest 0.13 would read the operating system's trust store instead, and on a host with no CA bundle it would refuse to build a client at all. Installing *ring* as the process's crypto provider stops reqwest falling back to aws-lc. The `let _ =` throws away the error `install_default` returns when a provider is already installed, which is the normal case after the first call.
+`tls_certs_only` trusts the Mozilla root list compiled into the binary (the `webpki-root-certs` crate) and nothing else. Left alone, reqwest 0.13 would read the operating system's trust store instead, and on a host with no CA bundle it would refuse to build a client at all. Installing *ring* as the process's crypto provider stops reqwest falling back to aws-lc. `tls_provider::ring()` hands back that provider; chapter 15 explains why it's a function of ours and not rustls' own. The `let _ =` throws away the error `install_default` returns when a provider is already installed, which is the normal case after the first call.
 
 The last line matters more than it looks. `Client::new` would be the obvious call, but when the config fails to build it logs a warning and quietly hands back a client with reqwest's own defaults. That's a different trust policy wearing the same type. `Client::try_from` returns the error instead. `try_from` comes from the standard `TryFrom` trait, Rust's general shape for a conversion that can fail: here, from a `ClientConfig` into a `Client`.
 
@@ -3313,6 +3588,8 @@ The underscores are just digit separators, like `2_000_000_000` in Python. We pi
 With the namespace comes Docker's default capability set: `CAP_CHOWN`, `CAP_SETUID`, `CAP_NET_BIND_SERVICE` and a handful more. Inside a user namespace a capability only acts on what the namespace owns, so these let an entrypoint manage its own files and processes without any say over the host's.
 
 Three details make it actually work. First, the files. Container root is host uid 2,000,000,000, and the unpacked image was owned by host root, which the namespace doesn't map at all. So the image store shifts ownership once, at unpack time: a file owned by uid 999 in the layer is owned by 2,000,000,999 on disk, and any directory the unpacker invents goes to container root. `chown` quietly clears set-uid bits, so we put the mode back afterwards (which is why Chapter 10 closes the unpacked tree to other local users). Every container on a node shares this one range (like Docker's `userns-remap`), which is what keeps the unpacked image cache shareable. Per-container ranges would need idmapped mounts for every rootfs, and we don't need that yet.
+
+Putting the mode back is where an image once reached the host. `chown` has a no-follow twin, `lchown`, but `chmod` doesn't, so the shift skipped `set_permissions` for symlink entries. It decided that from the tar header, and a *hard link* entry can make a symlink too. Hard-linking a symlink copies the link itself, text and all, and the text resolves from wherever the new name sits. An image with `d/a -> ../etc/shadow` points inside the rootfs, so the `tar` crate's check lets `h`, a hard link to `d/a`, through. At the top of the rootfs, though, `h`'s `../etc/shadow` climbs out of it to the host's file, and the shift then set that file's mode to whatever the layer asked for, setuid bits included. The shift now asks the disk with `symlink_metadata` rather than trusting the header, and `a_hard_linked_relative_symlink_cannot_change_a_host_files_mode` in `src/grill/image.rs` builds exactly that layer. Its neighbours try the other classic tricks, a symlink to a host directory followed by a file under it, `../` and absolute names, hard links to host files, a file or directory over a symlink, and check that the host side of the temporary directory is left alone. The `tar` crate already refuses all of those; the tests keep it that way.
 
 Second, `/sys`. The kernel only lets a user namespace mount a fresh `sysfs` if it also owns the network namespace, and ours was created by the node beforehand. Rootless mode already had the answer, a read-only bind of the host's `/sys`, so both paths share it now.
 
@@ -3537,6 +3814,8 @@ Testing the same thing against the real process runtime turned up a second race,
 The forget isn't wrong to run there, and the inventory isn't wrong to be strict about corruption. It just had the wrong idea of what a vanished record means. Only a forget removes a published record, it only does that to a retired generation, and it renames the whole directory away in one step. So a record that disappears mid-read owned nothing, and the inventory now leaves it out, exactly as it would have a moment later. A directory that's still there but has no readable intent in it is still corruption, and still refuses. The process runtime's owner inventory had the same gap and got the same fix. `record_forgotten_after_enumeration_is_absent_from_the_inventory` and its process twin list a retired record, forget it, then read what they listed.
 
 The single-instance status read had it too, and another flake found it ([#2032](https://github.com/reliaburger/reliaburger/issues/2032)). `ProcessControl::status_if_present` checks that the owner's directory exists and then reads its journal. A reader in another process, such as a test's own `ProcessGrill` looking at the same data directory while a restarted Bun forgets the initialiser it just retired, could pass the first check and then lose the journal with the directory, and the read failed with "No such file or directory". It now treats that the way the inventory does: if the journal is missing because the whole directory has gone, the owner was forgotten and the answer is "not found"; if the directory is still there without its journal, that's corruption and it refuses. `optional_status_reads_a_generation_forgotten_under_it_as_absent` runs three readers against a forget a hundred times; before the fix it failed within the first thirty.
+
+All of this is careful about flushing, and on one disk that care turned out to be expensive ([#2628](https://github.com/reliaburger/reliaburger/issues/2628)). The Wyse appliance runs on eMMC under Btrfs, and there a flush (`fsync`) isn't one small write: it commits a log tree, its metadata twice over and the superblock. We measured about 70 KiB for the smallest flush, and about 200 KiB for a temporary-file-and-rename. A cron job that ran once a minute made its node write four times what the others did. Most of that was the executor's setup and teardown, and each `ip`, `nft` and `runc` call in it is an owned command with its own published directory and journal. So we asked which flushes protect against a crash and which only feel safe. Two of them only felt safe. Deleting a retired command, or a forgotten generation, happens after the rename that took it out of the inventory has been flushed. If a crash undoes the deletion, what comes back is garbage that nothing reads, and the next pass deletes it again. So the deletion isn't flushed any more, and neither is an empty pass, which used to flush the garbage directory before every single command. The other was in `start`. It flushes the owner directory again in case the preparer died between its rename and its flush. When the same Bun prepared the command a moment earlier, that flush already happened. `ProcessControl` now remembers the nonces it published and flushed, in a `HashSet<String>` behind an `Arc<std::sync::Mutex<…>>` that every clone shares. `HashSet::remove` returns whether the value was there, so `take_published` is one call that answers the question and forgets the nonce. A restarted Bun starts with an empty set and flushes as before. We use `std::sync::Mutex` rather than tokio's because the set is only touched on the blocking pool, for a moment, and never across an `.await`. The tests count flushes per directory through a test-only hook in `sync_directory`, and `garbage_a_crash_brings_back_stays_out_of_the_inventory_and_is_reaped` replays the crash the dropped flush allows.
 
 For a while this owned path was opt-in, and rootful Runc without eBPF quietly took the old spawn-and-record path with all of the crash windows above still open. Nothing had been released, so nobody depended on it, and we deleted it (about 1,900 lines). `RuncGrill::new` now takes the owner executable as a plain argument:
 

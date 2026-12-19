@@ -39,7 +39,10 @@ pub struct Pace {
     pub wait_running: Duration,
     /// Multiplies each scenario's settle time; 0 in tests.
     pub settle_scale: f64,
-    /// The pause between two kills of a kill step.
+    /// The pause between two kills of a kill step. By default it outlasts
+    /// Smoker's `KILL_SETTLE`, while which a kill still counts its replica
+    /// as out of service: a second kill sooner is judged against a replica
+    /// that's already back, and the replica-minimum rail refuses it.
     pub kill_gap: Duration,
     /// How cleanup waits.
     pub cleanup: CleanupPace,
@@ -51,7 +54,7 @@ impl Default for Pace {
             poll: Duration::from_secs(2),
             wait_running: Duration::from_secs(300),
             settle_scale: 1.0,
-            kill_gap: Duration::from_secs(3),
+            kill_gap: crate::smoker::types::KILL_SETTLE + Duration::from_secs(2),
             cleanup: CleanupPace::default(),
         }
     }
@@ -442,7 +445,7 @@ async fn wait_running(
             .map_err(error(&format!("read {app}'s instances")))?;
         let running = instances
             .iter()
-            .filter(|instance| instance.state == "running")
+            .filter(|instance| instance.state == "ready")
             .count();
         if running >= replicas as usize && running == instances.len() {
             return Ok(());
@@ -471,6 +474,7 @@ fn fault_request(
     duration: Duration,
 ) -> FaultRequest {
     FaultRequest {
+        author: None,
         fault_type,
         target_service: app.to_string(),
         namespace: Some(config.namespace.clone()),

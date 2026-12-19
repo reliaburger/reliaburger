@@ -1,21 +1,25 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
-    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, LogObservation,
-    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
-    WtfUnknown,
+    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, HealthObservation,
+    LatencyObservation, LogObservation, ReplicaObservation, RestartObservation, WtfFinding,
+    WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
 // explain` reports the numbers these checks use.
 use super::findings::{
-    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_CRITICAL_PERCENT,
-    CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_WARNING_PERCENT, CRASHLOOP_RESTARTS,
-    CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, RECENT_DEPLOY_SECONDS,
-    STUCK_DEPLOY_SECONDS,
+    ACME_CRITICAL_SECONDS, BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS,
+    CPU_THROTTLING_HOLD_SECONDS, CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS,
+    CPU_THROTTLING_WARNING_PERCENT, CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS,
+    DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
+    LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
+    LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
 };
+use crate::mayo::load::{self, LoadMinute};
 
 /// Diagnose a cluster from an immutable evidence snapshot.
 ///
@@ -40,6 +44,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_nodes(inputs, &mut report);
         check_builds(inputs, &mut report);
         check_os(inputs, &mut report);
+        check_runc(inputs, &mut report);
         check_council(inputs, &mut report);
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
@@ -50,8 +55,11 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_tokens(inputs, &mut report);
         check_isolation(inputs, &mut report);
         check_gitops(inputs, &mut report);
+        check_acme(inputs, &mut report);
+        check_addresses(inputs, &mut report);
         check_backups(inputs, &mut report);
         check_policies(inputs, &mut report);
+        check_job_waits(inputs, &mut report);
     }
     record_application_unknowns(&inputs.applications, inputs.app.as_deref(), &mut report);
     if let Some(app) = inputs.app.as_deref() {
@@ -66,6 +74,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_crashloops(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
@@ -190,8 +199,11 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown("tokens", &evidence.tokens, "cluster", report);
     record_unknown("isolation", &evidence.isolation, "cluster", report);
     record_unknown("gitops", &evidence.gitops, "cluster", report);
+    record_unknown("acme", &evidence.acme, "cluster", report);
+    record_unknown("addresses", &evidence.addresses, "cluster", report);
     record_unknown("policies", &evidence.policies, "cluster", report);
     record_unknown("backups", &evidence.backups, "cluster", report);
+    record_unknown("job_waits", &evidence.job_waits, "cluster", report);
 }
 
 fn record_application_unknowns(
@@ -439,6 +451,35 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
             cause: None,
             strands: Vec::new(),
         }),
+    }
+}
+
+/// Nodes whose runc can miss a fast exec's exit (runc#5208, #2897). The
+/// exec helper answers for a missed exit (#2881), so nothing is broken: the
+/// report says it as a note on an OK row, not as a warning, and a node on
+/// any other runc, or none, adds nothing. One row per affected version.
+fn check_runc(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(builds) = inputs.cluster.builds.value() else {
+        return;
+    };
+    let mut affected: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for build in builds {
+        if let Some(note) = build
+            .runc_version
+            .as_deref()
+            .and_then(crate::grill::runc_version::fast_exec_exit_note)
+        {
+            affected
+                .entry(note)
+                .or_default()
+                .push(build.node_id.as_str());
+        }
+    }
+    for (note, nodes) in affected {
+        report.ok.push(WtfOk {
+            id: "runc".to_string(),
+            description: format!("{}: {note}", nodes.join(", ")),
+        });
     }
 }
 
@@ -932,6 +973,19 @@ fn unreachable_nodes(inputs: &WtfInputs) -> BTreeMap<String, Option<u64>> {
         .collect()
 }
 
+/// The members gossip calls dead: the cluster has given up on them.
+fn dead_nodes(inputs: &WtfInputs) -> BTreeSet<String> {
+    inputs
+        .cluster
+        .nodes
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|node| node.membership_state.eq_ignore_ascii_case("dead"))
+        .map(|node| node.node_id.clone())
+        .collect()
+}
+
 /// `replicas-unknown`: where an app's unseen replicas were last placed and
 /// since when their node can't be reached.
 fn replicas_unknown_finding(
@@ -997,6 +1051,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         return;
     };
     let unreachable = unreachable_nodes(inputs);
+    let dead = dead_nodes(inputs);
     let mut found = false;
     for app in apps
         .iter()
@@ -1032,7 +1087,18 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 strands: Vec::new(),
             });
         }
-        let running: u32 = app.running.values().sum();
+        // #2862: a dead node cut off from the cluster may still answer
+        // `wtf` directly and report the replica its own Bun restarted. The
+        // cluster has given up on that node, so the replica isn't one the
+        // app can count on.
+        let running_on = |node: &str| {
+            if dead.contains(node) {
+                0
+            } else {
+                app.running.get(node).copied().unwrap_or(0)
+            }
+        };
+        let running: u32 = app.running.keys().map(|node| running_on(node)).sum();
         if running >= app.desired_replicas {
             continue;
         }
@@ -1139,7 +1205,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         };
         let mut details = Vec::new();
         for (node, placed) in &app.placed {
-            let here = app.running.get(node).copied().unwrap_or(0);
+            let here = running_on(node);
             if here >= *placed {
                 continue;
             }
@@ -1195,6 +1261,114 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
 /// leader holds the other nodes on the previous spec and won't try the
 /// failed one again, so nothing changes until the operator applies a
 /// different spec: a warning that says so, and how.
+/// The `health` check (#634): instances a node gave up on as never ready,
+/// instances flapping between ready and not ready without a restart (the
+/// case withdraw-early-restart-late keeps quiet), and, as a note, instances
+/// past half their startup window. With none of those there's no row.
+fn check_health(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::bun::health::{FLAPPING_WITHDRAWALS_PER_HOUR, HealthPhase};
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let resource = app_resource(&app.app, &app.namespace);
+        if !app.never_ready.is_empty() {
+            report.warnings.push(WtfFinding {
+                id: "never-ready".to_string(),
+                title: format!(
+                    "app {}/{} has {} instance(s) given up as never ready",
+                    app.app,
+                    app.namespace,
+                    app.never_ready.len()
+                ),
+                details: app
+                    .never_ready
+                    .iter()
+                    .map(|given_up| {
+                        format!(
+                            "{} on {}: {}",
+                            given_up.instance, given_up.node, given_up.reason
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "the same check fails the same way after every restart, so the node \
+                     stopped trying: run `relish agent explain --restart {}` for the probe and its \
+                     error, fix the check's path, port or command (or give a slow starter \
+                     a longer startup_timeout) and apply again",
+                    app.never_ready[0].instance
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: resource.clone(),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        let flapping: Vec<&HealthObservation> = app
+            .health
+            .iter()
+            .filter(|seen| seen.health.withdrawals_last_hour >= FLAPPING_WITHDRAWALS_PER_HOUR)
+            .collect();
+        if let Some(first) = flapping.first() {
+            report.warnings.push(WtfFinding {
+                id: "health-flapping".to_string(),
+                title: format!(
+                    "app {}/{} has {} instance(s) flipping between ready and not ready",
+                    app.app,
+                    app.namespace,
+                    flapping.len()
+                ),
+                details: flapping
+                    .iter()
+                    .map(|seen| {
+                        format!(
+                            "{} on {}: withdrawn {} times in the last hour without a restart; \
+                             now {} ({})",
+                            seen.instance,
+                            seen.node,
+                            seen.health.withdrawals_last_hour,
+                            seen.health.describe(),
+                            seen.health.probe
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "each flip withdraws and restores {}'s traffic, so its clients see refused \
+                     connections; check what its probe depends on (a slow dependency, CPU \
+                     throttling), give the check a longer timeout, or raise threshold_healthy \
+                     so one lucky pass doesn't put it back",
+                    first.instance
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: resource.clone(),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        for seen in app.health.iter().filter(|seen| {
+            seen.health.phase == HealthPhase::Starting
+                && match (seen.health.for_seconds, seen.health.limit_seconds) {
+                    (Some(elapsed), Some(limit)) => elapsed.saturating_mul(2) > limit,
+                    _ => false,
+                }
+        }) {
+            report.ok.push(WtfOk {
+                id: "health".to_string(),
+                description: format!(
+                    "{} on {} is still starting, past half its window: {} ({})",
+                    seen.instance,
+                    seen.node,
+                    seen.health.describe(),
+                    seen.health.probe
+                ),
+            });
+        }
+    }
+}
+
 fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -1741,9 +1915,57 @@ fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
-/// CPU throttling from each instance's stored counters over the window
-/// (#2847), added up per app: the share of its CFS periods that ran out of
-/// quota. It reads history, so it shows after the peak.
+/// Periods, throttled periods and throttled seconds over the rate window
+/// that ends with the minute `end`, from `minutes` of one or more
+/// instances.
+fn throttle_window<'a>(
+    minutes: impl Iterator<Item = &'a crate::bun::diagnostics::CpuThrottleMinute>,
+    end: u64,
+) -> (u64, u64, f64) {
+    let start = end.saturating_sub(CPU_THROTTLING_RATE_SECONDS - 60);
+    minutes
+        .filter(|minute| (start..=end).contains(&minute.minute))
+        .fold((0, 0, 0.0), |(periods, throttled, seconds), minute| {
+            (
+                periods + minute.periods,
+                throttled + minute.throttled_periods,
+                seconds + minute.throttled_seconds,
+            )
+        })
+}
+
+/// The percent of `periods` throttled, at most 100 (two counters sampled a
+/// moment apart can disagree by a period).
+fn throttled_percent(periods: u64, throttled: u64) -> u64 {
+    (throttled * 100 / periods.max(1)).min(100)
+}
+
+/// An app's throttled percent over the rate window ending this minute, when
+/// it was over the warning share at every minute mark of the hold (#2880),
+/// like an alert's `for`. `None` when it wasn't, or when a window had too
+/// few periods to judge.
+fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) -> Option<u64> {
+    let percent_at = |end: u64| {
+        let (periods, throttled, _) =
+            throttle_window(instances.iter().flat_map(|item| &item.minutes), end);
+        (periods >= CPU_THROTTLING_MIN_PERIODS).then(|| throttled_percent(periods, throttled))
+    };
+    let held = (0..CPU_THROTTLING_HOLD_SECONDS / 60).all(|ago| {
+        now_minute
+            .checked_sub(ago * 60)
+            .and_then(percent_at)
+            .is_some_and(|percent| percent >= CPU_THROTTLING_WARNING_PERCENT)
+    });
+    if held { percent_at(now_minute) } else { None }
+}
+
+/// CPU throttling from each instance's stored counters, added up per app
+/// minute by minute (#2847): the share of its CFS periods that ran out of
+/// quota. Like kubernetes-mixin's `CPUThrottlingHigh`, it judges the last
+/// five minutes and needs the share to have held for fifteen (#2880), so a
+/// burst raises nothing and an episode clears within five minutes of
+/// ending. It's a warning at most. While a CPU autoscaler on the app is
+/// below its max, scaling is the answer, and it's an OK row that says so.
 fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(observations) = inputs.applications.cpu_throttling.value() else {
         return;
@@ -1757,52 +1979,67 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
             .or_default()
             .push(observation);
     }
+    let now_minute = inputs.collected_at - inputs.collected_at % 60;
+    let rate = crate::bun::summary::verdict::span(CPU_THROTTLING_RATE_SECONDS * 1000);
+    let hold = crate::bun::summary::verdict::span(CPU_THROTTLING_HOLD_SECONDS * 1000);
     let mut found = false;
+    let mut scaling = Vec::new();
     for ((app, namespace), instances) in apps {
-        let periods: u64 = instances.iter().map(|item| item.periods).sum();
-        let throttled: u64 = instances.iter().map(|item| item.throttled_periods).sum();
-        if periods < CPU_THROTTLING_MIN_PERIODS {
+        let Some(percent) = sustained_throttling(&instances, now_minute) else {
             continue;
-        }
-        let percent = throttled * 100 / periods;
-        if percent < CPU_THROTTLING_WARNING_PERCENT {
+        };
+        let autoscale = inputs.applications.replicas.value().and_then(|replicas| {
+            replicas
+                .iter()
+                .find(|item| item.app == app && item.namespace == namespace)
+                .and_then(|item| item.cpu_autoscale)
+        });
+        if let Some(autoscale) = autoscale.filter(|autoscale| autoscale.replicas < autoscale.max) {
+            scaling.push(format!(
+                "{app} throttled {percent}% of periods while its CPU autoscaler has room ({} of \
+                 {} replicas)",
+                autoscale.replicas, autoscale.max
+            ));
             continue;
         }
         found = true;
-        let window = crate::bun::summary::verdict::span(
-            instances
-                .iter()
-                .map(|item| item.window_seconds)
-                .max()
-                .unwrap_or_default()
-                * 1000,
-        );
         let limit = instances
             .iter()
             .filter_map(|item| item.cpu_limit_millicores)
             .max()
             .map(|limit| format!("; CPU limit {limit}m"))
             .unwrap_or_default();
-        let mut worst = instances.clone();
-        worst.sort_by_key(|item| {
-            std::cmp::Reverse(item.throttled_periods * 1000 / item.periods.max(1))
+        let mut worst: Vec<_> = instances
+            .iter()
+            .map(|item| (item, throttle_window(item.minutes.iter(), now_minute)))
+            .collect();
+        worst.sort_by_key(|(_, (periods, throttled, _))| {
+            std::cmp::Reverse(throttled * 1000 / periods.max(&1))
         });
-        let finding = WtfFinding {
+        let mut details: Vec<String> = worst
+            .iter()
+            .map(|(item, (periods, throttled, seconds))| {
+                format!(
+                    "instance {} on {}: {}% of {periods} periods, {seconds:.1} s throttled",
+                    item.instance,
+                    item.node,
+                    throttled_percent(*periods, *throttled),
+                )
+            })
+            .collect();
+        if let Some(autoscale) = autoscale {
+            details.push(format!(
+                "its CPU autoscaler is at its max of {} replicas",
+                autoscale.max
+            ));
+        }
+        report.warnings.push(WtfFinding {
             id: "cpu-throttling".to_string(),
-            title: format!("{app} throttled {percent}% of periods in the last {window}{limit}"),
-            details: worst
-                .iter()
-                .map(|item| {
-                    format!(
-                        "instance {} on {}: {}% of {} periods, {:.1} s throttled",
-                        item.instance,
-                        item.node,
-                        item.throttled_periods * 100 / item.periods.max(1),
-                        item.periods,
-                        item.throttled_seconds
-                    )
-                })
-                .collect(),
+            title: format!(
+                "{app} throttled {percent}% of periods in the last {rate}, \
+                 {CPU_THROTTLING_WARNING_PERCENT}% or more for {hold}{limit}"
+            ),
+            details,
             suggestion: format!(
                 "{app} wants more CPU than its limit: raise its CPU limit if every instance \
                  throttles, or add replicas to spread the load; `relish metrics {app} --name \
@@ -1812,18 +2049,316 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
             affected_resource: app_resource(app, namespace),
             cause: None,
             strands: Vec::new(),
-        };
-        if percent >= CPU_THROTTLING_CRITICAL_PERCENT {
-            report.critical.push(finding);
-        } else {
-            report.warnings.push(finding);
-        }
+        });
     }
     if !found {
+        let mut description = format!(
+            "no application was throttled in {CPU_THROTTLING_WARNING_PERCENT}% or more of its \
+             CPU periods for {hold}"
+        );
+        if !scaling.is_empty() {
+            description.push_str(" without a CPU autoscaler that can add replicas");
+        }
+        for note in scaling {
+            description.push_str("; ");
+            description.push_str(&note);
+        }
         report.ok.push(WtfOk {
             id: "cpu-throttling".to_string(),
+            description,
+        });
+    }
+}
+
+/// Where an app's latency took off (#2849): its busiest rate band against
+/// the quieter half of its minutes.
+#[derive(Debug, Clone, PartialEq)]
+struct LatencyKnee {
+    /// The busiest band's rates, requests per second.
+    top_low: f64,
+    top_high: f64,
+    /// Whole minutes in the busiest band.
+    top_minutes: usize,
+    /// p99 of every request in the busiest band.
+    top_p99: f64,
+    /// Mean rate of the quieter half of the minutes.
+    base_rate: f64,
+    /// p99 of every request in the quieter half.
+    base_p99: f64,
+}
+
+/// p99 below which the busiest band isn't judged, in the histogram's own
+/// unit by its name; `None` for a histogram in neither seconds nor
+/// milliseconds, which isn't judged at all.
+fn latency_floor(metric: &str) -> Option<f64> {
+    let floor = LATENCY_KNEE_FLOOR_MILLISECONDS as f64;
+    if metric.ends_with("_seconds") {
+        Some(floor / 1000.0)
+    } else if metric.ends_with("_milliseconds") || metric.ends_with("_ms") {
+        Some(floor)
+    } else {
+        None
+    }
+}
+
+/// A knee in `minutes` of one app's latency histogram, or `None`.
+///
+/// The minutes that saw requests are grouped into [`load::LOAD_BANDS`]
+/// rate bands of equal width, and the busiest band, which must hold
+/// [`LATENCY_KNEE_MIN_MINUTES`], is compared with the quieter half of the
+/// minutes (those below the median rate, outside the busiest band). It's
+/// a knee when the busiest band's rate is at least
+/// [`LATENCY_KNEE_MIN_LOAD_PERCENT`] of the quieter half's, its p99 is at
+/// least `floor` and [`LATENCY_KNEE_RATIO`] times the quieter half's, and
+/// p99 rose at least [`LATENCY_KNEE_LOAD_MULTIPLE`] times as much as the
+/// rate did: a steady load has one band and no knee, and latency that
+/// grows in step with load is a capacity trend, not a knee.
+fn latency_knee(minutes: &[LoadMinute], floor: f64) -> Option<LatencyKnee> {
+    let bands = load::band_members(minutes, load::LOAD_BANDS);
+    if bands.len() < 2 {
+        return None;
+    }
+    let top = bands.last()?;
+    if top.len() < LATENCY_KNEE_MIN_MINUTES {
+        return None;
+    }
+    let top_low = top
+        .iter()
+        .map(|minute| minute.requests_per_second())
+        .reduce(f64::min)?;
+    let top_high = top
+        .iter()
+        .map(|minute| minute.requests_per_second())
+        .reduce(f64::max)?;
+    let mut busy: Vec<&LoadMinute> = bands.iter().flatten().copied().collect();
+    busy.sort_by(|left, right| {
+        left.requests_per_second()
+            .total_cmp(&right.requests_per_second())
+    });
+    let base: Vec<&LoadMinute> = busy[..busy.len() / 2]
+        .iter()
+        .copied()
+        .filter(|minute| minute.requests_per_second() < top_low)
+        .collect();
+    let top_buckets = load::merged(top);
+    let base_buckets = load::merged(&base);
+    let enough = |buckets: &[crate::mayo::series::Bucket]| {
+        load::observations(buckets) >= LATENCY_KNEE_MIN_REQUESTS as f64
+    };
+    if base.len() < LATENCY_KNEE_MIN_MINUTES || !enough(&top_buckets) || !enough(&base_buckets) {
+        return None;
+    }
+    let top_rate = load::mean_rate(top);
+    let base_rate = load::mean_rate(&base);
+    if top_rate * 100.0 < base_rate * LATENCY_KNEE_MIN_LOAD_PERCENT as f64 {
+        return None;
+    }
+    let top_p99 = crate::mayo::series::histogram_quantile(0.99, &top_buckets)?;
+    let base_p99 = crate::mayo::series::histogram_quantile(0.99, &base_buckets)?;
+    if top_p99 < floor {
+        return None;
+    }
+    // A base p99 of zero (every request in a bucket bounded at zero) makes
+    // any slower top a knee.
+    let latency_rise = if base_p99 > 0.0 {
+        top_p99 / base_p99
+    } else {
+        f64::INFINITY
+    };
+    let load_rise = top_rate / base_rate;
+    if latency_rise < LATENCY_KNEE_RATIO as f64
+        || latency_rise < LATENCY_KNEE_LOAD_MULTIPLE as f64 * load_rise
+    {
+        return None;
+    }
+    Some(LatencyKnee {
+        top_low,
+        top_high,
+        top_minutes: top.len(),
+        top_p99,
+        base_rate,
+        base_p99,
+    })
+}
+
+/// The `latency` check (#2849): latency that rises with load. Each app's
+/// stored latency histogram over the last twenty minutes, its instances
+/// added up minute by minute, is judged by [`latency_knee`]. A warning at
+/// most: a slow peak hurts, but an app that answers slowly still answers,
+/// and when it stops, its health checks and alerts are findings of their
+/// own.
+///
+/// `relish wtf` collects the histograms with the rest of each node's
+/// diagnostics ([`super::collect_with_latency`]) and adds this check to
+/// the report [`diagnose`] made, as it adds [`check_environment`]. They
+/// travel beside [`WtfInputs`] rather than in it so the evidence shape
+/// that agent tools build stays as it is.
+pub fn check_latency(
+    report: &mut WtfReport,
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+) {
+    let resource = inputs
+        .app
+        .as_deref()
+        .map_or_else(|| "cluster".to_string(), |name| format!("app.{name}"));
+    record_unknown("latency", latency, &resource, report);
+    check_latency_knee(inputs, latency, report);
+    finish(report);
+}
+
+/// One app's latency over the last [`LATENCY_KNEE_WINDOW_SECONDS`]: its
+/// instances' latency histograms added up minute by minute, whole minutes
+/// only (#2849).
+#[derive(Debug)]
+pub struct AppLatency<'a> {
+    /// Application name.
+    pub app: &'a str,
+    /// Application namespace.
+    pub namespace: &'a str,
+    /// The histogram read, by its base name.
+    pub metric: &'a str,
+    /// The window's whole minutes, oldest first.
+    pub minutes: Vec<LoadMinute>,
+}
+
+/// Each app's latency from `observations`, the apps `inputs` asks about
+/// only, sorted by namespace and app. `relish wtf` judges these for a
+/// knee and `relish agent context` shows their newest minute.
+pub fn app_latencies<'a>(
+    inputs: &WtfInputs,
+    observations: &'a [LatencyObservation],
+) -> Vec<AppLatency<'a>> {
+    let mut apps: BTreeMap<(&str, &str), Vec<&LatencyObservation>> = BTreeMap::new();
+    for observation in observations
+        .iter()
+        .filter(|item| app_matches(inputs.app.as_deref(), &item.app))
+    {
+        apps.entry((observation.namespace.as_str(), observation.app.as_str()))
+            .or_default()
+            .push(observation);
+    }
+    let start = inputs
+        .collected_at
+        .saturating_sub(LATENCY_KNEE_WINDOW_SECONDS);
+    apps.into_iter()
+        .map(|((namespace, app), instances)| {
+            // Every instance of an app exports the same histogram; one
+            // that doesn't (mid-deploy) is left out rather than mixed in.
+            let metric = instances[0].metric.as_str();
+            let minutes = load::whole_minutes(
+                load::merge_minutes(
+                    instances
+                        .iter()
+                        .filter(|item| item.metric == metric)
+                        .flat_map(|item| {
+                            crate::bun::diagnostics::load_minutes(&item.bounds, &item.minutes)
+                        }),
+                ),
+                start,
+                inputs.collected_at,
+            );
+            AppLatency {
+                app,
+                namespace,
+                metric,
+                minutes,
+            }
+        })
+        .collect()
+}
+
+fn check_latency_knee(
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+    report: &mut WtfReport,
+) {
+    let Some(observations) = latency.value() else {
+        return;
+    };
+    let window = crate::bun::summary::verdict::span(LATENCY_KNEE_WINDOW_SECONDS * 1000);
+    let mut judged = 0;
+    let mut found = false;
+    for AppLatency {
+        app,
+        namespace,
+        metric,
+        minutes,
+    } in app_latencies(inputs, observations)
+    {
+        let Some(floor) = latency_floor(metric) else {
+            continue;
+        };
+        judged += 1;
+        let Some(knee) = latency_knee(&minutes, floor) else {
+            continue;
+        };
+        found = true;
+        let format_latency =
+            |value: f64| crate::relish::metrics_cmd::format_observation(metric, value);
+        let format_rate = crate::relish::metrics_cmd::format_rate;
+        let rise = knee.top_p99 / knee.base_p99;
+        let rise = if rise.is_finite() {
+            format!("{rise:.0}x")
+        } else {
+            "far above".to_string()
+        };
+        let mut details = vec![format!(
+            "{metric} over the last {window}: {} whole minutes at {}-{} req/s had p99 {}; the \
+             quieter half of the minutes, {} req/s on average, had p99 {}",
+            knee.top_minutes,
+            format_rate(knee.top_low),
+            format_rate(knee.top_high),
+            format_latency(knee.top_p99),
+            format_rate(knee.base_rate),
+            format_latency(knee.base_p99),
+        )];
+        details.extend(
+            load::load_bands(&minutes, load::LOAD_BANDS, &[0.99])
+                .iter()
+                .filter(|band| band.minutes > 0)
+                .map(|band| {
+                    format!(
+                        "{}-{} req/s: {} minutes, p99 {}",
+                        format_rate(band.low),
+                        format_rate(band.high),
+                        band.minutes,
+                        band.quantiles[0]
+                            .value
+                            .map_or_else(|| "-".to_string(), format_latency)
+                    )
+                }),
+        );
+        report.warnings.push(WtfFinding {
+            id: "latency-knee".to_string(),
+            title: format!(
+                "{app} p99 rose to {} at {} req/s and up, {rise} its {} at {} req/s",
+                format_latency(knee.top_p99),
+                format_rate(knee.top_low),
+                format_latency(knee.base_p99),
+                format_rate(knee.base_rate),
+            ),
+            details,
+            suggestion: format!(
+                "{app} slows down past about {} req/s: look for what saturates there (CPU \
+                 throttling, a connection or thread pool, a downstream it calls), or add \
+                 replicas so each instance stays below it; `relish metrics {app} --by-load` \
+                 shows the bands",
+                format_rate(knee.top_low)
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    // With no latency histogram there's nothing to vouch for, so no row.
+    if !found && judged > 0 {
+        report.ok.push(WtfOk {
+            id: "latency".to_string(),
             description: format!(
-                "no application was throttled in {CPU_THROTTLING_WARNING_PERCENT}% or more of its CPU periods"
+                "no application's p99 took off at its busiest request rates in the last \
+                 {window} ({judged} with a latency histogram)"
             ),
         });
     }
@@ -1922,8 +2457,10 @@ fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
 ///
 /// Admin tokens are exempt from the default lifetime (F05 decision 6), so
 /// age is the only nudge they get. The tokens `relish mcp` makes are left
-/// out: they live a day and it renews them itself.
+/// out: they live a day and it renews them itself. So is an agent token's
+/// near expiry: it lives an hour or a day by design.
 fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::sesame::types::TokenKind;
     let Some(tokens) = inputs.cluster.tokens.value() else {
         return;
     };
@@ -1953,7 +2490,8 @@ fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
                 cause: None,
                 strands: Vec::new(),
             }),
-            Some(at) if at <= horizon => Some(WtfFinding {
+            // Agent tokens are short-lived on purpose (#2557).
+            Some(at) if at <= horizon && token.kind != TokenKind::Agent => Some(WtfFinding {
                 id: "token-expiring".to_string(),
                 title: format!("API token {} expires soon", token.name),
                 details: vec![format!(
@@ -2231,6 +2769,304 @@ fn check_gitops(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// Certificates for `tls = "acme"` routes (#1667). A host with no
+/// certificate whose last order failed is critical: its clients get the
+/// cluster CA's certificate. So is a certificate with
+/// [`ACME_CRITICAL_SECONDS`] or less left. One that passed its renewal
+/// point a third of its remaining life ago warns: the leader renews at
+/// that point, so by then something is stopping it.
+fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(acme) = inputs.cluster.acme.value() else {
+        return;
+    };
+    let now = i64::try_from(inputs.collected_at).unwrap_or(i64::MAX);
+    let last_error = |host: &crate::wrapper::acme::status::AcmeHostReport| {
+        host.failing.as_ref().map(|failing| {
+            format!(
+                "the last order failed ({} in a row): {}",
+                failing.failures, failing.last_error
+            )
+        })
+    };
+    let mut found = false;
+    let mut routed = 0;
+    if let Some(failing) = &acme.account_failing
+        && acme.hosts.iter().any(|host| host.routed)
+    {
+        found = true;
+        report.critical.push(WtfFinding {
+            id: "acme-no-account".to_string(),
+            title: "the cluster has no account with its ACME CA".to_string(),
+            details: vec![format!(
+                "creating or opening it failed {} time(s) in a row: {}",
+                failing.failures, failing.last_error
+            )],
+            suggestion: "check acme_directory and acme_contact with `relish acme`: the CA \
+                         refuses some contacts (example.com addresses, say), and the leader \
+                         needs the cluster master key to seal the account; fix them with \
+                         `relish acme --set node.toml`"
+                .to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: "acme.account".to_string(),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    for host in acme.hosts.iter().filter(|host| host.routed) {
+        routed += 1;
+        let Some(certificate) = &host.certificate else {
+            let Some(error) = last_error(host) else {
+                continue; // The first order is still running.
+            };
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "acme-no-certificate".to_string(),
+                title: format!("{} has no certificate from the ACME CA", host.host),
+                details: vec![
+                    error,
+                    "clients are served the cluster CA's certificate meanwhile".to_string(),
+                ],
+                suggestion: format!(
+                    "check that {}'s DNS names one of the cluster's nodes and that port 80 \
+                     reaches it from the internet; `relish acme` shows the next attempt",
+                    host.host
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
+            });
+            continue;
+        };
+        let remaining = certificate.not_after_unix.saturating_sub(now);
+        let critical = i64::try_from(ACME_CRITICAL_SECONDS).unwrap_or(i64::MAX);
+        let overdue_at = certificate.renewal_due_unix
+            + (certificate.not_after_unix - certificate.renewal_due_unix).max(0) / 3;
+        let mut details = vec![format!(
+            "{} day(s) left; renewal was due {} day(s) ago",
+            remaining.max(0) / 86_400,
+            (now - certificate.renewal_due_unix).max(0) / 86_400
+        )];
+        details.extend(last_error(host));
+        if remaining <= critical {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "acme-expiring".to_string(),
+                title: if remaining <= 0 {
+                    format!("{}'s ACME certificate has expired", host.host)
+                } else {
+                    format!("{}'s ACME certificate expires soon", host.host)
+                },
+                details,
+                suggestion: "see why renewal fails in the leader's `acme:` log lines and \
+                             `relish acme`; fix DNS or port 80, or set \
+                             tls = \"explicit\" with a certificate you supply meanwhile"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
+            });
+        } else if now >= overdue_at {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "acme-renewal-overdue".to_string(),
+                title: format!("{}'s ACME certificate is overdue for renewal", host.host),
+                details,
+                suggestion: "see why renewal fails in the leader's `acme:` log lines and \
+                             `relish acme`"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+    }
+    if routed > 0 && !found {
+        report.ok.push(WtfOk {
+            id: "acme".to_string(),
+            description: "every tls = \"acme\" host has a current certificate, or its first \
+                          order is running"
+                .to_string(),
+        });
+    }
+}
+
+/// Failover addresses (#2109). One nobody holds is critical: nothing
+/// answers the router's port forward. The leader says why: no eligible node
+/// (each node's reason, a rootless Bun or no interface on the segment among
+/// them), or another device answering for the address, whose MAC is named.
+fn check_addresses(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(listing) = inputs.cluster.addresses.value() else {
+        return;
+    };
+    if listing.addresses.is_empty() {
+        return;
+    }
+    let mut found = false;
+    for address in &listing.addresses {
+        if let (None, Some(conflict)) = (&address.holder, &address.conflict) {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "address-conflict".to_string(),
+                title: format!(
+                    "another device answers for {} ({})",
+                    address.network.address, address.name
+                ),
+                details: vec![format!(
+                    "{} answered {}'s probe; the cluster doesn't fight it and tries again \
+                     every {} s",
+                    conflict.mac,
+                    conflict.seen_by,
+                    crate::address::CONFLICT_BACKOFF.as_secs()
+                )],
+                suggestion: format!(
+                    "find the device with MAC {} (often the router's DHCP pool hands the \
+                     address out): pick an address outside the pool, or reserve this one",
+                    conflict.mac
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: format!("address.{}", address.name),
+                cause: None,
+                strands: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(holder) = &address.holder {
+            found |= check_held_address(address, holder, report);
+            continue;
+        }
+        if address.holder.is_none() {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "address-unheld".to_string(),
+                title: format!(
+                    "no node holds {} ({})",
+                    address.network.address, address.name
+                ),
+                details: vec![
+                    address
+                        .unheld
+                        .clone()
+                        .unwrap_or_else(|| "the leader didn't say why".to_string()),
+                ],
+                suggestion: "an ingress node with an address of its own on the segment, \
+                             running Bun as root on Linux, can hold it; `relish addresses` \
+                             shows each node's reason"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("address.{}", address.name),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+    }
+    if !found {
+        report.ok.push(WtfOk {
+            id: "addresses".to_string(),
+            description: "every failover address has a holder".to_string(),
+        });
+    }
+}
+
+/// What the other nodes saw of a held address (#2109): a device other than
+/// the holder answering their probes, and plain HTTP requests that got no
+/// answer. Returns whether it found anything.
+fn check_held_address(
+    address: &crate::address::status::AddressStatus,
+    holder: &crate::meat::NodeId,
+    report: &mut WtfReport,
+) -> bool {
+    let mut found = false;
+    let mut macs: Vec<&str> = address
+        .intruders
+        .iter()
+        .map(|intruder| intruder.mac.as_str())
+        .collect();
+    macs.sort();
+    macs.dedup();
+    if !macs.is_empty() {
+        found = true;
+        let seen_by: Vec<String> = address
+            .intruders
+            .iter()
+            .map(|intruder| format!("{} heard {}", intruder.seen_by, intruder.mac))
+            .collect();
+        report.critical.push(WtfFinding {
+            id: "address-intruder".to_string(),
+            title: format!(
+                "another device answers for {} ({}), which {holder} holds",
+                address.network.address, address.name
+            ),
+            details: vec![format!(
+                "probes by the other nodes: {}; clients may reach that device instead of \
+                 {holder}, and the cluster doesn't fight it",
+                seen_by.join(", ")
+            )],
+            suggestion: format!(
+                "find the device with MAC {} (often the router's DHCP pool hands the address \
+                 out): give it another address, or reserve this one outside the pool",
+                macs.join(", ")
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("address.{}", address.name),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    let failed: Vec<String> = address
+        .reachability
+        .iter()
+        .filter_map(|each| {
+            each.unreachable
+                .as_ref()
+                .map(|why| format!("{}: {why}", each.node))
+        })
+        .collect();
+    if !failed.is_empty() {
+        found = true;
+        // Every observer failing is critical only when there are at least
+        // two: one node's failure may be that node's own network.
+        let observers = address.reachability.len();
+        let everyone = failed.len() == observers && observers >= 2;
+        let mut failed = failed;
+        if observers == 1 {
+            failed.push(
+                "only one other node checks this address, so its failure alone doesn't \
+                 prove nobody reaches it"
+                    .to_string(),
+            );
+        }
+        let finding = WtfFinding {
+            id: "address-unreachable".to_string(),
+            title: format!(
+                "{} of {} nodes got no HTTP answer from {} ({}) on {holder}",
+                failed.len(),
+                address.reachability.len(),
+                address.network.address,
+                address.name
+            ),
+            details: failed,
+            suggestion: format!(
+                "check that {holder}'s Wrapper is listening and that the address arrives at \
+                 it: `relish addresses` shows the holder, and a network that ignores \
+                 gratuitous ARP (most VPS networks) never delivers a moved address"
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("address.{}", address.name),
+            cause: None,
+            strands: Vec::new(),
+        };
+        if everyone {
+            report.critical.push(finding);
+        } else {
+            report.warnings.push(finding);
+        }
+    }
+    found
+}
+
 /// Council backups (#2016): configured but unable to run is critical, since
 /// nothing will be there to restore from. A voter without `[cluster.backup]`
 /// while others have it, a failing export, or none for
@@ -2388,6 +3224,37 @@ fn backup_failing(backups: &[super::BackupObservation], now: u64) -> Option<Stri
 /// A new policy never touches running work, so these keep running; the
 /// row says what the next apply of each would meet. A cluster with no
 /// policies says nothing.
+/// Job runs waiting because every node that could run them is withheld
+/// (#2763): one warning per run, naming the nodes and why. Like rollouts,
+/// there's no OK row when none waits: most clusters run no jobs.
+fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(waits) = inputs.cluster.job_waits.value() else {
+        return;
+    };
+    for wait in waits {
+        report.warnings.push(WtfFinding {
+            id: "jobs-waiting-on-nodes".to_string(),
+            title: format!(
+                "job run {} ({}/{}) waits: every node that could run it is withheld",
+                wait.batch_id, wait.namespace, wait.name
+            ),
+            details: if wait.nodes.is_empty() {
+                vec![wait.reason.clone()]
+            } else {
+                wait.nodes.clone()
+            },
+            suggestion: "a node that isn't ready says why in `relish nodes`; a cordon ends \
+                         with its upgrade or OS rollout (`relish upgrade status`, `relish os \
+                         status`); the run starts by itself once one node takes work again"
+                .to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: format!("job.{}/{}", wait.name, wait.namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 fn check_policies(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(audit) = inputs.cluster.policies.value() else {
         return;
@@ -2550,10 +3417,11 @@ pub(super) mod tests {
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
-        ExportHoldObservation, FaultObservation, GitOpsObservation, ImageCollectionObservation,
-        IsolationObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
-        NodeIsolation, NodeObservation, OrphanVolumeObservation, RegistryObservation,
-        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
+        ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
+        NodeGitOpsDifference, NodeIsolation, NodeObservation, OrphanVolumeObservation,
+        RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+        TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -2629,6 +3497,8 @@ pub(super) mod tests {
                     }],
                 }),
                 gitops: available(GitOpsObservation::default()),
+                acme: available(Default::default()),
+                addresses: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(vec![BackupObservation {
                     node_id: "node-1".to_string(),
@@ -2641,6 +3511,7 @@ pub(super) mod tests {
                         last_failure: None,
                     }),
                 }]),
+                job_waits: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(Vec::new()),
@@ -2664,7 +3535,10 @@ pub(super) mod tests {
                     unschedulable: None,
                     rollout_failed: None,
                     refused_sidecars: Vec::new(),
+                    health: Vec::new(),
+                    never_ready: Vec::new(),
                     launch_failures: Vec::new(),
+                    cpu_autoscale: None,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
@@ -2698,8 +3572,11 @@ pub(super) mod tests {
                 tokens: gone(),
                 isolation: gone(),
                 gitops: gone(),
+                acme: gone(),
+                addresses: gone(),
                 policies: gone(),
                 backups: gone(),
+                job_waits: gone(),
             },
             applications: ApplicationEvidence {
                 restarts: gone(),
@@ -2732,26 +3609,72 @@ pub(super) mod tests {
             started_at: Some(NOW - 10 * 60),
             duration_seconds: Some(30 * 60),
             reason: Some("game day".to_string()),
+            node: None,
+            nodes: Vec::new(),
         }
     }
 
-    /// One instance's stored throttling over the ten-minute window.
+    /// One instance's stored throttling over the twenty-minute lookback
+    /// (#2880): `throttled` of `periods` in each minute `burning` covers,
+    /// counted in minutes ago (0 is the minute `wtf` runs in), and idle
+    /// otherwise, 60 periods a minute with none throttled.
     fn throttling(
         app: &str,
         instance: &str,
         periods: u64,
-        throttled_periods: u64,
+        throttled: u64,
+        burning: std::ops::Range<u64>,
     ) -> CpuThrottleObservation {
+        let now_minute = NOW - NOW % 60;
+        let minutes: Vec<_> = (0..20)
+            .rev()
+            .map(|ago| {
+                let (periods, throttled) = if burning.contains(&ago) {
+                    (periods, throttled)
+                } else {
+                    (60, 0)
+                };
+                crate::bun::diagnostics::CpuThrottleMinute {
+                    minute: now_minute - ago * 60,
+                    periods,
+                    throttled_periods: throttled,
+                    throttled_seconds: throttled as f64 * 0.05,
+                }
+            })
+            .collect();
         CpuThrottleObservation {
             app: app.to_string(),
             namespace: "default".to_string(),
             instance: instance.to_string(),
             node: "node-1".to_string(),
-            periods,
-            throttled_periods,
-            throttled_seconds: throttled_periods as f64 * 0.05,
-            window_seconds: 600,
+            periods: minutes.iter().map(|minute| minute.periods).sum(),
+            throttled_periods: minutes.iter().map(|minute| minute.throttled_periods).sum(),
+            throttled_seconds: minutes.iter().map(|minute| minute.throttled_seconds).sum(),
+            window_seconds: 1200,
             cpu_limit_millicores: Some(250),
+            minutes,
+        }
+    }
+
+    /// `app`'s replicas, with a CPU autoscaler that wants `replicas` of
+    /// at most `max`.
+    fn autoscaled(app: &str, replicas: u32, max: u32) -> ReplicaObservation {
+        ReplicaObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: replicas,
+            placed: BTreeMap::from([("node-1".to_string(), replicas)]),
+            running: BTreeMap::from([("node-1".to_string(), replicas)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
         }
     }
 
@@ -2910,14 +3833,246 @@ pub(super) mod tests {
         assert!(unschedulable.cause.is_none());
     }
 
-    /// #2847: 38% of the window's periods throttled is a warning that
-    /// names the window and the limit, from the stored counters.
+    /// The nineteen whole minutes of the twenty-minute lookback ending at
+    /// [`NOW`], oldest first, each at `rate_and_latency(index)` requests a
+    /// second and seconds per request, as `relish wtf` reads them: one
+    /// instance's latency histogram (#2849).
+    fn latency_minutes(rate_and_latency: impl Fn(u64) -> (f64, f64)) -> Vec<LoadMinute> {
+        let now_minute = NOW - NOW % 60;
+        (0..19)
+            .map(|index| {
+                let (rate, latency) = rate_and_latency(index);
+                let mut minute = crate::mayo::load::tests::minute_at(0, rate, latency);
+                minute.minute = now_minute - (19 - index) * 60;
+                minute
+            })
+            .collect()
+    }
+
+    fn latency_observation(app: &str, metric: &str, minutes: &[LoadMinute]) -> LatencyObservation {
+        let bounds = minutes[0]
+            .buckets
+            .iter()
+            .map(|bucket| {
+                if bucket.upper_bound.is_infinite() {
+                    "+Inf".to_string()
+                } else {
+                    bucket.upper_bound.to_string()
+                }
+            })
+            .collect();
+        LatencyObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            instance: format!("{app}-0"),
+            node: "node-1".to_string(),
+            metric: metric.to_string(),
+            bounds,
+            minutes: minutes
+                .iter()
+                .map(|minute| crate::bun::diagnostics::LatencyMinute {
+                    minute: minute.minute,
+                    counts: minute.buckets.iter().map(|bucket| bucket.count).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A ramp from 10 to 100 req/s, 5 more each minute.
+    fn ramp(index: u64) -> f64 {
+        10.0 + 5.0 * index as f64
+    }
+
+    /// #2849: 20 ms up to 80 req/s, 800 ms past it: the busiest band's p99
+    /// is forty times the quieter half's, far more than the load rose.
+    #[test]
+    fn a_p99_that_takes_off_at_the_busiest_rates_is_a_knee() {
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+        });
+        let knee = latency_knee(&minutes, 0.1).expect("a knee");
+        assert_eq!(
+            (knee.top_low, knee.top_high, knee.top_minutes),
+            (85.0, 100.0, 4)
+        );
+        assert_eq!(knee.base_rate, 30.0);
+        assert!(knee.top_p99 > 0.9 && knee.base_p99 < 0.025, "{knee:?}");
+    }
+
+    /// Latency that grows in step with load, 3 ms per req/s, is a trend
+    /// to plan capacity by, not a knee.
+    #[test]
+    fn latency_growing_in_step_with_load_is_no_knee() {
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, rate * 0.003)
+        });
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+    }
+
+    /// A steady load has one rate band: whatever p99 does, load didn't
+    /// drive it.
+    #[test]
+    fn a_steady_load_has_no_knee_however_slow() {
+        let minutes = latency_minutes(|_| (50.0, 0.8));
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+    }
+
+    /// Two slow minutes at the peak are a blip; the busiest band must hold
+    /// three.
+    #[test]
+    fn a_short_slow_peak_is_no_knee() {
+        let minutes = latency_minutes(|index| {
+            if index >= 17 {
+                (100.0, 0.8)
+            } else {
+                (20.0, 0.02)
+            }
+        });
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+        let held = latency_minutes(|index| {
+            if index >= 16 {
+                (100.0, 0.8)
+            } else {
+                (20.0, 0.02)
+            }
+        });
+        assert!(latency_knee(&held, 0.1).is_some());
+    }
+
+    /// A tenfold rise that stays under the floor no user notices; slow at
+    /// the quiet end and fast at the busy end is no knee either.
+    #[test]
+    fn a_knee_must_be_slow_enough_to_notice_and_at_the_busy_end() {
+        let fast = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.04 } else { 0.004 })
+        });
+        assert_eq!(latency_knee(&fast, 0.1), None);
+        let inverted = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.02 } else { 0.8 })
+        });
+        assert_eq!(latency_knee(&inverted, 0.1), None);
+    }
+
+    #[test]
+    fn the_floor_follows_the_histograms_unit() {
+        assert_eq!(latency_floor("http_request_duration_seconds"), Some(0.1));
+        assert_eq!(latency_floor("rpc_latency_milliseconds"), Some(100.0));
+        assert_eq!(latency_floor("job_task_duration_ms"), Some(100.0));
+        assert_eq!(latency_floor("queue_latency"), None);
+    }
+
+    /// #2849: the knee is a warning on the app that names the rate it
+    /// happens at, both p99s, every band, and where to look.
+    #[test]
+    fn a_knee_is_a_warning_naming_the_rate_and_both_p99s() {
+        let inputs = healthy_inputs();
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+        });
+        // Two instances share the load and the histogram.
+        let halves: Vec<LoadMinute> = minutes
+            .iter()
+            .map(|minute| LoadMinute {
+                minute: minute.minute,
+                buckets: minute
+                    .buckets
+                    .iter()
+                    .map(|bucket| crate::mayo::series::Bucket {
+                        upper_bound: bucket.upper_bound,
+                        count: bucket.count / 2.0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut second = latency_observation("web", "http_request_duration_seconds", &halves);
+        second.instance = "web-1".to_string();
+        let latency = available(vec![
+            latency_observation("web", "http_request_duration_seconds", &halves),
+            second,
+            latency_observation(
+                "api",
+                "http_request_duration_seconds",
+                &latency_minutes(|_| (50.0, 0.02)),
+            ),
+        ]);
+        let mut report = diagnose(&inputs);
+        check_latency(&mut report, &inputs, &latency);
+
+        let finding = finding_on(&report, "latency-knee", "app.web/default").expect("finding");
+        assert_eq!(
+            finding.title,
+            "web p99 rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s"
+        );
+        assert!(
+            finding.details[0].starts_with(
+                "http_request_duration_seconds over the last 20 m: 4 whole minutes at \
+                 85.00-100 req/s had p99 995.0ms"
+            ),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding.suggestion.contains("relish metrics web --by-load"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(finding_on(&report, "latency-knee", "app.api/default").is_none());
+        assert!(!report.ok.iter().any(|ok| ok.id == "latency"));
+        assert_eq!(report.summary.warning_count, report.warnings.len());
+    }
+
+    /// Without a knee it's an OK row; with no latency histogram it's no
+    /// row at all; unreadable histograms are UNKNOWN.
+    #[test]
+    fn latency_without_a_knee_is_ok_and_unread_latency_is_unknown() {
+        let inputs = healthy_inputs();
+        let mut report = diagnose(&inputs);
+        let flat = latency_observation(
+            "web",
+            "http_request_duration_seconds",
+            &latency_minutes(|_| (50.0, 0.02)),
+        );
+        check_latency(&mut report, &inputs, &available(vec![flat]));
+        let ok = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "latency")
+            .expect("OK row");
+        assert!(
+            ok.description.contains("(1 with a latency histogram)"),
+            "{}",
+            ok.description
+        );
+
+        let mut report = diagnose(&inputs);
+        check_latency(&mut report, &inputs, &available(Vec::new()));
+        assert!(!report.ok.iter().any(|ok| ok.id == "latency"));
+
+        let mut report = diagnose(&inputs);
+        check_latency(
+            &mut report,
+            &inputs,
+            &Evidence::Unavailable {
+                reason: "node node-1: timed out".to_string(),
+            },
+        );
+        assert!(report.unknown.iter().any(|item| item.source == "latency"));
+    }
+
+    /// #2847, #2880: 38% of the last five minutes' periods throttled,
+    /// held for fifteen, is a warning that names the rate, the hold and
+    /// the limit.
     #[test]
     fn an_app_throttled_in_38_percent_of_its_periods_is_a_warning() {
         let mut inputs = healthy_inputs();
         inputs.applications.cpu_throttling = available(vec![
-            throttling("web", "web-0", 1000, 500),
-            throttling("web", "web-1", 1000, 260),
+            throttling("web", "web-0", 1000, 500, 0..20),
+            throttling("web", "web-1", 1000, 260, 0..20),
         ]);
 
         let report = diagnose(&inputs);
@@ -2931,9 +4086,13 @@ pub(super) mod tests {
         );
         assert_eq!(
             finding.title,
-            "web throttled 38% of periods in the last 10 m; CPU limit 250m"
+            "web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m"
         );
-        assert!(finding.details[0].starts_with("instance web-0 on node-1: 50% of 1000 periods"));
+        assert!(
+            finding.details[0].starts_with("instance web-0 on node-1: 50% of 5000 periods"),
+            "{:?}",
+            finding.details
+        );
         assert!(finding.suggestion.contains("raise its CPU limit"));
         assert!(finding.suggestion.contains("add replicas"));
         assert!(
@@ -2943,10 +4102,126 @@ pub(super) mod tests {
         );
     }
 
+    /// #2880: throttling is a latency signal, not an outage, so even every
+    /// period throttled for the whole lookback is a warning, never
+    /// critical.
     #[test]
-    fn an_app_throttled_in_half_its_periods_is_critical() {
+    fn throttling_is_never_critical() {
         let mut inputs = healthy_inputs();
-        inputs.applications.cpu_throttling = available(vec![throttling("web", "web-0", 1000, 500)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..20)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_some());
+        assert!(
+            report
+                .critical
+                .iter()
+                .all(|item| item.id != "cpu-throttling")
+        );
+    }
+
+    /// #2880: a four-minute burn at the limit, like the soak's autoscale
+    /// fixture's, raises nothing: it hasn't held for fifteen minutes.
+    #[test]
+    fn a_four_minute_burn_at_the_limit_raises_nothing() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..4)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+        assert!(report.ok.iter().any(|ok| ok.id == "cpu-throttling"));
+    }
+
+    /// #2880: fifteen minutes of sustained throttling raises a warning,
+    /// and fourteen don't.
+    #[test]
+    fn fifteen_minutes_of_sustained_throttling_raises_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..15)]);
+        let report = diagnose(&inputs);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|item| item.id == "cpu-throttling")
+        );
+
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..14)]);
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+    }
+
+    /// #2880: the episode clears within one five-minute window of the
+    /// throttling stopping, not ten minutes later.
+    #[test]
+    fn the_finding_clears_within_one_window_after_throttling_stops() {
+        let mut inputs = healthy_inputs();
+        // Stopped a minute ago: the last five minutes still throttle.
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 1..20)]);
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_some());
+
+        // Stopped five minutes ago: the window holds none of it.
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 5..20)]);
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+    }
+
+    /// #2880: while a CPU autoscaler on the app is below its max, adding
+    /// replicas is the intended answer: the throttling is informational,
+    /// an OK row that says so, not a finding. At its max it's a warning
+    /// again, and says the autoscaler can't add more.
+    #[test]
+    fn an_app_with_autoscaling_headroom_is_informational() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![autoscaled("web", 1, 3)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("web", "web-0", 600, 600, 0..20)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "cpu-throttling", "app.web/default").is_none());
+        let ok = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "cpu-throttling")
+            .expect("ok row");
+        assert!(
+            ok.description.contains(
+                "web throttled 100% of periods while its CPU autoscaler has room (1 of 3 replicas)"
+            ),
+            "{}",
+            ok.description
+        );
+
+        inputs.applications.replicas = available(vec![autoscaled("web", 3, 3)]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "cpu-throttling", "app.web/default").expect("finding");
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|detail| detail == "its CPU autoscaler is at its max of 3 replicas"),
+            "{:?}",
+            finding.details
+        );
+    }
+
+    /// #2895: an autoscaled app is judged against the autoscaler's count,
+    /// which the leader now reports as its desired replicas. At 3 of a
+    /// target of 3, with a spec that says 1, nothing is wrong.
+    #[test]
+    fn an_autoscaled_app_at_its_target_raises_no_replica_finding() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![autoscaled("web", 3, 3)]);
 
         let report = diagnose(&inputs);
 
@@ -2954,7 +4229,26 @@ pub(super) mod tests {
             report
                 .critical
                 .iter()
-                .any(|item| item.id == "cpu-throttling")
+                .chain(&report.warnings)
+                .all(|finding| finding.affected_resource != "app.web/default"),
+            "{report:?}"
+        );
+    }
+
+    /// #2895: with the autoscaler's target at 3 and one replica running,
+    /// the app is under-replicated.
+    #[test]
+    fn an_autoscaled_app_below_its_target_is_under_replicated() {
+        let mut inputs = healthy_inputs();
+        let mut web = autoscaled("web", 3, 3);
+        web.running = BTreeMap::from([("node-1".to_string(), 1)]);
+        inputs.applications.replicas = available(vec![web]);
+
+        let report = diagnose(&inputs);
+
+        assert!(
+            finding_on(&report, "under-replicated", "app.web/default").is_some(),
+            "{report:?}"
         );
     }
 
@@ -2964,9 +4258,17 @@ pub(super) mod tests {
     fn light_or_brief_throttling_is_no_finding() {
         let mut inputs = healthy_inputs();
         inputs.applications.cpu_throttling = available(vec![
-            throttling("web", "web-0", 1000, 240),
-            throttling("batch", "batch-0", 50, 50),
+            throttling("web", "web-0", 1000, 240, 0..20),
+            throttling("batch", "batch-0", 10, 10, 0..20),
         ]);
+        // The batch app is idle between, too: no periods at all.
+        if let Evidence::Available { value, .. } = &mut inputs.applications.cpu_throttling {
+            for minute in &mut value[1].minutes {
+                if minute.throttled_periods == 0 {
+                    minute.periods = 0;
+                }
+            }
+        }
 
         let report = diagnose(&inputs);
 
@@ -2980,7 +4282,8 @@ pub(super) mod tests {
     fn a_cpu_stress_fault_is_the_cause_of_the_throttling() {
         let mut inputs = healthy_inputs();
         inputs.cluster.faults = available(vec![fault(8, "cpu 90%", "api", None)]);
-        inputs.applications.cpu_throttling = available(vec![throttling("api", "api-0", 1000, 700)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("api", "api-0", 1000, 700, 0..20)]);
 
         let report = diagnose(&inputs);
 
@@ -2994,6 +4297,7 @@ pub(super) mod tests {
         TokenObservation {
             name: name.to_string(),
             role: role.to_string(),
+            kind: crate::sesame::types::TokenKind::Human,
             created_at,
             expires_at,
         }
@@ -3058,6 +4362,21 @@ pub(super) mod tests {
         ]);
         let report = diagnose(&inputs);
         assert_eq!(warning_ids(&report), [("token-expiring", "token.agent")]);
+    }
+
+    /// An agent token lives an hour or a day by design, so it's "expiring
+    /// soon" from the moment it's made: not a warning (#2557, gap 8).
+    #[test]
+    fn agent_tokens_are_not_expiry_warnings() {
+        let mut inputs = healthy_inputs();
+        let mut agent = token("burger-agent", "deployer", NOW - 60, Some(NOW + 3_540));
+        agent.kind = crate::sesame::types::TokenKind::Agent;
+        inputs.cluster.tokens = available(vec![
+            agent,
+            token("person", "read-only", NOW - 60, Some(NOW + 3_540)),
+        ]);
+        let report = diagnose(&inputs);
+        assert_eq!(warning_ids(&report), [("token-expiring", "token.person")]);
     }
 
     #[test]
@@ -4078,6 +5397,311 @@ pub(super) mod tests {
         );
     }
 
+    /// #2109: an unheld failover address is critical, and a conflict names
+    /// the MAC that answered.
+    #[test]
+    fn an_unheld_address_is_critical_and_a_conflict_names_the_device() {
+        use crate::address::status::{AddressListing, AddressStatus};
+        let entry = |name: &str, holder: Option<&str>| AddressStatus {
+            name: name.parse().unwrap(),
+            network: "192.168.1.50/24".parse().unwrap(),
+            purpose: crate::address::AddressPurpose::Ingress,
+            holder: holder.map(|node| crate::meat::NodeId(node.into())),
+            generation: 3,
+            held_since_unix_ms: None,
+            last_move: None,
+            conflict: None,
+            removing: false,
+            move_requested: None,
+            eligible: Vec::new(),
+            unheld: holder
+                .is_none()
+                .then(|| "no eligible node (wyse-2: Bun runs rootless)".to_string()),
+            intruders: Vec::new(),
+            reachability: Vec::new(),
+        };
+        let mut inputs = healthy_inputs();
+        inputs.cluster.addresses = available(AddressListing {
+            from_leader: true,
+            addresses: vec![entry("front", Some("wyse-1"))],
+        });
+        let report = diagnose(&inputs);
+        assert!(report.ok.iter().any(|ok| ok.id == "addresses"));
+
+        let mut conflicted = entry("back", None);
+        conflicted.conflict = Some(crate::address::types::AddressConflict {
+            seen_by: crate::meat::NodeId("wyse-3".into()),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            at_unix_ms: 0,
+        });
+        inputs.cluster.addresses = available(AddressListing {
+            from_leader: true,
+            addresses: vec![entry("front", None), conflicted],
+        });
+        let report = diagnose(&inputs);
+        let found: std::collections::BTreeSet<(&str, &str)> = report
+            .critical
+            .iter()
+            .filter(|finding| finding.id.starts_with("address"))
+            .map(|finding| (finding.id.as_str(), finding.affected_resource.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            std::collections::BTreeSet::from([
+                ("address-unheld", "address.front"),
+                ("address-conflict", "address.back")
+            ])
+        );
+        let conflict = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "address-conflict")
+            .unwrap();
+        assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
+    }
+
+    /// #2109: the other nodes' periodic probes and HTTP checks. Another
+    /// device answering for a held address is critical and named; a held
+    /// address no other node reaches is critical, and one some reach is a
+    /// warning.
+    #[test]
+    fn a_held_address_that_another_device_answers_or_nobody_reaches_is_reported() {
+        use crate::address::status::{AddressListing, AddressReachability, AddressStatus};
+        let node = |name: &str| crate::meat::NodeId(name.into());
+        let held = AddressStatus {
+            name: "front".parse().unwrap(),
+            network: "192.168.1.50/24".parse().unwrap(),
+            purpose: crate::address::AddressPurpose::Ingress,
+            holder: Some(node("wyse-1")),
+            generation: 3,
+            held_since_unix_ms: None,
+            last_move: None,
+            conflict: None,
+            removing: false,
+            move_requested: None,
+            eligible: Vec::new(),
+            unheld: None,
+            intruders: Vec::new(),
+            reachability: vec![
+                AddressReachability {
+                    node: node("wyse-2"),
+                    unreachable: None,
+                    at_unix_ms: 0,
+                },
+                AddressReachability {
+                    node: node("wyse-3"),
+                    unreachable: None,
+                    at_unix_ms: 0,
+                },
+            ],
+        };
+        let findings = |address: AddressStatus| {
+            let mut inputs = healthy_inputs();
+            inputs.cluster.addresses = available(AddressListing {
+                from_leader: true,
+                addresses: vec![address],
+            });
+            diagnose(&inputs)
+        };
+        let report = findings(held.clone());
+        assert!(report.ok.iter().any(|ok| ok.id == "addresses"));
+
+        let mut intruded = held.clone();
+        intruded.intruders = vec![crate::address::types::AddressConflict {
+            seen_by: node("wyse-2"),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            at_unix_ms: 0,
+        }];
+        let report = findings(intruded);
+        let conflict = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "address-intruder")
+            .expect("another device answering a held address isn't critical");
+        assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(conflict.details.join(" ").contains("wyse-1"));
+
+        let mut half = held.clone();
+        half.reachability[0].unreachable = Some("connection timed out".into());
+        let report = findings(half);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("an address one node can't reach isn't a warning");
+        assert!(warning.details.join(" ").contains("wyse-2"));
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        // With one other node checking, its failure alone isn't proof
+        // that nobody reaches the address: a warning, and it says so.
+        let mut lone = held.clone();
+        lone.reachability.truncate(1);
+        lone.reachability[0].unreachable = Some("connection refused".into());
+        let report = findings(lone);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("one node failing to reach the address isn't a warning");
+        assert!(
+            warning.details.join(" ").contains("only one"),
+            "{:?}",
+            warning.details
+        );
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        let mut none = held;
+        for each in &mut none.reachability {
+            each.unreachable = Some("connection refused".into());
+        }
+        let report = findings(none);
+        assert!(
+            report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "address-unreachable"),
+            "an address no other node reaches isn't critical"
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
+    }
+
+    /// #1667: what `wtf` says about each `acme` host, at a fixed "now".
+    #[test]
+    fn acme_hosts_are_critical_without_a_certificate_or_near_expiry_and_warn_when_overdue() {
+        use crate::wrapper::acme::state::AcmeHostStatus;
+        use crate::wrapper::acme::status::{AcmeCertificateReport, AcmeHostReport, AcmeStatus};
+        const DAY: i64 = 86_400;
+        let mut inputs = healthy_inputs();
+        let now = i64::try_from(inputs.collected_at).unwrap();
+        let failing = || AcmeHostStatus {
+            failures: 3,
+            last_error: "connection refused".to_string(),
+            last_failure_unix: now - 60,
+            next_attempt_unix: now + 60,
+        };
+        // A 90-day certificate issued `age` days ago: renewal due at 60.
+        let certificate = |age: i64| AcmeCertificateReport {
+            not_before_unix: now - age * DAY,
+            not_after_unix: now + (90 - age) * DAY,
+            renewal_due_unix: now + (60 - age) * DAY,
+            renewal_window: None,
+            directory: "https://ca/dir".to_string(),
+        };
+        let host = |name: &str, certificate, failing| AcmeHostReport {
+            host: name.to_string(),
+            routed: true,
+            certificate,
+            failing,
+        };
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: None,
+            ca_paused: None,
+            hosts: vec![
+                host("ordering.example.com", None, None),
+                host("broken.example.com", None, Some(failing())),
+                host("fresh.example.com", Some(certificate(10)), None),
+                host(
+                    "renewing.example.com",
+                    Some(certificate(62)),
+                    Some(failing()),
+                ),
+                host(
+                    "overdue.example.com",
+                    Some(certificate(71)),
+                    Some(failing()),
+                ),
+                host(
+                    "expiring.example.com",
+                    Some(certificate(84)),
+                    Some(failing()),
+                ),
+                AcmeHostReport {
+                    routed: false,
+                    ..host("gone.example.com", Some(certificate(89)), None)
+                },
+            ],
+        });
+        let report = diagnose(&inputs);
+        let ids = |findings: &Vec<WtfFinding>| {
+            let mut ids = findings
+                .iter()
+                .filter(|finding| finding.id.starts_with("acme"))
+                .map(|finding| (finding.id.clone(), finding.affected_resource.clone()))
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            ids(&report.critical),
+            [
+                (
+                    "acme-expiring".to_string(),
+                    "acme.expiring.example.com".to_string()
+                ),
+                (
+                    "acme-no-certificate".to_string(),
+                    "acme.broken.example.com".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            ids(&report.warnings),
+            [(
+                "acme-renewal-overdue".to_string(),
+                "acme.overdue.example.com".to_string()
+            )]
+        );
+        assert!(
+            report
+                .critical
+                .iter()
+                .find(|finding| finding.id == "acme-no-certificate")
+                .unwrap()
+                .details
+                .iter()
+                .any(|line| line.contains("connection refused"))
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
+
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: None,
+            ca_paused: None,
+            hosts: vec![host("fresh.example.com", Some(certificate(10)), None)],
+        });
+        assert!(diagnose(&inputs).ok.iter().any(|ok| ok.id == "acme"));
+
+        // Review M4: an account that can't be made is its own critical
+        // finding, not a host whose "first order is still running".
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: Some(failing()),
+            ca_paused: None,
+            hosts: vec![host("ordering.example.com", None, None)],
+        });
+        let report = diagnose(&inputs);
+        assert_eq!(
+            ids(&report.critical),
+            [("acme-no-account".to_string(), "acme.account".to_string())]
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
+    }
+
     #[test]
     fn warns_about_plaintext_secrets_in_git_and_ignored_local_gitops_config() {
         let mut inputs = healthy_inputs();
@@ -4172,6 +5796,8 @@ pub(super) mod tests {
             started_at: None,
             duration_seconds: None,
             reason: None,
+            node: None,
+            nodes: Vec::new(),
         }]);
         inputs.applications.alerts = available(vec![AlertObservation {
             app: Some("api".to_string()),
@@ -4186,7 +5812,8 @@ pub(super) mod tests {
             total_bytes: 100,
             used_percent: 96.0,
         }]);
-        inputs.applications.cpu_throttling = available(vec![throttling("api", "api-0", 1000, 300)]);
+        inputs.applications.cpu_throttling =
+            available(vec![throttling("api", "api-0", 1000, 300, 0..20)]);
         inputs.cluster.certificates = available(vec![CertificateObservation {
             certificate_kind: "node".to_string(),
             identity: "node-1".to_string(),
@@ -4506,6 +6133,128 @@ pub(super) mod tests {
         assert!(report.unknown.iter().any(|item| item.source == "restarts"));
     }
 
+    /// One `db` app whose replica observation carries `health` and
+    /// `never_ready`.
+    fn db_with_health(
+        health: Vec<HealthObservation>,
+        never_ready: Vec<LaunchFailureObservation>,
+    ) -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+            health,
+            never_ready,
+            cpu_autoscale: None,
+        }]);
+        inputs
+    }
+
+    fn observed(
+        phase: crate::bun::health::HealthPhase,
+        for_seconds: Option<u64>,
+        limit_seconds: Option<u64>,
+        withdrawals_last_hour: u32,
+    ) -> HealthObservation {
+        HealthObservation {
+            node: "node-1".to_string(),
+            instance: "default__db-0".to_string(),
+            health: crate::bun::health::InstanceHealth {
+                phase,
+                for_seconds,
+                limit_seconds,
+                probe: "exec pg_isready -q".to_string(),
+                last_failure: Some("exited 2".to_string()),
+                withdrawals_last_hour,
+            },
+        }
+    }
+
+    /// #634: an instance flipping between ready and not ready without a
+    /// restart is a warning; the new model keeps it running, so it would
+    /// otherwise go unnoticed.
+    #[test]
+    fn an_instance_flapping_between_ready_and_not_ready_is_a_warning() {
+        use crate::bun::health::HealthPhase;
+        let report = diagnose(&db_with_health(
+            vec![observed(HealthPhase::NotReady, Some(5), Some(60), 4)],
+            Vec::new(),
+        ));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "health-flapping")
+            .expect("a flapping instance is a warning");
+        assert!(
+            finding.details[0].contains("withdrawn 4 times"),
+            "{finding:?}"
+        );
+
+        let calm = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Ready, None, None, 3)],
+            Vec::new(),
+        ));
+        assert!(
+            calm.warnings
+                .iter()
+                .all(|finding| finding.id != "health-flapping")
+        );
+    }
+
+    #[test]
+    fn an_instance_given_up_as_never_ready_is_a_warning() {
+        let report = diagnose(&db_with_health(
+            Vec::new(),
+            vec![LaunchFailureObservation {
+                node: "node-1".to_string(),
+                instance: "default__db-0".to_string(),
+                reason: "instance default__db-0 never passed its health check".to_string(),
+            }],
+        ));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "never-ready")
+            .expect("a given-up instance is a warning");
+        assert!(
+            finding
+                .suggestion
+                .contains("relish agent explain --restart default__db-0")
+        );
+    }
+
+    /// A slow starter past half its window is a note, not a warning: it may
+    /// be a database replaying its log, doing what it said it would.
+    #[test]
+    fn a_slow_starter_past_half_its_window_is_a_note() {
+        use crate::bun::health::HealthPhase;
+        let report = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Starting, Some(400), Some(600), 0)],
+            Vec::new(),
+        ));
+        let note = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "health")
+            .expect("a note for the slow starter");
+        assert!(note.description.contains("starting 6m40s/10m"), "{note:?}");
+        let early = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Starting, Some(100), Some(600), 0)],
+            Vec::new(),
+        ));
+        assert!(early.ok.iter().all(|ok| ok.id != "health"));
+    }
+
     /// #881: an instance whose binary the node can't run will never start
     /// by waiting. That's critical, and it names the binary and the node.
     #[test]
@@ -4528,6 +6277,9 @@ pub(super) mod tests {
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
             launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4573,11 +6325,14 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: vec![LaunchFailureObservation {
                 node: "node-1".to_string(),
                 instance: "default__ghost-0".to_string(),
                 reason: "binary not found: /opt/ghost/server".to_string(),
             }],
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4627,7 +6382,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4659,7 +6417,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -4689,7 +6450,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -4740,7 +6504,10 @@ pub(super) mod tests {
             }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         inputs
     }
@@ -4776,6 +6543,37 @@ pub(super) mod tests {
         );
     }
 
+    /// #2862: a dead node whose agent still answers `wtf` directly, as one
+    /// cut off from the cluster by a partition or a node-kill fault does,
+    /// may report the replica running, because its own Bun restarted it.
+    /// The cluster has given up on that node, so the replica doesn't count:
+    /// the app is still unknown there, and the node strands it.
+    #[test]
+    fn a_replica_a_dead_node_reports_running_does_not_count() {
+        let mut inputs = ledger_on_a_dead_node(1);
+        let mut nodes = inputs.cluster.nodes.value().cloned().unwrap();
+        nodes[1].agent_reachable = true;
+        inputs.cluster.nodes = available(nodes);
+        let mut apps = inputs.applications.replicas.value().cloned().unwrap();
+        apps[0].running = BTreeMap::from([("node-3".to_string(), 1)]);
+        inputs.applications.replicas = available(apps);
+
+        let report = diagnose(&inputs);
+
+        let ids: Vec<&str> = report.warnings.iter().map(|f| f.id.as_str()).collect();
+        assert!(ids.contains(&"replicas-unknown"), "{report:#?}");
+        assert!(
+            !report.ok.iter().any(|ok| ok.id == "replicas"),
+            "an app on a dead node isn't running its desired replicas: {report:#?}"
+        );
+        let node_dead = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "node-dead")
+            .expect("the dead node is a finding");
+        assert_eq!(node_dead.strands, ["app.ledger/default"]);
+    }
+
     /// A second replica with no node at all is a real shortfall, so the app
     /// is unschedulable, as before.
     #[test]
@@ -4808,7 +6606,10 @@ pub(super) mod tests {
             }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4870,7 +6671,10 @@ pub(super) mod tests {
             unschedulable,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         inputs
     }
@@ -5011,7 +6815,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5024,6 +6831,35 @@ pub(super) mod tests {
                 .all(|finding| finding.cause.is_none() && finding.strands.is_empty()),
             "{report:#?}"
         );
+    }
+
+    /// #2763: a run waiting because every node is withheld is a warning
+    /// naming the nodes and why; with none waiting there's no row at all.
+    #[test]
+    fn a_job_run_waiting_on_withheld_nodes_is_a_warning_naming_them() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.job_waits = available(vec![crate::relish::wtf::JobWaitObservation {
+            batch_id: 7,
+            name: "nightly".to_string(),
+            namespace: "ops".to_string(),
+            reason: "every node that could run it is withheld from new work: \
+                     node-1 (not ready)"
+                .to_string(),
+            nodes: vec!["node-1 (not ready)".to_string()],
+        }]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "jobs-waiting-on-nodes", "job.nightly/ops")
+            .expect("a waiting run is a warning");
+        assert_eq!(
+            finding.title,
+            "job run 7 (ops/nightly) waits: every node that could run it is withheld"
+        );
+        assert_eq!(finding.details, vec!["node-1 (not ready)".to_string()]);
+        assert!(report.critical.is_empty());
+
+        let healthy = diagnose(&healthy_inputs());
+        assert!(finding_on(&healthy, "jobs-waiting-on-nodes", "job.nightly/ops").is_none());
+        assert!(!healthy.ok.iter().any(|ok| ok.id == "jobs"));
     }
 
     /// #326: an app its namespace quota keeps unplaced is its own finding,
@@ -5044,7 +6880,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5093,7 +6932,10 @@ pub(super) mod tests {
                 at_unix_ms: 1,
             }),
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5129,7 +6971,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -5174,7 +7019,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.critical.is_empty(), "{:?}", report.critical);
@@ -5196,7 +7044,10 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
+            cpu_autoscale: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.warnings.is_empty());
@@ -5229,6 +7080,7 @@ pub(super) mod tests {
             binary_sha256: binary_sha256.map(str::to_string),
             os_version: None,
             os_update: Default::default(),
+            runc_version: None,
         }
     }
 
@@ -5289,6 +7141,58 @@ pub(super) mod tests {
     fn nodes_without_an_appliance_os_say_nothing_about_it() {
         let report = with_builds(vec![build("n1", "v0.1.1", Some(COMMIT_A), Some("aaaa"))]);
         assert!(!report.ok.iter().any(|ok| ok.id == "os"));
+    }
+
+    fn on_runc(node_id: &str, runc: &str) -> BuildObservation {
+        BuildObservation {
+            runc_version: Some(runc.to_string()),
+            ..build(node_id, "v0.1.1", Some(COMMIT_A), Some("aaaa"))
+        }
+    }
+
+    fn runc_rows(report: &WtfReport) -> Vec<&str> {
+        report
+            .ok
+            .iter()
+            .filter(|ok| ok.id == "runc")
+            .map(|ok| ok.description.as_str())
+            .collect()
+    }
+
+    /// #2897: a runc that can miss a fast exec's exit is a note, not a
+    /// warning, because the exec helper answers for it.
+    #[test]
+    fn a_runc_that_misses_fast_exec_exits_is_noted_on_an_ok_row() {
+        let report = with_builds(vec![
+            on_runc("node-1", "runc version 1.3.4-0ubuntu1~24.04.1"),
+            on_runc("node-2", "runc version 1.3.4"),
+            on_runc("node-3", "runc version 1.4.1"),
+            on_runc("node-4", "runc version 1.4.2"),
+        ]);
+        assert_eq!(
+            runc_rows(&report),
+            [
+                "node-1, node-2: runc 1.3.4 can miss a fast exec's exit (runc#5208, \
+                 https://github.com/opencontainers/runc/issues/5208); Reliaburger works around \
+                 it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it",
+                "node-3: runc 1.4.1 can miss a fast exec's exit (runc#5208, \
+                 https://github.com/opencontainers/runc/issues/5208); Reliaburger works around \
+                 it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it",
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(report.critical.is_empty(), "{:?}", report.critical);
+    }
+
+    #[test]
+    fn a_fixed_unknown_or_absent_runc_says_nothing() {
+        let report = with_builds(vec![
+            on_runc("node-1", "runc version 1.3.6"),
+            on_runc("node-2", "runc version 1.1.12-0ubuntu3.1"),
+            on_runc("node-3", "not a runc line"),
+            build("node-4", "v0.1.1", Some(COMMIT_A), Some("aaaa")),
+        ]);
+        assert!(runc_rows(&report).is_empty(), "{:?}", report.ok);
     }
 
     fn with_builds(builds: Vec<BuildObservation>) -> WtfReport {

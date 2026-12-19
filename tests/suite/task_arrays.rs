@@ -35,6 +35,9 @@ use crate::task_harness::TestTasks;
 /// The live members the leader's API sees, as `bun` builds them from gossip.
 type Members = Arc<tokio::sync::RwLock<Vec<api::NodeMembershipInfo>>>;
 
+/// The nodes' reports as the leader's aggregator publishes them.
+type Reports = tokio::sync::watch::Receiver<reliaburger::reporting::aggregator::AggregatedState>;
+
 const SHELL: &str = "/bin/sh";
 const NODE: &str = "node-1";
 /// Finished runs stay readable this long unless a test shortens it.
@@ -141,7 +144,7 @@ impl Harness {
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
         data: tempfile::TempDir,
     ) -> Self {
-        Self::start_in_with_cron_clock(options, tokens, data, CronClock::System, None).await
+        Self::start_in_with_cron_clock(options, tokens, data, CronClock::System, None, None).await
     }
 
     /// A harness whose leader sees `membership` as the cluster's live
@@ -153,14 +156,36 @@ impl Harness {
             tempfile::tempdir().unwrap(),
             CronClock::System,
             Some(membership),
+            None,
+        )
+        .await
+    }
+
+    /// A harness whose leader reads the nodes' reports from `reports`, as
+    /// `bun` aggregates them from every node.
+    async fn start_with_reports(options: Options, reports: Reports) -> Self {
+        Self::start_in_with_cron_clock(
+            options,
+            None,
+            tempfile::tempdir().unwrap(),
+            CronClock::System,
+            None,
+            Some(reports),
         )
         .await
     }
 
     /// A harness whose leader fires cron schedules at `clock`'s time.
     async fn start_with_cron_clock(options: Options, clock: CronClock) -> Self {
-        Self::start_in_with_cron_clock(options, None, tempfile::tempdir().unwrap(), clock, None)
-            .await
+        Self::start_in_with_cron_clock(
+            options,
+            None,
+            tempfile::tempdir().unwrap(),
+            clock,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn start_in_with_cron_clock(
@@ -169,6 +194,7 @@ impl Harness {
         data: tempfile::TempDir,
         cron_clock: CronClock,
         membership: Option<Members>,
+        reports: Option<Reports>,
     ) -> Self {
         let shutdown = CancellationToken::new();
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
@@ -245,7 +271,7 @@ impl Harness {
             port,
             None,
             None,
-            None,
+            reports,
             "default".to_string(),
             Some(NODE.to_string()),
             reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
@@ -1949,6 +1975,66 @@ async fn quota_blocked_job_shows_its_reason_in_status() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(harness.status(batch_id).await["held"], 2);
+}
+
+/// The aggregated reports with one readiness report from `node`.
+fn readiness_of(node: &str, ready: bool) -> reliaburger::reporting::aggregator::AggregatedState {
+    let node = reliaburger::meat::NodeId::new(node);
+    reliaburger::reporting::aggregator::AggregatedState {
+        readiness: std::collections::HashMap::from([(
+            node.clone(),
+            reliaburger::reporting::types::NodeReadinessReport {
+                node_id: node,
+                evidence: reliaburger::bun::readiness::NodeReadinessEvidence {
+                    ready,
+                    observed_at_unix_ms: 1,
+                    subsystems: Vec::new(),
+                },
+            },
+        )]),
+        ..Default::default()
+    }
+}
+
+/// #2763: a run whose only node is withheld waits, and its status says
+/// why, worked out by the leader at read time. Once the node is ready
+/// again the run runs, and the reason goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_waiting_on_an_unready_node_says_so_until_it_is_ready() {
+    let (reports, reader) = tokio::sync::watch::channel(readiness_of(NODE, false));
+    let harness = Harness::start_with_reports(Options::processes(true), reader).await;
+    let batch_id = harness.submit_ok(shell_array(4, 2, "exit 0")).await;
+
+    let summary = harness
+        .wait_until(batch_id, 30, |s| s["withheld_reason"].is_string())
+        .await;
+    assert_eq!(
+        summary["withheld_reason"],
+        "every node that could run it is withheld from new work: node-1 (not ready)"
+    );
+    assert_eq!(
+        summary["withheld_nodes"],
+        json!([{"node": NODE, "cause": "not_ready"}])
+    );
+    assert_eq!(summary["held"], 0, "nothing is granted to the unready node");
+    assert_eq!(summary["done"], false);
+    // The run list says so too.
+    let (status, listing) = harness.get("/v1/batch/summaries").await;
+    assert_eq!(status, 200);
+    let listing: Value = serde_json::from_slice(&listing).unwrap();
+    let row = listing["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["batch_id"] == batch_id)
+        .unwrap();
+    assert_eq!(row["withheld_reason"], summary["withheld_reason"]);
+
+    reports.send(readiness_of(NODE, true)).unwrap();
+    let done = harness.wait_done(batch_id, 30).await;
+    assert_eq!(done["succeeded"], 4, "{done}");
+    assert_eq!(done["withheld_reason"], Value::Null);
+    assert_eq!(done["withheld_nodes"], json!([]));
 }
 
 /// A submission that timed out is retried with the key relish printed: the

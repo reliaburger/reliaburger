@@ -38,6 +38,9 @@ pub enum OperationPermission {
     ReadDiagnostics,
     ProvisionIsolatedWorkloads,
     InjectWorkloadFaults,
+    /// An agent token's workload faults (#2845), needed on top of
+    /// `inject_workload_faults`: letting people run chaos doesn't let agents.
+    InjectAgentWorkloadFaults,
     AlterNodeState,
     SaturateCapacity,
     ProbeExternalDestination,
@@ -49,6 +52,7 @@ impl std::fmt::Display for OperationPermission {
             Self::ReadDiagnostics => "read_diagnostics",
             Self::ProvisionIsolatedWorkloads => "provision_isolated_workloads",
             Self::InjectWorkloadFaults => "inject_workload_faults",
+            Self::InjectAgentWorkloadFaults => "inject_agent_workload_faults",
             Self::AlterNodeState => "alter_node_state",
             Self::SaturateCapacity => "saturate_capacity",
             Self::ProbeExternalDestination => "probe_external_destination",
@@ -61,7 +65,9 @@ impl OperationPermission {
     pub fn minimum_role(self) -> ApiRole {
         match self {
             Self::ReadDiagnostics => ApiRole::ReadOnly,
-            Self::ProvisionIsolatedWorkloads | Self::InjectWorkloadFaults => ApiRole::Deployer,
+            Self::ProvisionIsolatedWorkloads
+            | Self::InjectWorkloadFaults
+            | Self::InjectAgentWorkloadFaults => ApiRole::Deployer,
             Self::AlterNodeState | Self::SaturateCapacity | Self::ProbeExternalDestination => {
                 ApiRole::Admin
             }
@@ -71,7 +77,10 @@ impl OperationPermission {
     fn needs_acknowledgement(self) -> bool {
         matches!(
             self,
-            Self::InjectWorkloadFaults | Self::AlterNodeState | Self::SaturateCapacity
+            Self::InjectWorkloadFaults
+                | Self::InjectAgentWorkloadFaults
+                | Self::AlterNodeState
+                | Self::SaturateCapacity
         )
     }
 
@@ -147,9 +156,14 @@ pub struct AuthorisationDecision {
 pub enum SafetyError {
     #[error("authenticated role is not permitted to perform this operation")]
     InsufficientRole,
-    #[error("cluster policy does not allow this operation")]
-    OperationNotAllowed,
-    #[error("cluster is protected and protected-cluster mutation is disabled")]
+    /// The operation isn't in the node's `[testing] allowed_operations`.
+    #[error("{}", not_allowed(*.0))]
+    OperationNotAllowed(OperationPermission),
+    #[error(
+        "cluster is protected and protected-cluster mutation is disabled: its [testing] \
+         safety_class is production or unset, so it also needs allow_protected_mutation = true \
+         (`relish manual chaos`)"
+    )]
     ProtectedCluster,
     #[error("destructive operation requires acknowledgement")]
     AcknowledgementRequired,
@@ -160,6 +174,26 @@ pub enum SafetyError {
     InvalidNodePressureCpuLimit,
     #[error("max node-pressure memory must be between 0 and 90 percent")]
     InvalidNodePressureMemoryLimit,
+}
+
+/// Why an operation the node's policy doesn't list was refused, naming the
+/// setting that turns it on (#2557, gap 7). A server install writes no
+/// `[testing]` section, so this is the first thing a person trying a fault
+/// on a new cluster sees.
+fn not_allowed(operation: OperationPermission) -> String {
+    let what = match operation {
+        OperationPermission::InjectWorkloadFaults
+        | OperationPermission::AlterNodeState
+        | OperationPermission::SaturateCapacity => "fault injection",
+        OperationPermission::InjectAgentWorkloadFaults => "fault injection by agents",
+        OperationPermission::ReadDiagnostics
+        | OperationPermission::ProvisionIsolatedWorkloads
+        | OperationPermission::ProbeExternalDestination => "this operation",
+    };
+    format!(
+        "{what} is off on this cluster: {operation} isn't in [testing] allowed_operations in \
+         each node's node.toml (`relish manual chaos` says how to turn it on)"
+    )
 }
 
 impl ClusterTestPolicy {
@@ -199,7 +233,7 @@ impl ClusterTestPolicy {
         crate::sesame::token::check_role(caller.role, operation.minimum_role())
             .map_err(|_| SafetyError::InsufficientRole)?;
         if operation.mutates_or_probes() && !self.allowed_operations.contains(&operation) {
-            return Err(SafetyError::OperationNotAllowed);
+            return Err(SafetyError::OperationNotAllowed(operation));
         }
         if operation.mutates_or_probes()
             && self.safety_class.is_protected()
@@ -231,7 +265,7 @@ impl ClusterTestPolicy {
         crate::sesame::token::check_role(caller.role, operation.minimum_role())
             .map_err(|_| SafetyError::InsufficientRole)?;
         if !self.allowed_operations.contains(&operation) {
-            return Err(SafetyError::OperationNotAllowed);
+            return Err(SafetyError::OperationNotAllowed(operation));
         }
         Ok(AuthorisationDecision {
             principal: caller.principal.to_string(),
@@ -261,9 +295,65 @@ mod tests {
                 OperationPermission::AlterNodeState,
                 &caller(ApiRole::Admin, true)
             ),
-            Err(SafetyError::OperationNotAllowed)
+            Err(SafetyError::OperationNotAllowed(
+                OperationPermission::AlterNodeState
+            ))
         );
         assert!(policy.safety_class.is_protected());
+    }
+
+    /// Letting people run chaos doesn't let agents (#2845): an agent's
+    /// workload fault needs its own operation, and the refusal names it.
+    #[test]
+    fn allowing_workload_faults_does_not_allow_agent_faults() {
+        let policy = ClusterTestPolicy {
+            safety_class: ClusterSafetyClass::Development,
+            allowed_operations: BTreeSet::from([OperationPermission::InjectWorkloadFaults]),
+            ..ClusterTestPolicy::default()
+        };
+        let deployer = caller(ApiRole::Deployer, true);
+        assert!(
+            policy
+                .authorise(OperationPermission::InjectWorkloadFaults, &deployer)
+                .is_ok()
+        );
+        let refusal = policy
+            .authorise(OperationPermission::InjectAgentWorkloadFaults, &deployer)
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            SafetyError::OperationNotAllowed(OperationPermission::InjectAgentWorkloadFaults)
+        );
+        assert!(
+            refusal.to_string().contains("inject_agent_workload_faults"),
+            "{refusal}"
+        );
+    }
+
+    /// The refusal says what's off and which setting turns it on, rather
+    /// than only "policy" (#2557, gap 7).
+    #[test]
+    fn a_refused_fault_names_the_setting_that_allows_it() {
+        let refusal = ClusterTestPolicy::default()
+            .authorise(
+                OperationPermission::InjectWorkloadFaults,
+                &caller(ApiRole::Admin, true),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.starts_with("fault injection is off on this cluster"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("inject_workload_faults"), "{refusal}");
+        assert!(
+            refusal.contains("[testing] allowed_operations"),
+            "{refusal}"
+        );
+        let probe = SafetyError::OperationNotAllowed(OperationPermission::ProbeExternalDestination)
+            .to_string();
+        assert!(probe.starts_with("this operation is off"), "{probe}");
+        assert!(probe.contains("probe_external_destination"), "{probe}");
     }
 
     #[test]
@@ -312,7 +402,9 @@ mod tests {
                 OperationPermission::AlterNodeState,
                 &caller(ApiRole::Admin, true),
             ),
-            Err(SafetyError::OperationNotAllowed)
+            Err(SafetyError::OperationNotAllowed(
+                OperationPermission::AlterNodeState
+            ))
         );
         assert_eq!(
             policy.authorise_reversal(

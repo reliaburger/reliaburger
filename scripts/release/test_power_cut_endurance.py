@@ -259,7 +259,7 @@ class InstancesCheck(unittest.TestCase):
     WANT = {"soak-writer": 1, "soak-redis": 1}
 
     @staticmethod
-    def instance(app, state="running"):
+    def instance(app, state="ready"):
         return {"app_name": app, "state": state, "node": "node-1", "id": f"{app}-0"}
 
     def test_exactly_the_desired_count_running_passes(self):
@@ -1062,7 +1062,7 @@ class HarnessShell(unittest.TestCase):
         self.answer("resumes-writer", "0\n90\n400\n")
         self.answer("counter", "130\n")
         self.answer("resumes-redis", "0\n100\n")
-        self.answer("instances", json.dumps([{"app_name": app, "state": "running"} for app in
+        self.answer("instances", json.dumps([{"app_name": app, "state": "ready"} for app in
                                              ("soak-writer", "soak-redis", "soak-redis-client")]))
         cut = self.evidence / "cuts" / "00002"
         cut.mkdir()
@@ -1078,7 +1078,7 @@ class HarnessShell(unittest.TestCase):
         self.assertEqual((run["writer_starts"], run["redis_starts"], run["counter"]), (3, 2, 130))
 
     def running(self):
-        self.answer("instances", json.dumps([{"app_name": app, "state": "running"} for app in
+        self.answer("instances", json.dumps([{"app_name": app, "state": "ready"} for app in
                                              ("soak-writer", "soak-redis", "soak-redis-client")]))
 
     def test_verify_waits_for_a_start_recorded_after_the_cluster_settled(self):
@@ -1166,7 +1166,7 @@ class HarnessShell(unittest.TestCase):
         self.assertIn("needrestart", script)
 
     def test_the_baseline_records_each_workloads_starts_and_last_values(self):
-        self.answer("instances", json.dumps([{"app_name": app, "state": "running"} for app in
+        self.answer("instances", json.dumps([{"app_name": app, "state": "ready"} for app in
                                              ("soak-writer", "soak-redis", "soak-redis-client")]))
         self.answer("log-writer", "ACK 7\n")
         self.answer("log-redis", "INCR 3\n")
@@ -1181,7 +1181,7 @@ class HarnessShell(unittest.TestCase):
     def test_a_baseline_below_the_last_ack_says_so(self):
         # After a resume the writer's log tail read below the ACK kept before
         # the pause: that's a regression, not "nothing acknowledged".
-        self.answer("instances", json.dumps([{"app_name": app, "state": "running"} for app in
+        self.answer("instances", json.dumps([{"app_name": app, "state": "ready"} for app in
                                              ("soak-writer", "soak-redis", "soak-redis-client")]))
         self.answer("log-writer", "ACK 40\n")
         self.answer("log-redis", "INCR 9\n")
@@ -1192,7 +1192,7 @@ class HarnessShell(unittest.TestCase):
         self.assertNotIn("acknowledged nothing", aborted)
 
     def test_a_baseline_without_resume_records_aborts(self):
-        self.answer("instances", json.dumps([{"app_name": app, "state": "running"} for app in
+        self.answer("instances", json.dumps([{"app_name": app, "state": "ready"} for app in
                                              ("soak-writer", "soak-redis", "soak-redis-client")]))
         self.answer("log-writer", "ACK 7\n")
         self.answer("log-redis", "INCR 3\n")

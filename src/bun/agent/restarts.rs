@@ -412,10 +412,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let create = match (step, launch.as_ref()) {
             (RestartStep::Create, Some(launch)) => Some(CreateInput {
                 oci_spec: launch.oci_spec.clone(),
-                app_spec: self
-                    .deployed_specs
-                    .get(&(launch.app_name.clone(), launch.namespace.clone()))
-                    .cloned(),
+                // The instance's own version, not a newer one its app may
+                // record by now (#2619): its OCI spec is that version's too.
+                app_spec: self.launch_spec_of(&id),
                 egress: self.egress_resolver(),
                 app_name: launch.app_name.clone(),
                 namespace: launch.namespace.clone(),
@@ -808,14 +807,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         // Close the restart window too: the recreated cgroup gets its egress
         // programmed before start (the crash gave the instance a fresh cgroup
-        // id). The AppSpec comes from the stored deploy record, the cgroup
-        // path from the stored OCI spec. On failure the created container is
+        // id). The AppSpec is the one the instance was launched from, the
+        // cgroup path from the stored OCI spec. On failure the created container is
         // stopped and the restart refused — fail closed, same as a fresh
         // deploy.
-        let restart_spec = self
-            .deployed_specs
-            .get(&(launch.app_name.clone(), launch.namespace.clone()))
-            .cloned();
+        let restart_spec = self.launch_spec_of(&id);
         let cgroup_path = launch.oci_spec.linux.host_cgroup_path();
         if cgroup_path.is_none()
             && let Ok(Some(reference)) = retained.as_ref()
@@ -988,6 +984,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Some(instance) = self.supervisor.get_instance_mut(&id) {
             if let Ok(state) = instance.state.transition_to(ContainerState::HealthWait) {
                 instance.state = state;
+                // Its startup window starts again (#634).
+                instance.health_counters.start_startup(Instant::now());
             }
             if instance.health_config.is_none()
                 && let Ok(state) = instance.state.transition_to(ContainerState::Running)
@@ -1256,14 +1254,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Run one tick's restart work to completion, runtime steps included,
-    /// the way the old inline restart did. For tests that drive the agent
-    /// without running its loop.
+    /// the way the old inline restart did, and give each restarted
+    /// instance's TCP check its first probe (`settle_tcp_checks`). For tests
+    /// that drive the agent without running its loop.
     #[cfg(test)]
     pub(super) async fn drive_pending_restarts_to_completion(&mut self) {
         self.begin_restart_cleanups().await;
         self.settle_restart_steps().await;
         self.begin_restart_launches().await;
         self.settle_restart_steps().await;
+        self.settle_tcp_checks().await;
     }
 
     /// Retain a partially created runtime for observed cleanup and bounded retry.

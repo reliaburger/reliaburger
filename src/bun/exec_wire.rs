@@ -21,8 +21,9 @@
 //!   [`ClientControl`] from the client, [`ServerControl`] from the node.
 //!
 //! The node sends `started` first, then output as the command writes it,
-//! then exactly one `exit` or `error`, then closes. A client that closes
-//! the socket, or goes away, ends the session: the node kills the command.
+//! then exactly one `exit`, `not_started` or `error`, then closes. A client
+//! that closes the socket, or goes away, ends the session: the node kills
+//! the command.
 
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +83,10 @@ pub enum ServerControl {
         /// Its exit code, or `None` when a signal killed it.
         code: Option<i32>,
     },
+    /// The command never started: the runtime's `exec` of it failed, so
+    /// nothing of it ran (#2830). Sent instead of `exit`, after any output
+    /// the runtime wrote about the failure.
+    NotStarted(crate::grill::StartFailure),
     /// The session failed, or the node ended it (an idle session, a revoked
     /// token); the command has been killed.
     Error {
@@ -326,6 +331,16 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ServerControl::Exit { code: None }).unwrap(),
             r#"{"type":"exit","code":null}"#
+        );
+        let missing = ServerControl::NotStarted(crate::grill::StartFailure::from_errno(2));
+        let text = serde_json::to_string(&missing).unwrap();
+        assert_eq!(
+            text,
+            r#"{"type":"not_started","errno":2,"reason":"No such file or directory"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerControl>(&text).unwrap(),
+            missing
         );
     }
 

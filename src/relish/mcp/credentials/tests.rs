@@ -161,7 +161,11 @@ async fn an_admin_context_mints_a_scoped_read_only_token_with_a_ttl_and_stores_i
     assert_eq!(creations[0].bearer, ADMIN, "made with the context's token");
     let body = &creations[0].body;
     assert_eq!(body["role"], "read-only");
-    assert_eq!(body["ttl_days"], TOKEN_TTL_DAYS);
+    assert_eq!(body["agent"], true);
+    // An agent token's lifetime is in seconds; a cluster refuses one in
+    // days (#2923).
+    assert_eq!(body["ttl_seconds"], TOKEN_TTL_DAYS * 24 * 60 * 60);
+    assert_eq!(body["ttl_days"], serde_json::Value::Null);
     assert_eq!(body["no_expiry"], false);
     assert!(
         body["name"].as_str().unwrap().starts_with("relish-mcp-"),

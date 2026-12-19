@@ -29,7 +29,7 @@ size = "10Gi"
 
 [app.nginx]
 image = "nginx:latest"
-port = 8080
+port = 80
 
 # HostPath volume — bind-mount a specific host directory. Bun never
 # chowns it (nginx only reads here); a container that must write needs

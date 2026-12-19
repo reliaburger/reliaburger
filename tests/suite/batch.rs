@@ -599,6 +599,8 @@ async fn a_previous_named_run_cannot_complete_a_new_batch_before_dispatch_acknow
                         data_on_node: false,
                         sidecars: Vec::new(),
                         reason: None,
+                        health: None,
+                        runtime_state: None,
                     }]);
                     let _ = observed_tx.send(()).await;
                 }
@@ -777,6 +779,7 @@ async fn fault_kill_on_a_process_job_retries_it() {
     let batch_id = response["batch_id"].as_u64().unwrap();
 
     let kill = reliaburger::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: reliaburger::smoker::types::FaultType::Kill { count: 1 },

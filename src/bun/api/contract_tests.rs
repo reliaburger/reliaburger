@@ -96,6 +96,7 @@ fn desired_apps() {
         stopped: false,
         rollout_failed: None,
         owner: Some("db-failover".into()),
+        cpu_autoscale: None,
     }];
     insta::assert_json_snapshot!(rows);
 }
@@ -135,7 +136,7 @@ fn cluster_instance_status() {
             id: "db-a-0".into(),
             app_name: "db-a".into(),
             namespace: "pg".into(),
-            state: "running".into(),
+            state: "ready".into(),
             restart_count: 0,
             host_port: Some(31_002),
             exit_code: None,
@@ -147,6 +148,8 @@ fn cluster_instance_status() {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         },
     }];
     insta::assert_json_snapshot!(rows);
@@ -196,6 +199,7 @@ fn event_kinds_and_severities() {
         EventKind::Operation,
         EventKind::Refusal,
         EventKind::Placement,
+        EventKind::Autoscale,
     ];
     let severities = [
         EventSeverity::Info,

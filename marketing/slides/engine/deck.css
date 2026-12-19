@@ -1,0 +1,533 @@
+/* Reliaburger slides. The look is reliaburger.com's: paper, ink, one rust
+   accent, orange only for the r/ mark and the terminal prompt, system sans
+   with a mono voice for labels. Everything is sized in em from one root
+   font size, so a slide is the same picture on a projector and on a phone. */
+:root {
+  --paper: #fafbf9; --ink: #181b19; --muted: #555e57; --line: #d6ddd6;
+  --accent: #a83b15; --orange: #f49463; --tint: #f1f4f0;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--paper); color: var(--ink); font-family: var(--sans); overflow: hidden; -webkit-font-smoothing: antialiased; }
+/* --text: how much larger everything but the headings is drawn. 1.2 since a
+   shared screen on a call made the old sizes hard to read. Phones stay at 1. */
+.deck { --text: 1.2; position: fixed; inset: 0; font-size: min(1.6vw, 2.85vh); line-height: 1.45; cursor: pointer; user-select: none; -webkit-user-select: none; }
+a { color: inherit; text-decoration: none; border-bottom: 1px solid var(--accent); }
+a:hover { color: var(--accent); }
+code { font-family: var(--mono); font-size: .88em; }
+b, strong { font-weight: 650; }
+
+/* One slide */
+.slide { position: absolute; inset: 0; display: none; flex-direction: column; padding: 2.1em 4.4em 1.7em; background: var(--paper); color: var(--ink); overflow: hidden; }
+.slide.current { display: flex; }
+.slide.dark { --paper: #181b19; --ink: #fafbf9; --muted: #aab3ac; --line: #343b36; --tint: #232825; --accent: #f49463; }
+.top, .bottom { display: flex; align-items: center; justify-content: space-between; gap: 1em; font: 500 calc(.5em * var(--text)) var(--mono); letter-spacing: .07em; color: var(--muted); flex: none; }
+.top { padding-bottom: 1.5em; border-bottom: 1px solid var(--line); }
+.bottom { padding-top: 1.4em; }
+.wordmark { display: inline-flex; align-items: center; gap: .7em; font: 700 calc(1.5em / var(--text)) var(--mono); letter-spacing: -.06em; color: var(--ink); }
+.mark { display: inline-grid; place-items: center; width: 1.7em; height: 1.7em; background: #181b19; color: var(--orange); border-radius: 3px; letter-spacing: -.08em; }
+.slide.dark .mark { background: #fafbf9; color: var(--accent); }
+.slide.dark .mark { color: #a83b15; }
+.section { text-transform: uppercase; }
+.bottom .num { color: var(--ink); font-weight: 600; }
+.back, .full, .keys { font: inherit; letter-spacing: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 2px; padding: .35em .7em; margin-right: 1.2em; cursor: pointer; }
+.full[hidden] { display: none; }
+.back:hover, .full:hover, .keys:hover, .keys[aria-expanded="true"] { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; position: relative; padding: 1em 0 .4em; overflow-wrap: break-word; }
+
+/* Type */
+.kicker { font: 500 calc(.56em * var(--text)) var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 1.3em; }
+h1 { font-size: 3.1em; line-height: 1.06; letter-spacing: -.055em; font-weight: 650; margin: 0 0 .35em; max-width: 13em; }
+h2 { font-size: 1.95em; line-height: 1.12; letter-spacing: -.04em; font-weight: 650; margin: 0 0 .55em; max-width: 20em; }
+h3 { font-size: 1em; line-height: 1.25; letter-spacing: -.02em; font-weight: 650; margin: 0 0 .35em; }
+p { font-size: calc(1em * var(--text)); margin: 0 0 .7em; max-width: 34em; }
+.lede, .body > p:first-of-type:not(.kicker) { color: var(--muted); }
+h1 + p, h2 + p { font-size: calc(1.08em * var(--text)); line-height: 1.5; color: var(--muted); }
+ul { margin: 0 0 .7em; padding: 0; list-style: none; }
+li { position: relative; padding-left: 1.2em; margin: .32em 0; max-width: 34em; font-size: calc(1em * var(--text)); }
+li::before { content: ""; position: absolute; left: 0; top: .62em; width: .5em; height: 2px; background: var(--accent); }
+.body > ul:has(li:nth-child(11)) { columns: 2; column-gap: 2.4em; font-size: .86em; }
+.body > ul:has(li:nth-child(11)) li { break-inside: avoid; margin: 0 0 .5em; }
+.tags { display: flex; flex-wrap: wrap; gap: .6em; margin-top: 1.1em; }
+.tags span { font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .08em; text-transform: uppercase; border: 1px solid var(--ink); border-radius: 2px; padding: .45em .7em; transition: background .15s, color .15s; }
+.tags span:hover { background: var(--ink); color: var(--paper); }
+img.art { display: block; mix-blend-mode: multiply; max-width: 100%; max-height: 14em; object-fit: contain; align-self: flex-start; }
+
+/* Swipe: the old slide leaves on one side while the new one comes from the
+   other, like plates on a conveyor. Nothing fades. The blocks start one after
+   the other, and the character skids in last and rocks to a stop. Between two
+   slides of one colour only the words travel: the logo, the step bar and the
+   page number hold still. Into or out of a dark slide the whole sheet goes.
+   deck.js sets --way (1 forward, -1 back) and takes the classes off again.
+   translate and rotate, not transform: some blocks use transform to stand. */
+@keyframes come { from { translate: calc(var(--way) * 100vw) 0; } 72% { translate: calc(var(--way) * -.7em) 0; } to { translate: 0 0; } }
+@keyframes go { to { translate: calc(var(--way) * -100vw) 0; } }
+@keyframes skid {
+  from { translate: calc(var(--way) * 100vw) 0; rotate: 0deg; }
+  52% { translate: calc(var(--way) * -.5em) 0; rotate: calc(var(--way) * -8deg); }
+  72% { translate: 0 0; rotate: calc(var(--way) * 4deg); }
+  87% { rotate: calc(var(--way) * -1.5deg); }
+  to { translate: 0 0; rotate: 0deg; }
+}
+@keyframes sheet-in { from { translate: calc(var(--way) * 100vw) 0; } to { translate: 0 0; } }
+@keyframes sheet-out { to { translate: calc(var(--way) * -100vw) 0; } }
+/* ...but the line at the foot never travels: it moves against its sheet, so it
+   stands still on the screen and only changes colour as the edge goes by */
+@keyframes foot-in { from { translate: calc(var(--way) * -100vw) 0; } to { translate: 0 0; } }
+@keyframes foot-out { to { translate: calc(var(--way) * 100vw) 0; } }
+@keyframes trail { from { translate: calc(var(--way) * 14em) 0; } 72% { translate: calc(var(--way) * -.7em) 0; } to { translate: 0 0; } }
+.slide.leaving { display: flex; pointer-events: none; }
+.swipe .slide.current { z-index: 1; }
+.swipe .slide .body > * { --late: 0; animation-delay: calc(var(--late) * 38ms); animation-fill-mode: both; animation-duration: .58s; animation-timing-function: cubic-bezier(.6, 0, .16, 1); }
+.swipe .slide .body > *:nth-child(2) { --late: 1; }
+.swipe .slide .body > *:nth-child(3) { --late: 2; }
+.swipe .slide .body > *:nth-child(4) { --late: 3; }
+.swipe .slide .body > *:nth-child(n+5) { --late: 4; }
+.swipe:not(.sheet) .slide.current { background: transparent; }
+.swipe:not(.sheet) .slide.leaving > :is(.top, .steps, .bottom) { visibility: hidden; }
+.swipe .slide.leaving .body > * { animation-name: go; }
+.swipe .slide.current .body > * { animation-name: come; }
+.swipe .slide.leaving .body > :is(.gravy, img.art) { --late: 0; animation-duration: .42s; } /* out before the new words are in */
+.swipe.sheet .slide.leaving { animation: sheet-out .58s cubic-bezier(.6, 0, .16, 1) both; }
+.swipe.sheet .slide.current { animation: sheet-in .58s cubic-bezier(.6, 0, .16, 1) both; }
+.swipe.sheet .slide.leaving > :is(.top, .bottom) { animation: foot-out .58s cubic-bezier(.6, 0, .16, 1) both; }
+.swipe.sheet .slide.current > :is(.top, .bottom) { animation: foot-in .58s cubic-bezier(.6, 0, .16, 1) both; }
+.swipe.sheet .slide.leaving .body > * { animation-name: none; }
+.swipe.sheet .slide.current .body > * { animation-name: trail; }
+.swipe .slide.current .body > :is(.gravy, img.art) { transform-origin: 50% 100%; animation: skid .95s cubic-bezier(.5, 0, .2, 1) .1s both; }
+/* template: plain (talks already given): the slide goes by in one piece */
+.plain.swipe .slide .body > * { --late: 0; }
+
+/* The steps of a demo: one segment each, filling up. It never moves. */
+.steps { flex: none; display: flex; align-items: center; gap: 1.4em; max-width: none; margin: 0; padding-top: 1.5em; font: 500 calc(.56em * var(--text)) var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); }
+.steps .said { min-width: 8.6em; }
+.steps .tail { color: var(--muted); }
+.pips { flex: 1; display: flex; gap: .4em; }
+.pips i { flex: 1; height: .62em; background: var(--line); border-radius: 2px; overflow: hidden; }
+.pips i.on::before { content: ""; display: block; height: 100%; background: var(--c, var(--accent)); }
+@keyframes fill { from { scale: 0 1; } to { scale: 1 1; } }
+.swipe .slide.current .pips i.new::before { transform-origin: 0 50%; animation: fill .5s linear both; }
+.swipe.backward .slide.current .pips i.new::before { animation: none; }
+
+/* Layout: title */
+.L-title .body { padding-right: 17em; }
+.slide.L-title .body > img.art { position: absolute; right: 1em; top: 50%; width: 12.5em; max-height: none; transform: translateY(-52%); }
+.slide.dark img.art { mix-blend-mode: normal; }
+.L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 21.5em; }
+.slide.L-title .body > img.art[src*="scrappy"] { width: 19.6em; transform: translateY(-50%); right: 0; mix-blend-mode: normal; }
+
+/* Layout: statement, one big line and a short follow-up */
+.L-statement h2 { font-size: 2.7em; max-width: 15em; }
+.L-statement .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); max-width: 30em; }
+
+/* Layout: scene, a whole drawn scene beside the words (under them on half a screen) */
+.L-scene .body { padding-right: 28.8em; }
+.L-scene h2 { font-size: 1.95em; }
+.L-scene .cards { grid-template-columns: minmax(0, 1fr); gap: .6em; margin-bottom: 0; }
+.L-scene .card { padding: .7em .9em .5em; }
+.L-scene .card .label { margin-bottom: .4em; }
+/* panorama: one line on top, one drawn scene right across the slide under it. One
+   picture serves every shape; give two and the second is the one for half a screen. */
+.L-panorama .body { justify-content: flex-start; padding-bottom: 0; }
+.L-panorama h2 { font-size: 2.3em; max-width: none; margin-bottom: .3em; }
+.slide.L-panorama .body > img.art { flex: 1 1 0; min-height: 0; width: 100%; max-width: none; max-height: none; align-self: auto; object-fit: contain; object-position: 50% 50%; mix-blend-mode: normal; }
+.slide.L-panorama .body > img.art ~ img.art { display: none; }
+.slide.L-scene .body > img.art { position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 28.6em; height: auto; max-height: none; mix-blend-mode: normal; }
+
+/* Cards: hover lifts the card and pulls the accent rule in */
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 1em; margin: .5em 0 .8em; }
+.card { border: 1px solid var(--line); border-left: 3px solid var(--line); background: var(--paper); padding: 1em 1.1em .9em; transition: transform .18s, border-color .18s, background .18s, box-shadow .18s; }
+.card:hover { transform: translateY(-.25em); border-left-color: var(--accent); background: var(--tint); box-shadow: 0 .5em 1.2em -0.7em rgba(24, 27, 25, .35); }
+.card .label { font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--accent); margin: 0 0 .7em; }
+.card p, .card li { font-size: calc(.74em * var(--text)); line-height: 1.5; color: var(--muted); margin-bottom: .4em; }
+.card h3 { font-size: 1.12em; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 2.2em; align-items: start; }
+.note { border-left: 3px solid var(--accent); padding: .1em 0 .1em 1em; font-size: calc(.8em * var(--text)); color: var(--muted); max-width: 40em; }
+
+/* Commands: a terminal panel. Each line copies itself; the slide stays put. */
+.cmds { background: #181b19; color: #fafbf9; border-radius: 4px; padding: .55em; margin: .1em 0 .9em; max-width: 100%; align-self: flex-start; min-width: 60%; box-shadow: 0 .9em 2em -1.3em rgba(24, 27, 25, .6); }
+.cmds .title { font: 500 calc(.46em * var(--text)) var(--mono); letter-spacing: .1em; text-transform: uppercase; color: #8b948d; padding: .5em 1.1em .7em; }
+.cmd { display: flex; align-items: baseline; gap: .9em; width: 100%; text-align: left; background: none; border: 0; border-radius: 3px; color: inherit; padding: .5em .7em; cursor: copy; font: 500 calc(.7em * var(--text))/1.45 var(--mono); transition: background .12s, transform .12s; }
+.cmd:hover { background: #2a312c; transform: translateX(.2em); }
+.cmd .p { color: var(--orange); flex: none; }
+.cmd code { font: inherit; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd .w { white-space: nowrap; }
+.cmd .hint { flex: none; font-size: .72em; letter-spacing: .09em; text-transform: uppercase; color: #8b948d; opacity: 0; transition: opacity .12s; }
+.cmd:hover .hint, .cmd.copied .hint { opacity: 1; }
+.cmd.copied { background: #a83b15; }
+.cmd.copied .hint { color: #fff; }
+.cmd.comment { cursor: inherit; color: #8b948d; }
+.cmd.comment:hover { background: none; transform: none; }
+.paste .cmd { font-size: calc(.86em * var(--text)); padding: .7em .8em; }
+.paste .cmd .p, .code .cmd .p { display: none; }
+.code .cmd { font-size: calc(.56em * var(--text)); line-height: 1.5; padding: .5em .9em; }
+.code .cmd code { white-space: pre; overflow-wrap: normal; }
+.slide:has(.code) .body { justify-content: flex-start; }
+
+/* Layout: step, a demo step with its plain-words explanation */
+.L-step .body { justify-content: flex-start; padding-top: 1.3em; }
+.steps + .body { padding-top: .9em; }
+.L-step h2 { font-size: 1.9em; margin-bottom: .5em; }
+.L-step .body > p:not(.kicker) { font-size: calc(1.02em * var(--text)); max-width: 34em; color: var(--ink); }
+.L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: calc(100% - 13em); }
+.L-step ul { font-size: .86em; color: var(--muted); }
+
+/* Layout: calories, the nutrition label */
+.L-calories .body { justify-content: flex-start; padding-top: .5em; padding-bottom: 0; }
+.L-calories h2 { font-size: 1.5em; margin-bottom: .45em; }
+.L-calories .cols { grid-template-columns: minmax(0, 2.3fr) minmax(0, 1fr); gap: 1em; flex: 1 0 auto; }
+table { border-collapse: collapse; width: 100%; font-size: calc(.6em * var(--text)); line-height: 1.3; }
+.label-box { border: 2px solid var(--ink); padding: .5em .7em .35em; background: var(--paper); }
+.label-box .head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: .5em solid var(--ink); padding-bottom: .25em; margin-bottom: .1em; }
+.label-box .head b { font-size: 1.05em; letter-spacing: -.03em; }
+.label-box .head span { font: 500 calc(.5em * var(--text)) var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+th { text-align: left; font: 500 .86em var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding: .55em .6em .45em; border-bottom: 2px solid var(--ink); }
+td { padding: .22em .6em; border-bottom: 1px solid var(--line); vertical-align: baseline; transition: background .12s, color .12s; }
+td:first-child { font-weight: 650; white-space: nowrap; }
+td:nth-child(3) { font-family: var(--mono); font-size: .93em; color: var(--accent); white-space: nowrap; }
+td:nth-child(2), td:nth-child(4) { color: var(--muted); }
+tbody tr:hover td { background: var(--ink); color: var(--paper); }
+tbody tr:hover td:nth-child(3) { color: var(--orange); }
+tbody tr:last-child td { border-bottom: 0; }
+tr.total td { border-top: 2px solid var(--ink); font-weight: 650; color: var(--ink); }
+.zero { border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: .5em .8em .4em; }
+.zero h3 { font-size: .86em; }
+.zero p, .zero li { font-size: calc(.62em * var(--text)); line-height: 1.3; color: var(--muted); }
+.zero li { margin: .12em 0; transition: color .12s, transform .12s; }
+.zero li:hover { color: var(--ink); transform: translateX(.2em); }
+.zero > p:first-child { font: 650 2.3em/1 var(--sans); letter-spacing: -.05em; color: var(--accent); margin: 0 0 .15em; }
+.zero + .zero { margin-top: .7em; }
+
+/* Layout: outro, QR codes */
+.qrs { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 1.2em; margin-top: .4em; max-width: 34em; }
+.qr { border: 1px solid var(--line); border-left: 3px solid var(--line); padding: .9em 1em; display: flex; gap: 1em; align-items: center; transition: transform .18s, border-color .18s, background .18s; }
+.qr:hover { transform: translateY(-.25em); border-left-color: var(--accent); background: var(--tint); }
+.qr img { width: 6.6em; height: 6.6em; image-rendering: pixelated; flex: none; background: #fff; }
+.qr h3 { font-size: .9em; }
+.qr p { font-size: calc(.62em * var(--text)); color: var(--muted); margin: 0 0 .5em; }
+.qr a { font: 500 calc(.56em * var(--text)) var(--mono); letter-spacing: .02em; }
+.L-outro h2 { font-size: 2.5em; }
+
+/* Gravy. Sits at the foot of the slide and never moves. */
+.gravy { position: absolute; right: 0; bottom: -.3em; margin: 0; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; z-index: 2; }
+.gravy img { height: 12.5em; width: auto; display: block; pointer-events: auto; transform-origin: 50% 100%; filter: drop-shadow(0 .5em .5em rgba(24, 27, 25, .18)); }
+.gravy.small img { height: 9.4em; }
+.gravy.wide img { height: 9.4em; }
+.gravy.scrappy img { height: 15.6em; }
+/* The Kubernetes captain and Gravy: a big picture, the words beside it */
+.gravy.captain { bottom: 50%; transform: translateY(50%); }
+.gravy.captain img { height: 25em; }
+.slide.has-gravy:has(.gravy.captain) .body { padding-right: 28em; }
+.bubble { pointer-events: auto; max-width: 15em; margin: 0 1.6em .55em 0; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); border-radius: .9em .9em .2em .9em; padding: .5em .8em; font-size: calc(.62em * var(--text)); line-height: 1.35; opacity: 0; transform: translateY(.4em) scale(.96); transform-origin: 100% 100%; transition: opacity .25s, transform .25s; }
+.slide.current .bubble { opacity: 1; transform: none; }
+.gravy:hover .bubble { border-color: var(--accent); color: var(--accent); transition-delay: 0s; }
+.slide:not(.L-step) .gravy { flex-direction: row; align-items: center; }
+.slide:not(.L-step) .gravy .bubble { margin: 0 .4em 2.2em 0; border-radius: .9em .9em .2em .9em; }
+.slide.has-gravy:not(.L-step):not(.L-calories) .body { padding-bottom: 5.2em; }
+/* Scrappy at work beside a stack of cards: the robot gets the right-hand side */
+.slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 21em; padding-bottom: 1em; }
+.slide:has(.gravy.scrappy) .cards { grid-template-columns: minmax(0, 1fr); gap: .5em; margin: .2em 0 0; }
+.slide:has(.gravy.scrappy) .card { padding: .5em .9em .3em; }
+.slide:has(.gravy.scrappy) .card .label { margin-bottom: .35em; }
+.slide:has(.gravy.scrappy) .card h3 { margin-bottom: .15em; }
+.slide:has(.gravy.scrappy) .card p { line-height: 1.4; max-width: none; }
+.slide:has(.cards) .gravy.scrappy { bottom: 50%; transform: translateY(50%); }
+.slide:has(.cards) .gravy.scrappy img { height: 29em; }
+.gravy.left { right: auto; left: 0; align-items: flex-start; }
+.gravy.left .bubble { margin: 0 0 .55em 1.6em; border-radius: .9em .9em .9em .2em; }
+
+/* Deck furniture */
+.progress { position: fixed; left: 0; bottom: 0; height: 3px; background: var(--accent); width: 0; z-index: 5; }
+.toast { position: fixed; left: 50%; bottom: 2.2em; transform: translate(-50%, 1em); background: #181b19; color: #fafbf9; font: 500 calc(.52em * var(--text)) var(--mono); letter-spacing: .07em; text-transform: uppercase; padding: .7em 1em; border-radius: 3px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; z-index: 6; }
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+/* The shortcuts: closed until the "keys" button or the ? key asks. It hangs just
+   above the buttons; its sizes are in its own, smaller em. */
+.keys-panel { position: absolute; left: 7.1em; bottom: 6.4em; z-index: 8; display: grid; grid-template-columns: auto auto; align-items: center; gap: .6em 1.4em; background: #181b19; color: #fafbf9; border: 1px solid #4a524c; border-radius: 3px; padding: 1em 1.2em; font: 500 .62em var(--mono); letter-spacing: .07em; text-transform: uppercase; white-space: nowrap; cursor: auto; }
+.keys-panel[hidden], .keys-panel [hidden] { display: none; }
+.keys-panel kbd { display: inline-block; font: inherit; color: #f49463; border: 1px solid #4a524c; border-radius: 2px; padding: .2em .55em; margin-right: .4em; }
+.split .keys-panel { left: 3.2em; bottom: 5.4em; font-size: .7em; }
+.notes { display: none; }
+body.show-notes .slide.current .notes { display: block; position: fixed; left: 0; right: 0; bottom: 0; max-height: 34vh; overflow-y: auto; background: #111; color: #eee; font-size: .6em; line-height: 1.5; padding: 1em 4.4em 1.6em; border-top: 3px solid var(--orange); z-index: 7; cursor: auto; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Half a screen: the deck beside a terminal or a browser on a Mac. deck.js puts
+   .split on <html> for any window wider than a phone and no wider than 1.31 times
+   its height, so dragging the divider swaps the layout on the slide you're on.
+   A slide with too much for its window gets smaller type, never a cut edge. */
+.split .deck { font-size: min(2.7vw, 2.4vh); }
+/* A third of a screen is narrow and tall: wider type, more lines */
+@media (max-aspect-ratio: 3/4) { .split .deck { font-size: min(3.3vw, 2.4vh); } }
+.split .slide { padding: 1.7em 2.2em 1.3em; }
+.split .top, .split .bottom { font-size: calc(.56em * var(--text)); }
+.split .bottom .foot { display: none; }
+.split .body { padding: 1.2em 0 .6em; }
+.split .kicker { font-size: calc(.62em * var(--text)); }
+.split h1 { font-size: 3.3em; max-width: none; }
+.split h2 { font-size: 2.05em; max-width: none; text-wrap: balance; }
+.split p, .split li, .split .note, .split .qrs { max-width: none; }
+.split .tags span { font-size: calc(.6em * var(--text)); }
+.split .cards, .split .cols, .split .L-calories .cols { grid-template-columns: minmax(0, 1fr); }
+.split .cards:has(.card:nth-child(4)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.split .cols { gap: 1.2em; }
+.split .card .label { font-size: calc(.58em * var(--text)); }
+.split .card p:not(.label), .split .card li { font-size: calc(.86em * var(--text)); }
+.split .note { font-size: calc(.9em * var(--text)); }
+.split .body > ul:has(li:nth-child(11)) { columns: 1; --text: 1; }
+.split .L-title .body { padding-right: 0; }
+.split .L-title .body > .tags { order: 1; }
+.split .slide.L-title .body > img.art { order: 2; position: static; align-self: center; width: 15em; margin-top: 2.4em; transform: none; }
+.split .slide.L-panorama .body > img.art:has(~ img.art) { display: none; }
+.split .slide.L-panorama .body > img.art ~ img.art { display: block; }
+.split .L-scene .body { padding-right: 0; justify-content: flex-start; }
+.split .slide.L-scene .body > img.art { position: static; order: 2; flex: 1 1 0; min-height: 12em; width: 100%; height: auto; transform: none; margin-top: .6em; object-fit: contain; object-position: 50% 60%; }
+.split .L-scene .cards { grid-template-columns: minmax(0, .74fr) minmax(0, 1.4fr); margin-top: .2em; }
+.split .L-scene .card { padding: .6em .8em .3em; }
+.split .L-scene .card p:not(.label) { font-size: calc(.78em * var(--text)); line-height: 1.4; }
+/* Half a screen, more room for the picture: the cards stack in a column on the left, the picture fills the right */
+.split .L-scene .cards { grid-template-columns: minmax(0, 1fr); width: 44%; gap: .5em; margin-top: .5em; }
+.split .slide.L-scene .body > img.art { position: absolute; right: 0; top: auto; bottom: 1.2em; width: 54%; flex: none; min-height: 0; margin: 0; }
+/* The captain, half a screen: the third tag goes under the first two, and he grows into the room it leaves */
+.split .slide:has(.gravy.captain) .tags { max-width: 22em; }
+.split .L-statement h2 { font-size: 2.9em; }
+.split .L-statement .body > p:not(.kicker) { font-size: calc(1.2em * var(--text)); max-width: none; }
+.split .L-outro h2 { font-size: 2.7em; }
+.split .cmds { min-width: 100%; }
+.split .cmd { font-size: calc(.76em * var(--text)); }
+.split .code .cmd { font-size: calc(.64em * var(--text)); }
+.split .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.split .L-step .body { padding-top: .6em; }
+.split .L-step h2 { font-size: 2.2em; margin-bottom: .4em; }
+.split .L-step .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); max-width: none; }
+.split .L-step.has-gravy .body > ul { max-width: none; }
+.split .L-step ul { font-size: .95em; }
+.split table { font-size: calc(.68em * var(--text)); }
+.split .slide:not(.L-calories) td:nth-child(3) { white-space: normal; }
+.split .L-calories .cols { flex: none; gap: .9em; }
+.split .L-calories .cols > div:has(> .zero + .zero) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9em; }
+.split .zero + .zero { margin-top: 0; }
+.split .zero > p:not(:first-child), .split .zero li { font-size: calc(.68em * var(--text)); }
+.split .qrs { grid-template-columns: minmax(0, 1fr); }
+.split .qr img { width: 8em; height: 8em; }
+.split .qr h3 { font-size: 1.15em; }
+.split .qr p { font-size: calc(.8em * var(--text)); }
+.split .qr a { font-size: calc(.68em * var(--text)); }
+.split .gravy img { height: 15.6em; }
+.split .gravy.small img { height: 12em; }
+.split .gravy.wide img { height: 11.5em; }
+.split .gravy.scrappy img { height: 19.2em; }
+.split .slide.has-gravy:not(.L-calories) .body { padding-bottom: 9.8em; }
+.split .slide.has-gravy:has(.cards) .body { padding-bottom: 7em; }
+.split .slide.has-gravy:has(.cards) .gravy img { height: 6.6em; }
+
+/* Both shapes: room between blocks, no lone last words, readable labels */
+h2, h3 { text-wrap: balance; }
+p { text-wrap: balance; } /* no word left alone on a line, no sentence opening at a line's end */
+li { text-wrap: pretty; }
+td { text-wrap: balance; }
+.tags + p, .qrs + p { margin-top: .9em; }
+.label-box + p, .label-box + ul { margin-top: .5em; }
+.note p:last-child { margin-bottom: 0; }
+.cmds .title { font-size: calc(.58em * var(--text)); }
+.qr a { display: block; width: fit-content; font-size: calc(.9em * var(--text)); white-space: nowrap; }
+.qrs { max-width: none; }
+.cmds:has(> :nth-child(9)) .cmd { padding-block: .14em; }
+/* Half a screen, tuned for a video call: nothing below about 12px at 751 x 860 */
+.split .cmds .title { font-size: calc(.62em * var(--text)); }
+.split .cmd { position: relative; font-size: calc(.74em * var(--text)); }
+.split .paste .cmd { font-size: calc(.8em * var(--text)); }
+.split .cmd .hint { position: absolute; right: .6em; top: .6em; padding-left: .8em; background: inherit; }
+.split .label-box .head span { font-size: calc(.62em * var(--text)); }
+.split table { font-size: calc(.76em * var(--text)); }
+.split .code .cmd { font-size: calc(.7em * var(--text)); }
+.split .body:has(.code) .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7em; }
+.split .cards:has(.card:nth-child(4)) .card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.split .qr a { font-size: calc(.9em * var(--text)); }
+.split .slide.has-gravy .card { padding: .6em .9em .5em; }
+.split .slide.has-gravy .cards { gap: .5em; }
+.split .slide.has-gravy .card p:last-child { margin-bottom: 0; }
+.split .slide.has-gravy:has(.gravy.wide):not(.L-calories) .body { padding-bottom: 7.4em; }
+/* The calorie table: the plain-words column stays on the 16:9 slide and in the
+   notes, so the rest is big enough to read (phones drop it too) */
+.split .L-calories .body { padding-top: .5em; padding-bottom: 0; }
+.split .L-calories .kicker { margin-bottom: .6em; }
+.split .L-calories h2 { font-size: 1.6em; margin-bottom: .35em; }
+.split .L-calories .cols, .split .L-calories .cols > div:has(> .zero + .zero) { gap: .6em; }
+.split .L-calories .label-box { padding: .35em .3em .1em; }
+.split .L-calories table { font-size: calc(.74em * var(--text)); line-height: 1.25; }
+.split .L-calories td { padding: .17em .35em; }
+.split .L-calories :is(th, td):nth-child(4) { display: none; }
+.split .L-calories .zero { padding: .5em .7em .4em; }
+.split .L-calories .zero > p:first-child { float: left; font-size: 1.35em; margin: 0 .35em .1em 0; }
+.split .L-calories .zero h3 { padding-top: .25em; }
+.split .L-calories .zero li { margin: .12em 0; line-height: 1.3; clear: both; }
+.split .L-calories .zero p { margin: 0; }
+.split .L-calories .zero ul { margin: 0; }
+
+.split .L-calories .zero li { font-size: calc(.66em * var(--text)); line-height: 1.25; margin: .06em 0; }
+.split .L-calories .cols > div:has(> .zero + .zero) { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+.split h1 { font-size: 3em; }
+
+.split .L-title .body:has(> img.art[src*="scrappy"]) { padding-right: 0; }
+.split .slide.L-title .body > img.art[src*="scrappy"] { width: 16.6em; margin-top: .9em; }
+.split .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; padding-bottom: 1em; }
+.split .slide:has(.gravy.scrappy) .cards { margin-right: 17.5em; }
+.split .slide:has(.cards) .gravy.scrappy { bottom: -.3em; transform: none; }
+.split .slide:has(.cards) .gravy.scrappy img { height: 27em; }
+/* The last lines may run beside the figure: deck.js sees to it that none runs under it */
+.split .slide.has-gravy:not(.L-calories):not(:has(.cards)) .body { padding-bottom: 8em; justify-content: flex-start; }
+.split .slide.has-gravy:has(.gravy.wide):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 11em; }
+
+.split .gravy.captain { bottom: -.3em; transform: none; }
+.split .gravy.captain img { height: 21.5em; }
+.split .slide:has(.gravy.captain) .body { padding-top: .5em; }
+.split .slide:has(.gravy.captain) .kicker { margin-bottom: .9em; }
+.split .slide:has(.gravy.captain) h2 { margin-bottom: .3em; }
+.split .slide:has(.gravy.captain) .tags { margin-top: .6em; }
+.split .slide.L-statement:has(.gravy.captain) .body > p:not(.kicker) { font-size: calc(1.12em * var(--text)); }
+.split .slide.has-gravy:has(.gravy.captain):not(.L-calories):not(:has(.cards)) .body { padding-right: 0; padding-bottom: 1em; }
+
+/* deck.js measures every slide and shrinks the ones that are too full */
+.fitting .body, .fitting .body * { animation: none !important; transition: none !important; }
+.fitting .bubble { transform: none !important; transition: none !important; }
+
+/* Fuller slides. :where() keeps these as light as the plain rule, so the
+   half-screen and phone layouts still win. */
+.kicker { max-width: none; }
+/* Scrappy beside cards: the bubble goes over the robot's head, not on the cards */
+.slide:not(.L-step):has(.cards) .gravy.scrappy { flex-direction: column; align-items: flex-end; }
+.slide:not(.L-step):has(.cards) .gravy.scrappy .bubble { margin: 0 1.6em .5em 0; }
+.cards:where(:has(> .card:nth-child(6))) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cards:where(:has(> .card:nth-child(7))) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.cols .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.slide.dark .cmds { background: #0c0e0d; outline: 1px solid var(--line); }
+.cols + p { margin-top: .9em; }
+.qr > div { min-width: 0; }
+html:not(.split) .qrs:has(.qr:nth-child(3)) .qr { flex-direction: column; align-items: flex-start; }
+.qrs:has(.qr:nth-child(3)) .qr a { white-space: normal; }
+.split .qrs:has(.qr:nth-child(3)) { gap: .7em; }
+.split .qrs:has(.qr:nth-child(3)) .qr { padding: .5em .8em; }
+.split .qrs:has(.qr:nth-child(3)) .qr img { width: 5.8em; height: 5.8em; }
+.split .slide.has-gravy:has(.qr:nth-child(3)) .body { padding-bottom: 7em; }
+.split .slide.has-gravy:has(.qr:nth-child(3)) .gravy img { height: 6.6em; }
+.split .slide.has-gravy:has(.gravy.scrappy):has(.qr:nth-child(3)) .body { padding-bottom: 9.8em; }
+.split .slide.has-gravy:has(.qr:nth-child(3)) .gravy.scrappy img { height: 9.6em; }
+ol { margin: 0 0 .7em; padding: 0 0 0 1.4em; }
+ol li { padding-left: .2em; }
+ol li::marker { color: var(--accent); font-weight: 650; }
+ol li::before { content: none; }
+
+/* The last slide of a demo: the step bar turns into a burger with one layer a
+   step, on a plate the robot holds in from off the screen. deck.js flies the
+   segments over; without motion (PDFs, reduced motion) the burger just stands. */
+.tower { position: absolute; left: 31%; bottom: 50%; width: 41%; margin-left: -20.5%; display: flex; flex-direction: column-reverse; align-items: center; transform-origin: 50% 100%; }
+.layer { position: relative; display: block; flex: none; width: 100%; }
+.slide .gravy .layer img { display: block; width: 100%; height: auto; filter: none; }
+.slide .gravy .layer .face { position: absolute; left: 0; top: 50%; transform: translateY(-50%) scaleY(.18); opacity: 0; }
+.layer i { position: absolute; inset: 0; background: var(--accent); border-radius: 2px; opacity: 0; }
+/* how far each ingredient sinks into the one under it */
+.layer.relish { width: 97%; margin-bottom: -12%; }
+.layer.patty { margin-bottom: -5%; }
+.layer.cheddar { width: 106%; margin-bottom: -25%; }
+.layer.bacon { width: 104%; margin-bottom: -9%; }
+.layer.lettuce { width: 108%; margin-bottom: -15%; }
+.slide .gravy .layer.lettuce img { height: 2em; }
+.layer.sauce { width: 94%; margin-bottom: -12%; }
+.layer.pickles { margin-bottom: -8%; }
+.layer.onion { margin-bottom: -6%; }
+.layer.mustard { width: 92%; margin-bottom: -17%; }
+.layer.tomato { margin-bottom: -8%; }
+.layer.lid { margin-bottom: -10%; }
+.waiting .tower { visibility: hidden; }
+.eaten .pips, .eaten .tail { display: none; }
+.slide .gravy.plate { right: -5.7em; bottom: -.8em; width: 25.5em; }
+.slide .gravy.plate > img { width: 100%; height: auto; }
+/* People scan these from the back of the room: the codes come first */
+.slide:has(.tower) .qrs { grid-template-columns: repeat(2, 13em); gap: 1.1em; max-width: none; }
+.slide:has(.tower) .qr { flex-direction: column; align-items: flex-start; gap: .6em; padding: .9em; }
+.slide:has(.tower) .qr img { width: 100%; height: auto; image-rendering: auto; }
+.slide:has(.tower) .qr a { white-space: normal; overflow-wrap: anywhere; font-size: calc(.5em * var(--text)); }
+.slide:has(.tower) .qr p { margin-bottom: .3em; }
+.slide:has(.tower) h2 { margin-bottom: .35em; }
+.slide.has-gravy:has(.tower):not(.L-step):not(.L-calories) .body { padding-right: 0; padding-bottom: .2em; }
+.split .slide .gravy.plate { right: -8.6em; bottom: .2em; width: 22.5em; }
+.split .slide:has(.tower) h2 { font-size: 1.64em; }
+.split .slide:has(.tower) .qrs { grid-template-columns: 18.1em; gap: .8em; }
+.split .slide:has(.tower) .qr { flex-direction: row; align-items: center; padding: .6em; gap: .8em; }
+.split .slide:has(.tower) .qr img { width: 9em; height: 9em; }
+.split .slide:has(.tower) .qr a { font-size: .8em; }
+.split .slide:has(.tower) .qr p { font-size: calc(.72em * var(--text)); }
+.split .slide.has-gravy:has(.tower):not(.L-calories):not(:has(.cards)) .body { padding-bottom: 1em; }
+
+/* Phones held upright: the same slide, restacked, and it may scroll */
+
+@media screen and (max-width: 480px) and (max-aspect-ratio: 1/1) {
+  .deck { font-size: 4.6vw; --text: 1; }
+  .slide { padding: 1.2em 1.2em 1em; overflow-y: auto; }
+  .top .section { display: none; }
+  .body { justify-content: flex-start; padding-top: 1.2em; flex: none; }
+  h1 { font-size: 2.2em; } h2, .L-statement h2, .L-outro h2 { font-size: 1.6em; }
+  .cards, .cols, .L-calories .cols, .qrs { grid-template-columns: minmax(0, 1fr); }
+  .L-title .body, .L-scene .body { padding-right: 0; }
+  .split .L-scene .cards { grid-template-columns: minmax(0, 1fr); }
+  .slide.L-scene .body > img.art, .split .slide.L-scene .body > img.art { position: static; order: 0; flex: none; transform: none; width: 100%; height: auto; min-height: 0; margin: .2em 0 .8em; }
+  .slide.L-title .body > img.art { position: static; transform: none; width: 9em; margin: .6em auto 0; }
+  .L-title .body:has(> img.art[src*="scrappy"]), .slide.has-gravy:has(.gravy.scrappy):has(.cards) .body { padding-right: 0; }
+  .slide.L-title .body > img.art[src*="scrappy"] { width: 15em; transform: none; }
+  .slide:has(.cards) .gravy.scrappy { transform: none; }
+  .L-step.has-gravy .body > p:not(.kicker), .L-step.has-gravy .body > ul { max-width: none; }
+  .cmds { min-width: 100%; }
+  .cmd { font-size: calc(.62em * var(--text)); }
+  .cmd .hint { display: none; }
+  .code .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cmd .w { white-space: normal; }
+  .slide { overflow-x: hidden; }
+  .steps { flex-wrap: wrap; gap: .6em 0; padding-top: 1.2em; }
+  .steps .said { flex: 1; } .steps .pips { order: 3; flex: 0 0 100%; }
+  table { font-size: calc(.62em * var(--text)); }
+  td:first-child, td:nth-child(3) { white-space: normal; }
+  th:nth-child(4), td:nth-child(4) { display: none; }
+  .gravy, .slide:not(.L-step) .gravy { position: static; flex-direction: column; align-items: center; margin: .8em 0 0; flex: none; }
+  .slide.has-gravy:not(.L-step):not(.L-calories) .body { padding-bottom: 0; }
+  .slide:not(.L-step) .gravy .bubble { margin: 0 0 .5em; }
+  .gravy img, .gravy.small img, .gravy.wide img { height: 7.4em; }
+  .slide:not(.L-step) .gravy.plate { position: relative; align-self: flex-end; right: -1.2em; bottom: 0; width: 20em; margin-top: 13em; }
+  .slide:has(.tower) .qrs { grid-template-columns: minmax(0, 1fr); }
+  .slide:has(.tower) .qr, .split .slide:has(.tower) .qr { flex-direction: column; align-items: flex-start; }
+  .slide:has(.tower) .qr img, .split .slide:has(.tower) .qr img { width: 100%; max-width: 17em; height: auto; }
+  .slide:has(.tower) .qr a, .split .slide:has(.tower) .qr a { font-size: .8em; }
+  .slide.has-gravy:has(.gravy.captain) .body { padding-right: 0; }
+  .slide:not(.L-step) .gravy.captain { transform: none; }
+  .gravy.captain img { height: 17em; }
+  .bubble { margin: 0 0 .5em; max-width: none; border-radius: .9em; }
+  .slide.L-panorama .body > img.art:has(~ img.art) { display: none; }
+  .slide.L-panorama .body > img.art ~ img.art { display: block; }
+  .slide.L-panorama .body > img.art { flex: none; height: auto; margin-top: .6em; }
+  .bottom { margin-top: auto; }
+  .bottom .foot { display: none; }
+  .keys, .keys-panel { display: none; } /* no keyboard on a phone */
+  .qr img { width: 5.4em; height: 5.4em; }
+  .qrs { grid-template-columns: minmax(0, 1fr); } .qr > div { min-width: 0; } .qr h3 { overflow-wrap: anywhere; }
+  .qr a { font-size: calc(.78em * var(--text)); }
+}
+/* People who ask for less motion get none: deck.js changes the slide at once */
+@page { size: 13.333in 7.5in; margin: 0; }
+@media print {
+  html, body { height: auto; overflow: visible; }
+  .deck { position: static; font-size: .2133in; }
+  .slide, .slide.current { position: relative; display: flex; inset: auto; width: 13.333in; height: 7.45in; break-after: page; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .slide .body > *, .slide .gravy img { animation: none !important; opacity: 1 !important; }
+  .bubble { opacity: 1; transform: none; }
+  .slide .gravy .layer .face { display: none; } /* the patty's flip side is for the show only */
+  .cmds, .card { box-shadow: none; } /* phones and Preview draw a soft shadow as a grey box */
+  .progress, .toast, .back, .full, .keys, .notes { display: none; }
+  .slide:last-of-type { break-after: auto; }
+  .slide.dark { box-shadow: 0 .05in 0 var(--paper); } /* no white hairline under a dark page */
+  .deck > :not(.slide) { display: none; }
+}
+/* ?view=split prints the half-screen version (deck.js adds the page size) */
+@media print {
+  .split .deck { font-size: .24in; }
+  .split .slide, .split .slide.current { width: 9in; height: 9.95in; }
+}

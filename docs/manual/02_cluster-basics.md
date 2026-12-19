@@ -124,6 +124,7 @@ it, and list your own laptop's network in `[security] operator_cidrs` so
 
 ```sh
 relish status           # the whole cluster on one screen
+relish status -n shop   # the same, counting only shop's apps
 relish nodes            # gossip membership, version, usage and allocation
 relish council status   # every node's view of the council
 ```
@@ -133,7 +134,9 @@ council has lost its quorum or its leader), then one line each for nodes, the
 council, gossip, versions, capacity, apps, jobs, logs, faults, alerts,
 certificates and agents (leases held, proposals waiting for approval). It's the same size on three nodes or three hundred: a line that
 needs attention ends in the command that shows the detail, such as
-`relish nodes --unhealthy` or `relish apps --unhealthy`.
+`relish nodes --unhealthy` or `relish apps --unhealthy`. With
+`-n`/`--namespace` the `apps` line (and the instances behind it) counts only
+that namespace, as `relish apps -n` lists it.
 
 `relish nodes` shows every member's gossip state: `alive`, `suspect` (missed
 its probes, not yet declared dead), `dead`, or `left` (it shut down cleanly,
@@ -241,7 +244,8 @@ Lima build VM and starts a cluster from them. Like any cluster it runs mTLS:
 it creates the CA on your machine and enrols each VM with `relish join`. Its
 administrator token is named after the cluster, so `relish token list` on the
 `default` dev cluster shows `dev-default-admin` where a quickstart cluster
-shows `laptop-admin`. It's for working on Reliaburger itself; everyone else
+shows `laptop-admin` and one built with `relish setup --ssh` shows
+`<cluster>-admin`, such as `servers-admin`. It's for working on Reliaburger itself; everyone else
 wants the quickstart.
 
 ```sh

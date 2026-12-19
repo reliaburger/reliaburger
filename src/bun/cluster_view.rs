@@ -78,6 +78,10 @@ pub struct TokenSummary {
     pub principal: String,
     /// The role the token grants (`admin`, `deployer`, `read-only`).
     pub role: String,
+    /// A person's token or an agent's (#1682), so `relish wtf` can leave an
+    /// agent token's short life alone.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// The apps and namespaces the token is confined to; `None` for each
     /// means no restriction.
     pub scope: crate::sesame::types::TokenScope,
@@ -88,6 +92,10 @@ pub struct TokenSummary {
     /// When any node last authenticated a request with this token, Unix
     /// seconds; `None` if no node has since it last started.
     pub last_used: Option<u64>,
+    /// An agent token's grant to inject and clear workload faults (#2845),
+    /// naming the person who made it; `None` for every other token.
+    #[serde(default)]
+    pub fault_grant: Option<crate::sesame::types::FaultGrant>,
 }
 
 /// `GET /v1/token/list`: the cluster's API tokens, with the latest use any

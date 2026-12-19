@@ -106,7 +106,11 @@ skips new occurrences even when overlap is allowed. When every active-run slot
 is taken, reserved headroom included, the occurrence is skipped rather than
 lost: the cursor advances, the definition records `skipped: capacity` with the
 minute and a running count, and the leader emits one `job-skipped` event.
-`relish jobs` shows the latest skip beside the schedule.
+An occurrence held back by an earlier run is recorded the same way, naming
+that run: `skipped: run 33 still active` under `forbid`, or `skipped: run 33
+has an unknown outcome` until you acknowledge it. The leader logs each skip
+and emits a `job-skipped` event for it too, so a stuck run can't stop a
+schedule unseen. `relish jobs` shows the latest skip beside the schedule.
 
 The schedule dialect is the one Kubernetes CronJob uses:
 
@@ -155,6 +159,10 @@ worker's reusable runtime slot. `relish apps --instances` reports a live singlet
 indexed batches stay in summary views. Select `--instance run-ID` when several
 retained runs share a logical name. Live logs follow the owning worker and
 completed singleton output remains bounded by the task-output retention policy.
+A singleton reports its outcome once its task exits, whatever its log stream
+does: the stream gets five seconds after the attempt ends to forward its last
+lines, then the attempt stops it. The run's captured output is complete either
+way.
 Apps, reusable job definitions and retained job runs cannot share the same name
 and namespace across workload kinds. Delete the definition and wait for its run
 receipts to be pruned before reusing that identity for an app.
@@ -298,6 +306,12 @@ against `default`. The leader checks every second and prunes expired runs with
 one replicated write, whether or not anyone submits new work; workers then
 delete the run's ledger, index and kept output on their next sync. For a mixed manifest,
 the clock starts when its last profile finishes; profiles are pruned together.
+
+The `jobs` line of `relish status` counts the runs that finished in the last
+hour from what the cluster keeps, so a busy namespace can finish more than it
+remembers. When a namespace has already dropped some of the last hour's runs,
+the line says so: `20 or more succeeded in the last hour`.
+
 A run's outcome outlives its detail: see [Job history](#job-history-metrics-and-events).
 Permanent worker or disk loss can lose
 individual results even when accepted aggregate counts remain replicated.
@@ -419,6 +433,39 @@ cancelled; grants resume as they finish. Jobs use what apps leave: an app that
 fits its namespace quota is never displaced by that namespace's jobs. A chunk
 costs up to one node's slots at once, so set `--concurrency` (per-node
 concurrency) low enough for one node's share to fit the quota.
+
+### Runs waiting for a node
+
+The leader grants new chunks only to nodes the scheduler would place new app
+replicas on. It withholds a node that isn't ready (a failing critical
+subsystem, or `relish fault node-drain`), one whose egress enforcement is
+degraded, a retired node, and a node a bun upgrade or OS rollout has
+cordoned. A withheld node keeps running the chunks it already holds. When
+every node that could run a run is withheld, the run waits in the queue
+rather than failing, and starts by itself once one of them takes work again.
+
+The run's status says which nodes it waits on and why:
+
+```sh
+relish batch-status 12
+relish jobs
+```
+
+`relish batch-status` prints a line like `waiting for a node: every node that
+could run it is withheld from new work: node-1 (not ready), node-2 (cordoned
+by the bun upgrade)`, and `relish jobs` adds `| waiting: …` to the run's line.
+The JSON summary has `withheld_reason` and `withheld_nodes`, a list of `node`
+and `cause` (`not_ready`, `egress_degraded`, `retired`, `cordoned_by_upgrade`
+or `cordoned_by_os_rollout`); both are `null` and `[]` otherwise. A node that
+refused the run, such as a host array on a node with `mount_isolation`,
+doesn't count: it couldn't run it anyway. A run waiting on its quota shows the
+quota reason instead. `relish wtf` raises a `jobs-waiting-on-nodes` warning for
+each waiting run.
+
+The leader works the reason out when you ask, from the readiness reports and
+cordons it holds, and stores nothing. So the status and the run list
+(`GET /v1/batch/{id}` and `GET /v1/batch/summaries`) go to the leader: a
+follower forwards them, and answers 503 while there's no leader.
 
 The leader syncs every node once a second and writes one Raft entry per tick
 for all running arrays together, however many there are. A run's template goes

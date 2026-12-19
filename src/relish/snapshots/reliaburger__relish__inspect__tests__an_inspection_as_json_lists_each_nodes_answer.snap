@@ -27,7 +27,7 @@ expression: "crate::relish::output::format_output(&inspection,\ncrate::relish::O
           "id": "default__hello-0",
           "app_name": "hello",
           "namespace": "default",
-          "state": "running",
+          "state": "ready",
           "restart_count": 0,
           "host_port": null,
           "pid": 100

@@ -120,6 +120,7 @@ cpu = "50m-200m"
 [app.hello.health]
 path = "/"
 protocol = "http"
+restart = false
 
 [app.hello.env]
 GREETING = "hello"
@@ -130,7 +131,7 @@ host = "hello.localhost"
 path = "/"
 ```
 
-The readiness probe became the health check. Memory comes out in bytes; `"16Mi-64Mi"` means the same, if you'd rather keep the file tidy.
+The readiness probe became the health check, with `restart = false`: Kubernetes never restarts a pod for failing readiness alone, so neither does the import. Memory comes out in bytes; `"16Mi-64Mi"` means the same, if you'd rather keep the file tidy.
 
 OUTPUT relish lint hello.toml
 

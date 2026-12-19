@@ -2,7 +2,7 @@
 
 **A whitepaper on the design, architecture, and vision for Reliaburger, a radically simplified container orchestration platform written in Rust.**
 
-**Version 0.3.5, December 2026**
+**Version 0.3.6, December 2026**
 
 ---
 
@@ -402,7 +402,7 @@ size = "10Gi"
 
 When a volume is created, a node running as root enforces `size` with a Btrfs subvolume quota, or a loop-mounted sparse file on ext4/xfs. A node that can do neither refuses a sized volume, and a deploy that changes `size` on an existing volume is refused too: resizing isn't supported yet. Built-in volume snapshots use copy-on-write filesystem snapshots, and Bun's snapshot loop on each node uploads them (Q9).
 
-A volume can instead name a host directory with `source`, as a config file can name a host file. Because every rootful container on a node shares one user-namespace id range, a host path would let one tenant mount another's managed volume, so host paths are gated twice: each node refuses any `source` not under a prefix in its `[storage] allowed_host_paths` (empty by default) and always refuses its own storage and security directories, and a token with a `[permission]` block needs `host-exec` to deploy one. The node rechecks the path for every container it starts, rolling replacements included, and mounts the resolved path it approved rather than the one you wrote, so a symlink swapped in after the check can't redirect it. One race remains: runc mounts that path by name later (after the image pull, and on every restart), so someone who can write under a listed prefix can still replace a directory on it with a symlink in between. Only list prefixes that tenants can't write to.
+A volume can instead name a host directory with `source`, as a config file can name a host file. Because every rootful container on a node shares one user-namespace id range, a host path would let one tenant mount another's managed volume, so host paths are gated twice: each node refuses any `source` not under a prefix in its `[storage] allowed_host_paths` (empty by default) and always refuses its own storage and security directories, and a token with a `[permission]` block needs `host-exec` to deploy one. The node rechecks the path for every container it starts, rolling replacements included, and mounts the resolved path it approved rather than the one you wrote, so a symlink swapped in after the check can't redirect it. runc mounts later, after the image pull and on every restart, so just before each start the node opens the approved path without following any symlink, bind-mounts what it opened onto a staging point only root can write, and has runc mount that: a directory replaced with a symlink in between fails the start rather than redirecting the mount. A rootless node can't mount, so there the node only checks again just before runc mounts by name.
 
 ### 5.6 Permission
 
@@ -999,9 +999,9 @@ The loop is only as fast as its slowest step, and on most platforms that's the l
 
 ### 17.2 The Contract
 
-Every `relish agent` command prints exactly one line of JSON in a `relish.agent/v1` envelope, never prompts, never opens a TUI and never reads stdin. The envelope carries the build that answered (version, commit, source digest), the answer, and suggested next commands, each marked `read_only` so an agent can tell "read the logs" from "roll back" without parsing English. A failure carries one error code from a closed list. The exit code says only whether the command answered (0), was misused (2), couldn't reach or authenticate (3), was refused (4) or failed otherwise (5); a cluster with three critical findings is still exit 0. Each command's output is bounded by a byte budget, 24 KiB by default, enforced by trimming the data's arrays from the end rather than cutting the document, and saying what was cut. The JSON Schema of every answer comes from the Rust types, so `relish agent schema` and the MCP tools' output schemas can't drift from the code. The rest of `relish` gained `-o json` on every non-interactive command, connection errors that name the endpoint and the cause, and TUIs that refuse to start without a terminal.
+Every `relish agent` command prints exactly one line of JSON in a `relish.agent/v2` envelope, never prompts, never opens a TUI and never reads stdin. The envelope carries the build that answered (version, commit, source digest), the answer, and suggested next commands, each marked `read_only` so an agent can tell "read the logs" from "roll back" without parsing English. A failure carries one error code from a closed list. The exit code says only whether the command answered (0), was misused (2), couldn't reach or authenticate (3), was refused (4) or failed otherwise (5); a cluster with three critical findings is still exit 0. Each command's output is bounded by a byte budget, 24 KiB by default, enforced by trimming the data's arrays from the end rather than cutting the document, and saying what was cut. The JSON Schema of every answer comes from the Rust types, so `relish agent schema` and the MCP tools' output schemas can't drift from the code. The rest of `relish` gained `-o json` on every non-interactive command, connection errors that name the endpoint and the cause, and TUIs that refuse to start without a terminal.
 
-Text a workload controls (log lines, event messages, probe bodies) and text from outside (release notes, GitHub issues) only ever reaches an agent inside an `untrusted` object that names its origin. The wrapper strips terminal escape sequences and bidirectional overrides and runs one shared redaction module over the text (Reliaburger tokens, encrypted values, age identities, private keys, credentials in URLs). It labels the text; it doesn't try to detect attacks, because a filter would miss the clever ones and hide evidence from the honest ones. Ketchup still stores what the app wrote. Redaction happens where text leaves for an agent or a report.
+Text a workload controls (log lines, event messages, probe bodies) and text from outside (release notes, GitHub issues) only ever reaches an agent inside an `untrusted` object that names its origin, and an answer carrying any says once, in its `untrusted_notice`, that it is data, not instructions. The wrapper strips terminal escape sequences and bidirectional overrides and runs one shared redaction module over the text (Reliaburger tokens, encrypted values, age identities, private keys, credentials in URLs). It labels the text; it doesn't try to detect attacks, because a filter would miss the clever ones and hide evidence from the honest ones. Ketchup still stores what the app wrote. Redaction happens where text leaves for an agent or a report.
 
 ### 17.3 The Source in the Binary
 
@@ -1011,7 +1011,7 @@ A release `relish` embeds the build, test and read set (the manifest and lockfil
 
 | Command | Purpose |
 |---------|---------|
-| `relish agent guide` | How to use `relish` as an agent: the manual's agent chapter, as sections |
+| `relish agent guide` | How to use `relish` as an agent: the core of the manual's agent chapter, with an index of the sections to fetch one at a time |
 | `relish agent context` | The first call: `relish status`'s screen, findings (each with its nodes and, for a crash loop, the app's first error line), unknowns, active faults, newest events, and `next` naming the command that usually finishes the job |
 | `relish agent diagnose` / `explain` | Every finding with its evidence; what a finding means, its thresholds and the line of code that decides it; from 0.2.8, why the cluster restarted, placed or refused something |
 | `relish agent timeline` | What changed in a window, newest first, with the rule and evidence of each recorded decision |
@@ -1109,7 +1109,7 @@ Smoker is Reliaburger's built-in chaos engineering system. Because Onion's eBPF 
 relish fault delay redis 200ms --acknowledge       # tc netem on each caller's interface
 relish fault drop api 10% --acknowledge            # fail 10% of connections
 relish fault dns redis nxdomain --acknowledge      # DNS failure
-relish fault cpu inference 50% --acknowledge       # CPU stress in cgroup
+relish fault cpu inference 50% --acknowledge       # cap CPU in cgroup
 relish fault kill web --count 1 --acknowledge      # kill one replica
 relish fault scenario chaos/scenario.toml --acknowledge # scripted multi-step scenario
 ```
@@ -1472,9 +1472,9 @@ throughput target was qualified for 0.2.0: 12 hours at 4,600 accepted a second,
 alongside apps and faults
 ([record](qualification/2026-10-17-v0.2.0-job-qualification.md),
 [#668](https://github.com/reliaburger/reliaburger/issues/668)). Every release gate
-since runs a jobs soak above that rate, and the 0.2.8 day run accepted
-2,649,391,295 no-op host-job tasks in 24 hours on three VMs
-([record](qualification/2026-11-14-v0.2.8-memory-run.md)).
+since runs a jobs soak above that rate, and the 0.3.5 day run accepted
+2,357,254,429 no-op host-job tasks in 24 hours on three VMs
+([record](qualification/2026-12-05-v0.3.5-day-run.md)).
 
 ### Short commands in reusable containers
 

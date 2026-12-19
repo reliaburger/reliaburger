@@ -1396,75 +1396,12 @@ pub struct TickInputs<'a> {
     /// [`REFUSALS_BEFORE_REQUEUE`] ticks running (see [`RefusedReports`]).
     /// Their chunks go back to the queue like a refusing holder's.
     pub stuck: BTreeSet<(u64, NodeId)>,
-    /// Nodes that take no new work this tick (see [`withheld_nodes`]): a
+    /// Nodes that take no new work this tick (see
+    /// [`super::withheld::withheld_causes`]): a
     /// drained or unready node, or one a rollout has cordoned. They get no
     /// new chunks; the chunks they already hold still run, and their
     /// results still count (#2754).
     pub withheld: BTreeSet<NodeId>,
-}
-
-/// Nodes that take no new job work, for the same reasons the scheduler
-/// keeps new app replicas off them (#2754): the node's own readiness
-/// evidence says it isn't ready (a Smoker `node-drain` withdraws it), its
-/// egress enforcement is degraded, its certificate has been retired, or a
-/// bun upgrade or OS rollout has cordoned it. `unready` holds the nodes
-/// [`unready_in`] lists. A node with no report yet isn't withheld: jobs don't
-/// stall while reports catch up after a leader change, and a node that
-/// is really gone stops answering syncs anyway.
-pub fn withheld_nodes(
-    targets: &[NodeId],
-    unready: &BTreeSet<NodeId>,
-    desired: Option<&crate::council::types::DesiredState>,
-) -> BTreeSet<NodeId> {
-    targets
-        .iter()
-        .filter(|node| {
-            unready.contains(*node)
-                || desired.is_some_and(|desired| {
-                    desired
-                        .security_state
-                        .crl
-                        .retired_nodes
-                        .contains_key(&node.0)
-                        || super::summary::Cordon::of_node(
-                            &node.0,
-                            desired.active_upgrade.as_ref(),
-                            desired.os_rollout.as_ref(),
-                        )
-                        .is_some()
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-/// The nodes whose latest reports, as the leader aggregated them, say
-/// they aren't ready: a readiness report that says not ready, or a
-/// capability report with degraded egress enforcement. These are the
-/// app scheduler's two readiness signals (`SchedulerNodeState::ready`).
-/// A node with neither report isn't listed.
-pub fn unready_in(aggregated: &crate::reporting::aggregator::AggregatedState) -> BTreeSet<NodeId> {
-    let not_ready = aggregated
-        .readiness
-        .iter()
-        .filter(|(_, report)| !report.evidence.ready)
-        .map(|(node, _)| node.clone());
-    let egress_degraded = aggregated
-        .capabilities
-        .iter()
-        .filter(|(_, report)| report.egress_degraded)
-        .map(|(node, _)| node.clone());
-    not_ready.chain(egress_degraded).collect()
-}
-
-/// [`unready_in`] the leader's aggregated reports. Empty off the leader or
-/// before any report.
-fn unready_nodes(state: &ApiState) -> BTreeSet<NodeId> {
-    let Some(aggregated) = &state.aggregated_rx else {
-        return BTreeSet::new();
-    };
-    // One borrow, released at the end of the statement.
-    unready_in(&aggregated.borrow())
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -1758,7 +1695,7 @@ async fn is_leading(state: &ApiState) -> bool {
 }
 
 /// Every node to sync, with its API URL (`None` for this node).
-async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
+pub(crate) async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
     let self_name = state
         .node_name
         .clone()
@@ -1845,49 +1782,74 @@ async fn fire_due_schedules(state: &ApiState, cursor: &mut Option<String>, cron:
         }
     }
     if !fired.is_empty() {
-        report_skipped(state, &read_task_arrays(state).await, &fired, minute, now).await;
+        report_skipped(
+            state.events.as_deref(),
+            &read_task_arrays(state).await,
+            &fired,
+            minute,
+            now,
+        )
+        .await;
     }
 }
 
-/// Emit one event for every fire this tick that was claimed but skipped
-/// because no active-run slot was free. The definition already records it.
+/// Log and emit one event for every fire this tick that was claimed but
+/// skipped: for want of an active-run slot, or because an earlier run of
+/// the same job still holds it back (#2879). The definition already records
+/// it. Returns the lines it logged.
 async fn report_skipped(
-    state: &ApiState,
+    events: Option<&tokio::sync::RwLock<crate::bun::events::EventStore>>,
     arrays: &TaskArrays,
     fired: &[DueSchedule],
     minute: i64,
     now: u64,
-) {
-    let Some(events) = &state.events else {
-        return;
-    };
+) -> Vec<String> {
+    use crate::meat::job::SkipReason;
+    let mut logged = Vec::new();
     for schedule in fired {
-        let skipped = arrays
+        let Some(skip) = arrays
             .jobs()
             .definition(&schedule.namespace, &schedule.name)
             .and_then(|record| record.skipped)
-            .is_some_and(|skip| skip.minute == minute);
-        if !skipped {
+            .filter(|skip| skip.minute == minute)
+        else {
             continue;
-        }
-        crate::diag!(
-            "bun: cron {}/{}: skipped the {minute} occurrence, no active-run slot was free",
-            schedule.namespace,
-            schedule.name
-        );
-        events.write().await.record(
-            now,
-            crate::bun::events::EventKind::JobSkipped,
-            crate::bun::events::EventSeverity::Warning,
-            Some(schedule.name.clone()),
-            Some(schedule.namespace.clone()),
-            None,
-            format!(
-                "cron job {}/{} skipped an occurrence: every active-run slot was taken",
-                schedule.namespace, schedule.name
+        };
+        let job = format!("{}/{}", schedule.namespace, schedule.name);
+        let (why, message) = match skip.reason {
+            SkipReason::Capacity => (
+                "no active-run slot was free".to_string(),
+                format!("cron job {job} skipped an occurrence: every active-run slot was taken"),
             ),
-        );
+            SkipReason::Overlap { run } => (
+                format!("run {run} is still active and overlap is forbid"),
+                format!(
+                    "cron job {job} skipped an occurrence: run {run} is still active and the schedule forbids overlap"
+                ),
+            ),
+            SkipReason::UnknownOutcome { run } => (
+                format!("run {run} has an unknown outcome nobody has acknowledged"),
+                format!(
+                    "cron job {job} skipped an occurrence: run {run} has an unknown outcome; acknowledge it to resume the schedule"
+                ),
+            ),
+        };
+        let line = format!("bun: cron {job}: skipped the {minute} occurrence, {why}");
+        crate::diag!("{line}");
+        logged.push(line);
+        if let Some(events) = events {
+            events.write().await.record(
+                now,
+                crate::bun::events::EventKind::JobSkipped,
+                crate::bun::events::EventSeverity::Warning,
+                Some(schedule.name.clone()),
+                Some(schedule.namespace.clone()),
+                None,
+                message,
+            );
+        }
     }
+    logged
 }
 
 /// What a tick reads before it calls the nodes: each node's request, and
@@ -2086,7 +2048,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // slow sync mustn't let the other nodes' refusals fail the run.
     let silence = state.task_arrays.silence_timeout;
     let eligible = eligible_nodes(&target_nodes, &memory.failing, Instant::now(), silence);
-    let unready = unready_nodes(state);
+    let unready = super::withheld::unready_nodes(state);
     let last_heard = memory.last_heard.clone();
     let now_epoch_secs = crate::meat::batch_ids::epoch_now_secs();
     // Plan under the state's read lock: nothing is copied but each array's
@@ -2110,7 +2072,9 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             now_epoch_secs,
             eligible,
             stuck,
-            withheld: withheld_nodes(&target_nodes, &unready, view.desired),
+            withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+                .into_keys()
+                .collect(),
         };
         let mut refused = Vec::new();
         let writes = plan_tick_reporting(view.arrays, budget.as_mut(), &inputs, &mut refused);
@@ -2623,6 +2587,77 @@ mod tests {
         (arrays, at)
     }
 
+    /// #2879: a cron occurrence that `forbid` overlap held back used to
+    /// leave no trace. The leader now logs it and raises a `JobSkipped`
+    /// event naming the run still active, as it does for a capacity skip.
+    #[tokio::test]
+    async fn a_forbidden_overlap_skip_is_logged_and_raises_an_event_naming_the_run() {
+        let mut arrays = TaskArrays::default();
+        let mut definition = crate::meat::job::JobDefinition::from_spec(record(1, 1).template);
+        definition.cron = Some(crate::meat::job::CronPolicy {
+            expression: "* * * * *".into(),
+            overlap: crate::meat::job::OverlapPolicy::Forbid,
+            missed: Default::default(),
+        });
+        let mut next = 0;
+        let mut apply = |arrays: &mut TaskArrays, write: crate::meat::job::JobWrite| {
+            arrays
+                .apply(&TaskArrayWrite::Job(Box::new(write)), || {
+                    next += 1;
+                    next
+                })
+                .unwrap()
+        };
+        apply(
+            &mut arrays,
+            crate::meat::job::JobWrite::Put {
+                name: "nightly".into(),
+                namespace: "default".into(),
+                definition: Box::new(definition),
+                trigger: None,
+                now_epoch_secs: 120,
+            },
+        );
+        let fire = |minute: i64| crate::meat::job::JobWrite::Fire {
+            name: "nightly".into(),
+            namespace: "default".into(),
+            revision: 1,
+            minute,
+            now_epoch_secs: u64::try_from(minute).unwrap() * 60,
+        };
+        // Minute 3 starts run 1; minute 4 finds it still active.
+        apply(&mut arrays, fire(3));
+        apply(&mut arrays, fire(4));
+        let events = tokio::sync::RwLock::new(crate::bun::events::EventStore::new());
+        let due = [DueSchedule {
+            namespace: "default".into(),
+            name: "nightly".into(),
+            revision: 1,
+        }];
+        let logged = report_skipped(Some(&events), &arrays, &due, 4, 240).await;
+        assert_eq!(
+            logged,
+            [
+                "bun: cron default/nightly: skipped the 4 occurrence, run 1 is still active and overlap is forbid"
+            ]
+        );
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, crate::bun::events::EventKind::JobSkipped);
+        assert_eq!(recorded[0].app.as_deref(), Some("nightly"));
+        assert!(
+            recorded[0].message.contains("run 1 is still active"),
+            "{}",
+            recorded[0].message
+        );
+        // A later minute with nothing skipped reports nothing.
+        assert!(
+            report_skipped(Some(&events), &arrays, &due, 5, 300)
+                .await
+                .is_empty()
+        );
+    }
+
     fn names(due: &[DueSchedule]) -> Vec<&str> {
         due.iter().map(|due| due.name.as_str()).collect()
     }
@@ -2922,110 +2957,6 @@ mod tests {
         assert!(results.iter().any(|(from, _)| *from == node("a")));
         assert!(grants.iter().all(|(to, _)| *to == node("b")), "{grants:?}");
         assert!(!grants.is_empty());
-    }
-
-    /// The app scheduler counts degraded egress enforcement as not ready,
-    /// so job grants must too; a node with no report isn't listed.
-    #[test]
-    fn unready_nodes_are_those_reporting_not_ready_or_degraded_egress() {
-        use crate::reporting::aggregator::AggregatedState;
-        use crate::reporting::types::{NodeCapabilityReport, NodeReadinessReport};
-
-        let readiness = |name: &str, ready: bool| {
-            (
-                node(name),
-                NodeReadinessReport {
-                    node_id: node(name),
-                    evidence: crate::bun::readiness::NodeReadinessEvidence {
-                        ready,
-                        observed_at_unix_ms: 1,
-                        subsystems: Vec::new(),
-                    },
-                },
-            )
-        };
-        let capability = |name: &str, egress_degraded: bool| {
-            (
-                node(name),
-                NodeCapabilityReport {
-                    node_id: node(name),
-                    capabilities: Default::default(),
-                    egress_enforcement: Vec::new(),
-                    egress_degraded,
-                    egress_affected_workloads: Vec::new(),
-                },
-            )
-        };
-        let aggregated = AggregatedState {
-            readiness: HashMap::from([
-                readiness("drained", false),
-                readiness("fenced", true),
-                readiness("ready", true),
-            ]),
-            capabilities: HashMap::from([
-                capability("fenced", true),
-                capability("ready", false),
-                capability("unreported-readiness", true),
-            ]),
-            ..Default::default()
-        };
-        assert_eq!(
-            unready_in(&aggregated),
-            BTreeSet::from([
-                node("drained"),
-                node("fenced"),
-                node("unreported-readiness")
-            ])
-        );
-        assert!(unready_in(&AggregatedState::default()).is_empty());
-    }
-
-    #[test]
-    fn withheld_nodes_are_the_unready_the_retired_and_the_cordoned() {
-        use crate::os::rollout::{OsNodePhase, plan};
-
-        let targets: Vec<NodeId> = ["drained", "retired", "rolling", "ready", "unreported"]
-            .into_iter()
-            .map(node)
-            .collect();
-        let unready = BTreeSet::from([node("drained")]);
-        let mut desired = crate::council::types::DesiredState::default();
-        desired.security_state.crl.retired_nodes.insert(
-            "retired".into(),
-            crate::cluster::retirement::NodeRetirement {
-                node_id: "retired".into(),
-                retired_by: "operator".into(),
-                reason: "powered off".into(),
-                retired_at_unix_ms: 30,
-                released_placements: Default::default(),
-                released_registry_writers: Default::default(),
-                released_node_fault: None,
-                released_endpoint_consumer: false,
-            },
-        );
-        let mut rollout = plan(
-            "os-1",
-            "2026.42.0",
-            "https://example/os-channel.json",
-            "ready",
-            vec![
-                ("rolling".into(), "a".into(), false, "2026.41.0".into()),
-                ("ready".into(), "b".into(), true, "2026.41.0".into()),
-            ],
-            0,
-        );
-        rollout.nodes[0].phase = OsNodePhase::Draining;
-        desired.os_rollout = Some(rollout);
-
-        assert_eq!(
-            withheld_nodes(&targets, &unready, Some(&desired)),
-            BTreeSet::from([node("drained"), node("retired"), node("rolling")])
-        );
-        // Without the desired state (a standalone node) only readiness counts.
-        assert_eq!(
-            withheld_nodes(&targets, &unready, None),
-            BTreeSet::from([node("drained")])
-        );
     }
 
     /// A node's answer refusing every running array for `reason`;

@@ -6,12 +6,12 @@ expression: manifest
   "addresses": "aliased",
   "files": [
     {
-      "bytes": 5548,
+      "bytes": 5327,
       "path": "issue.md",
       "sha256": "<sha256>"
     },
     {
-      "bytes": 2986,
+      "bytes": 2766,
       "path": "bundle.json",
       "sha256": "<sha256>"
     }
@@ -22,7 +22,6 @@ expression: manifest
       "included": true,
       "kind": "field",
       "name": "title",
-      "note": null,
       "redactions": {
         "ipv4_address": 1,
         "node_name": 1
@@ -33,7 +32,6 @@ expression: manifest
       "included": true,
       "kind": "field",
       "name": "what_happened",
-      "note": null,
       "redactions": {
         "ipv4_address": 1,
         "node_name": 1
@@ -44,7 +42,6 @@ expression: manifest
       "included": true,
       "kind": "field",
       "name": "expected",
-      "note": null,
       "redactions": {}
     },
     {
@@ -52,7 +49,6 @@ expression: manifest
       "included": true,
       "kind": "field",
       "name": "reproducer",
-      "note": null,
       "redactions": {
         "node_name": 1
       }
@@ -62,7 +58,6 @@ expression: manifest
       "included": true,
       "kind": "field",
       "name": "not_tested",
-      "note": null,
       "redactions": {}
     },
     {
@@ -70,11 +65,10 @@ expression: manifest
       "included": true,
       "kind": "field",
       "name": "caught_how",
-      "note": null,
       "redactions": {}
     },
     {
-      "bytes": 1038,
+      "bytes": 898,
       "included": true,
       "kind": "evidence",
       "name": "diagnose.json",
@@ -95,7 +89,6 @@ expression: manifest
       "included": true,
       "kind": "evidence",
       "name": "notes.txt",
-      "note": null,
       "redactions": {
         "age_identity": 1,
         "ipv4_address": 1,
@@ -118,7 +111,6 @@ expression: manifest
       "included": true,
       "kind": "patch",
       "name": "fix.diff",
-      "note": null,
       "redactions": {
         "reliaburger_token": 1
       }

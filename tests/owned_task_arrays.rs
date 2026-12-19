@@ -730,9 +730,12 @@ async fn runc_a_deadline_interrupts_a_slow_cold_pull() {
     .await
     .expect("the deadline did not interrupt the cold pull");
     let elapsed = started.elapsed();
+    // At SLOW_PULL_RATE the uninterrupted pull takes about 30 s, so ending
+    // by 20 s proves the deadline cut it short, with seconds to spare for a
+    // busy host's cleanup (#2801).
     assert!(
         elapsed >= Duration::from_secs(u64::from(DEADLINE_SECS))
-            && elapsed < Duration::from_secs(u64::from(DEADLINE_SECS) + 5),
+            && elapsed < Duration::from_secs(20),
         "the attempt ended after {elapsed:?}, not at its {DEADLINE_SECS}s deadline"
     );
     assert!(
@@ -1232,6 +1235,119 @@ async fn runc_fresh_named_job_task_is_bound_to_its_job_and_egress_before_it_runs
     drop(runner);
     drop(policy);
     kernel.lock().await.detach().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A fresh-runc single-task run that the kernel OOM-kills reports its
+/// failure within its task timeout, ten times in a row, while a fresh-runc
+/// array task runs beside it (#2879). Its log forwarder used to wait on a
+/// follower whose claim the retirement had consumed, so the run stayed
+/// pending for up to ten minutes and a `forbid` schedule behind it stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, runc, pinned test image, ip and nft; run with make test-linux"]
+async fn runc_oom_killed_fresh_singleton_reports_failed_within_its_timeout() {
+    use reliaburger::bun::task_executor::{
+        AttemptOutcome, RunIdentity, TaskInvocation, TaskRunner,
+    };
+    use reliaburger::bun::task_runtime::OwnedRunner;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    assert!(nix::unistd::geteuid().is_root());
+    let root_path = tempfile::Builder::new()
+        .prefix("rb-2879-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    let root = root_path.as_path();
+    let namespace = format!("rbtest-oom-{}", rand::random::<u32>());
+    let _cgroups = TestCgroups::namespace(&namespace);
+    let _runc_residue = runc_residue::RuncResidue::new(root);
+    eprintln!("OOM-killed singleton fixture: {}", root.display());
+    let image = reliaburger::testkit::pinned_images::PINNED_TEST_WORKLOAD_IMAGE;
+    let images = ImageStore::new(root.join("images"))
+        .with_owner_shift(reliaburger::grill::userns::HOST_ID_BASE)
+        .with_mirrors(reliaburger::testkit::pinned_images::local_test_mirrors().unwrap());
+    images.pull_and_unpack(image).await.unwrap();
+    let runtime = RuncGrill::new(
+        root.join("bundles"),
+        images,
+        false,
+        root.join("state"),
+        env!("CARGO_BIN_EXE_bun").into(),
+    )
+    .unwrap();
+    // A sink someone reads, as the agent's log store does, so every
+    // singleton gets a log forwarder.
+    let (sink, mut logs) = tokio::sync::mpsc::channel(256);
+    let reader = tokio::spawn(async move { while logs.recv().await.is_some() {} });
+    let runner = Arc::new(
+        OwnedRunner::with_slot_count(runtime.clone(), 4)
+            .with_log_sink(Some(sink), Default::default()),
+    );
+    let template = Arc::new(
+        toml::from_str::<reliaburger::config::job::JobSpec>(&format!(
+            "image='{image}'\nnamespace='{namespace}'\nruntime='runc'\ncpu='100m'\nmemory='32Mi'"
+        ))
+        .unwrap(),
+    );
+    let invocation = |command: &str, task_count: u32| TaskInvocation {
+        template: Some(template.clone()),
+        index: 0,
+        attempt: 1,
+        program: "/unused".into(),
+        args: vec!["/bin/sh".into(), "-c".into(), command.into()],
+        env: vec![],
+        run: Some(RunIdentity {
+            batch_id: u64::from(rand::random::<u32>()),
+            task_count,
+            job_name: Some("limit".into()),
+        }),
+    };
+    // A fresh-runc array task runs the whole time, as the soak's long run did.
+    let cancel = CancellationToken::new();
+    let array = {
+        let runner = runner.clone();
+        let task = invocation("sleep 300 & wait", 2);
+        let cancel = cancel.clone();
+        tokio::spawn(async move { runner.run(&task, Duration::from_secs(300), &cancel).await })
+    };
+    // The soak's memory-limit fixture: grow a string until the limit kills it.
+    let hog = "echo starting; awk 'BEGIN { s = \"x\"; while (1) s = s s }'";
+    let timeout = Duration::from_secs(15);
+    for round in 1..=10 {
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            timeout + Duration::from_secs(10),
+            runner.run(&invocation(hog, 1), timeout, &CancellationToken::new()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the OOM-killed singleton never reported"));
+        assert!(
+            matches!(
+                outcome.outcome,
+                AttemptOutcome::Exited { code: 137 } | AttemptOutcome::Signalled { signal: 9 }
+            ),
+            "round {round}: not OOM-killed: {outcome:?} {:?}",
+            String::from_utf8_lossy(&outcome.output.head)
+        );
+        assert!(
+            started.elapsed() < timeout,
+            "round {round}: took {:?}, past its {timeout:?} timeout",
+            started.elapsed()
+        );
+    }
+    assert!(!array.is_finished(), "the array task ended early");
+    cancel.cancel();
+    let retired = tokio::time::timeout(Duration::from_secs(30), array)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.outcome, AttemptOutcome::Cancelled, "{retired:?}");
+    for owner in runtime.launch_inventory().await.unwrap().unwrap() {
+        assert_retired(&runtime, &owner.instance_id).await;
+    }
+    drop(runner);
+    reader.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2480,13 +2596,25 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         let task = task.clone();
         async move { runner.run(&task, Duration::from_secs(30), &cancel).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while runner.active_commands(42, Some(&template)).await != Some(1) {
-            tokio::time::sleep(Duration::from_millis(10)).await
+    // Wait until the first command runs, or its attempt ends without ever
+    // running. No wall-clock budget of its own: a 10 s one timed out on a
+    // loaded runner while the container was still starting (#2679). The
+    // attempt's own 30 s deadline bounds this wait, and an attempt that
+    // ended can't become active, so its outcome is the failure to report.
+    let launched = std::time::Instant::now();
+    loop {
+        if runner.active_commands(42, Some(&template)).await == Some(1) {
+            eprintln!("first command active after {:?}", launched.elapsed());
+            break;
         }
-    })
-    .await
-    .unwrap();
+        if active.is_finished() {
+            panic!(
+                "the first command's attempt ended before it ran: {:?}",
+                active.await.unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await
+    }
     task.index = 1;
     task.args = vec![
         "/bin/sh".into(),
@@ -3195,6 +3323,20 @@ async fn running_helper(runtime: &reliaburger::grill::ProcessGrill) -> nix::unis
     .expect("timed out waiting for the executor helper")
 }
 
+/// Asserts the captured output's last bytes are the executor's marker for
+/// output cut off after exit. They're the end of `tail`, or of `head` when
+/// the whole output fit there: `tail` only fills once `head` is full, and
+/// `head` and `tail` are contiguous while `tail` is shorter than the marker.
+fn assert_ends_with_truncation_marker(output: &reliaburger::bun::task_executor::CapturedOutput) {
+    let end = [output.head.as_slice(), output.tail.as_slice()].concat();
+    assert!(
+        end.ends_with(b"\n[reliaburger: output written after exit truncated]\n"),
+        "{} bytes, ending {:?}",
+        output.total_bytes,
+        String::from_utf8_lossy(&end[end.len().saturating_sub(80)..])
+    );
+}
+
 /// Output still buffered in an enlarged pipe at exit must all arrive; output
 /// that never stops after exit is cut off with a visible marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3247,13 +3389,19 @@ async fn cgroup_host_executor_drains_output_buffered_at_exit() {
         )
         .await;
     assert!(endless.outcome.succeeded(), "{endless:?}");
-    let tail = &endless.output.tail;
-    assert!(
-        tail.ends_with(b"\n[reliaburger: output written after exit truncated]\n"),
-        "{} bytes, tail {:?}",
-        endless.output.total_bytes,
-        String::from_utf8_lossy(&tail[tail.len().saturating_sub(80)..])
-    );
+    assert_ends_with_truncation_marker(&endless.output);
+    // A descendant that hasn't written by the time the command exits (on a
+    // loaded host, `yes` above may not have run yet) leaves the marker as the
+    // whole output. That fits in `head`, and `tail` stays empty (#3029).
+    let silent = runner
+        .run(
+            &shell_task(&template, 3, "(sleep 2; /usr/bin/yes) & exit 0"),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .await;
+    assert!(silent.outcome.succeeded(), "{silent:?}");
+    assert_ends_with_truncation_marker(&silent.output);
     wait_until("the executor retires", || {
         budget.available() == budget.capacity()
     })
@@ -3597,8 +3745,15 @@ async fn cgroup_host_executor_adds_no_drain_wait_to_quiet_commands() {
         )
         .await;
     assert!(warm.outcome.succeeded(), "{warm:?}");
-    let started = std::time::Instant::now();
+    // The drain wait was a 10 ms `poll` timeout on every command, so with
+    // it no command can finish in under 10 ms; without it a quiet command
+    // takes about a millisecond. A busy host slows some commands past
+    // 10 ms, never all of them, so the test counts the fast ones instead of
+    // timing the whole run (#2801).
+    const DRAIN_WAIT: Duration = Duration::from_millis(10);
+    let mut took = Vec::with_capacity(200);
     for index in 1..=200 {
+        let started = std::time::Instant::now();
         let outcome = runner
             .run(
                 &shell_task(&template, index, "true"),
@@ -3606,12 +3761,22 @@ async fn cgroup_host_executor_adds_no_drain_wait_to_quiet_commands() {
                 &cancel,
             )
             .await;
+        took.push(started.elapsed());
         assert!(outcome.outcome.succeeded(), "{outcome:?}");
     }
-    let elapsed = started.elapsed();
-    eprintln!("200 sequential quiet commands took {elapsed:?}");
-    // A 10 ms wait per command alone would take 2 seconds.
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    took.sort();
+    let fast = took.iter().filter(|took| **took < DRAIN_WAIT).count();
+    eprintln!(
+        "200 sequential quiet commands: {fast} under {DRAIN_WAIT:?}, fastest {:?}, median {:?}, total {:?}",
+        took[0],
+        took[100],
+        took.iter().sum::<Duration>()
+    );
+    assert!(
+        fast >= 20,
+        "only {fast} of 200 quiet commands beat the {DRAIN_WAIT:?} drain wait; median {:?}",
+        took[100]
+    );
     wait_until("the executor retires", || {
         budget.available() == budget.capacity()
     })

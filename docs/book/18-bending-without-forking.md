@@ -610,7 +610,10 @@ Here's what the check found, in `cel` 0.15:
   would disagree about the depth. Each of those inputs is invalid CEL anyway.
   No policy we've seen nests more than three. Operator chains, `1+1+1+…`, parse
   as deep as they're long without a bracket, but 1,024 bytes hold about 500
-  of them, which needs under 1 MiB. `Cargo.toml` builds `cel` and
+  of them, which needs under 1 MiB. Since `cel` 0.15.1 the parser refuses
+  more than 96 nested operators itself, as cel-go does, so a chain that long
+  is now invalid CEL. `&&` chains and prefix operators such as `!` aren't
+  counted. `Cargo.toml` builds `cel` and
   `antlr4rust` optimised in debug builds too, so tests and debug nodes use
   the stack a release does.
 - **The calls.** `Env::stdlib()` plus the strings extension, `env.compile` to
@@ -1999,8 +2002,8 @@ fields into the instance's spec as a `StopPolicy`:
 
 ```rust
 pub struct StopPolicy {
-    #[serde(default)]
-    pub signal: StopSignal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<StopSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2132,6 +2135,96 @@ holds up a reboot, and a node that takes minutes to reboot makes every OS
 rollout slower. Moving the app off the node first is the better answer for
 anything that needs longer, and it's what the rollout does for every app it
 can move.
+
+#### The image has a say too
+
+Look at the `signal` field above. It started life as a plain `StopSignal`
+with SIGTERM as its default, and that turned out to be one default too many.
+Images carry a stop signal of their own: a Dockerfile's `STOPSIGNAL` lands
+in the image config as `StopSignal`, and the official nginx image sets it to
+SIGQUIT, which is nginx's graceful shutdown. Docker and Kubernetes send it
+when you don't say otherwise. We sent SIGTERM, which tells nginx to drop
+everything at once (#1309).
+
+The fix sounds like one line: use the image's signal when the app doesn't
+name one. But with a plain `StopSignal`, "the app doesn't name one" and "the
+app asked for SIGTERM" are the same value. An app that sets `stop_signal =
+"SIGTERM"` on purpose, because its image's choice is wrong for it, must get
+SIGTERM. So the field became `Option<StopSignal>`, and the order is a chain
+of `Option`s:
+
+```rust
+pub fn signal_with_image(policy: Option<&Self>, image: Option<StopSignal>) -> StopSignal {
+    policy
+        .and_then(|policy| policy.signal)
+        .or(image)
+        .unwrap_or_default()
+}
+```
+
+If you write Go, read `and_then` as "if there's a policy, look inside it",
+`or` as "otherwise take this one", and `unwrap_or_default` as "otherwise the
+type's `Default`", which is SIGTERM. No sentinel value, and the compiler
+made us visit every place that built a policy with a bare signal.
+
+The harder question was where to keep the image's answer. The stop policy
+lives in the instance's `OciSpec`, which runc writes to its intent journal
+before it does anything else, so a crash at any point leaves a record of
+what was asked for. The image is pulled after that, so the intent's spec
+can't hold the image's signal, and we can't change it afterwards either:
+adoption after a restart compares that spec with the supervisor's, field by
+field. Keeping the signal in memory would have been easy, and it would have
+been wrong after every Bun upgrade, which keeps containers running and
+forgets everything in memory.
+
+So the intent got one more field beside the spec, `image_stop_signal`,
+written by `record_image_stop_signal` once the image config is read and
+before the container starts, the same way `retain_network` records an
+address once it's reserved. `RuntimeIntent::stop_signal` puts the chain
+above together, and `runc kill` sends what it returns. An image that asks for
+a signal we can't send (systemd images want `SIGRTMIN+3`) still runs; Bun
+logs it, and the stop sends SIGTERM. Docker would run that image, so
+refusing it would only make Reliaburger the odd one out.
+
+The test that proves it runs nginx under real runc, stops it, and reads
+nginx's own log for `signal 3 (SIGQUIT) received`, then does the same with
+`stop_signal = "SIGTERM"` and expects signal 15. It's the only way to know
+the signal reached PID 1 rather than just our journal.
+
+#### A deadline that knows the app
+
+One deadline didn't move with the hooks. When the leader moves a replica off
+a node, the node's placement loop sends its agent a retirement and waits for
+the answer, but only for `retire_timeout`, which was sized for the node's
+10 s grace. An app with a two-minute `stop_grace` overran it every time. The
+loop logged a timeout, kept ownership, asked again on its next pass, and
+that second request joined the stop still running. It worked, but it said
+"failed" for a stop that was going exactly as planned. That matters more in
+0.4.0, because a drain retires everything on a node through this path.
+
+The fix is `retirement_deadline`: the base deadline plus what the app's own
+hooks add, its whole `pre_stop_timeout`, whatever its `stop_grace` exceeds
+the node's 10 s by, and a stop for each sidecar, since they go one at a time
+after their app. The loop already has the spec: an assignment it finished
+deploying is recorded as `Applied`, with the serialised `AppSpec` as its
+fingerprint.
+
+Writing it met the borrow checker in a way worth showing. The retirements
+are a lazy stream, built by mapping over the apps to remove, and a first
+draft read each deadline from `applied` inside that `map`. But the loop
+below it updates `applied` as each retirement finishes, and a lazy iterator
+keeps its borrow alive until it's done:
+
+```text
+error[E0502]: cannot borrow `*applied` as mutable because it is also borrowed as immutable
+```
+
+In Go this would compile and read the map while you wrote to it. Rust
+refuses, so the deadlines are now read first, into a `Vec`, and the stream
+owns that. A `Pending` assignment has no spec, so it keeps the base
+deadline. That's the honest limit: an app whose deploy never finished, or
+whose instances weren't all running when the node restarted, can still
+overrun and be asked twice.
 
 ### Sidecars
 
@@ -4399,6 +4492,23 @@ never confirms mustn't hold the stop for ever, so the test answers
 "pending" to every ask, on tokio's paused clock, and checks the wait gives
 up at its 5 s patience, not before and not after.
 
+The image's signal and the retirement deadline (#1309) have tests at each
+layer. `an_image_stop_signal_is_read_by_name_or_by_its_linux_number` and its
+refusing twin cover the image's spelling, and
+`the_apps_own_signal_beats_the_images_and_sigterm_is_the_last_resort` pins
+the order. `an_image_stop_signal_survives_recovery_and_yields_to_the_apps_own`
+records SIGQUIT in a real intent journal, drops the claim, reads the journal
+back as a restarted Bun would, and still gets SIGQUIT. Under `make
+test-linux`, `runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one`
+is the nginx test above. For the deadline,
+`the_retirement_deadline_grows_with_pre_stop_and_a_long_stop_grace` and three
+siblings check the arithmetic, and
+`an_app_whose_stop_hooks_outlast_the_base_deadline_retires_first_time` runs
+the placement loop against a stand-in agent whose stop takes 2 s, with a
+1 s base deadline and a 3 s `pre_stop_timeout`. It must see exactly one
+retirement. With the old deadline it never finished: each attempt timed out
+after a second and the next began a fresh two-second stop.
+
 ### Testing sidecars
 
 The ordering is the feature, so the agent tests in
@@ -4794,6 +4904,18 @@ the owner table has a test at the level where it lives.
   applied and `db-a` deleted. A second test points the controller at another
   namespace and gets a 403.
 
+  A third, `the_example_controller_leaves_a_ready_active_app_alone`, came
+  later and the hard way. The controller counted an app's instances whose
+  `state` was `running`. In 0.4.0 the health lifecycle (#634, chapter 1)
+  moved that word to `runtime_state` and made `state` say `ready`, so the
+  count was always zero. A healthy `db-a` looked down to the controller,
+  which failed it over to `db-b` every `threshold` checks, then back. None of
+  the tests saw it, because each one either had nothing running or stopped
+  checking once the failover it expected had happened. The fix is one word,
+  `ready`. The new test serves a ready `db-a` for more checks than the
+  threshold and expects every one to wait. The exit test below now does the
+  same on three nodes before it kills one.
+
 ### The exit test
 
 ([#1126](https://github.com/reliaburger/reliaburger/issues/1126),
@@ -4842,10 +4964,15 @@ Two things here are stand-ins, and it's better to say so plainly. **Postgres
 is a stand-in.** The fixture's nodes run each container's command as a host
 process (`tests/support/host_containers.rs`) and pull nothing, and a host
 process can't enforce a memory limit. So the test takes the published
-template and changes two lines: its image becomes one from a trusted
-registry with `command = ["/bin/sleep", "600"]`, and its memory limit goes.
-Everything else (the parameters, the port, the rack placement, the owner)
-is the published file. **The failover has no data.** The controller fails
+template and changes three lines: its image becomes one from a trusted
+registry with a command, its memory limit goes, and its port moves from
+5432 to 6397, which a developer's own Postgres won't hold. The command was
+`/bin/sleep 600` until 0.4.0. Then an app with a `port` and no `[health]`
+became ready only once that port accepts a connection (#634), and a
+stand-in that never listened never became ready, so the controller failed
+it over while it was healthy. Now it runs `python3 -m http.server` on its
+port. Everything else (the parameters, the rack placement, the owner) is
+the published file. **The failover has no data.** The controller fails
 over a cold standby, and the standby starts empty. A real database failover
 streams the data ahead of time, promotes the standby and fences the old
 primary, and that is the database's job and the controller author's, not the

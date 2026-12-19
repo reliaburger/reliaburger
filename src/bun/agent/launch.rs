@@ -676,6 +676,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Some(instance) = self.supervisor.get_instance_mut(instance_id) {
             instance.container_ip = evidence.container_ip;
             instance.state = state;
+            if state == ContainerState::HealthWait {
+                // Its startup window starts now (#634).
+                instance.health_counters.start_startup(Instant::now());
+            }
         }
         self.service_map = candidate;
         self.finish_journalled_networking(&service_id).await
@@ -732,6 +736,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 retry_pending: false,
                 image: spec.image.clone().unwrap_or_default(),
                 oci_spec: None,
+                launch_spec: Some(spec.clone()),
                 identity: None,
                 identity_mount: None,
                 launch_failure: None,
@@ -960,6 +965,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     retry_pending: false,
                     image: spec.image.clone().unwrap_or_default(),
                     oci_spec: new_specs.remove(new_id),
+                    launch_spec: Some(spec.clone()),
                     identity,
                     identity_mount,
                     launch_failure: None,

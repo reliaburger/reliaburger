@@ -15,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use super::types::{FaultRequest, FaultSummary, FaultType, ReplicaEvidence, WorkloadKind};
+use super::types::{
+    FaultRequest, FaultSummary, FaultType, ReplicaEvidence, SettlingKill, WorkloadKind,
+};
 
 /// One instance of the target service, as a node reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,20 +273,24 @@ pub fn replica_evidence(
     }
 }
 
+/// The recent kills among the faults [`replica_evidence`] counts, for a
+/// replica-minimum refusal to name (#2833). Pauses aren't listed: a paused
+/// replica doesn't read as healthy, and `relish fault list` shows it for as
+/// long as it lasts.
+pub fn settling_kills(request: &FaultRequest, faults: &[FaultSummary]) -> Vec<SettlingKill> {
+    faults
+        .iter()
+        .filter(|fault| {
+            fault.target_service == request.target_service && fault.namespace == request.namespace
+        })
+        .filter_map(SettlingKill::from_summary)
+        .collect()
+}
+
 /// [`crate::smoker::types::replicas_out_of_service`] for a fault as a fault
 /// list shows it, by its displayed type: `pause`, `kill N` or `kill (all)`.
 fn listed_out_of_service(fault_type: &str) -> u32 {
-    let parsed = if fault_type == FaultType::Pause.to_string() {
-        Some(FaultType::Pause)
-    } else if fault_type == (FaultType::Kill { count: 0 }).to_string() {
-        Some(FaultType::Kill { count: 0 })
-    } else {
-        fault_type
-            .strip_prefix("kill ")
-            .and_then(|count| count.parse().ok())
-            .map(|count| FaultType::Kill { count })
-    };
-    parsed.map_or(0, |fault_type| {
+    crate::smoker::types::parse_listed_signal_fault(fault_type).map_or(0, |fault_type| {
         crate::smoker::types::replicas_out_of_service(&fault_type)
     })
 }
@@ -297,6 +303,7 @@ mod tests {
 
     fn request(fault_type: FaultType) -> FaultRequest {
         FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type,
@@ -480,6 +487,7 @@ mod tests {
     #[test]
     fn network_faults_do_not_count_as_unavailable_replicas() {
         let fault = |kind: &str| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: kind.to_string(),
@@ -494,6 +502,8 @@ mod tests {
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),
@@ -509,6 +519,7 @@ mod tests {
     #[test]
     fn a_recent_kill_counts_as_unavailable_replicas() {
         let fault = |kind: &str| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: kind.to_string(),
@@ -523,6 +534,8 @@ mod tests {
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let one = (FaultType::Kill { count: 1 }).to_string();
         let two = (FaultType::Kill { count: 2 }).to_string();
@@ -552,17 +565,60 @@ mod tests {
             nodes_with_active_faults: 0,
             target_service_replicas: evidence.replicas,
             target_service_faulted_replicas: evidence.faulted_replicas,
+            settling_kills: settling_kills(&request(FaultType::Kill { count: 1 }), &[fault(&one)]),
         };
         let check = crate::smoker::safety::evaluate_safety(
             &request(FaultType::Kill { count: 1 }),
             &context,
         );
         assert!(!check.approved, "{evidence:?}");
+        // #2833: the refusal names the kill it counted and when it settles.
+        let refusal = check.violation.unwrap().to_string();
+        assert!(refusal.contains("fault 1 killed 1 replica"), "{refusal}");
+        assert!(refusal.contains("settles in 10s"), "{refusal}");
+    }
+
+    #[test]
+    fn settling_kills_are_the_target_services_recent_kills() {
+        let fault = |id: u64, kind: &str, service: &str, namespace: &str| FaultSummary {
+            author: None,
+            task_index: None,
+            id,
+            fault_type: kind.to_string(),
+            target_service: service.to_string(),
+            namespace: Some(namespace.to_string()),
+            target_instance: Some("default/web-0".to_string()),
+            target_node: Some("node-2".to_string()),
+            remaining_secs: 4,
+            injected_by: "ops".to_string(),
+            node: Some("node-2".to_string()),
+            routed: Vec::new(),
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injection: None,
+            nodes: Vec::new(),
+        };
+        let faults = [
+            fault(1, "kill 1", "web", "default"),
+            fault(2, "pause", "web", "default"),
+            fault(3, "kill 1", "api", "default"),
+            fault(4, "kill 1", "web", "team-a"),
+            fault(5, "delay 200ms", "web", "default"),
+        ];
+        let kills = settling_kills(&request(FaultType::Kill { count: 1 }), &faults);
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert_eq!(kills[0].fault_id, 1);
+        assert_eq!(kills[0].instance.as_deref(), Some("default/web-0"));
+        assert_eq!(kills[0].node.as_deref(), Some("node-2"));
+        assert_eq!(kills[0].settles_in_secs, 5);
+        assert_eq!(kills[0].ago_secs, 5);
     }
 
     #[test]
     fn replica_evidence_counts_faults_from_every_node() {
         let fault = |service: &str| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: "pause".to_string(),
@@ -577,6 +633,8 @@ mod tests {
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),
@@ -595,6 +653,7 @@ mod tests {
     #[test]
     fn replica_evidence_ignores_pauses_in_another_namespace() {
         let pause = |namespace: &str| FaultSummary {
+            author: None,
             task_index: None,
             id: 1,
             fault_type: "pause".to_string(),
@@ -609,6 +668,8 @@ mod tests {
             injected_by: "ops".to_string(),
             node: None,
             routed: Vec::new(),
+            injection: None,
+            nodes: Vec::new(),
         };
         let evidence = replica_evidence(
             &request(FaultType::Kill { count: 1 }),

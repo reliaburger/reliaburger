@@ -718,12 +718,15 @@ pub(super) async fn metrics_app_handler(
 
 #[derive(Deserialize)]
 pub(super) struct AppChartParams {
-    /// Metric to draw; a histogram's base name for `kind=mean`.
+    /// Metric to draw; a histogram's base name for `kind=mean` and
+    /// `kind=quantile`.
     pub(super) name: String,
     /// How rows become lines.
     pub(super) kind: crate::mayo::series::ChartKind,
     /// The denominator counter of a `kind=percent` chart.
     pub(super) over: Option<String>,
+    /// The quantile of a `kind=quantile` chart, from 0 to 1.
+    pub(super) q: Option<f64>,
     pub(super) start: Option<u64>,
     pub(super) end: Option<u64>,
 }
@@ -737,13 +740,17 @@ pub(super) struct AppChartResponse {
     pub(super) warnings: Vec<crate::mayo::rollup::QueryWarning>,
 }
 
-/// `GET /v1/metrics/app/{app}/{namespace}/chart?name=X&kind=gauge|rate|mean|percent[&over=Y]`
+/// `GET /v1/metrics/app/{app}/{namespace}/chart?name=X&kind=gauge|rate|mean|percent|quantile[&over=Y][&q=Q]`
 /// — one metric as one line per instance, ready to draw.
 ///
 /// `gauge` draws values, `rate` draws a counter's per-second rate, `mean`
-/// draws `rate(X_sum) / rate(X_count)`, a histogram's mean, and `percent`
+/// draws `rate(X_sum) / rate(X_count)`, a histogram's mean, `percent`
 /// draws `100 x rate(X) / rate(Y)`, such as the share of CPU periods
-/// throttled (#2847). A `percent` chart without `over` is a 400.
+/// throttled (#2847), and `quantile` draws a histogram's `q`-quantile per
+/// scrape interval from its `X_bucket` counters, as Prometheus's
+/// `histogram_quantile(Q, rate(X_bucket))` would (#2848). A `percent`
+/// chart without `over`, or a `quantile` chart without a `q` from 0 to 1,
+/// is a 400.
 pub(super) async fn metrics_app_chart_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -770,6 +777,14 @@ pub(super) async fn metrics_app_chart_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "kind=percent needs over=<counter>" })),
+        )
+            .into_response();
+    }
+    let quantile = params.q.filter(|q| (0.0..=1.0).contains(q));
+    if params.kind == ChartKind::Quantile && quantile.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "kind=quantile needs q=<0 to 1>, such as q=0.99" })),
         )
             .into_response();
     }
@@ -805,6 +820,12 @@ pub(super) async fn metrics_app_chart_handler(
                 Err(error) => Err(error),
             }
         }
+        ChartKind::Quantile => fetch(format!("{}_bucket", params.name))
+            .await
+            .map(|result| AppChartResponse {
+                chart: series::quantile_chart(quantile.unwrap_or(0.99), &result.data),
+                warnings: result.warnings,
+            }),
         ChartKind::Percent => {
             let over = params.over.clone().unwrap_or_default();
             match tokio::try_join!(fetch(params.name.clone()), fetch(over)) {

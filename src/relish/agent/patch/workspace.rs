@@ -31,14 +31,18 @@ pub(super) struct State {
     /// The `relish` version the source came from.
     pub version: String,
     /// The commit the source came from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_commit: Option<String>,
     /// The last build of `relish` for this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<BuildRun>,
     /// The last build of what the nodes run.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub linux: Option<BuildRun>,
     /// The last few test runs, oldest first.
     pub tests: Vec<TestRun>,
     /// The throwaway cluster `try` made, until `destroy` removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterRecord>,
 }
 
@@ -117,7 +121,8 @@ pub struct BuildRun {
 /// One test run, as the workspace remembers it.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TestRun {
-    /// The filter it ran with, or `null` for the whole portable suite.
+    /// The filter it ran with; absent for the whole portable suite.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// The snapshot of the source it tested (a git tree id).
     pub tree: String,
@@ -156,6 +161,7 @@ pub struct InitData {
     /// The `relish` version the source came from.
     pub version: String,
     /// The commit the source came from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_commit: Option<String>,
     /// The workspace's own commit of the extracted source: `diff` is
     /// against it.
@@ -283,9 +289,11 @@ pub struct ChangedFile {
     pub path: String,
     /// How it changed.
     pub status: FileStatus,
-    /// Lines added, or `null` for a binary file.
+    /// Lines added; absent for a binary file.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub insertions: Option<u64>,
-    /// Lines removed, or `null` for a binary file.
+    /// Lines removed; absent for a binary file.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deletions: Option<u64>,
 }
 
@@ -297,6 +305,7 @@ pub struct DiffData {
     /// The `relish` version the source came from.
     pub version: String,
     /// The commit the source came from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_commit: Option<String>,
     /// The workspace's commit of the extracted source.
     pub base: String,

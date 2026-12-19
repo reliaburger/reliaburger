@@ -179,7 +179,9 @@ pub struct DiskUsageEvidence {
 /// One instance's CPU throttling over a window of the node's stored
 /// metrics (#2847): the increase of its cgroup `cpu.stat` counters, as the
 /// metrics collector recorded them every tick. Read from history, so a
-/// peak that ended before `relish wtf` ran still shows.
+/// peak that ended before `relish wtf` ran still shows. The same increase
+/// minute by minute lets `relish wtf` judge a recent rate and how long it
+/// has held (#2880).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CpuThrottleEvidence {
@@ -200,6 +202,222 @@ pub struct CpuThrottleEvidence {
     /// The CPU limit in its cgroup's `cpu.max`, in millicores; `None`
     /// when it has none or the instance has gone.
     pub cpu_limit_millicores: Option<u64>,
+    /// The same increases, minute by minute, oldest first (#2880). A
+    /// minute with no samples is left out.
+    pub minutes: Vec<CpuThrottleMinute>,
+}
+
+/// One minute of an instance's CPU throttling counters (#2880): the rise
+/// that the samples taken in that minute add. Minutes start on whole
+/// multiples of 60 s of Unix time, so `relish wtf` can add up an app's
+/// instances on every node minute by minute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuThrottleMinute {
+    /// Unix timestamp, in seconds, the minute starts at.
+    pub minute: u64,
+    /// Increase in `nr_periods` that minute.
+    pub periods: u64,
+    /// Increase in `nr_throttled` that minute.
+    pub throttled_periods: u64,
+    /// Increase in `throttled_usec` that minute, in seconds.
+    pub throttled_seconds: f64,
+}
+
+/// One instance's latency histogram over a window of its stored history,
+/// minute by minute (#2849): how much each bucket grew in the samples
+/// taken that minute. A minute's `+Inf` bucket is its request count, so
+/// `relish wtf` can relate the app's latency to its load after adding up
+/// its instances on every node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyEvidence {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// The histogram read, by its base name
+    /// ([`crate::mayo::series::pick_latency_histogram`]).
+    pub metric: String,
+    /// The buckets' upper bounds as their `le` labels, lowest first, `+Inf`
+    /// last. JSON has no infinity, so the bounds travel as text.
+    pub bounds: Vec<String>,
+    /// Minutes with samples, oldest first.
+    pub minutes: Vec<LatencyMinute>,
+}
+
+/// One minute of an instance's latency histogram (#2849). Minutes start
+/// on whole multiples of 60 s of Unix time, like [`CpuThrottleMinute`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyMinute {
+    /// Unix timestamp, in seconds, the minute starts at.
+    pub minute: u64,
+    /// Each bucket's increase that minute, in the order of
+    /// [`LatencyEvidence::bounds`].
+    pub counts: Vec<f64>,
+}
+
+/// An instance's latency minutes, `bounds` and all, back as
+/// [`crate::mayo::load::LoadMinute`]s. A bound that isn't a number is
+/// skipped with its counts.
+pub fn load_minutes(
+    bounds: &[String],
+    minutes: &[LatencyMinute],
+) -> Vec<crate::mayo::load::LoadMinute> {
+    let bounds: Vec<Option<f64>> = bounds
+        .iter()
+        .map(|le| crate::mayo::series::parse_bound(le))
+        .collect();
+    minutes
+        .iter()
+        .map(|minute| crate::mayo::load::LoadMinute {
+            minute: minute.minute,
+            buckets: bounds
+                .iter()
+                .zip(&minute.counts)
+                .filter_map(|(bound, count)| {
+                    Some(crate::mayo::series::Bucket {
+                        upper_bound: (*bound)?,
+                        count: *count,
+                    })
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// A bucket bound as its `le` label: `+Inf` for infinity.
+fn bound_label(bound: f64) -> String {
+    if bound.is_infinite() {
+        "+Inf".to_string()
+    } else {
+        bound.to_string()
+    }
+}
+
+/// One app's latency histogram on a node, from its stored `_bucket` rows:
+/// the histogram picked for the app and each instance's bucket increases
+/// (#2849).
+#[derive(Debug, Clone)]
+pub(crate) struct AppLatencyHistogram {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// The histogram read, by its base name
+    /// ([`crate::mayo::series::pick_latency_histogram`]).
+    pub metric: String,
+    /// Each instance's bucket increases per scrape interval.
+    pub instances: Vec<crate::mayo::series::InstanceHistogram>,
+}
+
+/// Each app's latency histogram from stored `(timestamp, name, labels
+/// JSON, value)` rows of `_bucket` series (#2849). Rows are grouped by
+/// app, and each app's latency histogram is picked from the ones it has.
+/// Rows without an app, namespace and instance label (the node's own
+/// histograms) are skipped. `/v1/diagnostics` and `relish top` both read
+/// latency this way.
+pub(crate) fn app_latency_histograms(
+    rows: &[(u64, String, String, f64)],
+) -> Vec<AppLatencyHistogram> {
+    use crate::mayo::rollup::MetricsQueryRow;
+    use crate::mayo::series;
+    type AppKey = (String, String);
+    let mut apps: BTreeMap<AppKey, BTreeMap<&str, Vec<MetricsQueryRow>>> = BTreeMap::new();
+    for (timestamp, name, labels, value) in rows {
+        let Some(base) = name.strip_suffix("_bucket") else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(labels) else {
+            continue;
+        };
+        let (Some(app_label), Some(namespace), Some(_)) = (
+            parsed.get("app"),
+            parsed.get("namespace"),
+            parsed.get(series::INSTANCE_LABEL),
+        ) else {
+            continue;
+        };
+        // The collector labels an instance's app `namespace/app`.
+        let app = app_label
+            .strip_prefix(&format!("{namespace}/"))
+            .unwrap_or(app_label);
+        apps.entry((app.to_string(), namespace.clone()))
+            .or_default()
+            .entry(base)
+            .or_default()
+            .push(MetricsQueryRow {
+                timestamp: *timestamp,
+                metric_name: name.clone(),
+                labels: labels.clone(),
+                value: *value,
+            });
+    }
+    apps.into_iter()
+        .filter_map(|((app, namespace), histograms)| {
+            let metric = series::pick_latency_histogram(histograms.keys().copied())?;
+            Some(AppLatencyHistogram {
+                instances: series::bucket_increases(&histograms[metric]),
+                metric: metric.to_string(),
+                app,
+                namespace,
+            })
+        })
+        .collect()
+}
+
+/// Each instance's latency histogram over the window, minute by minute,
+/// from the stored rows of `_bucket` series (#2849): each app's latency
+/// histogram ([`app_latency_histograms`]) with each instance's bucket
+/// increases cut into whole minutes. Pure, so the tests run it over rows.
+pub(crate) fn latency_history(rows: &[(u64, String, String, f64)]) -> Vec<LatencyEvidence> {
+    let mut evidence = Vec::new();
+    for app in app_latency_histograms(rows) {
+        for histogram in app.instances {
+            let minutes = crate::mayo::load::instance_minutes(&histogram);
+            let mut bounds: Vec<f64> = minutes
+                .iter()
+                .flat_map(|minute| minute.buckets.iter().map(|bucket| bucket.upper_bound))
+                .collect();
+            bounds.sort_by(f64::total_cmp);
+            bounds.dedup();
+            let minutes = minutes
+                .iter()
+                .map(|minute| LatencyMinute {
+                    minute: minute.minute,
+                    counts: bounds
+                        .iter()
+                        .map(|bound| {
+                            minute
+                                .buckets
+                                .iter()
+                                .find(|bucket| bucket.upper_bound == *bound)
+                                .map_or(0.0, |bucket| bucket.count)
+                        })
+                        .collect(),
+                })
+                .collect();
+            evidence.push(LatencyEvidence {
+                app: app.app.clone(),
+                namespace: app.namespace.clone(),
+                instance: histogram.instance,
+                metric: app.metric.clone(),
+                bounds: bounds.into_iter().map(bound_label).collect(),
+                minutes,
+            });
+        }
+    }
+    evidence
+}
+
+/// The `latency` a node that doesn't report it is read as.
+fn latency_not_reported() -> DiagnosticSource<Vec<LatencyEvidence>> {
+    DiagnosticSource::Unsupported {
+        reason: "this node doesn't report latency".to_string(),
+    }
 }
 
 /// Certificate metadata safe to return from an authenticated read endpoint.
@@ -237,6 +455,10 @@ pub struct LocalDiagnosticSnapshot {
     pub disks: DiagnosticSource<Vec<DiskUsageEvidence>>,
     /// Each instance's CPU throttling over the window, from stored metrics.
     pub cpu_throttling: DiagnosticSource<Vec<CpuThrottleEvidence>>,
+    /// Each instance's latency histogram over the window, minute by
+    /// minute, from stored metrics (#2849).
+    #[serde(default = "latency_not_reported")]
+    pub latency: DiagnosticSource<Vec<LatencyEvidence>>,
     /// Public certificate lifecycle metadata.
     pub certificates: DiagnosticSource<Vec<PublicCertificateMetadata>>,
     /// This node's council backup loop (#2016); unsupported on a standalone
@@ -260,7 +482,8 @@ pub struct DesiredAppEvidence {
     pub app: String,
     /// Application namespace.
     pub namespace: String,
-    /// Desired replicas after resolving fixed versus daemon mode.
+    /// Desired replicas after resolving fixed versus daemon mode, or the
+    /// autoscaler's count once it has scaled the app (#2895).
     pub desired_replicas: u32,
     /// Placements currently recorded by the scheduler.
     pub scheduled_replicas: u32,
@@ -308,6 +531,46 @@ pub struct DesiredAppEvidence {
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The app's CPU autoscaler, when the leader runs one for it (#2880).
+    /// `None` without an `[autoscale]` on `cpu`, and on a standalone node,
+    /// which runs no autoscaler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_autoscale: Option<CpuAutoscaleEvidence>,
+}
+
+/// An app's CPU autoscaler (#2880): how many replicas it wants now and the
+/// most it may add. Below `max`, the autoscaler answers CPU pressure by
+/// adding replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuAutoscaleEvidence {
+    /// Replicas it wants now: its override, or the spec's count before it
+    /// has scaled.
+    pub replicas: u32,
+    /// `[autoscale] max`.
+    pub max: u32,
+}
+
+impl CpuAutoscaleEvidence {
+    /// The CPU autoscaler of `spec`, when it has one, given the override
+    /// the autoscaler last wrote for it.
+    pub fn for_spec(
+        spec: &crate::config::app::AppSpec,
+        override_replicas: Option<u32>,
+    ) -> Option<Self> {
+        let autoscale = spec.autoscale.as_ref()?;
+        let metric = crate::meat::autoscaler::AutoscaleMetric::parse(&autoscale.metric).ok()?;
+        if metric != crate::meat::autoscaler::AutoscaleMetric::Cpu {
+            return None;
+        }
+        let Replicas::Fixed(spec_replicas) = spec.replicas else {
+            return None;
+        };
+        Some(Self {
+            replicas: override_replicas.unwrap_or(spec_replicas),
+            max: autoscale.max,
+        })
+    }
 }
 
 /// Whether one app's current spec has finished rolling out, as the leader
@@ -328,12 +591,13 @@ pub struct RolloutEvidence {
 }
 
 /// How far back `/v1/diagnostics` reads each instance's stored CPU
-/// throttling by default: ten minutes, long enough to hold a traffic peak
-/// `relish wtf` runs after, short enough that it's still about now.
-pub const CPU_THROTTLE_WINDOW_SECONDS: u64 = 600;
+/// throttling by default: twenty minutes (#2880). `relish wtf` judges a
+/// five-minute rate and needs it to have held for fifteen, so the oldest
+/// rate it reads starts twenty minutes ago.
+pub const CPU_THROTTLE_WINDOW_SECONDS: u64 = 1200;
 
 /// Current diagnostics wire schema.
-pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
+pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 4;
 
 /// Resolve a fixed or daemon-set replica declaration for current membership.
 pub fn desired_replica_count(replicas: Replicas, live_nodes: usize) -> u32 {
@@ -494,29 +758,31 @@ fn parse_cpu_max(contents: &str) -> Option<u64> {
     Some(quota * 1000 / period)
 }
 
-/// One series' rise over the window, adding up the rises between
-/// consecutive samples so a counter that reset (its instance restarted
-/// under the same labels) doesn't count backwards.
-fn increase(points: &mut [(u64, f64)]) -> f64 {
+/// One series' rises between consecutive samples, each at the later
+/// sample's timestamp. A counter that reset (its instance restarted under
+/// the same labels) counts from zero, so it doesn't count backwards.
+fn rises(points: &mut [(u64, f64)]) -> Vec<(u64, f64)> {
     points.sort_by_key(|(timestamp, _)| *timestamp);
     points
         .windows(2)
         .map(|pair| {
             let (before, after) = (pair[0].1, pair[1].1);
-            if after >= before {
+            let rise = if after >= before {
                 after - before
             } else {
                 after
-            }
+            };
+            (pair[1].0, rise)
         })
-        .sum()
+        .collect()
 }
 
 /// Each instance's CPU throttling over `window_seconds`, from the stored
 /// `(timestamp, name, labels JSON, value)` rows of the three throttling
 /// counters (#2847). Every series (one per label set: a restart gets a new
-/// PID label) adds its rise; `limits` adds each instance's CPU limit.
-/// Pure, so the tests run it over rows.
+/// PID label) adds its rise, in total and to the minute each sample was
+/// taken in (#2880); `limits` adds each instance's CPU limit. Pure, so the
+/// tests run it over rows.
 pub(crate) fn cpu_throttle_history(
     rows: &[(u64, String, String, f64)],
     window_seconds: u64,
@@ -534,6 +800,7 @@ pub(crate) fn cpu_throttle_history(
             .push((*timestamp, *value));
     }
     let mut instances: BTreeMap<String, CpuThrottleEvidence> = BTreeMap::new();
+    let mut minutes: BTreeMap<String, BTreeMap<u64, CpuThrottleMinute>> = BTreeMap::new();
     for ((name, labels), mut points) in series {
         let Ok(labels) = serde_json::from_str::<BTreeMap<String, String>>(labels) else {
             continue;
@@ -549,7 +816,26 @@ pub(crate) fn cpu_throttle_history(
         let app = app_label
             .strip_prefix(&format!("{namespace}/"))
             .unwrap_or(app_label);
-        let rise = increase(&mut points);
+        let rises = rises(&mut points);
+        let instance_minutes = minutes.entry(instance.clone()).or_default();
+        for (timestamp, rise) in &rises {
+            let minute = timestamp - timestamp % 60;
+            let bucket = instance_minutes
+                .entry(minute)
+                .or_insert_with(|| CpuThrottleMinute {
+                    minute,
+                    periods: 0,
+                    throttled_periods: 0,
+                    throttled_seconds: 0.0,
+                });
+            match name {
+                CPU_PERIODS_METRIC => bucket.periods += *rise as u64,
+                CPU_THROTTLED_PERIODS_METRIC => bucket.throttled_periods += *rise as u64,
+                CPU_THROTTLED_SECONDS_METRIC => bucket.throttled_seconds += rise,
+                _ => {}
+            }
+        }
+        let rise: f64 = rises.iter().map(|(_, rise)| rise).sum();
         let evidence = instances
             .entry(instance.clone())
             .or_insert_with(|| CpuThrottleEvidence {
@@ -561,12 +847,18 @@ pub(crate) fn cpu_throttle_history(
                 throttled_seconds: 0.0,
                 window_seconds,
                 cpu_limit_millicores: limits.get(instance).copied(),
+                minutes: Vec::new(),
             });
         match name {
             CPU_PERIODS_METRIC => evidence.periods += rise as u64,
             CPU_THROTTLED_PERIODS_METRIC => evidence.throttled_periods += rise as u64,
             CPU_THROTTLED_SECONDS_METRIC => evidence.throttled_seconds += rise,
             _ => {}
+        }
+    }
+    for (instance, evidence) in &mut instances {
+        if let Some(instance_minutes) = minutes.remove(instance) {
+            evidence.minutes = instance_minutes.into_values().collect();
         }
     }
     instances.into_values().collect()
@@ -702,6 +994,10 @@ mod tests {
                 observed_at: 10,
                 value: Vec::new(),
             },
+            latency: DiagnosticSource::Available {
+                observed_at: 10,
+                value: Vec::new(),
+            },
             certificates: DiagnosticSource::Degraded {
                 observed_at: 10,
                 value: vec![PublicCertificateMetadata {
@@ -781,6 +1077,70 @@ mod tests {
         (timestamp, name.to_string(), labels.to_string(), value)
     }
 
+    fn bucket_row(
+        timestamp: u64,
+        name: &str,
+        instance: &str,
+        le: &str,
+        value: f64,
+    ) -> (u64, String, String, f64) {
+        let labels = serde_json::json!({
+            "app": "shop/web", "namespace": "shop", "instance": instance, "le": le,
+        });
+        (timestamp, name.to_string(), labels.to_string(), value)
+    }
+
+    /// #2849: each instance's latency buckets minute by minute, from the
+    /// app's latency histogram, not its other histograms.
+    #[test]
+    fn latency_history_is_each_instances_bucket_rise_per_minute() {
+        let latency = "http_request_duration_seconds_bucket";
+        let mut rows = Vec::new();
+        for (at, fast, all) in [(50, 0.0, 0.0), (70, 30.0, 40.0), (130, 50.0, 70.0)] {
+            rows.push(bucket_row(at, latency, "web-0", "0.1", fast));
+            rows.push(bucket_row(at, latency, "web-0", "+Inf", all));
+            // A histogram that isn't latency is left out.
+            rows.push(bucket_row(at, "payload_bytes_bucket", "web-0", "+Inf", all));
+        }
+        // The node's own histograms carry no app.
+        rows.push((
+            70,
+            "job_task_duration_ms_bucket".to_string(),
+            r#"{"le":"+Inf"}"#.to_string(),
+            9.0,
+        ));
+        let history = latency_history(&rows);
+        assert_eq!(history.len(), 1, "{history:?}");
+        let web = &history[0];
+        assert_eq!(
+            (
+                web.app.as_str(),
+                web.namespace.as_str(),
+                web.instance.as_str()
+            ),
+            ("web", "shop", "web-0")
+        );
+        assert_eq!(web.metric, "http_request_duration_seconds");
+        assert_eq!(web.bounds, vec!["0.1", "+Inf"]);
+        assert_eq!(
+            web.minutes,
+            vec![
+                LatencyMinute {
+                    minute: 60,
+                    counts: vec![30.0, 40.0]
+                },
+                LatencyMinute {
+                    minute: 120,
+                    counts: vec![20.0, 30.0]
+                },
+            ]
+        );
+        // And back as load minutes: 40 requests in minute 60.
+        let minutes = load_minutes(&web.bounds, &web.minutes);
+        assert_eq!(minutes[0].requests(), 40.0);
+        assert_eq!(minutes[0].buckets[1].upper_bound, f64::INFINITY);
+    }
+
     /// #2847: the window's rise of each counter, per instance, from stored
     /// rows: 38 of 100 periods throttled is there after the load stopped.
     #[test]
@@ -821,8 +1181,60 @@ mod tests {
                 throttled_seconds: 2.5,
                 window_seconds: 600,
                 cpu_limit_millicores: Some(250),
+                minutes: vec![
+                    CpuThrottleMinute {
+                        minute: 60,
+                        periods: 60,
+                        throttled_periods: 0,
+                        throttled_seconds: 0.0,
+                    },
+                    CpuThrottleMinute {
+                        minute: 120,
+                        periods: 40,
+                        throttled_periods: 38,
+                        throttled_seconds: 2.5,
+                    },
+                ],
             }]
         );
+    }
+
+    /// #2880: each rise lands in the minute its later sample was taken in,
+    /// so `relish wtf` can tell a burn that ended from one still going.
+    #[test]
+    fn throttling_history_splits_each_rise_into_its_minute() {
+        let rows = vec![
+            row(50, "process_cpu_periods_total", "web-0", 7, 0.0),
+            row(60, "process_cpu_periods_total", "web-0", 7, 100.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 600.0),
+            row(130, "process_cpu_periods_total", "web-0", 7, 610.0),
+            row(50, "process_cpu_throttled_periods_total", "web-0", 7, 0.0),
+            row(60, "process_cpu_throttled_periods_total", "web-0", 7, 100.0),
+            row(
+                110,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                600.0,
+            ),
+            row(
+                130,
+                "process_cpu_throttled_periods_total",
+                "web-0",
+                7,
+                600.0,
+            ),
+        ];
+
+        let history = cpu_throttle_history(&rows, 1200, &BTreeMap::new());
+
+        let minutes: Vec<_> = history[0]
+            .minutes
+            .iter()
+            .map(|minute| (minute.minute, minute.periods, minute.throttled_periods))
+            .collect();
+        assert_eq!(minutes, [(60, 600, 600), (120, 10, 0)]);
+        assert_eq!(history[0].periods, 610);
     }
 
     /// A restarted instance's counters start again from zero under a new

@@ -147,10 +147,7 @@ pub(super) fn statuses_to_dashboard_apps(
 ) -> Vec<DashboardApp> {
     let mut running: std::collections::BTreeMap<(&str, &str), usize> =
         std::collections::BTreeMap::new();
-    for instance in statuses
-        .iter()
-        .filter(|instance| instance.state == "running")
-    {
+    for instance in statuses.iter().filter(|instance| instance.is_ready()) {
         *running
             .entry((instance.namespace.as_str(), instance.app_name.as_str()))
             .or_default() += 1;

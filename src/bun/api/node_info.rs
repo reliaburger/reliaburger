@@ -240,7 +240,7 @@ pub(super) struct DiagnosticsQuery {
 /// CPU throttling is read from the metrics this node stored over the last
 /// `window_seconds` (#2847), not sampled live, so a peak that has ended
 /// still shows and the request doesn't wait. The window is 60 s to an
-/// hour; ten minutes is the default.
+/// hour; twenty minutes is the default, what `relish wtf` reads (#2880).
 pub(super) async fn diagnostics_handler(
     live_identity: Option<axum::Extension<crate::sesame::credentials::LiveNodeIdentity>>,
     renewal: Option<axum::Extension<crate::sesame::renewal_worker::RenewalMonitor>>,
@@ -265,6 +265,7 @@ pub(super) async fn diagnostics_handler(
     });
 
     let cpu_throttling = local_cpu_throttling(&state, window_seconds, first_observed_at).await;
+    let latency = local_latency(&state, window_seconds, first_observed_at).await;
 
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -345,6 +346,7 @@ pub(super) async fn diagnostics_handler(
         observed_at,
         disks,
         cpu_throttling,
+        latency,
         certificates,
         backup,
         export_holds: state.static_capabilities.diagnostics.export_holds.current(),
@@ -407,6 +409,68 @@ async fn local_cpu_throttling(
     }
 }
 
+/// This node's instances' latency histograms over the last
+/// `window_seconds`, minute by minute, from its metrics store (#2849).
+/// Only `_bucket` series whose name reads as latency are read, so the
+/// query stays small however many histograms the apps export.
+async fn local_latency(
+    state: &ApiState,
+    window_seconds: u64,
+    now: u64,
+) -> crate::bun::diagnostics::DiagnosticSource<Vec<crate::bun::diagnostics::LatencyEvidence>> {
+    use crate::bun::diagnostics::{DiagnosticSource, latency_history};
+    let Some(mayo) = &state.mayo else {
+        return DiagnosticSource::Unavailable {
+            reason: "this node keeps no metrics store".to_string(),
+        };
+    };
+    let since = now.saturating_sub(window_seconds);
+    // Copy a snapshot under the read guard, in one statement, and query it
+    // after (#2530).
+    let snapshot = mayo.read().await.snapshot_since(since).await;
+    let rows = match snapshot {
+        Ok(snapshot) => stored_latency_rows(&snapshot, since).await,
+        Err(error) => Err(format!("could not read the metrics store: {error}")),
+    };
+    match rows {
+        Ok(rows) => DiagnosticSource::Available {
+            observed_at: now,
+            value: latency_history(&rows),
+        },
+        Err(reason) => DiagnosticSource::Unavailable { reason },
+    }
+}
+
+/// The rows since `since` in `snapshot` of every `_bucket` series whose
+/// name reads as latency, for `/v1/diagnostics` and `relish top` (#2849).
+/// Only those are read, so the query stays small however many histograms
+/// the apps export. The error says what couldn't be read.
+pub(super) async fn stored_latency_rows(
+    snapshot: &crate::mayo::store::MetricsSnapshot,
+    since: u64,
+) -> Result<Vec<(u64, String, String, f64)>, String> {
+    let names = snapshot
+        .metric_names_since(since)
+        .await
+        .map_err(|error| format!("could not read the stored latency histograms: {error}"))?;
+    let buckets: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            name.strip_suffix("_bucket").is_some_and(|base| {
+                crate::mayo::series::pick_latency_histogram(std::iter::once(base)).is_some()
+            })
+        })
+        .collect();
+    if buckets.is_empty() {
+        return Ok(Vec::new());
+    }
+    snapshot
+        .query_names_since(&buckets, since)
+        .await
+        .map_err(|error| format!("could not read the stored latency histograms: {error}"))
+}
+
 /// `GET /v1/diagnostics/apps` — desired replicas and scheduler coverage.
 pub(super) async fn desired_apps_handler(
     State(state): State<ApiState>,
@@ -429,8 +493,9 @@ pub(super) async fn desired_apps_handler(
     }
 }
 
-/// Desired replicas, placements, any quota block and any volume home it
-/// waits for, for every app the council knows, sorted by namespace and name.
+/// Desired replicas (the autoscaler's count for an app it has scaled),
+/// placements, any quota block and any volume home it waits for, for every
+/// app the council knows, sorted by namespace and name.
 ///
 /// `live` names the cluster's live members; `None` when this node can't
 /// tell, and then no app is reported as waiting for its volume home.
@@ -442,14 +507,26 @@ pub(super) fn council_app_evidence(
     let mut apps = desired
         .apps
         .iter()
-        .map(
-            |(app_id, spec)| crate::bun::diagnostics::DesiredAppEvidence {
+        .map(|(app_id, spec)| {
+            // The autoscaler's override is the count the scheduler targets
+            // (`effective_replicas`), so it's the one to judge against
+            // (#2895). The council drops it when the spec re-declares the
+            // count or loses `[autoscale]`. A stopped app runs nothing for the
+            // autoscaler to judge, so it shows its file's count (maintainer
+            // decision, 10 December 2026).
+            let override_replicas = desired
+                .autoscale_overrides
+                .iter()
+                .find(|(app, _)| *app == app_id.to_string())
+                .map(|(_, replicas)| *replicas);
+            crate::bun::diagnostics::DesiredAppEvidence {
                 app: app_id.name.clone(),
                 namespace: app_id.namespace.clone(),
-                desired_replicas: crate::bun::diagnostics::desired_replica_count(
-                    spec.replicas,
-                    live_nodes,
-                ),
+                desired_replicas: override_replicas
+                    .filter(|_| !desired.stopped_apps.contains(app_id))
+                    .unwrap_or_else(|| {
+                        crate::bun::diagnostics::desired_replica_count(spec.replicas, live_nodes)
+                    }),
                 scheduled_replicas: desired.scheduling.get(app_id).map_or(0, |placements| {
                     placements.len().try_into().unwrap_or(u32::MAX)
                 }),
@@ -482,8 +559,12 @@ pub(super) fn council_app_evidence(
                         .cloned()
                 }),
                 owner: spec.owner.clone(),
-            },
-        )
+                cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
+                    spec,
+                    override_replicas,
+                ),
+            }
+        })
         .collect::<Vec<_>>();
     apps.sort_by(|left, right| (&left.namespace, &left.app).cmp(&(&right.namespace, &right.app)));
     apps
@@ -1064,6 +1145,12 @@ pub(super) async fn version_handler(State(state): State<ApiState>) -> impl IntoR
     // Which node answered, so `relish` can say which node it acted on when
     // it acts on the one it's connected to (#2682).
     version["node"] = serde_json::json!(super::local_node_name(&state));
+    // The runc the node runs containers with, as `runc --version` said at
+    // start-up, so `relish wtf` can name one that misses a fast exec's exit
+    // (runc#5208, #2897). Absent on a node without runc.
+    if let Some(runc) = runc_version(&state.static_capabilities) {
+        version["runc_version"] = serde_json::json!(runc);
+    }
     // The appliance OS (W6): what's running and the update in progress, so
     // the OS rollout can tell a node that updated from one that fell back.
     if let Some(slot) = crate::os::slot::installed() {
@@ -1072,6 +1159,14 @@ pub(super) async fn version_handler(State(state): State<ApiState>) -> impl IntoR
         version["os_trial"] = serde_json::json!(slot.on_trial().await);
     }
     Json(version)
+}
+
+/// The first line of `runc --version` when the node runs runc containers.
+fn runc_version(statics: &crate::bun::capabilities::StaticCapabilities) -> Option<&str> {
+    match statics.container_runtime.as_str() {
+        "runc" | "runc+process" => statics.runtime_version.as_deref(),
+        _ => None,
+    }
 }
 
 async fn version_body(state: &ApiState) -> serde_json::Value {
@@ -1089,10 +1184,11 @@ async fn version_body(state: &ApiState) -> serde_json::Value {
             // Which release artefact fits this node: `relish upgrade`
             // picks each node's build by it, not by the CLI host's.
             "platform": crate::upgrade::metadata::platform_key(),
-            "upgrade_in_flight": manager.upgrade_in_flight(),
+            // Both read the data directory, on the blocking pool (#2915).
+            "upgrade_in_flight": manager.upgrade_in_flight_off_runtime().await.unwrap_or(false),
             // Ids this node attempted and reverted — the orchestrator
             // reads these to detect node-side reverts.
-            "failed_upgrade_ids": manager.reverted_upgrade_ids(),
+            "failed_upgrade_ids": manager.reverted_upgrade_ids().await.unwrap_or_default(),
             // The leader refuses a cluster upgrade up front when a node
             // reports false, rather than recording a run the node will
             // refuse and leaving it paused.

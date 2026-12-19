@@ -37,7 +37,7 @@ pub(super) async fn cluster_export_handler(
         }
     };
     if let Some(key) = &request.seal_to
-        && key.parse::<age::x25519::Recipient>().is_err()
+        && crate::sesame::age_classic::parse_recipient(key).is_err()
     {
         return bad_request(format!(
             "--seal-to takes an age public key (age1…), not {key:?}"

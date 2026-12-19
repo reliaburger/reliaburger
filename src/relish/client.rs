@@ -21,6 +21,9 @@ pub struct TokenSummary {
     pub name: String,
     /// Role the token grants.
     pub role: String,
+    /// A person's token or an agent's.
+    #[serde(default)]
+    pub kind: crate::sesame::types::TokenKind,
     /// The apps and namespaces the token is confined to.
     #[serde(default)]
     pub scope: TokenScopeSummary,
@@ -32,6 +35,10 @@ pub struct TokenSummary {
     /// `None` when no node has seen it used since that node started.
     #[serde(default)]
     pub last_used: Option<u64>,
+    /// An agent token's grant to inject and clear workload faults (#2845),
+    /// naming the person who made it; `None` for every other token.
+    #[serde(default)]
+    pub fault_grant: Option<crate::sesame::types::FaultGrant>,
 }
 
 /// A token's confinement; `None` for either list means no restriction.
@@ -87,6 +94,9 @@ pub struct TokenRequest {
     pub inherit_permissions: bool,
     /// An agent token (#1682): read-only unless `deployer`, never `admin`.
     pub agent: bool,
+    /// An agent token's fault grant (#2845): it may inject and clear
+    /// workload faults in its namespaces.
+    pub faults: bool,
 }
 
 /// A secret the cluster just issued, shown once.
@@ -121,6 +131,10 @@ pub struct AgentVersion {
     /// The node's OS update in progress, or how the last one ended.
     #[serde(default)]
     pub os_update: crate::os::rollout::OsUpdateState,
+    /// The first line of the node's `runc --version` (`runc version 1.3.4`);
+    /// absent on a node without runc (#2897).
+    #[serde(default)]
+    pub runc_version: Option<String>,
     /// `{os}-{arch}` the agent runs on: which release artefact fits it.
     #[serde(default)]
     pub platform: Option<String>,
@@ -2399,7 +2413,7 @@ impl BunClient {
                 .map_err(|_| RelishError::WebSocket("bad token".to_string()))?;
             request.headers_mut().insert("Authorization", value);
         }
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider::ring().install_default();
         let connector = self
             .websocket_tls
             .clone()
@@ -2991,6 +3005,23 @@ impl BunClient {
         self.get_typed_json("/v1/cluster/summary").await
     }
 
+    /// [`Self::cluster_summary`] with the apps confined to `namespace`
+    /// (`relish status -n`, #2878).
+    pub async fn cluster_summary_in(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<crate::bun::summary::ClusterSummary, RelishError> {
+        match namespace {
+            None => self.cluster_summary().await,
+            Some(namespace) => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                query.append_pair("namespace", namespace);
+                self.get_typed_json(&format!("/v1/cluster/summary?{}", query.finish()))
+                    .await
+            }
+        }
+    }
+
     /// This node's own share of the summary: its version, usage and disks
     /// (`GET /v1/cluster/summary/node`). Pair it with [`Self::via_node`] to
     /// ask one node.
@@ -3148,27 +3179,16 @@ impl BunClient {
         Ok(json["message"].as_str().unwrap_or("ok").to_string())
     }
 
-    /// Clear all active faults.
-    pub async fn clear_all_faults(&self) -> Result<String, RelishError> {
-        let url = format!("{}/v1/fault", self.base_url);
-        let response = self
-            .http()?
-            .delete(&url)
-            .send()
-            .await
-            .map_err(classify_error)?;
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(RelishError::ApiError { status, body });
-        }
-
-        let json: serde_json::Value = response.json().await.map_err(|e| RelishError::ApiError {
-            status: 0,
-            body: format!("failed to parse response: {e}"),
-        })?;
-        Ok(json["message"].as_str().unwrap_or("ok").to_string())
+    /// Clear every active fault the token may clear: every workload fault
+    /// for an unscoped token, only those in its scope for a scoped one
+    /// (#2844). `namespace` confines the clear to one namespace, `node` to
+    /// one node (#2877).
+    pub async fn clear_all_faults(
+        &self,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<String, RelishError> {
+        self.clear_faults_where(None, namespace, node).await
     }
 
     /// Clear every active fault targeting `service`.
@@ -3177,15 +3197,32 @@ impl BunClient {
         service: &str,
         namespace: Option<&str>,
     ) -> Result<String, RelishError> {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("service", service);
-        if let Some(namespace) = namespace {
-            query.append_pair("namespace", namespace);
-        }
-        let url = format!("{}/v1/fault?{}", self.base_url, query.finish());
+        self.clear_faults_where(Some(service), namespace, None)
+            .await
+    }
+
+    /// `DELETE /v1/fault` with whichever of `service`, `namespace` and
+    /// `node` are given, answering the cluster's description of what it
+    /// cleared.
+    pub async fn clear_faults_where(
+        &self,
+        service: Option<&str>,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<String, RelishError> {
+        let query: Vec<(&str, &str)> = [
+            ("service", service),
+            ("namespace", namespace),
+            ("node", node),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect();
+        let url = format!("{}/v1/fault", self.base_url);
         let response = self
             .http()?
             .delete(&url)
+            .query(&query)
             .send()
             .await
             .map_err(classify_error)?;
@@ -3471,7 +3508,7 @@ impl BunClient {
                 "name": request.name, "role": request.role, "apps": request.apps,
                 "namespaces": request.namespaces, "ttl_days": ttl_days,
                 "ttl_seconds": ttl_seconds, "agent": request.agent,
-                "no_expiry": no_expiry, "inherit_permissions": request.inherit_permissions,
+                "faults": request.faults, "no_expiry": no_expiry, "inherit_permissions": request.inherit_permissions,
             }),
         )
         .await
@@ -4401,6 +4438,40 @@ impl BunClient {
     }
 
     /// Delete a policy (admin only).
+    /// The cluster's failover addresses (`GET /v1/addresses`, #2109).
+    pub async fn addresses(&self) -> Result<crate::address::status::AddressListing, RelishError> {
+        self.get_typed_json("/v1/addresses").await
+    }
+
+    /// Ask an address's holder to hand it over (`POST /v1/addresses/move`).
+    pub async fn address_move(&self, name: &str, to: Option<&str>) -> Result<(), RelishError> {
+        let name = name
+            .parse::<crate::address::AddressName>()
+            .map_err(|error| RelishError::ApiError {
+                status: 0,
+                body: error.to_string(),
+            })?;
+        let body = serde_json::to_string(&crate::address::types::MoveCommand {
+            name,
+            to: to.map(str::to_string),
+        })
+        .map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        self.post_json("/v1/addresses/move", body).await.map(|_| ())
+    }
+
+    /// Remove an address (`POST /v1/addresses/{name}/delete`).
+    pub async fn address_remove(&self, name: &str) -> Result<(), RelishError> {
+        self.post_json(
+            &format!("/v1/addresses/{}/delete", path_segment(name)?),
+            String::new(),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn delete_policy(&self, name: &str) -> Result<(), RelishError> {
         self.post_json(
             &format!("/v1/policies/{}/delete", path_segment(name)?),
@@ -4412,6 +4483,35 @@ impl BunClient {
 
     pub async fn gitops_status(&self) -> Result<crate::lettuce::types::GitOpsStatus, RelishError> {
         self.get_typed_json("/v1/gitops").await
+    }
+
+    /// The cluster's ACME settings, account and hosts (#1667).
+    pub async fn acme_status(
+        &self,
+    ) -> Result<crate::wrapper::acme::status::AcmeStatus, RelishError> {
+        self.get_typed_json("/v1/acme").await
+    }
+
+    /// Replace the cluster's ACME settings (admin only). Returns the
+    /// server's warning, when the change reissues every certificate.
+    pub async fn acme_settings_set(
+        &self,
+        settings: crate::wrapper::acme::AcmeSettings,
+    ) -> Result<Option<String>, RelishError> {
+        let body =
+            serde_json::to_string(&crate::wrapper::acme::status::AcmeSettingsRequest { settings })
+                .map_err(|error| RelishError::ApiError {
+                    status: 0,
+                    body: error.to_string(),
+                })?;
+        self.post_json("/v1/acme/settings", body)
+            .await
+            .map(|answer| {
+                answer
+                    .get("warning")
+                    .and_then(|warning| warning.as_str())
+                    .map(str::to_string)
+            })
     }
 
     /// Replace the cluster's GitOps configuration, or turn GitOps off with
@@ -4762,6 +4862,7 @@ mod tests {
             lifetime: TokenLifetime::Default,
             inherit_permissions: false,
             agent: false,
+            faults: false,
         };
         let refused = client.token_create(&request).await.unwrap_err();
         // A body that isn't JSON comes through as it was.
@@ -4800,6 +4901,7 @@ mod tests {
             crate::grill::ExecOutput {
                 output: "boom\n".into(),
                 exit_code: 3,
+                start_failure: None,
             }
         );
     }
@@ -5902,17 +6004,16 @@ mod tests {
                 }
             }),
         );
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            chain.into_iter().map(CertificateDer::from).collect(),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-        )
-        .unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls_provider::ring()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    chain.into_iter().map(CertificateDer::from).collect(),
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+                )
+                .unwrap();
         let addr = spawn_tls_router(Arc::new(config), router, shutdown).await;
         (addr, captured)
     }
@@ -6217,7 +6318,7 @@ mod tests {
         assert!(error.to_string().contains("--ca-cert"), "{error}");
     }
 
-    /// An agent reading the `relish.agent/v1` envelope sees `dns`, not
+    /// An agent reading the `relish.agent/v2` envelope sees `dns`, not
     /// `unreachable`, when the endpoint's name doesn't resolve, and the
     /// endpoint relish dialled.
     #[tokio::test]
