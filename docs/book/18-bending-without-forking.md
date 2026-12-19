@@ -3247,7 +3247,10 @@ owe an explanation for every sidecar the line counts, so a pure function,
 `sidecar_trouble`, sorts each one: a crash loop, merely down (`not-ready`,
 or restarting short of the threshold, the new `sidecar-down` warning), or
 fine. Its match names every `SidecarState`, so a state added later won't
-compile until someone decides whether `wtf` names it. `wtf`'s replica check already warned about a
+compile until someone decides whether `wtf` names it. Expect the verdict to
+be noisier for it: one sidecar crash, waiting out even its first backoff,
+reads `DEGRADED` until the sidecar is back. That's the point of the
+decision; `sidecar-crash-loop` remains the signal that it keeps happening. `wtf`'s replica check already warned about a
 refused sidecar; it now also warns `sidecar-crash-loop` about one in backoff
 or restarting after `SIDECAR_CRASH_LOOP_RESTARTS` (three) restarts, naming
 it, its node and its count. The constant sits in `findings.rs` with the
@@ -3321,6 +3324,32 @@ are there because the future that holds this reference runs on tokio's
 worker threads: a reference to something `Sync` can be sent between
 threads, and the compiler checks that each closure's captures are.
 
+The first version asked the question only between probes. The fourth
+review found the waits it missed: an `initial_delay` of up to a day, an exec
+probe queueing for a slot, the pause before the next exec probe. Meanwhile
+a stop or a drain of that instance cancelled its restart and waited for the
+step to settle, failing with `StopUnconfirmed` every turn until the wait
+next looked. A closure can't wake anyone, so `unless_cancelled` races each
+of those futures against a loop that asks it every 50 ms:
+
+```rust
+tokio::select! {
+    done = work => Some(done),
+    () = cancelled => None,
+}
+```
+
+`select!` polls both and drops the loser. Dropping a sleep cancels it, and
+dropping an exec probe closes its socket, which tells the runtime's owner
+to kill the command. A `CancellationToken` would wake the wait at once, but
+the deploy worker's cancellation isn't one, and 50 ms is far inside any
+confirmation timeout. The same review caught a second cost: on a deploy,
+each checked sidecar waited its own `startup_timeout`, 300 s by default,
+before the deploy's `health_timeout` even began, so a 30 s timeout meant
+for a fast rollback could hold an instance for minutes. The deploy worker
+now passes its health wait as a deadline, `cap`, which every sidecar of the
+instance shares.
+
 A sidecar that never passes fails the launch exactly as one that can't
 start does, and that path already kills the sidecars it started. One path
 didn't: a sidecar restarting alone whose launch failed was marked exited,
@@ -3341,7 +3370,13 @@ What a sidecar doesn't have is traffic, so "not ready" only shows, as
 
 A restart is the crash path's. Once the sidecar has been not ready for
 `restart_after`, the loop records a `restart.sidecar_unhealthy` decision
-and kills it in a follow-up task, confirming its exit. When the kill comes
+and stops it in a follow-up task, confirming its exit. The first version
+sent SIGKILL straight away, as `kill_unless_forgotten` does; the fourth
+review pointed out that a log shipper then loses its final flush. Now
+`health_restart_stop` builds the stop from the sidecar's own: its signal
+(which travels in its runtime spec), its grace capped at
+`HEALTH_RESTART_MAX_GRACE` (30 s), and no `pre_stop`, because a sidecar
+failing its check may hang in that command for its whole bound. When the kill comes
 back confirmed, `mark_exited` makes it due after its backoff, exactly as if
 a sweep had seen it crash, and the restart alone, its backoff and its count
 all follow. Reusing that path is also why the kill must be confirmed first:

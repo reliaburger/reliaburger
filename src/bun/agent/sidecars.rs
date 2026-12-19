@@ -176,8 +176,9 @@ pub(super) struct SidecarLaunchFailure {
 ///
 /// A sidecar with a health check holds what comes after it until it has
 /// passed ([`wait_sidecar_ready`]); one that doesn't pass in its
-/// `startup_timeout`, or whose wait `is_cancelled` ends, fails the launch,
-/// still running: the caller kills what it started, as after any failure.
+/// `startup_timeout` or by `cap` (a deploy's deadline, shared by all its
+/// sidecars), or whose wait `is_cancelled` ends, fails the launch, still
+/// running: the caller kills what it started, as after any failure.
 ///
 /// Runs on a deploy worker or a restart step, never on the agent loop: a
 /// create can pull an image.
@@ -190,6 +191,7 @@ pub(super) async fn launch_sidecars<G: Grill>(
     namespace: &str,
     launches: &[SidecarLaunch],
     network: Option<&super::deploy_ops::DeployOps>,
+    cap: Option<tokio::time::Instant>,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), SidecarLaunchFailure> {
     // The address a network check probes: the instance's, which its
@@ -237,7 +239,7 @@ pub(super) async fn launch_sidecars<G: Grill>(
                 host.insert(found).clone()
             }
         };
-        wait_sidecar_ready(grill, &launch.id, config, &host, is_cancelled)
+        wait_sidecar_ready(grill, &launch.id, config, &host, cap, is_cancelled)
             .await
             .map_err(|reason| {
                 failed(crate::grill::GrillError::StartFailed {
@@ -260,30 +262,63 @@ fn startup_cadence(config: &crate::bun::health::HealthCheckConfig) -> Duration {
     }
 }
 
+/// How often a sidecar's startup wait asks whether it's been cancelled
+/// while it sleeps or probes (#3089): well inside any confirmation timeout.
+const STARTUP_CANCEL_TICK: Duration = Duration::from_millis(50);
+
+/// Run `work` unless `is_cancelled` says stop first, asking every
+/// [`STARTUP_CANCEL_TICK`]. `None` when it was cancelled; dropping `work`
+/// ends it, an exec probe's command included (#710).
+async fn unless_cancelled<T>(
+    work: impl std::future::Future<Output = T>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<T> {
+    let cancelled = async {
+        while !is_cancelled() {
+            tokio::time::sleep(STARTUP_CANCEL_TICK).await;
+        }
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = cancelled => None,
+    }
+}
+
 /// Wait for sidecar `id`, just started, to pass `config`'s check
 /// `threshold_healthy` times in a row, probing at `host` (#1315): after its
-/// `initial_delay`, until its `startup_timeout` from now. `Err` says why
-/// it didn't: it never passed in time, or `is_cancelled` (its instance is
-/// going away).
+/// `initial_delay`, until its `startup_timeout` from now or `cap`, whichever
+/// is first. A deploy caps it at its own health wait (`[deploy]
+/// health_timeout`), so a fast rollback isn't held for a sidecar's whole
+/// startup window (#3089). `Err` says why it didn't pass: not in time, or
+/// `is_cancelled` (its instance is going away), which every sleep, probe
+/// and exec-slot wait answers within [`STARTUP_CANCEL_TICK`].
 pub(super) async fn wait_sidecar_ready<G: Grill>(
     grill: &G,
     id: &InstanceId,
     config: &crate::bun::health::HealthCheckConfig,
     host: &str,
+    cap: Option<tokio::time::Instant>,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let start = tokio::time::Instant::now();
     // Config caps every delay at a day, but an `Instant` sum that doesn't
     // fit the clock panics, so a deadline that doesn't fit is now (#2378).
-    let deadline = start.checked_add(config.startup_timeout).unwrap_or(start);
+    let own = start.checked_add(config.startup_timeout).unwrap_or(start);
+    let deadline = cap.map_or(own, |cap| cap.min(own));
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-    tokio::time::sleep(config.initial_delay.min(left())).await;
+    let stopped = || Err(format!("sidecar {id}: its instance stopped first"));
+    if unless_cancelled(
+        tokio::time::sleep(config.initial_delay.min(left())),
+        is_cancelled,
+    )
+    .await
+    .is_none()
+    {
+        return stopped();
+    }
     let mut passes = 0u32;
     let mut last = String::from("no probe ran");
     loop {
-        if is_cancelled() {
-            return Err(format!("sidecar {id}: its instance stopped first"));
-        }
         let target = crate::bun::probe::ProbeTarget {
             grill,
             instance: id,
@@ -291,7 +326,11 @@ pub(super) async fn wait_sidecar_ready<G: Grill>(
             exec_slots: crate::bun::probe::exec_probe_slots(),
             slot_patience: left(),
         };
-        match crate::bun::probe::probe_instance(config, &target).await {
+        let probe = crate::bun::probe::probe_instance(config, &target);
+        let Some(probed) = unless_cancelled(probe, is_cancelled).await else {
+            return stopped();
+        };
+        match probed {
             Ok(report) if report.status.is_healthy() => {
                 passes += 1;
                 if passes >= config.threshold_healthy {
@@ -312,10 +351,13 @@ pub(super) async fn wait_sidecar_ready<G: Grill>(
             return Err(format!(
                 "sidecar {id} didn't pass its health check ({}) within {}s: {last}",
                 config.kind,
-                config.startup_timeout.as_secs()
+                deadline.saturating_duration_since(start).as_secs()
             ));
         }
-        tokio::time::sleep(startup_cadence(config).min(left())).await;
+        let pause = tokio::time::sleep(startup_cadence(config).min(left()));
+        if unless_cancelled(pause, is_cancelled).await.is_none() {
+            return stopped();
+        }
     }
 }
 
@@ -495,6 +537,7 @@ async fn relaunch<G: Grill>(
         &namespace,
         std::slice::from_ref(&launch),
         network.as_ref(),
+        None,
         &|| cancelled.is_cancelled(),
     )
     .await
@@ -1807,6 +1850,79 @@ mod tests {
         let app: AppSpec =
             toml::from_str("image = \"a:1\"\n[[sidecar]]\nname = \"proxy\"\n").unwrap();
         app.sidecar
+    }
+
+    fn sidecar_check(toml: &str) -> crate::bun::health::HealthCheckConfig {
+        let spec: crate::config::app::HealthSpec = toml::from_str(toml).unwrap();
+        crate::bun::health::HealthCheckConfig::for_sidecar(&spec).unwrap()
+    }
+
+    /// Run `wait_sidecar_ready` for `check`, cancelling it after 100 ms, and
+    /// say how long it took to end.
+    async fn cancelled_wait(check: &str) -> Duration {
+        let grill = crate::grill::mock::MockGrill::new();
+        let config = sidecar_check(check);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_sidecar_ready(
+                &grill,
+                &id("web-0__sidecar-proxy"),
+                &config,
+                "127.0.0.1",
+                None,
+                &|| cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            ),
+        )
+        .await
+        .expect("the startup wait ignored its cancellation");
+        assert!(result.is_err(), "a cancelled wait passed");
+        started.elapsed()
+    }
+
+    /// #3089 (review, round 4): a startup wait ends soon after its
+    /// instance's stop, drain or cancelled deploy, wherever it is: in its
+    /// `initial_delay`, or between probes at an exec check's interval.
+    #[tokio::test]
+    async fn a_startup_wait_ends_soon_after_it_is_cancelled() {
+        let in_delay = cancelled_wait("protocol = \"tcp\"\nport = 1\ninitial_delay = 3600\n").await;
+        assert!(in_delay < Duration::from_secs(2), "{in_delay:?}");
+        // The mock runs no command, so every exec probe fails, and the
+        // next is an interval away.
+        let between =
+            cancelled_wait("protocol = \"exec\"\ncommand = [\"/bin/ready\"]\ninterval = 60\n")
+                .await;
+        assert!(between < Duration::from_secs(2), "{between:?}");
+    }
+
+    /// #3089 (review, round 4): a deploy's wait for a sidecar ends at the
+    /// deploy's own deadline, however long the sidecar's `startup_timeout`.
+    #[tokio::test]
+    async fn a_startup_wait_ends_at_the_deadline_its_caller_gives() {
+        let grill = crate::grill::mock::MockGrill::new();
+        let config = sidecar_check("protocol = \"tcp\"\nport = 1\ninterval = 1\n");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_sidecar_ready(
+                &grill,
+                &id("web-0__sidecar-proxy"),
+                &config,
+                "127.0.0.1",
+                Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+                &|| false,
+            ),
+        )
+        .await
+        .expect("the wait outlived its caller's deadline");
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     /// #1315: while the kill a failing health check asked for is in

@@ -527,14 +527,22 @@ the next one, and in the end the app, waits until it has passed
 `threshold_healthy` probes in a row. A sidecar that doesn't pass within its
 `startup_timeout` (300 s unless you set it) is killed, and fails its
 instance's launch just as one that can't start does: the app never starts
-behind a proxy that isn't answering yet. The deploy's own health wait, its
-`health_timeout`, starts only once the app has started.
+behind a proxy that isn't answering yet. During a deploy, the wait also ends
+at the deploy's own health wait, `[deploy] health_timeout`, which all of an
+instance's sidecars share: a `health_timeout = "30s"` meant for a fast
+rollback isn't stretched by each sidecar's 300 s window. The deploy's wait
+for the app itself starts again once the app has started. A stop, a drain
+or a cancelled deploy ends any startup wait at once, even in its
+`initial_delay`.
 
 Once its app runs, the check keeps probing at its `interval`. After
 `threshold_unhealthy` failures in a row the sidecar is `not ready`. If it
-stays that way for `restart_after` seconds, Bun kills it and restarts it on
+stays that way for `restart_after` seconds, Bun stops it and restarts it on
 its own, as if it had crashed: the app keeps running and keeps its address,
-and the restart counts towards the sidecar's backoff. `restart = false`
+and the restart counts towards the sidecar's backoff. The stop sends the
+sidecar's own `stop_signal` and waits its `stop_grace`, at most 30 s, before
+SIGKILL, so a log shipper can flush. Its `pre_stop` command isn't run: a
+sidecar failing its check may hang in it. `restart = false`
 only reports it. A sidecar's check decides nothing about the app's traffic:
 the app's own check does that.
 
@@ -593,7 +601,10 @@ refused) makes that line a warning and the cluster `DEGRADED`. `relish wtf`
 names each one: a sidecar the node refused to start again
 (`sidecar-refused`), one that keeps crashing, in backoff or restarting after
 three or more restarts (`sidecar-crash-loop`), and any other that's down
-(`sidecar-down`), with the sidecar and its node.
+(`sidecar-down`), with the sidecar and its node. That includes a single
+crash: a sidecar waiting out even its first backoff, or being restarted,
+reads `DEGRADED` until it's running again. That's intended (maintainer, 19
+Dec 2026); `sidecar-crash-loop` is what says it keeps happening.
 
 ## Config files
 

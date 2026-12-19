@@ -175,6 +175,28 @@ impl SidecarHealth {
     }
 }
 
+/// The longest a sidecar restarted for failing its health check gets to
+/// exit after its stop signal before it's killed (#3089): enough for a log
+/// shipper's final flush, short enough that a hung sidecar comes back soon.
+pub(super) const HEALTH_RESTART_MAX_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How a sidecar failing its health check is stopped to restart it
+/// (#3089): its own stop signal, then its own grace, at most
+/// [`HEALTH_RESTART_MAX_GRACE`], then the kill. Its `pre_stop` command isn't
+/// run: a sidecar that's failing its check may hang in it, and the restart
+/// would wait out the command's whole bound first.
+pub(super) fn health_restart_stop(own: Option<InstanceStop>) -> InstanceStop {
+    let grace = own
+        .as_ref()
+        .map_or(HEALTH_RESTART_MAX_GRACE, |stop| stop.grace)
+        .min(HEALTH_RESTART_MAX_GRACE);
+    InstanceStop {
+        grace,
+        pre_stop: None,
+        sidecars: Vec::new(),
+    }
+}
+
 /// A sidecar probe that ended, for the loop to apply.
 #[derive(Debug)]
 pub(crate) struct SidecarProbed {
@@ -304,10 +326,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         let grill = self.supervisor.grill().clone();
         let confirmation = self.stop_confirmation_timeout;
+        let stop = health_restart_stop(
+            self.sidecars
+                .stops_of(&parent, HEALTH_RESTART_MAX_GRACE)
+                .into_iter()
+                .find(|(id, _)| *id == sidecar)
+                .map(|(_, stop)| stop),
+        );
         self.follow_ups.spawn(async move {
-            let result = sidecars::kill_unless_forgotten(&grill, &sidecar, confirmation)
-                .await
-                .map_err(|error| error.to_string());
+            let result = match stop_instance_alone(&grill, &sidecar, &stop, confirmation).await {
+                Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => Ok(()),
+                other => other,
+            }
+            .map_err(|error| error.to_string());
             follow_ups::FollowUp::SidecarHealthKilled(SidecarHealthKilled {
                 parent,
                 sidecar,
@@ -480,6 +511,28 @@ mod tests {
         health.restarted(start);
         assert!(!health.not_ready());
         assert!(health.due(start + Duration::from_secs(1)));
+    }
+
+    /// #3089 (review, round 4): a health restart signals the sidecar its
+    /// own way, with its own grace up to the cap, and skips its pre-stop.
+    #[test]
+    fn a_health_restart_uses_its_own_grace_up_to_the_cap_and_no_pre_stop() {
+        let own = |grace: u64| InstanceStop {
+            grace: Duration::from_secs(grace),
+            pre_stop: Some(crate::grill::stop::PreStop {
+                command: vec!["flush".to_string()],
+                timeout: Duration::from_secs(30),
+            }),
+            sidecars: Vec::new(),
+        };
+        let short = health_restart_stop(Some(own(5)));
+        assert_eq!(short.grace, Duration::from_secs(5));
+        assert!(short.pre_stop.is_none());
+        assert_eq!(
+            health_restart_stop(Some(own(3600))).grace,
+            HEALTH_RESTART_MAX_GRACE
+        );
+        assert_eq!(health_restart_stop(None).grace, HEALTH_RESTART_MAX_GRACE);
     }
 
     /// A probe that couldn't run isn't the sidecar's failure: its streak
