@@ -1005,6 +1005,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 && let Ok(state) = instance.state.transition_to(ContainerState::Running)
             {
                 instance.state = state;
+                instance.became_ready = true;
             }
         }
     }

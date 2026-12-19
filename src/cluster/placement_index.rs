@@ -233,7 +233,9 @@ impl Holds {
             .iter()
             .filter_map(|(app_id, placements)| {
                 let spec = inputs.apps.get(app_id)?;
-                rollout::rollout_gate(spec, inputs.rollouts.get(app_id))?;
+                if !rollout::may_gate(spec, inputs.rollouts.get(app_id)) {
+                    return None;
+                }
                 let mut placed: BTreeMap<NodeId, usize> = BTreeMap::new();
                 for placement in placements {
                     *placed.entry(placement.node_id.clone()).or_default() += 1;
