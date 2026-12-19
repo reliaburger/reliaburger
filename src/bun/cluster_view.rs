@@ -92,6 +92,10 @@ pub struct TokenSummary {
     /// When any node last authenticated a request with this token, Unix
     /// seconds; `None` if no node has since it last started.
     pub last_used: Option<u64>,
+    /// An agent token's grant to inject and clear workload faults (#2845),
+    /// naming the person who made it; `None` for every other token.
+    #[serde(default)]
+    pub fault_grant: Option<crate::sesame::types::FaultGrant>,
 }
 
 /// `GET /v1/token/list`: the cluster's API tokens, with the latest use any

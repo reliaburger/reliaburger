@@ -74,6 +74,7 @@ async fn council(hierarchy: &ca::CaHierarchy, lead: bool) -> Arc<CouncilNode> {
 
 fn token(name: &str) -> ApiToken {
     ApiToken {
+        fault_grant: None,
         name: name.into(),
         token_hash: name.as_bytes().to_vec(),
         role: ApiRole::Admin,

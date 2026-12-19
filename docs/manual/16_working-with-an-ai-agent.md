@@ -37,8 +37,8 @@ If you're an agent operating or debugging a Reliaburger cluster:
   `relish token create --name agent --role read-only --ttl-days 1` and give
   you the token in `RELIABURGER_TOKEN`. Only if you should propose changes,
   ask for `relish token create --name agent --agent --role deployer
-  --namespaces NS` instead. The token's role is what stops you changing the
-  cluster; these rules don't.
+  --namespaces NS` instead (with `--faults` for a game day). The token's
+  role is what stops you changing the cluster; these rules don't.
 - **Read `ok`, then `data` or `error.code`.** Exit `0` means the command
   answered, not that all is well: the verdict is in `data`.
 - **Follow `next`, and ask your human before any step whose `read_only` is
@@ -291,6 +291,8 @@ with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.
 | `relish agent explain` | What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal |
 | `relish agent timeline` | What changed in a window: events, audit and deploys, newest first |
 | `relish agent fault list` | Every active fault you may see, on every node, soonest to expire first |
+| `relish agent fault inject` | Inject a workload fault (a --faults agent token, under a lease) |
+| `relish agent fault clear` | Clear a fault, or every one in a namespace |
 | `relish agent upgrade-check` | Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown` |
 | `relish agent verify` | Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown` |
 | `relish agent report` | Draft a redacted bug report for a human to post. Never posts |
@@ -458,9 +460,30 @@ token with a `[permission]` block sees only the faults the block grants
 `fault` on, the ones it could clear, here and on `relish status`'s faults
 line alike.
 `--namespace` narrows the list to one namespace, and `--node` to the faults
-held on a node or aimed at it; neither is a permission. It
-only reads: injecting and clearing are `relish fault`, for a person (see
-`chaos#letting-an-agent-run-a-game-day`).
+held on a node or aimed at it; neither is a permission. Each fault's
+`injected_by` names the token that injected it.
+
+With a token made with `--faults`, you can run a game day yourself. Take a
+lease on the app or its namespace first, then inject, measure, and clear:
+
+```sh
+relish agent lease take namespace shop-staging --purpose "game day"
+relish agent fault inject delay api --namespace shop-staging --value 30ms --from web \
+  --reason "does checkout hold its SLO with a slow api?"
+relish agent fault clear --namespace shop-staging
+```
+
+`inject` takes `delay`, `drop`, `dns`, `kill`, `pause`, `cpu` or `memory`,
+the app, `--namespace` and a `--reason` a person can check; `--value` is
+how much (`30ms`, `10%`), `--from` limits a delay to one caller, `--count`
+is how many instances a kill takes (1), and `--duration` how long (5m when
+left out, 15m at most, never past your token's expiry). Its answer is the
+fault, and `next` names the clear. `clear ID` clears one fault on every
+node; `clear --namespace NS` clears every workload fault there, anyone's.
+The cluster refuses node faults, `--include-leader`, `--override-safety`,
+anything outside your namespaces and an injection without your lease, as
+`forbidden` (exit `4`); a token without `--faults` gets the same. Don't
+retry a refusal: say what you'd inject, and why.
 
 ## Taking turns: leases
 
@@ -1100,6 +1123,7 @@ Some commands aren't tools, on purpose:
 | `verify` | Downloads release files from the internet |
 | `setup` | Writes your agents' configuration |
 | `lease`, `propose`, `proposals`, `withdraw`, `undo` | Write council records; only with `--propose` |
+| `fault inject`, `fault clear` | Change a workload; only with `--chaos` |
 
 Run those yourself, or let the agent run them in a shell where you approve
 each one. `relish mcp` reads private cluster state and text workloads wrote,
@@ -1122,6 +1146,18 @@ tell a person's token from an agent's. It warns too when the saved context's
 token turns out not to be admin, since it then sends that token. A person's
 proposals are that person's, and a guardrail matching `author.kind ==
 "agent"` doesn't see them.
+
+`relish mcp --chaos` adds `fault_inject` and `fault_clear` for a game day,
+with `lease_take`, `_renew` and `_release`, which an injection needs. They
+change a workload, so they're annotated `destructiveHint`: your client
+asks you before each call, and `fault_inject` sends the acknowledgement
+itself, so your yes there is the consent. Give it an agent token with the
+fault grant, `relish token create --name holmes-chaos --agent --role
+deployer --namespaces shop-staging --faults --ttl 2h`. From the saved
+admin context it makes one itself, confined to `--namespace`, in
+`mcp-chaos-token-<namespace>.json`, and refuses to start without
+`--namespace`. Given a token by `--token` or `RELIABURGER_TOKEN`, it warns
+that it can't tell whether that token holds the grant.
 
 Three flags narrow what it offers:
 

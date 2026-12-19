@@ -45,6 +45,7 @@ use super::agent::{AgentCommand, ApplyEvent, InstanceStatus};
 // the helpers at the bottom of this file are the ones several groups share.
 mod acme;
 mod addresses;
+mod agent_faults;
 pub(crate) mod apply;
 mod apps;
 pub(crate) mod audit;
@@ -1643,6 +1644,8 @@ async fn gather_statuses(state: &ApiState) -> Vec<InstanceStatus> {
     local_statuses(state).await.unwrap_or_default()
 }
 
+#[cfg(test)]
+mod agent_fault_tests;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(test)]

@@ -1953,6 +1953,7 @@ mod tests {
     fn a_fault_carries_its_app_caller_start_duration_and_reason() {
         let fault = |id: u64, service: &str, node: Option<&str>, kind: FaultType| {
             crate::smoker::types::FaultSummary {
+                author: None,
                 id,
                 fault_type: kind.to_string(),
                 kind,

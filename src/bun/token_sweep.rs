@@ -203,6 +203,7 @@ mod tests {
 
     fn token(name: &str, role: ApiRole, expires_at: Option<SystemTime>) -> ApiToken {
         ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: name.as_bytes().to_vec(),
             role,

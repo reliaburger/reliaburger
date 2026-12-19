@@ -1439,6 +1439,25 @@ acknowledgement or `allow_protected_mutation`. Removing an active fault must
 remain possible after policy is tightened. Council partitions are node faults
 on the same route, so they share this model.
 
+**Agent tokens (#2845).** An agent token is read-only on every route, but
+one a person minted with `relish token create --agent --role deployer
+--namespaces NS --faults` holds a fault grant (`ApiToken::fault_grant`,
+which records the minting token as its sponsor). The fault routes alone
+read it (`src/bun/api/agent_faults.rs`): they check the agent rails, then
+judge the request with the granted Deployer role for that request, so every
+check above still runs. The agent rails, which nothing overrides: the token
+must be scoped to namespaces and the target in them; no node faults,
+council partitions, `include_leader` or `override_safety`, and no clear of a
+node fault; `[testing].allowed_operations` must also contain
+`inject_agent_workload_faults`; a duration of 5 minutes when none is given,
+at most 15, never past the token's expiry, refused rather than clamped;
+and a live agent lease (council `agent_leases`) on the app or its namespace
+when it injects. A granted agent may clear any workload fault in its scope.
+Its faults carry `FaultAuthor { kind: agent, sponsor }`, every `fault.*`
+record from it adds `author_kind`, `sponsor` and `sponsor_principal`, and
+revoking the token clears its faults on every node through `DELETE
+/v1/fault?agent_token=NAME`, recorded as `fault.cleared-on-revoke`.
+
 `FaultSummary.injected_by` is the human-readable authenticated token name. It
 is not the audit key. The event's `principal` is the stable
 authenticated credential id, and Bun never accepts either value from `$USER`

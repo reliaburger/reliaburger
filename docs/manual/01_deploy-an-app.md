@@ -184,6 +184,15 @@ app still gets restarted, a minute later. Set `restart = false` for an app
 whose check only says whether it can serve (a dependency's health, say), and
 whose process you never want killed for it.
 
+`relish lint` and `relish apply` warn about a check that looks like it probes
+a dependency and still restarts the instance: an HTTP `path` with `deps`,
+`dependencies` or `upstream` in it, or an `exec` command that reaches another
+host (`pg_isready -h db.internal`, `curl http://payments.internal/health`).
+When that dependency is down, every replica is restarted in turn and none of
+them recovers. Set `restart = false`, or check the app itself. It's a guess,
+so it warns and doesn't refuse; a client talking to its own instance
+(`pg_isready -q`, `redis-cli ping`, anything on `localhost`) isn't warned.
+
 `protocol` says how to probe. `http` (the default) and `https` send a `GET`
 for `path` and pass on a 2xx answer (`https` doesn't check the
 certificate). `tcp` connects to the port and passes when the connection is
@@ -248,6 +257,8 @@ runs. Write a `[health]` to change any of this: an explicit check replaces
 the implicit one. An app that takes longer than five minutes to open its
 port, such as a model server loading its weights, needs one, with
 `protocol = "tcp"` and a longer `startup_timeout`.
+`relish lint -o json` lists each app that gets the implicit check under
+`advice`, since it never restarts a hung instance.
 
 > **Changed in 0.4.0.** Before 0.4.0 an app without `[health]` got traffic
 > as soon as its process started, so its first clients could get refused

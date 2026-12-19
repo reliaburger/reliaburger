@@ -911,6 +911,7 @@ async fn status_answers_while_a_fault_reads_its_targets() {
         replica_evidence: None,
         injection: None,
         request: crate::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: crate::smoker::types::FaultType::Resume,

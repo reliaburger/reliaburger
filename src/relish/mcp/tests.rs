@@ -1746,6 +1746,7 @@ fn propose_options(namespace: Option<&str>) -> McpOptions {
         namespace: namespace.map(str::to_string),
         list: false,
         propose: true,
+        chaos: false,
         max_bytes: None,
     }
 }
@@ -2280,4 +2281,152 @@ fn no_logs_leaves_the_report_tool_out() {
         .map(|tool| tool.name.to_string())
         .collect();
     assert!(!names.contains(&"report".to_string()), "{names:?}");
+}
+
+// ---------------------------------------------------------------------------
+// `relish mcp --chaos` (#2845).
+
+fn chaos_tools(propose: bool) -> Vec<ToolSpec> {
+    tools::derive_selected(
+        crate::relish::agent::agent_command(),
+        &tools::data_schema,
+        propose,
+        true,
+    )
+}
+
+/// `--chaos` adds the fault tools and the lease tools an injection needs,
+/// and nothing else; plain `relish mcp` and `--propose` offer neither fault
+/// tool.
+#[test]
+fn chaos_adds_the_fault_tools_and_the_lease_tools() {
+    let plain = names(&real_tools());
+    let chaos = names(&chaos_tools(false));
+    let added: Vec<&String> = chaos.iter().filter(|name| !plain.contains(name)).collect();
+    assert_eq!(
+        added,
+        [
+            "fault_inject",
+            "fault_clear",
+            "lease_take",
+            "lease_renew",
+            "lease_release"
+        ]
+    );
+    for name in ["fault_inject", "fault_clear"] {
+        assert!(!plain.iter().any(|tool| tool == name), "{name}");
+        assert!(
+            !names(&proposing_tools()).iter().any(|tool| tool == name),
+            "{name}"
+        );
+    }
+}
+
+/// A fault tool changes a workload: destructive, so a client asks its
+/// person before each call, and neither read-only nor idempotent.
+#[test]
+fn the_fault_tools_are_annotated_destructive() {
+    let tools = chaos_tools(false);
+    for name in ["fault_inject", "fault_clear"] {
+        let annotations = find(&tools, name).tool.annotations.clone().unwrap();
+        assert_eq!(annotations.destructive_hint, Some(true), "{name}");
+        assert_eq!(annotations.read_only_hint, Some(false), "{name}");
+        assert_eq!(annotations.idempotent_hint, Some(false), "{name}");
+        assert_eq!(annotations.open_world_hint, Some(false), "{name}");
+    }
+    // fault_list stays read-only.
+    let list = find(&tools, "fault_list").tool.annotations.clone().unwrap();
+    assert_eq!(list.read_only_hint, Some(true));
+    assert_eq!(list.destructive_hint, Some(false));
+}
+
+/// The largest selection a client can ask for, `--chaos --propose`, under
+/// its own ceiling: 17,224 bytes when the fault tools landed (#2845), most
+/// of it the proposing tools. It isn't the default set, so it doesn't count
+/// against [`MODEL_FACING_CEILING`]; the plan set this one at what it
+/// measured.
+const CHAOS_MODEL_FACING_CEILING: usize = 17 * 1024;
+
+#[test]
+fn the_chaos_tool_list_stays_under_its_own_ceiling() {
+    let server = Server::new(&Selection {
+        propose: true,
+        chaos: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let model_facing = model_facing_bytes(&server.tools());
+    assert!(
+        model_facing <= CHAOS_MODEL_FACING_CEILING,
+        "--chaos --propose is {model_facing} bytes, over {CHAOS_MODEL_FACING_CEILING}"
+    );
+}
+
+#[tokio::test]
+async fn without_chaos_the_fault_tools_are_refused_and_say_how_to_get_them() {
+    for server in [
+        default_server(),
+        Server::new(&Selection {
+            propose: true,
+            ..Selection::default()
+        })
+        .unwrap(),
+    ] {
+        let (mut client, _) = Client::initialised(server).await;
+        let answer = client
+            .call("fault_inject", json!({"kind": "delay", "app": "web"}))
+            .await;
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("relish mcp --chaos"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn with_chaos_the_instructions_say_lease_first_and_clean_up() {
+    let server = Server::new(&Selection {
+        chaos: true,
+        ..Selection::default()
+    })
+    .unwrap();
+    let (_, answer) = Client::initialised(server).await;
+    let instructions = answer["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("take a lease"), "{instructions}");
+    assert!(
+        instructions.contains("clear what you injected"),
+        "{instructions}"
+    );
+    assert!(!default_server().instructions().contains("fault_inject"));
+}
+
+/// From the saved admin context, `--chaos` would mint a token with the
+/// fault grant, which needs namespaces: it refuses to start without
+/// `--namespace`.
+#[test]
+fn chaos_from_the_admin_context_needs_a_namespace() {
+    use crate::relish::client::TokenOrigin;
+    let mut options = propose_options(None);
+    options.propose = false;
+    options.chaos = true;
+    let refusal = propose_scope_refusal(TokenOrigin::ContextAdmin, &options)
+        .expect("a chaos token without a namespace is refused");
+    let message = refusal.to_string();
+    assert!(message.contains("--chaos"), "{message}");
+    assert!(message.contains("--namespace"), "{message}");
+    options.namespace = Some("shop-staging".to_string());
+    assert!(propose_scope_refusal(TokenOrigin::ContextAdmin, &options).is_none());
+}
+
+/// Given a token it didn't make, `--chaos` warns that it can't tell
+/// whether it's an agent's with the grant.
+#[test]
+fn chaos_with_a_token_relish_mcp_didnt_make_warns() {
+    use crate::relish::client::TokenOrigin;
+    assert_eq!(
+        chaos_token_warning(TokenOrigin::Explicit, true),
+        Some(CHAOS_PERSON_TOKEN_WARNING)
+    );
+    assert_eq!(chaos_token_warning(TokenOrigin::ContextAdmin, true), None);
+    assert_eq!(chaos_token_warning(TokenOrigin::Explicit, false), None);
+    assert!(CHAOS_PERSON_TOKEN_WARNING.contains("--faults"));
+    assert!(!CHAOS_PERSON_TOKEN_WARNING.contains('\n'));
 }

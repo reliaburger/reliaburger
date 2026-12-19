@@ -774,6 +774,7 @@ async fn fault_kill_on_a_process_job_retries_it() {
     let batch_id = response["batch_id"].as_u64().unwrap();
 
     let kill = reliaburger::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: reliaburger::smoker::types::FaultType::Kill { count: 1 },

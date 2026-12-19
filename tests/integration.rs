@@ -987,6 +987,7 @@ async fn kill_fault_actually_kills_the_instance() {
 
     // Kill one of the two replicas — within the safety budget (one survives).
     let fault = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count: 1 },
@@ -1069,6 +1070,7 @@ async fn wtf_puts_a_kill_on_the_app_it_hit_and_only_there() {
     }
 
     let fault = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count: 1 },
@@ -1141,6 +1143,7 @@ async fn network_fault_without_ebpf_is_rejected_not_faked() {
         .await;
 
     let fault = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Delay {

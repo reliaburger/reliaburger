@@ -10537,7 +10537,8 @@ The role it was granted is kept beside it, in `AuthContext::granted_role`,
 and exactly two places read it: the proposal routes and the lease routes,
 through `authorize_proposer`. A rule enforced where the request is
 authenticated can't be forgotten by a handler. The refusal message points at
-`relish agent propose`, so an agent that tries learns what to do instead.
+`relish agent propose`, so an agent that tries learns what to do instead. (0.4.1 makes one exception, a fault, for a token a person minted with
+`--faults`; "An agent's own game day" below has why, and how narrow it is.)
 
 ### Before and after, nothing else
 
@@ -11766,6 +11767,189 @@ runs the agent command with an agent's read-only token scoped to one of
 them. It sees that namespace's two faults and not the third. The MCP tests
 check that `fault_list` is in the default set, read-only, dropped by
 `--no-logs`, and that the tool list still fits its ceilings.
+
+
+## An agent's own game day
+
+0.4.1 gives an agent the one direct write it couldn't have before: a
+fault (#2845). The plan,
+[`docs/plans/2026-12-09-plan-agent-game-day.md`](../plans/2026-12-09-plan-agent-game-day.md),
+weighed three ways to do it. An agent could propose each fault for a
+person to approve, which is safe and slow: a game day is a dozen quick
+steps, and a person clicking approve twelve times stops reading what they
+approve. A person could lend a namespace to the agent as a sandbox, which
+needs a new council record and cross-node clean-up when the loan ends. Or a
+person could mint the agent a token that may inject faults, and nothing
+else, in the namespaces it names. We built the third, with one piece of the
+second: the agent must hold a lease.
+
+```sh
+relish token create --name holmes-chaos --agent --role deployer \
+  --namespaces shop-staging --faults --ttl 2h
+```
+
+A grant nobody can see is a grant nobody remembers to revoke, so `relish
+token list` gains a `FAULTS` column: `granted by operator` on this token,
+`-` on every other. The listing copies `ApiToken::fault_grant` as it is, an
+`Option<FaultGrant>`, so `-o json` prints `null` or the sponsor's name and
+credential id with no extra code. The field also has `#[serde(default)]`:
+when the JSON has no `fault_grant` key at all, serde fills in the type's
+`Default`, which for an `Option` is `None`, instead of failing the parse.
+
+### Rule 1, amended
+
+The rule from "The token is the boundary" was "an agent never changes the
+cluster directly". It now reads: "an agent never changes desired state; a
+token a person made for it may inject self-expiring workload faults in its
+namespaces". A fault isn't desired state. It isn't in the council's spec of
+any app, nothing reconciles towards it, and it ends on its own. The rails
+below hold whatever the token or the request says, so the worst a prompt
+injection can do with this token is a short, namespaced experiment the
+replica rail has already judged.
+
+`token_context` didn't change. An agent token is still read-only on every
+request, on every route. The fault routes alone ask a second question, in
+[`src/bun/api/agent_faults.rs`](../../src/bun/api/agent_faults.rs): is this
+an agent token holding the grant? If so, they check the agent's own rails
+and then judge the request with the role the token was granted, `deployer`,
+for that one request:
+
+```rust
+if let Some(axum::Extension(context)) = auth.as_mut()
+    && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+{
+    match super::agent_faults::admit_agent_injection(&state, context, &token, &mut request)
+        .await
+    {
+        Ok(admitted) => *context = admitted,
+        Err(response) => return response,
+    }
+}
+```
+
+That's the same shape as the appliance console's kill ("Space invaders with live ammunition" in chapter 8): the
+elevation lives in a local copy of the request's context, so it ends with
+the request. `if let ... && let ...` is a *let chain*, new in the 2024
+edition: each `let` is a pattern that may not match, and the body runs only
+if all of them do, so there's no nesting of one `if let` inside another.
+The context stays an agent's (`kind` is still `TokenKind::Agent`), so the
+audit record says an agent did it, and every fence a person's fault passes
+still applies: the token's namespace scope and `[permission]` block, the
+node's `[testing]` policy, `--acknowledge`, Smoker's replica rail.
+
+The grant isn't in `AuthContext`. It lives on the stored token,
+`ApiToken::fault_grant`, and only `granted_agent_token` reads it. A route
+that never calls that function can't be opened by the grant, and a test
+holds that line. It reads the router's own source with `include_str!`,
+finds every write route, and sends each one the same request twice: once
+with a granted agent token and once with the same token without the
+grant, each on its own cluster. Every answer has to match, except on
+`/v1/fault`. A route added next year is in the list the day it merges.
+
+### The rails
+
+They're checked first, before the role or the node's policy, and nothing
+can override them:
+
+- **A namespace scope.** `relish token create` refuses `--faults` without
+  `--agent`, `--role deployer` and `--namespaces`, and the fault route
+  refuses a granted token with no namespaces anyway, in case one was made
+  some other way.
+- **Workload faults only.** No `node-drain`, `node-kill`, `node-pressure`
+  or council partition, no `--include-leader` or `--override-safety`, and
+  no clear of a node fault. Each refusal names the kind of token, not the
+  role, so a future role can't open them by accident.
+- **The node's own opt-in.** A new operation,
+  `inject_agent_workload_faults`, in `[testing] allowed_operations`, on top
+  of `inject_workload_faults`. A team that lets people run chaos hasn't
+  thereby let agents. `relish setup --quickstart` lists it, because a laptop
+  cluster is where people try agents first.
+- **Short faults.** Five minutes when none is asked for, fifteen at most,
+  and never past the token's own expiry. A longer request is refused, not
+  shortened, so the agent knows what it got.
+- **A lease.** The agent must hold a lease on the app or its namespace when
+  it injects, which puts "holmes-chaos: game day" on the `agents` line
+  people already read, and a person's `--break-lease` stops the next
+  injection at once.
+
+The duration rule is a plain function over a request, a token expiry and a
+clock, so its tests need no cluster:
+
+```rust
+fn agent_fault_duration(
+    request: &FaultRequest,
+    token_expires_at: Option<SystemTime>,
+    now: SystemTime,
+) -> Result<Duration, String> {
+    if request.fault_type.is_instantaneous() {
+        return Ok(request.duration);
+    }
+    let duration = if request.duration.is_zero() {
+        AGENT_FAULT_DEFAULT_DURATION
+    } else {
+        request.duration
+    };
+    // ...refused over 15 minutes, or past the token's expiry
+}
+```
+
+Passing `now` in, rather than reading the clock inside, is the usual trick
+for testing time without waiting for it. `SystemTime::duration_since`
+answers a `Result`, because the clock can go backwards; `unwrap_or_default`
+turns "the token expired a moment ago" into zero seconds left, which then
+refuses the fault, as it should.
+
+A fault is routed to every node that runs its targets, each under the
+caller's own credential. Each node repeats the handler, and with it the
+agent's rails and the lease check against its own replica of the council's
+leases, so a node sent a request directly can't be talked past them.
+
+### Who did it
+
+A fault now records who it's from: `FaultAuthor`, the token's kind and, for
+an agent's, its **sponsor**, the person who minted the token. The grant
+stores the sponsor when the token is made (only the `token.created` audit
+record knew it before), and every `fault.*` audit record from an agent
+carries `author_kind = "agent"` and `sponsor`. A guardrail or a
+`relish audit --principal-kind agent` now sees the experiment as the
+agent's, and the person behind it is one field away.
+
+Two new fields, on a stored token and on a fault that nodes send each
+other, are a durable-state change and a wire change, so this bumps both
+numbers in `src/compatibility.rs` (65/81).
+
+### The kill switch
+
+Revoking the token clears every fault it injected, on every node, and only
+those. The revoke handler reads whether the token held the grant before the
+revoke takes it out of the store, then runs the same scoped clear #2844
+built for `relish fault clear --namespace`, with one more filter,
+`?agent_token=NAME`, under the revoking person's credential. Expiry needs
+no code at all: a fault can't outlive the token, so when the token lapses
+its faults already have. Clearing works the other way round from injecting:
+the grant lets an agent clear any workload fault in its namespaces, a
+person's included, because "leave nothing behind" means everything, and
+giving capacity back is never the dangerous direction.
+
+### Tools for it
+
+`relish agent fault inject KIND APP --namespace NS --reason TEXT` and
+`relish agent fault clear [ID] [--namespace NS]` are the commands, with the
+usual envelope. The `let FaultCommand::List(args) = &options.command;` from
+the last section stopped compiling the moment `Inject` joined the enum, as
+promised, and became a `match` with an arm per command. The fault's kind is
+a `clap::ValueEnum`, so `delay`, `kill` and the rest are one argument of one
+command rather than seven subcommands, which keeps the concept budget's
+count of commands down; `inject_request` turns the arguments into a
+`FaultRequest` and refuses, as a `usage` error, the combinations that make
+no sense (a kill with a duration, `--from` on anything but a delay). `relish mcp --chaos` offers them as `fault_inject` and
+`fault_clear`, with the lease tools an injection needs. They're annotated
+`destructiveHint: true`, so a client asks its person before each call, and
+`fault_inject` sends the acknowledgement itself: that prompt is the
+person's consent. From the saved admin context `--chaos` mints its own
+agent token with the grant, confined to `--namespace`, and refuses to start
+without one. Plain `relish mcp` and `--propose` offer neither: `--propose`
+promises tools that change no workload, and a fault changes one.
 
 ## Deciding in the browser
 

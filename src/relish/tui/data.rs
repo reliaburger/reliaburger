@@ -314,6 +314,7 @@ impl DataProvider for MockDataProvider {
     }
     async fn kill_instance(&self, target: &InstanceTarget) -> Result<FaultSummary, ProviderError> {
         Ok(FaultSummary {
+            author: None,
             id: 1,
             fault_type: "kill".into(),
             kind: crate::smoker::types::FaultType::Kill { count: 1 },

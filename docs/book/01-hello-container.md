@@ -1821,6 +1821,30 @@ Review found a second consequence. 0.4.0's deploys wait for a replacement to bec
 
 The tests that run the agent's whole loop turned up one real problem. A check is registered when the instance is prepared, before its process starts, and the first health tick usually finds it still `Starting`. The loop then skipped it and scheduled the next probe a whole interval later, ten seconds by default. For an app with an explicit check that was a slow first probe nobody had noticed; for every app with a port it would have been ten seconds of "starting" on every deploy, the opposite of what the check is for. Now a check that falls due while its instance is still on its way up is looked at again at the next tick (`HealthChecker::schedule_at`, one second later), and `a_fresh_app_that_listens_is_ready_within_a_few_ticks` holds a three-replica deploy to ready within five seconds.
 
+### A lint for the check that restarts the wrong thing
+
+One check deciding restarts has a trap in it, and #634 asked us to point at it. Suppose `api` checks `/health/deps`, which answers 503 when its database doesn't. The database goes down for two minutes. Every `api` replica is withdrawn, which is right, and then, a minute later, restarted, which isn't: the restart throws away caches and connections, the new process finds the same dead database, and the loop goes round until the database comes back. A dependency's health is a reason to stop sending traffic, never a reason to kill the process.
+
+A config can't say what a check means, so `relish lint` guesses, and we kept the guess narrow. `src/config/health_lint.rs` warns about a check that restarts (anything without `restart = false`) when:
+
+- its HTTP `path` has a word like `deps`, `dependencies` or `upstream` in it, between any separators, so `/health/deps` and `/ready?upstream=1` are caught and `/api/depot/health` isn't;
+- its `exec` command reaches another host: a `-h db.internal` or `--host=cache` flag, a libpq `host=db`, a URL such as `postgres://app@db.shop.internal/app`, or a `redis:6379`. A loopback name or address, or a socket directory such as `-h /var/run/postgresql`, is the instance itself, so `pg_isready -q` and `redis-cli ping`, the checks the manual recommends for a database's own app, stay quiet.
+
+The issue also listed "a database client command" as a sign. On its own it isn't one: `pg_isready` in the PostgreSQL app is the right check, and the same command in the app that uses PostgreSQL is a dependency probe. What tells them apart is where the client connects, so that's what we look at. A client that finds its server through an environment variable (`PGHOST`) gets past us; a lint that guessed at it would warn about every database's own check.
+
+```rust
+fn names_dependencies(path: &str) -> bool {
+    path.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| DEPENDENCY_WORDS.contains(&word.to_ascii_lowercase().as_str()))
+}
+```
+
+`str::split` takes a pattern, and a closure from `char` to `bool` is one: it splits wherever the closure says yes. The result is a lazy iterator of `&str` slices borrowed from `path`, nothing copied, and `any` stops at the first word that matches. `to_ascii_lowercase` does allocate a `String`, and `.as_str()` borrows it back as `&str`, which is what `contains` on a `&[&str]` wants.
+
+The warning goes in `Config::warnings`, so `relish apply` prints it too. It's a warning, not a refusal: it's a heuristic, and an app whose `/health/deps` really is about itself should still deploy.
+
+The issue's other half was the reverse: an app with a `port` and no check at all. That one isn't a mistake. The implicit TCP check is a sensible default, but it never restarts, and someone who doesn't know that thinks a hung app will be restarted. So it's *advice*, a new list beside the warnings in `relish lint`'s report (`Config::advice`). Our first version printed it as `advice:` lines, and the example gallery's test, which runs every `relish lint` on the website and compares what it prints, failed straight away on the PostgreSQL page: nearly every example declares a port and lets the implicit check be. A line that turns up for nearly every app stops being read, so the advice lives only in `relish lint -o json` and `-o yaml`, where an agent or a script can act on it, and `relish apply` never mentions it. The table tests in `health_lint.rs` list the shapes on both sides of the line (`an_exec_check_that_reaches_another_host_is_warned`, `an_exec_check_of_its_own_instance_is_not_warned`), and `lint_as_json_counts_the_resources_and_carries_the_warnings` snapshots a report with one of each.
+
 ## Restart backoff
 
 When a container fails, you want to restart it. But you don't want to restart it immediately, because if it's crashing due to a configuration error or a missing dependency, it'll just crash again. And again. And again. Each failed start consumes CPU, writes logs, and might even make things worse (imagine a container that corrupts a database on startup before crashing).
