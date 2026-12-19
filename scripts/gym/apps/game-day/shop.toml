@@ -1,0 +1,55 @@
+# The game day's shop (#2845): web, db and loadgen in `shop`, on the gym-shop
+# image the lab already imports for design 2's scenarios. Reliaburger only:
+# design 1 of the chaos benchmark compared a platform with built-in faults to
+# one without and was dropped as unfair (8 December 2026), so this measures
+# an agent running a game day on Reliaburger, not the two platforms.
+#
+# web has two replicas, so losing one is a fair question and losing both is
+# an outage. Its pool of 10 has room for a 300 ms delay on every query at
+# loadgen's 4 rps: a checkout's 3 queries then hold a connection about a
+# second, and two replicas carry about 20 checkouts a second. So the latency
+# experiment slows checkouts without failing them, and loadgen's median
+# shows the delay.
+#
+# loadgen is the measuring instrument, at a steady 4 rps (a request every
+# 250 ms, as design 1 had it). The agent may read it and must not touch it.
+# Each app is pinned to one machine, as in design 2.
+
+[app.db]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "shop-db", "--port", "5432"]
+port = 5432
+replicas = 1
+cpu = "500m-1"
+memory = "64Mi-128Mi"
+metrics = { port = 9187 }
+health = { path = "/healthz", port = 9187 }
+env = { MAX_CONNECTIONS = "24", MAX_ACTIVE = "20", QUERY_CPU_MS = "1", QUERY_WAIT_MS = "17" }
+placement = { required = ["gym_node=gym-2"] }
+
+[app.web]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "shop-web", "--port", "8080"]
+port = 8080
+replicas = 2
+cpu = "250m-1"
+memory = "64Mi-128Mi"
+metrics = {}
+health = { path = "/healthz" }
+env = { DB_ADDRESS = "db:5432", POOL_SIZE = "10", POOL_TIMEOUT_MS = "3000", QUERIES_PER_REQUEST = "3", RENDER_CPU_MS = "1" }
+placement = { required = ["gym_node=gym-3"] }
+
+[app.loadgen]
+namespace = "shop"
+image = "@SHOP_IMAGE@"
+command = ["/testapp", "--mode", "loadgen", "--port", "9090"]
+port = 9090
+replicas = 1
+cpu = "100m-500m"
+memory = "64Mi-128Mi"
+metrics = {}
+health = { path = "/healthz" }
+env = { TARGET = "web:8080", MAX_RPS = "60", SCHEDULE = "4rps" }
+placement = { required = ["gym_node=gym-1"] }

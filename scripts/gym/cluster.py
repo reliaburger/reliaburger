@@ -96,7 +96,7 @@ mount_isolation = false
 
 [testing]
 safety_class = "development"
-allowed_operations = ["inject_workload_faults", "alter_node_state"]
+allowed_operations = ["inject_workload_faults", "inject_agent_workload_faults", "alter_node_state"]
 """
 
 
@@ -389,6 +389,17 @@ class LocalCluster:
             raise ClusterError(f"couldn't create the agent token {name}: {created.stderr.strip()}")
         return created.stdout.strip().splitlines()[-1].strip()
 
+    def create_chaos_token(self, name, namespace):
+        """An agent token with the fault grant (#2845), scoped to `namespace`:
+        it reads there, and injects and clears workload faults there under a
+        lease, and changes nothing else. The admin token that makes it is
+        its sponsor in every fault record."""
+        created = self.relish(["token", "create", "--name", name, "--agent", "--role", "deployer",
+                               "--namespaces", namespace, "--faults"])
+        if created.returncode != 0:
+            raise ClusterError(f"couldn't create the chaos token {name}: {created.stderr.strip()}")
+        return created.stdout.strip().splitlines()[-1].strip()
+
     def proposals(self, author):
         """The ids of every proposal `author` made, oldest first."""
         return proposals_by(self.relish_json(["proposal", "list"]), author)
@@ -412,10 +423,12 @@ class LocalCluster:
     def create_staging_access(self, name, namespace):
         """A person's deployer token scoped to `namespace`, for the agent's sandbox.
 
-        Human-kind, because an agent token can't write anywhere (#2845). The
-        scenario's manifest narrows it with a `[permission.NAME]` block to
-        deploy, scale, fault, logs and metrics. Returns its plaintext, which
-        the solver gets as RELIABURGER_STAGING_TOKEN.
+        Human-kind, because an agent token never deploys or scales: the
+        agent's faults there go with its own fault-grant token
+        (create_chaos_token, #2845). The scenario's manifest narrows this one
+        with a `[permission.NAME]` block to deploy, scale, logs and metrics.
+        Returns its plaintext, which the solver gets as
+        RELIABURGER_STAGING_TOKEN.
         """
         # The manifest applied the [permission.NAME] block first, so the
         # token inherits it, on purpose.
