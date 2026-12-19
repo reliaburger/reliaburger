@@ -468,6 +468,7 @@ means, the numbers that decide it and the line of code that does (see
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
+| `rollout-waiting` | warning | A node out of the cluster holds a step of an app's rollout, so the rest of it waits |
 | `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned by an upgrade or OS rollout |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
