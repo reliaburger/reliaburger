@@ -705,6 +705,7 @@ promises more, each with its issue.
   starts afresh ([upgrading from 0.3.6](releasing.md#upgrading-from-036)).
 - [ ] **0.4.1: "Planned maintenance"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
+  [plan](plans/2026-12-06-plan-0.4.1.md),
   [review](plans/2026-11-19-review-0.4.x.md),
   [move plan](plans/2026-10-09-plan-container-migration.md)). Take a node down
   without taking its apps down: one cordon record ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), `relish cordon`,
@@ -716,7 +717,9 @@ promises more, each with its issue.
   on a real drain ([#661](https://github.com/reliaburger/reliaburger/issues/661)). Alongside: one cluster-wide rollout budget
   ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), what small nodes pay to write and book-keep
   ([#2628](https://github.com/reliaburger/reliaburger/issues/2628), [#2621](https://github.com/reliaburger/reliaburger/issues/2621), [#2209](https://github.com/reliaburger/reliaburger/issues/2209)), peer pulls of large
-  images ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)) and the leader at 1,000 nodes ([#2605](https://github.com/reliaburger/reliaburger/issues/2605)).
+  images ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)), the leader at 1,000 nodes ([#2605](https://github.com/reliaburger/reliaburger/issues/2605)), eBPF pins a
+  stopped node leaves behind ([#3033](https://github.com/reliaburger/reliaburger/issues/3033)) and a retried deploy that
+  replaces its never-healthy replicas in place ([#2951](https://github.com/reliaburger/reliaburger/issues/2951)).
   Exit test: a rolling OS update of three appliance nodes under load, where a
   volume app keeps every acknowledged write and moves once, replicated apps
   never drop below their budget, and no instance dies without its stop hook.
