@@ -157,8 +157,9 @@ pub(super) async fn node_cordon_handler(
 }
 
 /// `POST /v1/nodes/{node}/uncordon`: end the node's drain, if it has one,
-/// and clear the operator's cordon. A cordon another subsystem holds (an
-/// upgrade, an OS rollout, a fault) stays, and the answer says so.
+/// and clear the operator's cordon, in one council entry. A cordon another
+/// subsystem holds (an upgrade, an OS rollout, a fault) stays, and the
+/// answer says so.
 pub(super) async fn node_uncordon_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -189,19 +190,13 @@ pub(super) async fn node_uncordon_handler(
         details: std::collections::BTreeMap::from([("target_node".to_string(), node.clone())]),
         ..crate::bun::audit::AuditNote::default()
     });
-    // Both are no-ops when there's nothing to clear, so a retry lands.
-    for request in [
-        RaftRequest::DrainEnd {
-            node_id: node.clone(),
-        },
-        RaftRequest::Uncordon {
-            node_id: node.clone(),
-            reason: CordonReason::Operator,
-        },
-    ] {
-        if let Err(response) = write(council, request).await {
-            return response;
-        }
+    // A no-op when there's nothing to clear, so a retry lands.
+    let request = RaftRequest::Uncordon {
+        node_id: node.clone(),
+        reason: CordonReason::Operator,
+    };
+    if let Err(response) = write(council, request).await {
+        return response;
     }
     cordon_response(council, &node).await
 }

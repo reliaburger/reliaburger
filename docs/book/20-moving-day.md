@@ -356,8 +356,9 @@ pub struct DrainRecord {
 }
 ```
 
-The council holds one per draining node, in `DesiredState::drains`, and two
-Raft requests write them: `DrainStart` and `DrainEnd`. We could have written
+The council holds one per draining node, in `DesiredState::drains`.
+`DrainStart` writes it, and the operator's `Uncordon` removes it (more on
+that below). We could have written
 the drain's mark with `RaftRequest::Cordon` and kept the record somewhere
 else, and #2106 left room for that. But then the leader would make two writes
 that must agree, which is exactly what the record was built to avoid. So the
@@ -371,6 +372,49 @@ the node whose app can't move. Doing it in the state machine, from the state
 the entry applies to, means every replica records the same list. A leader
 that computed it and sent it along would be sending its own view, which might
 be a tick stale.
+
+### Ending a drain in one entry
+
+Ending a drain took us two tries. The first version had a `DrainEnd` request
+that removed the record and the drain mark and left the operator's own cordon
+alone, so `relish uncordon` wrote two entries: `DrainEnd`, then `Uncordon`.
+Both were idempotent, and a crash between them left the node cordoned, which
+is the safe side. The review let it through with a note.
+
+But look at what it was: two writes that must agree, in the chapter that
+opened by getting rid of them. A leader that died after the first left a node
+with its drain ended and the operator's cordon still on, a state no command
+asks for, until somebody ran `uncordon` again. And nothing but `uncordon`
+ever wrote `DrainEnd`. So we deleted it, and the operator's `Uncordon` ends
+the drain itself:
+
+```rust
+RaftRequest::Uncordon { node_id, reason } => {
+    if let Some(refusal) = self.refuse_cordon_write(node_id, *reason) {
+        return Some(CouncilResponse::Refused { reason: refusal });
+    }
+    self.state.cordons.clear(node_id, *reason);
+    if *reason == CordonReason::Operator && self.state.drains.remove(node_id).is_some() {
+        self.sync_drain_cordons();
+    }
+}
+```
+
+`BTreeMap::remove` hands back what it removed as an `Option`, so `is_some()`
+says whether there was a drain to end, and we only resync the marks when
+there was. `Operator` is the only reason `refuse_cordon_write` lets through
+today, so the comparison is always true. It's there for the day another
+reason can be cleared directly, which shouldn't quietly start ending drains.
+
+One thing is lost. You can't end a drain and keep your cordon in a single
+step: you'd uncordon and cordon again, and for a moment in between the node
+could take work. Nobody has asked for that, and a request nobody writes is a
+request nobody tests.
+
+Removing a variant from `RaftRequest` changes the log's format, like adding
+one. The 0.4.1 compatibility bump already covers it, and the note in
+`src/compatibility.rs` says a cluster staged from an earlier 0.4.1 nightly
+starts fresh.
 
 ### Moving without a dip
 
@@ -692,12 +736,8 @@ replica at once rather than `max_surge` at a time: a node rarely holds more
 than one or two of an app's replicas, and the spare room is checked by the
 scheduler like any placement.
 
-**Uncordon in one entry.** `relish uncordon` writes two Raft entries,
-`DrainEnd` and then `Uncordon`, and a crash between them leaves the drain
-ended and the operator's cordon still set, which a retry clears. Folding them
-into one would mean changing what `DrainEnd` means (it deliberately leaves the
-operator's own cordon) or adding a request, and the review that asked for it
-also confirmed the entries as they are, so they stay.
+**Ending a drain but keeping the cordon.** `relish uncordon` does both or
+neither, in one entry. See "Ending a drain in one entry" above.
 
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's
@@ -715,8 +755,8 @@ node running a million-task array would then wait on every chunk it held.
 somehow lost the field would otherwise load as "nothing is cordoned" and put
 work straight back on every cordoned node. Failing to load is the safer
 outcome. An older node can't read the new entries or the snapshot, which is
-what 0.4.1's compatibility bump (`src/compatibility.rs`) already says, and so for `DesiredState::drains`,
-`DrainStart` and `DrainEnd`. That
+what 0.4.1's compatibility bump (`src/compatibility.rs`) already says, and so for `DesiredState::drains`
+and `DrainStart`. That
 includes a cluster staged from an earlier 0.4.1 train nightly, whose snapshot
 has no `cordons` field, or marks without a time: it won't load, and you start
 it fresh. Before 1.0 that's the policy, not an accident.
@@ -767,8 +807,10 @@ a cancel ends them: a chunk taken back is stopped and counted until it has, so
 is a chunk of a run the leader no longer lists, and a finished chunk waiting
 to be retired isn't. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
 pins the leader's rule. The state
-machine's tests write `DrainStart` and `DrainEnd` and check the mark moves
-with them, the refusals, the forced stops and the snapshot. The API tests
+machine's tests write `DrainStart` and `Uncordon` and check the mark moves
+with them (one `Uncordon` clears the operator's mark and the drain together,
+ends a drain that had no operator mark, and leaves an upgrade's mark and
+another node's drain alone), the refusals, the forced stops and the snapshot. The API tests
 check an admin can cordon, drain and uncordon and a deployer can't; the
 task-array leader's test checks a drained node gives back a bulk array's
 chunks.

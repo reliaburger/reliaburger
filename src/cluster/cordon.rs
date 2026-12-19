@@ -84,8 +84,9 @@ impl CordonReason {
     /// reason. The others follow their subsystem's own state, which writes
     /// them in the same entry: an operator clearing an upgrade's mark would
     /// see it come back on the upgrade's next step. A drain's mark follows
-    /// its drain record (`RaftRequest::DrainStart` and `DrainEnd`), which
-    /// carries its timeout and what it forced.
+    /// its drain record, which carries its timeout and what it forced:
+    /// `RaftRequest::DrainStart` sets both, and an `Uncordon` of the
+    /// operator's reason clears both.
     pub fn set_directly(self) -> bool {
         match self {
             CordonReason::Operator => true,

@@ -2549,13 +2549,14 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
             .contains(&drained_name)
     );
 
-    // Uncordon: the drain ends, its mark goes and the daemon set reaches
-    // the node.
+    // Uncordon, in one entry: the drain ends, its mark goes and the
+    // daemon set reaches the node.
     write_through_leader(
         &nodes,
         &all,
-        RaftRequest::DrainEnd {
+        RaftRequest::Uncordon {
             node_id: drained_name.clone(),
+            reason: CordonReason::Operator,
         },
     )
     .await;
