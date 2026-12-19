@@ -255,5 +255,15 @@ class MakefileTests(unittest.TestCase):
             self.assertIn("$@", definition)
 
 
+    def test_the_run_directory_can_move_off_a_tmpfs_tmp(self):
+        # Ubuntu 26.04 mounts /tmp as tmpfs, where the disk-io fault test
+        # finds no block device; `make test-linux RUN_TMP_PARENT=/var/tmp`
+        # puts the run's directory on disk instead.
+        text = MAKEFILE.read_text()
+        self.assertIn("RUN_TMP_PARENT ?= /tmp", text.splitlines())
+        started = next(line for line in text.splitlines() if line.startswith("RUN_STARTED ="))
+        self.assertIn('mktemp -d "$(RUN_TMP_PARENT)/rbt.XXXXXX"', started)
+
+
 if __name__ == "__main__":
     unittest.main()

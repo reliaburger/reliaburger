@@ -88,7 +88,9 @@ files of its own in the target directory, so two of them side by side in one
 checkout don't mix up their runs.
 `scripts/ci/test_leftover_processes.py` fails when a new target runs nextest
 without the check and isn't on its short list of targets that start no
-process.
+process. The run's directory goes under `/tmp`; where `/tmp` is a
+tmpfs, as on Ubuntu 26.04, the disk-io fault test finds no block device to
+throttle, so run `make test-linux RUN_TMP_PARENT=/var/tmp` there.
 
 The same rule holds for every target that builds before its tests. `make
 test-linux` needs `debug/bun` with the `ebpf` feature

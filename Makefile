@@ -73,7 +73,11 @@ release: ## Compile all crates (optimised release)
 # one checkout keep apart. The directory is sticky and world-writable like
 # /tmp itself, so a root-run suite's containers, running as another user,
 # reach what it holds as they would under /tmp.
-RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && mktemp -d /tmp/rbt.XXXXXX > "$(TARGET_DIR)/test-run-$@-tmpdir" && chmod 1777 "$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+# RUN_TMP_PARENT moves it: Ubuntu 26.04 mounts /tmp as tmpfs, where the
+# disk-io fault test finds no block device, so run `make test-linux
+# RUN_TMP_PARENT=/var/tmp` there. Keep it short on macOS, for the sockets.
+RUN_TMP_PARENT ?= /tmp
+RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && mktemp -d "$(RUN_TMP_PARENT)/rbt.XXXXXX" > "$(TARGET_DIR)/test-run-$@-tmpdir" && chmod 1777 "$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
 RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
 LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-$@-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-$@-tmpdir"
 test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that no test process outlived it
