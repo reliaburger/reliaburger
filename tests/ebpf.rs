@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use reliaburger::onion::ebpf::loader::OnionEbpf;
 use reliaburger::onion::ebpf::maps::BpfServiceMap;
+use reliaburger::onion::kernel_owners;
 use reliaburger::onion::service_id::ServiceId;
 use reliaburger::onion::service_map::ServiceMap;
 use reliaburger::onion::types::BackendInstance;
@@ -4376,6 +4377,12 @@ impl Drop for OwnedPolicyFixture {
             eprintln!("test kernel ownership cleanup failed: {error}");
         }
         let _ = std::fs::remove_dir(&self.pin);
+        // A test that left its owner record behind (a refused load, a deleted
+        // ownership directory) mustn't leave it in the shared host's /run.
+        let _ = std::fs::remove_file(
+            std::path::Path::new(kernel_owners::RECORD_DIRECTORY)
+                .join(self.pin.file_name().unwrap()),
+        );
         let _ = std::fs::remove_dir(self.cgroup.join("probe"));
         let _ = std::fs::remove_dir(&self.cgroup);
     }
@@ -4599,6 +4606,239 @@ fn persistent_policy_refuses_conflicting_owners_and_retired_state() {
     )
     .unwrap();
     assert_eq!(std::fs::read_dir(&owned.pin).unwrap().count(), 0);
+}
+
+/// Unpins whatever a test leaves in a pin directory, and removes the
+/// directory and its owner record, so the shared host's /run stays clean.
+/// Removing a link's last pin detaches it.
+struct RemovePins(PathBuf);
+
+impl Drop for RemovePins {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&self.0);
+        if let Some(name) = self.0.file_name() {
+            let _ = std::fs::remove_file(
+                std::path::Path::new(kernel_owners::RECORD_DIRECTORY).join(name),
+            );
+        }
+    }
+}
+
+/// The link pins left in a pin directory, sorted.
+fn link_pins(pin: &std::path::Path) -> Vec<String> {
+    let mut left: Vec<String> = std::fs::read_dir(pin)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with("_link"))
+                .collect()
+        })
+        .unwrap_or_default();
+    left.sort();
+    left
+}
+
+fn owner_records() -> &'static std::path::Path {
+    std::path::Path::new(kernel_owners::RECORD_DIRECTORY)
+}
+
+/// A Bun that stops cleanly drops its loader and keeps its pins, so the next
+/// Bun adopts them with no gap in enforcement. If the data directory, which
+/// holds the ownership manifest, is then deleted, no Bun can ever adopt them
+/// again. The owner record in /run says whose they were, so orphan cleanup
+/// (`bun cleanup --orphans`) can tell them from a live or stopped Bun's and
+/// unhook them (#3033).
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn deleting_a_stopped_owners_data_leaves_no_hook_attached() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    // Declared after the fixture, so it unpins before the fixture's own
+    // cleanup removes the then-empty pin directory and the cgroup.
+    let _orphans = RemovePins(owned.pin.clone());
+    let loader = owned.load().unwrap();
+    assert!(loader.is_attached() && loader.sendmsg6_attached());
+    assert_eq!(
+        kernel_owners::classify(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Live
+    );
+    // A clean stop: Bun exits and its handle goes, the pins stay.
+    drop(loader);
+    assert!(matches!(
+        kernel_owners::classify(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Stopped { .. }
+    ));
+    assert_eq!(link_pins(&owned.pin).len(), 4, "a stop keeps every hook");
+    std::fs::remove_dir_all(owned.root.path().join("ownership")).unwrap();
+    let found = kernel_owners::remove_orphan(owner_records(), &owned.pin).unwrap();
+    assert!(
+        matches!(
+            found,
+            kernel_owners::PinOwner::Orphaned {
+                reason: kernel_owners::OrphanReason::DataDirectoryGone,
+                ..
+            }
+        ),
+        "{found:?}"
+    );
+    let left = link_pins(&owned.pin);
+    assert!(
+        left.is_empty(),
+        "hooks still attached after the data directory was deleted: {left:?}"
+    );
+    assert!(!owned.pin.exists());
+    assert!(
+        !owner_records()
+            .join(owned.pin.file_name().unwrap())
+            .exists()
+    );
+}
+
+/// Orphan cleanup never touches a live or stopped owner's hooks: they're
+/// what keeps surviving workloads isolated (#3033).
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn orphan_cleanup_keeps_a_live_or_stopped_owners_hooks() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    let loader = owned.load().unwrap();
+    // A running Bun whose data directory was deleted under it still holds
+    // its record, so it is live, not orphaned.
+    std::fs::rename(
+        owned.root.path().join("ownership"),
+        owned.root.path().join("moved"),
+    )
+    .unwrap();
+    assert_eq!(
+        kernel_owners::remove_orphan(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Live
+    );
+    assert_eq!(link_pins(&owned.pin).len(), 4);
+    std::fs::rename(
+        owned.root.path().join("moved"),
+        owned.root.path().join("ownership"),
+    )
+    .unwrap();
+    drop(loader);
+    assert!(matches!(
+        kernel_owners::remove_orphan(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Stopped { .. }
+    ));
+    assert_eq!(link_pins(&owned.pin).len(), 4);
+    // The next Bun adopts what was kept.
+    let loader = owned.load().unwrap();
+    assert!(loader.is_attached() && loader.sendmsg6_attached());
+}
+
+/// Retiring a stopped owner, as `bun retire` does, unhooks it and removes
+/// its owner record, so deleting the data directory afterwards leaves
+/// nothing behind (#3033).
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn retiring_a_stopped_owner_removes_its_hooks_and_record() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    drop(owned.load().unwrap());
+    let record = owner_records().join(owned.pin.file_name().unwrap());
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        written["state_directory"],
+        serde_json::json!(std::fs::canonicalize(owned.root.path().join("ownership")).unwrap())
+    );
+    OnionEbpf::retire_owned_state(
+        &owned.cgroup,
+        &owned.root.path().join("ownership"),
+        &owned.pin,
+    )
+    .unwrap();
+    assert!(link_pins(&owned.pin).is_empty());
+    assert!(!record.exists());
+    std::fs::remove_dir_all(owned.root.path().join("ownership")).unwrap();
+    assert!(link_pins(&owned.pin).is_empty());
+}
+
+/// `bun retire` and `bun cleanup --orphans`, run as an operator runs them.
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn bun_retire_and_cleanup_remove_a_stopped_nodes_hooks() {
+    assert!(ebpf_tests_enabled());
+    let bun =
+        reliaburger::testkit::bun_binary::bun_binary().unwrap_or_else(|error| panic!("{error}"));
+    let cgroup = OwnedPolicyFixture::new();
+    let data = tempfile::tempdir().unwrap();
+    let data_path = std::fs::canonicalize(data.path()).unwrap();
+    let pin = kernel_owners::pin_directory_for(&data_path);
+    let _pins = RemovePins(pin.clone());
+    let config = data.path().join("node.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[storage]\ndata = \"{}\"\n\n[ebpf]\nenabled = true\ncgroup_path = \"{}\"\n",
+            data_path.display(),
+            cgroup.cgroup.display()
+        ),
+    )
+    .unwrap();
+    let load =
+        || OnionEbpf::load_owned(None, &cgroup.cgroup, &data_path.join("kernel-policy"), &pin);
+
+    // A running owner: retire refuses and leaves its hooks.
+    let loader = load().unwrap();
+    let refused = std::process::Command::new(&bun)
+        .arg("--config")
+        .arg(&config)
+        .arg("retire")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("a running Bun holds"), "{stderr}");
+    assert_eq!(link_pins(&pin).len(), 4);
+    drop(loader);
+
+    // Stopped: retire removes everything. With `--data` and no config, the
+    // test's private cgroup comes from the manifest.
+    let retired = std::process::Command::new(&bun)
+        .arg("retire")
+        .arg("--data")
+        .arg(&data_path)
+        .output()
+        .unwrap();
+    assert!(
+        retired.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retired.stderr)
+    );
+    assert!(!pin.exists(), "retire left the pin directory");
+
+    // An orphan: cleanup removes it, with --yes and nobody to ask.
+    std::fs::remove_dir_all(data_path.join("kernel-policy")).unwrap();
+    drop(load().unwrap());
+    std::fs::remove_dir_all(data_path.join("kernel-policy")).unwrap();
+    let cleaned = std::process::Command::new(&bun)
+        .args(["cleanup", "--orphans", "--yes", "--pin-directory"])
+        .arg(&pin)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&cleaned.stdout);
+    assert!(
+        cleaned.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("removed {}", pin.display())),
+        "{stdout}"
+    );
+    assert!(!pin.exists());
 }
 
 #[test]

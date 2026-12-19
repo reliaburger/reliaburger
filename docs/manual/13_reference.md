@@ -210,6 +210,17 @@ systemd service (`relish manual appliance`):
 | `bun appliance prepare` | prepare the node from its seed: install a create seed's files, or enrol and fetch the master key, then write `node.toml`. With no seed, wait to be claimed |
 | `bun appliance console` | the node's read-only dashboard on its terminal (tty1 on an appliance): status and the claim key while it's unclaimed, then metrics, workloads, the cluster, versions and logs |
 
+Two more are for an operator on a stopped node, as root. A stop keeps
+Bun's eBPF hooks pinned in `/sys/fs/bpf/reliaburger-<hash>`, so its workloads
+stay isolated until the next Bun adopts them; these are how they go away
+(the [Linux servers guide](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md#10-removing-reliaburger-from-a-server)
+has the whole removal):
+
+| Command | What |
+|---------|------|
+| `bun retire` | remove this node's pinned eBPF hooks and maps, before deleting its data directory. Takes `--config`, or `--data DIR` for the data directory (then the cgroup comes from the data directory's own ownership record). Refuses while Bun runs on it; afterwards Bun won't start on that data directory again. `relish setup --ssh --remove` runs it |
+| `bun cleanup --orphans` | list every Bun pin directory on the host as live, stopped, orphaned (its data directory is provably gone), unverifiable (it can't be seen, for example because its disk is unmounted) or unrecorded, and remove only the orphaned ones, after asking; `--yes` doesn't ask. Each owner's record is in `/run/reliaburger/kernel-owners` |
+
 Host workloads require an explicit allowlist and `mount_isolation = false`;
 CPU/memory limits and container egress enforcement remain unavailable to them.
 While no API token exists, Bun refuses any `--listen` address that isn't a

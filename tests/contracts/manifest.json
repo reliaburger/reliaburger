@@ -5325,6 +5325,50 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-deleting_a_stopped_owners_data_leaves_no_hook_attached",
+          "binary": "reliaburger::ebpf",
+          "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+          "binary": "reliaburger::ebpf",
+          "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-retiring_a_stopped_owner_removes_its_hooks_and_record",
+          "binary": "reliaburger::ebpf",
+          "test": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+          "binary": "reliaburger::ebpf",
+          "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-persistent_policy_refuses_conflicting_owners_and_retired_state",
           "binary": "reliaburger::ebpf",
           "test": "persistent_policy_refuses_conflicting_owners_and_retired_state",
