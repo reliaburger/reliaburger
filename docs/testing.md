@@ -593,6 +593,9 @@ credentials and a real bucket, which the qualification Mac didn't have, so
 - **With `RELIABURGER_TEST_S3_URL=s3://bucket/prefix`**, it uses that bucket,
   with credentials and region from the standard `AWS_*` variables.
 
+`scripts/test-s3.sh --fetch-weed` only downloads the pinned binary and prints
+its path; the soak's `s3` feature starts its own server with it.
+
 The `S3 round trip` job in [`ci.yml`](../.github/workflows/ci.yml) runs
 `make test-s3` with nothing set, so it starts the same pinned binary a laptop
 does, with telemetry off. It runs nightly on `main`, on pushes, and on pull
@@ -2108,7 +2111,13 @@ snapshot fixtures for a pass and a fail, which `make test-ci-scripts` runs;
 tests the layer itself with a feature that lives in `testdata/`, and checks
 that no features change nothing. Every soak record also shows each node's
 lowest `MemAvailable` outside fault windows, recorded and not gated, so a
-feature's memory cost on the 2 GiB VMs shows up in the fast tiers.
+feature's memory cost on the 2 GiB VMs shows up in the fast tiers. A
+feature that needs a server on the Mac (the `gitops` feature's Git server,
+the `s3` feature's SeaweedFS) starts it under
+[`soak_host_service.py`](../scripts/release/soak_host_service.py), which
+stops it with the feature's finish, with the harness, or after a bound;
+[`test_soak_host_service.py`](../scripts/release/test_soak_host_service.py)
+checks each way, a server that ignores SIGTERM included.
 
 ### Loops on one Mac
 
