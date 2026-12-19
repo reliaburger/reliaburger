@@ -1759,7 +1759,6 @@ mod tests {
         ));
     }
 
-
     use super::{container_processes, launcher_read_patience, refuse_existing_resources};
     use crate::grill::command::{CommandOutput, RuntimeCommandExecutor};
     use std::io;
