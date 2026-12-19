@@ -15694,3 +15694,28 @@ would, and reopens the log. Without the wait, the reopen fails because the
 slow write still holds the file; with it, the pointer names the log's last
 entry. The wait has a bound of its own, twenty seconds, so the ten-second
 teardown is left only with work that is genuinely wedged.
+
+The first version checked only `make test`. But the leak report didn't say
+which suite the orphans came from, and the gated suites start far more
+processes than the portable one: `make test-cluster` runs whole clusters of
+Buns, and `make test-linux` runs owners for runc containers. So every gated
+target that starts processes now runs the same way. Make's recursive
+variables made that one line per target. A variable defined with `=` is
+expanded where it's used, not where it's defined, so `$@`, the name of the
+target being built, means `test-cluster` inside `make test-cluster` and
+`test` inside `make test`:
+
+```make
+RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && ...
+RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+```
+
+Each target gets its own start time and its own `TMPDIR`, so a `make test`
+and a `make test-cluster` side by side in one checkout don't read each
+other's files. The directory is made sticky and world-writable, as `/tmp`
+is, because `make test-linux` runs as root and its containers may run as
+another user that still needs to reach a volume under it. A rule nobody
+checks erodes, so a small Python test reads the `Makefile` and fails when a
+target runs nextest without the check, unless it's on a short list of
+targets that start no process at all: the lib-only GPU and S3 tests, the
+fuzz bodies and the cron contract crate.

@@ -179,6 +179,13 @@ class PrebuildChecker(unittest.TestCase):
         self.assertEqual(prebuild_problems(text), [])
 
 
+def recipe_nextest_line(lines):
+    """The one recipe line that runs nextest: the leftover-process check
+    (#3017) puts lines before and after it."""
+    [line] = [line for line in lines if "$(NEXTEST)" in line]
+    return line
+
+
 class MakefilePrebuilds(unittest.TestCase):
     """The real Makefile and demo scripts compile nothing twice."""
 
@@ -193,7 +200,7 @@ class MakefilePrebuilds(unittest.TestCase):
         lines = workflow_assembly.recipe((ROOT / "Makefile").read_text(), "test-linux")
         self.assertEqual(lines[:2], ["$(CARGO) test --no-run --features ebpf --lib",
                                      "$(CARGO) test --no-run --features ebpf"])
-        self.assertIn("--features ebpf", lines[2].split("$(NEXTEST)", 1)[1])
+        self.assertIn("--features ebpf", recipe_nextest_line(lines).split("$(NEXTEST)", 1)[1])
 
     def test_test_rootless_runc_builds_the_lib_tests_on_their_own_first(self):
         # It is the 24.04 privileged job's first, cold build. On 15 and 20
@@ -205,7 +212,7 @@ class MakefilePrebuilds(unittest.TestCase):
         lines = workflow_assembly.recipe((ROOT / "Makefile").read_text(), "test-rootless-runc")
         self.assertEqual(lines[:2], ["$(CARGO) test --no-run --features ebpf --lib",
                                      "$(CARGO) test --no-run --features ebpf"])
-        self.assertIn("--features ebpf", lines[2].split("$(NEXTEST)", 1)[1])
+        self.assertIn("--features ebpf", recipe_nextest_line(lines).split("$(NEXTEST)", 1)[1])
 
     def test_test_macos_builds_the_lib_tests_on_their_own_first(self):
         # The macos-15 runner has 7 GB. One build of the lib tests beside the
@@ -237,7 +244,7 @@ class MakefilePrebuilds(unittest.TestCase):
         text = (ROOT / "Makefile").read_text()
         self.assertIn("TARGET_DIR = $(or $(CARGO_TARGET_DIR),$(CURDIR)/target)", text.splitlines())
         lines = workflow_assembly.recipe(text, "test-linux")
-        self.assertIn('RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun"', lines[-1])
+        self.assertIn('RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun"', recipe_nextest_line(lines))
         self.assertFalse([line for line in text.splitlines() if "$(CURDIR)/target/" in line])
 
     def test_no_script_names_a_binary_in_the_checkouts_target_directory(self):

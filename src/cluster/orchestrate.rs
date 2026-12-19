@@ -184,6 +184,16 @@ pub(crate) fn withdrawal_backlog_warning(
     ))
 }
 
+/// The leader's clock in milliseconds since the Unix epoch, for the times
+/// its rollout advances record. A clock before 1970 reads as 0.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// One app assigned to a node, as served by `/v1/placements/{node}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeAssignment {
@@ -482,6 +492,45 @@ pub fn spawn_leader_scheduler(
                 reconstruction.check_timeout(&desired, &alive, &reports);
                 if reconstruction.phase() != ReconstructionPhase::Active {
                     continue; // still learning — hold off on scheduling
+                }
+            }
+
+            // Advance every rolling app's cluster-wide rollout (#1776): start
+            // a superseding one, finish the steps whose nodes are done, and
+            // grant new steps within the app's budget. They're committed
+            // before any node is handed the spec, so a new leader finds the
+            // same steps and doesn't spend the budget twice. After the
+            // learning period: a fresh leader grants nothing until it has
+            // heard what the nodes run.
+            let advances = super::rollout::rollout_advances(
+                &desired,
+                &reports,
+                tokio::time::Instant::now(),
+                unix_now_ms(),
+            );
+            if !advances.is_empty() {
+                wrote = true;
+                for advance in &advances {
+                    crate::diag!("scheduler: {}", super::rollout::describe_advance(advance));
+                }
+                let request = RaftRequest::RolloutsAdvanced {
+                    advances: advances.clone(),
+                };
+                let committed = match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                    // Some apps' advances may still have applied.
+                    Ok(CouncilResponse::Refused { reason }) => {
+                        crate::diag!("scheduler: {reason}");
+                        true
+                    }
+                    Ok(_) => true,
+                    Err(e) => {
+                        crate::diag!("scheduler: failed to advance rollouts: {e}");
+                        false
+                    }
+                };
+                if committed {
+                    let after = council.desired_state().await;
+                    record_rollout_events(&advances, &desired, &after, events.as_ref()).await;
                 }
             }
 
@@ -1149,6 +1198,48 @@ fn provenance_events(
             }
         })
         .collect()
+}
+
+/// Record, on this node, the events of every advance in `advances` the
+/// council applied (#1776): those whose app's rollout record moved from
+/// the generation the advance was planned from (in `before`) to the next
+/// (in `after`).
+async fn record_rollout_events(
+    advances: &[crate::meat::deploy_types::RolloutAdvance],
+    before: &crate::council::types::DesiredState,
+    after: &crate::council::types::DesiredState,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut store = events.write().await;
+    for advance in advances {
+        let applied = after
+            .rollouts
+            .get(&advance.app_id)
+            .is_some_and(|rollouts| rollouts.generation == advance.generation + 1);
+        if !applied {
+            continue;
+        }
+        let planned_from = before.rollouts.get(&advance.app_id);
+        for event in super::rollout::rollout_events(advance, planned_from) {
+            store.record_with_details(
+                now,
+                crate::bun::events::EventKind::Deploy,
+                crate::bun::events::EventSeverity::Info,
+                Some(advance.app_id.name.clone()),
+                Some(advance.app_id.namespace.clone()),
+                event.node,
+                event.message,
+                event.details,
+            );
+        }
+    }
 }
 
 /// Record `placement` events on this node.
@@ -13666,13 +13757,15 @@ mod scheduler_policy {
         assert_eq!(lapsed_nodes(&alive, &reports, GRACE), names(&["lapsed"]));
     }
 
-    /// #692's node-by-node rollout waits on the first node that hasn't
-    /// converged. A stale node can't converge, so it held every later node
-    /// on the previous spec for as long as its reports stayed away. Once
-    /// the grace moves its replica, the rollout carries on.
+    /// #692's node-by-node rollout waits on the node rolling. A stale node
+    /// can't finish its step (#1776), so it held every later node on the
+    /// previous spec for as long as its reports stayed away. Once the grace
+    /// moves its replica, its step ends and the rollout carries on.
     #[test]
     fn a_rollout_waiting_on_a_stale_node_moves_on_after_the_grace() {
-        use crate::cluster::rollout::{Release, app_shares, plan_release};
+        use crate::cluster::rollout::{
+            NodeProgress, NodeShare, Release, plan_advance, plan_release,
+        };
 
         let app = AppId::new("web", "default");
         let previous = requesting(100, Replicas::Fixed(3));
@@ -13689,20 +13782,57 @@ mod scheduler_policy {
             .entry(app.clone())
             .or_default()
             .release(&previous);
-        let released = |desired: &DesiredState| -> Vec<String> {
-            let shares = app_shares(
-                desired,
-                &AggregatedState::default(),
-                &app,
-                tokio::time::Instant::now(),
-            );
+        let on_previous = NodeShare::Converged {
+            fingerprint: crate::meat::deploy_types::rollout_fingerprint(&previous),
+            healthy: true,
+        };
+        // The leader's tick, with `stale` silent and the rest healthy on
+        // the previous spec; then what each node is handed.
+        let released = |desired: &mut DesiredState, stale: &[&str], now: u64| -> Vec<String> {
+            let mut progress = BTreeMap::new();
+            let mut shares = BTreeMap::new();
+            for placement in &desired.scheduling[&app] {
+                let reported = !stale.contains(&placement.node_id.0.as_str());
+                let share = if reported {
+                    on_previous.clone()
+                } else {
+                    NodeShare::Unsettled
+                };
+                shares.insert(placement.node_id.clone(), share.clone());
+                progress.insert(
+                    placement.node_id.clone(),
+                    NodeProgress {
+                        placed: 1,
+                        share,
+                        healthy: u32::from(reported),
+                        reported,
+                    },
+                );
+            }
+            let rollouts = desired.rollouts.get(&app).cloned();
+            if let Some(advance) = plan_advance(&app, &current, rollouts.as_ref(), &progress, now) {
+                desired
+                    .rollouts
+                    .get_mut(&app)
+                    .unwrap()
+                    .advance(
+                        &advance,
+                        &crate::meat::deploy_types::rollout_fingerprint(&current),
+                    )
+                    .unwrap();
+            }
             plan_release(&current, desired.rollouts.get(&app), &shares)
                 .into_iter()
                 .filter(|(_, release)| matches!(release, Release::Desired))
                 .map(|(node, _)| node.0)
                 .collect()
         };
-        assert_eq!(released(&desired), ["n0"], "the rollout waits on n0");
+        assert_eq!(released(&mut desired, &[], 1), ["n0"], "n0 rolls first");
+        assert_eq!(
+            released(&mut desired, &["n0"], 2),
+            ["n0"],
+            "the rollout waits on n0"
+        );
 
         let alive = names(&["n0", "n1", "n2"]);
         let members = PassMembers {
@@ -13728,7 +13858,11 @@ mod scheduler_policy {
         assert!(!nodes_of(&decision).contains(&"n0"));
         desired.scheduling.insert(app.clone(), decision.placements);
 
-        assert_eq!(released(&desired), ["n1"], "the rollout carries on");
+        assert_eq!(
+            released(&mut desired, &["n0"], 3),
+            ["n1"],
+            "the rollout carries on"
+        );
     }
 
     /// D29: three replicas, room for two. Both are placed, and the pass says
