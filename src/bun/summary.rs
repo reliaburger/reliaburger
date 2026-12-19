@@ -24,9 +24,8 @@ pub mod verdict;
 /// nodes). The summary is counts; `relish apps` and `relish nodes` list.
 pub const SUMMARY_LIST_MAX: usize = 5;
 
-/// How much of the cluster a section saw: `complete`, `partial` (counts
-/// are lower bounds; `coverage` says how many answered) or `missing`
-/// (nothing could be read, and `value` is null, which never means zero).
+/// How much a section saw: `complete`, `partial` (counts are lower
+/// bounds; see `coverage`) or `missing` (`value` is null, never zero).
 // `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -82,8 +81,8 @@ pub struct Section<T> {
     pub value: Option<T>,
 }
 
-/// What every section of the summary says about itself. Each section also
-/// has a `value`: what was seen, `null` exactly when `source` is `missing`.
+/// What each section says about itself, beside its `value` (`null`
+/// exactly when `source` is `missing`).
 // For the schema only: each section's schema refers to this one
 // definition and adds its own `value`. It mirrors `Section`'s fields and
 // their serde attributes, and the doc comment above is what a reader of
@@ -94,8 +93,7 @@ pub struct Section<T> {
 struct SectionHeader {
     /// Whether `value` covers the whole cluster.
     source: Source,
-    /// Why the section is partial or missing: which nodes didn't answer,
-    /// or which read failed. `None` when it's complete.
+    /// Which nodes didn't answer or which read failed; absent if complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     /// For a section read from every node, how many answered.
@@ -194,15 +192,14 @@ impl<T> Section<T> {
 /// `GET /v1/cluster/summary`: the whole cluster at a glance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClusterSummary {
-    /// When the node assembled this, Unix milliseconds.
+    /// When the node assembled this, Unix ms.
     pub generated_at_unix_ms: u64,
     /// The node that answered.
     pub answered_by: String,
     /// That node's build version.
     pub version: String,
-    /// Whether the caller's token is confined to some apps or namespaces:
-    /// then it counts only what it may see, and cluster-wide sections are
-    /// `missing`.
+    /// The token sees only some apps or namespaces: counts cover those,
+    /// and cluster-wide sections are `missing`.
     pub scoped: bool,
     /// Gossip membership by state.
     pub nodes: Section<NodesSection>,
@@ -212,10 +209,11 @@ pub struct ClusterSummary {
     pub gossip: Section<GossipSection>,
     /// Which build each node runs.
     pub versions: Section<VersionsSection>,
-    /// Nodes per `[resources] profile`, the most common first (#2561).
+    /// Nodes per `[resources] profile`, the most common first.
+    // #2561
     #[serde(default)]
     pub profiles: Vec<ProfileCount>,
-    /// What the scheduler has committed: requests, not measured load.
+    /// Committed requests, not measured load.
     pub capacity: Section<CapacitySection>,
     /// Measured load, from the metrics pipeline.
     pub usage: Section<UsageSection>,
@@ -233,11 +231,12 @@ pub struct ClusterSummary {
     pub alerts: Section<AlertsSection>,
     /// The certificate that expires soonest.
     pub certs: Section<CertsSection>,
-    /// GitOps sync, `None` when GitOps isn't configured.
+    /// GitOps sync, if configured.
     pub gitops: Section<GitOpsSection>,
-    /// The failover addresses and who holds each (#2109).
+    /// The failover addresses and who holds each.
+    // #2109
     pub front_door: Section<FrontDoorSection>,
-    /// Agent leases held and proposals waiting for a person.
+    /// Agent leases and waiting proposals.
     pub agents: Section<AgentsSection>,
 }
 
@@ -252,15 +251,15 @@ pub struct NodesSection {
     pub dead: u32,
     /// Nodes that left the cluster.
     pub left: u32,
-    /// Alive nodes the cordon record holds (taking no new work), for any
-    /// reason (#2106).
+    /// Alive nodes cordoned (taking no new work), for any reason.
+    // #2106
     pub cordoned: u32,
-    /// Of those, the ones an operator cordoned. A node cordoned for two
-    /// reasons counts under both.
+    /// Of those, cordoned by an operator; one cordoned twice counts twice.
     pub cordoned_by_operator: u32,
     /// Of those, the ones a bun upgrade cordoned.
     pub cordoned_by_upgrade: u32,
-    /// Of those, the ones an OS rollout cordoned (#2119).
+    /// Of those, the ones an OS rollout cordoned.
+    // #2119
     pub cordoned_by_os_rollout: u32,
     /// Of those, the ones a node-drain fault cordoned.
     pub cordoned_by_fault: u32,
@@ -276,7 +275,7 @@ pub const DISK_PRESSURE_PERCENT: f64 = 85.0;
 /// The Raft council.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CouncilSection {
-    /// The leader's node name, `None` while there isn't one.
+    /// The leader's node name, if there is one.
     pub leader: Option<String>,
     /// The current Raft term.
     pub term: u64,
@@ -288,7 +287,8 @@ pub struct CouncilSection {
     pub quorum_ok: bool,
     /// Voters more than [`LAGGING_ENTRIES`] behind the leader's log.
     pub lagging: u32,
-    /// Other leaders that serving nodes name: a split brain (#424).
+    /// Other leaders that serving nodes name: a split brain.
+    // #424
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_leaders: Vec<String>,
 }
@@ -308,8 +308,7 @@ pub struct GossipSection {
     // A 0.3.4 node doesn't report it, and then it reads as 0.
     #[serde(default)]
     pub updates_sent: u64,
-    /// When it last saw a member join, change state or leave, Unix
-    /// milliseconds.
+    /// When a member last joined, changed state or left, Unix ms.
     pub last_change_unix_ms: Option<u64>,
 }
 
@@ -342,8 +341,7 @@ pub struct ProfileCount {
     pub changes: Vec<String>,
 }
 
-/// What the scheduler has committed: the sums of requests, from the
-/// leader's view of every node's state report.
+/// Requests the scheduler has committed, summed from the leader's view.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CapacitySection {
     /// Nodes whose fresh report the totals include.
@@ -371,11 +369,10 @@ pub struct UsageSection {
     pub memory_percent: Option<f64>,
     /// Disk in use across nodes, percent of their total.
     pub disk_percent: Option<f64>,
-    /// The nodes using the most CPU, busiest first, at most
+    /// The busiest nodes by CPU, at most
     /// [`SUMMARY_LIST_MAX`].
     pub busiest: Vec<NodePercent>,
-    /// The newest sample's time, Unix milliseconds: proof the metrics
-    /// pipeline is live.
+    /// The newest sample's time, Unix ms: the metrics pipeline is live.
     pub newest_sample_unix_ms: Option<u64>,
 }
 
@@ -405,11 +402,11 @@ pub struct AppsSection {
     pub stopped: u32,
     /// The scheduler couldn't place every replica (a subset of the above).
     pub unschedulable: u32,
-    /// The worst apps, worst first, at most [`SUMMARY_LIST_MAX`]; only
-    /// apps that aren't running or stopped.
+    /// Apps neither running nor stopped, worst first, at most
+    /// [`SUMMARY_LIST_MAX`].
     pub worst: Vec<AppBrief>,
-    /// The one namespace counted (`relish status -n NS`, #2878); absent
-    /// for every namespace the caller may see.
+    /// The one namespace counted (`-n NS`); absent for all visible ones.
+    // #2878
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }
@@ -427,20 +424,21 @@ pub struct AppBrief {
     pub desired: u32,
     /// Replicas running on the nodes that answered.
     pub running: u32,
-    /// Replicas on nodes gossip calls suspect or dead (#2826).
+    /// Replicas on nodes gossip calls suspect or dead.
+    // #2826
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<UnseenReplicas>,
 }
 
-/// Replicas placed on a node gossip calls suspect or dead, so whether they
-/// still run is unknown (#2826).
+/// Replicas on a node gossip calls suspect or dead: they may not run.
+// #2826
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnseenReplicas {
     /// The node they're placed on.
     pub node: String,
     /// How many.
     pub replicas: u32,
-    /// Since when the node has been unreachable, Unix milliseconds.
+    /// Since when the node has been unreachable, Unix ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_unix_ms: Option<u64>,
 }
@@ -557,10 +555,9 @@ pub fn describe_unknown(
     text
 }
 
-/// How an app is doing, worst first: `down` (it wants replicas and none
-/// run), `degraded` (some run, not all), `troubled` (all run, but a `wtf`
-/// finding is about it; the summary never says so), `unknown` (some nodes
-/// didn't answer), `running` or `stopped` (it wants none).
+/// How an app is doing, worst first: `down` (none of its replicas run),
+/// `degraded` (some do), `troubled` (all do, but `wtf` names it; never in
+/// the summary), `unknown` (nodes didn't answer), `running`, `stopped`.
 // The variants have `//` comments, not `///`: doc comments on them would
 // make the schema a `oneOf` with a description per variant (#2829).
 #[derive(
@@ -638,16 +635,16 @@ pub struct InstancesSection {
     pub desired: u32,
     /// Instances in any other state (starting, failed, stopped).
     pub not_running: u32,
-    /// Sidecars running beside instances whose process is up (#1315).
+    /// Sidecars running.
+    // #1315: beside instances whose process is up.
     #[serde(default)]
     pub sidecars_running: u32,
-    /// Sidecars down beside instances whose process is up: in backoff,
-    /// restarting, or refused (#1315).
+    /// Sidecars backing off, restarting or refused.
     #[serde(default)]
     pub sidecars_down: u32,
 }
 
-/// Run-to-completion jobs: runs by state and the tasks behind them.
+/// Jobs: runs by state and the tasks behind them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct JobsSection {
     /// Job runs running now.
@@ -660,8 +657,8 @@ pub struct JobsSection {
     pub succeeded_last_hour: u32,
     /// Runs that failed, or finished with failed tasks, in the last hour.
     pub failed_last_hour: u32,
-    /// The last-hour counts are lower bounds: the cluster has dropped some
-    /// of a namespace's finished runs from the last hour (#2643).
+    /// The last-hour counts are lower bounds: some runs were dropped.
+    // #2643
     // It keeps only each namespace's newest finished runs.
     pub last_hour_at_least: bool,
     /// Job definitions with a schedule (`cron`).
@@ -671,9 +668,9 @@ pub struct JobsSection {
 /// Whether log ingestion is live.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogsSection {
-    /// The newest line any node ingested, Unix milliseconds.
+    /// The newest line any node ingested, Unix ms.
     pub newest_unix_ms: Option<u64>,
-    /// The node whose newest line is oldest: ingestion is behind there.
+    /// The node whose newest line is oldest: ingestion lags there.
     pub slowest: Option<NodeTime>,
 }
 
@@ -682,7 +679,7 @@ pub struct LogsSection {
 pub struct NodeTime {
     /// The node.
     pub node: String,
-    /// Unix milliseconds.
+    /// Unix ms.
     pub unix_ms: u64,
 }
 
@@ -707,7 +704,8 @@ pub struct FaultBrief {
     pub namespace: Option<String>,
     /// Seconds until it expires.
     pub remaining_seconds: u64,
-    /// When it started, in Unix seconds (#2843).
+    /// When it started, in Unix seconds.
+    // #2843
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_unix_secs: Option<u64>,
     /// How long it was asked to run, in seconds; zero for a kill.
@@ -716,7 +714,8 @@ pub struct FaultBrief {
     /// Why it was injected: `--reason`, or a scenario step's description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The injection it copies, `node/id`; copies count once (#2876).
+    /// The injection it copies, `node/id`; copies count once.
+    // #2876
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection: Option<String>,
 }
@@ -735,7 +734,7 @@ pub struct AlertsSection {
 pub struct CertsSection {
     /// Certificates seen.
     pub count: u32,
-    /// The one that expires first; `None` when none were seen.
+    /// The one that expires first, if any were seen.
     pub soonest: Option<CertBrief>,
 }
 
@@ -748,7 +747,8 @@ pub struct CertBrief {
     pub not_after_unix_seconds: u64,
 }
 
-/// The cluster's failover addresses (#2109): one entry per address.
+/// The cluster's failover addresses, one entry each.
+// #2109
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FrontDoorSection {
     /// Each declared address, by name.
@@ -796,13 +796,12 @@ pub struct GitOpsSection {
     pub error: Option<String>,
 }
 
-/// Agent leases held and proposals waiting for a person, as far as the
-/// caller's scope reaches.
+/// Agent leases held and proposals waiting for a person, in scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentsSection {
     /// Live leases.
     pub leases: u32,
-    /// The first few, in target order, at most [`SUMMARY_LIST_MAX`].
+    /// In target order, at most [`SUMMARY_LIST_MAX`].
     pub first_leases: Vec<LeaseBrief>,
     /// Proposals waiting for approval.
     pub waiting: u32,
@@ -840,9 +839,9 @@ pub struct ProposalBrief {
     pub namespace: String,
     /// The touched apps' names.
     pub apps: Vec<String>,
-    /// When it was made, Unix milliseconds on the leader's clock.
+    /// When it was made, Unix ms on the leader's clock.
     pub created_at_unix_ms: u64,
-    /// Why it can't apply as it stands; `None` while it still can.
+    /// Why it can't apply as it stands, if it can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
 }

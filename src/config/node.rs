@@ -1054,11 +1054,10 @@ impl Default for ResourcesSection {
     }
 }
 
-/// What a node is sized for (`[resources] profile`).
-///
-/// One switch on the same binary and cluster formats: `relish setup
-/// --profile lite` writes it, and Bun reads it for the few things that have
-/// no key of their own. It's per node, so a cluster can mix them.
+/// What a node is sized for (`[resources] profile`), per node.
+// One switch on the same binary and cluster formats: `relish setup
+// --profile lite` writes it, and Bun reads it for the few things that have
+// no key of their own. It's per node, so a cluster can mix them.
 #[derive(
     Debug,
     Clone,
@@ -1077,8 +1076,8 @@ pub enum NodeProfile {
     /// A node with 2 GiB of memory or more.
     #[default]
     Standard,
-    /// A node with 1 GiB of memory: coarse metrics, a smaller metrics
-    /// buffer and a cap on the API's open connections.
+    /// 1 GiB of memory: coarse metrics, a smaller buffer, fewer API
+    /// connections.
     Lite,
 }
 

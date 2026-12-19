@@ -57,9 +57,8 @@ pub const HINTS: &[&str] = &[
     INSTANCES_HINT,
 ];
 
-/// The cluster's verdict: `healthy`, `degraded` (something needs looking
-/// at, and the cluster still serves) or `down` (the council lost its quorum
-/// or its leader: nothing can change).
+/// `healthy`, `degraded` (needs a look; still serving) or `down` (the
+/// council lost its quorum or leader: nothing can change).
 // `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -121,8 +120,8 @@ pub enum WtfCheck {
     },
 }
 
-/// How much one line of the screen needs attention: `quiet`, `note` (worth
-/// knowing, not a problem), `problem` (the cluster is degraded) or `down`.
+/// A line's attention: `quiet`, `note` (not a problem), `problem` (the
+/// cluster is degraded) or `down`.
 // `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -147,8 +146,7 @@ pub struct Line {
     pub text: String,
     /// How much it needs attention.
     pub mark: Mark,
-    /// The command that shows the detail, on a line that needs attention;
-    /// absent on the others.
+    /// The command with the detail, on a line that needs attention.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }

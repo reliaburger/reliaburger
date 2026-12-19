@@ -1978,6 +1978,15 @@ adds it), so the fifteen sections don't each say so. And the longest
 descriptions lost the sentences that explained the code rather than the
 field. `schema status` came back to 38.6 KB, under the 40 KiB it had.
 
+By 0.4.1 the schema had grown back to within 91 bytes of the limit, and
+the two sidecar counts in the instances section took it over. We shrank it
+again rather than raise the limit. Issue numbers moved from the doc
+comments a reader of the schema sees into `//` comments beside them,
+"Unix milliseconds" became "Unix ms", and the longest descriptions (`Source`,
+`AppState`, `Verdict`, `Mark`, `NodeProfile`, the section header and a
+dozen fields) were cut to what an agent needs. That left `schema status` at
+39.9 KB, a kilobyte under the limit.
+
 ### `relish apps` and `relish nodes`
 
 `relish apps` is one row per app, problems first:
