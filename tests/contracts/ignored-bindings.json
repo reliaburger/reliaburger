@@ -1915,6 +1915,24 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_rollout_finishes_once_through_a_leader_kill",
+    "binary": "reliaburger::placement",
+    "test": "a_rollout_finishes_once_through_a_leader_kill"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+    "binary": "reliaburger::placement",
+    "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+    "binary": "reliaburger::placement",
+    "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying",
     "binary": "reliaburger::placement",
     "test": "bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying"

@@ -9461,7 +9461,76 @@
         "Re-applying the identical failed spec keeps RolloutFailed; only a different spec clears it."
       ],
       "boundaries": [
-        "Rollout progress comes from node reports; full leader-coordinated rollouts with a cluster-wide budget are not claimed."
+        "Rollout progress comes from node reports; the cluster-wide budget held in Raft is issue-1776-leader-coordinated-rollouts."
+      ]
+    },
+    {
+      "id": "issue-1776-leader-coordinated-rollouts",
+      "issue": 1776,
+      "promise": "The leader runs each rollout within one cluster-wide surge and unavailable budget held in Raft: a leader killed mid-rollout is replaced by one that finishes the same rollout without rolling a node twice, and a newer spec applied mid-rollout supersedes it and ends at the newer version on every node.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-1776-a_rollout_finishes_once_through_a_leader_kill",
+          "binary": "reliaburger::placement",
+          "test": "a_rollout_finishes_once_through_a_leader_kill",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-1776-a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "binary": "reliaburger::placement",
+          "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The council refuses a rollout advance planned from an older record, one for a spec that is no longer current, and one whose steps spend more surge than the budget."
+      ],
+      "boundaries": [
+        "The budget-never-exceeded property is a unit proptest over the leader's planner and the council's apply; the cluster tests cover a leader kill and a superseding deploy, not every failure.",
+        "The node that was killed may take a second step after it restarts; every other node takes one."
+      ]
+    },
+    {
+      "id": "issue-2951-replace-never-healthy-in-place",
+      "issue": 2951,
+      "promise": "A deploy over replicas that never became healthy replaces them in place: each node stops them before it starts the new ones, so it never runs a new replica beside an old one, and nothing is rolled back or marked RolloutFailed.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-2951-a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "binary": "reliaburger::placement",
+          "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A replica that was ready once, even one that has failed since, is rolled over as before."
+      ],
+      "boundaries": [
+        "The room-for-one capacity case needs resource requests, which ProcessGrill refuses, so the agent unit tests cover it with a runc mock grill."
       ]
     },
     {

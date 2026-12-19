@@ -1006,6 +1006,7 @@ mod tests {
                     history,
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
+                    rollouts: Vec::new(),
                 })
             }),
         }

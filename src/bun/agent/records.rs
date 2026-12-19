@@ -69,6 +69,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     instance_id: id.clone(),
                 })?;
         instance.state = state;
+        instance.became_ready |= state == ContainerState::Running;
         Ok(())
     }
 
@@ -938,6 +939,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 identity_mount,
                 launch_failure: None,
                 restart_cause: None,
+                became_ready: true,
             };
             self.supervisor
                 .instances
