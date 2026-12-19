@@ -2,7 +2,7 @@
 #
 # Run COMMAND (the nextest run `make test-s3` passes in) against an S3 bucket.
 #
-# The two S3 tests read the bucket from RELIABURGER_TEST_S3_URL and the
+# The S3 tests read the bucket from RELIABURGER_TEST_S3_URL and the
 # client's endpoint, region and credentials from the standard AWS_*
 # variables. This script supplies them in one of three ways:
 #
