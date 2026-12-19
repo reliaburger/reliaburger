@@ -192,7 +192,7 @@ pub const GROUPS: &[CommandGroup] = &[
             label: "images and volumes",
             path: "11_images-and-volumes.md",
         }],
-        commands: &["images", "build", "snapshot"],
+        commands: &["images", "build", "volumes", "snapshot"],
     },
     CommandGroup {
         title: "Upgrades and GitOps",
