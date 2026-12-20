@@ -1,0 +1,13 @@
++ relish cordon rb-b61af60035e1-2 (read-only token)
+error: API error (status 403): insufficient permissions: requires admin role
+exit=1
++ relish drain rb-b61af60035e1-2 --no-wait (read-only token)
+error: API error (status 403): insufficient permissions: requires admin role
+exit=1
++ relish uncordon rb-b61af60035e1-1 (read-only token)
+error: API error (status 403): insufficient permissions: requires admin role
+exit=1
++ drain status (read-only token)
+rb-b61af60035e1-1: drained (started by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923)
+  stays    default/ship replica 1: a daemon set runs on every node
+rb-b61af60035e1-1 is drained and stays cordoned: do the maintenance, then `relish uncordon rb-b61af60035e1-1`

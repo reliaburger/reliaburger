@@ -1347,6 +1347,23 @@ crashes or fails its health check restarts on the old version, and the next
 deploy rolls it, even when the two versions differ only in their environment,
 resources or command.
 
+Replicas that never became healthy (a first start that failed, or a version
+whose check never passed) have nothing to keep serving, so a deploy over them
+doesn't roll. Each node stops them first and starts the new ones in the room
+they leave, so it never needs room for both. Nothing is rolled back if the new
+ones fail too. When the deploy was a retry of the version those replicas ran,
+which is how the cluster retries a first deploy, the app isn't marked
+`RolloutFailed` either. A new version that fails there is marked, as any
+failed rollout is.
+
+Two kinds of replica never count as never healthy, so a deploy rolls over
+them as usual. An app with no health check is healthy as soon as it runs,
+even one that then crash-loops. And a replica on its first attempt, still
+inside its `startup_timeout`, may yet pass its check. Once it has restarted
+or been given up, it counts. A replica that was healthy once is rolled over
+too, even if it has failed since. After a `bun` restart a replica with a
+health check has to pass it again before it counts as having been healthy.
+
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
 nodes that already run it keep it, the rest stay on the previous version, and
