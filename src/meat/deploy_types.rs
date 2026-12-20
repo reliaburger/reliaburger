@@ -380,9 +380,12 @@ pub struct AppRollouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<ClusterRollout>,
     /// The last [`ROLLOUT_HISTORY_PER_APP`] rollouts that ended, oldest
-    /// first: completed, superseded by a newer spec, or failed.
+    /// first: completed, superseded by a newer spec, or failed. Each is
+    /// kept as a summary, not with its steps (#3077): the council clones
+    /// this record every tick, and a daemon app's rollout can have a
+    /// thousand steps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history: Vec<ClusterRollout>,
+    pub history: Vec<RolloutSummary>,
     /// Moves by one with every [`RolloutAdvance`] applied, so the leader's
     /// next advance is refused if it was planned from an older record.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -529,6 +532,57 @@ impl ClusterRollout {
     }
 }
 
+/// An ended rollout as the council keeps it (#3077): what it rolled to,
+/// how it ended and how many steps it took, without the steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutSummary {
+    /// Counts the app's rollouts from 1.
+    pub id: u64,
+    /// [`rollout_fingerprint`] of the version it rolled to.
+    pub fingerprint: String,
+    /// The version's image, for people reading the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A new version, or one the app ran before.
+    pub kind: RolloutKind,
+    /// What the rollout could spend at once.
+    pub budget: RolloutBudget,
+    /// When the leader started it, in milliseconds since the Unix epoch.
+    pub started_at_unix_ms: u64,
+    /// When it ended, in milliseconds since the Unix epoch.
+    pub finished_at_unix_ms: u64,
+    /// How it ended.
+    pub outcome: RolloutOutcome,
+    /// How many steps it granted, those it handed on to a superseding
+    /// rollout included.
+    pub steps: u64,
+    /// How many distinct nodes it granted a step.
+    pub nodes: u32,
+}
+
+impl RolloutSummary {
+    /// The summary of `rollout`, which ended `outcome` at `at`.
+    pub fn of(rollout: &ClusterRollout, outcome: RolloutOutcome, at: u64) -> Self {
+        let nodes: std::collections::BTreeSet<&str> = rollout
+            .steps
+            .iter()
+            .map(|step| step.node.as_str())
+            .collect();
+        Self {
+            id: rollout.id,
+            fingerprint: rollout.fingerprint.clone(),
+            image: rollout.image.clone(),
+            kind: rollout.kind,
+            budget: rollout.budget,
+            started_at_unix_ms: rollout.started_at_unix_ms,
+            finished_at_unix_ms: at,
+            outcome,
+            steps: rollout.steps_dropped + rollout.steps.len() as u64,
+            nodes: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
 /// One app's change to its rollout record, as the leader plans it each
 /// tick and commits it (`RaftRequest::RolloutsAdvanced`, #1776).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,14 +651,13 @@ impl AppRollouts {
         let mut next = self.clone();
         let at = advance.at_unix_ms;
         if let Some(start) = &advance.start {
-            if let Some(mut ended) = next.active.take() {
-                ended.outcome = Some(if next.failed_for(&ended.fingerprint).is_some() {
+            if let Some(ended) = next.active.take() {
+                let outcome = if next.failed_for(&ended.fingerprint).is_some() {
                     RolloutOutcome::Failed
                 } else {
                     RolloutOutcome::Superseded
-                });
-                ended.finished_at_unix_ms = Some(at);
-                next.end(ended);
+                };
+                next.end(RolloutSummary::of(&ended, outcome, at));
             }
             next.active = Some(start.clone());
         }
@@ -640,11 +693,9 @@ impl AppRollouts {
         }
         active.trim_steps();
         if advance.complete
-            && let Some(mut ended) = next.active.take()
+            && let Some(ended) = next.active.take()
         {
-            ended.outcome = Some(RolloutOutcome::Completed);
-            ended.finished_at_unix_ms = Some(at);
-            next.end(ended);
+            next.end(RolloutSummary::of(&ended, RolloutOutcome::Completed, at));
         }
         next.generation += 1;
         *self = next;
@@ -652,7 +703,7 @@ impl AppRollouts {
     }
 
     /// Keep an ended rollout in the history, dropping the oldest.
-    fn end(&mut self, ended: ClusterRollout) {
+    fn end(&mut self, ended: RolloutSummary) {
         self.history.push(ended);
         let excess = self.history.len().saturating_sub(ROLLOUT_HISTORY_PER_APP);
         self.history.drain(..excess);
@@ -663,8 +714,8 @@ impl AppRollouts {
         let last = self
             .active
             .iter()
-            .chain(self.history.iter())
             .map(|rollout| rollout.id)
+            .chain(self.history.iter().map(|ended| ended.id))
             .max()
             .unwrap_or(0);
         last + 1

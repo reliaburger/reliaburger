@@ -1299,9 +1299,11 @@ prints `warning: history incomplete: …` on stderr.
 In a cluster it then lists the app's rollouts from the council: the last ten
 that ended and the one in flight, each with its kind (`deploy` or
 `rollback`), version, outcome (`completed`, `superseded`, `failed` or `in
-flight`) and budget, and under each its steps: the node, the version it rolled
-to, what it spent of the budget, and when the leader granted it and saw it
-finish. `-o json` prints both, as `history` and `rollouts`. The leader also
+flight`) and budget. An ended rollout says how many steps it took on how many
+nodes; the one in flight lists its steps: the node, the version it rolls to,
+what it spends of the budget, and when the leader granted it and saw it
+finish. `-o json` prints them as `history`, `rollouts` (the ended ones) and
+`in_flight`. The leader also
 records every rollout's start, each step and the end as `deploy` events, so
 `relish events --app web` shows a rollout as it happens.
 

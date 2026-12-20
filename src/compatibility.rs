@@ -489,6 +489,11 @@ pub struct Compatibility {
 /// and `generation` in the council's rollout records, and the
 /// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
 /// can't read the entry; this bump already keeps it out of the cluster.
+/// Ended rollouts kept as summaries (#3077): `AppRollouts::history` holds
+/// `RolloutSummary` entries (id, version, kind, budget, times, outcome and
+/// step and node counts) instead of whole `ClusterRollout`s with their
+/// steps; and `GET /v1/deploys/history` serves them as `rollouts`, with the
+/// rollout in flight as `rollout_in_flight`.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

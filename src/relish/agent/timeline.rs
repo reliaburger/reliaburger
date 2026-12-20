@@ -1007,6 +1007,7 @@ mod tests {
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
                     rollouts: Vec::new(),
+                    rollout_in_flight: None,
                     rollout_waiting_on: Vec::new(),
                 })
             }),

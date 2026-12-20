@@ -5659,12 +5659,45 @@ const LEADER_KILL_PORT: u16 = 18_095;
 /// `web` uses.
 const SUPERSEDING_PORT: u16 = 18_096;
 
-/// The rollout generations (`-g{n}-`) of `web` each node has run, added to
-/// `seen` from what each node runs now.
-async fn note_web_generations(
-    nodes: &[&Node],
-    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-) {
+/// What a #1776 cluster test saw of `web` while it rolled.
+#[derive(Debug, Default)]
+struct WebSeen {
+    /// The rollout generations (`-g{n}-`) each node has run.
+    generations: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Every step seen in the rollout in flight: rollout id, node, grant
+    /// time and version. The council keeps only a summary of an ended
+    /// rollout (#3077), so the steps are read while it runs.
+    steps: std::collections::BTreeSet<(u64, String, u64, String)>,
+}
+
+impl WebSeen {
+    /// The steps seen in rollout `id` on `node`.
+    fn steps_on(&self, id: u64, node: &str) -> Vec<&(u64, String, u64, String)> {
+        self.steps
+            .iter()
+            .filter(|(rollout, on, ..)| *rollout == id && on == node)
+            .collect()
+    }
+}
+
+/// Note what each node runs now and the steps of the rollout in flight.
+async fn note_web_generations(nodes: &[&Node], seen: &mut WebSeen) {
+    for node in nodes {
+        if let Some(active) = web_rollouts(node)
+            .await
+            .and_then(|rollouts| rollouts.active)
+        {
+            for step in &active.steps {
+                seen.steps.insert((
+                    active.id,
+                    step.node.clone(),
+                    step.granted_at_unix_ms,
+                    step.fingerprint.clone(),
+                ));
+            }
+            break;
+        }
+    }
     let (_, generated) = web_rollout_view(nodes).await;
     for id in generated {
         let Some((node, instance)) = id.split_once('/') else {
@@ -5676,7 +5709,8 @@ async fn note_web_generations(
         else {
             continue;
         };
-        seen.entry(node.to_string())
+        seen.generations
+            .entry(node.to_string())
             .or_default()
             .insert(generation.to_string());
     }
@@ -5687,7 +5721,7 @@ async fn note_web_generations(
 async fn wait_for_web_rollout_of(
     nodes: &[&Node],
     version: &str,
-    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    seen: &mut WebSeen,
 ) -> reliaburger::meat::deploy_types::AppRollouts {
     // Inside the placement suite's 180 s limit, so a stuck rollout says
     // what it was waiting for.
@@ -5708,7 +5742,7 @@ async fn wait_for_web_rollout_of(
             }
             let released = rollouts.last_released().and_then(web_version) == Some(version);
             let completed = rollouts.history.last().is_some_and(|ended| {
-                ended.outcome == Some(reliaburger::meat::deploy_types::RolloutOutcome::Completed)
+                ended.outcome == reliaburger::meat::deploy_types::RolloutOutcome::Completed
             });
             if released && completed && rollouts.active.is_none() {
                 return rollouts;
@@ -5763,7 +5797,7 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
         wait_for_released_web(live[0], 1).await;
     }
 
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = WebSeen::default();
     {
         let live: Vec<&Node> = nodes.iter().flatten().collect();
         apply_web(live[0], &slow_web("v2", true, LEADER_KILL_PORT)).await;
@@ -5821,15 +5855,10 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
     // is rollout 1, and it is the only one that ended.
     let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
     assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
-    let record = &rollouts.history[0];
     for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
-        let steps = record
-            .steps
-            .iter()
-            .filter(|step| step.node == *name)
-            .count();
-        assert_eq!(steps, 1, "{name} took {steps} steps: {record:#?}");
-        let generations = seen.get(*name).map_or(0, |set| set.len());
+        let steps = seen.steps_on(1, name).len();
+        assert_eq!(steps, 1, "{name} took {steps} steps: {:#?}", seen.steps);
+        let generations = seen.generations.get(*name).map_or(0, |set| set.len());
         assert_eq!(
             generations, 1,
             "{name} rolled web {generations} times: {seen:?}"
@@ -5837,12 +5866,12 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
     }
     // The killed node's replica died with it; coming back, it may start
     // its old version first and then take its step. Never more than that.
-    let steps = record
-        .steps
-        .iter()
-        .filter(|step| step.node == leader_name)
-        .count();
-    assert!(steps <= 2, "{leader_name} took {steps} steps: {record:#?}");
+    let steps = seen.steps_on(1, leader_name).len();
+    assert!(
+        steps <= 2,
+        "{leader_name} took {steps} steps: {:#?}",
+        seen.steps
+    );
 
     root.cancel();
     for node in nodes.iter().flatten() {
@@ -5870,7 +5899,7 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = WebSeen::default();
     apply_web(nodes[0], &slow_web("v2", true, SUPERSEDING_PORT)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
@@ -5889,7 +5918,7 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
 
     use reliaburger::meat::deploy_types::RolloutOutcome;
-    let outcomes: Vec<(u64, Option<RolloutOutcome>)> = rollouts
+    let outcomes: Vec<(u64, RolloutOutcome)> = rollouts
         .history
         .iter()
         .map(|ended| (ended.id, ended.outcome))
@@ -5897,8 +5926,8 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     assert_eq!(
         outcomes,
         [
-            (1, Some(RolloutOutcome::Superseded)),
-            (2, Some(RolloutOutcome::Completed))
+            (1, RolloutOutcome::Superseded),
+            (2, RolloutOutcome::Completed)
         ],
         "{:#?}",
         rollouts.history
@@ -5909,14 +5938,14 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let fingerprint = reliaburger::meat::deploy_types::rollout_fingerprint(&v3);
     assert_eq!(rollouts.history[1].fingerprint, fingerprint);
     for node in &nodes {
-        let to_v3 = rollouts.history[1]
-            .steps
+        let to_v3 = seen
+            .steps_on(2, &node.name)
             .iter()
-            .any(|step| step.node == node.name && step.fingerprint == fingerprint);
+            .any(|(.., version)| *version == fingerprint);
         assert!(
             to_v3,
             "{} never stepped to v3: {:#?}",
-            node.name, rollouts.history
+            node.name, seen.steps
         );
     }
     // `relish history` and `relish events` read the same rollouts: the

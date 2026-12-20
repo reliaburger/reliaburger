@@ -33,7 +33,8 @@ use crate::config::app::AppSpec;
 use crate::council::types::DesiredState;
 use crate::meat::deploy_types::{
     AppRollouts, ClusterRollout, DeployConfig, DeployStrategy, NodeStep, RolloutAdvance,
-    RolloutBudget, RolloutKind, RolloutOutcome, rollout_fingerprint, version_fingerprint,
+    RolloutBudget, RolloutKind, RolloutOutcome, RolloutSummary, rollout_fingerprint,
+    version_fingerprint,
 };
 use crate::meat::{AppId, NodeId};
 use crate::reporting::aggregator::AggregatedState;
@@ -396,7 +397,7 @@ pub fn plan_advance(
         });
         let completed_last = !elsewhere
             && record.history.last().is_some_and(|ended| {
-                ended.outcome == Some(RolloutOutcome::Completed) && ended.fingerprint == fingerprint
+                ended.outcome == RolloutOutcome::Completed && ended.fingerprint == fingerprint
             });
         if everywhere || completed_last || gate.failed {
             return None;
@@ -538,80 +539,194 @@ pub struct RolloutEvent {
     pub details: BTreeMap<String, String>,
 }
 
-/// The events `advance` makes once committed: the rollout it started (and
-/// the one it superseded, from `before`, the record it was planned from),
-/// each step it granted or finished, and its completion.
-pub fn rollout_events(advance: &RolloutAdvance, before: Option<&AppRollouts>) -> Vec<RolloutEvent> {
-    let previous = before.and_then(|before| before.active.as_ref());
-    let Some(rollout) = advance.start.as_ref().or(previous) else {
+/// The events between two records of `app_id`'s rollouts the leader has
+/// seen committed: `before`, the last it saw, and `after` (#3076).
+///
+/// Reading them from the committed record, not from the leader's own
+/// writes, means an advance whose write timed out but committed later
+/// still has its events: the next record the leader reads shows it. Each
+/// step is told apart by its node and its grant time.
+pub fn rollout_events(
+    app_id: &AppId,
+    before: &AppRollouts,
+    after: &AppRollouts,
+) -> Vec<RolloutEvent> {
+    if before.generation == after.generation {
         return Vec::new();
-    };
-    let app = &advance.app_id;
-    let id = rollout.id;
-    let base = |kind: &str| {
+    }
+    let mut events = Vec::new();
+    let was = before.active.as_ref();
+    let base = |id: u64, kind: &str, fingerprint: &str| {
         BTreeMap::from([
             ("rollout".to_string(), id.to_string()),
             ("event".to_string(), kind.to_string()),
-            ("fingerprint".to_string(), rollout.fingerprint.clone()),
+            ("fingerprint".to_string(), fingerprint.to_string()),
         ])
     };
-    let mut events = Vec::new();
-    if let Some(start) = &advance.start {
-        let version = start
-            .image
+    let ended_before = |id: u64| before.history.iter().any(|ended| ended.id == id);
+    let known_before = |id: u64| was.is_some_and(|active| active.id == id) || ended_before(id);
+    // A rollout that started since: the active one, or one that already
+    // ended (it started and ended between two reads).
+    let started: Vec<(u64, String, Option<String>, RolloutKind, RolloutBudget)> = after
+        .history
+        .iter()
+        .filter(|ended| !known_before(ended.id))
+        .map(|ended| {
+            (
+                ended.id,
+                ended.fingerprint.clone(),
+                ended.image.clone(),
+                ended.kind,
+                ended.budget,
+            )
+        })
+        .chain(
+            after
+                .active
+                .iter()
+                .filter(|active| !known_before(active.id))
+                .map(|active| {
+                    (
+                        active.id,
+                        active.fingerprint.clone(),
+                        active.image.clone(),
+                        active.kind,
+                        active.budget,
+                    )
+                }),
+        )
+        .collect();
+    let mut superseded = was.map(|active| active.id);
+    for (id, fingerprint, image, kind, budget) in &started {
+        let version = image
             .clone()
-            .unwrap_or_else(|| start.fingerprint.chars().take(12).collect());
-        let kind = match start.kind {
+            .unwrap_or_else(|| fingerprint.chars().take(12).collect());
+        let kind = match kind {
             RolloutKind::Deploy => "deploy",
             RolloutKind::Rollback => "rollback",
         };
         let mut message = format!(
-            "rollout {id} of {app} started: {kind} to {version}, max_surge {}, max_unavailable {}",
-            start.budget.max_surge, start.budget.max_unavailable
+            "rollout {id} of {app_id} started: {kind} to {version}, max_surge {}, max_unavailable {}",
+            budget.max_surge, budget.max_unavailable
         );
-        let mut details = base("started");
+        let mut details = base(*id, "started", fingerprint);
         details.insert("kind".into(), kind.into());
-        if let Some(superseded) = previous {
-            message.push_str(&format!("; it supersedes rollout {}", superseded.id));
-            details.insert("supersedes".into(), superseded.id.to_string());
+        if let Some(old) = superseded.take() {
+            message.push_str(&format!("; it supersedes rollout {old}"));
+            details.insert("supersedes".into(), old.to_string());
         }
         events.push(RolloutEvent {
             node: None,
             message,
             details,
         });
+        superseded = Some(*id);
     }
-    for node in &advance.finish {
-        let mut details = base("step-finished");
-        details.insert("node".into(), node.clone());
+    // Steps, by node and grant time, in the rollout that was in flight and
+    // the one in flight now.
+    let same_step = |a: &NodeStep, b: &NodeStep| {
+        a.node == b.node && a.granted_at_unix_ms == b.granted_at_unix_ms
+    };
+    let step_before = |step: &NodeStep| {
+        was.and_then(|active| active.steps.iter().find(|old| same_step(old, step)))
+    };
+    let mut finished: Vec<(u64, &str, &str)> = Vec::new();
+    let mut granted: Vec<(u64, &NodeStep, &str)> = Vec::new();
+    if let Some(now) = &after.active {
+        for step in &now.steps {
+            let old = step_before(step);
+            let carried = step.granted_at_unix_ms < now.started_at_unix_ms;
+            if old.is_none() && !carried {
+                granted.push((now.id, step, &now.fingerprint));
+            }
+            if !step.in_flight() && old.is_none_or(|old| old.in_flight()) {
+                finished.push((now.id, &step.node, &now.fingerprint));
+            }
+        }
+    }
+    // The rollout that was in flight and has completed since: its steps
+    // still in flight then finished with it.
+    let completed: Vec<&RolloutSummary> = after
+        .history
+        .iter()
+        .filter(|ended| !ended_before(ended.id) && ended.outcome == RolloutOutcome::Completed)
+        .collect();
+    if let Some(active) = was
+        && completed.iter().any(|ended| ended.id == active.id)
+    {
+        for step in active.in_flight() {
+            finished.push((active.id, &step.node, &active.fingerprint));
+        }
+    }
+    for (id, node, fingerprint) in finished {
+        let mut details = base(id, "step-finished", fingerprint);
+        details.insert("node".into(), node.to_string());
         events.push(RolloutEvent {
-            node: Some(node.clone()),
-            message: format!("rollout {id} of {app}: {node} finished its step"),
+            node: Some(node.to_string()),
+            message: format!("rollout {id} of {app_id}: {node} finished its step"),
             details,
         });
     }
-    for step in &advance.grant {
-        let mut details = base("step-granted");
+    for (id, step, fingerprint) in granted {
+        let mut details = base(id, "step-granted", fingerprint);
         details.insert("node".into(), step.node.clone());
         details.insert("surge".into(), step.surge.to_string());
         details.insert("unavailable".into(), step.unavailable.to_string());
         events.push(RolloutEvent {
             node: Some(step.node.clone()),
             message: format!(
-                "rollout {id} of {app}: {} may roll its share (surge {}, unavailable {})",
+                "rollout {id} of {app_id}: {} may roll its share (surge {}, unavailable {})",
                 step.node, step.surge, step.unavailable
             ),
             details,
         });
     }
-    if advance.complete {
+    for ended in completed {
         events.push(RolloutEvent {
             node: None,
-            message: format!("rollout {id} of {app} completed on every node"),
-            details: base("completed"),
+            message: format!("rollout {} of {app_id} completed on every node", ended.id),
+            details: base(ended.id, "completed", &ended.fingerprint),
         });
     }
     events
+}
+
+/// The leader's memory of the rollout records it has seen committed, so
+/// it can turn each change into events ([`rollout_events`], #3076). It
+/// lives in memory only: a new leader's first read is its baseline, and
+/// what changed before that has no events from it.
+#[derive(Debug, Default)]
+pub struct RolloutObserver {
+    seen: HashMap<AppId, AppRollouts>,
+}
+
+impl RolloutObserver {
+    /// The events since the last read, for every app whose record moved.
+    /// An app seen for the first time is the baseline: no events.
+    pub fn observe(&mut self, desired: &DesiredState) -> Vec<(AppId, RolloutEvent)> {
+        self.seen
+            .retain(|app_id, _| desired.rollouts.contains_key(app_id));
+        let mut events = Vec::new();
+        let mut apps: Vec<(&AppId, &AppRollouts)> = desired.rollouts.iter().collect();
+        apps.sort_by(|a, b| a.0.cmp(b.0));
+        for (app_id, after) in apps {
+            match self.seen.get(app_id) {
+                Some(before) if before.generation == after.generation => {}
+                Some(before) => {
+                    events.extend(
+                        rollout_events(app_id, before, after)
+                            .into_iter()
+                            .map(|event| (app_id.clone(), event)),
+                    );
+                    self.seen.insert(app_id.clone(), after.clone());
+                }
+                None => {
+                    self.seen.insert(app_id.clone(), after.clone());
+                }
+            }
+        }
+        events
+    }
 }
 
 /// One line saying what `advance` changes, for the leader's log.
@@ -1370,10 +1485,7 @@ mod tests {
         assert!(advance.start.is_some());
         assert!(advance.grant.is_empty());
         assert_eq!(rollouts.history.len(), 1);
-        assert_eq!(
-            rollouts.history[0].outcome,
-            Some(RolloutOutcome::Superseded)
-        );
+        assert_eq!(rollouts.history[0].outcome, RolloutOutcome::Superseded);
         let active = rollouts.active.as_ref().unwrap();
         assert_eq!(active.id, 2);
         // node-1's step moves over, re-targeted at v3 and keeping its grant
@@ -1411,7 +1523,7 @@ mod tests {
         }
         assert_eq!(rollouts.active, None);
         let last = rollouts.history.last().unwrap();
-        assert_eq!(last.outcome, Some(RolloutOutcome::Completed));
+        assert_eq!(last.outcome, RolloutOutcome::Completed);
         assert_eq!(last.fingerprint, rollout_fingerprint(&v3));
     }
 
@@ -1736,8 +1848,8 @@ mod tests {
             ("node-2", on("web:v1", true)),
         ];
         let before = rollouts.clone();
-        let advance = tick(&v2, &mut rollouts, &progress(&all_v1), 1).unwrap();
-        let events = rollout_events(&advance, Some(&before));
+        tick(&v2, &mut rollouts, &progress(&all_v1), 1).unwrap();
+        let events = rollout_events(&app(), &before, &rollouts);
         let messages: Vec<&str> = events.iter().map(|event| event.message.as_str()).collect();
         assert_eq!(
             messages,
@@ -1757,8 +1869,8 @@ mod tests {
             ("node-1", NodeShare::Unsettled),
             ("node-2", on("web:v1", true)),
         ];
-        let advance = tick(&v3, &mut rollouts, &progress(&midway), 2).unwrap();
-        let events = rollout_events(&advance, Some(&before));
+        tick(&v3, &mut rollouts, &progress(&midway), 2).unwrap();
+        let events = rollout_events(&app(), &before, &rollouts);
         assert!(
             events[0].message.ends_with("it supersedes rollout 1"),
             "{events:?}"
@@ -1782,8 +1894,8 @@ mod tests {
             ("node-1", on("web:v3", true)),
             ("node-2", on("web:v3", true)),
         ];
-        let advance = tick(&v3, &mut rollouts, &progress(&done), 5).unwrap();
-        let messages: Vec<String> = rollout_events(&advance, Some(&before))
+        tick(&v3, &mut rollouts, &progress(&done), 5).unwrap();
+        let messages: Vec<String> = rollout_events(&app(), &before, &rollouts)
             .into_iter()
             .map(|event| event.message)
             .collect();
@@ -1794,6 +1906,95 @@ mod tests {
                 "rollout 2 of default/web completed on every node",
             ]
         );
+    }
+
+    /// #3076: the leader's write of an advance timed out, but the entry
+    /// committed later. Its events come from the next record the leader
+    /// reads, so they aren't lost; and a step granted and finished between
+    /// two reads has both its events.
+    #[test]
+    fn events_come_from_the_committed_record_however_late_it_commits() {
+        let mut rollouts = released(&["web:v1"]);
+        let mut desired = DesiredState::default();
+        desired.rollouts.insert(app(), rollouts.clone());
+        let mut observer = RolloutObserver::default();
+        // The first read is the baseline.
+        assert!(observer.observe(&desired).is_empty());
+        let v2 = spec("web:v2");
+        let all_v1 = [
+            ("node-1", on("web:v1", true)),
+            ("node-2", on("web:v1", true)),
+        ];
+        // Two advances commit before the leader reads again: the start and
+        // node-1's step, then node-1's step finishing and node-2's grant.
+        tick(&v2, &mut rollouts, &progress(&all_v1), 1).unwrap();
+        let one_done = [
+            ("node-1", on("web:v2", true)),
+            ("node-2", on("web:v1", true)),
+        ];
+        tick(&v2, &mut rollouts, &progress(&one_done), 2).unwrap();
+        desired.rollouts.insert(app(), rollouts.clone());
+        let messages: Vec<String> = observer
+            .observe(&desired)
+            .into_iter()
+            .map(|(_, event)| event.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "rollout 1 of default/web started: deploy to web:v2, max_surge 1, max_unavailable 0",
+                "rollout 1 of default/web: node-1 finished its step",
+                "rollout 1 of default/web: node-1 may roll its share (surge 1, unavailable 0)",
+                "rollout 1 of default/web: node-2 may roll its share (surge 1, unavailable 0)",
+            ]
+        );
+        // Read again, nothing new: no events twice.
+        assert!(observer.observe(&desired).is_empty());
+        // node-2 finishes and the rollout completes, in one advance.
+        let done = [
+            ("node-1", on("web:v2", true)),
+            ("node-2", on("web:v2", true)),
+        ];
+        tick(&v2, &mut rollouts, &progress(&done), 3).unwrap();
+        desired.rollouts.insert(app(), rollouts.clone());
+        let messages: Vec<String> = observer
+            .observe(&desired)
+            .into_iter()
+            .map(|(_, event)| event.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "rollout 1 of default/web: node-2 finished its step",
+                "rollout 1 of default/web completed on every node",
+            ]
+        );
+    }
+
+    /// #3077: an ended rollout is kept as a summary, not with its steps.
+    #[test]
+    fn an_ended_rollout_is_kept_as_a_summary() {
+        let mut rollouts = released(&["web:v1"]);
+        let v2 = spec("web:v2");
+        let mut state = vec![
+            ("node-1", on("web:v1", true)),
+            ("node-2", on("web:v1", true)),
+        ];
+        for now in 1..8 {
+            tick(&v2, &mut rollouts, &progress(&state), now);
+            let plan = plan_release(&v2, Some(&rollouts), &shares(&state));
+            for (name, share) in state.iter_mut() {
+                if plan[&node(name)] == Release::Desired {
+                    *share = on("web:v2", true);
+                }
+            }
+        }
+        assert_eq!(rollouts.active, None);
+        let ended = &rollouts.history[0];
+        assert_eq!(ended.outcome, RolloutOutcome::Completed);
+        assert_eq!((ended.steps, ended.nodes), (2, 2));
+        assert_eq!(ended.fingerprint, rollout_fingerprint(&v2));
+        assert!(ended.finished_at_unix_ms >= ended.started_at_unix_ms);
     }
 
     #[test]
@@ -1872,7 +2073,7 @@ mod tests {
             }
             assert_eq!(rollouts.active, None, "{fix}: {:#?}", rollouts.active);
             let last = rollouts.history.last().unwrap();
-            assert_eq!(last.outcome, Some(RolloutOutcome::Completed), "{fix}");
+            assert_eq!(last.outcome, RolloutOutcome::Completed, "{fix}");
         }
     }
 
@@ -2001,9 +2202,10 @@ mod tests {
         // v2 completed but its release wasn't recorded; v1 applied again
         // is still a rollout.
         let mut ended = rollouts.clone();
-        let mut done = ended.active.take().unwrap();
-        done.outcome = Some(RolloutOutcome::Completed);
-        ended.history.push(done);
+        let done = ended.active.take().unwrap();
+        ended
+            .history
+            .push(RolloutSummary::of(&done, RolloutOutcome::Completed, 3));
         assert!(rollout_gate(&v1, Some(&ended), []).is_some());
         // Once v1 completes again, steady state reads nothing.
         let mut back = ended.clone();

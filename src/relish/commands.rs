@@ -2537,22 +2537,27 @@ pub async fn history(app: &str, namespace: &str, output: OutputFormat) -> Result
     let both = HistoryOutput {
         history: entries,
         rollouts: &view.rollouts,
+        in_flight: view.rollout_in_flight.as_ref(),
         waiting_on: &view.rollout_waiting_on,
     };
+    let any_rollout = !view.rollouts.is_empty() || view.rollout_in_flight.is_some();
 
     match output {
         OutputFormat::Human => {
-            if entries.is_empty() && view.rollouts.is_empty() {
+            if entries.is_empty() && !any_rollout {
                 println!("no deploy history for {app} in namespace {namespace}");
             }
             if !entries.is_empty() {
                 print!("{}", render_history_table(entries));
             }
-            if !view.rollouts.is_empty() {
+            if any_rollout {
                 if !entries.is_empty() {
                     println!();
                 }
-                print!("{}", render_rollouts(&view.rollouts));
+                print!(
+                    "{}",
+                    render_rollouts(&view.rollouts, view.rollout_in_flight.as_ref())
+                );
                 print!("{}", render_rollout_waits(&view.rollout_waiting_on));
             }
         }
@@ -2575,8 +2580,11 @@ struct HistoryOutput<'a> {
     /// One entry per node per deploy.
     history:
         &'a [crate::bun::cluster_view::NodeTagged<crate::meat::deploy_types::DeployHistoryEntry>],
-    /// The council's rollouts, oldest first, each with its steps.
-    rollouts: &'a [crate::meat::deploy_types::ClusterRollout],
+    /// The council's ended rollouts, oldest first, as summaries (#3077).
+    rollouts: &'a [crate::meat::deploy_types::RolloutSummary],
+    /// The rollout in flight, with its steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_flight: Option<&'a crate::meat::deploy_types::ClusterRollout>,
     /// Steps of the rollout in flight held by nodes out of the cluster.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     waiting_on: &'a [crate::cluster::rollout::RolloutWait],
@@ -2601,39 +2609,61 @@ fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> Strin
 }
 
 /// The council's rollouts of an app (#1776), oldest first: a line per
-/// rollout, then a line per step.
-fn render_rollouts(rollouts: &[crate::meat::deploy_types::ClusterRollout]) -> String {
+/// ended rollout with how many steps it took (the council keeps a summary,
+/// #3077), then the one in flight with a line per step.
+fn render_rollouts(
+    ended: &[crate::meat::deploy_types::RolloutSummary],
+    in_flight: Option<&crate::meat::deploy_types::ClusterRollout>,
+) -> String {
     use crate::meat::deploy_types::{RolloutKind, RolloutOutcome};
     let when = |unix_ms: u64| rfc3339(unix_ms / 1000).unwrap_or_else(|| "-".to_string());
+    let kind_of = |kind: RolloutKind| match kind {
+        RolloutKind::Deploy => "deploy",
+        RolloutKind::Rollback => "rollback",
+    };
+    let version_of = |image: &Option<String>, fingerprint: &str| -> String {
+        image
+            .clone()
+            .unwrap_or_else(|| fingerprint.chars().take(12).collect())
+    };
     let mut out = format!(
         "{:<8} {:<9} {:<24} {:<11} {:<22} {}\n",
         "ROLLOUT", "KIND", "VERSION", "OUTCOME", "STARTED", "BUDGET"
     );
-    for rollout in rollouts {
-        let kind = match rollout.kind {
-            RolloutKind::Deploy => "deploy",
-            RolloutKind::Rollback => "rollback",
-        };
-        let version = |fingerprint: &str| -> String {
-            if fingerprint == rollout.fingerprint
-                && let Some(image) = &rollout.image
-            {
-                return image.clone();
-            }
-            fingerprint.chars().take(12).collect()
-        };
+    for rollout in ended {
         let outcome = match rollout.outcome {
-            None => "in flight",
-            Some(RolloutOutcome::Completed) => "completed",
-            Some(RolloutOutcome::Superseded) => "superseded",
-            Some(RolloutOutcome::Failed) => "failed",
+            RolloutOutcome::Completed => "completed",
+            RolloutOutcome::Superseded => "superseded",
+            RolloutOutcome::Failed => "failed",
         };
         out.push_str(&format!(
             "{:<8} {:<9} {:<24} {:<11} {:<22} surge {}, unavailable {}\n",
             rollout.id,
-            kind,
-            version(&rollout.fingerprint),
+            kind_of(rollout.kind),
+            version_of(&rollout.image, &rollout.fingerprint),
             outcome,
+            when(rollout.started_at_unix_ms),
+            rollout.budget.max_surge,
+            rollout.budget.max_unavailable,
+        ));
+        out.push_str(&format!(
+            "  {} steps on {} nodes\n",
+            rollout.steps, rollout.nodes
+        ));
+    }
+    if let Some(rollout) = in_flight {
+        let version = |fingerprint: &str| -> String {
+            if fingerprint == rollout.fingerprint {
+                return version_of(&rollout.image, fingerprint);
+            }
+            fingerprint.chars().take(12).collect()
+        };
+        out.push_str(&format!(
+            "{:<8} {:<9} {:<24} {:<11} {:<22} surge {}, unavailable {}\n",
+            rollout.id,
+            kind_of(rollout.kind),
+            version(&rollout.fingerprint),
+            "in flight",
             when(rollout.started_at_unix_ms),
             rollout.budget.max_surge,
             rollout.budget.max_unavailable,
@@ -6130,9 +6160,13 @@ mod tests {
     }
 
     #[test]
-    fn history_shows_each_rollout_with_its_steps() {
+    fn history_shows_ended_rollouts_as_summaries_and_the_one_in_flight_with_its_steps() {
         use crate::meat::deploy_types::{
-            ClusterRollout, NodeStep, RolloutBudget, RolloutKind, RolloutOutcome,
+            ClusterRollout, NodeStep, RolloutBudget, RolloutKind, RolloutOutcome, RolloutSummary,
+        };
+        let budget = RolloutBudget {
+            max_surge: 1,
+            max_unavailable: 0,
         };
         let step = |node: &str, fingerprint: &str, finished: Option<u64>| NodeStep {
             node: node.into(),
@@ -6142,40 +6176,34 @@ mod tests {
             granted_at_unix_ms: 1_000,
             finished_at_unix_ms: finished,
         };
-        let rollout = |id: u64, fingerprint: &str, image: &str, outcome, steps| ClusterRollout {
-            id,
-            fingerprint: fingerprint.into(),
-            image: Some(image.into()),
+        let ended = RolloutSummary {
+            id: 1,
+            fingerprint: "aaaaaaaaaaaaaaaa".into(),
+            image: Some("web:v2".into()),
             kind: RolloutKind::Deploy,
-            budget: RolloutBudget {
-                max_surge: 1,
-                max_unavailable: 0,
-            },
+            budget,
             started_at_unix_ms: 1_000,
-            steps,
+            finished_at_unix_ms: 4_000,
+            outcome: RolloutOutcome::Superseded,
+            steps: 3,
+            nodes: 2,
+        };
+        let in_flight = ClusterRollout {
+            id: 2,
+            fingerprint: "bbbbbbbbbbbbbbbb".into(),
+            image: Some("web:v3".into()),
+            kind: RolloutKind::Deploy,
+            budget,
+            started_at_unix_ms: 4_000,
+            steps: vec![
+                step("node-1", "aaaaaaaaaaaaaaaa", Some(5_000)),
+                step("node-2", "bbbbbbbbbbbbbbbb", None),
+            ],
             steps_dropped: 0,
-            outcome,
+            outcome: None,
             finished_at_unix_ms: None,
         };
-        let text = super::render_rollouts(&[
-            rollout(
-                1,
-                "aaaaaaaaaaaaaaaa",
-                "web:v2",
-                Some(RolloutOutcome::Superseded),
-                vec![step("node-1", "aaaaaaaaaaaaaaaa", None)],
-            ),
-            rollout(
-                2,
-                "bbbbbbbbbbbbbbbb",
-                "web:v3",
-                None,
-                vec![
-                    step("node-1", "aaaaaaaaaaaaaaaa", Some(5_000)),
-                    step("node-1", "bbbbbbbbbbbbbbbb", None),
-                ],
-            ),
-        ]);
+        let text = super::render_rollouts(&[ended], Some(&in_flight));
         let lines: Vec<Vec<&str>> = text
             .lines()
             .map(|line| line.split_whitespace().collect())
@@ -6185,10 +6213,12 @@ mod tests {
             ["ROLLOUT", "KIND", "VERSION", "OUTCOME", "STARTED", "BUDGET"]
         );
         assert_eq!(&lines[1][..4], ["1", "deploy", "web:v2", "superseded"]);
-        assert_eq!(&lines[2][..4], ["step", "node-1", "to", "web:v2"]);
+        // An ended rollout keeps a summary, not its steps (#3077).
+        assert_eq!(&lines[2], &["3", "steps", "on", "2", "nodes"]);
         assert_eq!(&lines[3][..5], ["2", "deploy", "web:v3", "in", "flight"]);
-        // The step carried over from rollout 1 names its own version.
+        // A step of another version names its own.
         assert_eq!(&lines[4][..4], ["step", "node-1", "to", "aaaaaaaaaaaa"]);
+        assert_eq!(&lines[5][..4], ["step", "node-2", "to", "web:v3"]);
         assert_eq!(lines[5].last(), Some(&"flight"));
     }
 
