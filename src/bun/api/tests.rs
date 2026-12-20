@@ -290,7 +290,7 @@ async fn seeded_council_with_log(
 
 /// [`seeded_council_with_log`], with the cluster's init result too: its
 /// `node_certificate` is a valid TLS identity for `node-1`.
-async fn seeded_council_with_init(
+pub(super) async fn seeded_council_with_init(
     tag: &str,
 ) -> (
     Arc<crate::council::CouncilNode>,
@@ -2020,7 +2020,7 @@ pub(super) fn serve_recording_leader(
 }
 
 /// An in-memory council with `voters` voters, led by node 1.
-async fn council_of(voters: u64) -> Vec<Arc<crate::council::CouncilNode>> {
+pub(super) async fn council_of(voters: u64) -> Vec<Arc<crate::council::CouncilNode>> {
     council_and_network(voters).await.0
 }
 

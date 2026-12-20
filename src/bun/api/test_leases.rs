@@ -555,10 +555,8 @@ pub(super) async fn forward_test_lease_request<T: Serialize + ?Sized>(
     };
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .cloned();
+    let upstream_headers = upstream.headers().clone();
+    let content_type = upstream_headers.get(reqwest::header::CONTENT_TYPE).cloned();
     let mut bytes = Vec::new();
     loop {
         match tokio::time::timeout_at(deadline, upstream.chunk()).await {
@@ -591,9 +589,11 @@ pub(super) async fn forward_test_lease_request<T: Serialize + ?Sized>(
     if let Some(content_type) = content_type {
         response = response.header(axum::http::header::CONTENT_TYPE, content_type.as_bytes());
     }
-    response
+    let mut relayed = response
         .body(axum::body::Body::from(bytes))
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    carry_leader_audit(&upstream_headers, &mut relayed);
+    relayed
 }
 
 pub(super) async fn find_test_lease(
