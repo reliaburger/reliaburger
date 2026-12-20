@@ -3542,20 +3542,10 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
     // A forced stop the node hasn't finished is in `stopped` and in
     // `stopping` (#3098). It's named once, as stopping, as `relish drain
     // status` names it.
-    let forced = |app: &crate::meat::types::AppId, ordinal: u32| {
-        drain
-            .stopped
-            .iter()
-            .any(|stop| stop.app == *app && stop.ordinal == ordinal)
-    };
-    let still_stopping = |stop: &&crate::cluster::drain::ForcedStop| {
-        drain
-            .stopping
-            .iter()
-            .any(|workload| workload.app == stop.app && workload.ordinal == stop.ordinal)
-    };
-    for stop in drain.stopped.iter().filter(|stop| !still_stopping(stop)) {
-        details.push(forced_stop_line(stop));
+    for stop in &drain.stopped {
+        if !forced_stop_under_way(drain, stop) {
+            details.push(forced_stop_line(drain, stop));
+        }
     }
     for moving in &drain.moving {
         details.push(format!(
@@ -3564,15 +3554,17 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
         ));
     }
     for stopping in &drain.stopping {
-        let why = if forced(&stopping.app, stopping.ordinal) {
-            "forced, its data left in place"
-        } else {
-            "moved off"
-        };
-        details.push(format!(
-            "stopping: app {}/{} replica {}: {why}, and {node} is still stopping it",
-            stopping.app.name, stopping.app.namespace, stopping.ordinal
-        ));
+        let forced = drain
+            .stopped
+            .iter()
+            .find(|stop| stop.app == stopping.app && stop.ordinal == stopping.ordinal);
+        details.push(match forced {
+            Some(stop) => forced_stop_line(drain, stop),
+            None => format!(
+                "stopping: app {}/{} replica {}: moved off, and {node} is still stopping it",
+                stopping.app.name, stopping.app.namespace, stopping.ordinal
+            ),
+        });
     }
     for job in &drain.jobs {
         details.push(format!(
@@ -3607,9 +3599,30 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
     details
 }
 
-/// One replica a forced drain stopped, as a line: which, why it couldn't
-/// move by name, and that it stays stopped.
-pub(super) fn forced_stop_line(stop: &crate::cluster::drain::ForcedStop) -> String {
+/// Whether the node is still stopping `stop`: a forced stop is recorded
+/// at once and listed as `stopping` too until the node has stopped it
+/// (#3098).
+fn forced_stop_under_way(drain: &DrainStatus, stop: &crate::cluster::drain::ForcedStop) -> bool {
+    drain
+        .stopping
+        .iter()
+        .any(|workload| workload.app == stop.app && workload.ordinal == stop.ordinal)
+}
+
+/// One replica a forced drain stopped, as a line that's true in both of
+/// its states: still being stopped by the node, or stopped and staying so.
+/// The drain's own finding and the app's findings both use it.
+pub(super) fn forced_stop_line(
+    drain: &DrainStatus,
+    stop: &crate::cluster::drain::ForcedStop,
+) -> String {
+    if forced_stop_under_way(drain, stop) {
+        return format!(
+            "stopping: app {}/{} replica {}: forced, its data left in place, and {} is still \
+             stopping it",
+            stop.app.name, stop.app.namespace, stop.ordinal, drain.node
+        );
+    }
     format!(
         "stopped: app {}/{} replica {} ({}): forced; it {}, and stays stopped until uncordon",
         stop.app.name,
@@ -8511,6 +8524,17 @@ pub(super) mod tests {
         let cause = outage.cause.as_ref().expect("the drain is its cause");
         assert_eq!(cause.id, "drain-forced-stops");
         assert_eq!(cause.affected_resource, "node.node-3");
+        // Found on the cluster: the app's finding said "stays stopped" of
+        // a replica the node was still stopping. It says what's true now.
+        assert_eq!(
+            outage.details[1..],
+            [
+                "caused by a forced drain of node node-3 (started by alice at \
+                 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z)",
+                "stopping: app db/default replica 0: forced, its data left in place, and \
+                 node-3 is still stopping it",
+            ]
+        );
     }
 
     #[test]

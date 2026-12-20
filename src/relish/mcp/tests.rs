@@ -552,11 +552,13 @@ const MODEL_FACING_CEILING: usize = 10 * 1024 + 512;
 /// descriptions already cut to a line each. Raised to 101 KiB for
 /// `fault_list` (#2846): 103,337 bytes, about 4.3 KiB of it the new tool's
 /// output schema, most of that the fault row and the `untrusted` wrapper
-/// every tool that quotes outside text carries. Raised by half a KiB for
-/// the `forced_drain` cause relation (#656), on `diagnose` and `context`
-/// findings: about 0.2 KiB with its description cut to a line, and
-/// `fault_list` had left 87 bytes.
-const TOOLS_LIST_CEILING: usize = 101 * 1024 + 512;
+/// every tool that quotes outside text carries. Raised to 102 KiB for
+/// the `forced_drain` cause relation (#656) and #3124's
+/// `rollout-waiting-for-drain` finding, both in the output schema of
+/// `diagnose` and `context`: 103,579 bytes measured on the train with the
+/// drain PRs merged, which leaves 869. `fault_list` had left 87, and other
+/// train PRs add evidence fields next.
+const TOOLS_LIST_CEILING: usize = 102 * 1024;
 
 #[test]
 fn the_tool_list_a_model_reads_stays_under_its_ceiling() {

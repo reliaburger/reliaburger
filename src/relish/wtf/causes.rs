@@ -377,7 +377,7 @@ pub(super) fn relate_to_forced_drains(inputs: &WtfInputs, report: &mut WtfReport
             ));
             finding
                 .details
-                .extend(stops.iter().map(|stop| forced_stop_line(stop)));
+                .extend(stops.iter().map(|stop| forced_stop_line(drain, stop)));
         }
         let nodes: Vec<&str> = drains.iter().map(|(node, _, _)| *node).collect();
         finding.suggestion = forced_drain_remedy(&nodes);

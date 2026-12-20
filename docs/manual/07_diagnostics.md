@@ -405,7 +405,13 @@ A drain becomes a warning when it needs you to decide something:
   and the node stays cordoned. The details list what's left: blocked
   workloads, replicas still moving or stopping, and job runs holding work.
 - `drain-forced-stops`: `relish drain --force` stopped the workloads that
-  couldn't move, and holds them stopped until you uncordon the node.
+  couldn't move, and holds them stopped until you uncordon the node. While
+  the node is still stopping one, its line says `stopping: ... forced, its
+  data left in place`; once it has stopped, `stopped: ... stays stopped
+  until uncordon`.
+
+The details also name each job run whose chunks went back to the queue while
+the node is still stopping their tasks.
 
 ```text
 $ relish wtf --short
