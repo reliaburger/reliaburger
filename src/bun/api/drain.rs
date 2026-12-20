@@ -230,6 +230,7 @@ pub(super) async fn node_drain_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<KnownMembers>>,
     Path(node): Path<String>,
     headers: HeaderMap,
     body: String,
@@ -289,7 +290,7 @@ pub(super) async fn node_drain_handler(
     if let Err(response) = write(council, start).await {
         return response;
     }
-    drain_status_response(&state, council, &node, now).await
+    drain_status_response(&state, known.as_deref(), council, &node, now).await
 }
 
 /// `GET /v1/nodes/{node}/drain`: where the node's drain stands. Any
@@ -297,6 +298,7 @@ pub(super) async fn node_drain_handler(
 pub(super) async fn node_drain_status_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
+    known: Option<axum::Extension<KnownMembers>>,
     Path(node): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -327,47 +329,51 @@ pub(super) async fn node_drain_status_handler(
         )
         .await;
     }
-    drain_status_response(&state, council, &node, unix_now_secs()).await
+    drain_status_response(&state, known.as_deref(), council, &node, unix_now_secs()).await
 }
 
 /// What `node` says it runs: its replicas by its fresh report in this
 /// node's (the leader's) aggregated reports, and its job chunks, by run,
 /// by its answer to the leader's last task sync (#3098). `None` when either is
-/// missing for a node that is still a member; nothing for one that has
-/// left, which runs nothing. A node with no reporting tree (a test's API)
-/// has no reports to wait for.
+/// missing for a node that may still be running; nothing for one that has
+/// gone (dead, left or retired), which runs nothing. A node with no
+/// reporting tree (a test's API) has no reports to wait for.
 async fn node_activity(
     state: &ApiState,
+    known: Option<&KnownMembers>,
+    desired: &crate::council::types::DesiredState,
     node: &str,
 ) -> Option<crate::cluster::drain::NodeActivity> {
-    use crate::cluster::drain::NodeActivity;
+    use crate::cluster::drain::{NodeActivity, NodePresence};
     let Some(aggregated) = &state.aggregated_rx else {
         return Some(NodeActivity::default());
     };
     let node_id = crate::meat::NodeId::new(node);
     let job_chunks = state.task_arrays.live_chunks_on(&node_id).await;
-    // The API's membership lists live members only.
-    let is_member = match &state.membership {
-        Some(membership) => membership
-            .read()
-            .await
-            .iter()
-            .any(|member| member.node_id == node_id),
-        None => true,
+    let presence = match known {
+        Some(known) => known.presence(desired, &node_id).await,
+        // An API with no roster (a test's) can't tell a dead node from a
+        // suspect one: `ApiState::membership` lists the alive ones only.
+        // So nothing has gone but a retired node.
+        None => NodePresence::of(
+            None,
+            desired.security_state.crl.retired_nodes.contains_key(node),
+        ),
     };
     // Borrowed last, for this one statement: never hold a watch borrow
     // across an await.
-    crate::cluster::drain::node_activity(&aggregated.borrow(), &node_id, job_chunks, is_member)
+    crate::cluster::drain::node_activity(&aggregated.borrow(), &node_id, job_chunks, presence)
 }
 
 async fn drain_status_response(
     state: &ApiState,
+    known: Option<&KnownMembers>,
     council: &crate::council::CouncilNode,
     node: &str,
     now: u64,
 ) -> Response {
     let desired = council.desired_state().await;
-    let activity = node_activity(state, node).await;
+    let activity = node_activity(state, known, &desired, node).await;
     match crate::cluster::drain::status(&desired, node, now, activity) {
         Some(status) => Json(status).into_response(),
         None => {

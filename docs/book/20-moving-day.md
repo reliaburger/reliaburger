@@ -580,8 +580,50 @@ nothing fresh to judge by, and the status says it's `awaiting_report`. Either
 one keeps the drain from being `Drained`. The reports live on the leader, so
 the API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
 `relish batch-status` does, and the leader passes in the drained node's report
-from its aggregated state. A node that has left the cluster runs nothing, so
-it counts as an empty report rather than a missing one.
+from its aggregated state. A node that has gone runs nothing, so it counts
+as an empty report rather than a missing one.
+
+"Gone" needed more care than we first gave it. The route asked whether the
+node was among the API's live members, and that list holds only the members
+gossip calls `Alive`. A node that misses a single probe turns `Suspect`,
+which a busy node does while running everything it ran a second ago. So one
+dropped packet made a draining node "gone", its activity empty and its drain
+`Drained`, and `relish drain` would have exited 0 over a node still full of
+replicas. Nobody hit it; a reviewer read it. Now the question has its own
+type:
+
+```rust
+pub enum NodePresence {
+    Present,
+    Gone,
+}
+
+impl NodePresence {
+    pub fn of(gossip: Option<NodeState>, retired: bool) -> Self {
+        match gossip {
+            _ if retired => NodePresence::Gone,
+            Some(NodeState::Dead | NodeState::Left) => NodePresence::Gone,
+            Some(NodeState::Alive | NodeState::Suspect) | None => NodePresence::Present,
+        }
+    }
+}
+```
+
+Only proof makes a node `Gone`: gossip confirmed it dead, it announced that
+it was leaving, or an operator decommissioned it. `None` is a node the
+roster doesn't know, and we made that `Present` on purpose. Not knowing
+isn't proof, and the cost of being wrong is lopsided: a drain that waits too
+long is an annoyance, and one that says "done" too early gets a machine
+switched off. A node dead for so long that the roster forgot it is the case
+that waits; `relish decommission-node` ends it, and that's the operator
+saying it has stopped.
+
+Why an enum for two values, when a `bool` would hold them? Because the bug
+was a `bool`. `is_member: bool` let each caller decide what "member" meant,
+and the first caller decided wrong. `node_activity` now takes a
+`NodePresence`, the only way to make one is `NodePresence::of`, and that's
+where the rule lives. The match is exhaustive, too: add a fifth gossip state
+and this function stops compiling until someone says which side it's on.
 
 ### Blocked and stopped at once
 
@@ -716,7 +758,7 @@ to skip its call; now it keeps calling until the node says zero, or a chunk
 killed just as its run ended would hold a drain open for ever.
 
 One function, `drain::node_activity`, builds a `NodeActivity` from the
-leader's reports and the node's count, and it's a plain function of its
+leader's reports, the node's count and its `NodePresence`, and it's a plain function of its
 arguments: no locks, no `await`. The drain's API route calls it, and so does
 anything else that has to wait for a node to empty, such as an OS rollout
 before its reboot. Two copies of "is this node really empty?" would

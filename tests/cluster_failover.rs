@@ -2747,7 +2747,7 @@ fn drain_status(
         &leader.aggregated_rx.borrow(),
         &node_id,
         Some(Default::default()),
-        true,
+        reliaburger::cluster::drain::NodePresence::Present,
     );
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
 }

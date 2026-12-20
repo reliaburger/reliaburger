@@ -319,11 +319,11 @@ pub struct NodeActivity {
 /// leader's aggregated reports, and `job_chunks`, its answer to the
 /// leader's last task sync (`TaskArrayService::live_chunks_on`).
 ///
-/// `None` when either is missing for a node that is still a member: a
-/// report that isn't fresh counts as missing, and so does a chunk count
-/// the leader can't vouch for, which is never read as zero. A node that
-/// has left (`is_member` false) runs nothing, so it gets an empty
-/// activity whatever is missing.
+/// `None` when either is missing for a node that is still
+/// [`NodePresence::Present`]: a report that isn't fresh counts as missing,
+/// and so does a chunk count the leader can't vouch for, which is never
+/// read as zero. A node that is [`NodePresence::Gone`] runs nothing, so it
+/// gets an empty activity whatever is missing.
 ///
 /// The drain's API route and anything else that waits for a node to empty
 /// (an OS rollout before its reboot) build the activity here, so they
@@ -332,7 +332,7 @@ pub fn node_activity(
     reports: &crate::reporting::aggregator::AggregatedState,
     node: &crate::meat::NodeId,
     job_chunks: Option<BTreeMap<u64, u64>>,
-    is_member: bool,
+    presence: NodePresence,
 ) -> Option<NodeActivity> {
     let replicas = reports
         .reports
@@ -353,7 +353,45 @@ pub fn node_activity(
             replicas,
             job_chunks,
         }),
-        _ => (!is_member).then(NodeActivity::default),
+        _ => (presence == NodePresence::Gone).then(NodeActivity::default),
+    }
+}
+
+/// Whether a draining node could still be running what the drain moved
+/// off it, when the leader has nothing fresh from it to judge by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodePresence {
+    /// It may still be running its work: no evidence says it has stopped.
+    /// Missing reports are waited for.
+    Present,
+    /// It has gone and runs nothing: gossip confirmed it dead or saw it
+    /// leave, or an operator retired it.
+    Gone,
+}
+
+impl NodePresence {
+    /// A node's presence from `gossip`, its SWIM state as this node last
+    /// saw it (`None` when the roster doesn't know the node), and
+    /// `retired`, whether an operator decommissioned it.
+    ///
+    /// Only proof that it has gone makes a node `Gone`: `Dead`, `Left` or
+    /// retired. A `Suspect` node has missed a probe, which a busy node
+    /// does while it runs everything it ran before, so it is `Present`. A
+    /// node the roster doesn't know is `Present` too. That is a node this
+    /// leader has never heard of (it has just started, or the name is a
+    /// node dead for so long the roster forgot it), and not knowing isn't
+    /// proof. Its drain then waits until the node reports, or until it is
+    /// decommissioned, which is the operator saying it has stopped.
+    ///
+    /// Every caller of [`node_activity`] gets its presence here, so no two
+    /// of them can disagree about which nodes have gone.
+    pub fn of(gossip: Option<crate::mustard::state::NodeState>, retired: bool) -> Self {
+        use crate::mustard::state::NodeState;
+        match gossip {
+            _ if retired => NodePresence::Gone,
+            Some(NodeState::Dead | NodeState::Left) => NodePresence::Gone,
+            Some(NodeState::Alive | NodeState::Suspect) | None => NodePresence::Present,
+        }
     }
 }
 
@@ -373,7 +411,7 @@ impl DrainStatus {
 /// `None` when the node isn't draining.
 ///
 /// `activity` is what the node itself last said it runs (nothing, for a
-/// node that has left the cluster), or `None` when the leader lacks its
+/// node that has gone, see [`NodePresence`]), or `None` when the leader lacks its
 /// fresh report or its answer to the last task sync. A replica it runs
 /// that isn't committed there any more is still stopping, and so is a
 /// chunk it still runs; the drain isn't done until both have stopped.
@@ -892,7 +930,7 @@ mod tests {
     /// #3098: the drain's API and the OS rollout build a node's activity
     /// from the same two sources with this one function. A chunk count the
     /// leader can't vouch for stays unknown, and so does a stale report;
-    /// only a node that has left is taken to run nothing.
+    /// only a node that has gone is taken to run nothing.
     #[test]
     fn a_nodes_activity_is_unknown_unless_its_report_and_its_chunk_count_are_both_fresh() {
         let node = NodeId::new("n1");
@@ -903,34 +941,94 @@ mod tests {
         };
 
         assert_eq!(
-            node_activity(&reports, &node, Some(BTreeMap::from([(7, 2)])), true),
+            node_activity(
+                &reports,
+                &node,
+                Some(BTreeMap::from([(7, 2)])),
+                NodePresence::Present
+            ),
             Some(NodeActivity {
                 replicas: vec![web],
                 job_chunks: BTreeMap::from([(7, 2)]),
             })
         );
         assert_eq!(
-            node_activity(&reports, &node, None, true),
+            node_activity(&reports, &node, None, NodePresence::Present),
             None,
             "an unknown chunk count is not zero"
         );
         let mut stale = reports.clone();
         stale.stale_nodes.insert(node.clone());
         assert_eq!(
-            node_activity(&stale, &node, Some(BTreeMap::new()), true),
+            node_activity(&stale, &node, Some(BTreeMap::new()), NodePresence::Present),
             None
         );
         let unheard = crate::reporting::aggregator::AggregatedState::default();
         assert_eq!(
-            node_activity(&unheard, &node, Some(BTreeMap::new()), true),
+            node_activity(
+                &unheard,
+                &node,
+                Some(BTreeMap::new()),
+                NodePresence::Present
+            ),
             None
         );
 
-        // A node that has left runs nothing, whatever is missing.
+        // A node that has gone runs nothing, whatever is missing.
         assert_eq!(
-            node_activity(&unheard, &node, None, false),
+            node_activity(&unheard, &node, None, NodePresence::Gone),
             Some(NodeActivity::default())
         );
+    }
+
+    /// The review of #3134: the API took "not among the live members" for
+    /// "gone", and its live members are the `Alive` ones only. A draining
+    /// node that missed one probe (`Suspect`) then had an empty activity,
+    /// and its drain read `drained` while it still ran everything. Only a
+    /// node gossip confirmed dead or saw leave, or one an operator
+    /// retired, has gone.
+    #[test]
+    fn a_suspect_node_is_not_gone_and_its_drain_is_not_drained() {
+        use crate::mustard::state::NodeState;
+        let node = NodeId::new("n1");
+        let unheard = crate::reporting::aggregator::AggregatedState::default();
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let status_for = |presence| {
+            let activity = node_activity(&unheard, &node, None, presence);
+            status(&desired, "n1", 120, activity).unwrap()
+        };
+
+        for (gossip, retired) in [
+            (Some(NodeState::Suspect), false),
+            (Some(NodeState::Alive), false),
+            // Unknown to the roster isn't proof it has stopped.
+            (None, false),
+        ] {
+            let presence = NodePresence::of(gossip, retired);
+            assert_eq!(presence, NodePresence::Present, "{gossip:?}");
+            assert_eq!(node_activity(&unheard, &node, None, presence), None);
+            let waiting = status_for(presence);
+            assert!(waiting.awaiting_report, "{gossip:?}");
+            assert_eq!(waiting.phase, DrainPhase::Draining, "{gossip:?}");
+        }
+
+        for (gossip, retired) in [
+            (Some(NodeState::Dead), false),
+            (Some(NodeState::Left), false),
+            // Retired: an operator said it has stopped, whatever gossip
+            // last saw, and a retired node isn't in the roster at all.
+            (None, true),
+            (Some(NodeState::Suspect), true),
+        ] {
+            let presence = NodePresence::of(gossip, retired);
+            assert_eq!(presence, NodePresence::Gone, "{gossip:?} {retired}");
+            assert_eq!(
+                node_activity(&unheard, &node, None, presence),
+                Some(NodeActivity::default())
+            );
+            assert_eq!(status_for(presence).phase, DrainPhase::Drained);
+        }
     }
 
     /// #3098: a requeued chunk leaves the node in the council's state the

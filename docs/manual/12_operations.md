@@ -573,6 +573,14 @@ The line `relish drain` prints while it follows names them too (`3 job
 chunks running of run 9 (task array), run 12 (backup)`). If one run stays in
 that list, `relish batch-status 9` is where to look next.
 
+A node that stops answering part-way through isn't taken for empty. While
+gossip only suspects it (it missed a probe), the drain waits for its next
+report and the status says `waiting for a fresh report`. Once gossip
+confirms it dead, or it left cleanly, or you retire it with `relish
+decommission-node`, it runs nothing and the drain is done. A node the
+leader has no record of at all is waited for too; decommissioning it is how
+you say it has stopped.
+
 `relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
 blocked work is left (both exit 1). Either way the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
