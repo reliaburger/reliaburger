@@ -163,6 +163,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_sidecar_keeps_its_apps_network_until_it_exits",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes"
@@ -868,6 +874,24 @@
     "function": "a_sidecar_is_held_to_its_apps_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_sidecar_is_held_to_its_apps_namespace"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_is_held_to_its_apps_egress_allowlist"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+    "binary": "reliaburger::ebpf",
+    "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere"
   },
   {
     "source": "tests/ebpf.rs",
@@ -1735,6 +1759,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_scale_leaves_the_running_replicas_alone",
+    "binary": "reliaburger::placement",
+    "test": "a_scale_leaves_the_running_replicas_alone"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "apply_wait_returns_once_the_apps_run_and_names_what_never_does",
     "binary": "reliaburger::placement",
     "test": "apply_wait_returns_once_the_apps_run_and_names_what_never_does"
@@ -1948,6 +1978,12 @@
     "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
     "binary": "reliaburger::placement",
     "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+    "binary": "reliaburger::placement",
+    "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place"
   },
   {
     "source": "tests/placement.rs",
@@ -2590,5 +2626,11 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_replica_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_replica_to_another_node"
   }
 ]

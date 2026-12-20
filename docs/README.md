@@ -408,6 +408,13 @@ app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
 instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
 
+On the 0.4.1 train, `relish move NAMESPACE/APP --to NODE` moves one replica
+with no managed volume to another node, cold: the source writes a fence to
+its disk and stops the replica before the target may start it, so it never
+runs twice, and it keeps its name, service and DNS. `relish move status` and
+`relish move cancel` follow and stop moves; carrying volumes comes next
+([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
+
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
 from the workload's drain grace:

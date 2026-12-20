@@ -1087,6 +1087,42 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 strands: Vec::new(),
             });
         }
+        // #1315: the app runs, but a sidecar beside it keeps dying, so
+        // whatever it does for the app (a proxy, a log shipper) keeps
+        // stopping.
+        if let Some(worst) = app
+            .crashing_sidecars
+            .iter()
+            .max_by_key(|sidecar| sidecar.restart_count)
+        {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "sidecar-crash-loop".to_string(),
+                title: format!(
+                    "app {}/{} runs with a sidecar that keeps crashing: {} restarted {} times",
+                    app.app, app.namespace, worst.sidecar, worst.restart_count
+                ),
+                details: app
+                    .crashing_sidecars
+                    .iter()
+                    .map(|sidecar| {
+                        format!(
+                            "{} on {}: {} after {} restarts",
+                            sidecar.sidecar, sidecar.node, sidecar.state, sidecar.restart_count
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "check the sidecar's image, command and env with `relish apps {} --spec`, \
+                     fix what makes it exit, and apply the app again",
+                    app.app
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
         // #2862: a dead node cut off from the cluster may still answer
         // `wtf` directly and report the replica its own Bun restarted. The
         // cluster has given up on that node, so the replica isn't one the
@@ -3826,6 +3862,7 @@ pub(super) mod tests {
                     unschedulable: None,
                     rollout_failed: None,
                     refused_sidecars: Vec::new(),
+                    crashing_sidecars: Vec::new(),
                     health: Vec::new(),
                     never_ready: Vec::new(),
                     launch_failures: Vec::new(),
@@ -3972,6 +4009,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6502,6 +6540,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
             health,
             never_ready,
@@ -6626,6 +6665,7 @@ pub(super) mod tests {
                 instance: "default__web-0__sidecar-proxy".to_string(),
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
+            crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -6660,6 +6700,53 @@ pub(super) mod tests {
         );
     }
 
+    /// #1315: a sidecar that keeps crashing beside a running instance is a
+    /// warning naming it, its node and how often it restarted.
+    #[test]
+    fn a_running_app_with_a_crash_looping_sidecar_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            refused_sidecars: Vec::new(),
+            crashing_sidecars: vec![crate::relish::wtf::SidecarObservation {
+                node: "node-1".to_string(),
+                sidecar: "default__web-0__sidecar-logs".to_string(),
+                state: crate::bun::agent::SidecarState::Backoff,
+                restart_count: 6,
+            }],
+            launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "sidecar-crash-loop")
+            .expect("a crash-looping sidecar is a warning");
+        assert_eq!(
+            finding.title,
+            "app web/default runs with a sidecar that keeps crashing: \
+             default__web-0__sidecar-logs restarted 6 times"
+        );
+        assert_eq!(
+            finding.details,
+            ["default__web-0__sidecar-logs on node-1: backoff after 6 restarts"]
+        );
+    }
+
     #[test]
     fn a_refused_launch_is_critical_and_names_the_binary() {
         let mut inputs = healthy_inputs();
@@ -6675,6 +6762,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: vec![LaunchFailureObservation {
@@ -6732,6 +6820,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6767,6 +6856,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6800,6 +6890,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6854,6 +6945,7 @@ pub(super) mod tests {
             }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6956,6 +7048,7 @@ pub(super) mod tests {
             }),
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7021,6 +7114,7 @@ pub(super) mod tests {
             unschedulable,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7165,6 +7259,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7230,6 +7325,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7282,6 +7378,7 @@ pub(super) mod tests {
                 at_unix_ms: 1,
             }),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7321,6 +7418,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7369,6 +7467,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7394,6 +7493,7 @@ pub(super) mod tests {
             unschedulable: None,
             rollout_failed: None,
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),

@@ -291,6 +291,7 @@ fn redaction_placeholder_field(app: &super::app::AppSpec) -> Option<String> {
         in_env(&sidecar.env)
             .or_else(|| in_words("command", &sidecar.command))
             .or_else(|| in_words("args", &sidecar.args))
+            .or_else(|| in_words("pre_stop", &sidecar.pre_stop))
             .map(|field| format!("sidecar {} {field}", sidecar.name))
     });
     in_env(&app.env)
@@ -770,6 +771,38 @@ fn validate_app_stop(name: &str, app: &super::app::AppSpec) -> Result<(), Config
     Ok(())
 }
 
+/// Refuse a sidecar's stop hooks that parse but can't work (#1315), as
+/// [`validate_app_stop`] does an app's: a pre-stop bound needs a pre-stop
+/// command, and the command needs a program. A sidecar always runs in a
+/// container, so its program needn't be a full path.
+fn validate_sidecar_stop(
+    context: &str,
+    sidecar: &super::app::SidecarSpec,
+) -> Result<(), ConfigError> {
+    let refuse = |field: &str, reason: &str| ConfigError::Validation {
+        field: format!("sidecar.{}.{field}", sidecar.name),
+        context: context.to_string(),
+        reason: reason.to_string(),
+    };
+    if sidecar.pre_stop_timeout.is_some() && sidecar.pre_stop.is_empty() {
+        return Err(refuse(
+            "pre_stop_timeout",
+            "pre_stop_timeout bounds a pre_stop command, and this sidecar has none",
+        ));
+    }
+    if sidecar
+        .pre_stop
+        .first()
+        .is_some_and(|program| program.trim().is_empty())
+    {
+        return Err(refuse(
+            "pre_stop",
+            "the first word must be the program to run",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse an encrypted value in an init container's own `env` (#1498). The
 /// init's environment is built from the app's finished one, whose secrets
 /// are already decrypted, so its own values have no decryption step. One
@@ -796,9 +829,9 @@ fn validate_app_inits(name: &str, app: &super::app::AppSpec) -> Result<(), Confi
 
 /// Refuse sidecars that can't run as declared (#1120): a name that isn't a
 /// DNS label or appears twice, a host app (whose network is the node's, so
-/// there's no namespace to share), an encrypted value in a
-/// sidecar's own `env`, and an app with an egress allowlist, which would
-/// hold the app to it but not its sidecars.
+/// there's no namespace to share) and an encrypted value in a
+/// sidecar's own `env`. An egress allowlist binds every sidecar's cgroup
+/// as well as the app's (#1315).
 fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
     if app.sidecar.is_empty() {
         return Ok(());
@@ -816,23 +849,13 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
                 .to_string(),
         ));
     }
-    if app
-        .egress
-        .as_ref()
-        .is_some_and(|egress| !egress.allow.is_empty())
-    {
-        return Err(refuse(
-            "an egress allowlist binds the app's own cgroup, not its sidecars', so a sidecar \
-             could reach what the app can't; the two can't be combined yet"
-                .to_string(),
-        ));
-    }
     let mut seen = std::collections::BTreeSet::new();
     for sidecar in &app.sidecar {
         validate_label(&sidecar.name, &context, "sidecar.name")?;
         if !seen.insert(sidecar.name.as_str()) {
             return Err(refuse(format!("two sidecars are named {:?}", sidecar.name)));
         }
+        validate_sidecar_stop(&context, sidecar)?;
         if let Some(variable) = sidecar
             .env
             .iter()
@@ -2372,14 +2395,40 @@ mod tests {
         );
     }
 
+    /// #1315: each sidecar's cgroup is held to its app's allowlist, so the
+    /// two combine.
     #[test]
-    fn sidecars_and_an_egress_allowlist_are_refused_together() {
-        let (_, reason) = sidecar_refusal(
-            "image = \"web:v1\"\n[egress]\nallow = [\"api.example.com:443\"]\n\
-             [[sidecar]]\nname = \"p\"\n",
+    fn sidecars_and_an_egress_allowlist_validate_together() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\n[egress]\nallow = [\"api.example.com:443\"]\n\
+                 [[sidecar]]\nname = \"p\"\n",
+            ),
+            None
+        );
+    }
+
+    /// #1315: a sidecar's stop fields are checked as an app's are.
+    #[test]
+    fn a_sidecars_stop_fields_validate_as_an_apps_do() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\nstop_signal = \"SIGQUIT\"\n\
+                 stop_grace = \"20s\"\npre_stop = [\"flush\"]\npre_stop_timeout = \"5s\"\n"
+            ),
+            None
+        );
+        let (field, reason) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\npre_stop_timeout = \"5s\"\n",
         )
         .unwrap();
-        assert!(reason.contains("egress"), "{reason}");
+        assert_eq!(field, "sidecar.logs.pre_stop_timeout");
+        assert!(reason.contains("has none"), "{reason}");
+        let (field, _) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\npre_stop = [\"\"]\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.logs.pre_stop");
     }
 
     #[test]
@@ -4036,6 +4085,15 @@ exec = "/usr/bin/python3""#,
              image = \"proxy:v1\"\nargs = [\"[redacted]\"]\n",
         );
         assert!(sidecar.contains("sidecar proxy args word 0"), "{sidecar}");
+        // #1315: a round-tripped sidecar pre-stop command too.
+        let pre_stop = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.sidecar]]\nname = \"logs\"\n\
+             pre_stop = [\"/bin/ship\", \"[redacted]\"]\n",
+        );
+        assert!(
+            pre_stop.contains("sidecar logs pre_stop word 1"),
+            "{pre_stop}"
+        );
     }
 
     #[test]

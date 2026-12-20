@@ -74,6 +74,7 @@ pub const GROUPS: &[CommandGroup] = &[
             "join",
             "join-token",
             "nodes",
+            "move",
             "council",
             "cordon",
             "drain",

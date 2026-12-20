@@ -24,8 +24,8 @@ pub use model::{
     ImageCollectionObservation, IsolationObservation, JobWaitObservation, LatencyObservation,
     LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
     NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-    ServiceObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs, WtfOk, WtfReport,
-    WtfSummary, WtfUnknown,
+    ServiceObservation, SidecarObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs,
+    WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 /// Current serialised `wtf` report contract.

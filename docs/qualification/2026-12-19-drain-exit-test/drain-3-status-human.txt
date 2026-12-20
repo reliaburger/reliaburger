@@ -1,0 +1,5 @@
+rb-b61af60035e1-3: draining (started by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923, times out 2026-12-19T22:21:09Z)
+  blocked  default/dq-db replica 0: keeps its data in a managed volume on this node
+  blocked  default/dq-files replica 0: keeps its data in a host path on this node
+  stays    default/dq-ship replica 2: a daemon set runs on every node
+only work that can't move is left: `relish drain rb-b61af60035e1-3 --force` stops it and leaves its data, or `relish uncordon rb-b61af60035e1-3` gives up

@@ -477,6 +477,7 @@ record goes in [`qualification/`](qualification):
 | `make test-gpu` | An NVIDIA GPU and `nvidia-smi` | The maintainer, before any release that touches GPU detection (`src/bun/gpu.rs`) |
 | `qualify-power-cut-reboot.sh`, which runs `qualify-oci-reboot.sh`, `qualify-discovery-reboot.sh` and `qualify-storage-power-cut.sh` | A disposable VM, which it creates and deletes that can be rebooted or powered off ([below](#pulling-the-plug)) | The maintainer, on every release candidate ([release gate](releasing.md#staging-a-candidate)) |
 | `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs. `--agent-cloud-init` runs the agent playbook's path too, in its own `LIMA_HOME`: each VM reboots into the manual's `agent-cloud-init` block as its user-data, with a throwaway key, and the run checks `cloud-init status --wait`, the `reliaburger` user's key login and `sudo`, setup's `-o json` report against the fields the playbook quotes, each `next` command, the `app`, and that the report's teardown command, `setup --ssh ... --remove --yes`, leaves nothing on any machine before or after a reboot and finds every machine clean when run again | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)); with `--agent-cloud-init`, before any release that touches the agent playbook, setup's report or its removal (`server_removal.rs`), from 0.3.5 ([#2557](https://github.com/reliaburger/reliaburger/issues/2557), [#2574](https://github.com/reliaburger/reliaburger/issues/2574)) |
+| `qualify-drain.sh` (`relish drain` on a quickstart cluster, the exit test of [#656](https://github.com/reliaburger/reliaburger/issues/656)) | A three-node laptop cluster that `relish setup --quickstart --nodes 3` already built, with `RELIABURGER_HOME` naming it; a throwaway one, because the run restarts one node's Bun to allow a host path there and drains two nodes. It pins a managed-volume app, a host-path app, a single-replica app and two jobs to one node by cordoning the other two, adds a three-replica app and a daemon set, then drains that node three times: with a 45 s timeout, with `--force`, and with only blocked work left. It checks the status's JSON, where each replica runs, the data a forced stop leaves, the ingress five times a second throughout, a second node that drains to exit 0, and that a read-only token is refused. It leaves the cluster running and writes a record | The maintainer, before any release that touches cordon or drain (`src/cluster/drain.rs`, `src/cluster/cordon.rs`, the drain rules in `src/cluster/orchestrate.rs`, `src/relish/drain_cmd.rs`), from 0.4.1. The first record is [`2026-12-19-drain-exit-test.md`](qualification/2026-12-19-drain-exit-test.md) |
 | `qualify-cold-install.sh` (V04: the published release's `curl \| bash -s -- --laptop --timings` on a clean Linux host, then a check, teardown and a before-and-after diff of the host) | A fresh Linux host with KVM that it may change: a new Lima VM with `nestedVirtualization: true` for arm64, a new GitHub-hosted runner for x86_64 (the `Cold install` workflow, `cold-install.yml`, runs it three times) | The maintainer, after the promote of every minor release, for the Linux rows of V04 ([#288](https://github.com/reliaburger/reliaburger/issues/288), [record](qualification/2026-11-12-v04-cold-installs-linux.md)). Before promotion, the candidate's `build.yml` starts each Linux release `bun` and runs one app ([`smoke-release-bun.sh`](../scripts/release/smoke-release-bun.sh), [#2486](https://github.com/reliaburger/reliaburger/issues/2486)). `make test-ci-scripts` tests its arguments and the workflow's shape ([`test_cold_install.py`](../scripts/release/test_cold_install.py)) |
 | `nightly-qualify.sh` (the power-cut runs and the soak tiers, one after another on a train's tip) | The quiet host with Lima, a staged build of the tip for the soaks, and the signed soak bun for the job final | The quiet host, the night before a planned freeze, armed with `nightly-qualify.sh --once` ([arming a nightly](releasing.md#arming-a-nightly), [#1721](https://github.com/reliaburger/reliaburger/issues/1721)); `nightly.py freeze-check` compares the candidate with the latest green night. `make test-ci-scripts` tests its plan, record, freeze rule, the one-night launchd job and the evening's build and staging, with fakes for `gh` and `launchctl` ([`test_nightly.py`](../scripts/release/test_nightly.py)) |
 | `make test-hollow` (twenty hollow nodes, then a hundred running 1,000 apps, [below](#hollow-nodes)) | A multi-core host, macOS or Linux, without root; the two tests took 2 minutes 19 seconds on the Mac Studio on 27 November 2026 at a load average around 12, after a build of the test binaries | The maintainer, before any release that changes the cluster summary (`src/bun/api/summary.rs`), the reporting path (`src/reporting/`) or the hollow-node harness (`tests/hollow_nodes.rs`, `tests/support/hollow.rs`). No workflow runs it yet: the hundred-node check's 1 s budget has never been timed on a hosted runner, and running it in CI needs an evidence owner of its own ([#2489](https://github.com/reliaburger/reliaburger/issues/2489)) |
@@ -2224,6 +2225,24 @@ edit: `limactl stop VM`, then `limactl start VM`. The start truncates
 `reliaburger-test` through those ports. The power-cut runs use VMs of their
 own, under their own `LIMA_HOME`.
 
+**Every running VM on a Mac that runs tests needs the rule**, not only the
+loop script's. On 19 December a `make test-upgrade` run on the Studio lost a
+node's port through its upgrade restarts: the new binary failed its boots
+with "Address already in use", reverted, and the resumed run paused for good
+([#3080](https://github.com/reliaburger/reliaburger/issues/3080)). Throwaway
+VMs made from Lima's stock template, with no ignore rule, ran Linux suites
+beside it that day. So `make test`, `make test-cluster` and the `make
+test-upgrade` targets warn before they start about every running VM that
+forwards the test ports (`lima_forwards.py check-running`), naming the VM and
+the rule. It's a warning, not a refusal, because the VM may be another
+session's. Give a throwaway VM the rule when you make it:
+
+```sh
+limactl template copy template:ubuntu-26.04 rb-NAME.yaml
+python3 -c 'import sys; sys.path.insert(0, "scripts/release"); import lima_forwards; print(lima_forwards.RULE_YAML)' >> rb-NAME.yaml
+limactl create --name=rb-NAME rb-NAME.yaml
+```
+
 ### Latency SLOs
 
 Everything above gates internal health. A user doesn't feel an agent-loop
@@ -2574,7 +2593,15 @@ through
   own range, 30000–32767 by default.
 - A port a test's workload serves on is leased the same way.
   `tests/self_upgrade.rs` used fixed ports 46011–46071, inside Linux's
-  ephemeral range; `deploy_testapp` now leases one.
+  ephemeral range; `deploy_testapp` now leases one. In the in-process
+  cluster suites an app's `port` comes from `listening_port()` in
+  `tests/support/cluster.rs`, which leases a port, binds it and answers on
+  it for the rest of the test, so the app's implicit TCP check passes.
+  `assert_listening` fails a test whose app config names any other port.
+  Placement and failover tests used to share fixed ports, 8080 in most:
+  only the first test to bind one listened, and when its process ended
+  every other test's checks on that port failed together
+  ([#3078](https://github.com/reliaburger/reliaburger/issues/3078)).
 - Every test Bun gets `[network] port_range` 10000–14999
   (`TEST_WORKLOAD_PORTS`), so the host ports it hands workloads never come
   from the lease range. Bun's default, 10000–32767, covers all of it, and a
@@ -2585,7 +2612,13 @@ through
   and the suite's start-up tests do. The helper also replaces a range that
   overlaps the lease range, because a config that went through `NodeConfig`
   and back, like every one built from `relish init`'s output, writes Bun's
-  default out. The demos get the range through `DEMO_WORKLOAD_PORTS`.
+  default out. The demos get the range through `DEMO_WORKLOAD_PORTS`. The
+  in-process wired nodes' agents (`start_wired_node`) take theirs from it
+  too, a 300-port share each (`wired_node_port_allocator`). They used to
+  hand out their gossip port + 100 to + 400, inside the lease range, and
+  the allocator checks each candidate by binding it, so a placement test
+  could hold another test's leased port just as that test's node bound it
+  ([#3079](https://github.com/reliaburger/reliaburger/issues/3079)).
   `ebpf` starts no Bun process: its in-process agents take ports from fixed
   allocators at 41100 and up.
 
