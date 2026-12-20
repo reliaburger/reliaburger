@@ -162,7 +162,8 @@ staged beside it only while a move this node's latest poll lists still owes
 the switch (`moves::serving::switch_owed`). Staging no move owes any more
 (its cancelled record left the council's window of 50, the replica was
 placed elsewhere after release, or the app was deleted and made again) is
-set aside as `<volume>.move-orphan-<id>` with a plain-directory record, so
+set aside as `<volume>.move-orphan-<id>` with a plain-directory record (it
+may be incomplete: an import can stop part-way), so
 it never blocks a deploy, `relish volumes` lists it, and `relish volumes
 delete` removes it. Nothing is deleted on its own: it may be the only copy
 left of a move that went wrong. A source's tombstone carries the volume's

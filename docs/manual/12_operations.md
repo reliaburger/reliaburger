@@ -635,7 +635,8 @@ never set it in production. Each node checks before anything stops: a
 source whose volume it can't serve, or a target that can't take it, refuses
 the move and the council cancels it with the reason, while the replica keeps
 running where it was. A copy left half-moved by a move that ended oddly is
-kept as `<volume>.move-orphan-<id>`: `relish volumes` lists it and `relish
+kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
+part-way), so check it before you rely on it: `relish volumes` lists it and `relish
 volumes delete` removes it once you're sure you don't need it.
 
 The council refuses a move, and says why, for a volume app with another

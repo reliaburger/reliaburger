@@ -728,7 +728,10 @@ async fn source_refusal(
                 // Nothing to carry yet: the replica never wrote here.
                 continue;
             }
-            match crate::grill::volume::recorded_backend(&live) {
+            // One I/O error mustn't cancel a healthy move: look again once
+            // before refusing (#657 step 2 review round 3).
+            let recorded = once_more_on_error(|| crate::grill::volume::recorded_backend(&live));
+            match recorded {
                 Ok(Some(crate::grill::btrfs::VolumeBackend::Plain)) => {}
                 Ok(Some(backend)) => {
                     return Some(format!(
@@ -749,6 +752,15 @@ async fn source_refusal(
     })
     .await
     .unwrap_or_else(|error| Some(format!("checking the volumes failed: {error}")))
+}
+
+/// Run `read`, and once more after a short pause if it fails: a check
+/// that cancels a move mustn't do so on one passing I/O error. Blocking.
+fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    read().or_else(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        read()
+    })
 }
 
 /// Why this node, as a target, can't import a move's volumes, if it can't.
@@ -845,6 +857,26 @@ fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_reads_once_more_before_it_gives_up() {
+        let mut calls = 0;
+        let read = once_more_on_error(|| {
+            calls += 1;
+            if calls == 1 {
+                Err("passing")
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(read, Ok(2));
+        let mut calls = 0;
+        let lasting: Result<(), _> = once_more_on_error(|| {
+            calls += 1;
+            Err("lasting")
+        });
+        assert_eq!((lasting, calls), (Err("lasting"), 2));
+    }
     use crate::cluster::orchestrate::NodeAssignment;
     use crate::meat::types::AppId;
     use crate::moves::node::{MoveOrder, NodeMoves, ReplicaGrant};

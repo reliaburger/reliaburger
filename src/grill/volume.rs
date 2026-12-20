@@ -232,7 +232,9 @@ impl VolumeManager {
         // any more is set aside as a listed volume instead, so it never
         // blocks a deploy (#657 step 2 review round 2, R2S-2).
         if !host_path.exists() && move_import_pending(&host_path) {
-            let mount = mount_path.to_string_lossy();
+            // The same spelling the council records it under ("/data/" is
+            // "/data").
+            let mount = crate::bun::volume_retirement::mount_path_name(mount_path);
             if crate::moves::serving::switch_owed(namespace, app_name, &mount) {
                 return Err(VolumeError::MovePending(host_path.display().to_string()));
             }
@@ -790,8 +792,9 @@ pub(crate) fn record_moved_plain_volume(host_path: &Path) -> Result<(), VolumeEr
 /// Rename each `<volume>.move-staged-<id>` beside `host_path` to
 /// `<volume>.move-orphan-<id>` with a plain-directory record, so `relish
 /// volumes` lists it and `relish volumes delete` can remove it, and drop
-/// its import receipt. Nothing is deleted: the copy may be the only one
-/// left of a move that went wrong. Blocking.
+/// its import receipt. The copy may be incomplete (an import can stop
+/// part-way), but nothing is deleted: it may be the only one left of a move
+/// that went wrong. Blocking.
 fn set_aside_move_leftovers(host_path: &Path) -> Result<(), VolumeError> {
     let (Some(parent), Some(name)) = (host_path.parent(), host_path.file_name()) else {
         return Ok(());
@@ -816,8 +819,9 @@ fn set_aside_move_leftovers(host_path: &Path) -> Result<(), VolumeError> {
             _ => {}
         }
         crate::diag!(
-            "volumes: set aside a moved copy no move owes any more as {}; `relish volumes` \
-             lists it and `relish volumes delete` removes it",
+            "volumes: set aside a moved copy no move owes any more as {}; it may be \
+             incomplete (an import may have stopped part-way); `relish volumes` lists it and \
+             `relish volumes delete` removes it",
             orphan.display()
         );
     }
@@ -1358,6 +1362,35 @@ mod tests {
         );
         assert!(matches!(error, VolumeError::MovePending(_)), "{error}");
         assert!(!dir.path().join("default/db/data").exists());
+    }
+
+    /// #657 step 2 review round 3: the owed switch is recorded under the
+    /// normalised mount path, and a spec may spell it with a trailing slash
+    /// or a doubled one; either spelling still waits for the moved copy
+    /// instead of setting it aside and starting empty.
+    #[test]
+    fn an_owed_switch_holds_whatever_the_mount_paths_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("default/db/data.move-staged-m4")).unwrap();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-spelling",
+            [("default", "db", "/data")],
+        );
+        for spelling in ["/data/", "//data", "/data//"] {
+            let error = manager
+                .create_managed_volume("default", "db", Path::new(spelling), None)
+                .unwrap_err();
+            assert!(
+                matches!(error, VolumeError::MovePending(_)),
+                "{spelling}: {error}"
+            );
+        }
+        crate::moves::serving::record_switches_owed(
+            "volume-test-spelling",
+            std::iter::empty::<(&str, &str, &str)>(),
+        );
+        assert!(dir.path().join("default/db/data.move-staged-m4").exists());
     }
 
     /// #657 step 2 review round 2, R2S-2: staging no move owes any more (its
