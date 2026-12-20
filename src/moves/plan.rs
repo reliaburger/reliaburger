@@ -40,6 +40,17 @@ pub const HEALTHY_DEADLINE_MS: u64 = 15 * 60 * 1000;
 /// cancel, is always safe.
 pub const RECORD_CLOCK_MARGIN: u64 = 3;
 
+/// How long this leader must itself have watched a move make no progress
+/// in its phase before the record's clock may cancel it, in milliseconds.
+/// Progress restarts the leader's phase clock (step 2's import reports
+/// do, `Watch::progressed`), so a move that keeps progressing never
+/// reaches this, however long it takes in all: a big volume import isn't
+/// cancelled because leadership changed after thirty minutes. It also
+/// gives a new leader time to hear every node's reports before it judges.
+/// Leadership that changes faster than this never caps a stuck move,
+/// which only an unhealthy council does.
+pub const RECORD_CAP_GRACE_MS: u64 = 3 * 60 * 1000;
+
 /// How the leader sees a move's source or target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeHealth {
@@ -157,7 +168,9 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         let record_age = context
             .now_unix_ms
             .saturating_sub(record.changed_at_unix_ms);
-        if waited > PREPARE_DEADLINE_MS || record_age / RECORD_CLOCK_MARGIN > PREPARE_DEADLINE_MS {
+        let capped =
+            record_age / RECORD_CLOCK_MARGIN > PREPARE_DEADLINE_MS && waited >= RECORD_CAP_GRACE_MS;
+        if waited > PREPARE_DEADLINE_MS || capped {
             let why = match record.phase {
                 MovePhase::Requested => format!("target {} never said it was ready", record.target),
                 MovePhase::Prepared => format!(
@@ -585,10 +598,17 @@ mod tests {
         let mut stuck = record(MovePhase::Prepared);
         stuck.changed_at_unix_ms = 0;
         let flapped = Context {
-            waited_ms: 60_000,
+            waited_ms: RECORD_CAP_GRACE_MS,
             ..context(&none, RECORD_CLOCK_MARGIN * PREPARE_DEADLINE_MS + 3)
         };
         assert_eq!(to(next(&stuck, flapped)), Some(MovePhase::Cancelled));
+        // A leader that has only just taken over hasn't heard every node's
+        // reports yet: it waits out the grace first.
+        let just_elected = Context {
+            waited_ms: RECORD_CAP_GRACE_MS - 1,
+            ..context(&none, RECORD_CLOCK_MARGIN * PREPARE_DEADLINE_MS + 3)
+        };
+        assert_eq!(to(next(&stuck, just_elected)), None);
         // After activation the record's clock never forces a hold: the
         // move ends there only on this leader's own watch.
         let mut activated_long_ago = record(MovePhase::SourceIndependent);
@@ -598,5 +618,34 @@ mod tests {
             ..activated(&none, 10 * RECORD_CLOCK_MARGIN * HEALTHY_DEADLINE_MS)
         };
         assert_eq!(to(next(&activated_long_ago, flapped)), None);
+    }
+
+    /// #3099 review: a move that keeps progressing (a volume import whose
+    /// reported bytes grow restarts the leader's phase clock) is never
+    /// capped by the record's clock, though it has sat in one phase for 45
+    /// minutes and leadership changed along the way.
+    #[test]
+    fn a_45_minute_import_that_keeps_progressing_is_never_capped() {
+        let none = BTreeSet::new();
+        // Step 2 imports in SourceFenced; step 1 advances that phase at
+        // once, so a phase that waits stands in for it: the cap doesn't
+        // look at the phase.
+        let mut importing = record(MovePhase::Prepared);
+        importing.changed_at_unix_ms = 0;
+        for minute in 0..=45u64 {
+            // Progress every pass: this leader's clock is never more than a
+            // poll old, whichever leader it is.
+            let progressing = Context {
+                waited_ms: 2_000,
+                ..context(&none, minute * 60_000)
+            };
+            assert_eq!(to(next(&importing, progressing)), None, "minute {minute}");
+        }
+        // Once it stops progressing for the grace, the cap ends it.
+        let stalled = Context {
+            waited_ms: RECORD_CAP_GRACE_MS,
+            ..context(&none, 45 * 60_000)
+        };
+        assert_eq!(to(next(&importing, stalled)), Some(MovePhase::Cancelled));
     }
 }

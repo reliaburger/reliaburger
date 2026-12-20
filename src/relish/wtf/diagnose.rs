@@ -50,6 +50,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
+        check_move_fence(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
         check_api_listen(inputs, &mut report);
@@ -189,6 +190,7 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         "cluster",
         report,
     );
+    record_unknown("move_fence", &evidence.move_fence, "cluster", report);
     record_unknown("certificates", &evidence.certificates, "cluster", report);
     record_unknown("registry", &evidence.registry, "cluster", report);
     record_unknown("tokens", &evidence.tokens, "cluster", report);
@@ -1870,6 +1872,69 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// A node whose move fence keeps its placement reconciler from acting
+/// (#3099 review F1). An unreadable fence stops the node acting on any
+/// placement until the file reads, so that's critical. Answers naming a
+/// council the fence has left are skipped for about a minute before the
+/// node follows that council, so that's a warning that clears itself.
+fn check_move_fence(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(nodes) = inputs.cluster.move_fence.value() else {
+        return;
+    };
+    for node in nodes {
+        let blocked_for = inputs.collected_at.saturating_sub(node.since);
+        let (title, why, suggestion, critical) = match node.problem {
+            crate::moves::fence::FenceProblem::Unreadable => (
+                format!(
+                    "node {} can't read its move fence, so it acts on no placement",
+                    node.node_id
+                ),
+                "reading the fence as empty could start a replica the node gave up in a move, \
+                 so the node starts, stops and retires nothing until it reads",
+                format!(
+                    "node {}'s Bun log names the error (`cannot load the move fence`). Fix or \
+                     restore `move-fence.json` in its state directory; move it aside only if \
+                     the node runs no replica a move took away from it",
+                    node.node_id
+                ),
+                true,
+            ),
+            crate::moves::fence::FenceProblem::StaleCouncil => (
+                format!(
+                    "node {} skips the leader's answers: they name a council its move fence \
+                     has left",
+                    node.node_id
+                ),
+                "an answer from older council state (a new leader catching up) clears in \
+                 seconds; after a minute in a row the node follows that council anyway and \
+                 drops its fence",
+                format!(
+                    "wait a minute. If it persists, check `relish council status` for a split \
+                     recovery; to follow the current council at once, stop Bun on node {} and \
+                     move `move-fence.json` in its state directory aside",
+                    node.node_id
+                ),
+                false,
+            ),
+        };
+        let finding = WtfFinding {
+            id: "move-fence-blocked".to_string(),
+            title,
+            details: vec![format!("{why}; it has for {blocked_for} s")],
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
+        };
+        if critical {
+            report.critical.push(finding);
+        } else {
+            report.warnings.push(finding);
+        }
+    }
+}
+
 /// Periods, throttled periods and throttled seconds over the rate window
 /// that ends with the minute `end`, from `minutes` of one or more
 /// instances.
@@ -3410,8 +3475,9 @@ pub(super) mod tests {
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
         ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
         ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
-        NodeGitOpsDifference, NodeIsolation, NodeObservation, RegistryObservation,
-        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        MoveFenceObservation, NodeGitOpsDifference, NodeIsolation, NodeObservation,
+        RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+        TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -3454,6 +3520,7 @@ pub(super) mod tests {
                 }]),
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                move_fence: available(Vec::new()),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -3556,6 +3623,7 @@ pub(super) mod tests {
                 disks: gone(),
                 export_holds: gone(),
                 image_collection: gone(),
+                move_fence: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
@@ -4782,6 +4850,50 @@ pub(super) mod tests {
             finding.details[1].contains(&(3u64 << 30).to_string()),
             "{:?}",
             finding.details
+        );
+    }
+
+    /// #3099 review F1: a node whose move fence blocks it is named, critical
+    /// when the fence can't be read, a warning while it skips stale answers.
+    #[test]
+    fn a_node_whose_move_fence_blocks_it_is_named() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.move_fence = available(vec![
+            MoveFenceObservation {
+                node_id: "node-1".to_string(),
+                problem: crate::moves::fence::FenceProblem::Unreadable,
+                since: NOW - 30,
+            },
+            MoveFenceObservation {
+                node_id: "node-2".to_string(),
+                problem: crate::moves::fence::FenceProblem::StaleCouncil,
+                since: NOW - 40,
+            },
+        ]);
+
+        let report = diagnose(&inputs);
+
+        let unreadable = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "move-fence-blocked")
+            .expect("a critical move-fence-blocked finding");
+        assert_eq!(unreadable.affected_resource, "node.node-1");
+        assert!(
+            unreadable.details[0].contains("30 s"),
+            "{:?}",
+            unreadable.details
+        );
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "move-fence-blocked")
+            .expect("a move-fence-blocked warning");
+        assert_eq!(stale.affected_resource, "node.node-2");
+        assert!(
+            stale.suggestion.contains("move-fence.json"),
+            "{}",
+            stale.suggestion
         );
     }
 

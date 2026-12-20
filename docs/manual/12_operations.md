@@ -628,9 +628,12 @@ the app needs, already has the app's host port taken, or hasn't the CPU,
 memory or GPUs its request asks for. A target the leader has no fresh report
 from, or that gossip doesn't see alive, is refused too. If the leader can't
 judge yet (it has just been elected), the command fails with "try again". The
-check isn't a reservation: a target that fills up after it fails to start
-the replica, and the move ends `recovery-required`. An app may have as many replicas moving at once as
-its `[deploy] max_unavailable` allows, and at least one.
+check counts the replicas already moving to the target against its room. It's
+stricter than placement in one way: room that only batch work holds counts as
+taken, though placement would make the batch work yield. It isn't a
+reservation: a target that fills up after it fails to start the replica, and
+the move ends `recovery-required`. An app may have as many replicas moving at
+once as its `[deploy] max_unavailable` allows, and at least one.
 
 On a cluster with no credentials at all (a development cluster with no
 tokens and plain HTTP), nodes report their moves without proving who they
@@ -640,8 +643,17 @@ Run moves on a cluster with node certificates.
 Each node keeps its move fence in `move-fence.json` in its state directory.
 If Bun can't read it, the node's placement reconciler stops acting and logs
 `cannot load the move fence` every few seconds: treating it as empty could
-start a replica the node gave up. Fix or restore the file; delete it only if
-the node runs no replica a move took away from it. A fence from another
+start a replica the node gave up. `relish wtf` names the node
+(`move-fence-blocked`, critical). Fix or restore the file; delete it only if
+the node runs no replica a move took away from it.
+
+The fence also remembers which councils it has left. If the leader's answers
+name one of them, the node skips that poll: the answer came from older
+state. `relish wtf` warns (`move-fence-blocked`) while it does. After about a
+minute of such answers in a row the node decides that council is the one the
+cluster runs (two recoveries at one epoch can do this), follows it and drops
+its fence's entries. To follow at once, stop Bun on the node, move
+`move-fence.json` aside, and start it again. A fence from another
 council (one recovered with `council recover --force` or restored from a
 backup, or a data directory from another cluster, with credentials or
 without) is dropped automatically. Restoring a council from a backup taken

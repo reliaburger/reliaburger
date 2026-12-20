@@ -1227,3 +1227,19 @@ scheduler re-places that way has the same window, about one poll. Epochs
 can't close it, because a fence only binds a node that gave the replica up.
 So the model now states it as its second assumption, beside the one about
 gossip, and the design doc says so too.
+
+The review of these fixes found the one-way binding was too one-way. A
+council the fence had left could never be followed again, and #694's
+double recovery can bring one back: two survivors recovered at the same
+epoch, and the node happened to hear the loser first. The node would then
+skip every answer from the council the cluster actually runs, forever, and
+act on nothing. Now thirty stale answers in a row, about a minute, count as
+the truth: the node follows that council and drops its fence, and until
+then `relish wtf` says why the node is idle (`move-fence-blocked`). The
+same review caught the record-clock cap fighting the volume import step 2
+adds: a big import sits in one phase for longer than thirty minutes on
+purpose. The cap now also needs the leader to have watched three minutes
+with no progress, and an import's growing byte count restarts that clock,
+so only a move that has really stopped is cancelled. The fit check also
+reserves the replicas already moving to a target, so two moves can't both
+claim the same last gigabyte.

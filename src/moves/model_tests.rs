@@ -1018,7 +1018,7 @@ fn a_target_that_fills_up_after_the_request_doesnt_strand_the_replica() {
 }
 
 /// #3099 (R2-4): a move stuck before activation (its target's Bun is down,
-/// so it never prepares) still cancels when the leader changes every minute,
+/// so it never prepares) still cancels when the leader changes every four minutes,
 /// though no leader watches it for the whole deadline.
 #[test]
 fn a_stuck_move_cancels_though_leaders_change_faster_than_its_deadline() {
@@ -1026,10 +1026,10 @@ fn a_stuck_move_cancels_though_leaders_change_faster_than_its_deadline() {
     simulation.heal();
     start_move(&mut simulation, 2);
     let mut cancelled_at = None;
-    let cap = plan::RECORD_CLOCK_MARGIN * plan::PREPARE_DEADLINE_MS / STEP_MS + 120;
+    let cap = plan::RECORD_CLOCK_MARGIN * plan::PREPARE_DEADLINE_MS / STEP_MS + 600;
     for tick in 0..cap {
         simulation.crash_bun(2);
-        if tick % 60 == 0 {
+        if tick % 240 == 0 {
             simulation.leader = None;
         }
         simulation.tick();

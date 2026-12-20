@@ -1537,6 +1537,7 @@ mod tests {
                 },
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                move_fence: available(Vec::new()),
                 certificates: available(Vec::new()),
                 registry: available(Vec::new()),
                 tokens: available(Vec::new()),
@@ -2958,6 +2959,7 @@ mod tests {
         inputs.cluster.disks = unknown_on_gym_3("diagnostics");
         inputs.cluster.export_holds = unknown_on_gym_3("diagnostics");
         inputs.cluster.image_collection = unknown_on_gym_3("diagnostics");
+        inputs.cluster.move_fence = unknown_on_gym_3("diagnostics");
         inputs.cluster.backups = unknown_on_gym_3("diagnostics");
         inputs.cluster.gitops = unknown_on_gym_3("gitops status");
         inputs.cluster.certificates = Evidence::Unavailable {

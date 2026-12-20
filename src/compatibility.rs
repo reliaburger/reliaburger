@@ -498,7 +498,8 @@ pub struct Compatibility {
 /// to. Its follow-ups (#3099): `MoveChange::Request::council_id` and
 /// `Moves::council_id`, which `move_generation` now includes with the
 /// recovery id; and the fence's `left` list of councils it won't bind to
-/// again.
+/// again (until 30 answers in a row name one). `LocalDiagnosticSnapshot`
+/// carries the node's `move_fence` problem for `relish wtf`.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

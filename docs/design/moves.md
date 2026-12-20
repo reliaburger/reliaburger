@@ -80,6 +80,14 @@ activation is always safe. After activation the record's clock never forces
 anything: holding a healthy move for recovery because a clock was wrong
 would cost an operator a `resolve`.
 
+The cap also needs this leader to have watched the move make no progress
+for `RECORD_CAP_GRACE_MS` (3 min) itself. Progress restarts the leader's
+phase clock (step 2's import reports do), so a move that keeps progressing
+is never capped, however long a big volume import takes, and a new leader
+hears every node's reports before it judges. Leadership that changes faster
+than three minutes never caps a stuck move; only an unhealthy council does
+that.
+
 ## Ownership epochs and the node fence
 
 Every replica a move has touched has an **ownership epoch** in
@@ -172,6 +180,15 @@ snapshot, not a reservation. A target that fills up after it fails the start,
 the move ends `RecoveryRequired`, `relish move resolve` releases it, and
 ordinary scheduling re-places the replica from a node that reported it
 couldn't start it.
+
+Replicas already moving to the target, before activation, are reserved on
+it too (they're committed to their sources until then), so two moves to one
+tight node can't both pass. The check is stricter than the real pass in one
+way: the pass may place a replica in room only job work holds, since job
+work yields to an app (#1967), and `move_fit` counts that room as taken. It
+never admits what the pass would refuse. Each question costs the scheduling
+loop one tick, as a forecast does; a drain that asks in bulk should ask
+once for all its targets.
 
 While a move holds a replica, a placement pass may drop it (a stop or a
 scale-in), but the state machine refuses a pass that puts it on another node,
@@ -267,9 +284,20 @@ council never handed out.
 Binding is one-way. The fence remembers the last `LEFT_KEPT` (16) councils it
 left, and an assignment that names one of them came from older state (a
 deposed leader's lagging answer): the node doesn't act on that poll, and its
-fence keeps its entries, rather than emptying itself twice. Every real
-change of council makes a new generation (a recovery always draws a new
-recovery id), so nothing legitimate ever names one the fence has left.
+fence keeps its entries, rather than emptying itself twice. A recovery always
+draws a new recovery id, so a new council never names one the fence has
+left. An old one can come back, though: two survivors recovered at one epoch
+(#694), with the node polling the loser first. So a lagging answer is given
+`STALE_REBIND_AFTER` (30) polls, about a minute, to clear. After that many in
+a row the node follows the council it's told about, with `MoveFence::rebind`,
+which drops the fence's entries as any change of council does. Until then
+the node reports `FenceProblem::StaleCouncil` in its diagnostics, and an
+unreadable fence reports `Unreadable`; `relish wtf` turns either into
+`move-fence-blocked`. Ordering the generations instead (a lower recovery
+epoch is stale, an equal one follows the recovery fence's winner) doesn't
+help: at an equal epoch the recovery fence fences both sides as a split, so
+there's no winner to follow, and a credential-free cluster's first move
+changes the generation without changing the epoch.
 
 A council restored from a backup taken before a move puts the replica back
 on its source at the old epoch. The source runs it again while the old

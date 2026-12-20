@@ -28,6 +28,12 @@ const MAX_FENCE_BYTES: u64 = 16 * 1024 * 1024;
 /// restore is rare, so a handful covers any real history.
 pub const LEFT_KEPT: usize = 16;
 
+/// How many polls in a row may name a council the fence has left before
+/// the node follows it anyway ([`MoveFence::rebind`]). A lagging answer
+/// comes from a leader that hasn't applied the latest entry yet, which
+/// takes it seconds; at one poll every two seconds this is a minute.
+pub const STALE_REBIND_AFTER: u32 = 30;
+
 /// What [`MoveFence::bind`] made of a council generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binding {
@@ -117,6 +123,21 @@ impl MoveFence {
             dropped: std::mem::take(&mut self.retired).len(),
         }
     }
+
+    /// Bind the fence to `generation` even though it left that council
+    /// once, and empty it. For a node whose answers have named a council
+    /// it left for [`STALE_REBIND_AFTER`] polls in a row: that is no
+    /// lagging answer but the council the cluster now runs (two recoveries
+    /// at one epoch, say, #694), and following it forever as stale would
+    /// leave the node acting on nothing. Returns how many entries it
+    /// dropped.
+    pub fn rebind(&mut self, generation: &str) -> usize {
+        self.left.retain(|left| left != generation);
+        match self.bind(generation) {
+            Binding::Bound { dropped } => dropped,
+            Binding::Same | Binding::Stale => 0,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -135,6 +156,57 @@ struct FenceFile {
 struct Entry {
     replica: Replica,
     epoch: u64,
+}
+
+/// Why a node's move fence keeps its placement reconciler from acting: what
+/// `relish wtf` reports (#3099 review F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FenceProblem {
+    /// The fence file can't be read, so the node acts on nothing: reading
+    /// it as empty could start a replica the node gave up.
+    Unreadable,
+    /// The leader's answers name a council the fence has left. The node
+    /// skips them, and follows that council anyway after
+    /// [`STALE_REBIND_AFTER`] in a row.
+    StaleCouncil,
+}
+
+// Each node's fence problem and since when (Unix seconds), keyed by node
+// name because a test process runs several nodes side by side. The placement
+// reconciler records it and the diagnostics endpoint reads it, as
+// `moves::serving` does for a source's moves. A `std::sync::Mutex` held only
+// for a map lookup or insert, never across an `.await`.
+static PROBLEMS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, (FenceProblem, u64)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+/// Record how `node`'s fence stands at `now` (Unix seconds): a problem
+/// starts (or continues, keeping when it started) a record, `None` ends it.
+pub fn record_problem(node: &str, problem: Option<FenceProblem>, now: u64) {
+    let mut problems = PROBLEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match problem {
+        None => {
+            problems.remove(node);
+        }
+        Some(problem) => {
+            let since = match problems.get(node) {
+                Some((same, since)) if *same == problem => *since,
+                _ => now,
+            };
+            problems.insert(node.to_string(), (problem, since));
+        }
+    }
+}
+
+/// `node`'s fence problem and since when, if it has one.
+pub fn problem(node: &str) -> Option<(FenceProblem, u64)> {
+    PROBLEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(node)
+        .copied()
 }
 
 /// The fence's path in a node's state directory.
@@ -320,5 +392,33 @@ mod tests {
             matches!(fence.bind("0"), Binding::Bound { .. }),
             "forgotten"
         );
+    }
+
+    /// #3099 review F1: forcing a council the fence left empties the
+    /// fence, follows that council, and remembers the one it left instead.
+    #[test]
+    fn rebinding_follows_a_council_the_fence_left_and_empties_it() {
+        let mut fence = MoveFence::default();
+        fence.bind("winner");
+        fence.bind("loser");
+        fence.retire(&web(0), 3);
+        assert_eq!(fence.bind("winner"), Binding::Stale);
+        assert_eq!(fence.rebind("winner"), 1);
+        assert_eq!(fence.generation(), Some("winner"));
+        assert!(fence.allows(&web(0), 0));
+        assert_eq!(fence.bind("loser"), Binding::Stale);
+        assert_eq!(fence.bind("winner"), Binding::Same);
+    }
+
+    #[test]
+    fn a_fence_problem_keeps_when_it_started_until_it_ends() {
+        let node = "fence-problem-test-node";
+        record_problem(node, Some(FenceProblem::StaleCouncil), 10);
+        record_problem(node, Some(FenceProblem::StaleCouncil), 20);
+        assert_eq!(problem(node), Some((FenceProblem::StaleCouncil, 10)));
+        record_problem(node, Some(FenceProblem::Unreadable), 30);
+        assert_eq!(problem(node), Some((FenceProblem::Unreadable, 30)));
+        record_problem(node, None, 40);
+        assert_eq!(problem(node), None);
     }
 }

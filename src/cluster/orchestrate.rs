@@ -774,9 +774,17 @@ pub fn spawn_leader_scheduler(
 
 /// Whether `target` can take one more replica of `app` (#3099): `cache` as
 /// the real pass starts from it, with every committed placement reserved,
+/// and every replica moving in before activation reserved on its target,
 /// judged as the pass judges any node. A move checks its target with it
 /// when it's requested, so a target that can't run the replica refuses
 /// the move rather than failing to start it after activation.
+///
+/// It's stricter than the pass in one way (#3099 review, F3): the pass may
+/// place a replica in room only job work holds, since job work yields to an
+/// app (#1967), and this counts that room as taken. It never admits what
+/// the pass would refuse. Each question costs the scheduling loop one tick,
+/// as a forecast does (F4); moves are admin-only and rare, but a drain that
+/// asks in bulk should ask once for all its targets.
 pub fn move_fit(
     mut cache: ClusterStateCache,
     desired: &crate::council::types::DesiredState,
@@ -790,6 +798,22 @@ pub fn move_fit(
         .get(app)
         .ok_or_else(|| MoveFitError::NoApp(app.clone()))?;
     crate::meat::admission::reserve_commitments(&mut cache, desired);
+    // A replica moving in is committed to its source until activation, so
+    // reserve it on its target too: two moves to one tight node can't both
+    // fit (#3099 review, F2).
+    for record in desired.moves.live() {
+        if record.phase.activated() {
+            continue;
+        }
+        if let Some(moving) = desired.apps.get(&record.replica.app) {
+            cache.reserve_committed_instance(
+                &record.target,
+                &record.replica.app,
+                record.replica.ordinal,
+                scheduler_resources(moving),
+            );
+        }
+    }
     let requirements = crate::meat::filter::WorkloadRequirements::for_app(spec, dns_required);
     let refusal = match cache.get_node(target) {
         None => Some(crate::meat::filter::NodeRefusal::Unreported),
@@ -3866,9 +3890,25 @@ fn spawn_placement_reconciler_with_io_timeout(
             .await
             .map_err(std::io::Error::other)
             .and_then(|result| result);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
             match loaded {
-                Ok(guard) => break guard,
-                Err(error) => crate::diag!("orchestrator: cannot load the move fence: {error}"),
+                Ok(guard) => {
+                    crate::moves::fence::record_problem(&node_name, None, now);
+                    break guard.reporting_as(&node_name);
+                }
+                Err(error) => {
+                    // `relish wtf` names the node: until the file reads, it
+                    // acts on no placement at all.
+                    crate::moves::fence::record_problem(
+                        &node_name,
+                        Some(crate::moves::fence::FenceProblem::Unreadable),
+                        now,
+                    );
+                    crate::diag!("orchestrator: cannot load the move fence: {error}")
+                }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -9439,6 +9479,49 @@ image = "web:v1"
                 .contains("node n2 can't take"),
             "names the node"
         );
+
+        // n3 has room for one 3000m replica. A move of another app there,
+        // still before activation, already takes it (F2).
+        let other = AppId::new("other", "shop");
+        desired.apps.insert(other.clone(), app_spec(3000, 1));
+        desired
+            .scheduling
+            .insert(other.clone(), placed_as(&app_spec(3000, 1), &[("n1", 0)]));
+        desired.apps.insert(web.clone(), app_spec(1500, 1));
+        assert!(move_fit(cache.clone(), &desired, false, &web, &NodeId::new("n3")).is_ok());
+        desired.moves.records.insert(
+            crate::moves::MoveId(1),
+            crate::moves::MoveRecord {
+                id: crate::moves::MoveId(1),
+                replica: crate::moves::Replica {
+                    app: other.clone(),
+                    ordinal: 0,
+                },
+                source: NodeId::new("n1"),
+                target: NodeId::new("n3"),
+                mode: crate::moves::MoveMode::Cold,
+                epoch: 0,
+                spec_fingerprint: String::new(),
+                phase: crate::moves::MovePhase::Prepared,
+                requested_by: "alice".into(),
+                requested_at_unix_ms: 1,
+                changed_at_unix_ms: 1,
+                reason: None,
+                stopped_in: None,
+            },
+        );
+        assert!(matches!(
+            refusal(&move_fit(
+                cache.clone(),
+                &desired,
+                false,
+                &web,
+                &NodeId::new("n3")
+            )),
+            Some(NodeRefusal::NoRoom { .. })
+        ));
+        desired.moves.records.clear();
+        desired.apps.insert(web.clone(), app_spec(1000, 1));
 
         let mut labelled = app_spec(100, 1);
         labelled.placement = Some(toml::from_str("required = [\"zone=east\"]").unwrap());
