@@ -384,6 +384,9 @@ pub struct WiredNode {
     /// The node's task-array service, whose leader view holds each node's
     /// live job-chunk count.
     pub task_arrays: Arc<reliaburger::bun::task_array_leader::TaskArrayService>,
+    /// The roster the node's API keeps, live and down members, which says
+    /// whether a node has gone.
+    pub known_members: reliaburger::bun::api::KnownMembers,
     pub _runtime: runtime::ClusterRuntime,
     pub _tasks: TestTasks,
 }
@@ -856,6 +859,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         Some(admission) => app.layer(axum::Extension(admission)),
         None => app,
     };
+    let known_members_handle = known_members.clone();
     let app = app.layer(axum::Extension(known_members));
     // Gossip's own counters, read by `/v1/cluster/summary`, as `bun` wires them.
     let app = app.layer(axum::Extension(cluster_runtime.gossip_stats.clone()));
@@ -911,6 +915,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         agent_shutdown,
         readiness: node_readiness,
         task_arrays,
+        known_members: known_members_handle,
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
     })

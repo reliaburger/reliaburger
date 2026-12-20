@@ -605,35 +605,56 @@ impl OsControl for HttpOsControl {
     }
 }
 
+/// What the leader knows about a node the rollout holds, beyond the
+/// reports: its live job chunks by run (`None` until it answers the
+/// task-array leader's sync) and whether it has gone.
+#[derive(Debug, Clone)]
+pub struct HeldNode {
+    pub job_chunks: Option<BTreeMap<u64, u64>>,
+    pub presence: crate::cluster::drain::NodePresence,
+}
+
 /// Each drained node's drain, as `relish drain status` reads it: the
 /// council's record checked against what the node runs, by its own fresh
-/// report and the leader's live job-chunk counts (`job_chunks`, from the
-/// task-array leader's last sync with each held node, by run; `None` for a
-/// node that hasn't answered yet). Built with the same
+/// report and what `held` says of it. Built with the same
 /// [`crate::cluster::drain::node_activity`] the drain API uses, so the two
 /// reads can't diverge. Read for every node the rollout holds.
 pub fn drains(
     desired: &crate::council::types::DesiredState,
     rollout: &OsRollout,
     aggregated: &crate::reporting::aggregator::AggregatedState,
-    job_chunks: &BTreeMap<String, Option<BTreeMap<u64, u64>>>,
-    members: &BTreeSet<String>,
+    held: &BTreeMap<String, HeldNode>,
     now: u64,
 ) -> BTreeMap<String, DrainStatus> {
     rollout
         .cordoned_nodes()
         .into_keys()
         .filter_map(|node| {
+            let known = held.get(&node);
             let activity = crate::cluster::drain::node_activity(
                 aggregated,
                 &crate::meat::NodeId::new(&node),
-                job_chunks.get(&node).cloned().flatten(),
-                members.contains(&node),
+                known.and_then(|known| known.job_chunks.clone()),
+                known.map_or(crate::cluster::drain::NodePresence::Present, |known| {
+                    known.presence
+                }),
             );
             let status = crate::cluster::drain::status(desired, &node, now, activity)?;
             Some((node, status))
         })
         .collect()
+}
+
+/// What the rollout loop reads besides the council: gossip's membership
+/// (for quorum and the one-node rule), the leader's aggregated reports,
+/// the task-array leader's live job-chunk counts and the API's roster of
+/// known members (whether a node has gone). The drain API reads the same.
+pub struct LeaderViews {
+    pub membership_rx:
+        tokio::sync::watch::Receiver<Vec<crate::mustard::membership::MembershipSnapshot>>,
+    pub aggregated_rx: tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>,
+    pub task_arrays: std::sync::Arc<crate::bun::task_array_leader::TaskArrayService>,
+    pub known_members: crate::bun::api::KnownMembers,
 }
 
 /// The leader's rollout loop: dormant unless this node leads and a rollout
@@ -644,13 +665,15 @@ pub async fn run_rollout<C: OsControl>(
     council: std::sync::Arc<crate::council::CouncilNode>,
     control: C,
     self_node_id: String,
-    membership_rx: tokio::sync::watch::Receiver<
-        Vec<crate::mustard::membership::MembershipSnapshot>,
-    >,
-    aggregated_rx: tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>,
-    task_arrays: std::sync::Arc<crate::bun::task_array_leader::TaskArrayService>,
+    views: LeaderViews,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    let LeaderViews {
+        membership_rx,
+        aggregated_rx,
+        task_arrays,
+        known_members,
+    } = views;
     use crate::council::types::RaftRequest;
 
     let self_raft_id = crate::cluster::identity::raft_id_from_name(&self_node_id);
@@ -704,27 +727,27 @@ pub async fn run_rollout<C: OsControl>(
             .map(|member| member.node_id.0.clone())
             .chain(std::iter::once(self_node_id.clone()))
             .collect();
-        // The leader's live job-chunk count for each node it holds (#3098):
-        // a node still stopping chunks taken back from it isn't drained.
-        let mut job_chunks = BTreeMap::new();
+        // The leader's live job-chunk count for each node it holds, and
+        // whether it has gone (#3098): a node still stopping chunks taken
+        // back from it isn't drained, and only one proven gone runs nothing.
+        let mut held = BTreeMap::new();
         for node in rollout.cordoned_nodes().into_keys() {
-            // Asked before the reports' borrow below, which never spans
-            // an await.
-            let count = task_arrays
-                .live_chunks_on(&crate::meat::NodeId::new(&node))
-                .await;
-            job_chunks.insert(node, count);
+            // Both asked before the reports' borrow below, which never
+            // spans an await.
+            let node_id = crate::meat::NodeId::new(&node);
+            let presence = known_members.presence(&desired, &node_id).await;
+            let job_chunks = task_arrays.live_chunks_on(&node_id).await;
+            held.insert(
+                node,
+                HeldNode {
+                    job_chunks,
+                    presence,
+                },
+            );
         }
         // Read in one statement, with no other watch borrow held and
         // nothing awaited: two borrows at once can deadlock (#1273).
-        let drains = drains(
-            &desired,
-            &rollout,
-            &aggregated_rx.borrow(),
-            &job_chunks,
-            &members,
-            now,
-        );
+        let drains = drains(&desired, &rollout, &aggregated_rx.borrow(), &held, now);
         let context = RolloutContext {
             quorum_ok: crate::upgrade::orchestrator::live_quorum_headroom_ok(configured, live),
             drains,
@@ -1058,15 +1081,21 @@ mod tests {
             w1,
             tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         );
-        let members = BTreeSet::from(["w1".to_string()]);
-        let read = |chunks: Option<BTreeMap<u64, u64>>, members: &BTreeSet<String>| {
-            let chunks = BTreeMap::from([("w1".to_string(), chunks)]);
-            drains(&desired, &rollout, &aggregated, &chunks, members, 0)
+        use crate::cluster::drain::NodePresence;
+        let read = |job_chunks: Option<BTreeMap<u64, u64>>, presence: NodePresence| {
+            let held = BTreeMap::from([(
+                "w1".to_string(),
+                HeldNode {
+                    job_chunks,
+                    presence,
+                },
+            )]);
+            drains(&desired, &rollout, &aggregated, &held, 0)
                 .remove("w1")
                 .unwrap()
         };
 
-        let running = read(Some(BTreeMap::from([(7, 2)])), &members);
+        let running = read(Some(BTreeMap::from([(7, 2)])), NodePresence::Present);
         assert_eq!(running.job_chunks_running.len(), 1);
         assert_eq!(running.job_chunks_running[0].chunks, 2);
         let left = left_on("w1", Some(&running));
@@ -1082,9 +1111,12 @@ mod tests {
             "not told to update"
         );
 
-        assert!(read(None, &members).awaiting_report, "no answer yet");
-        assert!(!read(Some(BTreeMap::new()), &members).has_work_left());
-        let gone = read(None, &BTreeSet::new());
+        assert!(
+            read(None, NodePresence::Present).awaiting_report,
+            "no answer yet"
+        );
+        assert!(!read(Some(BTreeMap::new()), NodePresence::Present).has_work_left());
+        let gone = read(None, NodePresence::Gone);
         assert!(!gone.awaiting_report, "a node that left runs nothing");
     }
 

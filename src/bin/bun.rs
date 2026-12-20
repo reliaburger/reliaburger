@@ -3520,10 +3520,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // The leader's OS rollout loop (W6), beside the orchestrator. It reads
     // the task-array leader's live job-chunk counts, so it's spawned once
     // that service exists (#661, #3098).
-    if let (Some(council), Some(membership_rx), Some(aggregated_rx)) = (
+    if let (Some(council), Some(membership_rx), Some(aggregated_rx), Some(known_members)) = (
         api_council.clone(),
         upgrade_membership_rx.clone(),
         api_aggregated_rx.clone(),
+        api_known_members.clone(),
     ) {
         let control = reliaburger::os::rollout::HttpOsControl::new(
             cluster_http.clone(),
@@ -3533,9 +3534,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             council,
             control,
             node_name.clone(),
-            membership_rx,
-            aggregated_rx,
-            Arc::clone(&task_arrays),
+            reliaburger::os::rollout::LeaderViews {
+                membership_rx,
+                aggregated_rx,
+                task_arrays: Arc::clone(&task_arrays),
+                known_members,
+            },
             shutdown.clone(),
         ));
     }

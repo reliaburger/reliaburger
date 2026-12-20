@@ -2902,9 +2902,12 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
                 staged: staged.clone(),
             },
             node.name.clone(),
-            node.membership_rx.clone(),
-            node.aggregated_rx.clone(),
-            node.task_arrays.clone(),
+            reliaburger::os::rollout::LeaderViews {
+                membership_rx: node.membership_rx.clone(),
+                aggregated_rx: node.aggregated_rx.clone(),
+                task_arrays: node.task_arrays.clone(),
+                known_members: node.known_members.clone(),
+            },
             fixture.root.child_token(),
         ));
     }
