@@ -5170,6 +5170,55 @@ plane operations succeed. Every cleanup step has a ten-second limit; a failure l
 resource list and attempt count on disk or in Raft. A reaper checks once per second, so a Bun
 restart or Raft leadership change resumes the same cleanup instead of inventing a fresh one.
 
+That reaper has a side effect: two cleanups of one lease can run at once. A
+client's `DELETE` cleans its lease while the reaper, seeing `Cleaning`, picks
+up the same lease. For a leased job each built its writes from its own
+snapshot of the task arrays, so both sent "stop and forget this job's
+definition", and the second found nothing to forget. The job was retired,
+but the `DELETE` answered 500 ([#3117](https://github.com/reliaburger/reliaburger/issues/3117)).
+A prune that drops a one-off definition between the snapshot and the stop
+did the same. Making the state machine accept a stop for a definition it
+doesn't know would hide real mistakes from every other caller, so the fix
+lives in the cleanup: after a failed write, read the state again and fail
+only if that write is still needed.
+
+```rust
+async fn retire_job<E, Read, ReadFuture, Write, WriteFuture>(
+    job_id: &AppId,
+    read: Read,
+    write: Write,
+) -> Result<(), E>
+where
+    Read: Fn() -> ReadFuture,
+    ReadFuture: Future<Output = Shared<TaskArrays>>,
+    Write: Fn(TaskArrayWrite) -> WriteFuture,
+    WriteFuture: Future<Output = Result<(), E>>,
+{
+    let now = epoch_now_secs();
+    let arrays = read().await;
+    for step in job_retirement_writes(&arrays, job_id, now) {
+        if let Err(error) = write(step.clone()).await {
+            let fresh = read().await;
+            if job_retirement_writes(&fresh, job_id, now).contains(&step) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+Where Go would take a `func() T`, this takes "a function that returns
+something to await", spelled the long way as two type parameters: `Read` is
+any closure callable with no arguments (`Fn()`), and `ReadFuture` is whatever
+that closure returns, as long as awaiting it gives the task arrays. (Rust
+1.85 added a shorter `AsyncFn()` bound; the long form works the same and
+names each piece.) The compiler makes one copy of `retire_job` for each caller:
+the cluster passes closures that read Raft's desired state and propose a
+Raft entry, the standalone node passes closures over its local store, and
+the unit tests pass closures that yield first, so two retirements interleave
+exactly as the `DELETE` and the reaper did.
+
 Followers forward create, renew, release and leased apply requests to the
 leader. They preserve the user's credential, and the leader authenticates it
 again. Using the cluster service token here would be convenient, but it would
