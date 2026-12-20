@@ -14,7 +14,7 @@ use crate::bun::agent::InstanceStatus;
 use crate::cluster::orchestrate::NodeAssignments;
 use crate::grill::InstanceIdentity;
 use crate::meat::NodeId;
-use crate::moves::fence::{self, MoveFence};
+use crate::moves::fence::{self, Binding, MoveFence};
 use crate::moves::node::{self, MoveReport, NodeMoves, Observed};
 use crate::moves::types::Replica;
 
@@ -51,21 +51,30 @@ impl MoveGuard {
     /// couldn't fence.
     pub async fn admit(&mut self, assignments: &mut NodeAssignments) -> std::io::Result<()> {
         let mut next = self.fence.clone();
-        let rebound = if assignments.move_generation.is_empty() {
-            None
+        let binding = if assignments.move_generation.is_empty() {
+            Binding::Same
         } else {
             next.bind(&assignments.move_generation)
         };
-        if let Some(dropped) = rebound.filter(|dropped| *dropped > 0) {
-            crate::diag!(
+        match binding {
+            Binding::Stale => {
+                return Err(std::io::Error::other(format!(
+                    "the answer names council {}, which this node's move fence has already left; \
+                     it came from older state, so the node waits for a fresh one",
+                    assignments.move_generation
+                )));
+            }
+            Binding::Bound { dropped } if dropped > 0 => crate::diag!(
                 "moves: this node's move fence belongs to another council (it was recovered or \
                  restored, or this data directory came from another cluster); dropping its \
                  {dropped} entries and following council {}",
                 assignments.move_generation
-            );
+            ),
+            Binding::Same | Binding::Bound { .. } => {}
         }
+        let rebound = binding != Binding::Same;
         let due = node::fences_due(&assignments.moves, &next);
-        if rebound.is_some() || !due.is_empty() {
+        if rebound || !due.is_empty() {
             for (replica, epoch) in &due {
                 next.retire(replica, *epoch);
             }
@@ -276,6 +285,27 @@ mod tests {
         restored.move_generation = "c1:1".into();
         guard.admit(&mut restored).await.unwrap();
         assert_eq!(restored.apps[0].ordinals, vec![0, 1]);
+    }
+
+    /// #3099 (R2-2): a poll answered from state older than one the node
+    /// has acted on names a council its fence has left. The node doesn't
+    /// act on it, and the fence keeps its entries.
+    #[tokio::test]
+    async fn an_answer_from_a_council_the_fence_left_is_not_acted_on() {
+        let mut guard = MoveGuard::load(None).unwrap();
+        let mut old = assigned(vec![0, 1], None);
+        old.move_generation = "c1:0".into();
+        guard.admit(&mut old).await.unwrap();
+        let mut new = assigned(vec![0, 1], Some(MovePhase::Prepared));
+        new.move_generation = "c1:1".into();
+        guard.admit(&mut new).await.unwrap();
+        assert_eq!(new.apps[0].ordinals, vec![0]);
+
+        let mut lagging = assigned(vec![0, 1], None);
+        lagging.move_generation = "c1:0".into();
+        assert!(guard.admit(&mut lagging).await.is_err());
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "kept");
+        assert_eq!(guard.fence().generation(), Some("c1:1"));
     }
 
     #[tokio::test]

@@ -85,7 +85,7 @@ impl Watch {
 
     /// Whether `node` has been dead or gone (not in `not_dead`) for at
     /// least [`DOWN_AFTER`] in this leader's view.
-    fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
+    pub(crate) fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
         if not_dead.contains(node) {
             self.down_since.remove(node);
             return false;

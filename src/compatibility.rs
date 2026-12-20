@@ -495,7 +495,10 @@ pub struct Compatibility {
 /// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
 /// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
 /// durable node state at schema 1, with the council generation it belongs
-/// to.
+/// to. Its follow-ups (#3099): `MoveChange::Request::council_id` and
+/// `Moves::council_id`, which `move_generation` now includes with the
+/// recovery id; and the fence's `left` list of councils it won't bind to
+/// again.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

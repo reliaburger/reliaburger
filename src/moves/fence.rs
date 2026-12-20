@@ -24,6 +24,27 @@ pub const FILE_NAME: &str = "move-fence.json";
 const SCHEMA: u32 = 1;
 const MAX_FENCE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// How many councils a fence remembers having left. A recovery or a
+/// restore is rare, so a handful covers any real history.
+pub const LEFT_KEPT: usize = 16;
+
+/// What [`MoveFence::bind`] made of a council generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// The fence already follows this council.
+    Same,
+    /// The fence now follows this council. It dropped this many entries
+    /// that belonged to the council it followed before.
+    Bound {
+        /// Entries dropped.
+        dropped: usize,
+    },
+    /// The fence left this council already: the answer that named it came
+    /// from state older than what the node has seen. Nothing changed, and
+    /// the node must not act on it.
+    Stale,
+}
+
 /// The fence: each replica the node gave up, and the epoch it gave it up at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MoveFence {
@@ -32,6 +53,9 @@ pub struct MoveFence {
     /// another cluster the node's data directory came from) says nothing
     /// about this one's epochs.
     generation: Option<String>,
+    /// The councils the fence followed before, oldest first. Binding is
+    /// one-way: the fence never goes back to one of these.
+    left: Vec<String>,
     retired: BTreeMap<Replica, u64>,
 }
 
@@ -71,19 +95,27 @@ impl MoveFence {
     }
 
     /// Bind the fence to `generation`. A fence bound to another council is
-    /// emptied: its epochs mean nothing here. Returns how many entries it
-    /// dropped, or `None` when nothing changed.
-    pub fn bind(&mut self, generation: &str) -> Option<usize> {
+    /// emptied: its epochs mean nothing here. Binding is one-way: a council
+    /// the fence has left is [`Binding::Stale`], so an answer from lagging
+    /// state can't empty the fence twice (#3099).
+    pub fn bind(&mut self, generation: &str) -> Binding {
         if self.generation.as_deref() == Some(generation) {
-            return None;
+            return Binding::Same;
         }
-        let dropped = if self.generation.is_some() {
-            std::mem::take(&mut self.retired).len()
-        } else {
-            0
+        if self.left.iter().any(|left| left == generation) {
+            return Binding::Stale;
+        }
+        // A fence that never had a council wrote its entries for this one.
+        let Some(previous) = self.generation.replace(generation.to_string()) else {
+            return Binding::Bound { dropped: 0 };
         };
-        self.generation = Some(generation.to_string());
-        Some(dropped)
+        self.left.push(previous);
+        if self.left.len() > LEFT_KEPT {
+            self.left.remove(0);
+        }
+        Binding::Bound {
+            dropped: std::mem::take(&mut self.retired).len(),
+        }
     }
 }
 
@@ -93,6 +125,8 @@ struct FenceFile {
     schema: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left: Vec<String>,
     retired: Vec<Entry>,
 }
 
@@ -129,6 +163,7 @@ pub fn load(path: &Path) -> std::io::Result<MoveFence> {
     }
     let mut fence = MoveFence {
         generation: file.generation,
+        left: file.left,
         ..MoveFence::default()
     };
     for entry in file.retired {
@@ -148,6 +183,7 @@ pub fn save(path: &Path, fence: &MoveFence) -> std::io::Result<()> {
     let file = FenceFile {
         schema: SCHEMA,
         generation: fence.generation.clone(),
+        left: fence.left.clone(),
         retired: fence
             .retired
             .iter()
@@ -237,15 +273,52 @@ mod tests {
     #[test]
     fn a_fence_from_another_council_is_dropped_and_this_one_kept() {
         let mut fence = MoveFence::default();
-        assert_eq!(fence.bind("c1:0"), Some(0), "an unbound fence binds");
+        assert_eq!(
+            fence.bind("c1:0"),
+            Binding::Bound { dropped: 0 },
+            "an unbound fence binds"
+        );
         fence.retire(&web(0), 4);
-        assert_eq!(fence.bind("c1:0"), None, "the same council changes nothing");
+        assert_eq!(fence.bind("c1:0"), Binding::Same);
         assert_eq!(fence.retired_at(&web(0)), Some(4));
         // The council was recovered from an older backup: its epochs restart.
-        assert_eq!(fence.bind("c1:1"), Some(1));
+        assert_eq!(fence.bind("c1:1"), Binding::Bound { dropped: 1 });
         assert!(fence.allows(&web(0), 0));
         let root = tempfile::tempdir().unwrap();
         save(&path(root.path()), &fence).unwrap();
         assert_eq!(load(&path(root.path())).unwrap().generation(), Some("c1:1"));
+    }
+
+    /// #3099 (R2-2): an answer from a council the fence already left (a
+    /// deposed leader's lagging state) changes nothing, and stays refused
+    /// across a restart.
+    #[test]
+    fn binding_never_goes_back_to_a_council_it_left() {
+        let mut fence = MoveFence::default();
+        fence.bind("old");
+        fence.bind("new");
+        fence.retire(&web(0), 2);
+        assert_eq!(fence.bind("old"), Binding::Stale);
+        assert_eq!(fence.generation(), Some("new"));
+        assert_eq!(fence.retired_at(&web(0)), Some(2), "nothing dropped");
+        let root = tempfile::tempdir().unwrap();
+        save(&path(root.path()), &fence).unwrap();
+        let mut reloaded = load(&path(root.path())).unwrap();
+        assert_eq!(reloaded.bind("old"), Binding::Stale);
+        assert_eq!(reloaded.bind("new"), Binding::Same);
+    }
+
+    #[test]
+    fn a_fence_remembers_only_the_last_councils_it_left() {
+        let mut fence = MoveFence::default();
+        for generation in 0..=LEFT_KEPT + 1 {
+            fence.bind(&generation.to_string());
+        }
+        assert_eq!(fence.left.len(), LEFT_KEPT);
+        assert_eq!(fence.bind("1"), Binding::Stale);
+        assert!(
+            matches!(fence.bind("0"), Binding::Bound { .. }),
+            "forgotten"
+        );
     }
 }

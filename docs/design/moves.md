@@ -67,8 +67,18 @@ duplicated message can't take a move backwards or skip a step.
 | Released | an operator (`relish move resolve`), or the leader | after activation only: the move ends without completing and stops holding the replica, which ordinary scheduling then places. The leader releases a move whose target is down or retired, so a move never pins a replica to a node that can't run it |
 
 Deadlines run from when *this* leader first saw the move in its phase (an
-`Instant` in its memory, forgotten when it stops leading), never from a
-timestamp another leader's clock wrote into the record.
+`Instant` in its memory, forgotten when it stops leading), so a new leader
+whose clock runs ahead doesn't cancel or hold a move the moment it takes
+over. Before activation the record's own clock caps that too
+([#3099](https://github.com/reliaburger/reliaburger/issues/3099)): once the
+record has sat in its phase for `RECORD_CLOCK_MARGIN` (3) times
+`PREPARE_DEADLINE_MS` by the time written into it, the leader cancels. A
+leader that changes faster than the deadline restarts every leader's own
+clock, and without the cap a stuck move would never end. The margin leaves
+twenty minutes for two leaders' clocks to disagree, and a cancel before
+activation is always safe. After activation the record's clock never forces
+anything: holding a healthy move for recovery because a clock was wrong
+would cost an operator a `resolve`.
 
 ## Ownership epochs and the node fence
 
@@ -142,6 +152,27 @@ has a rollout in flight; the replica is moving already or its last move needs
 recovery; the app already has `max(1, max_unavailable)` replicas moving; or
 `MAX_LIVE_MOVES` moves are in flight across the cluster.
 
+Before the request reaches the council, the API on the leader asks the
+leader's scheduler whether the target can take one more replica
+([#3099](https://github.com/reliaburger/reliaburger/issues/3099)). Only the
+scheduler sees every node's labels, capabilities and reported capacity (the
+API's gossip view has none of these), so the check can't live in the state
+machine. `orchestrate::move_fit` reserves every committed placement on the
+scheduler's view of the cluster, then judges the target with
+`filter::node_refusal`, the same order of constraints `filter_nodes` uses:
+ready, not cordoned, the required labels, a container runtime for an image,
+the capabilities the app needs, its host port free, and room for its
+request. A refusal names the constraint (`node b can't take a replica of
+shop/web: it has cpu=500m mem=… free, and one replica requests cpu=1000m …`).
+A target the scheduler has no fresh report from is refused too, which also
+catches a member gossip calls dead or suspect. When the scheduler can't
+answer (a new leader still learning what runs where) the request fails with
+503 and asks to retry: refusing is safer than guessing. The check is a
+snapshot, not a reservation. A target that fills up after it fails the start,
+the move ends `RecoveryRequired`, `relish move resolve` releases it, and
+ordinary scheduling re-places the replica from a node that reported it
+couldn't start it.
+
 While a move holds a replica, a placement pass may drop it (a stop or a
 scale-in), but the state machine refuses a pass that puts it on another node,
 and the leader's planner keeps it where it is whatever its node's state.
@@ -159,7 +190,12 @@ and after the fence write) while their containers keep running, stops that
 take several ticks while the runtime lists the replica as `stopping`, starts
 that fail, nodes that die with their containers and come back later or never
 (ordinary scheduling re-places a replica no move holds), and the clock
-jumping past every deadline. After every event it checks that at most one
+jumping past every deadline, gossip calling live nodes Suspect on and off
+(the leader judges a node down with the real `Watch`), nodes that fill up so
+a start there fails (a move to a full node is refused, as the fit check
+refuses it, and an operator resolves the move a node that filled up later
+leaves held), and leaders that change faster than the deadlines. After
+every event it checks that at most one
 node runs the replica, that no node starts it at an epoch someone else has
 owned since (no stale replay), and that activation commits only once the
 source's fence is on disk and the replica has stopped. Then the faults stop,
@@ -192,6 +228,16 @@ while that node is out of the cluster, released move or not
 node-side lease ("stop what you run when you've lost the leader for longer
 than T") would close the gap; it's not built.
 
+The model makes one more assumption of the same kind
+([#3099](https://github.com/reliaburger/reliaburger/issues/3099)). When the
+leader re-places a replica from a live node that reported it couldn't start
+it, that node never gave the replica up, so no fence stops it starting from
+the assignment it last polled if room frees up first. The model assumes the
+node hears of the new placement first; a real node may start it and run it
+beside the new copy until its next poll, as with any app the scheduler
+re-places. Epochs can't close this: like R2-1, it needs the node to give the
+replica up, or a lease.
+
 ## The report endpoint
 
 `POST /v1/moves/report` takes a node's reports only about a move that holds a
@@ -205,14 +251,35 @@ so it has no move safety against a hostile peer that can reach its API.
 
 ## The fence across councils
 
-The fence records which council its epochs belong to: the root CA and the
-recovery epoch (`moves::council_generation`), which the leader serves with
-every assignment. A council recovered with `council recover --force`, or a
-data directory from another cluster, has another, and the node drops the
-fence's entries with a loud log line instead of stripping a replica for good
-on epochs the new council never handed out. `Moves::epochs` itself is never
-pruned: it stays monotonic, which the fences rely on, and grows by one entry
-per replica ever moved.
+The fence records which council its epochs belong to
+(`moves::council_generation`), which the leader serves with every
+assignment: the root CA, the recovery epoch and recovery id, and
+`Moves::council_id`, a random id the council takes from its first admitted
+move request. A cluster with no CA has nothing else that tells it from
+another, so without the id a data directory reused across two credential-free
+clusters would keep the first one's fence
+([#3099](https://github.com/reliaburger/reliaburger/issues/3099)). A council
+recovered with `council recover --force`, or a data directory from another
+cluster, has another generation, and the node drops the fence's entries with
+a loud log line instead of stripping a replica for good on epochs the new
+council never handed out.
+
+Binding is one-way. The fence remembers the last `LEFT_KEPT` (16) councils it
+left, and an assignment that names one of them came from older state (a
+deposed leader's lagging answer): the node doesn't act on that poll, and its
+fence keeps its entries, rather than emptying itself twice. Every real
+change of council makes a new generation (a recovery always draws a new
+recovery id), so nothing legitimate ever names one the fence has left.
+
+A council restored from a backup taken before a move puts the replica back
+on its source at the old epoch. The source runs it again while the old
+target, no longer placed, retires its copy: for about one poll interval
+plus that stop, two copies run. That's inherent in a restore, as for any
+app.
+
+`Moves::epochs` itself is never pruned: it stays monotonic, which the fences
+rely on, and grows by one entry per replica ever moved, including replicas
+of apps since deleted.
 
 ## Open seams
 
