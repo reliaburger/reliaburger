@@ -1610,6 +1610,95 @@ mod tests {
         }
     }
 
+    /// As root on Linux with Btrfs tools: a loop volume moved onto a node
+    /// whose volumes directory is Btrfs lands as a subvolume with the same
+    /// quota, the kind a new volume of that size gets there, and the next
+    /// deploy takes it as provisioned with its data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota() {
+        assert!(is_root(), "needs root");
+        assert!(
+            std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+            "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+        );
+        let run = |program: &str, args: &[&str]| {
+            let status = std::process::Command::new(program)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{program} {args:?} failed");
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let image = scratch.path().join("btrfs.img");
+        let mount = scratch.path().join("mnt");
+        std::fs::create_dir_all(&mount).unwrap();
+        run("truncate", &["-s", "1G", image.to_str().unwrap()]);
+        run("mkfs.btrfs", &["-q", image.to_str().unwrap()]);
+        run(
+            "mount",
+            &[
+                "-o",
+                "loop",
+                image.to_str().unwrap(),
+                mount.to_str().unwrap(),
+            ],
+        );
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = VolumeManager::new(source_dir.path().to_path_buf());
+        let live = source
+            .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+            .unwrap();
+        let body = || -> Result<(), String> {
+            std::fs::write(live.join("ledger"), b"write 1\n").map_err(|e| e.to_string())?;
+            source
+                .prepare_move_source(&live)
+                .map_err(|e| e.to_string())?;
+            let (_, size) = recorded_volume(&live)
+                .map_err(|e| e.to_string())?
+                .ok_or("the source has no record")?;
+            let id = crate::moves::MoveId(4);
+            let manifest = crate::moves::volume::build_manifest(&live, id, 1, "/data")
+                .map_err(|e| e.to_string())?
+                .shaped(size, true);
+            let target = VolumeManager::new(mount.clone());
+            let moved = mount.join("default/db/data");
+            let paths = crate::moves::volume::MovePaths::of(&moved, id);
+            let backend = target
+                .prepare_move_staging(&paths.staged, Path::new("/data"), size)
+                .map_err(|e| e.to_string())?;
+            if backend != super::super::btrfs::VolumeBackend::BtrfsSubvolume {
+                return Err(format!("staging is {backend:?}"));
+            }
+            let fetch = |path: &str, offset, len| {
+                crate::moves::volume::read_chunk(&live, path, offset, len)
+            };
+            let receipt = crate::moves::volume::import(&manifest, id, 1, &paths, fetch, |_| false)
+                .map_err(|e| e.to_string())?;
+            release_move_staging(&paths.staged).map_err(|e| e.to_string())?;
+            crate::moves::volume::switch(&paths, id).map_err(|e| e.to_string())?;
+            record_moved_volume(&moved, receipt.size_bytes).map_err(|e| e.to_string())?;
+            let recorded = recorded_volume(&moved).map_err(|e| e.to_string())?;
+            if recorded != Some((super::super::btrfs::VolumeBackend::BtrfsSubvolume, size)) {
+                return Err(format!("recorded as {recorded:?}"));
+            }
+            let path = target
+                .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+                .map_err(|e| e.to_string())?;
+            let data = std::fs::read(path.join("ledger")).map_err(|e| e.to_string())?;
+            if data != b"write 1\n" {
+                return Err(format!("data {data:?}"));
+            }
+            Ok(())
+        };
+        let result = body();
+        let _ = std::process::Command::new("umount").arg(&live).status();
+        let _ = std::process::Command::new("umount").arg(&mount).status();
+        result.unwrap();
+    }
+
     /// #657 step 2 review round 3: the owed switch is recorded under the
     /// normalised mount path, and a spec may spell it with a trailing slash
     /// or a doubled one; either spelling still waits for the moved copy

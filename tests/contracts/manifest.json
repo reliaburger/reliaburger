@@ -10434,6 +10434,17 @@
           "sources": [
             "src/grill/volume.rs"
           ]
+        },
+        {
+          "id": "issue-657-btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
         }
       ],
       "refused_paths": [
