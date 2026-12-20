@@ -1,5 +1,6 @@
 //! How `wtf`'s findings relate: the dead node under an app is the cause of
-//! the app's own findings (#2809), and so is a fault on the app (#2842).
+//! the app's own findings (#2809), and so is a fault on the app (#2842) or a
+//! forced drain that stopped its replicas (#656).
 //!
 //! The checks in [`super::diagnose`] each report what they see. This pass
 //! runs after them and ties together the findings that share a cause. It
@@ -11,7 +12,10 @@ use std::collections::BTreeMap;
 
 use crate::smoker::types::FaultType;
 
-use super::diagnose::{app_matches, app_resource, fault_apps, fault_effect, fault_provenance};
+use super::diagnose::{
+    app_matches, app_resource, drain_started, fault_apps, fault_effect, fault_provenance,
+    forced_stop_line,
+};
 use super::model::{
     CauseRelation, FaultObservation, ReplicaObservation, WtfCause, WtfInputs, WtfReport,
 };
@@ -181,6 +185,7 @@ fn cause_explanation(relation: CauseRelation) -> &'static str {
             "the app's replicas there are lost until the scheduler places them on another node"
         }
         CauseRelation::Fault => "a fault acts on the app",
+        CauseRelation::ForcedDrain => "a forced drain stopped the app's replicas there",
     }
 }
 
@@ -200,8 +205,9 @@ fn cause_remedy(relation: CauseRelation, node: &str) -> Option<String> {
                 .to_string(),
         ),
         // `volume-home-away` already says to bring the node back or write
-        // its volume off; a fault's finding says how to end it.
-        CauseRelation::VolumeHome | CauseRelation::Fault => None,
+        // its volume off; a fault's finding says how to end it, and a
+        // forced drain's says to uncordon.
+        CauseRelation::VolumeHome | CauseRelation::Fault | CauseRelation::ForcedDrain => None,
     }
 }
 
@@ -213,6 +219,7 @@ fn strand_word(relation: CauseRelation) -> &'static str {
         CauseRelation::VolumeHome => "its volume lives there",
         CauseRelation::AwaitingReplacement => "replicas there not yet replaced",
         CauseRelation::Fault => "a fault acts on it",
+        CauseRelation::ForcedDrain => "a forced drain stopped it",
     }
 }
 
@@ -287,6 +294,67 @@ pub(super) fn relate_to_faults(inputs: &WtfInputs, report: &mut WtfReport) {
             id: "fault-on-app".to_string(),
             affected_resource: finding.affected_resource.clone(),
             relation: CauseRelation::Fault,
+        });
+    }
+}
+
+/// The app findings a forced drain explains (#656): the replicas it
+/// stopped are missing, and a service whose every replica it stopped has
+/// no backend.
+const CAUSED_BY_A_FORCED_DRAIN: &[&str] = &["no-backends", "under-replicated"];
+
+/// #656: a forced drain stops the replicas that can't move and holds them
+/// stopped until the node is uncordoned, so their app reports
+/// `under-replicated`, and `no-backends` when it has no other replica. Both
+/// are true, and neither is the app's fault. So each names the node's
+/// `drain-forced-stops` finding as its `cause`, says which replica the
+/// drain stopped and who started it, and its suggestion becomes the one
+/// thing that brings the replica back: `relish uncordon`.
+///
+/// The severity doesn't change. A service with no backend is down for its
+/// callers whoever stopped it, as it is under a kill fault (#2842). A
+/// finding a dead node or a fault already causes keeps that cause. With
+/// `wtf --app` the node's own finding is out of scope, and the app's
+/// findings still name it, as they name a dead node.
+pub(super) fn relate_to_forced_drains(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(cordons) = inputs.cluster.cordons.value() else {
+        return;
+    };
+    for finding in report.critical.iter_mut().chain(report.warnings.iter_mut()) {
+        if finding.cause.is_some() || !CAUSED_BY_A_FORCED_DRAIN.contains(&finding.id.as_str()) {
+            continue;
+        }
+        let stopped_here = cordons.iter().find_map(|cordon| {
+            let drain = cordon.drain.as_ref()?;
+            let stops: Vec<_> = drain
+                .stopped
+                .iter()
+                .filter(|stop| {
+                    app_resource(&stop.app.name, &stop.app.namespace) == finding.affected_resource
+                })
+                .collect();
+            (!stops.is_empty()).then_some((cordon, drain, stops))
+        });
+        let Some((cordon, drain, stops)) = stopped_here else {
+            continue;
+        };
+        let node = &cordon.node_id;
+        finding.details.push(format!(
+            "caused by a forced drain of node {node} ({})",
+            drain_started(drain)
+        ));
+        finding
+            .details
+            .extend(stops.into_iter().map(forced_stop_line));
+        finding.suggestion = format!(
+            "the app isn't broken, a forced drain stopped it: its data is still on {node}, and \
+             `relish uncordon {node}` starts it there again once the maintenance is done \
+             (`relish drain status {node}` shows the drain)"
+        );
+        finding.cause = Some(WtfCause {
+            id: "drain-forced-stops".to_string(),
+            affected_resource: format!("node.{node}"),
+            relation: CauseRelation::ForcedDrain,
         });
     }
 }

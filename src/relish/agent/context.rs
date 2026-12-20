@@ -996,6 +996,13 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             read_only: true,
         });
     }
+    // #656: the drain's own status names every workload it waits for.
+    if matches!(
+        id,
+        "drain-blocked" | "drain-timed-out" | "drain-forced-stops"
+    ) {
+        return Some(super::diagnose::drain_step(resource));
+    }
     let (app, namespace) = app_of(resource)?;
     let namespace_flag = if namespace == "default" {
         String::new()
@@ -1201,7 +1208,9 @@ fn rank(id: &str) -> Rank {
         // A knee, like throttling, is load seen from outside (#2849).
         "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling"
         | "latency-knee" => Rank::AppSymptom,
-        "node-dead" | "unreachable-nodes" => Rank::Node,
+        // A drain is the node's doing, and the cause of what it stopped (#656).
+        "node-dead" | "unreachable-nodes" | "drain-blocked" | "drain-timed-out"
+        | "drain-forced-stops" => Rank::Node,
         "namespace-isolation"
         | "registry-needs-mtls"
         | "registry-redundancy"
@@ -1550,6 +1559,7 @@ mod tests {
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(Vec::new()),
                 job_waits: available(Vec::new()),
+                cordons: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(vec![
@@ -2402,6 +2412,14 @@ mod tests {
             Some("relish nodes --unhealthy")
         );
         assert_eq!(step("registry-needs-mtls", "registry"), None);
+        // #656: a drain's finding is answered by the drain's own status.
+        for id in ["drain-blocked", "drain-timed-out", "drain-forced-stops"] {
+            assert_eq!(
+                step(id, "node.node-3").as_deref(),
+                Some("relish drain status node-3"),
+                "{id}"
+            );
+        }
     }
 
     /// A dead node's finding names the node and sends the agent to the

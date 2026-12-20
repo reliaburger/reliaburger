@@ -323,6 +323,9 @@ or another reason), `volume_home` (the node holds its volume) or
 diagnose` gives each such finding `relish nodes --unhealthy` as its first
 next step, and starts its answer's `next` with the node that causes the most.
 
+A forced drain is linked the same way, with the relation `forced_drain`
+(see [cordons and drains](#cordons-and-drains)).
+
 A Smoker fault is linked the same way. An app a fault acts on, as its target
 or as the caller a `delay` or `partition` is limited to with `--from`, gets a
 `fault-on-app` warning: "calls from web to api are delayed 300 ms by fault 4,
@@ -365,6 +368,62 @@ neither `_seconds` nor `_milliseconds` isn't judged, since the 100 ms floor
 needs a unit. Its details list every band's p99, and its next step is
 `relish metrics web --by-load`. `relish agent context` and `relish agent
 diagnose` run the check too.
+
+### Cordons and drains
+
+`wtf` reads the cordon record, as `relish nodes` does, and each draining
+node's drain, as `relish drain status` does. A cordon is something someone
+did on purpose, so by itself it's an OK row, not a warning. The row names
+every reason the node is held for and who set each: an operator, a drain, the
+bun upgrade, the OS rollout or a node-drain fault.
+
+```text
+cordons  ok  node node-2 is cordoned by an operator (set by alice at 2026-12-19T10:00:00Z) and by the bun upgrade (set by upgrade up-1 at 2026-12-19T10:02:11Z): it takes no new work (relish nodes, relish upgrade status)
+```
+
+A drain that's still moving work is an OK row too, and so is a drained node
+waiting for its maintenance:
+
+```text
+cordons  ok  node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z): 2 replicas still moving, 1 replica still stopping; `relish drain status node-3` follows it
+cordons  ok  node node-3 is drained and stays cordoned (started by alice at 2026-12-19T21:28:45Z): do the maintenance, then `relish uncordon node-3`
+```
+
+A drain becomes a warning when it needs you to decide something:
+
+- `drain-blocked`: workloads on the node can't move, because each keeps its
+  data in a managed volume or a host path there. A drain never stops them
+  by itself, so it can't finish. The details list each one with its reason
+  as the API names it (`managed_volume`, `host_path`).
+- `drain-timed-out`: the timeout passed with work left. Nothing was stopped
+  and the node stays cordoned. The details list what's left: blocked
+  workloads, replicas still moving or stopping, and job runs holding work.
+- `drain-forced-stops`: `relish drain --force` stopped the workloads that
+  couldn't move, and holds them stopped until you uncordon the node.
+
+```text
+$ relish wtf --short
+Summary: 0 critical, 1 warning, 0 unknown, 17 OK
+WARNING [drain-timed-out] node node-3's drain timed out with work left; it stays cordoned (node.node-3)
+  next: the timeout stopped nothing, and what can move carries on: `relish drain status node-3` lists what's left; `relish drain node-3 --force` stops what can't move and leaves its data on the node, or `relish uncordon node-3` gives up the drain
+```
+
+An app a forced drain stopped still reports `under-replicated`, and
+`no-backends` if it has no other replica. `no-backends` stays critical: the
+service is down for its callers whoever stopped it, as it is under a `kill`
+fault. What changes is that each finding says the drain did it. It ends with
+`caused by a forced drain of node node-3 (started by alice at ...)`, carries
+a `cause` with `"id": "drain-forced-stops"` and `"relation": "forced_drain"`,
+and its next step is `relish uncordon node-3`, not the app's logs. The
+drain's own finding names the apps in `strands`. `relish wtf --app db` leaves
+the node's finding out and keeps the cause on the app's. `relish agent
+diagnose` gives all of them `relish drain status node-3` as their first
+step.
+
+With no node cordoned there's no `cordons` row. The check needs an unscoped
+token, like `relish nodes`; with a namespace-scoped one the row is UNKNOWN
+and says so. A node that has stopped reporting to the leader is asked for its
+drain, but its other cordons aren't shown until it reports again.
 
 ### A runc that loses exec exits
 
@@ -419,6 +478,9 @@ means, the numbers that decide it and the line of code that does (see
 | `council-member-down` | warning | A council member is missing, quorum holds |
 | `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
 | `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
+| `drain-blocked` | warning | A node is draining and workloads on it can't move (a managed volume or a host path); the drain can't finish by itself ([draining](12_operations.md#taking-a-node-out-of-service)) |
+| `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned |
+| `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned; `strands` names their apps |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
@@ -462,7 +524,7 @@ means, the numbers that decide it and the line of code that does (see
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
-| `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned by an upgrade or OS rollout |
+| `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault); a cordoned node is named with every reason and who set it |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
 | `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |

@@ -456,12 +456,14 @@ could run it is withheld from new work: node-1 (not ready), node-2 (cordoned
 by the bun upgrade)`, and `relish jobs` adds `| waiting: …` to the run's line.
 The JSON summary has `withheld_reason` and `withheld_nodes`, a list of `node`
 and `cause` (`not_ready`, `egress_degraded`, `retired`,
-`cordoned_by_operator`, `cordoned_by_upgrade`, `cordoned_by_os_rollout` or
-`cordoned_by_fault`); both are `null` and `[]` otherwise. A node that
+`cordoned_by_operator`, `cordoned_by_drain`, `cordoned_by_upgrade`,
+`cordoned_by_os_rollout` or `cordoned_by_fault`); both are `null` and `[]`
+otherwise. A node that
 refused the run, such as a host array on a node with `mount_isolation`,
 doesn't count: it couldn't run it anyway. A run waiting on its quota shows the
 quota reason instead. `relish wtf` raises a `jobs-waiting-on-nodes` warning for
-each waiting run.
+each waiting run. The leader names a cordoned node by its first reason; the
+warning adds every reason the node is held for and who set each.
 
 The leader works the reason out when you ask, from the readiness reports and
 cordons it holds, and stores nothing. So the status and the run list

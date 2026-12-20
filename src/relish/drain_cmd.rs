@@ -142,6 +142,23 @@ fn waiting_is_over(status: &DrainStatus) -> bool {
 
 /// Why a drain that stopped being followed isn't done, in one line.
 fn unfinished_reason(status: &DrainStatus) -> String {
+    let what = work_left(status);
+    match status.phase {
+        DrainPhase::TimedOut => format!(
+            "its timeout passed with {what}; it stays cordoned (relish drain status {})",
+            status.node
+        ),
+        _ => format!(
+            "{what}; `relish drain {} --force` stops them and leaves their data, \
+             `relish uncordon {}` gives up",
+            status.node, status.node
+        ),
+    }
+}
+
+/// What a drain still waits for, counted: `1 replica still moving, 2
+/// workloads that can't move`. `relish wtf` says it in the same words.
+pub(crate) fn work_left(status: &DrainStatus) -> String {
     let mut parts = Vec::new();
     if !status.moving.is_empty() {
         parts.push(count(status.moving.len(), "replica", "still moving"));
@@ -158,18 +175,7 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     if !status.blocked.is_empty() {
         parts.push(count(status.blocked.len(), "workload", "that can't move"));
     }
-    let what = parts.join(", ");
-    match status.phase {
-        DrainPhase::TimedOut => format!(
-            "its timeout passed with {what}; it stays cordoned (relish drain status {})",
-            status.node
-        ),
-        _ => format!(
-            "{what}; `relish drain {} --force` stops them and leaves their data, \
-             `relish uncordon {}` gives up",
-            status.node, status.node
-        ),
-    }
+    parts.join(", ")
 }
 
 fn count(n: usize, noun: &str, rest: &str) -> String {

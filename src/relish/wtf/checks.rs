@@ -37,8 +37,9 @@ impl CheckKind {
 
 /// Checks whose OK row is a note worth reading rather than a bare pass, so
 /// the default table shows it. `runc` gives a row only for a runc the exec
-/// helper has to work around (#2897).
-pub const NOTE_CHECKS: &[&str] = &["runc", "health"];
+/// helper has to work around (#2897), and `cordons` only for a cordoned
+/// node (#656).
+pub const NOTE_CHECKS: &[&str] = &["runc", "health", "cordons"];
 
 /// Every check, in the order `wtf` runs them.
 pub const CHECKS: &[CheckKind] = &[
@@ -128,6 +129,20 @@ pub const CHECKS: &[CheckKind] = &[
                 warning of its own. With --app, only that app's faults count.",
         docs: "05_chaos.md#one-shot-faults",
         manual: "chaos",
+    },
+    CheckKind {
+        id: "cordons",
+        findings: &["drain-blocked", "drain-timed-out", "drain-forced-stops"],
+        sources: &["cordons"],
+        tests: "Asks the leader which nodes the cordon record holds, with every reason \
+                (an operator, a drain, a bun upgrade, an OS rollout, a node-drain fault) \
+                and who set it, and reads each draining node's drain as `relish drain \
+                status` does. A cordon by itself, a drain still moving work and a drained \
+                node each give an OK row that says so. A drain with workloads that can't \
+                move, a drain past its timeout with work left, and a forced drain holding \
+                replicas stopped are warnings. With no node cordoned there's no row.",
+        docs: "12_operations.md#taking-a-node-out-of-service",
+        manual: "operations",
     },
     CheckKind {
         id: "disks",
@@ -347,8 +362,10 @@ pub const CHECKS: &[CheckKind] = &[
         sources: &["job_waits"],
         tests: "Asks the leader which job runs wait because every node that could run \
                 them is withheld from new work: not ready, egress enforcement degraded, \
-                retired, or cordoned by a bun upgrade or OS rollout. Each such run is a \
-                warning naming the nodes and why. With none there's no row.",
+                retired, or cordoned (by an operator, a drain, a bun upgrade, an OS \
+                rollout or a node-drain fault). Each such run is a warning naming the \
+                nodes and why, with every reason a cordoned node is held for and who set \
+                it. With none there's no row.",
         docs: "14_batch-jobs.md#runs-waiting-for-a-node",
         manual: "batch-jobs",
     },

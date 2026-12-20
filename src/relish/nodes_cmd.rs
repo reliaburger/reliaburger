@@ -311,7 +311,20 @@ pub fn render_nodes(rows: &[NodeRow]) -> String {
 
 /// One line for a cordoned node: every reason, who set each and when, and
 /// the commands that say more.
-fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
+pub(crate) fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
+    let mut commands: Vec<&str> = marks.iter().map(|mark| mark.reason.describe().1).collect();
+    commands.dedup();
+    format!(
+        "{node} is cordoned by {}: it takes no new work ({})",
+        cordon_reasons(marks),
+        commands.join(", ")
+    )
+}
+
+/// A cordon's reasons with who set each and when: `an operator (set by
+/// alice at 2026-12-19T10:00:00Z) and by the OS rollout (set by OS rollout
+/// os-1 at ...)`. `relish wtf` names them in the same words (#656).
+pub(crate) fn cordon_reasons(marks: &[NodeCordon]) -> String {
     let reasons: Vec<String> = marks
         .iter()
         .map(|mark| {
@@ -321,13 +334,7 @@ fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
             format!("{what} (set by {} at {when})", mark.set_by)
         })
         .collect();
-    let mut commands: Vec<&str> = marks.iter().map(|mark| mark.reason.describe().1).collect();
-    commands.dedup();
-    format!(
-        "{node} is cordoned by {}: it takes no new work ({})",
-        reasons.join(" and by "),
-        commands.join(", ")
-    )
+    reasons.join(" and by ")
 }
 
 #[cfg(test)]
