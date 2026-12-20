@@ -5664,40 +5664,10 @@ const SUPERSEDING_PORT: u16 = 18_096;
 struct WebSeen {
     /// The rollout generations (`-g{n}-`) each node has run.
     generations: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    /// Every step seen in the rollout in flight: rollout id, node, grant
-    /// time and version. The council keeps only a summary of an ended
-    /// rollout (#3077), so the steps are read while it runs.
-    steps: std::collections::BTreeSet<(u64, String, u64, String)>,
 }
 
-impl WebSeen {
-    /// The steps seen in rollout `id` on `node`.
-    fn steps_on(&self, id: u64, node: &str) -> Vec<&(u64, String, u64, String)> {
-        self.steps
-            .iter()
-            .filter(|(rollout, on, ..)| *rollout == id && on == node)
-            .collect()
-    }
-}
-
-/// Note what each node runs now and the steps of the rollout in flight.
+/// Note the rollout generations each node runs now.
 async fn note_web_generations(nodes: &[&Node], seen: &mut WebSeen) {
-    for node in nodes {
-        if let Some(active) = web_rollouts(node)
-            .await
-            .and_then(|rollouts| rollouts.active)
-        {
-            for step in &active.steps {
-                seen.steps.insert((
-                    active.id,
-                    step.node.clone(),
-                    step.granted_at_unix_ms,
-                    step.fingerprint.clone(),
-                ));
-            }
-            break;
-        }
-    }
     let (_, generated) = web_rollout_view(nodes).await;
     for id in generated {
         let Some((node, instance)) = id.split_once('/') else {
@@ -5855,23 +5825,20 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
     // is rollout 1, and it is the only one that ended.
     let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
     assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
+    // No node took two steps: the council's summary counts every step it
+    // granted and every node it granted one (#3077). Each survivor rolled
+    // once; the killed node came back with nothing running and may have
+    // started v2 as a first placement, with no step at all.
+    let record = &rollouts.history[0];
+    assert_eq!(record.steps, u64::from(record.nodes), "{record:#?}");
+    assert!((2..=3).contains(&record.nodes), "{record:#?}");
     for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
-        let steps = seen.steps_on(1, name).len();
-        assert_eq!(steps, 1, "{name} took {steps} steps: {:#?}", seen.steps);
         let generations = seen.generations.get(*name).map_or(0, |set| set.len());
         assert_eq!(
             generations, 1,
             "{name} rolled web {generations} times: {seen:?}"
         );
     }
-    // The killed node's replica died with it; coming back, it may start
-    // its old version first and then take its step. Never more than that.
-    let steps = seen.steps_on(1, leader_name).len();
-    assert!(
-        steps <= 2,
-        "{leader_name} took {steps} steps: {:#?}",
-        seen.steps
-    );
 
     root.cancel();
     for node in nodes.iter().flatten() {
@@ -5934,20 +5901,14 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     );
     let v3 = rollouts.last_released().cloned().expect("v3 released");
     assert_eq!(web_version(&v3), Some("v3"));
-    // The v3 rollout took every node to v3.
+    // The v3 rollout took every node to v3, one step each: the node
+    // mid-step when v3 came was carried over and re-targeted, not granted
+    // again. Every step of a rollout is to its own version (#3077's
+    // summary counts them).
     let fingerprint = reliaburger::meat::deploy_types::rollout_fingerprint(&v3);
-    assert_eq!(rollouts.history[1].fingerprint, fingerprint);
-    for node in &nodes {
-        let to_v3 = seen
-            .steps_on(2, &node.name)
-            .iter()
-            .any(|(.., version)| *version == fingerprint);
-        assert!(
-            to_v3,
-            "{} never stepped to v3: {:#?}",
-            node.name, seen.steps
-        );
-    }
+    let record = &rollouts.history[1];
+    assert_eq!(record.fingerprint, fingerprint);
+    assert_eq!((record.steps, record.nodes), (3, 3), "{record:#?}");
     // `relish history` and `relish events` read the same rollouts: the
     // history from the council through any node, the events from every
     // node's ring, where the leader recorded them.

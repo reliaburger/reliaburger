@@ -546,6 +546,16 @@ pub struct RolloutEvent {
 /// writes, means an advance whose write timed out but committed later
 /// still has its events: the next record the leader reads shows it. Each
 /// step is told apart by its node and its grant time.
+///
+/// When more than one advance commits between two reads (a late commit
+/// and the next tick's advance), some events are missing: a step granted
+/// and finished in between gets only its finish; a rollout that started
+/// and ended in between gets only "started" and "completed"; the steps
+/// a superseded rollout finished in between get none, since an ended
+/// rollout is kept as a summary; and so does a step trimmed past
+/// `ROLLOUT_STEPS_KEPT`. Nor does a new leader's first read, its
+/// baseline, have events for what changed before it led. The record, not
+/// the events, is the source of truth.
 pub fn rollout_events(
     app_id: &AppId,
     before: &AppRollouts,

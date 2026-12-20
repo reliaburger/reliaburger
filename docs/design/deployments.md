@@ -784,7 +784,14 @@ rollout can take a thousand steps. `relish history` prints them under the
 per-node table (`rollouts` and `in_flight` in `-o json`). The leader turns
 every change it reads in the committed record into `deploy` events
 (`RolloutObserver`, #3076), which `relish events` and the timeline show; an
-advance whose write timed out but committed later still gets its events. None of them
+advance whose write timed out but committed later still gets its events.
+The events are a view, not the record: a new leader's first read is its
+baseline, so what changed before it led has none, and when more than one
+advance commits between two reads some are missing (a step granted and
+finished in between keeps only its finish, a rollout that started and
+ended in between only "started" and "completed", and the finished steps
+of a rollout superseded in between, or trimmed past `ROLLOUT_STEPS_KEPT`,
+none). None of them
 should be confused with the Raft-backed design below, which remains the
 target architecture.
 
