@@ -14,6 +14,11 @@ use crate::sesame::token::{ADMIN_TOKEN_AGE_WARNING, TOKEN_EXPIRY_WARNING};
 
 /// `crashloop`: this many restarts inside [`CRASHLOOP_WINDOW_SECONDS`].
 pub const CRASHLOOP_RESTARTS: usize = 3;
+/// `sidecar-crash-loop`: a sidecar beside a running instance in backoff or
+/// restarting after this many restarts (#1315). Its first restarts are
+/// immediate or a second apart, so a few are a blip; this many mean it
+/// keeps dying.
+pub const SIDECAR_CRASH_LOOP_RESTARTS: u32 = 3;
 /// `crashloop`: the window restarts are counted in.
 pub const CRASHLOOP_WINDOW_SECONDS: u64 = 15 * 60;
 /// `crashloop`: a deploy this recent is named as the likely cause.
@@ -551,6 +556,17 @@ pub const FINDINGS: &[FindingKind] = &[
         severities: WARNING,
         meaning: "an app runs without a sidecar the node refused to start again, because a host path it mounts isn't allowed any more",
         thresholds: &[],
+    },
+    FindingKind {
+        id: "sidecar-crash-loop",
+        severities: WARNING,
+        meaning: "an app runs, but a sidecar beside one of its instances keeps crashing and restarting",
+        thresholds: &[Threshold {
+            constant: "SIDECAR_CRASH_LOOP_RESTARTS",
+            value: SIDECAR_CRASH_LOOP_RESTARTS as u64,
+            unit: Unit::Count,
+            meaning: "restarts of a sidecar, in backoff or restarting, that make a crash loop",
+        }],
     },
     FindingKind {
         id: "quota-blocked",

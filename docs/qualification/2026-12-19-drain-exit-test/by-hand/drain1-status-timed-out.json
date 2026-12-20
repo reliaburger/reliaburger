@@ -1,0 +1,47 @@
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}

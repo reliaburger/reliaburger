@@ -1,0 +1,2482 @@
+--- 21:28:45
+error: API error (status 404): {"error":"rb-b61af60035e1-3 isn't being drained (relish drain rb-b61af60035e1-3 starts one)"}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 1, rb-b61af60035e1-3 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-3 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+--- 21:28:47
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    },
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2, rb-b61af60035e1-3 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-3 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+--- 21:28:49
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-3 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:28:51
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-3 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:28:53
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    },
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:28:55
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    },
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:28:57
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    },
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     ready
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:00
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    },
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:02
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    },
+    {
+      "app": {
+        "name": "web",
+        "namespace": "default"
+      },
+      "ordinal": 2
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:04
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:06
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:08
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopping
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:10
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:12
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [
+    {
+      "app": {
+        "name": "solo",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-3
+  State:     stopped
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:14
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:16
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:19
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:21
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:23
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:25
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:27
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:29
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "draining",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:31
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:33
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:35
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:37
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:40
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:42
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:44
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:46
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:48
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:50
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:52
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:54
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:56
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:29:59
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:30:01
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:30:03
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:30:05
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready
+--- 21:30:07
+{
+  "node": "rb-b61af60035e1-3",
+  "phase": "timed_out",
+  "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+  "started_at_unix_secs": 1797715725,
+  "deadline_unix_secs": 1797715770,
+  "force": false,
+  "moving": [],
+  "blocked": [
+    {
+      "app": {
+        "name": "db",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "managed_volume"
+    },
+    {
+      "app": {
+        "name": "files",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "blocker": "host_path"
+    }
+  ],
+  "stopped": [],
+  "stays": [
+    {
+      "app": {
+        "name": "ship",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "jobs": [
+    {
+      "batch_id": 2,
+      "job": "once",
+      "chunks": 1,
+      "requeued": false
+    }
+  ],
+  "stopping": [],
+  "awaiting_report": false
+}
+  Placed:    rb-b61af60035e1-1 1, rb-b61af60035e1-2 2
+  Node:      rb-b61af60035e1-1
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Node:      rb-b61af60035e1-2
+  State:     ready
+  Placed:    rb-b61af60035e1-1 1
+  Node:      rb-b61af60035e1-1
+  State:     ready

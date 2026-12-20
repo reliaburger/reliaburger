@@ -337,6 +337,7 @@ pub const CHECKS: &[CheckKind] = &[
         findings: &[
             "launch-failed",
             "sidecar-refused",
+            "sidecar-crash-loop",
             "quota-blocked",
             "volume-home-away",
             "replicas-unknown",
@@ -349,7 +350,9 @@ pub const CHECKS: &[CheckKind] = &[
                 the launch or the volume's home node is away (critical), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too.",
+                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \
+                and so is one whose sidecar keeps crashing (in backoff or restarting after \
+                three or more restarts).",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
         manual: "deploy-an-app",
     },

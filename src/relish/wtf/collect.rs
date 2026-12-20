@@ -24,7 +24,7 @@ use super::{
     JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
     MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation,
     NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-    ServiceObservation, TokenObservation, WtfInputs,
+    ServiceObservation, SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -766,6 +766,7 @@ fn collect_replicas(
             let mut running = BTreeMap::new();
             let mut launch_failures = Vec::new();
             let mut refused_sidecars = Vec::new();
+            let mut crashing_sidecars = Vec::new();
             let mut health = Vec::new();
             let mut never_ready = Vec::new();
             for node in collected {
@@ -834,6 +835,25 @@ fn collect_replicas(
                             })
                         }),
                 );
+                crashing_sidecars.extend(
+                    own()
+                        .filter(|instance| instance.has_live_process())
+                        .flat_map(|instance| &instance.sidecars)
+                        .filter(|sidecar| {
+                            matches!(
+                                sidecar.state,
+                                crate::bun::agent::SidecarState::Backoff
+                                    | crate::bun::agent::SidecarState::Restarting
+                            ) && sidecar.restart_count
+                                >= super::findings::SIDECAR_CRASH_LOOP_RESTARTS
+                        })
+                        .map(|sidecar| SidecarObservation {
+                            node: node.node_id.clone(),
+                            sidecar: sidecar.id.clone(),
+                            state: sidecar.state,
+                            restart_count: sidecar.restart_count,
+                        }),
+                );
                 launch_failures.extend(
                     instances
                         .iter()
@@ -877,6 +897,7 @@ fn collect_replicas(
                 rollout_failed: desired.rollout_failed.clone(),
                 launch_failures,
                 refused_sidecars,
+                crashing_sidecars,
                 health,
                 never_ready,
                 cpu_autoscale: desired.cpu_autoscale,

@@ -60,6 +60,12 @@ pub(super) enum DeployOp {
         spec: Box<AppSpec>,
         reply: oneshot::Sender<Option<super::scale_in_place::InPlaceChange>>,
     },
+    /// Whether every one of `existing` never became ready, so a deploy
+    /// replaces them in place instead of rolling over them (#2951).
+    NeverBecameReady {
+        existing: Vec<InstanceId>,
+        reply: oneshot::Sender<bool>,
+    },
     /// A rollout stopped partway with the new spec recorded: every
     /// instance of the app but `current` still runs an older version
     /// (#2610).
@@ -175,6 +181,15 @@ pub(super) enum DeployOp {
         retained: Result<Option<crate::grill::runc_intent::NetworkReference>, BunError>,
         /// The allowlist the worker resolved, so the loop never waits on DNS.
         egress: Box<launch_evidence::EgressResolution>,
+        reply: oneshot::Sender<Result<(), BunError>>,
+    },
+    /// Make a sidecar's cgroup and bind it to its instance's namespace and
+    /// egress allowlist before the sidecar is created (#1315), as
+    /// `ApplyNetworkPreStart` does the instance's. `StillRunning` while the
+    /// binding's checkpoint write is in flight: ask again.
+    PrepareSidecarNetwork {
+        sidecar: InstanceId,
+        cgroup_path: PathBuf,
         reply: oneshot::Sender<Result<(), BunError>>,
     },
     /// Transition an instance to a new lifecycle state through the supervisor.
@@ -330,6 +345,7 @@ impl DeployOp {
             DeployOp::CommitDeployedSpec { .. } => "commit_deployed_spec",
             DeployOp::ListExistingOwned { .. } => "list_existing_owned",
             DeployOp::ShareChangeInPlace { .. } => "share_change_in_place",
+            DeployOp::NeverBecameReady { .. } => "never_became_ready",
             DeployOp::NoteOutdatedInstances { .. } => "note_outdated_instances",
             DeployOp::AddAppReplicas { .. } => "add_app_replicas",
             DeployOp::NextDeployGen { .. } => "next_deploy_gen",
@@ -345,6 +361,7 @@ impl DeployOp {
             DeployOp::ForgetInitialiser { .. } => "forget_initialiser",
             DeployOp::RegisterSidecars { .. } => "register_sidecars",
             DeployOp::ApplyNetworkPreStart { .. } => "apply_network_pre_start",
+            DeployOp::PrepareSidecarNetwork { .. } => "prepare_sidecar_network",
             DeployOp::TransitionState { .. } => "transition_state",
             DeployOp::RecordLaunchFailure { .. } => "record_launch_failure",
             DeployOp::FinishFreshInstance { .. } => "finish_fresh_instance",
@@ -669,6 +686,21 @@ impl DeployOps {
         .await
     }
 
+    /// Whether every one of `existing` never became ready (#2951): none
+    /// has ever been `Running`, none is on its first attempt and still
+    /// waiting for its first healthy probe, and none is stopping now.
+    /// `false` for an empty list.
+    pub(super) async fn never_became_ready(&self, existing: &[InstanceId]) -> bool {
+        self.call(
+            |reply| DeployOp::NeverBecameReady {
+                existing: existing.to_vec(),
+                reply,
+            },
+            false,
+        )
+        .await
+    }
+
     pub(super) async fn note_outdated_instances(
         &self,
         app_name: &str,
@@ -976,6 +1008,24 @@ impl DeployOps {
             },
             Err(BunError::InstanceNotFound {
                 instance_id: instance_id.clone(),
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_sidecar_network(
+        &self,
+        sidecar: &InstanceId,
+        cgroup_path: &std::path::Path,
+    ) -> Result<(), BunError> {
+        self.call(
+            |reply| DeployOp::PrepareSidecarNetwork {
+                sidecar: sidecar.clone(),
+                cgroup_path: cgroup_path.to_path_buf(),
+                reply,
+            },
+            Err(BunError::InstanceNotFound {
+                instance_id: sidecar.clone(),
             }),
         )
         .await
@@ -1541,6 +1591,32 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             } => {
                 let _ = reply.send(self.share_change_in_place(&app_name, &namespace, &spec));
             }
+            DeployOp::NeverBecameReady { existing, reply } => {
+                // One gone since the list was taken answers `false`: the
+                // deploy rolls as before, which copes with it.
+                let never = !existing.is_empty()
+                    && existing.iter().all(|id| {
+                        self.supervisor.get_instance(id).is_some_and(|instance| {
+                            // A first attempt in `HealthWait` is waiting for
+                            // its first healthy probe and may yet become
+                            // ready, so it's rolled over. One that has
+                            // restarted already failed to. An earlier state
+                            // here is a start that failed partway, or a
+                            // restart under way.
+                            let still_starting = instance.state == ContainerState::HealthWait
+                                && instance.restart_count == 0;
+                            !instance.became_ready
+                                && !still_starting
+                                && !matches!(
+                                    instance.state,
+                                    ContainerState::Running
+                                        | ContainerState::Unhealthy
+                                        | ContainerState::Stopping
+                                )
+                        })
+                    });
+                let _ = reply.send(never);
+            }
             DeployOp::NoteOutdatedInstances {
                 app_name,
                 namespace,
@@ -1814,6 +1890,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 }
                 let _ = reply.send(result);
             }
+            DeployOp::PrepareSidecarNetwork {
+                sidecar,
+                cgroup_path,
+                reply,
+            } => {
+                let _ = reply.send(self.prepare_sidecar_network(&sidecar, &cgroup_path).await);
+            }
             DeployOp::TransitionState {
                 instance_id,
                 to,
@@ -1906,6 +1989,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             && owner.namespace == instance.namespace =>
                     {
                         owner.state = ContainerState::Running;
+                        owner.became_ready = true;
                         owner.container_ip = container_ip;
                         owner.retry_pending = false;
                         owner.oci_spec = Some(instance.oci_spec);

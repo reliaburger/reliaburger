@@ -1,0 +1,6 @@
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        web                  degraded   4/5     0        rb-b61af60035e1-1,rb-b61af60035e1-2 4m
+default        db                   running    1/1     0        rb-b61af60035e1-3        12s
+default        files                running    1/1     0        rb-b61af60035e1-3        13s
+default        ship                 running    3/3     0        rb-b61af60035e1-1,rb-b61af60035e1-2,rb-b61af60035e1-3 4m
+default        solo                 running    1/1     0        rb-b61af60035e1-1        4m
