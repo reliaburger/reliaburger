@@ -299,6 +299,8 @@ struct RestartSidecars {
     perimeter: crate::firewall::published::PublishedPorts,
     app_name: String,
     namespace: String,
+    /// The loop, to bind each sidecar's cgroup before it starts (#1315).
+    network: Option<super::deploy_ops::DeployOps>,
 }
 
 /// Run one step against the runtime, unless the restart was cancelled.
@@ -318,9 +320,20 @@ async fn run_step<G: Grill>(
     let done = match step {
         RestartStep::Cleanup | RestartStep::Clear => {
             match kill_runtime_instance(&grill, &id, confirmation_timeout).await {
+                Ok(()) if sidecars.ids.is_empty() => Ok(()),
+                // Its network outlived it for its sidecars (#1315); with
+                // them gone, asking for the instance again releases it.
                 Ok(()) => {
-                    super::sidecars::kill_sidecars(&grill, &sidecars.ids, confirmation_timeout)
-                        .await
+                    match super::sidecars::kill_sidecars(
+                        &grill,
+                        &sidecars.ids,
+                        confirmation_timeout,
+                    )
+                    .await
+                    {
+                        Ok(()) => kill_runtime_instance(&grill, &id, confirmation_timeout).await,
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error),
             }
@@ -333,6 +346,7 @@ async fn run_step<G: Grill>(
                 &sidecars.app_name,
                 &sidecars.namespace,
                 &sidecars.launches,
+                sidecars.network.as_ref(),
             )
             .await
             {
@@ -477,6 +491,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 perimeter: self.published_ports.clone(),
                 app_name: String::new(),
                 namespace: String::new(),
+                network: None,
             };
         }
         let launches = match (step, launch) {
@@ -490,6 +505,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             perimeter: self.published_ports.clone(),
             app_name: launch.map(|l| l.app_name.clone()).unwrap_or_default(),
             namespace: launch.map(|l| l.namespace.clone()).unwrap_or_default(),
+            network: self.sidecar_network(),
         }
     }
 

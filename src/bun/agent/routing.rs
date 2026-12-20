@@ -291,19 +291,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // the `list_instances` borrow is released before the async workload-identity lookups.
         // A sidecar's cgroup is its own, beside its app's, so it is bound
         // under its app's identity: the same namespace and the same
-        // `allow_from` grants (#1426). Only sidecars that should be running
-        // beside a started instance are asked about.
+        // `allow_from` grants (#1426). Every sidecar not known to have
+        // exited is asked about, whatever its instance is doing (#1315).
         let mut pairs: Vec<((String, String), InstanceId, bool)> = Vec::new();
-        let mut sidecar_ids: Vec<((String, String), InstanceId, InstanceId)> = Vec::new();
         for instance in self.supervisor.list_instances() {
             let key = (instance.namespace.clone(), instance.app_name.clone());
-            if sidecars::runs_beside(instance.state) {
-                for sidecar in self.sidecars.running_beside(&instance.id) {
-                    sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
-                }
-            }
             pairs.push((key, instance.id.clone(), instance.is_being_created()));
         }
+        let sidecar_ids = self.sidecars_to_bind();
         let mut cgroup_ids: std::collections::HashMap<(String, String), Vec<u64>> =
             std::collections::HashMap::new();
         // Until a sync completes, the tick tries again (#351, stage 3).
@@ -379,6 +374,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     return;
                 }
             }
+        }
+        // A launch whose cgroup Bun made and bound before it started is
+        // bound from memory until the runtime names it (#1315): a sidecar
+        // restarting alone, or one beside an instance still starting, isn't
+        // asked about above, and its entries and allowlist must stay.
+        for (parent, cgroup) in self.sidecars.prestarted() {
+            let Some(instance) = self.supervisor.get_instance(&parent) else {
+                continue;
+            };
+            let key = (instance.namespace.clone(), instance.app_name.clone());
+            live_sidecars
+                .entry(parent)
+                .or_insert_with(|| (key, std::collections::BTreeSet::new()))
+                .1
+                .insert(cgroup);
         }
         match self
             .record_sidecar_sources(live_sidecars, &mut cgroup_ids, deadline)
@@ -531,11 +541,39 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             );
             pending |= !record.is_subset(&sidecars);
             if record != owner.sidecar_cgroups {
+                // One that still holds a process stays recorded, whatever
+                // the bookkeeping says: its allowlist goes only once it's
+                // gone or empty (#1315).
+                let candidates = self.egress_cgroup_candidates();
+                let (populated, departed): (Vec<u64>, Vec<u64>) = owner
+                    .sidecar_cgroups
+                    .difference(&record)
+                    .copied()
+                    .partition(|cgroup| {
+                        // BLOCKING-OK: cgroupfs reads, in-memory kernel interface
+                        crate::bun::egress_owners::populated_cgroup(
+                            *cgroup,
+                            &candidates,
+                            crate::sesame::egress::cgroup_id_of_path,
+                        )
+                    });
+                let mut record = record;
+                record.extend(populated);
                 owner.sidecar_cgroups = record;
                 let landing = self
                     .checkpoint_egress_owner(&parent, Some(owner), Some(deadline))
                     .await?;
                 pending |= landing == Landing::InFlight;
+                // A departed sidecar's allowlist goes once no owner answers
+                // for its cgroup (#1315). One left behind by a crash
+                // denies more, not less, and the sweep scrubs it.
+                for cgroup in departed {
+                    if let Err(error) = self.reprogram_cgroup_egress(cgroup, None).await {
+                        crate::diag!(
+                            "sesame: egress state of departed sidecar cgroup {cgroup} kept: {error}"
+                        );
+                    }
+                }
             }
             let recorded = self
                 .egress_bindings

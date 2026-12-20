@@ -92,6 +92,9 @@ pub struct RuncGrill {
     networks: Arc<Mutex<HashMap<InstanceId, ContainerNetwork>>>,
     /// Active host-port publications, torn down with the container.
     port_handles: Arc<Mutex<HashMap<InstanceId, PortMapHandle>>>,
+    /// Instances whose own exit is confirmed but whose network stays for a
+    /// sidecar still running in it, each since when (#1315).
+    held_networks: Arc<Mutex<HashMap<InstanceId, tokio::time::Instant>>>,
     /// Node index for IP address assignment (maps to a /23 subnet).
     node_index: u16,
     /// Durable reservations, including incomplete network setup.
@@ -174,6 +177,7 @@ impl RuncGrill {
             runc_program: PathBuf::from("runc"),
             networks: Arc::new(Mutex::new(HashMap::new())),
             port_handles: Arc::new(Mutex::new(HashMap::new())),
+            held_networks: Arc::new(Mutex::new(HashMap::new())),
             node_index,
             dns_nameserver: None,
             dns_sources: tokio::sync::watch::channel(
@@ -933,6 +937,10 @@ impl super::Grill for RuncGrill {
     /// owns no device cgroup and no capabilities beyond its own user's.
     fn applies_runtime_knobs(&self) -> bool {
         !self.rootless
+    }
+
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.held_networks.lock().await.contains_key(instance)
     }
 
     /// Rootful runc names every instance's network namespace, so a sidecar
@@ -3361,6 +3369,73 @@ mod tests {
         );
         assert!(app_ip.is_some(), "the app has its address");
         assert_eq!(sidecar_ip, None, "a sidecar reserves no address of its own");
+    }
+
+    /// #1315: on runc the network namespace and its interface belong to
+    /// the app's instance. A sidecar still running when the app exits keeps
+    /// them until it has exited too, so it isn't cut off for its own grace;
+    /// asking for the app once the sidecar is gone releases them.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_sidecar_keeps_its_apps_network_until_it_exits() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let app_id = InstanceId("default__sidecar-netkeep-0".to_string());
+        let sidecar_id = crate::grill::oci::sidecar_instance_id(&app_id, "shipper");
+        for id in [&app_id, &sidecar_id] {
+            remove_test_network(id);
+        }
+        let _network_cleanup = TestNetworkCleanup(vec![app_id.clone(), sidecar_id.clone()]);
+        let app_toml = format!(
+            "image = \"{REDIS_IMAGE}\"\n[[sidecar]]\nname = \"shipper\"\ncommand = [\"sleep\", \"3600\"]\n"
+        );
+        let (grill, app) = image_app(tmp.path(), &app_id, &app_toml);
+        let config: crate::config::app::AppSpec = toml::from_str(&app_toml).unwrap();
+        let sidecar =
+            crate::grill::oci::generate_sidecar_oci_spec(&config.sidecar[0], &app, &app_id);
+        grill.create(&app_id, &app).await.unwrap();
+        grill.create(&sidecar_id, &sidecar).await.unwrap();
+        grill.start(&sidecar_id).await.unwrap();
+        grill.start(&app_id).await.unwrap();
+
+        // The app goes first, as a stop or a crash takes it.
+        grill.kill(&app_id).await.unwrap();
+        let app_state = grill.state(&app_id).await.unwrap();
+        let interfaces = grill
+            .exec(
+                &sidecar_id,
+                &["cat".to_string(), "/proc/net/dev".to_string()],
+            )
+            .await
+            .unwrap()
+            .output;
+        let namespace_kept = netns::namespace_path(&app_id).exists();
+        let veth_kept = std::path::Path::new("/sys/class/net")
+            .join(netns::host_veth_name(&app_id))
+            .exists();
+
+        // Then its sidecar; asking for the app again releases its network.
+        grill.kill(&sidecar_id).await.unwrap();
+        grill.kill(&app_id).await.unwrap();
+        let namespace_released = !netns::namespace_path(&app_id).exists();
+        let veth_released = !std::path::Path::new("/sys/class/net")
+            .join(netns::host_veth_name(&app_id))
+            .exists();
+
+        assert_eq!(app_state, ContainerState::Stopped, "the app has exited");
+        assert!(
+            interfaces.contains("eth0"),
+            "the sidecar lost its app's interface when the app exited: {interfaces}"
+        );
+        assert!(
+            namespace_kept && veth_kept,
+            "the app's network went before its sidecar"
+        );
+        assert!(
+            namespace_released && veth_released,
+            "the app's network outlived its sidecar"
+        );
     }
 
     /// The host pid of the process with this command line that runs in a

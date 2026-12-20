@@ -545,7 +545,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .get_instance(id)
             .and_then(|instance| instance.oci_spec.as_ref())
             .and_then(|spec| spec.stop.as_ref());
-        InstanceStop::for_policy(policy, default_grace).with_sidecars(self.sidecars.of(id))
+        InstanceStop::for_policy(policy, default_grace)
+            .with_sidecars(self.sidecars.stops_of(id, default_grace))
     }
 
     /// Record a stop whose exits are confirmed and release what it owned.
