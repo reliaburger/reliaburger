@@ -393,6 +393,42 @@ impl KnownMembers {
         *table = next;
     }
 
+    /// A member's SWIM state as this node last saw it, or `None` for a
+    /// node this table doesn't know: one it never heard of, one retired,
+    /// or one down for longer than [`KNOWN_MEMBER_RETENTION`].
+    pub async fn state_of(
+        &self,
+        node_id: &crate::meat::NodeId,
+    ) -> Option<crate::mustard::state::NodeState> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .find(|known| &known.member.info.node_id == node_id)
+            .map(|known| known.member.state)
+    }
+
+    /// Whether `node_id` could still be running work, for a drain that
+    /// lacks a fresh word from it: its state here and whether `desired`
+    /// has it retired, through
+    /// [`NodePresence::of`](crate::cluster::drain::NodePresence::of).
+    /// The drain's API and the OS rollout both ask here, so they agree on
+    /// which nodes have gone.
+    pub async fn presence(
+        &self,
+        desired: &crate::council::types::DesiredState,
+        node_id: &crate::meat::NodeId,
+    ) -> crate::cluster::drain::NodePresence {
+        crate::cluster::drain::NodePresence::of(
+            self.state_of(node_id).await,
+            desired
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&node_id.0),
+        )
+    }
+
     /// The last API address of a member, live or down.
     pub async fn api_address(&self, node_id: &crate::meat::NodeId) -> Option<std::net::SocketAddr> {
         self.0

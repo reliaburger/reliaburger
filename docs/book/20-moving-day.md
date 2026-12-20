@@ -580,8 +580,50 @@ nothing fresh to judge by, and the status says it's `awaiting_report`. Either
 one keeps the drain from being `Drained`. The reports live on the leader, so
 the API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
 `relish batch-status` does, and the leader passes in the drained node's report
-from its aggregated state. A node that has left the cluster runs nothing, so
-it counts as an empty report rather than a missing one.
+from its aggregated state. A node that has gone runs nothing, so it counts
+as an empty report rather than a missing one.
+
+"Gone" needed more care than we first gave it. The route asked whether the
+node was among the API's live members, and that list holds only the members
+gossip calls `Alive`. A node that misses a single probe turns `Suspect`,
+which a busy node does while running everything it ran a second ago. So one
+dropped packet made a draining node "gone", its activity empty and its drain
+`Drained`, and `relish drain` would have exited 0 over a node still full of
+replicas. Nobody hit it; a reviewer read it. Now the question has its own
+type:
+
+```rust
+pub enum NodePresence {
+    Present,
+    Gone,
+}
+
+impl NodePresence {
+    pub fn of(gossip: Option<NodeState>, retired: bool) -> Self {
+        match gossip {
+            _ if retired => NodePresence::Gone,
+            Some(NodeState::Dead | NodeState::Left) => NodePresence::Gone,
+            Some(NodeState::Alive | NodeState::Suspect) | None => NodePresence::Present,
+        }
+    }
+}
+```
+
+Only proof makes a node `Gone`: gossip confirmed it dead, it announced that
+it was leaving, or an operator decommissioned it. `None` is a node the
+roster doesn't know, and we made that `Present` on purpose. Not knowing
+isn't proof, and the cost of being wrong is lopsided: a drain that waits too
+long is an annoyance, and one that says "done" too early gets a machine
+switched off. A node dead for so long that the roster forgot it is the case
+that waits; `relish decommission-node` ends it, and that's the operator
+saying it has stopped.
+
+Why an enum for two values, when a `bool` would hold them? Because the bug
+was a `bool`. `is_member: bool` let each caller decide what "member" meant,
+and the first caller decided wrong. `node_activity` now takes a
+`NodePresence`, the only way to make one is `NodePresence::of`, and that's
+where the rule lives. The match is exhaustive, too: add a fifth gossip state
+and this function stops compiling until someone says which side it's on.
 
 ### Blocked and stopped at once
 
@@ -647,38 +689,62 @@ in the report can't say, because an idle reusable executor holds one too. So
 the node counts:
 
 ```rust
-struct LiveChunk(Arc<std::sync::atomic::AtomicU64>);
+struct LiveChunks(Arc<std::sync::Mutex<BTreeMap<u64, u64>>>);
 
-impl LiveChunk {
-    fn count(live: &Arc<std::sync::atomic::AtomicU64>) -> Self {
-        live.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(live))
+impl LiveChunks {
+    fn count(&self, batch_id: u64) -> LiveChunk {
+        *self.lock().entry(batch_id).or_insert(0) += 1;
+        LiveChunk { counts: self.clone(), batch_id }
     }
+}
+
+struct LiveChunk {
+    counts: LiveChunks,
+    batch_id: u64,
 }
 
 impl Drop for LiveChunk {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut counts = self.counts.lock();
+        if let Some(chunks) = counts.get_mut(&self.batch_id) {
+            *chunks = chunks.saturating_sub(1);
+            if *chunks == 0 {
+                counts.remove(&self.batch_id);
+            }
+        }
     }
 }
 ```
 
-This is a *guard*, and it's the Rust idiom for "undo this however we leave".
-`Drop` is Rust's destructor: `drop` runs when the value goes out of scope.
-`run_chunk` owns one `LiveChunk` for as long as it runs, and it has three ways
-out (two early returns and the end). In Go you'd write `defer
-live.Add(-1)`; in C you'd need a `goto cleanup` on each path, and you'd
-forget one. Here the compiler puts the decrement on all three, and on a panic
-too. The counter is chapter 2's `AtomicU64` again, with the same `Relaxed`
-ordering: it's only a count.
+`LiveChunk` is a *guard*, and it's the Rust idiom for "undo this however we
+leave". `Drop` is Rust's destructor: `drop` runs when the value goes out of
+scope. `run_chunk` owns one `LiveChunk` for as long as it runs, and it has
+three ways out (two early returns and the end). In Go you'd write a `defer`;
+in C you'd need a `goto cleanup` on each path, and you'd forget one. Here the
+compiler puts the decrement on all three, and on a panic too.
+
+The count is a map from run (batch id) to chunks, and that wasn't the first
+version. We started with one `AtomicU64` for the whole node, which was
+enough to answer "has it stopped?". The review asked the next question an
+operator would: stopped *what*? A drain stuck at "2 job chunks running" on a
+node that held work for five runs doesn't say which run to go and look at.
+So the node counts by run, and a run leaves the map when its last chunk
+stops, so an empty map still means "nothing".
+
+A map needs a lock, and this one is a `std::sync::Mutex` in a codebase that
+otherwise uses Tokio's. The reason is `Drop`: it's an ordinary synchronous
+function, so it can't `.await` a Tokio lock. That's the exception the
+conventions allow, for the usual price: the critical section is one map
+update, and the lock is never held across an `.await`. `entry(batch_id)
+.or_insert(0)` is the map idiom for "the value for this key, creating it
+first if it's missing": it returns a mutable reference to the slot, and `*…
++= 1` adds one through it. Python's `d.setdefault(k, 0)` followed by an
+increment does the same in two steps.
 
 There's one place where we drop the guard by hand, with `drop(live)`, just
 before the chunk's result is published. The leader stops calling a node once
 no run is active, so the last answer it keeps mustn't count a chunk whose
 result it has just read. Dropping first makes "finished" imply "not live".
-The results sit behind a mutex, and that's what makes `Relaxed` enough: a
-sync that reads the result took the lock after `run_chunk` released it, so it
-sees everything `run_chunk` did before, the lowered count included.
 
 The count rides in every sync answer, as `NodeSyncResponse::live_chunks`, and
 covers every run, listed in the call or not: a cancelled run's chunks count
@@ -691,9 +757,22 @@ is `awaiting_report`, never zero. A leader with nothing to tell a node used
 to skip its call; now it keeps calling until the node says zero, or a chunk
 killed just as its run ended would hold a drain open for ever.
 
+One function, `drain::node_activity`, builds a `NodeActivity` from the
+leader's reports, the node's count and its `NodePresence`, and it's a plain function of its
+arguments: no locks, no `await`. The drain's API route calls it, and so does
+anything else that has to wait for a node to empty, such as an OS rollout
+before its reboot. Two copies of "is this node really empty?" would
+eventually disagree, and the one that said yes too early would be the one
+holding the reboot.
+
 `NodeActivity` carries both inputs, and `DrainStatus::job_chunks_running`
-shows the count. The CLI gives it a line only when no run holds work on the
-node any more, which is when it can only mean chunks still stopping.
+lists the count as one entry per run: its id, its job's name when it has
+one, and how many chunks. A leader that can't say is `awaiting_report` with
+an empty list, never a list of zeros. The CLI gives a run a `stopping` line
+only when the council holds none of its work on the node any more, which is
+when its chunks can only be ones still stopping, and the line `relish drain`
+prints as it follows names every run in the list, so a drain that's stuck
+says where.
 
 The phase is worked out, not stored. A drain with nothing left is `Drained`.
 One past its deadline with work left is `TimedOut`, and that's all a timeout
@@ -904,8 +983,11 @@ no fresh report, and the CLI tests that `relish drain` keeps following then.
 The node's tests in `src/bun/task_array_node.rs` hold tasks at a gate so only
 a cancel ends them: a chunk taken back is stopped and counted until it has, so
 is a chunk of a run the leader no longer lists, and a finished chunk waiting
-to be retired isn't. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
-pins the leader's rule. The state
+to be retired isn't;
+`live_chunks_are_counted_by_run_and_a_run_with_none_is_not_listed` runs two
+runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
+pins the leader's rule, and a snapshot pins what `relish drain status` prints
+for three runs. The state
 machine's tests write `DrainStart` and `Uncordon` and check the mark moves
 with them (one `Uncordon` clears the operator's mark and the drain together,
 ends a drain that had no operator mark, and leaves an upgrade's mark and
