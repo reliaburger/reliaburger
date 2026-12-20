@@ -583,6 +583,46 @@ the API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
 from its aggregated state. A node that has left the cluster runs nothing, so
 it counts as an empty report rather than a missing one.
 
+### Blocked and stopped at once
+
+The exit test on the quickstart cluster caught a smaller lie in the same
+place. The first line `relish drain node --force` printed was `2 blocked, 2
+stopped`; two seconds later, `2 stopping, 0 blocked, 2 stopped`. The same two
+replicas, counted twice.
+
+Both numbers were honest about where they came from. `DrainStart` writes
+`forced_stops` in the entry that forces the drain, which is the property we
+wanted in "The drain record". But `status` built `blocked` from the
+placements, and the placements only go when the leader's next scheduling pass
+drops them. For one pass, a replica was in the record as stopped and in the
+placements as blocked.
+
+The tempting fix is to leave a forced replica out of `blocked`. Then nothing
+would hold the drain open: its placement is still there, so it isn't
+`stopping` by the report's rule either, and the status would say `Drained`
+before anything had stopped. So a blocked replica with a forced stop
+recorded against it goes into `stopping` instead, placement or no placement:
+
+```rust
+AppDrain::Blocked(_)
+    if record
+        .forced_stops
+        .iter()
+        .any(|stop| stop.app == *app && stop.ordinal == ordinal) =>
+{
+    stopping.push(workload);
+}
+AppDrain::Blocked(blocker) => blocked.push(/* ... */),
+```
+
+The `if` after the pattern is a *match guard*: the arm is taken only when
+the pattern matches and the condition holds, and otherwise the match carries
+on to the next arm. `Blocked(_)` ignores the blocker, which the forced stop
+already carries. Once the pass drops the placement, the node's own report
+keeps the replica in `stopping` until it's gone, and the two lists are
+deduplicated, so it's never there twice. The CLI names a forced stop once:
+as `stopping` while it stops, then as `stopped`.
+
 ### The chunk that was still running
 
 The review of that fix asked the same question about job work, and it had two
@@ -855,7 +895,10 @@ replacement serves; and uncordoning mid-surge keeps the serving replicas.
 rule with no drain in sight: three replicas, the lowest unhealthy, scaled to
 two, and the two that serve survive; scaled back up, the new replica takes
 ordinal 0 again.
-`drain.rs` also checks that a node isn't drained while its own report still
+`a_forced_stop_still_placed_is_stopping_not_blocked_and_not_drained` walks a
+forced stop through its four states, and checks the JSON that `relish drain
+--force --no-wait -o json` prints for the first; an API test asks the real
+route. `drain.rs` also checks that a node isn't drained while its own report still
 lists a moved replica, while it still counts a live chunk, or while there's
 no fresh report, and the CLI tests that `relish drain` keeps following then.
 The node's tests in `src/bun/task_array_node.rs` hold tasks at a gate so only

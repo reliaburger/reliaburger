@@ -283,10 +283,22 @@ pub fn render_status(status: &DrainStatus) -> String {
             workload.app.namespace, workload.app.name, workload.ordinal
         );
     }
+    // A forced stop that hasn't finished is named once, as stopping.
+    let forced = |app: &crate::meat::types::AppId, ordinal: u32| {
+        status
+            .stopped
+            .iter()
+            .any(|stop| stop.app == *app && stop.ordinal == ordinal)
+    };
     for workload in &status.stopping {
+        let why = if forced(&workload.app, workload.ordinal) {
+            "forced, its data left in place"
+        } else {
+            "moved off"
+        };
         let _ = writeln!(
             text,
-            "  stopping {}/{} replica {}: moved off, and {} is still stopping it",
+            "  stopping {}/{} replica {}: {why}, and {} is still stopping it",
             workload.app.namespace, workload.app.name, workload.ordinal, status.node
         );
     }
@@ -304,7 +316,13 @@ pub fn render_status(status: &DrainStatus) -> String {
             workload.app.namespace, workload.app.name, workload.ordinal, workload.blocker
         );
     }
-    for stop in &status.stopped {
+    let in_progress = |stop: &&crate::cluster::drain::ForcedStop| {
+        !status
+            .stopping
+            .iter()
+            .any(|workload| workload.app == stop.app && workload.ordinal == stop.ordinal)
+    };
+    for stop in status.stopped.iter().filter(in_progress) {
         let _ = writeln!(
             text,
             "  stopped  {}/{} replica {}: forced; it {}, and stays stopped until uncordon",
@@ -509,6 +527,44 @@ mod tests {
         let text = render_status(&status);
         insta::assert_snapshot!(text);
         assert!(!text.contains("moved"));
+    }
+
+    /// #3098: a forced stop the node hasn't finished is named once, as
+    /// stopping, and `relish drain` keeps following.
+    #[test]
+    fn a_forced_stop_in_progress_is_named_once_as_stopping() {
+        let mut status = draining();
+        status.force = true;
+        status.moving.clear();
+        status.blocked.clear();
+        status.jobs.clear();
+        status.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            blocker: Blocker::ManagedVolume,
+        }];
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        }];
+        assert!(!waiting_is_over(&status));
+        let text = render_status(&status);
+        assert!(
+            text.contains(
+                "stopping default/db replica 0: forced, its data left in place, and node-2 is \
+                 still stopping it"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("  stopped "), "{text}");
+        assert_eq!(
+            render_progress(&status),
+            "node-2: draining, 0 moving, 1 stopping, 0 blocked, 0 job runs holding work, \
+             0 job chunks running, 1 stopped"
+        );
+        // Once the node has stopped it, it's listed as stopped.
+        status.stopping.clear();
+        assert!(render_status(&status).contains("  stopped  default/db replica 0"));
     }
 
     #[test]

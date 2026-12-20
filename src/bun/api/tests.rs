@@ -14934,6 +14934,77 @@ async fn admin_cordons_drains_and_uncordons_a_node() {
     council.shutdown().await.unwrap();
 }
 
+/// #3098, found by #656's exit test: a forced drain's first answer, the one
+/// `relish drain --force --no-wait -o json` prints, comes before the
+/// leader's pass drops the stopped replica's placement. It lists the
+/// replica as stopping and as a forced stop, not as blocked, and the node
+/// isn't drained.
+#[tokio::test]
+async fn a_forced_drains_first_answer_lists_the_replica_as_stopping_not_blocked() {
+    use crate::council::CouncilResponse;
+    use crate::meat::Resources;
+    use crate::meat::types::{AppId, NodeId, Placement, SchedulingDecision};
+
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-forced").await;
+    let db = AppId::new("db", "default");
+    let mut spec: crate::config::AppSpec = toml::from_str(r#"image = "db:1""#).unwrap();
+    spec.volumes.push(crate::config::types::VolumeSpec {
+        path: "/data".into(),
+        source: None,
+        size: None,
+    });
+    for request in [
+        crate::council::RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(spec),
+        },
+        crate::council::RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: db.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new("node-2"),
+                resources: Resources::new(500, 1024, 0),
+                ordinal: 0,
+            }],
+        }),
+    ] {
+        assert!(!matches!(
+            write_admission_fixture(&council, request).await.unwrap(),
+            CouncilResponse::Refused { .. }
+        ));
+    }
+    // No scheduler runs here, so the placement stays, as it does until the
+    // leader's next pass.
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/node-2/drain",
+        &plaintext,
+        r#"{"force": true}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let drain: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(drain["phase"], "draining", "{drain}");
+    assert_eq!(drain["blocked"], serde_json::json!([]), "{drain}");
+    assert_eq!(drain["stopping"][0]["ordinal"], 0, "{drain}");
+    assert_eq!(drain["stopping"].as_array().unwrap().len(), 1, "{drain}");
+    assert_eq!(drain["stopped"][0]["blocker"], "managed_volume", "{drain}");
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 /// The review of #3090: a cordon and a drain record who set them. A node
 /// whose API has no tokens yet lets every request through with no one to
 /// name, so it refuses both with a reason that says so, not the council's

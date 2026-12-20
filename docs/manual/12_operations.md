@@ -584,7 +584,9 @@ only work that can't move is left: `relish drain node-2 --force` stops it and le
 `--force` stops the blocked workloads. Their data stays on the node, and they
 stay stopped (not started anywhere else on an empty volume) until you
 uncordon the node; then a volume app goes back to its data. The status lists
-each under `stopped`, never as moved.
+each under `stopped`, never as moved. Until the node has finished stopping
+one, the status lists it under `stopping` too, and the node isn't drained
+yet.
 
 `relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
 OS rollout or a fault also holds stays cordoned until that clears too, and the
