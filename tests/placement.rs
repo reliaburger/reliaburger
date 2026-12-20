@@ -5825,13 +5825,19 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
     // is rollout 1, and it is the only one that ended.
     let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
     assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
-    // No node took two steps: the council's summary counts every step it
-    // granted and every node it granted one (#3077). Each survivor rolled
-    // once; the killed node came back with nothing running and may have
-    // started v2 as a first placement, with no step at all.
+    // The council's summary counts every step it granted and every node it
+    // granted one (#3077). Each survivor took one (and rolled once, below).
+    // The killed node may take a second: its replica died with it, the
+    // leader may drop its placement while it's away, which ends its step,
+    // and when it's placed again it takes another. Or it may take none, if
+    // it came back with nothing and started v2 as a first placement. So at
+    // most one step more than nodes, never two.
     let record = &rollouts.history[0];
-    assert_eq!(record.steps, u64::from(record.nodes), "{record:#?}");
     assert!((2..=3).contains(&record.nodes), "{record:#?}");
+    assert!(
+        record.steps <= u64::from(record.nodes) + 1,
+        "a node took more than its steps: {record:#?}"
+    );
     for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
         let generations = seen.generations.get(*name).map_or(0, |set| set.len());
         assert_eq!(
