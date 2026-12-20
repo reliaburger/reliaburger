@@ -1766,6 +1766,7 @@ pub fn plan_pass(
         let retained = retained_leaving(
             app_id,
             spec,
+            desired.rollouts.get(app_id),
             want,
             &leaving,
             &kept,
@@ -1840,13 +1841,17 @@ pub fn plan_pass(
 }
 
 /// The replicas a drain is moving off their node that keep running this
-/// pass (#656): those with no replacement placed, and those the app's
-/// availability budget still needs. The budget is the app's replica count
-/// less its deploy's `max_unavailable`; [`crate::cluster::drain::releasable`]
-/// holds the rule and its property test.
+/// pass (#656): those with no replacement placed, those the app's
+/// availability budget still needs, and those the leader hasn't committed
+/// a step for (#3098). The budget is the app's replica count less its
+/// deploy's `max_unavailable`, less what its rollout's steps spend of it;
+/// [`crate::cluster::drain::stoppable`] holds the rule and its property
+/// test.
+#[allow(clippy::too_many_arguments)]
 fn retained_leaving(
     app_id: &crate::meat::types::AppId,
     spec: &AppSpec,
+    rollouts: Option<&crate::meat::deploy_types::AppRollouts>,
     want: usize,
     leaving: &[crate::meat::types::Placement],
     kept: &[crate::meat::types::Placement],
@@ -1860,38 +1865,34 @@ fn retained_leaving(
         .iter()
         .filter(|p| cache.is_serving(&p.node_id, app_id, p.ordinal))
         .count();
-    // The app's own `[deploy]` budget, not the one its node rolls it out
-    // with: `for_app` lets a host app with a port go one below its count,
-    // since its replacement can't start beside it on the same node, but a
-    // drain's replacement starts on another node (the review of #3090).
-    // TODO(#1776): the drain spends the leader-held per-app budget once it
-    // lands, so a drain and a rolling deploy can't each take their share.
-    let budget = spec
-        .deploy
-        .as_ref()
-        .map(crate::meat::deploy_types::DeployConfig::from_spec)
-        .unwrap_or_default()
-        .max_unavailable;
-    let floor = want.saturating_sub(usize::try_from(budget).unwrap_or(usize::MAX));
     let must_keep = want.saturating_sub(kept.len().saturating_add(added));
     // A leaving replica serves unless its node's fresh report says it
     // doesn't. The cache holds only nodes with a fresh report, so a leader
     // that has just taken over, or whose report from the node is stale
     // within the grace, keeps the replica rather than stop one that may be
     // the app's only server (the review of #3090).
-    let candidates: Vec<crate::cluster::drain::Leaving> = leaving
+    let candidates: Vec<(crate::cluster::drain::Leaving, &str)> = leaving
         .iter()
-        .map(|p| crate::cluster::drain::Leaving {
-            ordinal: p.ordinal,
-            serving: cache.get_node(&p.node_id).is_none()
-                || cache.is_serving(&p.node_id, app_id, p.ordinal),
+        .map(|p| {
+            let replica = crate::cluster::drain::Leaving {
+                ordinal: p.ordinal,
+                serving: cache.get_node(&p.node_id).is_none()
+                    || cache.is_serving(&p.node_id, app_id, p.ordinal),
+            };
+            (replica, p.node_id.0.as_str())
         })
         .collect();
-    let released =
-        crate::cluster::drain::releasable(&candidates, serving_staying, floor, must_keep);
+    let stops = crate::cluster::drain::stoppable(
+        &candidates,
+        rollouts,
+        serving_staying,
+        want,
+        crate::cluster::drain::drain_budget(spec),
+        must_keep,
+    );
     leaving
         .iter()
-        .filter(|p| !released.contains(&p.ordinal))
+        .filter(|p| !stops.contains(&p.ordinal))
         .cloned()
         .collect()
 }
@@ -11389,6 +11390,78 @@ image = "web:v1"
         );
     }
 
+    /// A drain's step for replica `ordinal` leaving `from`, as the council
+    /// holds it.
+    fn drain_step(ordinal: u32, from: &str) -> crate::meat::deploy_types::ReplicaStep {
+        crate::meat::deploy_types::ReplicaStep {
+            ordinal,
+            from: from.into(),
+            holder: crate::meat::deploy_types::StepHolder::Drain,
+            unavailable: 0,
+            surge: 1,
+            granted_at_unix_ms: 1,
+        }
+    }
+
+    /// The leader's tick before its pass, for the drain (#3098): plan each
+    /// app's replica steps from what `cache` shows serving, and commit
+    /// them to its rollout record as the council would. Answers how many
+    /// steps it granted.
+    fn grant_drain_steps(desired: &mut DesiredState, cache: &ClusterStateCache) -> usize {
+        use crate::cluster::drain::{ReplicaView, StepInputs, plan_app_steps};
+        let draining: BTreeSet<String> = desired.drains.keys().cloned().collect();
+        let mut granted = 0;
+        let apps: Vec<AppId> = desired.scheduling.keys().cloned().collect();
+        for app in apps {
+            let spec = desired.apps[&app].clone();
+            let Replicas::Fixed(want) = spec.replicas else {
+                continue;
+            };
+            let replicas: Vec<ReplicaView> = desired.scheduling[&app]
+                .iter()
+                .map(|p| ReplicaView {
+                    ordinal: p.ordinal,
+                    node: p.node_id.0.clone(),
+                    serving: cache
+                        .get_node(&p.node_id)
+                        .map(|_| cache.is_serving(&p.node_id, &app, p.ordinal)),
+                })
+                .collect();
+            let rollouts = desired.rollouts.get(&app).cloned().unwrap_or_default();
+            let plan = plan_app_steps(&StepInputs {
+                want: want as usize,
+                max_unavailable: crate::cluster::drain::drain_budget(&spec),
+                moves: crate::cluster::drain::classify(&spec)
+                    == crate::cluster::drain::AppDrain::Moves,
+                roll_unavailable: rollouts.roll_unavailable_in_flight(),
+                rollouts: Some(&rollouts),
+                replicas: &replicas,
+                draining: &draining,
+                now_unix_ms: 1,
+            });
+            if plan.is_empty() {
+                continue;
+            }
+            granted += plan.relocate.len();
+            let advance = crate::meat::deploy_types::RolloutAdvance {
+                relocate: plan.relocate,
+                relocated: plan.relocated,
+                ..crate::meat::deploy_types::RolloutAdvance::new(
+                    app.clone(),
+                    rollouts.generation,
+                    1,
+                )
+            };
+            desired
+                .rollouts
+                .entry(app)
+                .or_default()
+                .advance(&advance, "unused")
+                .unwrap();
+        }
+        granted
+    }
+
     /// Two fresh nodes and a third, all ready.
     fn three_nodes() -> ClusterStateCache {
         let mut cache = ClusterStateCache::new();
@@ -11450,12 +11523,276 @@ image = "web:v1"
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
         assert!(decisions.is_empty(), "{decisions:?}");
 
-        // It serves: the old replica stops.
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0, "no step yet");
+
+        // It serves. The pass alone still stops nothing: the leader hasn't
+        // committed the replica's step (#3098).
+        let serves = |cache: &mut ClusterStateCache| {
+            cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+            cache.record_serving_instance(&NodeId::new(&replacement.0), &app, replacement.1);
+        };
+        let mut cache = three_nodes();
+        serves(&mut cache);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "no step, no stop: {decisions:?}");
+
+        // The leader's next tick commits the step, and its pass stops the
+        // old replica.
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        let step = &desired.rollouts[&app].relocating[0];
+        assert_eq!(
+            (step.ordinal, step.from.as_str(), step.unavailable),
+            (0, "n1", 0)
+        );
+        let mut cache = three_nodes();
+        serves(&mut cache);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert_eq!(placed_pairs(&decisions, &app), vec![replacement.clone()]);
+
+        // Committed: the step has done its work and is released.
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new(&replacement.0), &app, replacement.1);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
+        assert!(desired.rollouts[&app].relocating.is_empty());
+    }
+
+    /// #3098: a rolling deploy's step that may take a replica down leaves
+    /// the drain nothing of `max_unavailable` to spend, so the drain's
+    /// replica waits for its replacement even though the app's own budget
+    /// would let it stop early. Once the rollout's step finishes, it goes.
+    #[test]
+    fn a_drain_waits_for_a_rollouts_step_that_spends_the_budget() {
+        use crate::meat::deploy_types::{
+            ClusterRollout, NodeStep, RolloutBudget, RolloutKind, rollout_fingerprint,
+        };
+        let app = AppId::new("web", "default");
+        let mut spec = app_spec(100, 2);
+        spec.deploy = Some(toml::from_str("max_surge = 0\nmax_unavailable = 1\n").unwrap());
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), spec.clone());
+        // Surged already: n1's replica, n2's, and the replacement on n3,
+        // which is still starting.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
+        drain_node(&mut desired, "n1", false);
+        let fingerprint = rollout_fingerprint(&spec);
+        let step = NodeStep {
+            node: "n2".into(),
+            fingerprint: fingerprint.clone(),
+            surge: 0,
+            unavailable: 1,
+            granted_at_unix_ms: 1,
+            finished_at_unix_ms: None,
+        };
+        desired.rollouts.entry(app.clone()).or_default().active = Some(ClusterRollout {
+            id: 1,
+            fingerprint,
+            image: None,
+            kind: RolloutKind::Deploy,
+            budget: RolloutBudget {
+                max_surge: 0,
+                max_unavailable: 1,
+            },
+            started_at_unix_ms: 1,
+            steps: vec![step],
+            steps_dropped: 0,
+            outcome: None,
+            finished_at_unix_ms: None,
+        });
+        let serving = |cache: &mut ClusterStateCache| {
+            cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+            cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        };
+        let mut cache = three_nodes();
+        serving(&mut cache);
+        assert_eq!(
+            grant_drain_steps(&mut desired, &cache),
+            0,
+            "the rollout's step holds the budget"
+        );
+        // Even a step committed before the rollout's doesn't stop it.
+        let mut early = desired.clone();
+        early
+            .rollouts
+            .get_mut(&app)
+            .unwrap()
+            .relocating
+            .push(drain_step(0, "n1"));
+        let decisions = plan_with_cordons(&mut cache, &early, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        // The rollout's step finishes: the drain may spend the 1.
+        desired
+            .rollouts
+            .get_mut(&app)
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .steps[0]
+            .finished_at_unix_ms = Some(2);
+        let mut cache = three_nodes();
+        serving(&mut cache);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        assert_eq!(desired.rollouts[&app].relocating[0].unavailable, 1);
+        assert_eq!(desired.rollouts[&app].unavailable_in_flight(), 1);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        let nodes: Vec<String> = placed_pairs(&decisions, &app)
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect();
+        assert_eq!(nodes, ["n2", "n3"]);
+    }
+
+    /// Fresh reports from n1, n2 and n3, each running the replicas of
+    /// `app` listed for it as `(node, ordinal, healthy)`.
+    fn reports_running(app: &AppId, running: &[(&str, u32, bool)]) -> AggregatedState {
+        let mut reports = AggregatedState {
+            leadership_epoch: None,
+            receive_deadlines: Default::default(),
+            reports: HashMap::new(),
+            stale_nodes: Default::default(),
+            stale_since: Default::default(),
+            capabilities: HashMap::new(),
+            readiness: HashMap::new(),
+        };
+        for name in ["n1", "n2", "n3"] {
+            let mut node_report = report(4000, 0);
+            node_report.node_id = NodeId::new(name);
+            for (_, ordinal, healthy) in running.iter().filter(|(node, _, _)| *node == name) {
+                let mut instance = running_app(&app.namespace, &app.name, 0, *healthy);
+                instance.instance_id = *ordinal;
+                instance.port = None;
+                node_report.running_apps.push(instance);
+            }
+            reports.reports.insert(NodeId::new(name), node_report);
+            reports.receive_deadlines.insert(
+                NodeId::new(name),
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            );
+        }
+        reports
+    }
+
+    /// #3098, end to end through the leader's own planner: with no rollout
+    /// to gate, the tick still plans the app, because a replica of it sits
+    /// on a draining node. It commits the replica's step in a
+    /// `RolloutAdvance` once the replacement serves, and releases it once
+    /// the pass has dropped the replica. A new leader plans from the same
+    /// record and grants nothing twice.
+    #[test]
+    fn the_leaders_tick_commits_a_drains_step_and_releases_it_after_the_pass() {
+        use crate::cluster::rollout::rollout_advances;
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        // Surged already: the old replica on n1, its replacement on n2.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2"]));
+        let now = tokio::time::Instant::now();
+        let serving = reports_running(&app, &[("n1", 0, true), ("n2", 1, true)]);
+        assert!(
+            rollout_advances(&desired, &serving, now, 5).is_empty(),
+            "no drain: steady state"
+        );
+        drain_node(&mut desired, "n1", false);
+
+        // The replacement is still starting: nothing to commit.
+        let starting = reports_running(&app, &[("n1", 0, true), ("n2", 1, false)]);
+        assert!(rollout_advances(&desired, &starting, now, 5).is_empty());
+
+        let advances = rollout_advances(&desired, &serving, now, 5);
+        assert_eq!(advances.len(), 1, "{advances:?}");
+        let advance = &advances[0];
+        assert!(!advance.changes_rollout());
+        assert_eq!(advance.relocate.len(), 1);
+        assert_eq!(
+            (
+                advance.relocate[0].ordinal,
+                advance.relocate[0].from.as_str()
+            ),
+            (0, "n1")
+        );
+        let current = crate::meat::deploy_types::rollout_fingerprint(&desired.apps[&app]);
+        desired
+            .rollouts
+            .entry(app.clone())
+            .or_default()
+            .advance(advance, &current)
+            .unwrap();
+        // Read from the council by any leader, the step isn't granted again.
+        assert!(rollout_advances(&desired, &serving, now, 6).is_empty());
+
+        // The pass drops the replica; the next tick releases the step.
         let mut cache = three_nodes();
         cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
-        cache.record_serving_instance(&NodeId::new(&replacement.0), &app, replacement.1);
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
-        assert_eq!(placed_pairs(&decisions, &app), vec![replacement]);
+        assert_eq!(placed_pairs(&decisions, &app), vec![("n2".to_string(), 1)]);
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        let moved = reports_running(&app, &[("n2", 1, true)]);
+        let advances = rollout_advances(&desired, &moved, now, 7);
+        assert_eq!(advances.len(), 1, "{advances:?}");
+        assert_eq!(advances[0].relocated, [0]);
+        assert!(advances[0].relocate.is_empty());
+        desired
+            .rollouts
+            .get_mut(&app)
+            .unwrap()
+            .advance(&advances[0], &current)
+            .unwrap();
+        assert!(desired.rollouts[&app].relocating.is_empty());
+        assert!(rollout_advances(&desired, &moved, now, 8).is_empty());
+    }
+
+    /// A stopped app's step is released by the leader's tick, though its
+    /// rollout is left alone.
+    #[test]
+    fn the_leaders_tick_releases_a_stopped_apps_drain_step() {
+        use crate::cluster::rollout::rollout_advances;
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2"]));
+        drain_node(&mut desired, "n1", false);
+        desired
+            .rollouts
+            .entry(app.clone())
+            .or_default()
+            .relocating
+            .push(drain_step(0, "n1"));
+        desired.stopped_apps.insert(app.clone());
+        let reports = reports_running(&app, &[("n1", 0, true), ("n2", 1, true)]);
+        let advances = rollout_advances(&desired, &reports, tokio::time::Instant::now(), 5);
+        assert_eq!(advances.len(), 1, "{advances:?}");
+        assert_eq!(advances[0].relocated, [0]);
+        assert!(advances[0].relocate.is_empty() && !advances[0].changes_rollout());
+    }
+
+    /// A stopped app keeps nothing serving, so its replica on a draining
+    /// node stops with no step.
+    #[test]
+    fn a_stopped_apps_replica_leaves_a_draining_node_with_no_step() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app.clone(), placed_on(&["n1"]));
+        desired.stopped_apps.insert(app.clone());
+        drain_node(&mut desired, "n1", false);
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert!(decisions[0].placements.is_empty());
     }
 
     /// The budget is the app's replica count less `max_unavailable`: with
@@ -11489,6 +11826,7 @@ image = "web:v1"
         let mut cache = three_nodes();
         cache.set_node(sched_node("n4", 4000, BTreeMap::new()));
         serving(&mut cache, &[("n1", 0), ("n2", 1), ("n4", 3)]);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3", "n4"]);
         assert!(
             decisions.is_empty(),
@@ -11498,6 +11836,7 @@ image = "web:v1"
         let mut cache = three_nodes();
         cache.set_node(sched_node("n4", 4000, BTreeMap::new()));
         serving(&mut cache, &[("n1", 0), ("n2", 1), ("n3", 2), ("n4", 3)]);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3", "n4"]);
         let nodes: Vec<String> = placed_pairs(&decisions, &app)
             .into_iter()
@@ -11590,6 +11929,7 @@ image = "web:v1"
         for name in ["n2", "n3"] {
             cache.set_node(sched_node(name, 4000, BTreeMap::new()));
         }
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
         assert!(
             decisions.is_empty(),
@@ -11602,6 +11942,7 @@ image = "web:v1"
             cache.set_node(sched_node(name, 4000, BTreeMap::new()));
         }
         cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
         assert_eq!(placed_pairs(&decisions, &app), vec![("n2".to_string(), 1)]);
     }
@@ -11620,7 +11961,10 @@ image = "web:v1"
         let leaving = placed_on(&["n1"]);
         let mut cache = three_nodes();
         cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
-        let retained = retained_leaving(&app, &spec, 1, &leaving, &[], 1, &cache);
+        // Even with the leader's step committed, the rule holds.
+        let mut rollouts = crate::meat::deploy_types::AppRollouts::default();
+        rollouts.relocating.push(drain_step(0, "n1"));
+        let retained = retained_leaving(&app, &spec, Some(&rollouts), 1, &leaving, &[], 1, &cache);
         assert_eq!(retained, leaving, "nothing else serves yet");
     }
 
@@ -13806,6 +14150,7 @@ mod scheduler_policy {
                         share,
                         healthy: u32::from(reported),
                         reported,
+                        leaving: false,
                     },
                 );
             }

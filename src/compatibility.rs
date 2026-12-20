@@ -498,6 +498,12 @@ pub struct Compatibility {
 /// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One budget for drains and rollouts (#3098): `AppRollouts::relocating`,
+/// the replica steps a drain (and later a move) holds, and
+/// `RolloutAdvance::relocate` and `relocated`, which grant and release them
+/// inside the `RolloutsAdvanced` entry. An older node would drop the steps
+/// from the entry and stop a drain's replicas with no leave; this bump
+/// already keeps it out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

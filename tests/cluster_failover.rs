@@ -2731,6 +2731,293 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
     fixture.root.cancel();
 }
 
+/// A two-replica app that rolls stop-first with one replica to spare
+/// (`max_surge = 0`, `max_unavailable = 1`), health-checked like
+/// [`drain_budget_spec`] on `check_port`. `seconds` tells its versions
+/// apart.
+fn shared_budget_spec(check_port: u16, seconds: u32) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        script = "exec sleep {seconds}"
+        replicas = 2
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_healthy = 1
+        threshold_unhealthy = 100000
+        startup_timeout = 600
+        [deploy]
+        max_surge = 0
+        max_unavailable = 1
+        "#
+    ))
+    .unwrap()
+}
+
+/// How many `app` instances the nodes in `among` run themselves, by each
+/// node's own agent: the ground truth, whatever a leader has heard.
+async fn running_instances(nodes: &[WiredNode], among: &[usize], app: &str) -> usize {
+    let mut running = 0;
+    for &index in among {
+        running += instances_of(&nodes[index], app)
+            .await
+            .iter()
+            .filter(|(_, state, _, _)| state == "ready")
+            .count();
+    }
+    running
+}
+
+/// #3098: a drain and a rolling deploy spend one `max_unavailable`.
+///
+/// Four nodes, three of them voters; the leader is cordoned so it holds no
+/// replica and can be killed without taking one down. A two-replica app that may have one
+/// replica down runs on two followers. Its health check is then closed, so
+/// no new instance comes up: whatever the rollout or the drain stops stays
+/// down. One follower is drained, and once its replacement is placed a new
+/// version is applied, so the rollout and the drain reach for the budget
+/// in the same leader ticks. Through all of it at least one instance runs
+/// and the council's steps never spend more than one. With `kill_leader`,
+/// the leader dies once a step is in flight, and the next leader carries
+/// on from the council's record. When the check opens again, the drain
+/// finishes, the rollout completes on the new version, and no step is left.
+async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
+    use reliaburger::cluster::cordon::CordonReason;
+    use reliaburger::cluster::drain::DrainPhase;
+    use reliaburger::meat::deploy_types::{RolloutOutcome, rollout_fingerprint};
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(first, vec![], true, None).await];
+    for index in first + 1..first + 4 {
+        let seed = fixture.gossip(first);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2, 3];
+    // Three of the four become voters; the fourth stays a worker.
+    wait_until(
+        "three settled voters among four nodes",
+        Duration::from_secs(90),
+        async || {
+            let Some(leader) = leader_of(&nodes, &all).await else {
+                return false;
+            };
+            let ids = nodes[leader].voter_ids();
+            let voters: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&index| ids.contains(&nodes[index].raft_id))
+                .collect();
+            voters.len() == 3
+                && settled_voters(&pick(&nodes, &voters)).is_some_and(|ids| ids.len() == 3)
+        },
+    )
+    .await;
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+    let followers: Vec<usize> = all.iter().copied().filter(|&i| i != leader).collect();
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 4)
+        },
+    )
+    .await;
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::Cordon {
+            node_id: nodes[leader].name.clone(),
+            reason: CordonReason::Operator,
+            set_by: "alice".into(),
+            set_at_unix_ms: 1_797_674_400_000,
+        },
+    )
+    .await;
+
+    // Leased: the test drops and binds this port again (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    let web = AppId::new("web", "default");
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(shared_budget_spec(check_port, 600)),
+        },
+    )
+    .await;
+    // Serving, and recorded as rolled out: only then is the next version
+    // gated by the budget.
+    wait_until(
+        "two web replicas serving and released",
+        Duration::from_secs(120),
+        async || {
+            let Some(leader) = leader_of(&nodes, &all).await else {
+                return false;
+            };
+            let desired = nodes[leader].council.desired_state().await;
+            serving_replicas(&nodes, &all, "web").await.len() == 2
+                && desired
+                    .rollouts
+                    .get(&web)
+                    .is_some_and(|rollouts| rollouts.last_released().is_some())
+        },
+    )
+    .await;
+    assert!(
+        !serving_replicas(&nodes, &all, "web")
+            .await
+            .contains(&nodes[leader].name),
+        "the cordoned leader holds no replica"
+    );
+    // From here a new instance never serves, and the old ones keep serving.
+    drop(listener);
+
+    let serving = serving_replicas(&nodes, &all, "web").await;
+    let drained = followers
+        .iter()
+        .copied()
+        .find(|index| serving.contains(&nodes[*index].name))
+        .expect("a follower runs a web replica");
+    let drained_name = nodes[drained].name.clone();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::DrainStart {
+            node_id: drained_name.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+        },
+    )
+    .await;
+    wait_until("the surge committed", Duration::from_secs(30), async || {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        desired.scheduling.get(&web).is_some_and(|p| p.len() > 2)
+    })
+    .await;
+    let next = shared_budget_spec(check_port, 601);
+    let next_fingerprint = rollout_fingerprint(&next);
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(next),
+        },
+    )
+    .await;
+
+    // One sample: at least one instance runs, and the steps in the
+    // council spend at most the one replica. Answers what they spend.
+    let sample = async |among: &[usize]| -> u32 {
+        let running = running_instances(&nodes, among, "web").await;
+        assert!(
+            running >= 1,
+            "nothing of web runs: the budget was spent twice"
+        );
+        let Some(leader) = leader_of(&nodes, among).await else {
+            return 0;
+        };
+        let desired = nodes[leader].council.desired_state().await;
+        let Some(rollouts) = desired.rollouts.get(&web) else {
+            return 0;
+        };
+        let spent = rollouts.unavailable_in_flight();
+        assert!(spent <= 1, "the steps spend {spent} of 1: {rollouts:#?}");
+        spent
+    };
+
+    // The rollout or the drain takes the one replica the budget allows.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while sample(&all).await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "neither the rollout nor the drain took a step"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let survivors: Vec<usize> = if kill_leader {
+        kill(&nodes[leader]).await;
+        let survivors = followers.clone();
+        wait_for_leader(&nodes, &survivors, Duration::from_secs(60)).await;
+        survivors
+    } else {
+        all.to_vec()
+    };
+
+    // No new instance can serve, so nothing more may stop, for as long as
+    // we watch.
+    let watch_until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < watch_until {
+        sample(&survivors).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The check opens: the drain finishes, the rollout completes on the
+    // new version, and every step is released.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        sample(&survivors).await;
+        let done = match leader_of(&nodes, &survivors).await {
+            None => false,
+            Some(leader) => {
+                let desired = nodes[leader].council.desired_state().await;
+                let drained_now = drain_status(&nodes[leader], &desired, &drained_name, started)
+                    .is_some_and(|status| status.phase == DrainPhase::Drained);
+                let rolled = desired.rollouts.get(&web).is_some_and(|rollouts| {
+                    rollouts.active.is_none()
+                        && rollouts.relocating.is_empty()
+                        && rollouts.history.last().is_some_and(|ended| {
+                            ended.outcome == Some(RolloutOutcome::Completed)
+                                && ended.fingerprint == next_fingerprint
+                        })
+                });
+                drained_now && rolled
+            }
+        };
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain and the rollout didn't both finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let serving = serving_replicas(&nodes, &survivors, "web").await;
+    assert_eq!(serving.len(), 2, "{serving:?}");
+    assert!(!serving.contains(&drained_name), "{serving:?}");
+    drop(listener);
+    fixture.root.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_drain_and_a_rolling_deploy_spend_one_availability_budget() {
+    drain_beside_a_slow_rollout(360, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice() {
+    drain_beside_a_slow_rollout(370, true).await;
+}
+
 /// The drain on `node` as `leader` answers it: from its desired state and
 /// the drained node's fresh report, as the API's status route does.
 fn drain_status(

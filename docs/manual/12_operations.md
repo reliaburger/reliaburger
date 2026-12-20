@@ -526,11 +526,20 @@ hasn't heard from the node yet, just after an election, keeps the old
 replica until the replacement serves. If no other node has room, the replica
 stays and the drain waits.
 
-The drain doesn't yet share a budget with deploys (#1776). If you roll an app
-out while one of its replicas is moving off a drained node, each spends its
-own `max_unavailable`, so the app can briefly have up to twice that many
-replicas down. With the default of 0 nothing changes; if you set it, avoid
-deploying an app while it moves.
+A drain and a rolling deploy of the same app spend one `max_unavailable`
+between them. The leader records a step in the council for every replica
+either may stop, so you can deploy an app while it moves: whichever takes
+the budget first, the other waits. Three things follow:
+
+- A node being drained isn't rolled in place. Its replicas reach the new
+  version by moving: each replacement starts the new version on its new
+  node. The rollout completes once they've moved, so it waits if one has
+  nowhere to go, until there's room or you uncordon the node.
+- The drain's surge isn't counted against `max_surge`. While an app moves
+  and rolls at once, it can run more instances over its count than
+  `max_surge` says.
+- A drain past its timeout keeps the budget it holds. Nothing is torn down,
+  or handed back, because a clock ran out.
 
 Some work can't move, and the drain names it instead of breaking it:
 
