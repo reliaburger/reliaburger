@@ -9737,7 +9737,7 @@
         }
       ],
       "refused_paths": [
-        "An app that never released a version isn't gated by a rollout budget yet (TODO(#2951) in rollout_gate): its next spec reaches every node at once, drain or none."
+        "An app that never released a version is gated by a rollout budget only while some node serves another version (#2951); with nothing serving, its next spec reaches every node at once, drain or none."
       ],
       "boundaries": [
         "Which of the two takes the one replica first depends on timing; both cases accept either and check the floor and the council's steps at every sample. The planners' unit and property tests in src/cluster/rollout.rs and src/cluster/drain.rs pin each order.",

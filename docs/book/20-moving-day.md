@@ -675,7 +675,8 @@ at most 256 per app, and checks that a drain's step names a replica that is
 committed on a node that is being drained, since the leader planned from a
 state that may have moved on. When a drain ends, `sync_drain_cordons`, which
 already runs whenever the drain records change, drops that drain's steps in
-the same entry:
+the same entry (decommissioning a draining node ends its drain too, and does
+the same):
 
 ```rust
 pub fn drop_ended_drains(&mut self, still_draining: impl Fn(&str) -> bool) -> bool {
@@ -873,11 +874,13 @@ rollout uses `for_app`. For a host app with a port the rollout may therefore
 spend 1 where the drain may spend 0. They still share the ledger: the
 rollout's step lifts the drain's floor back to the full count.
 
-**Gating an app that never released a version.** An app whose first version
-never ran healthy everywhere has no released spec to hold nodes on, so its
-next spec reaches every node at once, outside any budget, drain or none. The
-`TODO(#2951)` in `rollout_gate` marks it; replacing never-healthy replicas
-(#2951) is where it gets fixed.
+**A budget for an app with nothing serving.** An app whose first version
+never ran healthy everywhere has no released spec to hold nodes on. Since
+#2951, `rollout_gate` gates its next spec anyway while some node serves
+another version, so the drain and that rollout share the budget like any
+other. When nothing serves (a first deploy, or a fix over replicas that
+never became healthy), the spec still reaches every node at once: there's
+nothing serving to protect, drain or none.
 
 **Uncordon in one entry.** `relish uncordon` writes two Raft entries,
 `DrainEnd` and then `Uncordon`, and a crash between them leaves the drain

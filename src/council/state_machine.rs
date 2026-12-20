@@ -3239,8 +3239,10 @@ impl StateMachineInner {
                 // new one, and the upgrade and the OS rollout skip a retired
                 // node when they write theirs.
                 self.state.cordons.clear_node(node_id);
-                // Nor does a drain: nothing will run there again.
+                // Nor does a drain: nothing will run there again. Its
+                // replica steps go with it, in this entry (#3098).
                 self.state.drains.remove(node_id);
+                self.drop_ended_drain_steps();
                 let released_endpoint_consumer = self.state.endpoint_consumers.remove(node_id);
                 let retirement = NodeRetirement {
                     node_id: node_id.clone(),
@@ -11098,6 +11100,46 @@ mod tests {
             node_id: "n2".into(),
         });
         assert_eq!(inner.state.rollouts[&web].relocating.len(), 1);
+    }
+
+    /// Decommissioning a draining node ends its drain, so the drain's
+    /// steps go in that same entry; another drain's stay.
+    #[test]
+    fn a_decommissioned_node_takes_its_drains_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2", "n3"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![
+                    replica_step(0, "n1", StepHolder::Drain),
+                    replica_step(1, "n2", StepHolder::Drain),
+                ]
+            )),
+            None
+        );
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: "n1".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            }),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        assert!(!inner.state.drains.contains_key("n1"));
+        let left: Vec<u32> = inner.state.rollouts[&web]
+            .relocating
+            .iter()
+            .map(|step| step.ordinal)
+            .collect();
+        assert_eq!(left, [1]);
+        assert_eq!(inner.state.rollouts[&web].generation, 2);
     }
 
     /// A deleted app takes its replica steps with its rollout record.
