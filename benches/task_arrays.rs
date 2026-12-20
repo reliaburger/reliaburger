@@ -240,6 +240,7 @@ fn tick(arrays: &mut TaskArrays, answers: &[(NodeId, NodeSyncResponse)]) -> usiz
         eligible: answers.iter().map(|(node, _)| node.clone()).collect(),
         stuck: Default::default(),
         withheld: Default::default(),
+        drained: Default::default(),
     };
     let entries = tick_entries(plan_tick(arrays, None, &inputs));
     for entry in &entries {

@@ -5149,6 +5149,39 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "binary": "reliaburger::ebpf",
+          "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-egress_allowlist_still_resolves_dns",
           "binary": "reliaburger::ebpf",
           "test": "egress_allowlist_still_resolves_dns",
@@ -6051,6 +6084,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
@@ -6466,6 +6510,17 @@
           "id": "legacy-ci-reliaburger-placement-a_scale_through_a_follower_converges_until_the_file_is_applied_again",
           "binary": "reliaburger::placement",
           "test": "a_scale_through_a_follower_converges_until_the_file_is_applied_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-a_scale_leaves_the_running_replicas_alone",
+          "binary": "reliaburger::placement",
+          "test": "a_scale_leaves_the_running_replicas_alone",
           "requires": [
             "cluster-tests"
           ],
@@ -9652,6 +9707,49 @@
       ],
       "boundaries": [
         "No upgrade orchestrator runs in the in-process cluster, so the upgrade's mark comes from its UpgradeStart entry alone; the orchestrator's own steps write theirs the same way, through UpgradeUpdate, which the state machine tests pin."
+      ]
+    },
+    {
+      "id": "issue-656-drain-one-node-of-three",
+      "issue": 656,
+      "promise": "Draining a node moves each replica of an app that can restart elsewhere to another node, starting the replacement before it stops the old one, so the app's committed placements never fall below its replica count, and a leader that takes over mid-drain keeps the drained replica until a replacement serves; the drain reports the node drained only once the node's own report shows the moved replicas gone, the node stays cordoned until it is uncordoned, and then it takes new work again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, and the drain and its end written straight to the council as the API writes them"
+      ],
+      "cases": [
+        {
+          "id": "issue-656-draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "binary": "reliaburger::cluster_failover",
+          "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        },
+        {
+          "id": "issue-656-a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A workload whose data is on the node (a managed volume or a host path) blocks the drain by name and is never stopped unless the drain is forced; the unit tests in src/cluster/orchestrate.rs and src/cluster/drain.rs pin it, since process apps can't have volumes."
+      ],
+      "boundaries": [
+        "The availability budget is each app's replica count less its deploy's max_unavailable; the cluster-wide rollout budget (#1776) isn't spent yet.",
+        "The API routes and the relish commands are covered by the API and CLI unit tests, not by this case."
       ]
     },
     {

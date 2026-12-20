@@ -289,16 +289,7 @@ impl BunProcess {
 /// Test ports, leased from `reliaburger::testkit::ports`, where the lib's
 /// own unit tests reach them too. See that module for why `bind(0)` is the
 /// wrong source.
-pub use reliaburger::testkit::ports::{PortBlockReservation, TEST_PORTS};
-
-/// The `[network] port_range` every test Bun gets, so the host ports it
-/// hands workloads never land on a port another test holds a lease for
-/// (#2261). Bun's default, 10000–32767, covers all of [`TEST_PORTS`]: a
-/// workload could take a leased port while its owner's Bun was down between
-/// a kill and a restart, and the restart then failed with "Address already
-/// in use". This range lies below the fixed ports the in-process suites use
-/// (15000–26999) and below every ephemeral range.
-pub const TEST_WORKLOAD_PORTS: std::ops::Range<u16> = 10000..15000;
+pub use reliaburger::testkit::ports::{PortBlockReservation, TEST_PORTS, TEST_WORKLOAD_PORTS};
 
 /// Give the node config at `path` [`TEST_WORKLOAD_PORTS`] as its
 /// `[network] port_range`, unless it sets one that stays out of

@@ -477,6 +477,12 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
+/// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
+/// config the council stores and every app spec nodes exchange, and the
+/// stop policy they make in a sidecar's runtime spec and adoption record.
+/// An older node refuses a spec with the fields; this bump already keeps
+/// it out of the cluster.
 /// A fault's type as data (#2353): `FaultSummary`, each row of `GET
 /// /v1/fault` and of a routed injection's answer, carries a required
 /// `kind`, the fault's `FaultType`, beside the `fault_type` text. The
@@ -494,6 +500,10 @@ pub struct Compatibility {
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
 /// can't read the entry or the snapshot; this bump already keeps it out.
+/// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
+/// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
+/// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
+/// from the leader's answer to `GET /v1/nodes/{node}/drain`.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

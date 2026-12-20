@@ -1167,6 +1167,14 @@ envelope. The lists live in `relish apps` (one row per app, problems first;
 with who set it, from the council's one cordon record); both filter with
 `--unhealthy`.
 
+`relish cordon NODE` keeps new work off a node, and `relish drain NODE`
+empties it for maintenance: each replica's replacement starts on another node
+before the old one stops, so no app drops below its replica count less its
+`max_unavailable`, while an app whose data lives on the node blocks the drain
+by name (`--force` stops it and leaves its data). `relish drain status NODE`
+says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
+node back. A timed-out drain leaves the node cordoned and stops nothing.
+
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
